@@ -369,6 +369,13 @@ either a shared `gate=` or the individual `firewall=` / `defense=` /
 
 ### Fixed
 
+- **Streamed and paused runs scored the wrapper, not the answer.** A governed
+  adapter marks its `{"result": ...}` wrapper so `extract_output_payload` can
+  peel it, but the extractor only did so when the wrapper held that one key. A
+  drained Microsoft Agent Framework stream (`updates`) or a paused run
+  (`interruptions`, `user_input_requests`) adds a second, and structural
+  metrics such as `field_match` then scored the envelope. The marker now
+  decides, whatever sits beside the payload.
 - **Detector.** The markup scanner and boundary split are linear (an
   unterminated `<?` run of 10 KB took 3.5 s, inside the documented cap). All
   format and combining characters, variation selectors and the tag block are

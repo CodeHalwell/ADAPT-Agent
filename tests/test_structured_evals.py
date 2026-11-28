@@ -779,6 +779,25 @@ def test_a_governed_envelope_is_identifiable_not_guessed():
     assert extract_output_payload({"result": "granted"}) == {"result": "granted"}
 
 
+@pytest.mark.parametrize("extra", ["updates", "interruptions", "user_input_requests"])
+def test_a_governed_envelope_is_peeled_even_with_run_metadata_beside_it(extra):
+    """An adapter may put run metadata next to the payload: a drained stream's
+    updates, a paused run's pending requests. The marker identifies the wrapper,
+    so the extra key must not leave the wrapper in front of the answer -- every
+    field metric would then score the envelope instead.
+    """
+    from adapt_agent.adapters._governed import GovernedEnvelope
+
+    envelope = GovernedEnvelope(result='{"city": "Paris"}')
+    envelope[extra] = ["u1", "u2"]
+    assert extract_output_payload(envelope) == {"city": "Paris"}
+    assert field_match("city")(extract_output_payload(envelope), {"city": "Paris"}) == 1.0
+
+    # The same shape from an agent is an answer and keeps every column.
+    plain = {"result": {"city": "Paris"}, extra: ["u1", "u2"]}
+    assert extract_output_payload(plain) == plain
+
+
 def test_the_governed_envelope_is_still_an_ordinary_mapping():
     """The marker must cost callers nothing: it is an attribute, not a key."""
     import json
