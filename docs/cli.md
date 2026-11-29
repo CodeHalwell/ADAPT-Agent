@@ -50,7 +50,7 @@ adapt-agent info
 ```
 
 ```text
-ADAPT-Agent v0.5.1
+ADAPT-Agent v0.6.0
 Adversarial Defense & Policy Training for LLM Agents
 ...
 Features:
@@ -108,7 +108,7 @@ JSON output shape:
 {
   "status": "ready",
   "agent_id": "agent-007",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "controls": {
     "policy_rules": 2,
     "firewall_blocked_patterns": 1,

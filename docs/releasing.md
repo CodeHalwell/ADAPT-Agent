@@ -25,7 +25,7 @@ repository and nothing to rotate. That does require a one-time setup on PyPI —
 see below.
 
 The workflow installs uv with `astral-sh/setup-uv`, pinned to a full version
-(`@v10.3.3`). That pin is deliberate: setup-uv stopped publishing floating major
+(`@v10.4.0`). That pin is deliberate: setup-uv stopped publishing floating major
 tags after v7, so `@v8`, `@v9` and `@v10` do not resolve and a workflow using one
 fails at *Prepare all required actions*, before any step runs. Bump it to another
 full `vX.Y.Z` tag, never to a bare major.

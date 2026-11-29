@@ -14,7 +14,7 @@ from adapt_agent import (
 )
 ```
 
-`__version__` is also exported (`"0.5.1"` at the time of writing).
+`__version__` is also exported (`"0.6.0"` at the time of writing).
 
 ---
 

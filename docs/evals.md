@@ -82,7 +82,7 @@ Every check maps `(output, expected)` to a score in `[0, 1]`; most are binary.
 | `judge` / `llm_judge` | the LLM judge grades the row (needs `judge=`) |
 | `tool_called`, `tool_call_args_match`, `tool_sequence`, `no_forbidden_tools`, `tool_call_budget` | trajectory checks on the tool calls the agent made -- see [Trajectory evals](#trajectory-tool-call-evals) |
 
-### Metric semantics (changed since 0.5.1)
+### Metric semantics (changed in 0.6.0)
 
 These defaults changed because the old ones scored wrong answers as right.
 Each old behaviour is still one option away.

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-11-29
+
 **Upgrading from 0.5.1:** this release adds tool-call governance to every
 framework binding and tightens a long list of controls that were accepted and
 did nothing, or reported success on failure. Read *Behaviour changes to check
@@ -2718,7 +2720,8 @@ package that actually installs and is usable end to end.
   optimization, adversarial defense, evaluation, observability, patches, and the
   `adapt-agent` CLI (`info` command).
 
-[Unreleased]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.3.2...v0.4.0
