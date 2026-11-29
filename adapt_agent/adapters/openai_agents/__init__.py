@@ -76,8 +76,8 @@ def _with_interruptions(result: Any) -> Any:
 
     A ``RunResult`` that stopped for approval has ``final_output=None`` and the
     pending calls on ``.interruptions``; returned bare, the envelope reads like
-    an empty answer. Only an interrupted run gets the extra key, so every other
-    result keeps the one-key envelope extractors rely on.
+    an empty answer. Only an interrupted run gets the extra key; the envelope
+    stays marked, so extractors still find the payload under ``result``.
     """
     interruptions = getattr(result, "interruptions", None)
     if isinstance(interruptions, list) and interruptions:

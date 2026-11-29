@@ -78,6 +78,8 @@ _MAPPING_KEYS = (
 #: say whether such a mapping is a wrapper or a one-field answer, so the
 #: producer says. Duck-typed, so this module imports no adapter.
 _GOVERNED_ENVELOPE_MARKER = "__adapt_governed_envelope__"
+#: The key such a wrapper keeps its payload under.
+_GOVERNED_ENVELOPE_KEY = "result"
 
 _STRUCTURED_STATE_KEY = "structured_response"
 _MESSAGES_KEY = "messages"
@@ -377,9 +379,16 @@ def _unwrap_envelope(value: Any, depth: int) -> Any:
         # not arise for one: `{"result": [...]}` from `execute` is definitively
         # an envelope, while the identical shape from an agent is definitively
         # an answer. Nothing is imported -- the marker is duck-typed.
-        if getattr(value, _GOVERNED_ENVELOPE_MARKER, False) and len(value) == 1:
-            (key,) = value.keys()
-            return _unwrap_envelope(value[key], depth - 1)
+        # The marker, not the key count, is what identifies it: an adapter may
+        # set run metadata beside the payload -- a drained stream's `updates`,
+        # a paused run's `interruptions` or `user_input_requests` -- and that
+        # must not put the wrapper back in front of the answer.
+        if getattr(value, _GOVERNED_ENVELOPE_MARKER, False):
+            if _GOVERNED_ENVELOPE_KEY in value:
+                return _unwrap_envelope(value[_GOVERNED_ENVELOPE_KEY], depth - 1)
+            if len(value) == 1:
+                (key,) = value.keys()
+                return _unwrap_envelope(value[key], depth - 1)
         # A governed adapter returns an envelope -- ``execute`` wraps a non-dict
         # framework result as ``{"result": <payload>}``. Returning that as the
         # payload makes every structural metric score 0.0 against the real

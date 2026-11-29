@@ -36,7 +36,7 @@ callback handler as a run-wide backstop, and the adapter at the edge.
 ## 2. Install & import-safety
 
 ```bash
-pip install 'adapt-agent[langgraph]'   # langgraph>=1.0 and langchain>=1.0
+pip install 'adapt-agent[langgraph]'   # langgraph>=1.2.12 and langchain>=1.2.11
 ```
 
 `create_agent` and its middleware live in the `langchain` package. Importing
