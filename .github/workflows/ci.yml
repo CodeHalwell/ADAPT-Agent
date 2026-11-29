@@ -118,9 +118,11 @@ jobs:
   # so a floor in pyproject.toml is tested rather than merely asserted.
   # `floor` pins the direct requirements to exact versions (the lowest release
   # each `>=` floor admits); transitive dependencies are left to the resolver.
-  # UNPROVEN: written without being able to run Actions, so a resolver conflict
-  # among transitive dependencies is possible. It is non-blocking until it has
-  # been seen green once; then remove `continue-on-error` so the floors bind.
+  # The pins below were found by bisecting each framework's releases locally
+  # (whole suite, Python 3.12, uv's resolver). pip resolves transitive
+  # dependencies here, so a conflict the bisect did not meet is possible: the
+  # job stays non-blocking until it has been seen green once; then remove
+  # `continue-on-error` so the floors bind.
   frameworks-floor:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -130,20 +132,19 @@ jobs:
       matrix:
         include:
           - extra: langgraph
-            floor: "langgraph==1.0.0 langchain==1.0.0"
+            floor: "langgraph==1.2.12 langchain==1.2.11"
           - extra: pydantic-ai
-            floor: "pydantic-ai==2.0.0"
+            floor: "pydantic-ai==2.62.0"
           - extra: crewai
             floor: "crewai==1.0.0"
           - extra: openai-agents
-            floor: "openai-agents==0.20.0"
+            floor: "openai-agents==0.22.1"
           - extra: claude-agent
-            # 0.2.82 is the oldest 0.2.x release on the index.
-            floor: "claude-agent-sdk==0.2.82"
+            floor: "claude-agent-sdk==0.2.177"
           - extra: google-adk
-            floor: "google-adk==2.0.0"
+            floor: "google-adk==2.8.0"
           - extra: microsoft-agent-framework
-            floor: "agent-framework-core==1.0.0"
+            floor: "agent-framework-core==1.20.0"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7

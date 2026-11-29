@@ -148,10 +148,17 @@ the old behaviour is still available, the option is named.
 
 **Packaging and frameworks**
 
-- **Extras floors were raised** to each framework's current major line:
-  `langgraph>=1.0` (plus `langchain>=1.0`), `google-adk>=2.0`,
-  `pydantic-ai>=2.0`, `crewai>=1.0`, `openai-agents>=0.20` and
-  `claude-agent-sdk>=0.2`. The `microsoft-agent-framework` extra now installs
+- **Extras floors were raised** to the lowest release of each framework at
+  which the whole suite passes against it: `langgraph>=1.2.12` (plus
+  `langchain>=1.2.11`), `google-adk>=2.8`, `pydantic-ai>=2.62`,
+  `openai-agents>=0.22.1`, `claude-agent-sdk>=0.2.177`,
+  `agent-framework-core>=1.20` and `crewai>=1.0`. Below them a binding does not
+  hold: older Pydantic AI still delivers a streamed answer that was blocked,
+  older OpenAI Agents lets a denied MCP tool call through, and older LangGraph
+  and Claude Agent SDK releases reject an argument the approval flow and the
+  hooks pass. **An environment pinned below a floor will not resolve with the
+  extra**; upgrade the framework, or install `adapt-agent` without the extra and
+  use the outer adapter only. The `microsoft-agent-framework` extra now installs
   `agent-framework-core`, not the `agent-framework` meta-package. **`[all]` no
   longer includes CrewAI** (it pins `openai<3`, which holds the other frameworks
   back): install `adapt-agent[crewai]` in its own environment.

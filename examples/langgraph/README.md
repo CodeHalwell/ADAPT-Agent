@@ -11,8 +11,9 @@ Install the extra first:
 pip install 'adapt-agent[langgraph]'
 ```
 
-The extra installs LangGraph and LangChain v1 (`langchain>=1.0`), which provides
-`create_agent` and the middleware example 5 uses.
+The extra installs LangGraph and LangChain v1 (`langgraph>=1.2.12`,
+`langchain>=1.2.11`), which provides `create_agent` and the middleware example 5
+uses.
 
 Each script guards its framework imports, prints a hint and exits 0 if they are
 not installed. The examples themselves run **offline** (plain-Python nodes, a

@@ -69,50 +69,58 @@ docs = [
     "mkdocs-material>=9.0",
 ]
 
-# Framework extras. The floors are the current major line of each framework: the
-# native bindings in adapt_agent.integrations target those APIs, and older lines
-# either lack the extension seam or have a different one. The floors are
-# *validated* by the `frameworks` / `frameworks-floor` jobs in
-# .github/workflows/ci.yml (a floor nobody installs is only a guess), so raise
-# or lower one only together with a green run of that job.
+# Framework extras. Each floor is the lowest release at which the whole test
+# suite -- the `test_real_*` files included -- passes with that framework
+# installed, found by bisecting its releases. Below a floor the native binding
+# does not hold: a streamed answer that was blocked is still delivered, a denied
+# MCP tool call goes through, or the binding's approval flow raises. The floors
+# are exercised by the `frameworks-floor` job in .github/workflows/ci.yml (a
+# floor nobody installs is only a guess), so raise or lower one only together
+# with a green run of that job at the new pin.
 #
 # Install ONE framework per environment. They are mutually constraining (see
 # `all` below), and the test suite's per-framework tests are written to run
 # against exactly one.
 langgraph = [
-    "langgraph>=1.0",
-    # The LangGraph binding is a LangChain `create_agent` middleware.
-    "langchain>=1.0",
+    # 1.2.12 is the first release whose `interrupt()` takes `response_schema`,
+    # which the approval flow passes.
+    "langgraph>=1.2.12",
+    # The LangGraph binding is a LangChain `create_agent` middleware. 1.2.11 is
+    # the first langchain release that accepts langgraph 1.2.
+    "langchain>=1.2.11",
 ]
 # `agent-framework-core` is all the adapter and the native middleware need. The
 # `agent-framework` meta-package drags in ~200 packages (and a pre-release pin
 # that `uv` refuses to resolve without --prerelease=allow).
 microsoft-agent-framework = [
-    "agent-framework-core>=1.0",
+    "agent-framework-core>=1.20",
 ]
 google-adk = [
-    "google-adk>=2.0",
+    "google-adk>=2.8",
 ]
 pydantic-ai = [
-    "pydantic-ai>=2.0",
+    "pydantic-ai>=2.62",
 ]
 crewai = [
     "crewai>=1.0",
 ]
 openai-agents = [
-    "openai-agents>=0.20",
+    "openai-agents>=0.22.1",
 ]
 claude-agent = [
-    "claude-agent-sdk>=0.2",
+    # 0.2.177 is the first release whose `HookMatcher` takes `on_failure`, which
+    # is what makes a failing governance hook block instead of allow.
+    "claude-agent-sdk>=0.2.177",
 ]
 # Optional OpenTelemetry bridge for AgentObserver.
 otel = [
     "opentelemetry-api>=1.27",
 ]
-# Every framework EXCEPT CrewAI. CrewAI pins `openai<3`, which forces
-# openai-agents back to 0.20 and pydantic-ai back to 2.31 (and, left to itself,
-# a resolver settles on an ancient CrewAI instead). So `all` cannot honestly
-# include it: install `adapt-agent[crewai]` in its own environment.
+# Every framework EXCEPT CrewAI. Current CrewAI pins `openai<3`, and
+# openai-agents at its floor needs `openai>=3`, so a resolver asked for both
+# settles on an old CrewAI (1.6) that predates the hooks the CrewAI binding
+# needs. So `all` cannot honestly include it: install `adapt-agent[crewai]` in
+# its own environment.
 all = [
     "adapt-agent[langgraph,microsoft-agent-framework,google-adk,pydantic-ai,openai-agents,claude-agent]",
 ]

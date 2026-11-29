@@ -55,18 +55,22 @@ already streamed have been seen.
 
 | Framework | Stream screening (binding option, default) | MCP tools | Extra / declared floor |
 |-----------|---------------------------------------------|-----------|------------------------|
-| LangGraph | `governance_middleware(screen_stream=False)`; `True` tags the model call `nostream`, so `stream_mode="messages"` gets each message whole, after screening. `LangGraphAdapter.stream` / `astream` screen before release. | `langchain-mcp-adapters` tools are ordinary `BaseTool`s and go through the same seam (not exercised by the test suite) | `adapt-agent[langgraph]`: `langgraph>=1.0`, `langchain>=1.0` |
-| Pydantic AI | `governance_capability(buffer_streams=True)`: a streamed response is drained, screened, then replayed | `capabilities.MCP(...)` / `MCPToolset` tools hit the same tool hooks (verified with an in-process server) | `adapt-agent[pydantic-ai]`: `pydantic-ai>=2.0` |
+| LangGraph | `governance_middleware(screen_stream=False)`; `True` tags the model call `nostream`, so `stream_mode="messages"` gets each message whole, after screening. `LangGraphAdapter.stream` / `astream` screen before release. | `langchain-mcp-adapters` tools are ordinary `BaseTool`s and go through the same seam (not exercised by the test suite) | `adapt-agent[langgraph]`: `langgraph>=1.2.12`, `langchain>=1.2.11` |
+| Pydantic AI | `governance_capability(buffer_streams=True)`: a streamed response is drained, screened, then replayed | `capabilities.MCP(...)` / `MCPToolset` tools hit the same tool hooks (verified with an in-process server) | `adapt-agent[pydantic-ai]`: `pydantic-ai>=2.62` |
 | CrewAI | none -- CrewAI's hooks fire after a call completes, so no hook can hold a chunk; `CrewAIAdapter` drains a `stream=True` crew and returns the output only after screening | `Agent(mcps=[...])` tools are `BaseTool`s and run through the same hooks | `adapt-agent[crewai]`: `crewai>=1.0`, but the hooks need **CrewAI 1.15+** (`crewai.hooks`; `tool_inspection_supported()` reports it) |
-| OpenAI Agents SDK | `govern_stream(result, ...)` over `Runner.run_streamed` holds each model response's text events until it is screened (opt in by using it); `OpenAIAgentsAdapter.run_streamed(...)` returns one | MCP servers' tool guardrails, set by `govern_tools`; a hosted MCP tool without `on_approval_request` is not covered | `adapt-agent[openai-agents]`: `openai-agents>=0.20` |
-| Claude Agent SDK | none -- the SDK has no seam that holds text back; `ClaudeAgentSDKAdapter` drains the stream and screens it before returning | `mcp__<server>__<tool>` tools pass through the same hooks; `native_tool_options(policy, mcp_servers=...)` derives the CLI's own allow/deny lists | `adapt-agent[claude-agent]`: `claude-agent-sdk>=0.2` |
-| Google ADK | `governance_plugin(buffer_stream=False)`; `True` screens SSE partials as an aggregate and releases nothing until it passes (`stream_holdback=N` releases all but the last `N` characters) | `McpToolset` tools go through the tool callbacks (verified with a real stdio server); `mcp_toolset_kwargs(...)` hides denied tools from the model | `adapt-agent[google-adk]`: `google-adk>=2.0` |
-| Microsoft Agent Framework | `governance_bundle(buffer_streams=True)`: every update is held until the response passed; `False` stops the stream at the update that completes a match | MCP tools surface as function tools and go through the function middleware (verified with a stdio server); provider-hosted tools do not | `adapt-agent[microsoft-agent-framework]`: `agent-framework-core>=1.0` |
+| OpenAI Agents SDK | `govern_stream(result, ...)` over `Runner.run_streamed` holds each model response's text events until it is screened (opt in by using it); `OpenAIAgentsAdapter.run_streamed(...)` returns one | MCP servers' tool guardrails, set by `govern_tools`; a hosted MCP tool without `on_approval_request` is not covered | `adapt-agent[openai-agents]`: `openai-agents>=0.22.1` |
+| Claude Agent SDK | none -- the SDK has no seam that holds text back; `ClaudeAgentSDKAdapter` drains the stream and screens it before returning | `mcp__<server>__<tool>` tools pass through the same hooks; `native_tool_options(policy, mcp_servers=...)` derives the CLI's own allow/deny lists | `adapt-agent[claude-agent]`: `claude-agent-sdk>=0.2.177` |
+| Google ADK | `governance_plugin(buffer_stream=False)`; `True` screens SSE partials as an aggregate and releases nothing until it passes (`stream_holdback=N` releases all but the last `N` characters) | `McpToolset` tools go through the tool callbacks (verified with a real stdio server); `mcp_toolset_kwargs(...)` hides denied tools from the model | `adapt-agent[google-adk]`: `google-adk>=2.8` |
+| Microsoft Agent Framework | `governance_bundle(buffer_streams=True)`: every update is held until the response passed; `False` stops the stream at the update that completes a match | MCP tools surface as function tools and go through the function middleware (verified with a stdio server); provider-hosted tools do not | `adapt-agent[microsoft-agent-framework]`: `agent-framework-core>=1.20` |
 
-The floors are the versions `pyproject.toml` declares. The CI job that installs
-each framework at its floor (`frameworks-floor`) is non-blocking until it has been
-seen green, so a floor is declared rather than proven; the guides are written
-against the latest releases. Install **one framework per environment**: they
+The floors are the versions `pyproject.toml` declares: for each framework, the
+lowest release at which the whole test suite passes against it, found by
+bisecting its releases. Below a floor the binding does not hold (a blocked
+streamed answer is still delivered on older Pydantic AI, a denied MCP tool call
+goes through on older OpenAI Agents), so the extra refuses to install there. The
+CI job that installs each framework at its floor (`frameworks-floor`) stays
+non-blocking until it has been seen green; the guides are written against the
+latest releases. Install **one framework per environment**: they
 constrain each other's dependencies, and `adapt-agent[all]` leaves CrewAI out for
 that reason.
 
