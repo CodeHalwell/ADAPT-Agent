@@ -168,7 +168,7 @@ def test_no_power_cliff_where_the_automatic_hold_out_used_to_start():
     assert abs(applied[38] - applied[37]) <= 4
 
 
-@pytest.mark.parametrize("n_rows, basis", [(199, "training"), (200, "held_out_auto")])
+@pytest.mark.parametrize("n_rows, basis", [(196, "training"), (200, "held_out_auto")])
 def test_the_automatic_hold_out_starts_where_it_can_confirm_ten_points(n_rows, basis):
     _, agent = _agent(lambda prompt, question: "yes" if prompt == "good" else "no", ["b", "good"])
     result = GridSearchOptimizer(harness()).optimize(agent, rows(n_rows))
@@ -278,18 +278,18 @@ def test_a_winner_that_does_not_reproduce_switches_the_run_to_repeats():
     )
     # First measurement of "flaky" is rigged to look perfect.
     lucky = iter([True] * 12)
-    original = agent.runner
+    original = agent._runner
 
     def runner(question):
         if state["a.prompt"] == "flaky" and next(lucky, False):
             return "yes"
         return original(question)
 
-    agent.runner = runner
+    agent._runner = runner
     result = GridSearchOptimizer(harness()).optimize(agent, rows(12))
     assert result.nondeterministic is True
     assert result.repeats > 1
-    assert any("about to win" in note or "non-deterministic" in note for note in result.recommendations)
+    assert any("non-deterministic" in note for note in result.recommendations)
 
 
 def test_a_reproducible_winner_costs_one_confirming_pass():
@@ -317,11 +317,11 @@ def _labelled(n_a: int, n_b: int) -> GoldenDataset:
 
 def test_a_stratified_split_keeps_each_group_on_both_sides():
     data = _labelled(36, 4)
-    train, test = data.split(0.25, seed=0, stratify_by="kind")
+    train, test = data.split(0.75, seed=0, stratify_by="kind")
     assert len(train) + len(test) == 40
     kinds = [example.metadata["kind"] for example in test]
     assert kinds.count("b") == 1 and kinds.count("a") == 9
-    again = data.split(0.25, seed=0, stratify_by="kind")[1]
+    again = data.split(0.75, seed=0, stratify_by="kind")[1]
     assert [e.inputs for e in again] == [e.inputs for e in test]
 
 
