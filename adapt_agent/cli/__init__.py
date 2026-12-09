@@ -1687,50 +1687,6 @@ def _run_limits(args: Any) -> tuple[dict[str, Any], float | None]:
     return limits, getattr(args, "timeout", None)
 
 
-def _train_with_limits(config: Any, limits: dict[str, Any], timeout: float | None) -> Any:
-    """``run_training`` with run limits from the command line.
-
-    The training-config schema has no keys for these, so they are set on the
-    harness and optimizer the config builds. The steps are ``run_training``'s.
-    """
-    from pathlib import Path
-
-    from adapt_agent.optimization import config as training
-    from adapt_agent.optimization.config import TrainingConfigError
-
-    judge = training.build_judge(config.judge)
-    check_ready = getattr(judge, "check_ready", None)
-    if callable(check_ready):
-        try:
-            check_ready()
-        except Exception as exc:
-            raise TrainingConfigError(
-                f"judge provider cannot be used: {type(exc).__name__}: {exc}"
-            ) from exc
-    harness = training.build_harness(config, judge)
-    if timeout is not None:
-        harness.timeout = timeout
-    target = training.build_target(config)
-    optimizer = training.build_optimizer(config, harness, judge)
-    for key, value in limits.items():
-        setattr(optimizer, key, Path(value) if key == "checkpoint_path" else value)
-    val_dataset = None
-    if config.dataset.val_path:
-        spec = config.dataset
-        val_dataset = training.build_dataset(
-            type(spec)(
-                path=spec.val_path,
-                format=spec.format,
-                input_key=spec.input_key,
-                expected_key=spec.expected_key,
-            )
-        )
-    dataset = training.build_dataset(config.dataset)
-    if not dataset:
-        raise TrainingConfigError("dataset is empty")
-    return optimizer.optimize(target, dataset, val_dataset=val_dataset)
-
-
 #: Exit status for a run stopped by Ctrl-C (the shell convention, 128 + SIGINT).
 EXIT_INTERRUPTED = 130
 
@@ -2031,10 +1987,7 @@ def _cmd_train(args: Any) -> int:
     except Exception as exc:
         return _fail(exc, args.json)
     try:
-        if limits or timeout is not None:
-            result = _train_with_limits(config, limits, timeout)
-        else:
-            result = run_training(config)
+        result = run_training(config, timeout=timeout, **limits)
     except (KeyboardInterrupt, Exception) as exc:
         return _report_interrupted(args, exc)
 

@@ -43,6 +43,10 @@ Example (YAML)::
       type: default
       max_evals: 60
       suggest_tools: true                  # let the judge propose new tools/skills
+      max_agent_calls: 5000                # run limits (all optional): stop the
+      max_seconds: 1800                    # search and keep the best so far
+      timeout: 120                         # seconds allowed for one agent call
+      checkpoint_path: trials.jsonl        # trial log; resumes a rerun
     parameters:
       - name: workflow.max_round_count
         kind: routing
@@ -172,6 +176,11 @@ _OPTIMIZER_KEYS = frozenset(
         "holdout_fraction",
         "allow_small_sample",
         "detect_nondeterminism",
+        "max_agent_calls",
+        "max_seconds",
+        "max_tokens",
+        "timeout",
+        "checkpoint_path",
     }
 )
 _PARAMETER_KEYS = frozenset(
@@ -272,6 +281,23 @@ class OptimizerSpec:
     holdout_fraction: float | None = None
     allow_small_sample: bool | None = None
     detect_nondeterminism: bool | None = None
+    #: Run limits. ``None`` means no limit. ``timeout`` is the per-row limit on
+    #: one agent call (seconds); the others bound the whole run.
+    max_agent_calls: int | None = None
+    max_seconds: float | None = None
+    max_tokens: int | None = None
+    timeout: float | None = None
+    checkpoint_path: str | None = None
+
+    def limit_kwargs(self) -> dict[str, Any]:
+        """The run limits that were set, as optimizer keyword arguments."""
+        values = {
+            "max_agent_calls": self.max_agent_calls,
+            "max_seconds": self.max_seconds,
+            "max_tokens": self.max_tokens,
+            "checkpoint_path": self.checkpoint_path,
+        }
+        return {name: value for name, value in values.items() if value is not None}
 
     def acceptance_kwargs(self) -> dict[str, Any]:
         """The significance settings that were set, as optimizer keyword arguments."""
@@ -577,6 +603,11 @@ def parse_training_config(raw: dict[str, Any]) -> TrainingConfig:
         holdout_fraction=_optional_number(opt_raw, "holdout_fraction", float),
         allow_small_sample=_optional_bool(opt_raw, "allow_small_sample"),
         detect_nondeterminism=_optional_bool(opt_raw, "detect_nondeterminism"),
+        max_agent_calls=_positive_limit(opt_raw, "max_agent_calls", int),
+        max_seconds=_positive_limit(opt_raw, "max_seconds", float),
+        max_tokens=_positive_limit(opt_raw, "max_tokens", int),
+        timeout=_positive_limit(opt_raw, "timeout", float),
+        checkpoint_path=_checkpoint_path(opt_raw),
     )
     if optimizer.kinds:
         for k in optimizer.kinds:
@@ -1028,6 +1059,23 @@ def _optional_number(raw: dict[str, Any], key: str, kind: type) -> Any:
         raise TrainingConfigError(f"optimizer.{key} must be a number, got {value!r}") from exc
 
 
+def _positive_limit(raw: dict[str, Any], key: str, kind: type) -> Any:
+    """``optimizer.<key>`` as a run limit: absent/null (no limit) or greater than 0."""
+    value = _optional_number(raw, key, kind)
+    if value is not None:
+        _require(value > 0, f"optimizer.{key}", "a number greater than 0", value)
+    return value
+
+
+def _checkpoint_path(raw: dict[str, Any]) -> str | None:
+    value = raw.get("checkpoint_path")
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise TrainingConfigError(f"optimizer.checkpoint_path must be a file path, got {value!r}")
+    return value
+
+
 def _optional_bool(raw: dict[str, Any], key: str) -> bool | None:
     """``optimizer.<key>`` as a bool, or ``None`` when absent or null."""
     value = raw.get(key)
@@ -1061,6 +1109,7 @@ def build_optimizer(config: TrainingConfig, harness: EvaluationHarness, judge: A
         "seed": spec.seed,
         "verbose": spec.verbose,
         **spec.acceptance_kwargs(),
+        **spec.limit_kwargs(),
     }
     if spec.min_improvement is not None:
         common["min_improvement"] = spec.min_improvement
@@ -1078,6 +1127,7 @@ def build_optimizer(config: TrainingConfig, harness: EvaluationHarness, judge: A
             min_improvement=spec.min_improvement,
             suggest_tools=None if spec.suggest_tools else False,
             **_pipeline_acceptance_kwargs(spec),
+            **spec.limit_kwargs(),
         )
 
     cls = _OPTIMIZER_TYPES[spec.type]
@@ -1092,15 +1142,36 @@ def build_optimizer(config: TrainingConfig, harness: EvaluationHarness, judge: A
     return optimizer
 
 
-def run_training(config: TrainingConfig | str | Path) -> OptimizationResult:
+#: Run limits ``run_training`` accepts as keyword overrides of the config's own.
+RUN_LIMIT_KEYS = ("max_agent_calls", "max_seconds", "max_tokens", "timeout", "checkpoint_path")
+
+
+def run_training(config: TrainingConfig | str | Path, **limits: Any) -> OptimizationResult:
     """Run an end-to-end training/optimization pass from a config (or config path).
 
     Returns the :class:`OptimizationResult` with the best configuration already
     applied in place to the live agent, plus any advisory ``recommendations`` the
     judge proposed (e.g. new tools/skills to add).
+
+    ``limits`` overrides the config's ``optimizer`` run limits for this run:
+    ``max_agent_calls``, ``max_seconds``, ``max_tokens``, ``timeout`` (per agent
+    call, seconds) and ``checkpoint_path``. ``None`` leaves the config's value.
     """
     if not isinstance(config, TrainingConfig):
         config = load_training_config(config)
+    unknown = sorted(set(limits) - set(RUN_LIMIT_KEYS))
+    if unknown:
+        raise TypeError(f"run_training() got unexpected run limit(s): {', '.join(unknown)}")
+    overrides = {key: value for key, value in limits.items() if value is not None}
+    if overrides:
+        for key, value in overrides.items():
+            if key != "checkpoint_path" and not value > 0:
+                raise TrainingConfigError(f"{key} must be greater than 0, got {value!r}")
+        if "checkpoint_path" in overrides:
+            overrides["checkpoint_path"] = str(overrides["checkpoint_path"])
+        config = dataclasses.replace(
+            config, optimizer=dataclasses.replace(config.optimizer, **overrides)
+        )
 
     judge = build_judge(config.judge)
     check_ready = getattr(judge, "check_ready", None)
@@ -1113,6 +1184,8 @@ def run_training(config: TrainingConfig | str | Path) -> OptimizationResult:
                 f"cannot be used: {type(exc).__name__}: {exc}"
             ) from exc
     harness = build_harness(config, judge)
+    if config.optimizer.timeout is not None:
+        harness.timeout = config.optimizer.timeout
     target = build_target(config)
     optimizer = build_optimizer(config, harness, judge)
 
