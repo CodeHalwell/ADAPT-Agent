@@ -52,7 +52,7 @@ Key methods:
 
 ### PolicyEnforcer
 
-`PolicyEnforcer(max_violations=1000, fail_closed=True)`
+`PolicyEnforcer(max_violations=1000, fail_closed=True, strict_lookups=False)`
 
 Evaluates declarative rules written in a safe, restricted expression language
 against messages and state. See [Policy Enforcement](policy.md).
@@ -93,7 +93,7 @@ Module constants in `adapt_agent.core.policy`:
 
 ### GovernanceGate
 
-`GovernanceGate(*, firewall=None, defense=None, policy_enforcer=None, block_on_violation=True, agent_id="agent", tool_policy=None, max_payload_chars=4_000_000)`
+`GovernanceGate(*, firewall=None, defense=None, policy_enforcer=None, block_on_violation=True, agent_id="agent", tool_policy=None, max_payload_chars=4_000_000, max_scan_seconds=30.0, trusted_roles=())`
 
 From `adapt_agent.core` (also re-exported by `adapt_agent.integrations`). The
 one implementation of the security controls that every adapter and native
@@ -260,7 +260,7 @@ Value object describing a taint origin. Attributes: `source_id`, `source_type`,
 
 ### AdversarialDefense
 
-`AdversarialDefense(max_attacks=1000, max_content_length=100_000)`
+`AdversarialDefense(max_attacks=1000, max_content_length=100_000, min_confidence="low")`
 
 Detects prompt injection, jailbreaks, and custom patterns; bounds the attack
 store and sanitizes recorded content against log poisoning. See
@@ -279,7 +279,7 @@ Key methods:
 
 ### AgentEvaluator
 
-`AgentEvaluator(max_results=1000)`
+`AgentEvaluator(max_results=1000, store_payloads=True)`
 
 Records scores from metric functions you register and aggregates them, in
 process. To score an agent against a golden dataset, use `evaluate_agent`
@@ -356,7 +356,7 @@ order, with their arguments. See [Running Evals](evals.md#trajectory-tool-call-e
 
 ### AgentObserver
 
-`AgentObserver(max_logs=1000, max_traces=1000, max_metrics=1000, max_events_per_trace=1000, max_metric_names=1000, *, max_text_length=10000, max_error_length=200, redactor=None, otel=False)`
+`AgentObserver(max_logs=1000, max_traces=1000, max_metrics=1000, max_events_per_trace=1000, max_metric_names=1000, *, max_text_length=10000, max_error_length=200, redactor=None, otel=False, record_error_messages=False)`
 
 Records traces, events, logs, metrics, refusals and tool verdicts with bounded
 storage and log-poisoning defenses. `otel=True` (or a `Tracer`, or an
@@ -474,14 +474,16 @@ Key methods:
 `PatchManager()`
 
 Registers and applies framework patches, tracking which have been applied
-(idempotent re-apply; a raising patch returns `False`).
+**per target** (idempotent re-apply to the same target; a raising patch returns
+`False`). A patch registered with a `version_requirement` is applied only when
+the `version` passed to `apply_patch` satisfies it.
 
 Key methods:
 
 - `register_patch(patch_id, framework, description, patch_func, version_requirement=None)`
-- `apply_patch(patch_id, target) -> bool`
+- `apply_patch(patch_id, target, version=None) -> bool`
 - `list_patches(framework=None) -> list[dict]`
-- `is_applied(patch_id) -> bool`
+- `is_applied(patch_id, target=None) -> bool`
 
 ### BaseAdapter
 

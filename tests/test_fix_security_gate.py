@@ -193,6 +193,17 @@ def test_an_object_with_text_and_a_client_attached_is_judged_on_its_text():
     assert extraction.incomplete == ()
 
 
+def test_text_behind_a_computed_contents_attribute_is_scanned():
+    """A framework message may expose ``contents`` as a property, not a field."""
+
+    class Message:
+        @property
+        def contents(self) -> list[str]:
+            return [ATTACK]  # nothing in the instance's own attributes
+
+    assert _gate().check_tool_result("fetch", Message()).action == BLOCK
+
+
 def test_a_plain_value_object_with_nothing_to_read_is_clean():
     assert walk_texts(SimpleNamespace(count=3, ok=True, ratio=0.5, none=None)).incomplete == ()
 

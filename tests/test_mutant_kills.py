@@ -158,6 +158,37 @@ def test_adk_stream_is_screened_as_its_aggregate_not_chunk_by_chunk(
         governor.after_model(context, chunk("TOKEN leaks"))
 
 
+def test_adk_model_request_history_is_screened() -> None:
+    """A real model request is a *list* of contents: the history path must scan it."""
+    from types import SimpleNamespace
+
+    from adapt_agent.integrations import google_adk as adk
+
+    firewall = Firewall()
+    firewall.add_blocked_pattern(r"SECRET-TOKEN")
+    governor = adk._Governor(
+        GovernanceGate(firewall=firewall),
+        observer=None,
+        on_block="raise",
+        on_tool_violation="refuse",
+        refusal_text="refused",
+        approvals=False,
+        buffer_stream=False,
+        stream_holdback=None,
+        label_per_agent=False,
+        tools_governed=False,
+    )
+    context = SimpleNamespace(invocation_id="inv-1", agent_name="a", branch="")
+
+    def request(text: str) -> Any:
+        content = SimpleNamespace(role="user", parts=[SimpleNamespace(text=text)])
+        return SimpleNamespace(contents=[content])
+
+    assert governor.before_model(context, request("hello")) is None
+    with pytest.raises(SecurityBlockedError):
+        governor.before_model(context, request("here is the SECRET-TOKEN"))
+
+
 # -- Microsoft Agent Framework stream buffering, without MAF -------------------------
 
 

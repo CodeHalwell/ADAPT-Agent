@@ -217,12 +217,12 @@ def _hook_mutants() -> tuple[Mutant, ...]:
     """
     sites = (
         ("agent-framework", "agent_framework", "resolved.review_input,", "input"),
-        ("agent-framework", "agent_framework", "gate.review_output(", "output"),
+        ("agent-framework", "agent_framework", "resolved.review_output,", "output"),
         ("claude-agent", "claude_agent", "resolved.review_input(", "input"),
         ("crewai", "crewai", "resolved.review_input(", "input"),
         ("crewai", "crewai", "resolved.review_output(", "output"),
         ("crewai-task", "crewai", "gate.scan_output(", "output"),
-        ("google-adk", "google_adk", "resolved.review_input(", "input"),
+        ("google-adk", "google_adk", "review_history(", "input"),
         ("google-adk", "google_adk", "resolved.review_output(", "output"),
         ("langgraph", "langgraph", "gate.review_input(", "input"),
         ("langgraph", "langgraph", "gate.review_output(", "output"),
@@ -1616,7 +1616,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "hook-langgraph-model-input",
         "adapt_agent/integrations/langgraph.py",
-        "threats = self.controls.review_input(",
+        "threats = review_history(",
         "threats = " + _NO_OP,
         "the LangGraph model-call middleware screens the request",
         tests=_TESTS_LANGGRAPH,
