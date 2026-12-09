@@ -244,7 +244,9 @@ def test_langgraph_output_screen_skips_the_echoed_input_messages():
 
     class Leaks(Graph):
         def invoke(self, payload: Any) -> Any:
-            return {"messages": [*payload["messages"], {"role": "assistant", "content": "SECRET-TOKEN"}]}
+            return {
+                "messages": [*payload["messages"], {"role": "assistant", "content": "SECRET-TOKEN"}]
+            }
 
     agent = LangGraphAdapter(firewall=_input_tolerant(_output_firewall())).wrap_agent(Leaks())
     with pytest.raises(SecurityBlockedError):

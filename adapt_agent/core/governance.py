@@ -166,6 +166,11 @@ _PRIMITIVES = (int, float, bool, complex)
 _PLAIN_VALUE_TYPES = frozenset({str, bytes, bytearray, dict, list, tuple, set, frozenset})
 
 
+#: Values that cannot carry text: not walked, and not a reason to call an
+#: object opaque.
+_INERT_VALUE_TYPES = frozenset({type(None), bool, int, float, complex})
+
+
 def _has_custom_text(cls: type) -> bool:
     """Whether ``cls`` defines how its instances are written as text.
 
@@ -391,10 +396,15 @@ def walk_texts(data: Any) -> TextExtraction:
         # walking every object an instance refers to would drag a client's
         # connection pool and a logger's handlers into a security scan.
         stored = _safe_getattr(value, "__dict__")
+        unread = False
         if type(stored) is dict:
             for name, inner in tuple(stored.items()):
-                if type(inner) in _PLAIN_VALUE_TYPES and name not in _PROBE_ATTRS:
+                if name in _PROBE_ATTRS:
+                    continue
+                if type(inner) in _PLAIN_VALUE_TYPES:
                     _walk(inner, child)
+                elif not (type(inner) in _INERT_VALUE_TYPES or callable(inner)):
+                    unread = True
         # Last, when nothing above produced any text: what ``str()`` gives,
         # if the class says how it is written. That is the form a framework
         # sends to the model for an object it does not otherwise understand.
@@ -406,6 +416,13 @@ def walk_texts(data: Any) -> TextExtraction:
                 return
             if rendered:
                 texts.append(rendered)
+        # Nothing readable anywhere on it, and it holds objects this walk
+        # declined to open: not "no text", but "text, if any, unseen". Say so
+        # rather than call it clean. (An object that did give up text is
+        # judged on that text, as a framework message with a client attached
+        # must be.)
+        if len(texts) == found_before and unread:
+            reasons.setdefault("opaque", None)
 
     try:
         _walk(data, 0)

@@ -842,9 +842,7 @@ def test_a_clean_hosted_tool_return_passes() -> None:
 
 def test_a_poisoned_hosted_tool_return_is_recorded_in_report_only_mode() -> None:
     observer = AgentObserver()
-    agent, _ = _hosted(
-        _web_search(POISON), block_on_violation=False, observer=observer
-    )
+    agent, _ = _hosted(_web_search(POISON), block_on_violation=False, observer=observer)
     assert agent.run_sync("look it up").output == "the page says hello"
     assert any("web_search" in str(entry) for entry in observer.get_logs())
 

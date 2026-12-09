@@ -144,7 +144,9 @@ framework (and how to declare the knobs it can't), evaluation, the judge
 declarative YAML training config, multi-agent orchestration, and a
 pitfalls/FAQ section.
 
-New to the library? Start with the [Quick Start](../quickstart.md), then the
+New to the library? Start with the [Quick Start](../quickstart.md) for the optimisation
+loop and the [Governance Quick Start](../governance-quickstart.md) for the
+runtime controls, then the
 [Native Framework Hooks](../integrations.md), [Framework Adapters](../adapters.md)
 and [Optimization & Evaluation](../optimization.md) overviews, then your
 framework's guide above.

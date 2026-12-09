@@ -318,10 +318,20 @@ specialist's answer as a tool result.
 
 - **Covered:** user prompt, message history, tool results (local, MCP,
   delegated, externally supplied deferred results), tool arguments, tool names,
-  model text, structured output, streamed output (buffered), policy on `deps`.
+  model text and thinking, structured output, streamed output (buffered),
+  policy on `deps`.
+- **Provider-hosted ("native") tools** -- web search, code execution, a hosted
+  MCP server -- run inside the model request, so `before_tool_execute` never
+  fires for them: the `ToolPolicy` and the argument screen do **not** apply to
+  their calls. What they *return* is screened as a tool result as soon as the
+  response arrives (and again when replayed from `message_history`), but the
+  model has already read it, so a flagged return ends the run with
+  `SecurityBlockedError` whatever `on_tool_violation` says. Leave a hosted tool
+  off an agent you would not let call it.
 - **Not screened:** system prompts and instructions (developer-authored; they
   are not input), and the arguments of a tool call as the model *proposed* them
   in the message history (they are screened when the call executes).
+  Binary file parts are not inspected.
 - **Durable execution** (Temporal/DBOS/Prefect wrappers) is untested: those
   integrations restrict capabilities added per run.
 

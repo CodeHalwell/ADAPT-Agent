@@ -2188,7 +2188,12 @@ class Optimizer:
             checkpoint.write_trial(trial)
         callback = getattr(self, "on_trial", None)
         if callback is not None:
-            callback(trial)
+            try:
+                callback(trial)
+            except Exception:  # a progress display must not cost the run
+                logger.warning(
+                    "[%s] on_trial callback raised; continuing", self.strategy_name, exc_info=True
+                )
 
     # -- evaluation cache ------------------------------------------------------
 
