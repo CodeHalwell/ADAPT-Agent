@@ -19,9 +19,16 @@ from adapt_agent.observability.otel import (  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def _clean_context():
-    """Each test starts with no current span, whatever earlier tests left behind."""
+def _clean_context(monkeypatch):
+    """Each test starts with no current span and a working SDK.
+
+    Earlier tests may leave a span current, and the CrewAI tests set
+    ``OTEL_SDK_DISABLED`` for the process, which makes every provider built
+    afterwards a no-op.
+    """
     from opentelemetry import context as otel_context
+
+    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
 
     token = otel_context.attach(otel_context.Context())
     try:
