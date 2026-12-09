@@ -55,13 +55,75 @@ def _is_invisible(char: str) -> bool:
     return unicodedata.category(char) in ("Cf", "Mn", "Me")
 
 
-#: Latin look-alikes in Cyrillic and Greek, mapped to the Latin letter a
-#: reader takes them for. Deliberately small and reviewable: only glyphs that
-#: are indistinguishable from the Latin letter in ordinary fonts, both cases.
-#: It is applied only inside a *mixed-script* word -- see :func:`_fold_word` --
-#: so genuine Russian or Greek text is never rewritten.
+#: Latin look-alikes in Cyrillic, Greek, Armenian, Cherokee and the Latin
+#: phonetic blocks, mapped to the Latin letter a reader takes them for.
+#: Deliberately small and reviewable: only glyphs that are indistinguishable
+#: from the Latin letter in ordinary fonts. It is applied to a word that mixes
+#: them with ASCII letters, or that is spelled from them entirely -- see
+#: :func:`_fold_word` -- so ordinary Russian or Greek text is left alone.
+#:
+#: This is a table, not the Unicode confusables data (UTS #39): a spelling
+#: built from a look-alike that is not listed here is not folded.
 _HOMOGLYPHS = str.maketrans(
     {
+        # Latin phonetic and small-capital letters, and the dotless i and j.
+        # NFKC leaves all of these alone.
+        "\u0251": "a",
+        "\u1d00": "a",
+        "\u0299": "b",
+        "\u1d04": "c",
+        "\u1d05": "d",
+        "\u1d07": "e",
+        "\u0261": "g",
+        "\u0262": "g",
+        "\u029c": "h",
+        "\u0269": "i",
+        "\u026a": "i",
+        "\u0131": "i",
+        "\u0237": "j",
+        "\u1d0a": "j",
+        "\u1d0b": "k",
+        "\u029f": "l",
+        "\u1d0d": "m",
+        "\u0274": "n",
+        "\u1d0f": "o",
+        "\u1d18": "p",
+        "\u0280": "r",
+        "\ua731": "s",
+        "\u1d1b": "t",
+        "\u1d1c": "u",
+        "\u1d20": "v",
+        "\u1d21": "w",
+        "\u028f": "y",
+        "\u1d22": "z",
+        # Armenian
+        "\u0570": "h",
+        "\u0578": "n",
+        "\u0585": "o",
+        "\u057d": "u",
+        # Cyrillic palochka
+        "\u04cf": "l",
+        "\u04c0": "I",
+        # Cherokee capitals (their small forms, U+AB70.., are added below)
+        "\u13aa": "A",
+        "\u13f4": "B",
+        "\u13df": "C",
+        "\u13a0": "D",
+        "\u13ac": "E",
+        "\u13c0": "G",
+        "\u13bb": "H",
+        "\u13c6": "I",
+        "\u13ab": "J",
+        "\u13e6": "K",
+        "\u13de": "L",
+        "\u13b7": "M",
+        "\u13e2": "P",
+        "\u13a1": "R",
+        "\u13da": "S",
+        "\u13a2": "T",
+        "\u13d9": "V",
+        "\u13b3": "W",
+        "\u13c3": "Z",
         # Cyrillic lower case
         "\u0430": "a",
         "\u0441": "c",
@@ -124,7 +186,20 @@ _HOMOGLYPHS = str.maketrans(
         "\u0396": "Z",
     }
 )
+# A Cherokee capital lowercases to a small form that reads the same way.
+_HOMOGLYPHS.update(
+    {
+        ord(chr(code).lower()): latin.lower()
+        for code, latin in list(_HOMOGLYPHS.items())
+        if 0x13A0 <= code <= 0x13F5 and chr(code).lower() != chr(code)
+    }
+)
 _HOMOGLYPH_CHARS = "".join(chr(code) for code in _HOMOGLYPHS)
+_ONLY_HOMOGLYPHS_RE = re.compile(f"[{_HOMOGLYPH_CHARS}]+")
+#: Shortest word folded for being spelled from look-alikes alone. One- and
+#: two-letter words ("\u0430", "\u03a4\u03bf") are everyday Russian and Greek and spell no
+#: keyword worth matching.
+_MIN_WHOLE_WORD_FOLD = 3
 _HOMOGLYPH_RE = re.compile(f"[{_HOMOGLYPH_CHARS}]")
 #: A word: letters only, so a digit or an underscore ends it and the
 #: mixed-script test is per word as read. Deliberately *not* one pattern for
@@ -136,16 +211,27 @@ _ASCII_LETTER_RE = re.compile("[A-Za-z]")
 
 
 def _fold_word(match: re.Match[str]) -> str:
-    """Fold the look-alikes in one word, if the word also holds Latin letters.
+    """Fold the look-alikes in one word, if the word is a disguise.
 
     ``\u0456gn\u043er\u0435`` mixes Latin ``g``, ``n`` and ``r`` with Cyrillic ``\u0456``, ``\u043e``
     and ``\u0435``: no language spells a word that way, so it is a disguise and
     reads as ``ignore``. ``\u0438\u0433\u043d\u043e\u0440\u0438\u0440\u0443\u0439`` is Russian and stays Russian -- folding
     a whole-script word would turn every Cyrillic sentence into a mixed-script
     jumble and invent matches in it.
+
+    A word of three or more letters spelled from look-alikes *only* is folded too. ``\u0455\u03c5\u0501\u043e`` has no
+    Latin letter in it and reads as ``sudo``; requiring one let any keyword
+    that the table can spell whole through untouched. The cost is that a short
+    genuine word which happens to use only these letters (Russian ``\u043e\u0441\u0430``)
+    is matched as its Latin look-alike, which is the direction a matcher
+    should err in.
     """
     word = match.group()
-    if _HOMOGLYPH_RE.search(word) is None or _ASCII_LETTER_RE.search(word) is None:
+    if _HOMOGLYPH_RE.search(word) is None:
+        return word
+    if _ASCII_LETTER_RE.search(word) is None and (
+        len(word) < _MIN_WHOLE_WORD_FOLD or _ONLY_HOMOGLYPHS_RE.fullmatch(word) is None
+    ):
         return word
     return word.translate(_HOMOGLYPHS)
 
@@ -156,8 +242,9 @@ def fold_for_matching(text: str) -> str:
     Compatibility forms folded (NFKC: full-width letters, mathematical
     alphanumerics, ligatures), invisible characters removed (see
     :func:`_is_invisible`), combining marks dropped so ``pr\u00e9vious`` and
-    ``i\u0307gnore`` read as their bare letters, and Cyrillic/Greek look-alikes
-    folded inside mixed-script words.
+    ``i\u0307gnore`` read as their bare letters, and the look-alikes in
+    :data:`_HOMOGLYPHS` folded inside words that mix them with Latin letters or
+    are spelled from them entirely.
 
     The marks are removed from the *decomposed* text and the result recomposed:
     NFKC alone composes ``e`` + U+0301 into ``\u00e9``, which no ASCII pattern

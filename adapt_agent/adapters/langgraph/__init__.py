@@ -44,7 +44,7 @@ Example
 
 import inspect
 import uuid
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Generator, Iterator, Mapping
 from contextvars import ContextVar
 from typing import Any
 
@@ -87,6 +87,36 @@ def _unpack_graph_output(result: Any) -> Any:
     return value
 
 
+_NO_CONTENT = object()
+
+
+def _message_content(message: Any) -> Any:
+    """A message's content, whatever shape it is in: dict, ``(role, text)`` or object."""
+    if isinstance(message, str):
+        return message
+    if isinstance(message, Mapping):
+        return message.get("content", _NO_CONTENT)
+    if isinstance(message, tuple) and len(message) == 2:
+        return message[1]
+    return getattr(message, "content", _NO_CONTENT)
+
+
+def _same_content(produced: Any, given: Any) -> bool:
+    """Whether a message in the final state is one the caller supplied.
+
+    Compared by content, not identity: a graph's reducer turns the caller's
+    ``{"role": "user", "content": ...}`` into a message object. Anything that
+    cannot be compared is treated as new, and so is screened.
+    """
+    if produced is given:
+        return True
+    try:
+        left, right = _message_content(produced), _message_content(given)
+        return left is not _NO_CONTENT and right is not _NO_CONTENT and bool(left == right)
+    except Exception:
+        return False
+
+
 async def _aunpack(awaitable: Any) -> Any:
     return _unpack_graph_output(await awaitable)
 
@@ -117,6 +147,32 @@ class LangGraphAdapter(GovernedAdapter):
         if inspect.isawaitable(raw):
             return _aunpack(raw)
         return _unpack_graph_output(raw)
+
+    def _output_view(self, result: Any, input_data: Any = None) -> Any:
+        """The final state without the messages the caller put in.
+
+        A graph's final state begins with the conversation it was given, so
+        screening it whole applies the *output* rules to the user's own input
+        (already screened by the input rules) and blocks an answer for what the
+        question said. The leading messages whose content equals the input's,
+        position by position, are left out; every message the run added, and
+        every other state key, is screened.
+        """
+        if not isinstance(result, Mapping) or not isinstance(input_data, Mapping):
+            return result
+        produced, given = result.get("messages"), input_data.get("messages")
+        if not isinstance(produced, list) or not isinstance(given, (list, tuple)) or not given:
+            return result
+        echoed = 0
+        for ours, theirs in zip(produced, given, strict=False):
+            if not _same_content(ours, theirs):
+                break
+            echoed += 1
+        if not echoed:
+            return result
+        view = dict(result)
+        view["messages"] = produced[echoed:]
+        return view
 
     def wrap_agent(self, agent: Any) -> Agent:
         """Wrap a compiled graph; the result also offers governed streaming."""
@@ -162,7 +218,7 @@ class _LangGraphGovernedAgent(_GovernedAgent):
         finally:
             _RUN_CONFIG.reset(token)
 
-    def _before(self, input_data: Any) -> tuple[str, Any]:
+    def _input_stages(self, input_data: Any) -> Generator[Any, list[str], Any]:
         """The shared input stages, with a ``Command`` judged against its thread.
 
         A ``Command(resume=...)`` carries an answer, not a conversation: the
@@ -180,7 +236,7 @@ class _LangGraphGovernedAgent(_GovernedAgent):
         silently does nothing.
         """
         if not _is_command(input_data):
-            return super()._before(input_data)
+            return (yield from super()._input_stages(input_data))
         adapter = self._adapter
         if adapter.middleware is not None and adapter.middleware.has_input_stages:
             raise AdapterError(
@@ -188,7 +244,7 @@ class _LangGraphGovernedAgent(_GovernedAgent):
                 "processes dict payloads, but execute() received a Command. Resume "
                 "the thread through an adapter without pre-middleware."
             )
-        threats = adapter._screen_input(input_data)
+        threats = yield input_data
         if threats and adapter.block_on_violation:
             self._refused(threats, stage="input")
             raise SecurityBlockedError("Input blocked by security controls", threats)
@@ -198,10 +254,7 @@ class _LangGraphGovernedAgent(_GovernedAgent):
             policy_threats = [f"policy:{v}" for v in blocking]
             self._refused(policy_threats, stage="policy")
             raise SecurityBlockedError("Input blocked by policy", policy_threats)
-        trace_id = uuid.uuid4().hex
-        if adapter.observer is not None:
-            adapter.observer.start_trace(trace_id, adapter.agent_id, adapter.operation)
-        return trace_id, input_data
+        return input_data
 
     def _thread_state(self, command: Any) -> dict[str, Any]:
         values: dict[str, Any] = {}

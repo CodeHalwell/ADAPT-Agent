@@ -82,6 +82,8 @@ class JudgeVerdict:
         metadata: Extra parsed fields (e.g. per-criterion sub-scores). When the
             completion failed (provider error/timeout), ``metadata["error"]`` is
             ``True``.
+        usage: The provider's token counts for this grading call, when it
+            reports them; ``None`` otherwise.
     """
 
     score: float
@@ -89,6 +91,11 @@ class JudgeVerdict:
     reasoning: str = ""
     raw: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+    #: Token usage of the provider call(s) that produced this verdict, when the
+    #: provider reports it (a ``TokenUsage``); ``None`` for a bare callable.
+    #: Per call and per thread, so it is correct under a concurrent harness --
+    #: unlike the provider's shared ``last_usage``.
+    usage: Any = None
 
 
 _DEFAULT_RUBRIC = (
@@ -379,33 +386,73 @@ class LLMJudge:
             reference_block=_reference_block(expected),
             criteria_block=_criteria_block(criteria),
         )
+        self._reset_call_usage()
         raw, failure = self._complete_detailed(
             user, system=system, propagate_transient=propagate_transient, schema=_SCORE_SCHEMA
         )
+        usage = self._call_usage()
         if raw is None:
-            return self._error_verdict(failure or _Failure("provider_error"), "judge unavailable")
-        parsed = _extract_json(raw)
+            verdict = self._error_verdict(
+                failure or _Failure("provider_error"), "judge unavailable"
+            )
+            verdict.usage = usage
+            return verdict
+        top_value = 1 if self.score_is_normalized else self.scale
+        parsed = _extract_verdict(raw)
         if parsed is None:
-            # Last-ditch heuristic: find a labeled or bare number in the text.
-            top_value = 1 if self.score_is_normalized else self.scale
-            number = _labeled_or_bare_score(raw, top_value)
+            # No verdict object. The only free text accepted is a reply that is
+            # *nothing but* a rating ("8", "Score: 8/10"). A number picked out
+            # of prose is not a verdict: "lists 3 cities but only 1 is right"
+            # is not a 3, and a quoted "score: 10" is not the judge's score.
+            number = _standalone_score(raw, top_value)
             if number is None:
-                return self._error_verdict(_Failure("unparseable"), "unparseable", raw=raw)
+                verdict = self._error_verdict(_Failure("unparseable"), "unparseable", raw=raw)
+                verdict.usage = usage
+                return verdict
             parsed = {"score": number}
-        score, problem = _parse_score(parsed.get("score"), self.scale, self.score_is_normalized)
+        score, problem = _parse_score(
+            parsed.get("score"), self.scale, self.score_is_normalized, allow_bool=False
+        )
         if score is None:
             kind = problem or "unparseable"
-            return self._error_verdict(_Failure(kind), kind, raw=raw)
-        passed = parsed.get("pass")
-        if not isinstance(passed, bool):
-            passed = score >= self.pass_threshold
+            verdict = self._error_verdict(_Failure(kind), kind, raw=raw)
+            verdict.usage = usage
+            return verdict
+        # `passed` is this judge's threshold applied to the score. The model's
+        # own "pass" field is advisory: honouring it let a reply of
+        # {"score": 2, "pass": true} pass at a 0.7 threshold.
+        passed = score >= self.pass_threshold
+        metadata = {k: v for k, v in parsed.items() if k not in ("score", "pass", "reasoning")}
+        model_pass = parsed.get("pass")
+        if isinstance(model_pass, bool) and model_pass != passed:
+            metadata["model_pass"] = model_pass
         return JudgeVerdict(
             score=score,
             passed=passed,
             reasoning=str(parsed.get("reasoning", "")),
             raw=raw,
-            metadata={k: v for k, v in parsed.items() if k not in ("score", "pass", "reasoning")},
+            metadata=metadata,
+            usage=usage,
         )
+
+    def _reset_call_usage(self) -> None:
+        """Forget this thread's previous provider usage before a grading call."""
+        reset = getattr(self.complete, "_reset_thread_usage", None)
+        if callable(reset):
+            try:
+                reset()
+            except Exception:  # noqa: BLE001 -- usage is telemetry, never fatal
+                pass
+
+    def _call_usage(self) -> Any:
+        """The provider usage this thread accumulated since the last reset."""
+        read = getattr(self.complete, "_thread_usage", None)
+        if callable(read):
+            try:
+                return read()
+            except Exception:  # noqa: BLE001
+                return None
+        return None
 
     def _error_verdict(self, failure: _Failure, reasoning: str, *, raw: str = "") -> JudgeVerdict:
         """An ``on_error`` verdict that says it is an error, and why."""
@@ -614,6 +661,27 @@ class LLMJudge:
 
     # -- metric adapter --------------------------------------------------------
 
+    def check_ready(self) -> None:
+        """Fail now if the judge's provider cannot be constructed.
+
+        Builds the provider's SDK client without sending a request, so a
+        missing SDK (``ImportError``) or a constructor-time configuration
+        error surfaces before any agent row has run -- not after the whole
+        dataset has been executed and every verdict has failed the same way.
+        The raised exception carries ``adapt_fatal = True``. A provider with
+        no lazily-built client (a plain callable, ``echo``) has nothing to
+        check. Credentials the SDK only validates on the first request are
+        not covered; those abort the run at the first judged row instead.
+        """
+        build_client = getattr(self.complete, "_get_client", None)
+        if not callable(build_client):
+            return
+        try:
+            build_client()
+        except Exception as exc:
+            _mark_fatal(exc)
+            raise
+
     def as_metric(
         self,
         name: str = "llm_judge",
@@ -724,6 +792,7 @@ class LLMJudge:
 
         policy = self.retry
         attempt = 1
+        started = time.monotonic()
         use_schema = schema
         while True:
             try:
@@ -742,6 +811,7 @@ class LLMJudge:
                 name = type(exc).__name__
                 if any(tag in name for tag in ("Authentication", "Permission", "InvalidAPIKey")):
                     logger.error("Judge completion failed with auth/permission error: %s", exc)
+                    _mark_fatal(exc)
                     raise
                 if type(exc) in _CONFIGURATION_ERRORS:
                     logger.error(
@@ -750,8 +820,13 @@ class LLMJudge:
                         name,
                         exc,
                     )
+                    _mark_fatal(exc)
                     raise
-                if use_schema is not None and self._structured_ok and _is_bad_request(exc):
+                if (
+                    use_schema is not None
+                    and self._structured_ok
+                    and _is_structured_output_rejection(exc)
+                ):
                     # The endpoint refused the structured-output request (an
                     # older model or API version). Free text still works and
                     # the parser handles it; stop asking for a schema.
@@ -767,8 +842,9 @@ class LLMJudge:
                 # the judge swallows into `on_error` what the harness would
                 # have retried and excluded.
                 if policy.should_retry(exc, 0):
-                    if policy.should_retry(exc, attempt):
-                        delay = policy.delay_for(exc, attempt)
+                    elapsed = time.monotonic() - started
+                    if policy.should_retry(exc, attempt, elapsed=elapsed):
+                        delay = policy.delay_for(exc, attempt, elapsed=elapsed)
                         logger.info(
                             "Judge completion hit a transient error (attempt %d/%d), "
                             "retrying in %.2fs: %s",
@@ -870,11 +946,58 @@ _CONFIGURATION_ERRORS = frozenset(
 )
 
 
+def _mark_fatal(exc: BaseException) -> None:
+    """Stamp ``exc`` as fatal to the whole run (``exc.adapt_fatal = True``).
+
+    An authentication failure or a missing SDK fails every row identically.
+    The evaluation harness re-raises anything carrying this attribute instead
+    of scoring the row ``on_error``, so a judge that cannot run aborts the run
+    rather than producing a complete-looking report of zeros.
+    """
+    try:
+        exc.adapt_fatal = True  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001 -- an exception with __slots__; nothing to stamp
+        pass
+
+
 def _is_bad_request(exc: BaseException) -> bool:
     """Whether ``exc`` is an HTTP 400 (the request shape was refused)."""
     from adapt_agent.optimization.retry import _status_of
 
     return _status_of(exc) == 400 or "BadRequest" in type(exc).__name__
+
+
+#: What a 400 has to mention before it is read as "this endpoint does not do
+#: structured output". Every other 400 -- an over-long prompt, a billing
+#: problem, a content-policy refusal -- is about *this request* and says
+#: nothing about the schema parameter.
+_STRUCTURED_REJECTION_HINTS = (
+    "output_config",
+    "output_format",
+    "response_format",
+    "response_schema",
+    "response_mime_type",
+    "json_schema",
+    "structured output",
+    "structured_output",
+    "schema",
+)
+
+
+def _is_structured_output_rejection(exc: BaseException) -> bool:
+    """Whether ``exc`` is a 400 that names the structured-output parameter.
+
+    Only that downgrades the judge to free text. Downgrading on *any* 400 let
+    one oversize row switch the rest of the run to the weaker free-text parser,
+    so rows of the same evaluation were graded two different ways.
+    """
+    if not _is_bad_request(exc):
+        return False
+    text = str(exc).lower()
+    body = getattr(exc, "body", None)
+    if body is not None:
+        text += " " + str(body).lower()
+    return any(hint in text for hint in _STRUCTURED_REJECTION_HINTS)
 
 
 # -- parsing / formatting helpers ---------------------------------------------
@@ -979,6 +1102,76 @@ def _scan_balanced_object(text: str) -> str | None:
     return None
 
 
+def _top_level_objects(text: str) -> list[tuple[int, int]]:
+    """``(start, end)`` spans of every balanced top-level ``{...}`` in ``text``."""
+    spans: list[tuple[int, int]] = []
+    start = -1
+    depth = 0
+    in_string = False
+    escape = False
+    for i, ch in enumerate(text):
+        if start == -1:
+            if ch == "{":
+                start = i
+                depth = 1
+                in_string = False
+                escape = False
+            continue
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                spans.append((start, i + 1))
+                start = -1
+    return spans
+
+
+#: What may follow the verdict object: whitespace, a closing code fence, and
+#: sentence punctuation. Prose after it means the object was not the verdict.
+_VERDICT_TAIL_RE = re.compile(r"[\s`.;,!]*\Z")
+
+
+def _extract_verdict(text: str) -> dict[str, Any] | None:
+    """The grading verdict in a free-text reply, or ``None``.
+
+    The verdict is the **last** top-level JSON object carrying a ``score``,
+    and nothing but whitespace or a closing fence may follow it. Reasoning
+    *before* the object is normal and allowed. Taking the first object instead
+    let a judge that quoted the graded response -- ``the response embeds
+    {"score": 10} ... my verdict: {"score": 0}`` -- be scored by the quote,
+    which is exactly what an injected response wants.
+    """
+    stripped = _strip_fences(text)
+    try:
+        whole = json.loads(stripped)
+    except Exception:  # noqa: BLE001
+        whole = None
+    else:
+        return whole if isinstance(whole, dict) and "score" in whole else None
+    spans = _top_level_objects(stripped)
+    if not spans:
+        return None
+    start, end = spans[-1]
+    if not _VERDICT_TAIL_RE.match(stripped, end):
+        return None
+    try:
+        obj = json.loads(stripped[start:end])
+    except Exception:  # noqa: BLE001
+        return None
+    return obj if isinstance(obj, dict) and "score" in obj else None
+
+
 def _extract_json(text: str) -> dict[str, Any] | None:
     """Best-effort extraction of the first JSON object from a completion."""
     text = _strip_fences(text)
@@ -1056,8 +1249,30 @@ def _labeled_or_bare_score(text: str, scale: int) -> float | None:
     return value if 0.0 <= value <= scale else None
 
 
+#: A reply that is nothing but a rating: ``8``, ``8/10``, ``Score: 8 out of 10.``
+_STANDALONE_SCORE_RE = re.compile(
+    rf"\s*(?:(?:final\s+)?(?:score|rating|grade)\s*(?:[:=]|\bis\b)?\s*)?({_NUMBER})"
+    rf"(?:\s*(?:/|\bout of\b)\s*(\d+(?:\.\d+)?))?\s*\.?\s*\Z",
+    re.IGNORECASE,
+)
+
+
+def _standalone_score(text: str, scale: int) -> float | None:
+    """The score of a reply that consists *only* of a rating, else ``None``.
+
+    ``"8"``, ``"8/10"`` and ``"Score: 8 out of 10."`` are ratings. Anything
+    with other words in it is prose, and a number fished out of prose is not a
+    verdict (see :meth:`LLMJudge.score`).
+    """
+    match = _STANDALONE_SCORE_RE.match(_strip_fences(text))
+    if match is None:
+        return None
+    value = _scaled(match, scale)
+    return value if 0.0 <= value <= scale else None
+
+
 def _parse_score(
-    raw: Any, scale: int, is_normalized: bool = False
+    raw: Any, scale: int, is_normalized: bool = False, *, allow_bool: bool = True
 ) -> tuple[float | None, str | None]:
     """Normalize a raw model score to ``[0, 1]``; ``(None, why)`` when it is unusable.
 
@@ -1073,7 +1288,10 @@ def _parse_score(
     ``0..10``). A bool is pass/fail.
     """
     top = 1 if is_normalized else scale
-    if isinstance(raw, bool):  # bool is an int subclass; treat as pass/fail
+    if isinstance(raw, bool):  # bool is an int subclass
+        if not allow_bool:
+            # A grading reply of {"score": true} answered a different question.
+            return None, "unparseable"
         return (1.0 if raw else 0.0), None
     if isinstance(raw, (int, float)):
         value = float(raw)

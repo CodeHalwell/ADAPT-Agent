@@ -517,13 +517,14 @@ adapt evaluate "myapp.agents:build()" --data evals/golden.jsonl \
 | `1` | could not run: bad arguments, the target / dataset / judge failed to load, an empty dataset |
 | `2` | usage error (argparse) |
 | `3` | `--fail-under` missed |
-| `4` | rows errored with `--fail-on-error` — **and always** when every row errored |
+| `4` | rows errored with `--fail-on-error` — **and always** when every row errored, or a metric raised on every row (nothing was measured) |
 | `5` | rows dropped as transient with `--fail-on-incomplete` — **and always** when every row was |
 | `6` | regressed against `--baseline` |
 
 When several gates fail the most severe wins (4, then 5, 3, 6) and every failure
 is printed. **Without any gate flag, an eval that scores 0% still exits 0** unless
-every row errored: add `--fail-under`. Give dataset rows an `id` so rows match
+every row errored: add `--fail-under`. `adapt-agent optimize` and `train` use `7`
+for `--fail-if-not-improved`. Give dataset rows an `id` so rows match
 across runs by identity, not position. `--json` prints the summary, completeness,
 rows, a `gates` block and the baseline comparison.
 
@@ -554,7 +555,7 @@ Target is `module:attribute` (`()` calls a factory). `--metric` repeats (any
 built-in, including the trajectory metrics); `--extract-output` enables framework
 unwrapping; `--judge PROVIDER` adds a `judge` metric and `--metric judge` grades
 every row; `--primary` picks the headline. Every run prints completeness
-(`rows: 3 total, 3 scored (2 errored, scored 0), 0 dropped as transient, ...`).
+(`rows: 3 total, 3 scored (of which 2 errored and count as 0), 0 dropped as transient, ...`).
 The same flags work on `adapt-agent optimize`. **A target is imported and a
 trailing `()` is called, so a target or training config is code**: run only ones
 you would run as a script. The CLI's `--json` and exit codes are in "Gating CI".

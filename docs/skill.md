@@ -40,7 +40,8 @@ adapt-agent/
 The skill teaches the library as it is now, including the parts that are easy to
 get wrong from memory: tool calls are governed at each framework's native seam
 rather than by wrapping the agent, an optimizer's `improved` is a significance
-verdict, and `adapt evaluate` can fail a CI job with distinct exit codes. Because
+verdict, `adapt evaluate` can fail a CI job with distinct exit codes, and
+`adapt optimize` keeps its winner only when given `--save-config`. Because
 it ships in the wheel, re-run `adapt install skill --force` after upgrading so the
 copy an agent reads matches the library you run.
 

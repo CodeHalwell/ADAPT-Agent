@@ -87,6 +87,51 @@ def _with_interruptions(result: Any) -> Any:
     return result
 
 
+def _is_run_result(value: Any) -> bool:
+    """Whether ``value`` is an SDK ``RunResult`` / ``RunResultStreaming``, duck-typed."""
+    return (
+        not isinstance(value, Mapping)
+        and hasattr(value, "final_output")
+        and isinstance(getattr(value, "new_items", None), list)
+    )
+
+
+def _produced(result: Any) -> Any:
+    """The part of a run result that the run itself generated.
+
+    Anything that is not recognisably a ``RunResult`` is returned whole, so an
+    unknown shape is screened in full rather than partly.
+    """
+    if isinstance(result, GovernedEnvelope):
+        view = dict(result)
+        view["result"] = _produced(result.get("result"))
+        # Pending approvals are run items too: screen what they carry, not the
+        # agent attached to them.
+        if isinstance(view.get("interruptions"), list):
+            view["interruptions"] = [_item_payload(item) for item in view["interruptions"]]
+        return view
+    if not _is_run_result(result):
+        return result
+    return {
+        "final_output": result.final_output,
+        "new_items": [_item_payload(item) for item in result.new_items],
+    }
+
+
+def _item_payload(item: Any) -> Any:
+    """One run item, without the agent that produced it.
+
+    A run item pairs the model-side ``raw_item`` with its ``agent`` (and, for a
+    tool output, the tool's Python return value as ``output``). An item without
+    a ``raw_item`` is not one we recognise and is screened whole.
+    """
+    raw = getattr(item, "raw_item", None)
+    if raw is None:
+        return item
+    output = getattr(item, "output", None)
+    return raw if output is None else {"raw_item": raw, "output": output}
+
+
 async def _awith_interruptions(awaitable: Any) -> Any:
     return _with_interruptions(await awaitable)
 
@@ -172,6 +217,19 @@ class OpenAIAgentsAdapter(GovernedAdapter):
             if _is_run_state(inner) or _is_input_items(inner):
                 return inner
         return _extract_prompt(payload)
+
+    def _output_view(self, result: Any, input_data: Any = None) -> Any:
+        """Screen what the run produced: the final output and the items it generated.
+
+        A ``RunResult`` also carries the run's ``input``, the caller's
+        ``context`` and -- on every generated item -- the agent that produced
+        it, instructions included. Screened whole, an output rule fired on the
+        application's own system prompt and run context, and an answer was
+        blocked for what the configuration said. Each generated item is
+        screened by its ``raw_item`` (the model's message, tool call or tool
+        output), so everything new in the run is still covered.
+        """
+        return _produced(result)
 
     def _call_runner(self, runner: Runner, payload: Any, **run_kwargs: Any) -> Any:
         raw = super()._call_runner(runner, payload, **run_kwargs)

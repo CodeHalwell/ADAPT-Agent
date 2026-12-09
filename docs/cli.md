@@ -11,6 +11,19 @@ adapt                  # no command prints help
 uv run adapt install skill
 ```
 
+| Command | What it does |
+|---------|--------------|
+| [`evaluate`](#adapt-agent-evaluate) | Score an agent against a golden dataset; gate CI on the result. |
+| [`optimize`](#adapt-agent-optimize) | Search for a better configuration of an agent; save the winner. |
+| [`train`](#adapt-agent-train) | `optimize`, described by a YAML/JSON file instead of flags. `--check` validates the file without running. |
+| [`validate`](#adapt-agent-validate) | Check a guardrail config (JSON) -- or a training config, as `train --check` does. |
+| [`monitor`](#adapt-agent-monitor) | Print a one-shot summary of the controls a guardrail config loads. It does not stay running. |
+| [`install skill`](#adapt-install-skill) / [`skills`](#adapt-skills) | Install or list the bundled agent skill. |
+| [`info`](#adapt-agent-info) | Version and feature summary. |
+
+A mistyped flag is reported against the command you typed, with that
+command's usage line.
+
 ---
 
 ## `adapt install skill`
@@ -50,26 +63,31 @@ adapt-agent info
 ```
 
 ```text
-ADAPT-Agent v0.6.0
-Adversarial Defense & Policy Training for LLM Agents
-...
+ADAPT-Agent v0.7.0
+Evaluate and optimise LLM agents against golden datasets, with built-in guardrails.
+
 Features:
-  - Trust management and policy enforcement
-  - Security firewall and taint tracking
-  - Adversarial defense (prompt injection / jailbreak detection)
-  - Adapters: LangGraph, Microsoft Agent Framework, Google ADK,
-    Pydantic AI, CrewAI, OpenAI Agents SDK, Claude Agent SDK
-  - Performance optimization, evaluation and observability
-  - Golden-dataset evals: text/number checks and LLM-as-judge
-  - A bundled agent skill so coding agents can drive all of the above
-...
+  - Evals against a golden dataset: text/number/JSON checks, tool-call
+    trajectories, multi-turn conversations and LLM-as-judge
+  - Optimization of prompts, few-shot examples, models, hyperparameters,
+    routing and tools, accepted only on a paired significance test
+  ...
 ```
 
 ---
 
 ## `adapt-agent validate`
 
-Validates a JSON configuration file. Checks that policy-rule conditions parse,
+Validates a **guardrail** configuration file (JSON; the
+[schema](#configuration-file-schema) is at the end of this page). This is not
+about validation *data* for an optimization run -- that is `--val-data`.
+
+Given a **training config** instead -- a `.yaml` / `.yml` file, or JSON with a
+`target` or `dataset` section -- it checks that the way
+[`train --check`](#adapt-agent-train) does and says which kind it found, rather
+than failing on "Invalid JSON".
+
+For a guardrail config it checks that policy-rule conditions parse,
 regex patterns compile, and action/severity values are valid. The
 `require_approval` action is accepted on **tool-scoped** rules only -- rules
 whose condition references `tool` -- because only a tool call can be paused for
@@ -92,9 +110,12 @@ Configuration is valid. (2 policy rule(s))
 
 ## `adapt-agent monitor`
 
-Initializes the observability/security stack for an agent and prints a readiness
-snapshot. A config file is optional; when provided it is validated first (an
-invalid config aborts with exit code `1`).
+Prints a one-shot readiness snapshot: it validates a guardrail config (if
+given) and reports how many controls it would load for the named agent. **It
+does not monitor anything** -- the command exits immediately and nothing keeps
+running. To observe a live agent, use [`AgentObserver`](observability.md) in
+your application. A config file is optional; when provided it is validated
+first (an invalid config aborts with exit code `1`).
 
 ```bash
 adapt-agent monitor --agent-id agent-007
@@ -108,7 +129,7 @@ JSON output shape:
 {
   "status": "ready",
   "agent_id": "agent-007",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "controls": {
     "policy_rules": 2,
     "firewall_blocked_patterns": 1,
@@ -149,7 +170,9 @@ Dataset files are dispatched by extension: `.json`, `.jsonl`, `.csv`. Metrics
 `levenshtein_ratio`, `checks`, and the trajectory metrics `tool_called`,
 `tool_call_args_match`, `tool_sequence`, `no_forbidden_tools`,
 `tool_call_budget` (rows declare `expected_tools` etc. -- see
-[Running Evals](evals.md#trajectory-tool-call-evals)). Rows may also be
+[Running Evals](evals.md#trajectory-tool-call-evals)). `field_match` needs
+options and so cannot be named here; use it through a per-row check or a
+[training config](#adapt-agent-train). Rows may also be
 multi-turn conversations (`"turns": [...]`). Adding `--judge PROVIDER` appends
 an LLM-judge metric named `judge` (providers: `claude` or `anthropic`,
 `openai`, `azure_openai`, `gemini` or `google`, `mistral`, `cohere`, `groq`, `together`,
@@ -158,13 +181,14 @@ an LLM-judge metric named `judge` (providers: `claude` or `anthropic`,
 given). `--primary` selects the headline metric (defaults to the
 first). `--concurrency N` runs N rows at once (thread pool).
 
-Every run prints what the score covers -- rows total, scored, errored (scored
-0), dropped as transient, and with a metric error -- and any aggregate computed
+Every run prints what the score covers -- rows total, scored, how many of
+those errored (an errored row counts as 0), dropped as transient, and with a
+metric error -- and any aggregate computed
 over a subset of the rows is labelled `PARTIAL` next to the number:
 
 ```text
 Evaluated 'myapp.agents:agent' over 3 example(s):
-  rows: 3 total, 3 scored (2 errored, scored 0), 0 dropped as transient, 0 with a metric error
+  rows: 3 total, 3 scored (of which 2 errored and count as 0), 0 dropped as transient, 0 with a metric error
   primary metric: exact_match = 0.3333  (over 3/3 rows)
     - exact_match: 0.3333  (over 3/3 rows)
   errors: 2   avg latency: 0.0003s   p50: 0.0002s   p95: 0.0009s
@@ -194,10 +218,10 @@ Exit codes:
 | Exit | Meaning |
 |------|---------|
 | `0` | Ran; every gate passed. |
-| `1` | Could not run: the target, dataset or judge failed to load, bad option values, an empty dataset. Printed as `ERROR: ...` (or `{"status": "error", ...}` with `--json`). |
+| `1` | Could not run: the target, dataset or judge failed to load, bad option values, an empty dataset -- or a judge that cannot grade at all (its SDK is not installed, its key is missing or rejected). Printed as `ERROR: ...` (or `{"status": "error", ...}` with `--json`). |
 | `2` | Command-line usage error (argparse). |
 | `3` | `--fail-under` missed. |
-| `4` | Rows errored with `--fail-on-error` -- **always** when every row errored. |
+| `4` | Rows errored with `--fail-on-error` -- **always** when every row errored, or when a metric failed on every row (its `0.0` is then an error default, not a score: typically a check the rows do not declare data for). |
 | `5` | Rows dropped as transient with `--fail-on-incomplete` -- **always** when every row was. |
 | `6` | Regressed against `--baseline` with `--fail-on-regression`. |
 
@@ -226,8 +250,14 @@ Give dataset rows an `id` so rows are matched by identity, not position.
 ## `adapt-agent optimize`
 
 Optimizes an agent against a golden dataset — tuning prompts, few-shot examples,
-models, hyperparameters, routing, and tools — then applies the best
-configuration to the live agent and reports the improvement.
+models, hyperparameters, routing, and tools — and reports the improvement.
+
+**Pass `--save-config`.** The best configuration is applied to the agent
+object inside the command's own process, which then exits: without
+`--save-config` the result is printed (with a `NOT SAVED` reminder) and is
+otherwise gone. Paths given to `--save-config` and `--output` are checked
+before the run starts, so a long or paid run cannot finish and then fail to
+write its result.
 
 ```bash
 # Single agent, default "do everything" pipeline:
@@ -243,7 +273,11 @@ adapt-agent optimize myapp.app:orchestrate \
     --save-config best_config.json
 ```
 
-Shares all of `evaluate`'s options, plus:
+Takes `evaluate`'s target, dataset, metric and judge options (`target`,
+`--data`, `--metric`, `--judge`, `--judge-model`, `--primary`,
+`--extract-output`, `--component`, `--runner`, `--concurrency`, `--json`) --
+but **not** its CI-gating flags (`--fail-under`, `--baseline`, `--junit`, …),
+which belong to `evaluate`. Plus:
 
 | Option | Description |
 |--------|-------------|
@@ -257,8 +291,16 @@ Shares all of `evaluate`'s options, plus:
 | `--runner module:attr` | Explicit runner callable driving the whole system. |
 | `--val-data FILE` | Held-out dataset; its score is reported as `validation`, and the tuned config is applied only if it shows a **gain** over the untuned agent on it (significant under the paired test, or a positive point estimate on a set too small for any outcome to be significant). Otherwise the agent is left unchanged and `validation_rejected` is set. |
 | `--save-config FILE` | Write the winning configuration where `load_tuned_config` reads it back: `.json` as flat `{"component.knob": value}`, `.yaml`/`.yml` nested by component via `OptimizationResult.to_config`. Values that cannot round-trip -- live tool lists, callables, SDK objects -- are **not** written (a stand-in string would break the agent when re-applied); they are named under `_provenance.unexportable` (JSON) or a comment header (YAML) and on the console. |
+| `--output PATH` | Write the full result as JSON: everything `--json` prints, to a file, alongside the human-readable output. |
+| `--fail-if-not-improved` | Exit `7` unless the run found an improvement that passed its significance check. |
 | `--concurrency N` | Rows evaluated at once per trial. |
 | `--verbose` | Log each trial. |
+
+Exit codes: `0` ran (whether or not anything improved); `1` could not run --
+including a target with **nothing to tune** (no tunable parameter was found or
+declared), a judge that cannot grade, or an unwritable `--save-config` /
+`--output` path; `2` usage error; `7` no confirmed improvement with
+`--fail-if-not-improved`.
 
 A candidate replaces the incumbent only on a paired statistical test over the
 per-row deltas, and every run prints the verdict next to the numbers:
@@ -278,7 +320,9 @@ significant: the line reads `significant: no (...)` with the reason, and
 `improved` is `False` even when `best` is higher. See
 [Optimization & Evaluation](optimization.md#what-improved-means).
 
-`--json` emits `OptimizationResult.to_dict()`: `improved`, `baseline_score`,
+`--json` (and `--output`) emit `OptimizationResult.to_dict()` plus
+`recommendations`, `saved_config` when `--save-config` was given, and a
+`gates` block (`passed`, `exit_code`, `failures`). The result fields: `improved`, `baseline_score`,
 `best_score`, `improvement`, `validation_score`, `validation_complete`,
 `validation_baseline_score`, `validation_rejected`, `n_evals`,
 `duration_seconds`, `best_config`, `recommendations`, and the significance
@@ -301,16 +345,44 @@ fields `significant`, `delta`, `p_value`, `ci_low`, `ci_high`, `n_rows`,
 
 ## `adapt-agent train`
 
-Runs a full optimization pass from a YAML/JSON training config (see
-`examples/train.example.yaml` and `adapt_agent.optimization.config`).
+`optimize`, described by a file. Where `optimize` takes the target, dataset,
+metrics and optimizer as flags, `train` reads them from one YAML/JSON training
+config -- which can also declare knobs no flag can (explicit `parameters:`, a
+judge's rubric). Nothing is "trained" in the machine-learning sense: no model
+weights change. See `adapt_agent.optimization.config` for the schema.
 
 ```bash
-adapt-agent train train.yaml
+adapt-agent train train.yaml --check                    # validate only: imports and runs nothing
 adapt-agent train train.yaml --save-config tuned.yaml   # or .json
 adapt-agent train train.yaml --json
+adapt-agent train train.yaml --output result.json --fail-if-not-improved
 ```
 
-`--save-config` writes exactly as `optimize --save-config` does. The config's
+`examples/train.example.yaml` is a complete config that runs offline:
+`cd examples && adapt train train.example.yaml`.
+
+`--check` parses the config, applies every validation the run would (unknown
+keys, option types and ranges, the judge section), confirms the dataset files
+exist, and prints what the run would do -- without importing the target or
+calling a model. It exits `1` listing the problems otherwise. Run it before a
+paid run; `adapt validate train.yaml` does the same.
+
+```text
+Training config is valid. Nothing was imported or run.
+  entrypoint : train_example_app:run
+  components : router
+  dataset    : train_example_golden.jsonl
+  metrics    : exact_match
+  optimizer  : grid (max_evals=20)
+  parameters : router.instruction, router.min_hits
+```
+
+An unknown key anywhere in the config is an error, so a typo such as
+`max_eval:` cannot silently fall back to the default budget.
+
+`--save-config`, `--output` and `--fail-if-not-improved` behave exactly as
+they do for [`optimize`](#adapt-agent-optimize), including the up-front path
+check and the exit codes. The config's
 `judge:` section accepts only `provider`, `model`, `adversarial`, `scale`,
 `pass_threshold`, `score_is_normalized`, `criteria`, `metric_name`, `rubric`,
 `max_failures`, `on_error`, `temperature`, `max_tokens` and `system`; anything
@@ -332,6 +404,9 @@ prints the same `significant:` line as `optimize`.
 ---
 
 ## Configuration file schema
+
+This is the **guardrail** config read by `validate` and `monitor` (a training
+config is described under [`train`](#adapt-agent-train)).
 
 The config root must be a JSON **object**. All top-level keys are optional.
 

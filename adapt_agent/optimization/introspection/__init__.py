@@ -27,10 +27,13 @@ use them so behaviour (and read-only fallback) stays consistent.
 from __future__ import annotations
 
 import importlib
+import logging
 from collections.abc import Callable
 from typing import Any, Optional
 
 from adapt_agent.optimization.parameters import Parameter, ParameterKind
+
+logger = logging.getLogger(__name__)
 
 #: An introspector maps a framework object to a list of bound parameters.
 Introspector = Callable[[Any], list[Parameter]]
@@ -113,16 +116,44 @@ def introspect(obj: Any, *, component: str | None = None) -> list[Parameter]:
     """
     _ensure_loaded()
     params: list[Parameter] = []
-    for _, predicate, introspector in _REGISTRY:
+    label = component or type(obj).__name__
+    matched: list[str] = []
+    for name, predicate, introspector in _REGISTRY:
         try:
             if not predicate(obj):
                 continue
-            found = introspector(obj)
         except Exception:
+            continue
+        matched.append(name)
+        try:
+            found = introspector(obj)
+        except Exception as exc:  # noqa: BLE001 - one bad introspector must not sink a run
+            # Not fatal, but never silent: a framework release that moves an
+            # attribute would otherwise leave the optimizer with nothing to
+            # tune and no hint why.
+            logger.warning(
+                "introspecting %s (%s) with the %r introspector failed: %s: %s; "
+                "no parameters were discovered by it. Declare the knobs explicitly "
+                "if this persists.",
+                label,
+                type(obj).__name__,
+                name,
+                type(exc).__name__,
+                exc,
+            )
             continue
         if found:
             params = found
             break
+    if matched and not params:
+        logger.warning(
+            "%s (%s) was recognised as %s but exposed no tunable parameters; "
+            "the optimizer has nothing to tune on it unless you declare parameters "
+            "explicitly.",
+            label,
+            type(obj).__name__,
+            "/".join(matched),
+        )
     if component:
         for p in params:
             if not p.name.startswith(f"{component}."):

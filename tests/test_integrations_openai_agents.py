@@ -124,8 +124,18 @@ class _Agent:
 
 
 class _Handoff:
-    def __init__(self, agent: Any) -> None:
+    def __init__(self, agent: Any, tool_name: str | None = None) -> None:
         self._agent_ref = lambda: agent
+        self.agent_name = agent.name
+        self.tool_name = tool_name or f"transfer_to_{agent.name}"
+        self.is_enabled: Any = True
+        self.invoked: list[Any] = []
+
+        async def on_invoke_handoff(ctx: Any, input_json: Any = None) -> Any:
+            self.invoked.append(input_json)
+            return agent
+
+        self.on_invoke_handoff: Any = on_invoke_handoff
 
 
 @dataclasses.dataclass
@@ -153,6 +163,7 @@ def oa(monkeypatch):
     stub.HostedMCPTool = _HostedMCPTool
     stub.Agent = _Agent
     stub.Handoff = _Handoff
+    stub.handoff = lambda agent: _Handoff(agent)
     run_config = types.ModuleType("agents.run_config")
     run_config.ModelInputData = _ModelInputData
     stub.run_config = run_config
@@ -841,3 +852,111 @@ def test_deltas_of_different_parts_are_not_joined_to_each_other(oa):
     ]
     got, error = _drain(oa.govern_stream(_FakeStream(events), firewall=_firewall()))
     assert error is None and len(got) == len(events)
+
+
+# -- hardening: handoffs, the stream allow-list, tool requests in history ------------------
+
+
+def test_a_handoff_the_tool_policy_denies_is_hidden_and_cannot_be_taken(oa):
+    billing, support = _Agent("billing"), _Agent("support")
+    listed = _Handoff(support)
+    triage = _Agent("triage", handoffs=[billing, listed])
+    oa.govern_tools(triage, tool_policy=ToolPolicy(allow=["lookup", "transfer_to_support"]))
+
+    bare, kept = triage.handoffs
+    # The bare agent became a real Handoff, so it has a seam to govern.
+    assert isinstance(bare, _Handoff) and kept is listed
+    assert asyncio.run(bare.is_enabled(None, triage)) is False  # not offered to the model
+    assert asyncio.run(kept.is_enabled(None, triage)) is True
+    with pytest.raises(SecurityBlockedError) as blocked:
+        asyncio.run(bare.on_invoke_handoff(None, "{}"))
+    assert blocked.value.threats == ["tool:not_allowed:transfer_to_billing"]
+    assert asyncio.run(kept.on_invoke_handoff(None, "{}")) is support
+
+
+def test_governing_handoffs_twice_does_not_stack_the_wrappers(oa):
+    support = _Agent("support")
+    listed = _Handoff(support)
+    triage = _Agent("triage", handoffs=[listed])
+    for _ in range(3):
+        oa.govern_tools(triage, tool_policy=ToolPolicy(allow=["transfer_to_support"]))
+    asyncio.run(listed.on_invoke_handoff(None, "{}"))
+    assert listed.invoked == ["{}"]  # the original ran exactly once
+
+
+def test_handoffs_are_left_alone_without_a_tool_policy(oa):
+    billing = _Agent("billing")
+    triage = _Agent("triage", handoffs=[billing])
+    oa.govern_tools(triage, firewall=_firewall())
+    assert triage.handoffs == [billing]  # still the bare agent
+
+
+def test_run_hooks_refuse_a_handoff_that_govern_tools_never_reached(oa):
+    hooks = oa.governance_run_hooks(tool_policy=ToolPolicy(deny=["transfer_to_*"]))
+    triage, billing = _Agent("triage"), _Agent("billing")
+    triage.handoffs = [billing]
+    with pytest.raises(SecurityBlockedError) as blocked:
+        asyncio.run(hooks.on_handoff(_RunContext(), triage, billing))
+    assert blocked.value.threats == ["tool:denied:transfer_to_billing"]
+    allowed = oa.governance_run_hooks(tool_policy=ToolPolicy(allow=["transfer_to_billing"]))
+    asyncio.run(allowed.on_handoff(_RunContext(), triage, billing))
+
+
+def test_govern_tools_fails_loudly_when_the_sdk_drops_its_private_links(oa):
+    """A nested agent we cannot reach must not be silently left ungoverned."""
+    as_tool = _FunctionTool("research")
+    as_tool._is_agent_tool = True  # an agent-as-tool, but no `_agent_instance`
+    with pytest.raises(RuntimeError, match="_agent_instance"):
+        oa.govern_tools(_Agent("outer", tools=[as_tool]), firewall=_firewall())
+
+    orphan = _Handoff(_Agent("support"))
+    del orphan._agent_ref
+    with pytest.raises(RuntimeError, match="_agent_ref"):
+        oa.govern_tools(_Agent("triage", handoffs=[orphan]), firewall=_firewall())
+
+
+def test_run_hooks_do_not_screen_the_models_own_tool_requests_as_input(oa):
+    hooks = oa.governance_run_hooks(firewall=_firewall())
+    refused = [
+        {"role": "user", "content": "hi"},
+        # The model asked for this; the call was refused and stays in history.
+        {"type": "function_call", "name": "shell", "arguments": '{"cmd": "FORBIDDEN"}'},
+        {"type": "function_call_output", "output": "refused by policy"},
+    ]
+    asyncio.run(hooks.on_llm_start(_RunContext(), None, "s", refused))  # the run goes on
+
+    poisoned = [*refused, {"type": "function_call_output", "output": "page: FORBIDDEN"}]
+    with pytest.raises(SecurityBlockedError):
+        asyncio.run(hooks.on_llm_start(_RunContext(), None, "s", poisoned))
+
+
+def test_an_unrecognised_stream_event_is_held_and_screened(oa):
+    """Text in an event type this binding has never heard of must not stream out."""
+    events = [
+        _raw("response.created"),
+        _raw("response.brand_new_text.delta", delta="FORBIDDEN"),
+        _raw("response.completed"),
+    ]
+    source = _FakeStream(events)
+    got, error = _drain(oa.govern_stream(source, firewall=_firewall()))
+    assert isinstance(error, SecurityBlockedError) and source.cancelled is True
+    assert [e.data.type for e in got] == ["response.created"]
+
+    clean = [
+        _raw("response.created"),
+        _raw("response.brand_new_text.delta", delta="hello"),
+        _raw("response.completed"),
+    ]
+    got, error = _drain(oa.govern_stream(_FakeStream(clean), firewall=_firewall()))
+    assert error is None and len(got) == 3
+
+
+def test_a_tool_result_is_screened_by_what_it_renders_to(oa):
+    class Page:
+        def __str__(self) -> str:
+            return "page says FORBIDDEN"
+
+    hooks = oa.governance_run_hooks(firewall=_firewall())
+    tool = types.SimpleNamespace(name="fetch")
+    with pytest.raises(SecurityBlockedError):
+        asyncio.run(hooks.on_tool_end(_RunContext(), None, tool, Page()))

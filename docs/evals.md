@@ -96,6 +96,29 @@ Each old behaviour is still one option away.
 | `json_subset` | recursive subset, strict bool/int, fenced/embedded JSON parsed | flat equality per key (`json_subset(strict_types=False)` for loose types) |
 | any metric | a NaN / infinite score is an **error for that row** (`report.n_metric_errors`, `result.metric_errors`) | NaN was clamped to **1.0** |
 
+Two further rules apply to every reference metric (`exact_match`, `contains`,
+`token_f1`, `jaccard`, `numeric_close`, `json_subset`, `levenshtein_ratio`,
+`field_match`):
+
+* **A row with no `expected` is an error for that row**, not a score. An
+  unlabelled row used to score `0.0` (or `1.0` against an empty output), which
+  reads as a result rather than as a hole in the dataset. Grade reference-free
+  rows with a judge, or give them a per-row `check`. `field_match` still
+  accepts an explicit `null` field as a label ("this field must be empty").
+* **Patterns that come from the dataset are untrusted.** A row-supplied
+  `regex_match` pattern is refused if it is longer than 512 characters, nests
+  quantifiers, puts alternation or an optional body under a quantifier, uses a
+  backreference, or places overlapping open-ended quantifiers side by side
+  (`\d+\d+`, `.*.*`). The text it is matched against is capped at 20,000
+  characters; longer output is a metric error for that row. If the optional
+  [`regex`](https://pypi.org/project/regex/) package is installed the match
+  runs with a 2-second timeout instead of the cap. Patterns you write in code
+  (`regex_match(pattern=...)`) are trusted and unrestricted.
+
+`levenshtein_ratio` is exact up to about five million table cells per row;
+beyond that it uses a banded distance that can only over-estimate the edit
+distance, so a very long pair may score slightly lower, never higher.
+
 A metric that raises (or returns a non-finite value) on a row scores that row
 with its declared `on_error` fallback (`0.0` by default) and is recorded in
 `ExampleResult.metric_errors`; it is never silently a pass.
@@ -187,9 +210,44 @@ and scored with the judge's `on_error` fallback (`0.0` by default) -- never as a
 pass. A transient provider error (429, 5xx) that outlives its retries drops the
 row as transient instead (see [What counts as transient](#what-counts-as-transient)),
 and an authentication or configuration error raises immediately rather than
-scoring every row. In tests,
+scoring every row. `evaluate_agent` also builds the judge's SDK client before
+the first row runs (`judge.check_ready()`), so a missing provider SDK stops the
+run before the agent has answered anything. In tests,
 pass a deterministic stub callable -- see
 [`examples/08_agent_evals.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/08_agent_evals.py).
+
+**How a verdict is read.** The verdict is the *last* JSON object in the reply
+that has a `score`, and only whitespace or a closing code fence may follow it.
+A reply that is nothing but a rating (`8`, `8/10`, `Score: 8 out of 10.`) is
+also accepted. Anything else -- a number inside a sentence, JSON followed by
+more prose, `{"score": true}` -- is unparseable and scored `on_error`; numbers
+are never scraped out of prose. `passed` is always `score >= pass_threshold`;
+if the model's own `pass` disagrees it is kept as `metadata["model_pass"]`.
+Each verdict carries the tokens that call used in `verdict.usage`.
+
+**Timeouts and retries.** Every provider takes `timeout=` (seconds per
+request), and `RetryPolicy(deadline=...)` caps the total time one judge call
+may spend across its retries:
+
+```python
+from adapt_agent.optimization.judges import ClaudeJudge
+from adapt_agent.optimization.retry import RetryPolicy
+
+judge = ClaudeJudge(timeout=60, retry=RetryPolicy(attempts=3, deadline=180))
+```
+
+In a training config these are `judge.timeout` and `judge.retry_deadline`.
+The Bedrock and Cohere providers switch their SDK's own retries off
+(`sdk_max_retries=0`) so attempts are not multiplied; raise it if you prefer
+the SDK to retry.
+
+**Provider defaults worth knowing.** Gemini is called with its own default
+temperature (thinking models are tuned for it) and a 32,768-token output
+limit, because thinking tokens count against the limit; pass `temperature=` or
+`max_tokens=` to override. A response that stops for any reason other than a
+normal finish -- token limit, content filter, guardrail, malformed output --
+raises a typed error on every provider and is never graded as an answer, and
+neither is a blank completion.
 
 ## Framework notes
 
@@ -304,6 +362,12 @@ It is structural (duck-typed, no SDK imports), recursive, and conservative:
 strings pass through, `None` becomes `""`, and **unrecognised values are
 returned unchanged** -- so structured outputs still reach `json_subset` or your
 custom metrics intact.
+
+In a message list, **only the assistant's final turn is the answer**. User
+prompts, system prompts and tool results are skipped; if the last assistant
+turn is empty (the run stopped on a tool call) or the run ended in an error
+result (Claude Agent SDK `error_max_turns`, `is_error`), the output is `""`.
+Text from an earlier turn is never promoted to the answer.
 
 ```python
 from adapt_agent.evaluation import extract_output_text, register_extractor
@@ -655,6 +719,16 @@ diff.metrics            # {"exact_match": {"baseline": 0.92, "current": 0.88, "d
 diff.regressed_rows     # [{"key": "id:w7", "metric": "exact_match", "baseline": 1.0, "current": 0.0}]
 diff.has_regression, diff.warnings
 ```
+
+`tolerance` is how far a metric's aggregate may drop; `row_tolerance`
+(defaults to `tolerance`) is the same for a single row. The default `0.0` suits
+deterministic metrics. A judged metric moves between identical runs, so
+measure that spread and pass it, or every run will "regress". Differences
+below `1e-9` are float noise and never count. Baseline rows that are absent
+from the current run are listed in `diff.missing_rows` and warned about, and
+`compare_runs(..., fail_on_missing=True)` makes them a regression: deleting
+the rows an agent fails is the cheapest way to raise its score. Ids that
+repeat within a run are reported in `diff.duplicate_rows`.
 
 * The JSON document holds `summary` (the report's `to_dict()` plus
   completeness, latency percentiles, usage) and one record per stored row:

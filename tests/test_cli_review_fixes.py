@@ -1,0 +1,375 @@
+"""CLI behaviour fixed after the 0.6.0 review: results that could be lost or misread.
+
+Each test pins one way the optimisation commands used to hand back a
+confident-looking non-result: a run that could not be saved failing only after
+it finished, a tuned config printed and then gone, a config that could not be
+checked without running it, and a flag error that showed the wrong usage.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+
+import pytest
+
+from adapt_agent import cli
+from adapt_agent.cli import main
+
+_AGENT = """
+import pathlib
+
+STATE = {"prompt": "Answer the question."}
+CALLS = pathlib.Path(__file__).with_suffix(".calls")
+
+
+def run(q):
+    with CALLS.open("a") as handle:
+        handle.write("x")
+    return "a" + q[1:] if "ONLY" in STATE["prompt"] else "wrong"
+
+
+def flat(q):
+    return "wrong"
+
+
+def build():
+    from adapt_agent.optimization import OptimizableAgent, Parameter, ParameterKind
+
+    STATE["prompt"] = "Answer the question."
+    p = Parameter(
+        "agent.prompt",
+        ParameterKind.PROMPT,
+        value=STATE["prompt"],
+        candidates=["Answer the question.", "Answer with ONLY the answer."],
+        getter=lambda: STATE["prompt"],
+        setter=lambda v: STATE.__setitem__("prompt", v),
+        component="agent",
+    )
+    return OptimizableAgent.from_callable(run, parameters=[p], name="agent")
+
+
+def build_flat():
+    from adapt_agent.optimization import OptimizableAgent, Parameter, ParameterKind
+
+    state = {"prompt": "a"}
+    p = Parameter(
+        "agent.prompt",
+        ParameterKind.PROMPT,
+        value="a",
+        candidates=["a", "b"],
+        getter=lambda: state["prompt"],
+        setter=lambda v: state.__setitem__("prompt", v),
+        component="agent",
+    )
+    return OptimizableAgent.from_callable(flat, parameters=[p], name="flat")
+"""
+
+
+@pytest.fixture()
+def env(tmp_path, monkeypatch):
+    module = f"_cli_fix_{tmp_path.name.replace('-', '_')}"
+    (tmp_path / f"{module}.py").write_text(_AGENT, encoding="utf-8")
+    data = tmp_path / "data.jsonl"
+    rows = [{"input": f"q{i}", "expected": f"a{i}"} for i in range(12)]
+    data.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    yield module, str(data), tmp_path
+    sys.modules.pop(module, None)
+
+
+def _optimize(module: str, data: str, *extra: str, factory: str = "build") -> list[str]:
+    return [
+        "optimize",
+        f"{module}:{factory}()",
+        "--data",
+        data,
+        "--metric",
+        "exact_match",
+        "--optimizer",
+        "grid",
+        *extra,
+    ]
+
+
+def _calls(tmp_path, module: str) -> int:
+    path = tmp_path / f"{module}.calls"
+    return len(path.read_text()) if path.exists() else 0
+
+
+# -- positioning -----------------------------------------------------------------
+
+
+def test_help_and_info_lead_with_evaluation_and_optimisation(capsys):
+    with pytest.raises(SystemExit):
+        main(["--help"])
+    assert "evaluate and optimise LLM agents" in capsys.readouterr().out
+    assert main(["info"]) == 0
+    out = capsys.readouterr().out
+    features = out.split("Features:")[1]
+    assert features.index("Evals") < features.index("Guardrails")
+    assert "Adversarial Defense & Policy Training" in out  # still said, as a footnote
+
+
+def test_monitor_help_does_not_claim_to_monitor(capsys):
+    with pytest.raises(SystemExit):
+        main(["--help"])
+    assert "does not stay running" in " ".join(capsys.readouterr().out.split())
+
+
+# -- a run that cannot be saved fails before it starts ---------------------------
+
+
+def test_save_config_with_an_unsupported_extension_fails_before_running(env, capsys):
+    module, data, tmp_path = env
+    code = main(_optimize(module, data, "--save-config", "tuned.toml"))
+    assert code == cli.EXIT_COULD_NOT_RUN
+    assert "unsupported extension" in capsys.readouterr().out
+    assert _calls(tmp_path, module) == 0, "the agent ran before the path was checked"
+    assert not (tmp_path / "tuned.toml").exists()
+
+
+def test_save_config_to_a_directory_fails_before_running(env, capsys):
+    module, data, tmp_path = env
+    (tmp_path / "out.json").mkdir()
+    assert main(_optimize(module, data, "--save-config", "out.json")) == cli.EXIT_COULD_NOT_RUN
+    assert "is a directory" in capsys.readouterr().out
+    assert _calls(tmp_path, module) == 0
+
+
+def test_save_config_creates_a_missing_parent_directory(env, capsys):
+    module, data, tmp_path = env
+    target = tmp_path / "new" / "dir" / "tuned.json"
+    assert main(_optimize(module, data, "--save-config", str(target))) == 0
+    saved = json.loads(target.read_text())
+    assert saved["agent.prompt"] == "Answer with ONLY the answer."
+
+
+def test_json_provenance_says_whether_the_gain_was_confirmed(env, capsys):
+    module, data, tmp_path = env
+    assert main(_optimize(module, data, "--save-config", "tuned.json")) == 0
+    provenance = json.loads((tmp_path / "tuned.json").read_text())["_provenance"]
+    assert provenance["significant"] is True
+    assert provenance["improved"] is True
+    assert 0.0 <= provenance["p_value"] <= 0.05
+    assert provenance["n_rows"] >= 1
+    assert provenance["adapt_agent_version"] == cli.__version__
+
+
+def test_a_saved_json_config_still_loads(env, capsys):
+    from adapt_agent.optimization import load_tuned_config
+
+    module, data, tmp_path = env
+    assert main(_optimize(module, data, "--save-config", "tuned.json")) == 0
+    assert load_tuned_config(tmp_path / "tuned.json") == {
+        "agent.prompt": "Answer with ONLY the answer."
+    }
+
+
+def test_an_unsaved_result_says_it_was_not_saved(env, capsys):
+    module, data, _ = env
+    assert main(_optimize(module, data)) == 0
+    out = capsys.readouterr().out
+    assert "NOT SAVED" in out and "--save-config" in out
+    assert main(_optimize(module, data, "--save-config", "tuned.yaml")) == 0
+    assert "NOT SAVED" not in capsys.readouterr().out
+
+
+# -- --output and --fail-if-not-improved -----------------------------------------
+
+
+def test_optimize_output_writes_the_full_result(env, capsys):
+    module, data, tmp_path = env
+    assert main(_optimize(module, data, "--output", "result.json")) == 0
+    assert "full result written to: result.json" in capsys.readouterr().out
+    document = json.loads((tmp_path / "result.json").read_text())
+    assert document["improved"] is True
+    assert document["best_config"] == {"agent.prompt": "Answer with ONLY the answer."}
+    assert "significant" in document and "p_value" in document
+
+
+def test_output_into_an_unwritable_place_fails_before_running(env, capsys):
+    module, data, tmp_path = env
+    (tmp_path / "blocker").write_text("a file, not a directory")
+    code = main(_optimize(module, data, "--output", "blocker/result.json"))
+    assert code == cli.EXIT_COULD_NOT_RUN
+    assert _calls(tmp_path, module) == 0
+
+
+def test_fail_if_not_improved_exits_seven_only_without_an_improvement(env, capsys):
+    module, data, _ = env
+    assert main(_optimize(module, data, "--fail-if-not-improved")) == 0
+    capsys.readouterr()
+    code = main(_optimize(module, data, "--fail-if-not-improved", factory="build_flat"))
+    assert code == cli.EXIT_NOT_IMPROVED == 7
+    assert "GATE FAILED (exit 7)" in capsys.readouterr().out
+    # Without the flag the same run is not a failure.
+    assert main(_optimize(module, data, factory="build_flat")) == 0
+
+
+def test_fail_if_not_improved_in_json(env, capsys):
+    module, data, _ = env
+    code = main(_optimize(module, data, "--fail-if-not-improved", "--json", factory="build_flat"))
+    assert code == cli.EXIT_NOT_IMPROVED
+    gates = json.loads(capsys.readouterr().out)["gates"]
+    assert gates == {
+        "passed": False,
+        "exit_code": 7,
+        "failures": ["no confirmed improvement (--fail-if-not-improved)"],
+    }
+
+
+def test_optimize_rejects_a_zero_budget_before_running(env, capsys):
+    module, data, tmp_path = env
+    assert main(_optimize(module, data, "--max-evals", "0")) == cli.EXIT_COULD_NOT_RUN
+    assert "--max-evals must be at least 1" in capsys.readouterr().out
+    assert _calls(tmp_path, module) == 0
+
+
+# -- usage errors name the command that was typed --------------------------------
+
+
+def test_an_unknown_flag_shows_the_subcommands_usage(env, capsys):
+    module, data, _ = env
+    with pytest.raises(SystemExit) as excinfo:
+        main(_optimize(module, data, "--fail-under", "0.9"))
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert "optimize: error: unrecognized arguments: --fail-under 0.9" in err
+    assert "--save-config" in err  # optimize's own usage, not the command list
+
+
+def test_install_without_an_argument_names_the_choices(capsys):
+    with pytest.raises(SystemExit):
+        main(["install"])
+    err = capsys.readouterr().err
+    assert "{skill,skills}" in err
+    assert "required: what" not in err
+
+
+def test_help_states_the_defaults(capsys):
+    with pytest.raises(SystemExit):
+        main(["optimize", "--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "(default: 60)" in out and "(default: 0)" in out
+    assert "--fail-if-not-improved" in out and "--output" in out
+
+
+# -- train --check / validate on a training config ------------------------------
+
+_TRAIN = """
+target:
+  entrypoint: "{module}:run"
+dataset:
+  path: "{data}"
+metrics: [exact_match]
+optimizer:
+  type: grid
+  max_evals: 5
+"""
+
+
+def _write_config(tmp_path, module: str, data: str, name: str = "train.yaml") -> str:
+    path = tmp_path / name
+    path.write_text(_TRAIN.format(module=module, data=data), encoding="utf-8")
+    return str(path)
+
+
+def test_train_check_validates_without_importing_or_running(env, capsys):
+    module, data, tmp_path = env
+    config = _write_config(tmp_path, module, data)
+    assert main(["train", config, "--check"]) == 0
+    out = capsys.readouterr().out
+    assert "Training config is valid" in out
+    assert f"{module}:run" in out and "max_evals=5" in out
+    assert module not in sys.modules, "--check must not import the target"
+    assert _calls(tmp_path, module) == 0
+
+
+def test_train_check_reports_a_missing_dataset(env, capsys):
+    module, _, tmp_path = env
+    config = _write_config(tmp_path, module, "nowhere.jsonl")
+    assert main(["train", config, "--check"]) == 1
+    assert "dataset.path: no such file 'nowhere.jsonl'" in capsys.readouterr().out
+
+
+def test_train_check_reports_a_malformed_config(env, capsys):
+    _, _, tmp_path = env
+    path = tmp_path / "broken.yaml"
+    path.write_text("dataset:\n  path: x.jsonl\n", encoding="utf-8")  # no target
+    assert main(["train", str(path), "--check", "--json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["valid"] is False and payload["kind"] == "training"
+    assert payload["errors"]
+
+
+def test_train_check_json_summary(env, capsys):
+    module, data, tmp_path = env
+    config = _write_config(tmp_path, module, data)
+    assert main(["train", config, "--check", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["valid"] is True
+    assert payload["summary"]["optimizer"] == "grid"
+    assert payload["summary"]["max_evals"] == 5
+
+
+def test_validate_recognises_a_yaml_training_config(env, capsys):
+    module, data, tmp_path = env
+    config = _write_config(tmp_path, module, data)
+    assert main(["validate", config]) == 0
+    out = capsys.readouterr().out
+    assert "Training config is valid" in out
+    assert "Invalid JSON" not in out
+
+
+def test_validate_recognises_a_json_training_config(env, capsys):
+    module, data, tmp_path = env
+    path = tmp_path / "train.json"
+    path.write_text(
+        json.dumps({"target": {"entrypoint": f"{module}:run"}, "dataset": {"path": data}}),
+        encoding="utf-8",
+    )
+    assert main(["validate", str(path), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["kind"] == "training"
+
+
+def test_validate_still_treats_a_guardrail_config_as_one(tmp_path, capsys):
+    path = tmp_path / "guard.json"
+    path.write_text(json.dumps({"firewall": {"blocked_patterns": ["("]}}), encoding="utf-8")
+    assert main(["validate", str(path)]) == 1
+    assert "not a valid regex" in capsys.readouterr().out
+
+
+def test_train_writes_output_and_honours_the_gate(env, capsys):
+    module, data, tmp_path = env
+    config = _write_config(tmp_path, module, data)
+    # A bare runner has nothing to tune, so the run either reports no
+    # improvement (exit 7 under the gate) or is refused outright (exit 1):
+    # never a quiet success.
+    code = main(["train", config, "--fail-if-not-improved", "--output", "train-result.json"])
+    assert code in (cli.EXIT_NOT_IMPROVED, cli.EXIT_COULD_NOT_RUN)
+
+
+# -- a metric that measured nothing ---------------------------------------------
+
+
+def test_a_metric_error_on_some_rows_only_is_not_a_failed_run(env, capsys):
+    module, _, tmp_path = env
+    data = tmp_path / "mixed.jsonl"
+    rows = [
+        {"input": "q0", "expected": "a0", "expected_tools": ["search"]},
+        {"input": "q1", "expected": "a1"},
+    ]
+    data.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    args = ["evaluate", f"{module}:flat", "--data", str(data), "--metric", "tool_called"]
+    assert main(args) == cli.EXIT_OK
+    assert "1 with a metric error" in capsys.readouterr().out
+    assert main([*args, "--fail-on-error"]) == cli.EXIT_ERRORS
+
+
+def test_row_summary_does_not_contradict_itself(env, capsys):
+    module, data, _ = env
+    assert main(["evaluate", f"{module}:flat", "--data", data, "--metric", "exact_match"]) == 0
+    out = capsys.readouterr().out
+    assert "12 scored (of which 0 errored and count as 0)" in out

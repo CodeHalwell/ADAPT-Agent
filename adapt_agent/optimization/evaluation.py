@@ -15,9 +15,11 @@ crashes an optimization loop.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import math
 import re
+import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -25,6 +27,7 @@ from dataclasses import dataclass, field
 from itertools import islice
 from typing import Any, cast
 
+from adapt_agent.exceptions import AdaptError, FatalEvaluationError
 from adapt_agent.optimization.dataset import Example, GoldenDataset
 from adapt_agent.optimization.extractors import extract_output_text, extract_usage
 from adapt_agent.optimization.metrics import Metric, MetricFn, coerce_metric
@@ -145,6 +148,66 @@ def is_infrastructure_error(exc: BaseException) -> bool:
         if _HTTP_STATUS_IN_TEXT.search(message):
             return True
     return False
+
+
+class RowTimeoutError(AdaptError):
+    """The agent did not answer one row within the harness's ``timeout``.
+
+    Counted against the agent (the row scores 0) and never retried or excused
+    as a provider fault: an agent that hangs is failing the row. Deliberately
+    not a :class:`TimeoutError` subclass, so no retry classifier mistakes the
+    harness's own deadline for a network timeout.
+    """
+
+
+_AUTH_TAGS = ("Authentication", "Permission", "InvalidAPIKey")
+
+
+def is_fatal_metric_error(exc: BaseException) -> bool:
+    """Whether a metric failure means the metric cannot grade *any* row.
+
+    True for an exception (or anything in its cause chain) that is stamped
+    ``adapt_fatal = True`` -- :class:`LLMJudge` stamps authentication and
+    configuration failures -- that is an :class:`ImportError` (a provider SDK
+    that is not installed), or whose class name marks an authentication or
+    permission failure. Such an error is the same on every row, so the harness
+    stops rather than scoring each row ``on_error``.
+    """
+    for link in _cause_chain(exc):
+        if getattr(link, "adapt_fatal", False) is True:
+            return True
+        if isinstance(link, ImportError):
+            return True
+        name = type(link).__name__
+        if any(tag in name for tag in _AUTH_TAGS):
+            return True
+    return False
+
+
+def _call_with_timeout(runner: Callable[[Any], Any], payload: Any, timeout: float) -> Any:
+    """Run ``runner(payload)`` on a helper thread, giving up after ``timeout`` seconds.
+
+    Python cannot kill a thread, so a call that never returns keeps its
+    (daemon) thread; what this buys is that the *evaluation* moves on. The
+    caller's ``contextvars`` are carried across, so tracing context survives.
+    """
+    context = contextvars.copy_context()
+    box: dict[str, Any] = {}
+
+    def _work() -> None:
+        try:
+            box["value"] = context.run(runner, payload)
+        except BaseException as exc:  # noqa: BLE001 -- re-raised on the caller's thread
+            box["error"] = exc
+
+    worker = threading.Thread(target=_work, daemon=True, name="adapt-eval-row")
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        raise RowTimeoutError(f"the agent did not answer within {timeout:g}s")
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
 
 
 def _row_id(example: Example) -> str | None:
@@ -378,6 +441,10 @@ class EvaluationReport:
     usage: dict[str, float] = field(default_factory=dict)
     #: Rows on which at least one metric failed permanently.
     n_metric_errors: int = 0
+    #: Calls made to the agent, retries and conversation turns included. What a
+    #: call budget (``Optimizer(max_agent_calls=...)``) counts. ``0`` on a
+    #: hand-built report.
+    n_agent_calls: int = 0
 
     @property
     def n_agent_errors(self) -> int:
@@ -526,6 +593,8 @@ class EvaluationReport:
             "partial_metrics": self.partial_metrics,
             "metric_samples": dict(self.metric_samples),
             "avg_latency": self.avg_latency,
+            "n_agent_calls": self.n_agent_calls,
+            "usage": dict(self.usage),
         }
 
     def __repr__(self) -> str:  # pragma: no cover - cosmetic
@@ -582,6 +651,19 @@ class EvaluationHarness:
             turn; ``"text"``, the new turn's input only; or a callable
             ``(history, turn_input) -> payload``. Anything else raises
             :class:`ValueError`.
+        timeout: Seconds one call to the agent may take (``None``, the default,
+            waits forever). A call that overruns is recorded as a failed row
+            (``error_type="RowTimeoutError"``, score 0) and the evaluation
+            moves on; it is not retried. On the synchronous path the call runs
+            on a helper thread, which Python cannot kill -- a call that truly
+            never returns keeps that (daemon) thread. On :meth:`aevaluate` the
+            coroutine is cancelled. Covers the agent call only: give an LLM
+            judge its own request timeout on its provider.
+
+    A metric that cannot grade anything as configured -- a judge whose SDK is
+    not installed, or whose API key is rejected -- stops the evaluation with
+    :class:`~adapt_agent.exceptions.FatalEvaluationError` instead of scoring
+    every row ``on_error`` (see :func:`is_fatal_metric_error`).
     """
 
     def __init__(
@@ -597,7 +679,13 @@ class EvaluationHarness:
         concurrency: int = 1,
         retry: RetryPolicy | None = None,
         conversation_input: str | Callable[[list[dict[str, Any]], Any], Any] = "messages",
+        timeout: float | None = None,
     ):
+        if timeout is not None and (
+            isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0
+        ):
+            raise ValueError(f"timeout must be a positive number of seconds, got {timeout!r}")
+        self.timeout = timeout
         if not callable(conversation_input) and conversation_input not in ("messages", "text"):
             raise ValueError(
                 "conversation_input must be 'messages', 'text', or a callable "
@@ -776,6 +864,8 @@ class EvaluationHarness:
         it transient **and** the exception must show it came from a provider
         or the network. A caller-supplied classifier is trusted as given.
         """
+        if isinstance(exc, RowTimeoutError):
+            return False
         if not self.retry.should_retry(exc, 0):
             return False
         if self.retry.is_transient is not is_transient_error:
@@ -793,7 +883,10 @@ class EvaluationHarness:
         attempt = 1
         while True:
             try:
-                return runner(payload), attempt, None
+                timeout = getattr(self, "timeout", None)
+                if timeout is None:
+                    return runner(payload), attempt, None
+                return _call_with_timeout(runner, payload, timeout), attempt, None
             except Exception as exc:  # non-fatal: retry if transient, else record
                 if not self._should_retry_agent(exc, attempt):
                     return None, attempt, exc
@@ -819,7 +912,13 @@ class EvaluationHarness:
         attempt = 1
         while True:
             try:
-                return await runner(payload), attempt, None
+                timeout = getattr(self, "timeout", None)
+                if timeout is None:
+                    return await runner(payload), attempt, None
+                try:
+                    return await asyncio.wait_for(runner(payload), timeout), attempt, None
+                except asyncio.TimeoutError:
+                    raise RowTimeoutError(f"the agent did not answer within {timeout:g}s") from None
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # non-fatal: retry if transient, else record
@@ -949,6 +1048,7 @@ class EvaluationHarness:
         metric_errors: dict[str, str] = {}
         with scoring_raw_output(raw):
             for metric in self.metrics:
+                self._begin_metric_usage(metric)
                 score, metric_transient, error = self._score_with_metric(
                     metric, output, example, index
                 )
@@ -970,18 +1070,43 @@ class EvaluationHarness:
             "usage": usage,
         }
 
-    def _judge_usage(self, metric: Metric) -> dict[str, float] | None:
-        """The judge's ``last_usage`` for the call this metric just made, if any.
+    @staticmethod
+    def _metric_provider(metric: Metric) -> Any:
+        judge = getattr(metric, "judge", None)
+        return getattr(judge, "complete", None) if judge is not None else None
 
-        Read only on the serial path: ``last_usage`` is the provider's *latest*
-        call, and with rows scored concurrently it may belong to another row.
-        Compared by identity with the previous reading, so a metric that did not
-        call its provider on this row is not billed for the last one that did.
+    def _begin_metric_usage(self, metric: Metric) -> None:
+        """Zero this thread's provider usage before a metric call, where supported."""
+        reset = getattr(self._metric_provider(metric), "_reset_thread_usage", None)
+        if callable(reset):
+            try:
+                reset()
+            except Exception:  # noqa: BLE001 -- usage is telemetry, never fatal
+                pass
+
+    def _judge_usage(self, metric: Metric) -> dict[str, float] | None:
+        """The judge's token usage for the call this metric just made, if any.
+
+        A provider that keeps *per-thread* usage (``_thread_usage``; the
+        built-in providers do) is read on every path: each row is scored on one
+        thread, so the reading is that row's own whatever the concurrency.
+        Otherwise only ``last_usage`` exists -- the provider's *latest* call,
+        which under concurrency may belong to another row -- so it is read on
+        the serial path alone, and compared by identity with the previous
+        reading so a metric that made no call is not billed for the last one.
         """
+        provider = self._metric_provider(metric)
+        read = getattr(provider, "_thread_usage", None)
+        if callable(read):
+            from adapt_agent.optimization.extractors import _usage_numbers as _numbers
+
+            try:
+                found = _numbers(read())
+            except Exception:  # noqa: BLE001 -- usage is telemetry, never fatal
+                found = {}
+            return found if any(v > 0 for v in found.values()) else None
         if not self._attribute_judge_usage:
             return None
-        judge = getattr(metric, "judge", None)
-        provider = getattr(judge, "complete", None) if judge is not None else None
         last = getattr(provider, "last_usage", None) if provider is not None else None
         if last is None:
             return None
@@ -1228,6 +1353,14 @@ class EvaluationHarness:
                 # Consuming at the single entrance rather than at each exit is
                 # what makes that unable to recur.
                 carried = consume_declared_fallback(exc)
+                if is_fatal_metric_error(exc):
+                    consume_retries_exhausted(exc)
+                    raise FatalEvaluationError(
+                        f"Metric {metric.name!r} cannot grade anything as configured "
+                        f"({type(exc).__name__}: {exc}). The evaluation was stopped at example "
+                        f"{index} rather than scoring every row as a failure.",
+                        metric=metric.name,
+                    ) from exc
                 # A metric that runs its own retry loop (LLMJudge does) stamps
                 # the error when its budget is spent. Retrying here as well
                 # would multiply the budgets and reset the backoff, adding
@@ -1320,9 +1453,11 @@ class _Accumulator:
         self._latencies: list[float] = []
         self._usage: dict[str, float] = {}
         self._n_metric_errors = 0
+        self._n_agent_calls = 0
 
     def add(self, result: ExampleResult) -> None:
         self._n_evaluated += 1
+        self._n_agent_calls += max(1, int(result.attempts or 1))
         self._total_latency += result.latency
         self._latencies.append(result.latency)
         if result.metric_errors:
@@ -1382,10 +1517,13 @@ class _Accumulator:
             latency_p95=_percentile(self._latencies, 95),
             usage=dict(self._usage),
             n_metric_errors=self._n_metric_errors,
+            n_agent_calls=self._n_agent_calls,
         )
 
 
 __all__ = [
+    "RowTimeoutError",
+    "is_fatal_metric_error",
     "EvaluationHarness",
     "EvaluationReport",
     "ExampleResult",

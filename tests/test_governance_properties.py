@@ -359,9 +359,40 @@ def _numbers_only_mul(left: Any, right: Any) -> Any:
     raise TypeError("`*` is only supported between numbers")
 
 
+def _not_a_bool(value: Any) -> Any:
+    """Operand of arithmetic or an ordering: a bool is not a quantity there."""
+    if isinstance(value, bool):
+        raise TypeError("a bool is not a number")
+    return value
+
+
+def _quantity(node: ast.expr) -> ast.expr:
+    return ast.Call(ast.Name("_num", ast.Load()), [node], [])
+
+
+_ORDERINGS = (ast.Lt, ast.LtE, ast.Gt, ast.GtE)
+
+
 class _RestrictMul(ast.NodeTransformer):
+    """Python, minus the two things the sandbox deliberately refuses."""
+
+    def visit_Compare(self, node: ast.Compare) -> ast.AST:
+        self.generic_visit(node)
+        operands = [node.left, *node.comparators]
+        for index, op in enumerate(node.ops):
+            if isinstance(op, _ORDERINGS):
+                for side in (index, index + 1):
+                    if not (
+                        isinstance(operands[side], ast.Call)
+                        and getattr(operands[side].func, "id", "") == "_num"
+                    ):
+                        operands[side] = _quantity(operands[side])
+        node.left, node.comparators = operands[0], operands[1:]
+        return node
+
     def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
         self.generic_visit(node)
+        node.left, node.right = _quantity(node.left), _quantity(node.right)
         if isinstance(node.op, ast.Mult):
             return ast.copy_location(
                 ast.Call(ast.Name("_mul", ast.Load()), [node.left, node.right], []), node
@@ -375,7 +406,7 @@ def _python_outcome(expression: str) -> str:
         value = eval(  # noqa: S307
             compile(tree, "<condition>", "eval"),
             {"__builtins__": {}},
-            {"state": _STATE, "_mul": _numbers_only_mul},
+            {"state": _STATE, "_mul": _numbers_only_mul, "_num": _not_a_bool},
         )
     except Exception:
         return "error"
@@ -391,13 +422,19 @@ def _python_outcome(expression: str) -> str:
 @example(expression="((0 or 2) == 2)")
 @example(expression="((1 and state['s']) == 'ab')")
 @example(expression="((state['z'] and 1) + 1)")
+# A bool is not a quantity: `True > 500` is a well-formed `False` in Python,
+# which let `amount=True` walk past an `amount > 500` rule.
+@example(expression="(0 < True)")
+@example(expression="(state['flag'] + 1)")
 def test_the_policy_evaluator_agrees_with_python_on_the_supported_grammar(expression):
     """Same expression, same data: the sandbox and Python must agree.
 
     The sandbox exists to *restrict* what a condition may do, not to change
     what a permitted condition means. Where Python raises (comparing a string
     with a number, dividing by zero) the sandbox must report an error too --
-    never quietly decide.
+    never quietly decide. The two deliberate restrictions (no sequence
+    repetition; no bool in arithmetic or an ordering) are applied to the Python
+    side as well, so everything else is still held to exact agreement.
     """
     enforcer = PolicyEnforcer()
     try:

@@ -75,9 +75,12 @@ Then::
 
 from __future__ import annotations
 
+import dataclasses
+import difflib
 import importlib
 import json
 import logging
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -138,7 +141,50 @@ JUDGE_KEYS = frozenset(
         # provider sampling options
         "temperature",
         "max_tokens",
+        "timeout",
+        # retry budget: total seconds one judge call may spend across retries
+        "retry_deadline",
+        # accepted for backwards compatibility and ignored with a warning: the
+        # judge sends its own system prompt (the rubric) on every call
         "system",
+    }
+)
+
+#: Keys each other section may carry. An unknown key is refused with a
+#: did-you-mean, because a silently ignored typo (``max_eval: 500``) runs the
+#: whole optimisation on a default the author never chose.
+_TOP_LEVEL_KEYS = frozenset(
+    {"target", "dataset", "judge", "metrics", "primary_metric", "optimizer", "parameters"}
+)
+_TARGET_KEYS = frozenset({"entrypoint", "runner", "components", "name"})
+_DATASET_KEYS = frozenset({"path", "format", "input_key", "expected_key", "val_path"})
+_OPTIMIZER_KEYS = frozenset(
+    {
+        "type",
+        "max_evals",
+        "min_improvement",
+        "seed",
+        "kinds",
+        "suggest_tools",
+        "verbose",
+        "alpha",
+        "repeats",
+        "holdout_fraction",
+        "allow_small_sample",
+        "detect_nondeterminism",
+    }
+)
+_PARAMETER_KEYS = frozenset(
+    {
+        "name",
+        "kind",
+        "component",
+        "attr",
+        "attr_path",
+        "bounds",
+        "candidates",
+        "step",
+        "max_temperature",
     }
 )
 
@@ -269,7 +315,76 @@ def load_training_config(path: str | Path) -> TrainingConfig:
     if not p.exists():
         raise TrainingConfigError(f"Config file not found: {p}")
     raw = _load_mapping(p)
-    return parse_training_config(raw)
+    config = parse_training_config(raw)
+    base = p.resolve().parent
+    config.dataset.path = _resolve_data_path(config.dataset.path, base)
+    if config.dataset.val_path:
+        config.dataset.val_path = _resolve_data_path(config.dataset.val_path, base)
+    return config
+
+
+def _resolve_data_path(path: str, base: Path) -> str:
+    """Resolve a dataset path against the config file's directory.
+
+    A relative path is looked up next to the config file first, so a config
+    works from any working directory; if nothing is there it is left as
+    written and resolves against the current directory, as it always did.
+    """
+    candidate = Path(path)
+    if candidate.is_absolute():
+        return path
+    beside_config = base / candidate
+    if beside_config.exists():
+        return str(beside_config)
+    return path
+
+
+def _reject_unknown_keys(section: str, raw: dict[str, Any], allowed: frozenset[str]) -> None:
+    """Refuse keys ``section`` does not define, suggesting the nearest valid one."""
+    unknown = [str(k) for k in raw if str(k) not in allowed]
+    if not unknown:
+        return
+    parts = []
+    for key in sorted(unknown):
+        close = difflib.get_close_matches(key, sorted(allowed), n=1, cutoff=0.6)
+        parts.append(f"{key!r} (did you mean {close[0]!r}?)" if close else repr(key))
+    where = f"{section}: " if section else ""
+    raise TrainingConfigError(
+        f"{where}unknown key(s) {', '.join(parts)}. Allowed: {sorted(allowed)}"
+    )
+
+
+def _number(section: str, raw: dict[str, Any], key: str, kind: type, default: Any) -> Any:
+    """``section.key`` as ``kind`` (``int`` or ``float``); absent/null -> ``default``."""
+    value = raw.get(key)
+    if value is None:
+        return default
+    label = f"{section}.{key}"
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise TrainingConfigError(f"{label} must be a number, got {value!r}")
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise TrainingConfigError(f"{label} must be a number, got {value!r}") from exc
+    if not math.isfinite(number):
+        raise TrainingConfigError(f"{label} must be a finite number, got {value!r}")
+    if kind is int:
+        if number != int(number):
+            raise TrainingConfigError(f"{label} must be a whole number, got {value!r}")
+        return int(number)
+    return number
+
+
+def _require(condition: bool, label: str, rule: str, value: Any) -> None:
+    if not condition:
+        raise TrainingConfigError(f"{label} must be {rule}, got {value!r}")
+
+
+def _optional_str(section: str, raw: dict[str, Any], key: str) -> str | None:
+    value = raw.get(key)
+    if value is not None and not isinstance(value, str):
+        raise TrainingConfigError(f"{section}.{key} must be a string, got {value!r}")
+    return value
 
 
 def _load_mapping(p: Path) -> dict[str, Any]:
@@ -309,14 +424,30 @@ def _load_mapping(p: Path) -> dict[str, Any]:
 
 def parse_training_config(raw: dict[str, Any]) -> TrainingConfig:
     """Validate and structure a raw config mapping."""
+    if not isinstance(raw, dict):
+        raise TrainingConfigError(f"Config root must be a mapping, got {type(raw).__name__}")
+    # Keys starting with ``x-`` or ``_`` are free for notes and YAML anchors.
+    _reject_unknown_keys(
+        "",
+        {k: v for k, v in raw.items() if not str(k).startswith(("x-", "_"))},
+        _TOP_LEVEL_KEYS,
+    )
     target_raw = raw.get("target")
     if not isinstance(target_raw, dict):
         raise TrainingConfigError("Config must contain a 'target' mapping")
+    _reject_unknown_keys("target", target_raw, _TARGET_KEYS)
+    components_raw = target_raw.get("components") or {}
+    if not isinstance(components_raw, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in components_raw.items()
+    ):
+        raise TrainingConfigError(
+            "target.components must map component names to 'module:attribute' strings"
+        )
     target = TargetSpec(
-        entrypoint=target_raw.get("entrypoint"),
-        runner=target_raw.get("runner"),
-        components=dict(target_raw.get("components") or {}),
-        name=target_raw.get("name", "agent"),
+        entrypoint=_optional_str("target", target_raw, "entrypoint"),
+        runner=_optional_str("target", target_raw, "runner"),
+        components=dict(components_raw),
+        name=_optional_str("target", target_raw, "name") or "agent",
     )
     if not target.entrypoint and not target.runner and not target.components:
         raise TrainingConfigError(
@@ -326,19 +457,30 @@ def parse_training_config(raw: dict[str, Any]) -> TrainingConfig:
     ds_raw = raw.get("dataset")
     if not isinstance(ds_raw, dict) or not ds_raw.get("path"):
         raise TrainingConfigError("Config must contain a 'dataset' mapping with a 'path'")
+    _reject_unknown_keys("dataset", ds_raw, _DATASET_KEYS)
+    if not isinstance(ds_raw["path"], str):
+        raise TrainingConfigError(f"dataset.path must be a string, got {ds_raw['path']!r}")
     dataset = DatasetSpec(
         path=ds_raw["path"],
-        format=ds_raw.get("format"),
-        input_key=ds_raw.get("input_key"),
-        expected_key=ds_raw.get("expected_key"),
-        val_path=ds_raw.get("val_path"),
+        format=_optional_str("dataset", ds_raw, "format"),
+        input_key=_optional_str("dataset", ds_raw, "input_key"),
+        expected_key=_optional_str("dataset", ds_raw, "expected_key"),
+        val_path=_optional_str("dataset", ds_raw, "val_path"),
     )
 
     judge = None
     judge_raw = raw.get("judge")
+    if isinstance(judge_raw, str):
+        # Shorthand: ``judge: anthropic`` is ``judge: {provider: anthropic}``.
+        # It used to be ignored without a word, leaving the run unjudged.
+        judge_raw = {"provider": judge_raw}
+    elif judge_raw is not None and not isinstance(judge_raw, dict):
+        raise TrainingConfigError(
+            f"'judge' must be a provider name or a mapping, got {type(judge_raw).__name__}"
+        )
     if isinstance(judge_raw, dict):
-        if not judge_raw.get("provider"):
-            raise TrainingConfigError("judge requires a 'provider'")
+        if not judge_raw.get("provider") or not isinstance(judge_raw["provider"], str):
+            raise TrainingConfigError("judge requires a 'provider' name")
         unknown = sorted(str(k) for k in judge_raw if k not in JUDGE_KEYS)
         if unknown:
             raise TrainingConfigError(
@@ -357,16 +499,38 @@ def parse_training_config(raw: dict[str, Any]) -> TrainingConfig:
             "criteria",
             "metric_name",
         }
+        extra = {k: v for k, v in judge_raw.items() if k not in known}
+        if "system" in extra:
+            # The judge sends its own system prompt (the grading rubric) on
+            # every call, so a provider-level one never reached the model.
+            extra.pop("system")
+            logger.warning(
+                "judge.system has no effect and is ignored: the judge sends its rubric as "
+                "the system prompt. Use judge.rubric or judge.criteria instead."
+            )
+        for key, low in (("temperature", 0.0), ("max_tokens", 1), ("max_failures", 0)):
+            if extra.get(key) is not None:
+                kind = float if key == "temperature" else int
+                extra[key] = _number("judge", extra, key, kind, None)
+                _require(extra[key] >= low, f"judge.{key}", f">= {low}", extra[key])
+        for key in ("timeout", "retry_deadline"):
+            if extra.get(key) is not None:
+                extra[key] = _number("judge", extra, key, float, None)
+                _require(extra[key] > 0, f"judge.{key}", "a positive number of seconds", extra[key])
+        scale = _number("judge", judge_raw, "scale", int, 10)
+        _require(scale >= 1, "judge.scale", "a whole number >= 1", scale)
+        pass_threshold = _number("judge", judge_raw, "pass_threshold", float, 0.6)
+        _require(0.0 <= pass_threshold <= 1.0, "judge.pass_threshold", "in [0, 1]", pass_threshold)
         judge = JudgeSpec(
             provider=judge_raw["provider"],
-            model=judge_raw.get("model"),
+            model=_optional_str("judge", judge_raw, "model"),
             adversarial=bool(judge_raw.get("adversarial", False)),
-            scale=int(judge_raw.get("scale", 10)),
-            pass_threshold=float(judge_raw.get("pass_threshold", 0.6)),
+            scale=scale,
+            pass_threshold=pass_threshold,
             score_is_normalized=bool(judge_raw.get("score_is_normalized", False)),
-            criteria=judge_raw.get("criteria"),
-            metric_name=judge_raw.get("metric_name", "quality"),
-            extra={k: v for k, v in judge_raw.items() if k not in known},
+            criteria=_optional_str("judge", judge_raw, "criteria"),
+            metric_name=_optional_str("judge", judge_raw, "metric_name") or "quality",
+            extra=extra,
         )
 
     metrics = raw.get("metrics") or ["exact_match"]
@@ -380,6 +544,7 @@ def parse_training_config(raw: dict[str, Any]) -> TrainingConfig:
     opt_raw = raw.get("optimizer") or {}
     if not isinstance(opt_raw, dict):
         raise TrainingConfigError("'optimizer' must be a mapping")
+    _reject_unknown_keys("optimizer", opt_raw, _OPTIMIZER_KEYS)
     opt_type = str(opt_raw.get("type", "default")).lower()
     if opt_type not in _OPTIMIZER_TYPES:
         raise TrainingConfigError(
@@ -392,16 +557,21 @@ def parse_training_config(raw: dict[str, Any]) -> TrainingConfig:
         raise TrainingConfigError(
             f"optimizer.seed must be an integer or null, got {seed_raw!r}"
         ) from exc
+    max_evals = _number("optimizer", opt_raw, "max_evals", int, 60)
+    _require(max_evals >= 1, "optimizer.max_evals", "a whole number >= 1", max_evals)
+    kinds_raw = opt_raw.get("kinds")
+    if isinstance(kinds_raw, str):
+        kinds_raw = [kinds_raw]
+    if kinds_raw is not None and not isinstance(kinds_raw, list):
+        raise TrainingConfigError(f"optimizer.kinds must be a list, got {kinds_raw!r}")
     optimizer = OptimizerSpec(
         type=opt_type,
-        max_evals=int(opt_raw.get("max_evals", 60)),
-        min_improvement=(
-            float(opt_raw["min_improvement"]) if "min_improvement" in opt_raw else None
-        ),
+        max_evals=max_evals,
+        min_improvement=_number("optimizer", opt_raw, "min_improvement", float, None),
         seed=seed,
-        kinds=list(opt_raw["kinds"]) if opt_raw.get("kinds") else None,
-        suggest_tools=bool(opt_raw.get("suggest_tools", True)),
-        verbose=bool(opt_raw.get("verbose", False)),
+        kinds=list(kinds_raw) if kinds_raw else None,
+        suggest_tools=_optional_bool(opt_raw, "suggest_tools") is not False,
+        verbose=bool(_optional_bool(opt_raw, "verbose")),
         alpha=_optional_number(opt_raw, "alpha", float),
         repeats=_optional_number(opt_raw, "repeats", int),
         holdout_fraction=_optional_number(opt_raw, "holdout_fraction", float),
@@ -411,15 +581,39 @@ def parse_training_config(raw: dict[str, Any]) -> TrainingConfig:
     if optimizer.kinds:
         for k in optimizer.kinds:
             _coerce_kind(k)  # validates
+    if optimizer.alpha is not None:
+        _require(0.0 < optimizer.alpha < 1.0, "optimizer.alpha", "in (0, 1)", optimizer.alpha)
+    if optimizer.repeats is not None:
+        _require(optimizer.repeats >= 1, "optimizer.repeats", ">= 1", optimizer.repeats)
+    if optimizer.holdout_fraction is not None:
+        _require(
+            0.0 <= optimizer.holdout_fraction < 1.0,
+            "optimizer.holdout_fraction",
+            "in [0, 1)",
+            optimizer.holdout_fraction,
+        )
+    if optimizer.min_improvement is not None:
+        _require(
+            optimizer.min_improvement >= 0.0,
+            "optimizer.min_improvement",
+            ">= 0",
+            optimizer.min_improvement,
+        )
 
-    parameters = [_parse_parameter_spec(p) for p in (raw.get("parameters") or [])]
+    parameters_raw = raw.get("parameters") or []
+    if not isinstance(parameters_raw, list):
+        raise TrainingConfigError("'parameters' must be a list of parameter mappings")
+    parameters = [_parse_parameter_spec(p) for p in parameters_raw]
+    primary_metric = raw.get("primary_metric")
+    if primary_metric is not None and not isinstance(primary_metric, str):
+        raise TrainingConfigError(f"primary_metric must be a metric name, got {primary_metric!r}")
 
     return TrainingConfig(
         target=target,
         dataset=dataset,
         judge=judge,
         metrics=metrics,
-        primary_metric=raw.get("primary_metric"),
+        primary_metric=primary_metric,
         optimizer=optimizer,
         parameters=parameters,
     )
@@ -438,8 +632,13 @@ def _validate_metric_spec(spec: Any) -> None:
             raise TrainingConfigError(
                 f"metric mapping {spec!r} needs a 'name' from {available_metric_names()}"
             )
+        reported = spec.get("as")
+        if "as" in spec and (not isinstance(reported, str) or not reported.strip()):
+            raise TrainingConfigError(
+                f"metric {name!r}: 'as' must be a non-empty name, got {reported!r}"
+            )
         try:
-            _resolve_check(spec, None, {})
+            _resolve_check(_without_alias(spec), None, {})
         except (TypeError, ValueError, KeyError) as exc:
             raise TrainingConfigError(
                 f"metric {name!r} cannot be built from {spec!r}: {exc}"
@@ -456,9 +655,14 @@ def _validate_metric_spec(spec: Any) -> None:
         ) from exc
 
 
+def _without_alias(spec: dict[str, Any]) -> dict[str, Any]:
+    """The metric's own options: ``as`` renames the metric, it is not one of them."""
+    return {key: value for key, value in spec.items() if key != "as"}
+
+
 def _build_metric(spec: Any) -> Metric:
     if isinstance(spec, dict):
-        metric = _resolve_check(spec, None, {})
+        metric = _resolve_check(_without_alias(spec), None, {})
         reported = spec.get("as")
         return metric.renamed(reported) if isinstance(reported, str) else metric
     return get_metric(spec)
@@ -467,11 +671,21 @@ def _build_metric(spec: Any) -> Metric:
 def _parse_parameter_spec(raw: Any) -> ParameterSpec:
     if not isinstance(raw, dict) or "name" not in raw or "kind" not in raw:
         raise TrainingConfigError("each parameter needs at least 'name' and 'kind'")
+    _reject_unknown_keys(f"parameter {raw['name']!r}", raw, _PARAMETER_KEYS)
     _coerce_kind(raw["kind"])  # validates
+    for key in ("step", "max_temperature"):
+        if raw.get(key) is not None:
+            _number(f"parameter {raw['name']!r}", raw, key, float, None)
+    if raw.get("candidates") is not None and not isinstance(raw["candidates"], list):
+        raise TrainingConfigError(f"parameter {raw['name']!r} candidates must be a list")
     bounds = raw.get("bounds")
     if bounds is not None:
         if not (isinstance(bounds, (list, tuple)) and len(bounds) == 2):
             raise TrainingConfigError(f"parameter {raw['name']!r} bounds must be [low, high]")
+        if not all(isinstance(b, (int, float)) and not isinstance(b, bool) for b in bounds):
+            raise TrainingConfigError(
+                f"parameter {raw['name']!r} bounds must be two numbers, got {list(bounds)!r}"
+            )
         bounds = (bounds[0], bounds[1])
     return ParameterSpec(
         name=raw["name"],
@@ -535,11 +749,53 @@ def _attr_getter_setter(
             cur = getattr(cur, p)
         return cur
 
+    # Bind-time check: every segment must already exist. A misspelt ``attr``
+    # used to read as ``None`` and "set" by creating a brand-new attribute the
+    # agent never looks at -- so the optimizer tuned a knob wired to nothing and
+    # reported whatever noise the evaluations produced.
+    cur = obj
+    for depth, part in enumerate(parts):
+        if not hasattr(cur, part):
+            where = ".".join(parts[:depth]) or type(obj).__name__
+            public = [n for n in dir(cur) if not n.startswith("_")]
+            close = difflib.get_close_matches(part, public, n=1, cutoff=0.6)
+            hint = f" (did you mean {close[0]!r}?)" if close else ""
+            raise TrainingConfigError(
+                f"attribute path {attr_path!r} does not exist: {where} "
+                f"({type(cur).__name__}) has no attribute {part!r}{hint}"
+            )
+        cur = getattr(cur, part)
+
     def _getter() -> Any:
         return getattr(_parent(), leaf, None)
 
     def _setter(value: Any) -> None:
-        setattr(_parent(), leaf, value)
+        parent = _parent()
+        before = getattr(parent, leaf, None)
+        setattr(parent, leaf, value)
+        after = getattr(parent, leaf, None)
+        try:
+            stuck = bool(after != value)
+            unchanged = bool(after == before)
+        except Exception:  # noqa: BLE001 - values with exotic equality (arrays, ...)
+            return
+        if not stuck:
+            return
+        if unchanged:
+            # The write was swallowed (a read-only property, a framework object
+            # that copies its config at construction): every candidate would
+            # run the same agent while being scored as different.
+            raise TrainingConfigError(
+                f"setting {attr_path!r} to {value!r} had no effect: it still reads "
+                f"{after!r}. The attribute is not writable in place; bind a different "
+                f"attribute, or rebuild the component in your runner."
+            )
+        logger.warning(
+            "attribute %s was set to %r but reads back as %r; the component coerced it.",
+            attr_path,
+            value,
+            after,
+        )
 
     return _getter, _setter
 
@@ -578,23 +834,36 @@ def build_judge(spec: JudgeSpec | None) -> Any:
     if spec is None:
         return None
     from adapt_agent.optimization.judges import JUDGE_REGISTRY, get_judge
+    from adapt_agent.optimization.retry import DEFAULT_RETRY_POLICY
 
+    extra = dict(spec.extra)
+    extra.pop("system", None)  # no effect on a judge; see parse_training_config
     kw: dict[str, Any] = {
         "adversarial": spec.adversarial,
         "scale": spec.scale,
         "pass_threshold": spec.pass_threshold,
         "score_is_normalized": spec.score_is_normalized,
-        **spec.extra,
     }
+    deadline = extra.pop("retry_deadline", None)
+    if deadline is not None:
+        kw["retry"] = dataclasses.replace(DEFAULT_RETRY_POLICY, deadline=float(deadline))
+    # Sampling/transport options belong to the provider, the rest to the judge.
+    provider_options: dict[str, Any] = {}
+    for key in ("temperature", "max_tokens", "timeout"):
+        if key in extra:
+            provider_options[key] = extra.pop(key)
+    kw.update(extra)
     provider = spec.provider.lower()
     try:
         if provider in JUDGE_REGISTRY:
-            return get_judge(provider, model=spec.model, **kw)
+            return get_judge(provider, model=spec.model, **kw, **provider_options)
         # Fall back to a raw provider (e.g. "echo"/"callable") wrapped in LLMJudge.
         from adapt_agent.optimization.judge import LLMJudge
         from adapt_agent.optimization.providers import get_provider
 
-        prov_kw = {"model": spec.model} if spec.model is not None else {}
+        prov_kw: dict[str, Any] = dict(provider_options)
+        if spec.model is not None:
+            prov_kw["model"] = spec.model
         return LLMJudge(get_provider(provider, **prov_kw), **kw)
     except KeyError as exc:
         raise TrainingConfigError(f"Unknown judge provider {spec.provider!r}: {exc}") from exc
@@ -633,7 +902,20 @@ def build_target(config: TrainingConfig) -> OptimizableAgent:
     # friendly TrainingConfigError rather than a raw TypeError/ValueError from deep
     # inside OptimizableAgent.
     try:
-        if components:
+        if isinstance(runner, OptimizableAgent):
+            # The entrypoint is already a wired-up agent: keep the parameters it
+            # declares. Wrapping it as a plain callable used to drop every one,
+            # leaving the optimizer nothing to tune.
+            if components:
+                agent = OptimizableAgent.from_components(
+                    components=components,
+                    runner=runner.run,
+                    parameters=runner.parameters,
+                    name=target_spec.name,
+                )
+            else:
+                agent = runner
+        elif components:
             agent = OptimizableAgent.from_components(
                 components=components, runner=runner, name=target_spec.name
             )
@@ -821,6 +1103,15 @@ def run_training(config: TrainingConfig | str | Path) -> OptimizationResult:
         config = load_training_config(config)
 
     judge = build_judge(config.judge)
+    check_ready = getattr(judge, "check_ready", None)
+    if callable(check_ready):
+        try:
+            check_ready()
+        except Exception as exc:  # noqa: BLE001 - reported as a config problem
+            raise TrainingConfigError(
+                f"judge provider {config.judge.provider if config.judge else ''!r} "
+                f"cannot be used: {type(exc).__name__}: {exc}"
+            ) from exc
     harness = build_harness(config, judge)
     target = build_target(config)
     optimizer = build_optimizer(config, harness, judge)

@@ -71,6 +71,19 @@ class PydanticAIAdapter(GovernedAdapter):
     def _prepare_input(self, payload: dict[str, Any]) -> Any:
         return _extract_prompt(payload)
 
+    def _output_view(self, result: Any, input_data: Any = None) -> Any:
+        """Screen the run's output and the messages it generated.
+
+        An ``AgentRunResult`` holds the whole message history, which starts with
+        the agent's own system prompt and instructions and the user's prompt.
+        Screened whole, an output rule fired on the application's own
+        configuration. What the run produced is the output plus, from the new
+        messages, every model response and every tool return or retry sent
+        back to the model; the system-prompt, instruction and user-prompt parts
+        are the caller's input and are left to the input screen.
+        """
+        return _produced(result)
+
     def _call_runner(self, runner: Runner, payload: dict[str, Any], **run_kwargs: Any) -> Any:
         history = run_kwargs.get("message_history")
         # Content, not configuration: both are what the model reads next. A
@@ -85,6 +98,37 @@ class PydanticAIAdapter(GovernedAdapter):
         if history and not _has_prompt(payload):
             return runner(None, **run_kwargs)
         return runner(self._prepare_input(payload), **run_kwargs)
+
+
+#: Request parts that restate the caller's input rather than anything the run made.
+_INPUT_PART_KINDS = frozenset({"system-prompt", "user-prompt"})
+
+
+def _produced(result: Any) -> Any:
+    """The part of an ``AgentRunResult`` the run generated; anything else, whole."""
+    if isinstance(result, dict):
+        if getattr(result, "__adapt_governed_envelope__", False) and "result" in result:
+            view = dict(result)
+            view["result"] = _produced(result["result"])
+            return view
+        return result
+    new_messages = getattr(result, "new_messages", None)
+    if not hasattr(result, "output") or not callable(new_messages):
+        return result
+    try:
+        messages = list(new_messages())
+    except Exception:
+        return result  # unreadable: screen the whole result rather than part of it
+    generated: list[Any] = []
+    for message in messages:
+        parts = getattr(message, "parts", None)
+        if getattr(message, "kind", None) != "request" or not isinstance(parts, (list, tuple)):
+            generated.append(message)  # a model response, or a shape we do not know
+            continue
+        generated.extend(
+            part for part in parts if getattr(part, "part_kind", None) not in _INPUT_PART_KINDS
+        )
+    return {"output": result.output, "new_messages": generated}
 
 
 def _has_prompt(payload: Any) -> bool:

@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import threading
 from collections import deque
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -403,6 +404,10 @@ class Firewall:
         self._blocked_count = 0
         # Bounded by the number of blocked patterns: keyed by pattern source.
         self._pattern_hits: dict[str, int] = {}
+        # Guards the counters and the event log. A verdict never depends on
+        # them, but two threads blocking at once lost increments, and reading
+        # the log while another thread appended raised.
+        self._lock = threading.RLock()
         self.max_content_length = max_content_length
         self.max_events = max_events
         self.whitelist_mode = whitelist_mode
@@ -468,7 +473,9 @@ class Firewall:
         """
         return escape_for_log(text, max_length)
 
-    def _redact_snippet(self, content: str, scrub_window: int | None = None) -> str:
+    def _redact_snippet(
+        self, content: str, scrub_window: int | None = None, *, opaque: bool = False
+    ) -> str:
         """Return a non-sensitive snippet for storage in a security event.
 
         The same form on every path: the content with every blocked pattern
@@ -480,10 +487,27 @@ class Firewall:
         ``scrub_window`` bounds how much is scrubbed, for content the length
         cap has already refused: scrubbing all of it would run every pattern
         over the input the cap exists to keep them from.
+
+        Two cases keep no cleartext at all, only the hash:
+
+        * ``opaque`` -- a custom filter made (or could have made) the
+          decision. The firewall cannot know which part of the content the
+          filter objected to, so it cannot redact it.
+        * With ``normalize`` on, a pattern can match the folded form only
+          (``sk-`` + zero-width space + key). That match has no span in the
+          text as written, so the snippet is cut from the *folded* text with
+          the match redacted there, never from the unredacted original.
         """
         digest = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()[:12]
+        if opaque:
+            return f"…(sha256:{digest})"
         visible = content if scrub_window is None else content[:scrub_window]
-        safe_snippet = self._truncate_escaped(self.sanitize(visible), _SNIPPET_CHARS)
+        scrubbed = self.sanitize(visible)
+        if self.normalize and self._blocked:
+            folded = normalize_for_matching(scrubbed)
+            if folded != scrubbed and self.sanitize(folded) != folded:
+                scrubbed = self.sanitize(folded)
+        safe_snippet = self._truncate_escaped(scrubbed, _SNIPPET_CHARS)
         return f"{safe_snippet}…(sha256:{digest})"
 
     def _decide(self, content: str) -> tuple[bool, str, str | None]:
@@ -624,12 +648,17 @@ class Firewall:
                     f"{self.max_content_length}"
                 ),
                 metadata={
-                    "content_snippet": self._redact_snippet(content, _LENGTH_SCRUB_WINDOW),
+                    "content_snippet": self._redact_snippet(
+                        content, _LENGTH_SCRUB_WINDOW, opaque=bool(self._custom_filters)
+                    ),
                     "length": len(content),
                 },
             )
         elif reason == "blocked_pattern":
-            self._pattern_hits[cast(str, detail)] = self._pattern_hits.get(cast(str, detail), 0) + 1
+            with self._lock:
+                self._pattern_hits[cast(str, detail)] = (
+                    self._pattern_hits.get(cast(str, detail), 0) + 1
+                )
             self._record_security_event(
                 event_type=event_type,
                 severity="high",
@@ -658,7 +687,7 @@ class Firewall:
                 event_type=event_type,
                 severity="medium",
                 description="Content blocked by custom filter",
-                metadata={"content_snippet": self._redact_snippet(content)},
+                metadata={"content_snippet": self._redact_snippet(content, opaque=True)},
             )
         else:  # custom_filter_error
             self._record_security_event(
@@ -666,13 +695,14 @@ class Firewall:
                 severity="high",
                 description="Content blocked due to custom filter error",
                 metadata={
-                    "content_snippet": self._redact_snippet(content),
+                    "content_snippet": self._redact_snippet(content, opaque=True),
                     # SECURITY: never the exception text -- events are read by
                     # people who should not see internals.
                     "error": "An error occurred",
                 },
             )
-        self._blocked_count += 1
+        with self._lock:
+            self._blocked_count += 1
         return False
 
     def check_input(self, content: str) -> bool:
@@ -755,7 +785,8 @@ class Firewall:
         Returns:
             List of security events
         """
-        events = list(self._security_events)
+        with self._lock:
+            events = list(self._security_events)
 
         if severity:
             # ⚡ Bolt: Fast path for finding limited recent events with a specific severity
@@ -815,4 +846,5 @@ class Firewall:
             "metadata": metadata,
         }
         # ⚡ Bolt: deque(maxlen) bounds the ring buffer in O(1) without list.pop(0).
-        self._security_events.append(event)
+        with self._lock:
+            self._security_events.append(event)

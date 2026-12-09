@@ -76,13 +76,21 @@ writes to the state.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from adapt_agent.core.governance import BLOCK, GovernanceGate, ToolDecision
 from adapt_agent.exceptions import SecurityBlockedError
-from adapt_agent.integrations._common import as_state, build_gate, optional_import, traced
+from adapt_agent.integrations._common import (
+    ScreenedItems,
+    as_state,
+    build_gate,
+    optional_import,
+    review_history,
+    traced,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from adapt_agent.adversarial import AdversarialDefense
@@ -468,6 +476,9 @@ class _ModelGovernor:
         self.screen_output = screen_output
         self.screen_stream = screen_stream
         self.observer = observer
+        # Messages already screened clean. The request carries the whole
+        # history on every model call; rescanning it is quadratic over a run.
+        self.seen = ScreenedItems()
 
     def wrap(self, request: Any, handler: Callable[[Any], Any]) -> Any:
         with traced(self.observer, self.controls.agent_id, "langgraph.model_call"):
@@ -475,15 +486,21 @@ class _ModelGovernor:
             return self._after(handler(request))
 
     async def awrap(self, request: Any, handler: Callable[[Any], Awaitable[Any]]) -> Any:
+        # The scans run in a worker thread: they are CPU work, and on the event
+        # loop one long history would stall every other run sharing it.
         with traced(self.observer, self.controls.agent_id, "langgraph.model_call"):
-            request = self._before(request)
-            return self._after(await handler(request))
+            request = await asyncio.to_thread(self._before, request)
+            return await asyncio.to_thread(self._after, await handler(request))
 
     def _before(self, request: Any) -> Any:
         # `request.messages` is exactly what this call sends, after every
         # earlier middleware's edits -- not the state as it was at node entry.
         state = policy_state(request.messages, request.state, request.runtime)
-        threats = self.controls.review_input(_screenable(request.messages), state=state)
+        screened = _screenable(request.messages)
+        if isinstance(screened, list):
+            threats = review_history(self.controls, screened, self.seen, state=state)
+        else:
+            threats = self.controls.review_input(screened, state=state)
         _record_threats(self.observer, self.controls.agent_id, "input", threats)
         if self.screen_stream:
             request = request.override(model=_without_token_stream(request.model))

@@ -153,6 +153,7 @@ def evaluate_agent(
     """
     dataset = _coerce_dataset(data, input_key=input_key, expected_key=expected_key)
     judge_obj = _coerce_judge(judge)
+    _preflight_judge(judge_obj)
     metric_list = _resolve_metrics(metrics, judge_obj, criteria=judge_criteria, rubric=judge_rubric)
     extractor: Callable[[Any], Any] | None
     if isinstance(output_extractor, str):
@@ -230,6 +231,17 @@ def _coerce_judge(judge: Any) -> Any:
         f"judge must be an LLMJudge, a provider name, or a completion callable, "
         f"got {type(judge)!r}"
     )
+
+
+def _preflight_judge(judge_obj: Any) -> None:
+    """Check the judge can be built before spending a run on the agent.
+
+    Without this a judge whose SDK is not installed fails on every row *after*
+    the agent has answered the whole dataset.
+    """
+    check = getattr(judge_obj, "check_ready", None)
+    if callable(check):
+        check()
 
 
 def _resolve_metrics(

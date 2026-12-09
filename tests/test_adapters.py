@@ -230,7 +230,10 @@ def test_observer_records_error_trace_when_graph_raises():
     traces = observer.get_traces()
     assert len(traces) == 1
     assert traces[0]["status"] == "error"
-    assert "boom" in traces[0]["result"]
+    # The class is recorded, not the message: a framework's exception text can
+    # quote the prompt it was handling, and a span leaves the process.
+    assert traces[0]["result"] == "RuntimeError"
+    assert traces[0]["error_type"] == "RuntimeError"
 
 
 # --------------------------------------------------------------------------- #

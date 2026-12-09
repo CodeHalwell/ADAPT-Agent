@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import inspect
+import threading
 import uuid
-from collections.abc import Iterator, Mapping
+from collections import OrderedDict
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from adapt_agent.core.governance import GovernanceGate, ToolPolicy
+from adapt_agent.core.governance import GovernanceGate, ToolPolicy, walk_texts
+from adapt_agent.exceptions import AdaptError, SecurityBlockedError
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from adapt_agent.adversarial import AdversarialDefense
@@ -117,10 +121,34 @@ def _end_trace_error(observer: Any, trace_id: str, exc: BaseException) -> None:
     written against the original two-argument contract is still supported: it
     is called without the keyword rather than failing inside an ``except``.
     """
+    summary = error_summary(exc)
     if _accepts_keyword(observer.end_trace, "error"):
-        observer.end_trace(trace_id, status="error", result=str(exc), error=exc)
+        observer.end_trace(trace_id, status="error", result=summary, error=exc)
     else:
-        observer.end_trace(trace_id, status="error", result=str(exc))
+        observer.end_trace(trace_id, status="error", result=summary)
+
+
+#: Longest error summary handed to an observer.
+_MAX_ERROR_SUMMARY = 200
+
+
+def error_summary(exc: BaseException) -> str:
+    """A description of ``exc`` that is safe to put in a span.
+
+    An exception raised by the framework, the model client or the caller's own
+    tool routinely quotes what it was handling -- a provider's 400 echoes the
+    prompt, a ``KeyError`` names the key, a validation error prints the value.
+    A span status is exported to whichever tracing backend is configured, so
+    that text would leave the process with it. Only the library's own errors
+    (:class:`~adapt_agent.exceptions.AdaptError`), whose messages are written to
+    be content-free, are recorded verbatim; anything else is reduced to its
+    class name, which is what an operator needs to tell a timeout from a crash.
+    """
+    name = type(exc).__name__
+    if isinstance(exc, AdaptError):
+        text = str(exc)
+        return text[:_MAX_ERROR_SUMMARY] if text else name
+    return name
 
 
 def _accepts_keyword(func: Any, name: str) -> bool:
@@ -162,6 +190,141 @@ def record_refusal(
     record = getattr(observer, "record_refusal", None)
     if callable(record):
         record(agent_id, operation, list(threats), stage=stage)
+
+
+class ScreenedItems:
+    """Remembers which conversation items have already been screened clean.
+
+    A model-call hook is handed the *whole* conversation on every call, and the
+    conversation only grows: screening all of it each time makes a run's total
+    scanning cost quadratic in its length, and it is paid on the event loop. An
+    item's verdict depends only on its text and the controls, so an item that
+    was clean when it entered the conversation need not be read again.
+
+    Items are remembered by a digest of their text (``blake2b``, 128 bits,
+    together with the identity of the firewall and detector that judged them),
+    never by object identity -- a framework is free to rebuild its message
+    objects between calls. Only *clean* items are remembered: a flagged one is
+    judged again every time, so a block cannot be cached away, and an item the
+    walker could not read in full is never remembered at all.
+
+    Bounded (least-recently-seen entries are dropped) and thread-safe. A control
+    changed in place afterwards -- a pattern added to a live firewall -- applies
+    to everything not yet seen; build a new binding to re-judge old history.
+    """
+
+    def __init__(self, limit: int = 8192) -> None:
+        self._limit = max(0, int(limit))
+        self._clean: OrderedDict[bytes, None] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def __len__(self) -> int:
+        return len(self._clean)
+
+    @staticmethod
+    def _digest(item: Any, gate: GovernanceGate) -> bytes | None:
+        walk = walk_texts(item)
+        if walk.incomplete:
+            return None
+        digest = hashlib.blake2b(digest_size=16)
+        digest.update(f"{id(gate.firewall)}:{id(gate.defense)}:".encode())
+        for text in walk.texts:
+            raw = text.encode("utf-8", "surrogatepass")
+            digest.update(len(raw).to_bytes(8, "little"))
+            digest.update(raw)
+        return digest.digest()
+
+    def fresh(self, items: Iterable[Any], gate: GovernanceGate) -> tuple[list[Any], list[bytes]]:
+        """The items not known to be clean, and the digests to mark if they pass."""
+        pending: list[Any] = []
+        digests: list[bytes] = []
+        for item in items:
+            digest = self._digest(item, gate) if self._limit else None
+            if digest is not None:
+                with self._lock:
+                    if digest in self._clean:
+                        self._clean.move_to_end(digest)
+                        continue
+                digests.append(digest)
+            pending.append(item)
+        return pending, digests
+
+    def mark_clean(self, digests: Iterable[bytes]) -> None:
+        with self._lock:
+            for digest in digests:
+                self._clean[digest] = None
+                self._clean.move_to_end(digest)
+            while len(self._clean) > self._limit:
+                self._clean.popitem(last=False)
+
+
+def scan_history(
+    gate: GovernanceGate, items: Sequence[Any], seen: ScreenedItems | None
+) -> list[str]:
+    """``gate.scan_input`` over the items of a conversation not yet screened clean.
+
+    With ``seen=None`` this is exactly ``gate.scan_input(list(items))``. The
+    gate's per-payload text budget then applies to the items being read on this
+    call, which is the cost it exists to bound.
+    """
+    if seen is None or (gate.firewall is None and gate.defense is None):
+        return gate.scan_input(list(items))
+    pending, digests = seen.fresh(items, gate)
+    if not pending:
+        return []
+    threats = gate.scan_input(pending)
+    if not threats:
+        seen.mark_clean(digests)
+    return threats
+
+
+def review_history(
+    gate: GovernanceGate,
+    items: Sequence[Any],
+    seen: ScreenedItems | None,
+    *,
+    state: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """:meth:`GovernanceGate.review_input` for a growing conversation.
+
+    Identical in what it raises and returns; only the scan skips items already
+    screened clean (see :class:`ScreenedItems`). Policy is evaluated against
+    the full ``state`` every time -- a rule gates on state, which changes.
+    """
+    threats = scan_history(gate, items, seen)
+    if threats and gate.block_on_violation:
+        raise SecurityBlockedError(gate._reason("Input blocked by security controls"), threats)
+    if state is not None:
+        violations = [f"policy:{name}" for name in gate.policy_violations(state)]
+        if violations:
+            if gate.block_on_violation:
+                raise SecurityBlockedError(gate._reason("Input blocked by policy"), violations)
+            threats.extend(violations)
+    return threats
+
+
+_PLAIN_TYPES = (str, bytes, bytearray, int, float, bool, complex, Mapping, list, tuple, set)
+
+
+def with_rendering(value: Any) -> Any:
+    """``value``, plus the text a framework would show the model for it.
+
+    A tool may return any object, and a framework that cannot serialise one
+    falls back to ``str()``. Screening reads an object's fields; text that only
+    its ``__str__`` produces is then read by the model and by nothing else. So
+    for an object that is not plain data, the rendering is screened beside it.
+    Plain data, and an object that renders to nothing, is returned unchanged.
+    """
+    if value is None or isinstance(value, _PLAIN_TYPES) or isinstance(value, frozenset):
+        return value
+    cls = type(value)
+    if cls.__str__ is object.__str__ and cls.__repr__ is object.__repr__:
+        return value  # the default "<Foo object at 0x...>": nothing a model could read
+    try:
+        rendered = str(value)
+    except Exception:
+        return value
+    return [value, rendered] if rendered else value
 
 
 def optional_import(module: str, extra: str, needed_for: str) -> Any:
@@ -264,8 +427,13 @@ __all__ = [
     "as_state",
     "build_gate",
     "context_state",
+    "error_summary",
     "optional_import",
     "record_refusal",
     "record_tool_decision",
+    "review_history",
+    "scan_history",
+    "ScreenedItems",
     "traced",
+    "with_rendering",
 ]

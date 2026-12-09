@@ -364,8 +364,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "fw-snippet-raw",
         _FIREWALL,
-        "self._truncate_escaped(self.sanitize(visible), _SNIPPET_CHARS)",
-        "self._truncate_escaped(visible, _SNIPPET_CHARS)",
+        "        scrubbed = self.sanitize(visible)\n",
+        "        scrubbed = visible\n",
         "a blocked secret is redacted in the event that records it",
         "2024-05-14 - Exposed sensitive data in firewall events",
         tests=_TESTS_DETECTOR,
@@ -373,8 +373,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "fw-truncate-then-sanitize",
         _FIREWALL,
-        "self._truncate_escaped(self.sanitize(visible), _SNIPPET_CHARS)",
-        "self.sanitize(self._truncate_escaped(visible, _SNIPPET_CHARS))",
+        "        scrubbed = self.sanitize(visible)\n",
+        "        scrubbed = self.sanitize(self._truncate_escaped(visible, _SNIPPET_CHARS))\n",
         "sanitise the whole string, then truncate",
         "2024-07-02 - Prevent Partial Secret Leakage via Early Truncation",
         also=("2024-05-25 - Firewall Partial Secret Leakage",),
@@ -456,7 +456,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-output-unscanned",
         _GATE,
-        """        for text in texts:
+        """        for text in self._within_budget(texts, threats):
             if not self.firewall.check_output(text):""",
         """        for text in []:
             if not self.firewall.check_output(text):""",
@@ -648,7 +648,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "memory-long-term-unbounded",
         _MEMORY,
-        "if len(self._long_term_memory) > self.long_term_capacity:",
+        "if len(self._long_term) > self.long_term_capacity:",
         "if False:",
         "long-term memory holds at most its capacity",
         "2025-05-10 - [Memory Exhaustion DoS in MemorySystem]",
@@ -909,7 +909,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-tool-deny-ignored",
         _GATE,
-        "        if _matches(tool_name, self.deny):\n            return BLOCK",
+        "        if _matches(tool_name, self.deny) or _matches(stripped, self.deny):\n"
+        "            return BLOCK",
         "        if False:\n            return BLOCK",
         "a denied tool is refused",
         tests=_TESTS_TOOLS,
@@ -925,7 +926,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-tool-approval-list-ignored",
         _GATE,
-        "        if _matches(tool_name, self.require_approval):\n" "            return ASK",
+        "        if _matches(tool_name, self.require_approval) or _matches(stripped, self.require_approval):\n"
+        "            return ASK",
         "        if False:\n            return ASK",
         "a tool on the approval list pauses for a human",
         tests=_TESTS_TOOLS,
@@ -933,7 +935,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-tool-arguments-unscanned",
         _GATE,
-        "        found = self.scan_input(arguments)",
+        "        found = self._scan_input(arguments, role_aware=False)",
         "        found = []",
         "a tool call's arguments are screened",
         tests=_TESTS_TOOLS,
@@ -968,7 +970,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-tool-result-unscanned",
         _GATE,
-        "        threats = self.scan_input(result)\n",
+        "        threats = self._scan_input(result, role_aware=False)\n",
         "        threats = []\n",
         "a tool's result is screened before it reaches the model",
         tests=_TESTS_TOOLS,
@@ -1283,7 +1285,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "defense-no-decoded-payloads",
         _DEFENSE,
-        "        views.extend(_decoded_payloads(prompt))",
+        "        views.extend(decoded.views)",
         "        pass",
         "encoded payloads are decoded and analysed",
         tests=_TESTS_DETECTOR,
@@ -1308,7 +1310,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "defense-weak-role-unjudged",
         _DEFENSE,
-        "            elif dialogue or _STRONG_CUE_RE.search(tail) is not None:",
+        "            elif dialogue:",
         "            else:",
         "a weak role marker needs a cue to count",
         tests=_TESTS_DETECTOR,

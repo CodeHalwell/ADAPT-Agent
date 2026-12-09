@@ -572,6 +572,11 @@ def test_gemini_provider_with_injected_client():
     assert p.complete("prompt") == "hello gemini"
     assert client.models.last["model"] == "gemini-3.5-flash"
     assert client.models.last["contents"] == "prompt"
+    # Gemini's own default temperature is used unless one is asked for:
+    # Google advises against lowering it on current models.
+    assert "temperature" not in client.models.last["config"]
+    pinned = GeminiProvider(client=client, temperature=0.0)
+    pinned.complete("prompt")
     assert client.models.last["config"]["temperature"] == 0.0
 
 
@@ -626,9 +631,12 @@ def test_mistral_provider_with_system():
     assert client.chat.last["messages"][0] == {"role": "system", "content": "sys"}
 
 
-def test_mistral_none_content_returns_empty():
-    client = FakeMistralClient(None)
-    assert MistralProvider(client=client).complete("p") == ""
+def test_mistral_none_content_is_an_empty_response_error():
+    # A blank completion used to come back as "" and be graded as an answer.
+    from adapt_agent.optimization.providers import EmptyResponseError
+
+    with pytest.raises(EmptyResponseError):
+        MistralProvider(client=FakeMistralClient(None)).complete("p")
 
 
 # Cohere ----------------------------------------------------------------------
@@ -658,7 +666,7 @@ def test_cohere_provider_with_injected_client_string_content():
     client = FakeCohereClient("hello cohere")
     p = CohereProvider(client=client)
     assert p.complete("prompt") == "hello cohere"
-    assert client.last["model"] == "command-r-plus"
+    assert client.last["model"] == "command-a-03-2025"
 
 
 def test_cohere_provider_list_content_blocks():
@@ -695,7 +703,7 @@ def test_bedrock_provider_with_injected_client():
     client = FakeBedrockClient("hello bedrock")
     p = BedrockProvider(client=client)
     assert p.complete("prompt") == "hello bedrock"
-    assert client.last["modelId"] == "anthropic.claude-3-5-sonnet-20241022-v2:0"
+    assert client.last["modelId"] == "global.anthropic.claude-opus-5-5"
     assert client.last["messages"][0]["content"][0]["text"] == "prompt"
     assert "system" not in client.last
 
@@ -744,9 +752,11 @@ def test_huggingface_provider_with_system():
     assert client.last["messages"][0] == {"role": "system", "content": "sys"}
 
 
-def test_huggingface_none_content_returns_empty():
-    client = FakeHFClient(None)
-    assert HuggingFaceProvider(client=client).complete("p") == ""
+def test_huggingface_none_content_is_an_empty_response_error():
+    from adapt_agent.optimization.providers import EmptyResponseError
+
+    with pytest.raises(EmptyResponseError):
+        HuggingFaceProvider(client=FakeHFClient(None)).complete("p")
 
 
 # -- Every vendor provider is registered and constructs offline ----------------

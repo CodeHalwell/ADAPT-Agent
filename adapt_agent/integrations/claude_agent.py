@@ -135,6 +135,7 @@ screens it before returning anything -- at the cost of delivering nothing early.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -419,7 +420,7 @@ def governance_hooks(
         return {}
 
     def pre_tool_hook(hook_input: dict[str, Any], session: dict[str, Any]) -> dict[str, Any]:
-        tool_name = str(hook_input.get("tool_name") or "<unknown>")
+        tool_name = _tool_name(resolved, hook_input)
         policy = _policy_state("PreToolUse", hook_input, session, [])
         decision = resolved.check_tool_call(tool_name, hook_input.get("tool_input"), state=policy)
         label = _attribution(resolved, hook_input.get("agent_id"))
@@ -434,7 +435,7 @@ def governance_hooks(
         return _pre_tool_output(action, _refusal(decision, label, approvals=approvals))
 
     def post_tool_hook(hook_input: dict[str, Any], session: dict[str, Any]) -> dict[str, Any]:
-        tool_name = str(hook_input.get("tool_name") or "<unknown>")
+        tool_name = _tool_name(resolved, hook_input)
         policy = _policy_state("PostToolUse", hook_input, session, [])
         response = hook_input.get("tool_response")
         decision = resolved.check_tool_result(tool_name, response, state=policy)
@@ -496,9 +497,17 @@ def governance_hooks(
             hook_input: Any, tool_use_id: Any, context: Any
         ) -> dict[str, Any]:
             try:
-                data = hook_input if isinstance(hook_input, dict) else {}
+                if not isinstance(hook_input, dict):
+                    if event in AUDIT_EVENTS:
+                        return {}
+                    # Nothing to screen is not the same as nothing wrong: an
+                    # input this binding cannot read must not pass as clean.
+                    raise TypeError(
+                        f"{event} hook input is {type(hook_input).__name__}, not a dict"
+                    )
                 session = await _session_state(state)
-                return handler(data, session)
+                # Off the event loop: a scan of a large tool result is CPU work.
+                return await asyncio.to_thread(handler, hook_input, session)
             except Exception as exc:
                 # No verdict is a refusal. The matcher's on_failure="block" says the
                 # same to the CLI; this answers first, where the failure happened.
@@ -520,6 +529,21 @@ def governance_hooks(
         ]
         for event in chosen
     }
+
+
+def _tool_name(gate: GovernanceGate, hook_input: dict[str, Any]) -> str:
+    """The tool a hook is about; an unidentified one fails closed.
+
+    A tool policy judges names, so a call with no name cannot be judged -- and
+    ``"<unknown>"`` would slip through any deny-list. A report-only gate records
+    it under that placeholder instead of refusing.
+    """
+    name = hook_input.get("tool_name")
+    if isinstance(name, str) and name:
+        return name
+    if gate.block_on_violation:
+        raise ValueError("hook input names no tool")
+    return "<unknown>"
 
 
 def _verdict(decision: ToolDecision, action: str) -> str:

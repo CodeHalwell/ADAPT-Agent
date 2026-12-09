@@ -14,7 +14,20 @@ from adapt_agent import (
 )
 ```
 
-`__version__` is also exported (`"0.6.0"` at the time of writing).
+`__version__` is also exported.
+
+## Names that are easy to confuse
+
+| Name | What it is | What it is not |
+| --- | --- | --- |
+| `evaluate_agent`, `EvaluationHarness` (`adapt_agent.evaluation`, `adapt_agent.optimization`) | Scores an agent against a golden dataset. This is the eval entry point. | |
+| `AgentEvaluator` (top level) | A small in-process recorder for metrics you compute yourself at run time. | It does not read a dataset or run an agent. |
+| The optimizers: `GridSearchOptimizer`, `CoordinateAscentOptimizer`, `make_default_optimizer`, ... (`adapt_agent.optimization`) | Search an agent's prompts, models and parameters against a golden dataset. | |
+| `AgentOptimizer` (top level) | Records run times and token counts and suggests where to look. | It changes nothing and searches nothing. |
+| `adapt validate` | Checks a config file's structure. | It does not validate an agent or use validation data. |
+| `val_dataset=`, `--val-data` | Held-out rows used to confirm an optimizer's winner. | Nothing to do with `adapt validate`. |
+| `adapt optimize` / `adapt train` | The same search; `optimize` takes flags, `train` takes a YAML or JSON file. | No model weights are trained by either. |
+| `adapt monitor` | Prints one snapshot of the metrics in the current process and exits. | It does not stay running or watch a deployed agent. |
 
 ---
 
@@ -268,8 +281,9 @@ Key methods:
 
 `AgentEvaluator(max_results=1000)`
 
-Scores responses with custom metrics and aggregates them. See
-[Observability](observability.md#agentevaluator).
+Records scores from metric functions you register and aggregates them, in
+process. To score an agent against a golden dataset, use `evaluate_agent`
+(below) instead. See [Observability](observability.md#agentevaluator).
 
 Key methods:
 
@@ -441,8 +455,10 @@ A call that succeeded but produced no usable answer raises a
 
 `AgentOptimizer(max_metrics=1000, max_suggestions=1000)`
 
-Records performance samples and suggests improvements (slow execution / high
-token usage). See [Observability](observability.md#agentoptimizer).
+Records performance samples and suggests where to look (slow execution, high
+token usage). It is a runtime hint collector: it does not change the agent. The
+classes that search prompts, models and parameters are the
+[optimizers](#optimizers). See [Observability](observability.md#agentoptimizer).
 
 Key methods:
 

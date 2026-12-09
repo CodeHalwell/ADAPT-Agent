@@ -1,5 +1,7 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+# 77 is the first setuptools that reads the PEP 639 `license` expression and
+# `license-files` below.
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,10 +9,11 @@ name = "adapt-agent"
 # Single-sourced from adapt_agent.__version__ (see [tool.setuptools.dynamic]),
 # so the package and the distribution can never disagree.
 dynamic = ["version"]
-description = "ADAPT-Agent: Adversarial Defense & Policy Training for LLM Agents - A comprehensive library for LLM agent optimization and security"
+description = "Evaluate and optimise LLM agents against golden datasets, with built-in guardrails. Works with LangGraph, Pydantic AI, CrewAI, the OpenAI Agents SDK, the Claude Agent SDK, Google ADK and Microsoft Agent Framework."
 readme = "README.md"
 requires-python = ">=3.10"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     {name = "Daniel Halwell", email = "danielhalwell@gmail.com"},
 ]
@@ -22,20 +25,19 @@ keywords = [
     "agents",
     "evals",
     "evaluation",
+    "optimization",
+    "prompt-optimization",
+    "golden-dataset",
     "llm-as-judge",
     "agent-skills",
+    "guardrails",
     "security",
-    "optimization",
-    "adversarial",
     "policy",
-    "trust",
-    "ai-safety",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
@@ -44,6 +46,7 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Testing",
     "Topic :: Security",
     "Typing :: Typed",
 ]
@@ -57,8 +60,12 @@ dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
     "hypothesis>=6.100",
-    "black>=23.0",
-    "ruff>=0.1.0",
+    # The formatter and linter are pinned to the minor line .pre-commit-config.yaml
+    # uses, so `black --check` in CI and the pre-commit hook cannot disagree and a
+    # new formatter release cannot turn main red on an unrelated commit. Bump both
+    # files together (tests/test_packaging_metadata.py checks they agree).
+    "black~=26.10",
+    "ruff~=0.17.6",
     "mypy>=1.0",
     "build>=1.0",
     # In-memory span exporter for the OpenTelemetry bridge tests.
@@ -69,14 +76,45 @@ docs = [
     "mkdocs-material>=9.0",
 ]
 
+# LLM-provider SDKs for the LLM-as-judge and the judge-driven proposers. The
+# library imports each lazily, so none is needed until a judge with that
+# provider is built -- at which point a missing SDK is an ImportError naming the
+# package. These extras are the supported way to get one:
+#
+#     pip install "adapt-agent[anthropic]"     # --judge claude
+#     pip install "adapt-agent[openai]"        # --judge openai (also azure_openai, groq,
+#                                              #   together, openrouter, ollama: all
+#                                              #   reached through the openai SDK)
+#     pip install "adapt-agent[gemini]"        # --judge gemini
+#     pip install "adapt-agent[judges]"        # all three
+#
+# Each floor is the first release of the major line the provider layer's
+# contract tests (tests/test_provider_sdk_contracts.py) were run against.
+# Mistral, Cohere, Bedrock and Hugging Face have no extra: install their SDK
+# (`mistralai`, `cohere`, `boto3`, `huggingface_hub`) directly.
+anthropic = [
+    "anthropic>=2.0",
+]
+openai = [
+    "openai>=3.0",
+]
+gemini = [
+    "google-genai>=3.0",
+]
+judges = [
+    "adapt-agent[anthropic,openai,gemini]",
+]
+
 # Framework extras. Each floor is the lowest release at which the whole test
-# suite -- the `test_real_*` files included -- passes with that framework
-# installed, found by bisecting its releases. Below a floor the native binding
-# does not hold: a streamed answer that was blocked is still delivered, a denied
-# MCP tool call goes through, or the binding's approval flow raises. The floors
-# are exercised by the `frameworks-floor` job in .github/workflows/ci.yml (a
-# floor nobody installs is only a guess), so raise or lower one only together
-# with a green run of that job at the new pin.
+# suite -- the `test_real_*` files included -- passed with that framework
+# installed, found by bisecting its releases locally. Below a floor the native
+# binding does not hold: a streamed answer that was blocked is still delivered,
+# a denied MCP tool call goes through, or the binding's approval flow raises.
+# The floors are exercised by the `frameworks-floor` job in
+# .github/workflows/ci.yml, which is NON-BLOCKING (`continue-on-error`) until it
+# has been seen green once on CI's resolver -- so today a floor is a tested
+# claim from a local bisect, not yet a gate. Raise or lower one only together
+# with a run of that job at the new pin.
 #
 # Install ONE framework per environment. They are mutually constraining (see
 # `all` below), and the test suite's per-framework tests are written to run
@@ -191,9 +229,6 @@ ignore = [
 # Examples guard optional-framework imports with `try: import X / except ImportError:
 # raise SystemExit(...)`; chaining the ImportError there adds noise, not signal.
 "examples/**" = ["B904"]
-# Notebooks commonly use semicolons between statements, mid-cell imports, and
-# unsorted imports inside magic-command cells — suppress rules that don't apply.
-"*.ipynb" = ["E402", "E702", "I001", "B905"]
 
 [tool.mypy]
 python_version = "3.10"
@@ -239,6 +274,13 @@ python_files = "test_*.py"
 python_classes = "Test*"
 python_functions = "test_*"
 addopts = "-v --cov=adapt_agent --cov-report=term-missing"
+markers = [
+    # Tests that assert on wall-clock time. They guard real properties (a
+    # detector that is linear, a scan that does not block the event loop) but
+    # are the ones to suspect first on a loaded machine: deselect with
+    # `-m "not timing"`.
+    "timing: asserts on elapsed wall-clock time; can be slow or flaky under load",
+]
 
 [tool.coverage.run]
 branch = true

@@ -209,6 +209,10 @@ def validate_condition(condition: str) -> None:
             )
 
 
+#: Comparisons that order their operands (as opposed to testing equality or
+#: membership); a bool on either side of one is an evaluation error.
+_ORDERING_OPS = (ast.Lt, ast.LtE, ast.Gt, ast.GtE)
+
 #: Context key under which a failed ``state[...]`` lookup is noted during one
 #: rule's evaluation. An object, not a string, so no condition can name it.
 _MISSED_LOOKUP: Any = object()
@@ -239,7 +243,12 @@ class PolicyEnforcer:
         ast.Div: operator.truediv,
     }
 
-    def __init__(self, max_violations: int = 1000, fail_closed: bool = True):
+    def __init__(
+        self,
+        max_violations: int = 1000,
+        fail_closed: bool = True,
+        strict_lookups: bool = False,
+    ):
         """Initialize the PolicyEnforcer.
 
         Args:
@@ -261,9 +270,24 @@ class PolicyEnforcer:
                 ``message`` rules and ``state`` rules on **separate**
                 enforcers: under fail-closed, ``check_state`` reports every
                 ``message`` rule as violated, and vice versa.
+            strict_lookups: How to treat a lookup of a key that is not there
+                (``state['tier']`` when the state has no ``tier``).
+                When ``False`` (default) the lookup yields ``None``, so an
+                *equality* or *membership* test on it is a quiet "no":
+                ``state['tier'] == 'free'`` does not fire, and neither does a
+                ``block`` rule written that way, when the key is absent. (An
+                *ordering* test -- ``state['amount'] > 500`` -- is already an
+                evaluation error on a missing key, in either mode.)
+                When ``True`` a missing key is an evaluation error like any
+                other, so it follows ``fail_closed``: a rule that could not see
+                its data does not pass. Choose this when the rules are a
+                control rather than a convenience, and make sure every key a
+                rule reads is always present (use ``state['k'] == None`` to
+                test an explicit ``None``; that still works).
         """
         self.max_violations = max_violations
         self.fail_closed = fail_closed
+        self.strict_lookups = strict_lookups
         self._rules: dict[str, PolicyRule] = {}
         # ⚡ Bolt: Replace O(N) list.pop(0) ring buffer with O(1) collections.deque
         self._violations: deque[dict[str, Any]] = deque(maxlen=max_violations)
@@ -732,6 +756,13 @@ class PolicyEnforcer:
                 op_type = type(op)
                 if op_type not in self._OPERATORS:
                     raise ValueError(f"Unsupported operator: {op_type}")
+                # ``True > 500`` is a well-formed ``False`` in Python, so a
+                # state carrying ``amount=True`` walked past ``amount > 500``.
+                # A bool is not a quantity: ordering one is an error.
+                if op_type in _ORDERING_OPS and (
+                    isinstance(left, bool) or isinstance(right, bool)
+                ):
+                    raise ValueError("Ordering comparison involves a bool, not a number")
                 if not self._OPERATORS[op_type](left, right):
                     return False
                 left = right
@@ -764,6 +795,8 @@ class PolicyEnforcer:
             bin_op_type = type(bin_node.op)
             if bin_op_type not in self._BINOPS:
                 raise ValueError(f"Unsupported binary operator: {bin_op_type}")
+            if isinstance(left, bool) or isinstance(right, bool):
+                raise ValueError("Arithmetic involves a bool, not a number")
             if bin_op_type is ast.Mult and not (
                 isinstance(left, numbers.Real) and isinstance(right, numbers.Real)
             ):
@@ -790,10 +823,15 @@ class PolicyEnforcer:
             try:
                 return val[slice_val]
             except (KeyError, IndexError, TypeError):
-                # Deliberately not an error: `state['flag'] == True` should be
-                # a quiet "no" when the flag is absent. But it is noted, so a
-                # rule whose lookups have *never* resolved can be reported.
+                # By default deliberately not an error: `state['flag'] == True`
+                # should be a quiet "no" when the flag is absent. But it is
+                # noted, so a rule whose lookups have *never* resolved can be
+                # reported -- and under ``strict_lookups`` it is an error.
                 context[_MISSED_LOOKUP] = True
+                if self.strict_lookups:
+                    raise ValueError(
+                        f"Lookup of {slice_val!r} found nothing (strict_lookups)"
+                    ) from None
                 return None
         else:
             raise ValueError(f"Unsupported AST node: {node_type}")

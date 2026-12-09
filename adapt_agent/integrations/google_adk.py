@@ -147,6 +147,7 @@ cannot evaluate as violated, so the state each hook builds is fixed:
 
 from __future__ import annotations
 
+import asyncio
 import collections
 import contextlib
 from collections.abc import Callable, Iterator, Mapping
@@ -155,10 +156,12 @@ from typing import TYPE_CHECKING, Any
 from adapt_agent.core.governance import BLOCK, GovernanceGate, ToolDecision, ToolPolicy
 from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.integrations._common import (
+    ScreenedItems,
     as_state,
     build_gate,
     context_state,
     optional_import,
+    review_history,
     traced,
 )
 
@@ -323,6 +326,8 @@ class _Governor:
         self.label_per_agent = label_per_agent
         self.tools_governed = tools_governed
         self._gates: dict[str, GovernanceGate] = {}
+        # History items already screened clean (see `_review_request`).
+        self._seen = ScreenedItems()
         self._streams: dict[tuple[str, ...], _Stream] = {}
         self._refused_invocations: set[str] = set()
         #: The most recent tool decisions, newest last -- report-only ones
@@ -356,6 +361,10 @@ class _Governor:
         self, resolved: GovernanceGate, payload: Any, state: Mapping[str, Any]
     ) -> list[str]:
         # `state=` is required, or a configured policy_enforcer never runs.
+        if isinstance(payload, list):
+            # A model request: the whole history, every call. Only what has not
+            # already been screened clean is read again.
+            return review_history(resolved, payload, self._seen, state=state)
         return resolved.review_input(payload, state=state)
 
     def _review_response(self, resolved: GovernanceGate, payload: Any) -> list[str]:
@@ -406,6 +415,10 @@ class _Governor:
         stream = self._streams.setdefault(key, _Stream())
         if not stream.blocked:
             stream.text += _text_of(getattr(llm_response, "content", None))
+        if not stream.blocked and self.stream_holdback is not None:
+            # With no holdback nothing is released before the final response,
+            # which is screened whole in `after_model`: scanning the growing
+            # aggregate on every chunk would be quadratic work for no release.
             try:
                 self._review_response(resolved, stream.text)
             except SecurityBlockedError as exc:
@@ -755,7 +768,9 @@ def _plugin_class(base: type) -> type:
         ) -> Any:
             if not self.screen_user_message:
                 return None
-            return self.governor.on_user_message(invocation_context, user_message)
+            return await asyncio.to_thread(
+                self.governor.on_user_message, invocation_context, user_message
+            )
 
         async def before_run_callback(self, *, invocation_context: Any) -> Any:
             return self.governor.before_run(invocation_context)
@@ -764,17 +779,21 @@ def _plugin_class(base: type) -> type:
             self.governor.after_run(invocation_context)
 
         async def before_model_callback(self, *, callback_context: Any, llm_request: Any) -> Any:
-            return self.governor.before_model(callback_context, llm_request)
+            return await asyncio.to_thread(
+                self.governor.before_model, callback_context, llm_request
+            )
 
         async def after_model_callback(self, *, callback_context: Any, llm_response: Any) -> Any:
             if not self.screen_output:
                 return None
-            return self.governor.after_model(callback_context, llm_response)
+            return await asyncio.to_thread(
+                self.governor.after_model, callback_context, llm_response
+            )
 
         async def before_tool_callback(
             self, *, tool: Any, tool_args: dict[str, Any], tool_context: Any
         ) -> dict[str, Any] | None:
-            return self.governor.before_tool(tool, tool_args, tool_context)
+            return await asyncio.to_thread(self.governor.before_tool, tool, tool_args, tool_context)
 
         async def after_tool_callback(
             self,
@@ -784,7 +803,9 @@ def _plugin_class(base: type) -> type:
             tool_context: Any,
             result: dict[str, Any],
         ) -> dict[str, Any] | None:
-            return self.governor.after_tool(tool, tool_args, tool_context, result)
+            return await asyncio.to_thread(
+                self.governor.after_tool, tool, tool_args, tool_context, result
+            )
 
     _PLUGIN_CLASSES[base] = AdaptGovernancePlugin
     return AdaptGovernancePlugin
@@ -878,14 +899,14 @@ def governance_callbacks(
 
     # Parameter names are ADK's canonical ones: ADK passes them as keywords.
     async def before_model_callback(callback_context: Any, llm_request: Any) -> Any:
-        return governor.before_model(callback_context, llm_request)
+        return await asyncio.to_thread(governor.before_model, callback_context, llm_request)
 
     callbacks: dict[str, Any] = {"before_model_callback": before_model_callback}
 
     if screen_output:
 
         async def after_model_callback(callback_context: Any, llm_response: Any) -> Any:
-            return governor.after_model(callback_context, llm_response)
+            return await asyncio.to_thread(governor.after_model, callback_context, llm_response)
 
         callbacks["after_model_callback"] = after_model_callback
 
@@ -894,12 +915,14 @@ def governance_callbacks(
         async def before_tool_callback(
             tool: Any, args: dict[str, Any], tool_context: Any
         ) -> dict[str, Any] | None:
-            return governor.before_tool(tool, args, tool_context)
+            return await asyncio.to_thread(governor.before_tool, tool, args, tool_context)
 
         async def after_tool_callback(
             tool: Any, args: dict[str, Any], tool_context: Any, tool_response: Any
         ) -> dict[str, Any] | None:
-            return governor.after_tool(tool, args, tool_context, tool_response)
+            return await asyncio.to_thread(
+                governor.after_tool, tool, args, tool_context, tool_response
+            )
 
         callbacks["before_tool_callback"] = before_tool_callback
         callbacks["after_tool_callback"] = after_tool_callback

@@ -412,6 +412,10 @@ def test_validate_rejects_require_approval_outside_tool_rules(tmp_path):
 def test_a_metric_error_shows_in_completeness_and_fails_the_error_gate(env, capsys):
     module, data, _ = env
     args = ["evaluate", f"{module}:perfect", "--data", data, "--metric", "tool_called"]
-    assert main(args) == cli.EXIT_OK
-    assert "3 with a metric error" in capsys.readouterr().out
+    # The metric raised on every row, so its 0.0 is not a measurement: that
+    # fails the run whether or not --fail-on-error was asked for.
+    assert main(args) == cli.EXIT_ERRORS
+    out = capsys.readouterr().out
+    assert "3 with a metric error" in out
+    assert "failed on every row" in out
     assert main([*args, "--fail-on-error"]) == cli.EXIT_ERRORS

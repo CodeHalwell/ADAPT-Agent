@@ -13,6 +13,7 @@ deterministic when a seed is supplied so optimization runs are reproducible.
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import random
 from collections.abc import Iterable, Iterator
@@ -29,6 +30,21 @@ _INPUT_KEYS = ("inputs", "input", "question", "prompt", "query", "request")
 #: treat a model's own answer as ground truth. Pass ``expected_key="output"``
 #: explicitly if a particular file really stores the gold answer under that name.
 _EXPECTED_KEYS = ("expected", "expected_output", "answer", "label", "target", "gold")
+
+
+def _stable(value: Any) -> str:
+    """A deterministic text rendering of a row field, for hashing and grouping."""
+    try:
+        return json.dumps(value, sort_keys=True, ensure_ascii=False, default=repr)
+    except (TypeError, ValueError):
+        return repr(value)
+
+
+def _metadata_key(name: str) -> Any:
+    def _key(example: Example) -> Any:
+        return example.metadata.get(name)
+
+    return _key
 
 
 @dataclass
@@ -273,6 +289,7 @@ class GoldenDataset:
         *,
         seed: int | None = None,
         shuffle: bool = True,
+        stratify_by: str | Any = None,
     ) -> tuple[GoldenDataset, GoldenDataset]:
         """Split into ``(train, holdout)`` datasets by fraction.
 
@@ -280,12 +297,61 @@ class GoldenDataset:
             train: Fraction (0..1) of examples assigned to the training split.
             seed: Seed for the optional shuffle (reproducible splits).
             shuffle: Shuffle before splitting (recommended for ordered data).
+            stratify_by: Keep each group's share the same on both sides. A
+                metadata key (``"category"``) or a callable
+                ``Example -> hashable``. Each group is split by ``train`` on
+                its own, so a rare category is not left out of the hold-out by
+                the luck of the shuffle. ``None`` (default) is a plain split.
         """
         if not 0.0 <= train <= 1.0:
             raise ValueError("train fraction must be between 0 and 1")
         source = self.shuffled(seed) if shuffle else self
-        cut = int(round(len(source) * train))
-        return source[:cut], source[cut:]  # type: ignore[return-value]
+        if stratify_by is None:
+            cut = int(round(len(source) * train))
+            return source[:cut], source[cut:]  # type: ignore[return-value]
+        key = stratify_by if callable(stratify_by) else _metadata_key(stratify_by)
+        groups: dict[str, list[Example]] = {}
+        for example in source:
+            groups.setdefault(_stable(key(example)), []).append(example)
+        kept: list[Example] = []
+        held: list[Example] = []
+        for members in groups.values():
+            cut = int(round(len(members) * train))
+            kept.extend(members[:cut])
+            held.extend(members[cut:])
+        return GoldenDataset(kept), GoldenDataset(held)
+
+    def fingerprint(self) -> str:
+        """A short, stable hash of the rows (inputs, expected, metadata), in order.
+
+        Two datasets with the same fingerprint hold the same rows in the same
+        order, so a measurement made against one is a measurement of the
+        other. Used to key persisted evaluations (an optimizer's
+        ``checkpoint_path``). Values that are not JSON-serialisable contribute
+        their ``repr``.
+        """
+        digest = hashlib.sha256()
+        for example in self._examples:
+            digest.update(_stable([example.inputs, example.expected, example.metadata]).encode())
+            digest.update(b"\x00")
+        return digest.hexdigest()[:16]
+
+    def duplicates(self) -> list[list[int]]:
+        """Groups of row indices that share the same input and expected output.
+
+        A duplicated row is counted twice in every score, and a pair that lands
+        on both sides of a train/hold-out split makes the hold-out no longer
+        unseen. Returns only groups of two or more, in first-appearance order.
+        """
+        seen: dict[str, list[int]] = {}
+        for index, example in enumerate(self._examples):
+            seen.setdefault(_stable([example.inputs, example.expected]), []).append(index)
+        return [indices for indices in seen.values() if len(indices) > 1]
+
+    def overlap(self, other: GoldenDataset) -> list[int]:
+        """Indices of ``other``'s rows whose *input* also appears in this dataset."""
+        mine = {_stable(example.inputs) for example in self._examples}
+        return [i for i, example in enumerate(other) if _stable(example.inputs) in mine]
 
     def sample(self, n: int, *, seed: int | None = None) -> GoldenDataset:
         """Return a random subset of up to ``n`` examples (without replacement)."""

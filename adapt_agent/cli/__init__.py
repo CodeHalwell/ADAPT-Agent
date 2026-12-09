@@ -19,11 +19,14 @@ Commands
     List the agent skills bundled with this installation.
 
 ``adapt-agent validate <config_file> [--json]``
-    Validate an ADAPT-Agent configuration file (see :func:`validate_config`).
+    Validate a guardrail configuration file (see :func:`validate_config`). A
+    training config (YAML, or JSON with a ``target`` section) is recognised and
+    checked the way ``train --check`` checks it.
 
 ``adapt-agent monitor --agent-id <id> [--config <file>] [--json]``
-    Initialise the observability/security stack for an agent and print a
-    readiness status snapshot.
+    Validate a guardrail config and print how many controls it would load for
+    an agent. A one-shot readiness snapshot: it does not stay running or watch
+    anything.
 
 ``adapt-agent evaluate <target> --data <file> [--metric NAME ...] [--judge PROVIDER]``
     Evaluate an agent against a golden dataset and print the scores. ``<target>``
@@ -42,9 +45,17 @@ Commands
 
 ``adapt-agent optimize <target> --data <file> [--optimizer S] [--judge PROVIDER] ...``
     Optimize an agent against a golden dataset (prompts, few-shot, models,
-    hyperparameters, routing, tools) and apply the best configuration. Register
-    multi-agent components with ``--component NAME=module:attr`` (repeatable) and
-    the system entrypoint as the ``<target>`` (or ``--runner``).
+    hyperparameters, routing, tools). The winning configuration only outlives
+    the command when it is written with ``--save-config``; ``--output`` writes
+    the whole result, and ``--fail-if-not-improved`` exits 7 when no confirmed
+    improvement was found. Register multi-agent components with
+    ``--component NAME=module:attr`` (repeatable) and the system entrypoint as
+    the ``<target>`` (or ``--runner``).
+
+``adapt-agent train <config_file> [--check] [--save-config PATH]``
+    The same optimization, described by a YAML/JSON training config instead of
+    flags. ``--check`` parses and validates the config without importing the
+    target or running anything.
 
 Configuration file schema (JSON)
 --------------------------------
@@ -112,6 +123,14 @@ EXIT_ERRORS = 4
 EXIT_INCOMPLETE = 5
 #: The run regressed against ``--baseline`` (``--fail-on-regression``).
 EXIT_REGRESSION = 6
+#: ``optimize`` / ``train`` found no confirmed improvement (``--fail-if-not-improved``).
+EXIT_NOT_IMPROVED = 7
+
+#: One line under the name in ``--help`` and ``info``.
+_TAGLINE = "evaluate and optimise LLM agents against golden datasets, with built-in guardrails"
+
+#: File extensions ``--save-config`` can write (and ``load_tuned_config`` reads).
+_TUNED_CONFIG_EXTENSIONS = (".json", ".yaml", ".yml")
 
 #: Console-script names this CLI is published under (see ``[project.scripts]``).
 #: Used only to echo the invoked name back in ``--help`` output.
@@ -208,6 +227,22 @@ def _add_gating_arguments(sub: Any) -> None:
     )
 
 
+def _add_optimize_result_arguments(sub: Any) -> None:
+    """Flags shared by ``optimize`` and ``train`` for keeping and gating a result."""
+    sub.add_argument(
+        "--output",
+        metavar="PATH",
+        help="Write the full result (scores, significance, best config, every trial) as "
+        "JSON to PATH.",
+    )
+    sub.add_argument(
+        "--fail-if-not-improved",
+        action="store_true",
+        help="Exit 7 unless the run found an improvement that passed its significance "
+        "check (for CI: 'did tuning actually help?').",
+    )
+
+
 def _prog_name() -> str:
     """The console-script name to show in help output.
 
@@ -230,7 +265,7 @@ def main(args: list[str] | None = None) -> int:
     """
     parser = argparse.ArgumentParser(
         prog=_prog_name(),
-        description="ADAPT-Agent: Adversarial Defense & Policy Training for LLM Agents",
+        description=f"ADAPT-Agent: {_TAGLINE}.",
     )
     parser.add_argument(
         "--version",
@@ -242,30 +277,48 @@ def main(args: list[str] | None = None) -> int:
 
     subparsers.add_parser("info", help="Display information about ADAPT-Agent")
 
-    validate_parser = subparsers.add_parser("validate", help="Validate a configuration file")
-    validate_parser.add_argument("config_file", help="Path to a JSON configuration file")
+    validate_parser = subparsers.add_parser(
+        "validate",
+        help="Validate a guardrail config (JSON); a training config is checked as "
+        "'train --check' does",
+    )
+    validate_parser.add_argument(
+        "config_file", help="Path to a guardrail config (JSON) or a training config (YAML/JSON)"
+    )
     validate_parser.add_argument(
         "--json", action="store_true", help="Emit machine-readable JSON output"
     )
 
     train_parser = subparsers.add_parser(
-        "train", help="Run a full optimization pass from a YAML/JSON training config"
+        "train",
+        help="Optimize an agent as described by a YAML/JSON training config "
+        "('optimize', driven by a file instead of flags)",
     )
     train_parser.add_argument("config_file", help="Path to a YAML or JSON training config")
     train_parser.add_argument(
         "--json", action="store_true", help="Emit machine-readable JSON output"
     )
     train_parser.add_argument(
-        "--save-config",
-        help="Write the winning configuration to this file (.json flat, .yaml/.yml nested). "
-        "Values that cannot round-trip (live tools, callables) are listed, not written.",
+        "--check",
+        action="store_true",
+        help="Parse and validate the config, then stop: nothing is imported or run, and no "
+        "model is called. Exits 1 with the problem if the config is invalid.",
     )
+    train_parser.add_argument(
+        "--save-config",
+        metavar="FILE",
+        help="Write the winning configuration to this file (.json flat, .yaml/.yml nested). "
+        "Without it the result is only printed. Values that cannot round-trip (live tools, "
+        "callables) are listed, not written.",
+    )
+    _add_optimize_result_arguments(train_parser)
 
     install_parser = subparsers.add_parser(
         "install", help="Install a bundled agent skill into a skills directory"
     )
     install_parser.add_argument(
         "what",
+        metavar="{skill,skills}",
         choices=["skill", "skills"],
         help="What to install (currently: agent skills)",
     )
@@ -316,7 +369,11 @@ def main(args: list[str] | None = None) -> int:
         "--json", action="store_true", help="Emit machine-readable JSON output"
     )
 
-    monitor_parser = subparsers.add_parser("monitor", help="Initialise monitoring for an agent")
+    monitor_parser = subparsers.add_parser(
+        "monitor",
+        help="Print a one-shot readiness snapshot of the controls a guardrail config loads "
+        "(does not stay running)",
+    )
     monitor_parser.add_argument("--agent-id", required=True, help="Agent identifier")
     monitor_parser.add_argument("--config", help="Optional path to a JSON configuration file")
     monitor_parser.add_argument(
@@ -382,8 +439,20 @@ def main(args: list[str] | None = None) -> int:
                 choices=sorted(_OPTIMIZER_CHOICES),
                 help="Search strategy (default: 'default' pipeline).",
             )
-            sub.add_argument("--max-evals", type=int, default=60, help="Evaluation budget.")
-            sub.add_argument("--seed", type=int, default=0, help="RNG seed for reproducibility.")
+            sub.add_argument(
+                "--max-evals",
+                type=int,
+                default=60,
+                metavar="N",
+                help="Evaluation budget: candidate configurations tried (default: 60).",
+            )
+            sub.add_argument(
+                "--seed",
+                type=int,
+                default=0,
+                metavar="N",
+                help="RNG seed for reproducibility (default: 0).",
+            )
             sub.add_argument(
                 "--alpha",
                 type=float,
@@ -405,13 +474,21 @@ def main(args: list[str] | None = None) -> int:
             sub.add_argument("--val-data", help="Optional held-out dataset for validation.")
             sub.add_argument(
                 "--save-config",
+                metavar="FILE",
                 help="Write the winning configuration to this file (.json flat, .yaml/.yml "
-                "nested). Values that cannot round-trip (live tools, callables) are listed, "
-                "not written.",
+                "nested). Without it the result is only printed. Values that cannot "
+                "round-trip (live tools, callables) are listed, not written.",
             )
+            _add_optimize_result_arguments(sub)
             sub.add_argument("--verbose", action="store_true", help="Log each trial.")
 
-    parsed_args = parser.parse_args(args)
+    parsed_args, unknown = parser.parse_known_args(args)
+    if unknown:
+        # argparse reports a leftover flag from the top-level parser, whose
+        # usage line lists only the commands. Report it from the command that
+        # was actually typed, so the usage shown is the one that helps.
+        owner = subparsers.choices.get(parsed_args.command or "", parser)
+        owner.error(f"unrecognized arguments: {' '.join(unknown)}")
 
     if not parsed_args.command:
         parser.print_help()
@@ -441,22 +518,29 @@ def main(args: list[str] | None = None) -> int:
 
 def _cmd_info() -> int:
     """Display information about ADAPT-Agent."""
+    prog = _prog_name()
     print(f"ADAPT-Agent v{__version__}")
-    print("Adversarial Defense & Policy Training for LLM Agents")
-    print()
-    print("A comprehensive library for LLM agent optimization and security.")
+    print(f"{_TAGLINE[0].upper()}{_TAGLINE[1:]}.")
     print()
     print("Features:")
-    print("  - Trust management and policy enforcement")
-    print("  - Security firewall and taint tracking")
-    print("  - Adversarial defense (prompt injection / jailbreak detection)")
-    print("  - Adapters: LangGraph, Microsoft Agent Framework, Google ADK,")
+    print("  - Evals against a golden dataset: text/number/JSON checks, tool-call")
+    print("    trajectories, multi-turn conversations and LLM-as-judge")
+    print("  - Optimization of prompts, few-shot examples, models, hyperparameters,")
+    print("    routing and tools, accepted only on a paired significance test")
+    print("  - CI gating: score thresholds, baselines, JUnit and JSON reports")
+    print("  - Works with LangGraph, Microsoft Agent Framework, Google ADK,")
     print("    Pydantic AI, CrewAI, OpenAI Agents SDK, Claude Agent SDK")
-    print("  - Performance optimization, evaluation and observability")
-    print("  - Golden-dataset evals: text/number checks and LLM-as-judge")
+    print("  - Guardrails: firewall, policy rules, tool-call governance,")
+    print("    heuristic prompt-injection detection, observability")
     print("  - A bundled agent skill so coding agents can drive all of the above")
     print()
-    print(f"Install the agent skill with: {_prog_name()} install skill")
+    print("Get started:")
+    print(f"  {prog} evaluate module:agent --data golden.jsonl --metric exact_match")
+    print(f"  {prog} optimize module:agent --data golden.jsonl --metric exact_match \\")
+    print("        --save-config tuned.yaml")
+    print()
+    print("(The name stands for Adversarial Defense & Policy Training for LLM Agents.)")
+    print(f"Install the agent skill with: {prog} install skill")
     print("For more information, visit: https://github.com/CodeHalwell/ADAPT-Agent")
     return 0
 
@@ -599,8 +683,122 @@ def _condition_names(condition: str) -> set[str]:
     return {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
 
 
+def _is_training_config(config_file: str) -> bool:
+    """Whether ``config_file`` looks like an ``adapt train`` config, not a guardrail one.
+
+    The two share nothing but being "a config": a guardrail config is JSON with
+    ``policy_rules`` / ``firewall`` / ``adversarial``; a training config is YAML
+    (or JSON) with a ``target`` and a ``dataset``. Telling them apart here means
+    ``validate train.yaml`` checks the file instead of failing on "Invalid
+    JSON", which said nothing about what was actually wrong.
+    """
+    lower = config_file.lower()
+    if lower.endswith((".yaml", ".yml")):
+        return True
+    try:
+        with open(config_file, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return False
+    guardrail_keys = {"policy_rules", "firewall", "adversarial"}
+    return (
+        isinstance(data, dict)
+        and bool({"target", "dataset"} & set(data))
+        and not guardrail_keys & set(data)
+    )
+
+
+def _check_training_config(config_file: str) -> tuple[Any, list[str]]:
+    """Parse and validate a training config without importing or running anything.
+
+    Returns ``(config, errors)``; ``config`` is ``None`` when it did not parse.
+    Beyond what the parser checks, a dataset file that does not exist is
+    reported here -- it is the commonest reason a run that "validated" then
+    fails at its first step.
+    """
+    from pathlib import Path
+
+    from adapt_agent.optimization.config import load_training_config
+
+    try:
+        config = load_training_config(config_file)
+    except Exception as exc:  # noqa: BLE001 - every parse failure is a validation result
+        return None, [str(exc)]
+
+    errors: list[str] = []
+    config_dir = Path(config_file).resolve().parent
+    for label, raw in (
+        ("dataset.path", getattr(config.dataset, "path", None)),
+        ("dataset.val_path", getattr(config.dataset, "val_path", None)),
+    ):
+        if not raw:
+            continue
+        candidate = Path(str(raw))
+        if not candidate.exists() and not (config_dir / candidate).exists():
+            errors.append(f"{label}: no such file {str(raw)!r}")
+    return config, errors
+
+
+def _training_config_summary(config: Any) -> dict[str, Any]:
+    """The parts of a training config worth reading back before spending money on it."""
+    optimizer = config.optimizer
+    judge = config.judge
+    return {
+        "entrypoint": getattr(config.target, "entrypoint", None),
+        "components": sorted(getattr(config.target, "components", None) or {}),
+        "dataset": getattr(config.dataset, "path", None),
+        "val_dataset": getattr(config.dataset, "val_path", None),
+        "metrics": [m if isinstance(m, str) else dict(m) for m in config.metrics],
+        "primary_metric": config.primary_metric,
+        "judge": (
+            {"provider": getattr(judge, "provider", None), "model": getattr(judge, "model", None)}
+            if judge is not None
+            else None
+        ),
+        "optimizer": getattr(optimizer, "type", None),
+        "max_evals": getattr(optimizer, "max_evals", None),
+        "parameters": [getattr(p, "name", None) for p in config.parameters],
+    }
+
+
+def _report_training_check(config_file: str, as_json: bool) -> int:
+    """Shared body of ``train --check`` and ``validate <training config>``."""
+    config, errors = _check_training_config(config_file)
+    summary = _training_config_summary(config) if config is not None else None
+    if as_json:
+        payload: dict[str, Any] = {"valid": not errors, "kind": "training", "errors": errors}
+        if summary is not None:
+            payload["summary"] = summary
+        print(json.dumps(payload, indent=2, default=str))
+        return 1 if errors else 0
+    if errors:
+        print(f"Training config is INVALID ({len(errors)} error(s)):")
+        for error in errors:
+            print(f"  - {error}")
+        return 1
+    assert summary is not None
+    print("Training config is valid. Nothing was imported or run.")
+    print(f"  entrypoint : {summary['entrypoint']}")
+    if summary["components"]:
+        print(f"  components : {', '.join(summary['components'])}")
+    print(f"  dataset    : {summary['dataset']}")
+    if summary["val_dataset"]:
+        print(f"  validation : {summary['val_dataset']}")
+    metric_names = [m if isinstance(m, str) else str(m.get("name")) for m in summary["metrics"]]
+    print(f"  metrics    : {', '.join(metric_names)}")
+    if summary["judge"]:
+        model = summary["judge"]["model"] or "provider default"
+        print(f"  judge      : {summary['judge']['provider']} ({model})")
+    print(f"  optimizer  : {summary['optimizer']} (max_evals={summary['max_evals']})")
+    if summary["parameters"]:
+        print(f"  parameters : {', '.join(str(n) for n in summary['parameters'])}")
+    return 0
+
+
 def _cmd_validate(config_file: str, as_json: bool = False) -> int:
-    """Validate agent configuration."""
+    """Validate a guardrail config, or a training config when that is what the file is."""
+    if os.path.exists(config_file) and _is_training_config(config_file):
+        return _report_training_check(config_file, as_json)
     try:
         config = load_config(config_file)
     except (OSError, ValueError) as exc:
@@ -1069,6 +1267,17 @@ def _evaluate_gates(
     total = report.n_evaluated
     if total and report.n_agent_errors == total:
         failed.append((EXIT_ERRORS, f"every row errored ({total}/{total}); nothing was measured"))
+    elif total and (dead := _metrics_failed_on_every_row(report)):
+        # A metric that raised on every row measured nothing: its 0.0 is the
+        # harness's error default, not a score. The usual cause is a judge that
+        # cannot run at all (no SDK, no key), which must not read as a pass.
+        failed.append(
+            (
+                EXIT_ERRORS,
+                f"metric(s) {dead} failed on every row ({total}/{total}); nothing was "
+                "measured -- see the '! row' lines for the cause",
+            )
+        )
     elif args.fail_on_error and (report.n_agent_errors or report.n_metric_errors):
         failed.append(
             (
@@ -1101,6 +1310,18 @@ def _evaluate_gates(
         )
     order = [EXIT_ERRORS, EXIT_INCOMPLETE, EXIT_THRESHOLD, EXIT_REGRESSION]
     return sorted(failed, key=lambda item: order.index(item[0]))
+
+
+def _metrics_failed_on_every_row(report: Any) -> list[str]:
+    """Metrics that raised on every evaluated row (so their aggregate is not a score)."""
+    rows = [r for r in report.results if not getattr(r, "transient", False)]
+    if not rows:
+        return []
+    counts: dict[str, int] = {}
+    for row in rows:
+        for name in getattr(row, "metric_errors", None) or {}:
+            counts[name] = counts.get(name, 0) + 1
+    return sorted(name for name, count in counts.items() if count == len(rows))
 
 
 def _cmd_evaluate(args: Any) -> int:
@@ -1159,7 +1380,7 @@ def _cmd_evaluate(args: Any) -> int:
     print(f"Evaluated '{args.target}' over {report.n_evaluated} example(s):")
     print(
         f"  rows: {done['rows_total']} total, {done['rows_scored']} scored "
-        f"({done['rows_errored']} errored, scored 0), "
+        f"(of which {done['rows_errored']} errored and count as 0), "
         f"{done['rows_dropped_transient']} dropped as transient, "
         f"{done['rows_metric_errors']} with a metric error"
     )
@@ -1242,12 +1463,35 @@ def _save_tuned_config(result: Any, path: str) -> list[str]:
         else:
             flat[name] = value
     document: dict[str, Any] = dict(flat)
-    document["_provenance"] = {
+    provenance: dict[str, Any] = {
         "baseline_score": result.baseline_score,
         "best_score": result.best_score,
         "n_evals": result.n_evals,
-        "unexportable": skipped,
     }
+    # Whether the gain was confirmed belongs next to the gain: a reviewer
+    # reading this file should not have to find the console output to learn
+    # that "best 0.9" was three rows and not significant.
+    for key in (
+        "improved",
+        "significant",
+        "p_value",
+        "delta",
+        "ci_low",
+        "ci_high",
+        "n_rows",
+        "alpha",
+        "significance_basis",
+        "validation_score",
+        "validation_baseline_score",
+    ):
+        value = getattr(result, key, None)
+        if value is not None and _round_trips(value):
+            provenance[key] = value
+    provenance["adapt_agent_version"] = __version__
+    provenance["unexportable"] = skipped
+    document["_provenance"] = provenance
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(document, handle, indent=2)
         handle.write("\n")
@@ -1284,11 +1528,127 @@ def _describe_value(value: Any) -> str:
     return f"<{type(value).__name__}>"
 
 
+def _check_writable_path(path: str, flag: str, extensions: tuple[str, ...] | None = None) -> None:
+    """Fail *before* a run if its result could not be written afterwards.
+
+    An optimization can take hours and cost real money; discovering only at the
+    end that ``--save-config`` named a directory that does not exist, or an
+    extension nothing can read back, throws that away. The parent directory is
+    created here so the check and the later write agree.
+
+    Raises:
+        ValueError: On an unsupported extension, a path that is a directory, or
+            a parent directory that cannot be created or written to.
+    """
+    if extensions is not None and not path.lower().endswith(extensions):
+        raise ValueError(
+            f"{flag} {path!r}: unsupported extension (use one of {', '.join(extensions)})"
+        )
+    if os.path.isdir(path):
+        raise ValueError(f"{flag} {path!r} is a directory, not a file")
+    parent = os.path.dirname(os.path.abspath(path))
+    try:
+        os.makedirs(parent, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(f"{flag} {path!r}: cannot create directory {parent!r}: {exc}") from exc
+    if not os.access(parent, os.W_OK):
+        raise ValueError(f"{flag} {path!r}: directory {parent!r} is not writable")
+
+
+def _check_result_paths(args: Any) -> None:
+    """Validate every path an ``optimize`` / ``train`` run will write at the end."""
+    save_path = getattr(args, "save_config", None)
+    if save_path:
+        _check_writable_path(save_path, "--save-config", _TUNED_CONFIG_EXTENSIONS)
+    output = getattr(args, "output", None)
+    if output:
+        _check_writable_path(output, "--output")
+
+
+def _finish_optimization(args: Any, result: Any, title: str) -> int:
+    """Save, export, print and gate an optimization result (``optimize`` and ``train``)."""
+    save_path = getattr(args, "save_config", None)
+    output = getattr(args, "output", None)
+    improved = bool(getattr(result, "improved", False))
+    gate_failed = bool(getattr(args, "fail_if_not_improved", False)) and not improved
+    exit_code = EXIT_NOT_IMPROVED if gate_failed else EXIT_OK
+    skipped: list[str] = []
+    try:
+        if save_path:
+            skipped = _save_tuned_config(result, save_path)
+        payload = result.to_dict()
+        payload["recommendations"] = list(getattr(result, "recommendations", None) or [])
+        if save_path:
+            payload["saved_config"] = {"path": save_path, "not_saved": skipped}
+        payload["gates"] = {
+            "passed": not gate_failed,
+            "exit_code": exit_code,
+            "failures": (
+                ["no confirmed improvement (--fail-if-not-improved)"] if gate_failed else []
+            ),
+        }
+        if output:
+            with open(output, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=2, default=str)
+                handle.write("\n")
+    except OSError as exc:
+        return _fail(exc, args.json)
+
+    if args.json:
+        print(json.dumps(payload, indent=2, default=str))
+        return exit_code
+
+    print(title)
+    print(f"  baseline   : {result.baseline_score:.4f}")
+    print(f"  best       : {result.best_score:.4f}  (improvement {result.improvement:+.4f})")
+    if result.validation_score is not None:
+        print(f"  validation : {result.validation_score:.4f}")
+    print(f"  significant: {_significance_line(result)}")
+    print(f"  evaluations: {result.n_evals}")
+    if result.best_config:
+        print("  best config:")
+        for key, value in result.best_config.items():
+            preview = repr(value)
+            if len(preview) > 80:
+                preview = preview[:77] + "..."
+            print(f"    - {key} = {preview}")
+    else:
+        print("  no improving configuration found (agent left unchanged).")
+    recommendations = list(getattr(result, "recommendations", None) or [])
+    if recommendations:
+        print("  recommendations (advisory):")
+        for tip in recommendations:
+            print(f"    - {tip}")
+    if save_path:
+        print(f"  saved best config to: {save_path}")
+        _print_skipped(skipped)
+    elif result.best_config:
+        # "Applied in place" means nothing once this process exits.
+        print(
+            "  NOT SAVED: this configuration exists only in this run. Re-run with "
+            "--save-config tuned.yaml (or .json) to keep it, then load it with "
+            "adapt_agent.optimization.load_tuned_config."
+        )
+    if output:
+        print(f"  full result written to: {output}")
+    if gate_failed:
+        print(
+            f"  GATE FAILED (exit {EXIT_NOT_IMPROVED}): no confirmed improvement "
+            "(--fail-if-not-improved)"
+        )
+    return exit_code
+
+
 def _cmd_optimize(args: Any) -> int:
     """Optimize an agent against a golden dataset."""
     from adapt_agent.optimization import EvaluationHarness
 
     try:
+        _check_result_paths(args)
+        if args.concurrency < 1:
+            raise ValueError("--concurrency must be at least 1")
+        if args.max_evals < 1:
+            raise ValueError("--max-evals must be at least 1")
         target = _build_target(args)
         dataset = _load_dataset(args.data)
         val_dataset = _load_dataset(args.val_data) if args.val_data else None
@@ -1315,39 +1675,9 @@ def _cmd_optimize(args: Any) -> int:
     except Exception as exc:
         return _fail(exc, args.json)
 
-    skipped: list[str] = []
-    if args.save_config:
-        try:
-            skipped = _save_tuned_config(result, args.save_config)
-        except OSError as exc:
-            return _fail(exc, args.json)
-
-    if args.json:
-        payload = result.to_dict()
-        if args.save_config:
-            payload["saved_config"] = {"path": args.save_config, "not_saved": skipped}
-        print(json.dumps(payload, indent=2, default=str))
-    else:
-        print(f"Optimized '{args.target}' with strategy '{args.optimizer}':")
-        print(f"  baseline   : {result.baseline_score:.4f}")
-        print(f"  best       : {result.best_score:.4f}  (improvement {result.improvement:+.4f})")
-        if result.validation_score is not None:
-            print(f"  validation : {result.validation_score:.4f}")
-        print(f"  significant: {_significance_line(result)}")
-        print(f"  evaluations: {result.n_evals}")
-        if result.best_config:
-            print("  best config:")
-            for key, value in result.best_config.items():
-                preview = repr(value)
-                if len(preview) > 80:
-                    preview = preview[:77] + "..."
-                print(f"    - {key} = {preview}")
-        else:
-            print("  no improving configuration found (agent left unchanged).")
-        if args.save_config:
-            print(f"  saved best config to: {args.save_config}")
-            _print_skipped(skipped)
-    return 0
+    return _finish_optimization(
+        args, result, f"Optimized '{args.target}' with strategy '{args.optimizer}':"
+    )
 
 
 def _significance_line(result: Any) -> str:
@@ -1394,51 +1724,17 @@ def _cmd_train(args: Any) -> int:
     if cwd not in sys.path:
         sys.path.append(cwd)
 
+    if getattr(args, "check", False):
+        return _report_training_check(args.config_file, args.json)
+
     try:
+        _check_result_paths(args)
         config = load_training_config(args.config_file)
         result = run_training(config)
     except Exception as exc:
         return _fail(exc, args.json)
 
-    skipped: list[str] = []
-    save_path = getattr(args, "save_config", None)
-    if save_path:
-        try:
-            skipped = _save_tuned_config(result, save_path)
-        except OSError as exc:
-            return _fail(exc, args.json)
-
-    if args.json:
-        payload = result.to_dict()
-        payload["recommendations"] = list(result.recommendations)
-        if save_path:
-            payload["saved_config"] = {"path": save_path, "not_saved": skipped}
-        print(json.dumps(payload, indent=2, default=str))
-    else:
-        print(f"Trained from '{args.config_file}':")
-        print(f"  baseline   : {result.baseline_score:.4f}")
-        print(f"  best       : {result.best_score:.4f}  (improvement {result.improvement:+.4f})")
-        if result.validation_score is not None:
-            print(f"  validation : {result.validation_score:.4f}")
-        print(f"  significant: {_significance_line(result)}")
-        print(f"  evaluations: {result.n_evals}")
-        if result.best_config:
-            print("  best config:")
-            for key, value in result.best_config.items():
-                preview = repr(value)
-                if len(preview) > 80:
-                    preview = preview[:77] + "..."
-                print(f"    - {key} = {preview}")
-        else:
-            print("  no improving configuration found (agent left unchanged).")
-        if result.recommendations:
-            print("  judge recommendations (advisory):")
-            for tip in result.recommendations:
-                print(f"    - {tip}")
-        if save_path:
-            print(f"  saved best config to: {save_path}")
-            _print_skipped(skipped)
-    return 0
+    return _finish_optimization(args, result, f"Trained from '{args.config_file}':")
 
 
 if __name__ == "__main__":

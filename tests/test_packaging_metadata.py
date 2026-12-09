@@ -121,3 +121,106 @@ def test_security_md_supports_the_current_minor_line() -> None:
     assert supported == [
         f"{major}.{minor}"
     ], f"SECURITY.md lists {supported} as supported; the current line is {major}.{minor}.x"
+
+
+def test_license_is_declared_the_pep_639_way(pyproject) -> None:
+    """A table (`{text = "MIT"}`) and the licence classifier are both deprecated."""
+    project = pyproject["project"]
+    assert project["license"] == "MIT"
+    assert project["license-files"] == ["LICENSE"]
+    assert (ROOT / "LICENSE").is_file()
+    assert not [c for c in project["classifiers"] if c.startswith("License ::")]
+    (setuptools_req,) = [
+        r for r in pyproject["build-system"]["requires"] if _req_name(r) == "setuptools"
+    ]
+    floor = int(setuptools_req.split(">=", 1)[1].split(".", 1)[0])
+    assert floor >= 77, "PEP 639 license metadata needs setuptools >= 77"
+
+
+def test_the_package_is_described_as_what_it_is(pyproject) -> None:
+    """Evaluation and optimisation lead; the description is what PyPI search shows."""
+    description = pyproject["project"]["description"].lower()
+    assert description.startswith("evaluate and optimise")
+    assert "guardrails" in description
+    keywords = pyproject["project"]["keywords"]
+    assert keywords.index("optimization") < keywords.index("security")
+
+
+def test_judge_provider_extras_exist_and_are_bounded(pyproject) -> None:
+    """A judge needs its provider's SDK; without an extra there is no install story."""
+    extras = _extras(pyproject)
+    expected = {"anthropic": "anthropic", "openai": "openai", "gemini": "google-genai"}
+    for extra, package in expected.items():
+        (req,) = extras[extra]
+        assert _req_name(req) == package
+        assert ">=" in req, f"{extra}: {req!r} has no lower bound"
+    (umbrella,) = extras["judges"]
+    inner = re.search(r"\[([^\]]+)\]", umbrella)
+    assert inner is not None
+    assert {n.strip() for n in inner.group(1).split(",")} == set(expected)
+
+
+def test_provider_import_errors_name_a_package_an_extra_installs(pyproject) -> None:
+    """The ImportError a missing SDK raises must point at something installable."""
+    source = (ROOT / "adapt_agent" / "optimization" / "providers.py").read_text(encoding="utf-8")
+    extras = _extras(pyproject)
+    for extra in ("anthropic", "openai"):
+        (req,) = extras[extra]
+        assert f"import {_req_name(req)}" in source
+
+
+def test_formatter_and_linter_pins_agree_with_pre_commit(pyproject) -> None:
+    """CI's `black --check` and the pre-commit hook must be the same formatter."""
+    dev = {_req_name(r): r for r in _extras(pyproject)["dev"]}
+    text = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+
+    def hook_rev(repo: str) -> tuple[int, ...]:
+        match = re.search(rf"{re.escape(repo)}\s+rev:\s*v?([\d.]+)", text)
+        assert match is not None, repo
+        return tuple(int(p) for p in match.group(1).split("."))
+
+    for tool, repo in (("black", "psf/black"), ("ruff", "astral-sh/ruff-pre-commit")):
+        req = dev[tool]
+        assert "~=" in req, f"{tool} must be pinned to a release line, got {req!r}"
+        floor = tuple(int(p) for p in req.split("~=", 1)[1].split("."))
+        rev = hook_rev(repo)
+        # `~=X.Y` admits X.*; `~=X.Y.Z` admits X.Y.*. The hook must be inside it.
+        assert (
+            rev[: len(floor) - 1] == floor[:-1] and rev >= floor
+        ), f"pre-commit runs {tool} {rev}, which the dev extra's {req!r} does not admit"
+
+
+def test_the_timing_marker_is_registered(pyproject) -> None:
+    markers = pyproject["tool"]["pytest"]["ini_options"]["markers"]
+    assert any(m.startswith("timing:") for m in markers)
+
+
+def test_no_notebook_or_agent_scratch_files_at_the_repo_root() -> None:
+    assert not list(ROOT.glob("*.ipynb")), "notebooks do not belong in this repository"
+    assert not (ROOT / ".jules" / "bolt.md").exists()
+
+
+def test_the_sdist_manifest_ships_what_the_test_suite_reads() -> None:
+    """The sdist includes tests/, so it must include the files those tests open."""
+    manifest = (ROOT / "MANIFEST.in").read_text(encoding="utf-8")
+    for needed in (
+        "recursive-include tests *.py",
+        "recursive-include scripts *.py",
+        "recursive-include .github",
+        "include mkdocs.yml",
+        "include .pre-commit-config.yaml",
+        "include .jules/sentinel.md",
+    ):
+        assert needed in manifest, f"MANIFEST.in no longer has: {needed}"
+    assert "prune .github" not in manifest
+
+
+def test_the_pypi_readme_has_no_relative_links_or_images() -> None:
+    """README.md is the PyPI long description, where a relative path is a dead link."""
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    relative = [
+        target
+        for target in re.findall(r"!?\[[^\]\n]*\]\(([^)\s]+)", text)
+        if not re.match(r"(?:https?:|mailto:|#)", target)
+    ]
+    assert not relative, f"README.md has links PyPI cannot resolve: {relative}"

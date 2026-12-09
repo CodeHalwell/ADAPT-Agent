@@ -24,15 +24,48 @@ workflow's identity to PyPI directly, so there is no API token stored in this
 repository and nothing to rotate. That does require a one-time setup on PyPI —
 see below.
 
-The workflow installs uv with `astral-sh/setup-uv`, pinned to a full version
-(`@v10.4.0`). That pin is deliberate: setup-uv stopped publishing floating major
-tags after v7, so `@v8`, `@v9` and `@v10` do not resolve and a workflow using one
-fails at *Prepare all required actions*, before any step runs. Bump it to another
-full `vX.Y.Z` tag, never to a bare major.
+Every action in the workflows is pinned to a **full commit SHA**, with the
+release it corresponds to in a trailing comment:
+
+```yaml
+- uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+```
+
+A tag can be moved to different code after you reviewed it; a commit cannot,
+and the publish job holds the OIDC permission that uploads to PyPI. The comment
+is checked, not trusted: `scripts/check_action_refs.py` (run in CI's lint job,
+and so on the release path) asks each action's repository what that tag points
+at and fails if it is not the pinned commit. Dependabot updates the SHA and the
+comment together. When bumping by hand, take the SHA from
+`git ls-remote --tags https://github.com/<owner>/<repo> <tag>`.
+
+For `setup-uv` the comment must be a full `vX.Y.Z`: it stopped publishing
+floating major tags after v7, so there is no `v8`, `v9` or `v10` to point at.
 
 The action installs the latest uv release by default, which is what attestation
 upload needs; pinning an older uv via its `version:` input would still publish,
 but without PEP 740 provenance.
+
+**Provenance.** `uv publish` with Trusted Publishing uploads a
+[PEP 740](https://peps.python.org/pep-0740/) attestation for each file, signed
+with the workflow's OIDC identity, so PyPI shows which repository, workflow and
+commit built a release. There is deliberately no separate
+`actions/attest-build-provenance` step: it would record the same fact a second
+time in a different place. Check a release's files on PyPI for the
+"provenance" badge after the first publish; if it is missing, the publish ran
+with a uv too old to attest.
+
+**What gates a release.** The release reuses `ci.yml`, so everything that
+guards `main` guards a release: lint and type checks, the test matrix on
+Python 3.10–3.14, the suite against each real framework at its latest release,
+the mutation check, the docs build, the minimum-dependency run, a wheel
+installed and exercised on Linux, macOS and Windows, and the suite run from the
+unpacked sdist. Note that the framework jobs install *latest* releases: a
+breaking release of a framework can therefore hold up a release of this library
+until the binding is fixed or that framework's extra is capped. That is
+intended -- shipping a binding known to be broken against the current framework
+is worse -- but it is the first place to look when a release run fails on code
+that has not changed.
 
 ## One-time setup
 

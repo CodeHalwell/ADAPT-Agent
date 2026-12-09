@@ -101,6 +101,8 @@ class MafContext:
     def __init__(self, texts, result=None):
         self.messages = [type("Msg", (), {"text": t, "role": "user"})() for t in texts]
         self.result = result
+        # Where `governance_middleware` installs its tool and model-call layers.
+        self.client_kwargs = {}
 
 
 def _run_maf(middleware, context):

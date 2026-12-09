@@ -263,9 +263,15 @@ imported and may be called. Every `parameters[].component` must also name a comp
 only surfaces when you run it.
 
 ```bash
-adapt-agent train train.yaml
+adapt-agent train train.yaml --check                      # validate only: imports and runs nothing
 adapt-agent train train.yaml --save-config tuned.yaml     # or .json; same as optimize
+adapt-agent validate train.yaml                           # same check as --check
 ```
+
+Relative paths in the config (`dataset.path`, `val_path`) and a bare module in
+`target.entrypoint` resolve against the directory you run from, so run it from
+the directory the config was written for. `examples/train.example.yaml` in the
+repository runs offline as it stands (`cd examples` first).
 
 Or from Python: `load_training_config(path)` → `run_training(config)`. Unknown
 metric/provider/optimizer names raise `TrainingConfigError`; hyperparameter
@@ -300,7 +306,24 @@ toy dataset expect `improved: false`.
 Values that cannot round-trip (live tool lists, callables, SDK objects) are **not
 written**: a stand-in string would break the agent when re-applied. They are named
 under `_provenance.unexportable` (JSON) or a comment header (YAML) and on the
-console. `adapt-agent train --save-config` does the same.
+console. `adapt-agent train --save-config` does the same. The JSON form also
+records under `_provenance` whether the result was significant, its p-value,
+interval and row count, and the library version, so a reviewer can see what the
+file's values were based on.
+
+**The CLI does not keep the winner unless you ask.** The tuned agent lives in
+the process that ran the search; without `--save-config` the run prints
+`NOT SAVED` and the configuration is gone when it exits. The path is checked
+before the run starts (extension, parent directory), so a typo costs nothing.
+
+| Flag (`optimize` and `train`) | Effect |
+| --- | --- |
+| `--save-config FILE` | write the winning configuration (`.json`, `.yaml`, `.yml`) |
+| `--output FILE` | write the full result as JSON: scores, verdict, trials, recommendations, gates |
+| `--fail-if-not-improved` | exit `7` unless the run ended with a significant gain that held on held-out rows |
+
+Exit codes: `0` ran, `1` could not run (bad target, dataset or judge, nothing
+tunable), `2` usage, `7` `--fail-if-not-improved` not met.
 
 ## Practical notes
 

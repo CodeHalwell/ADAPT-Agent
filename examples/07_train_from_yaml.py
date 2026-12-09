@@ -6,6 +6,10 @@ would normally write in a ``train.yaml`` file and run with::
 
     adapt-agent train train.yaml
 
+(``train`` is ``optimize`` driven by a file instead of flags. A complete file
+that runs as it stands is ``examples/train.example.yaml``: ``cd examples &&
+adapt train train.example.yaml``.)
+
 Here we build the config in-process and point it at agent code defined in this
 very module (``__main__``), so the example runs with no API key and no network.
 Swap the ``judge`` block for a real provider (``anthropic`` / ``openai`` / ...)
@@ -46,11 +50,12 @@ def run(question: str) -> str:
 
 def main() -> None:
     # 1. A golden dataset on disk (any of jsonl/json/csv).
-    rows = [
-        {"input": "France", "expected": "ANSWER:France"},
-        {"input": "Japan", "expected": "ANSWER:Japan"},
-        {"input": "Italy", "expected": "ANSWER:Italy"},
-    ]
+    #    Twelve rows: enough for a gain on every row to be statistically
+    #    significant. With three, the same gain would be reported as unproven.
+    countries = (
+        "France Japan Italy Egypt Spain Kenya Peru Norway Ghana Greece Ireland Portugal"
+    ).split()
+    rows = [{"input": c, "expected": f"ANSWER:{c}"} for c in countries]
     tmp = Path(tempfile.mkdtemp())
     data_path = tmp / "golden.jsonl"
     data_path.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
@@ -84,11 +89,19 @@ def main() -> None:
     result = run_training(config)
 
     print("\nResult:", result)
+    print(
+        "Verdict:",
+        (
+            "a confirmed improvement"
+            if result.improved
+            else "not confirmed (too few rows, or the gain did not hold)"
+        ),
+    )
     print("Best config:", result.best_config)
     print("Final prefix applied in place:", repr(cfg.prefix))
     print("Answer for France now:", run("France"))
     if result.recommendations:
-        print("\nJudge recommendations (advisory):")
+        print("\nNotes from the run (advisory):")
         for tip in result.recommendations:
             print("  -", tip)
 

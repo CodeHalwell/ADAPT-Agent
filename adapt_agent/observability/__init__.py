@@ -107,6 +107,30 @@ def redact_secrets(text: str) -> str:
     return text
 
 
+def describe_error(exc: BaseException, limit: int = 200) -> str:
+    """A description of ``exc`` that is safe to export in a span status.
+
+    An exception raised by a framework, a model client or the caller's own tool
+    routinely quotes what it was handling: a provider's 400 echoes the prompt,
+    a ``KeyError`` names the key, a validation error prints the value, a failed
+    request prints its ``Authorization`` header. A span status leaves the
+    process with the span, so that text would leave with it.
+
+    Only the library's own errors (:class:`~adapt_agent.exceptions.AdaptError`),
+    whose messages are written to be content-free, are described by their
+    message (capped at ``limit``); anything else is reduced to its class name,
+    which is what an operator needs to tell a timeout from a crash. The result
+    is not escaped -- the observer escapes whatever it stores.
+    """
+    from adapt_agent.exceptions import AdaptError
+
+    name = type(exc).__name__
+    if isinstance(exc, AdaptError):
+        text = str(exc)
+        return text[: max(limit, 0)] if text else name
+    return name
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -183,6 +207,13 @@ class AgentObserver:
             ended in an error status and an exception's message. Exception text
             routinely quotes the prompt, the model's output or a credential, so
             it is kept short by default.
+        record_error_messages: What ``end_trace(error=exc)`` records as the
+            result when none is given. ``False`` (the default) records
+            :func:`describe_error` -- the message of the library's own errors,
+            and only the class name of anything else. ``True`` records the
+            exception's message whatever raised it (redacted, escaped and
+            capped at ``max_error_length``), as before 0.7.0; it is exported
+            as the span status description when ``otel`` is on.
         redactor: Callable applied to every stored free-text string *before*
             escaping and truncation, e.g. :func:`redact_secrets`. A redactor
             that raises makes the text be stored as ``"[redaction failed]"``,
@@ -205,6 +236,7 @@ class AgentObserver:
         max_error_length: int = 200,
         redactor: Callable[[str], str] | None = None,
         otel: Any = False,
+        record_error_messages: bool = False,
     ):
         for name, value in (
             ("max_logs", max_logs),
@@ -227,6 +259,7 @@ class AgentObserver:
         self.max_text_length = max_text_length
         self.max_error_length = max_error_length
         self.redactor = redactor
+        self.record_error_messages = bool(record_error_messages)
         self.otel = self._make_bridge(otel)
         # One lock for all state. The critical sections are a few dict/deque
         # operations each; text cleaning and every OpenTelemetry call (span
@@ -512,7 +545,12 @@ class AgentObserver:
                 if isinstance(found, (list, tuple)):
                     threats = found
             if result is None:
-                result = self._clean(error, self.max_error_length)
+                described = (
+                    error
+                    if self.record_error_messages
+                    else describe_error(error, self.max_error_length)
+                )
+                result = self._clean(described, self.max_error_length)
         labels = self._clean_threats(threats)
         if failed and isinstance(result, str):
             result = self._clean(result, self.max_error_length)
@@ -1178,4 +1216,4 @@ class AgentObserver:
         return stats
 
 
-__all__ = ["AgentObserver", "ToolSpan", "escape_text", "redact_secrets"]
+__all__ = ["AgentObserver", "ToolSpan", "describe_error", "escape_text", "redact_secrets"]

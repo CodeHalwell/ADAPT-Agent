@@ -53,7 +53,7 @@ from typing import Any
 
 from adapt_agent.adapters._governed import GovernedAdapter, Runner, _extract_prompt
 from adapt_agent.adversarial import AdversarialDefense
-from adapt_agent.core.governance import GovernanceGate, ToolPolicy
+from adapt_agent.core.governance import DEFAULT_MAX_PAYLOAD_CHARS, ToolPolicy
 from adapt_agent.core.middleware import Middleware
 from adapt_agent.core.policy import PolicyEnforcer
 from adapt_agent.exceptions import SecurityBlockedError
@@ -95,6 +95,11 @@ class CrewAIAdapter(GovernedAdapter):
         on_tool_violation: ``"refuse"`` or ``"raise"`` (needs ``hooks``); see
             :func:`~adapt_agent.integrations.crewai.governance_hooks`.
         approve: How a tool call that needs approval is answered (needs ``hooks``).
+        max_payload_chars: Per-payload text budget for screening, at the run
+            boundary and in the hooks alike; see
+            :class:`~adapt_agent.core.governance.GovernanceGate`.
+        run_timeout: Seconds an awaited run may take; see
+            :class:`~adapt_agent.adapters._governed.GovernedAdapter`.
     """
 
     framework_name = "CrewAI"
@@ -119,7 +124,11 @@ class CrewAIAdapter(GovernedAdapter):
         tool_policy: ToolPolicy | None = None,
         on_tool_violation: str | None = None,
         approve: bool | Callable[..., bool] | None = None,
+        max_payload_chars: int | None = DEFAULT_MAX_PAYLOAD_CHARS,
+        run_timeout: float | None = None,
     ):
+        # Set before the base constructor, which builds `gate` once to validate.
+        self.tool_policy = tool_policy
         super().__init__(
             config,
             firewall=firewall,
@@ -129,6 +138,9 @@ class CrewAIAdapter(GovernedAdapter):
             middleware=middleware,
             agent_id=agent_id,
             block_on_violation=block_on_violation,
+            tool_policy=tool_policy,
+            max_payload_chars=max_payload_chars,
+            run_timeout=run_timeout,
         )
         if not hooks and (tool_policy is not None or on_tool_violation is not None or approve):
             raise ValueError(
@@ -136,21 +148,8 @@ class CrewAIAdapter(GovernedAdapter):
                 "hooks; pass hooks=True or they would be accepted and do nothing."
             )
         self.hooks = hooks
-        self.tool_policy = tool_policy
         self.on_tool_violation = on_tool_violation or "refuse"
         self.approve = approve
-
-    @property
-    def gate(self) -> GovernanceGate:
-        """The gate over this adapter's controls, tool policy included."""
-        return GovernanceGate(
-            firewall=self.firewall,
-            defense=self.defense,
-            policy_enforcer=self.policy_enforcer,
-            block_on_violation=self.block_on_violation,
-            agent_id=self.agent_id,
-            tool_policy=self.tool_policy,
-        )
 
     # -- running ---------------------------------------------------------------
 

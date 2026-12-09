@@ -66,13 +66,25 @@ breaks the library is noticed without a commit), and as the gate of a release:
 
 | Job | What it runs |
 | --- | --- |
-| `lint` | `ruff check .`, `black --check .`, `mypy adapt_agent`, and `scripts/check_action_refs.py` (every workflow action ref resolves). |
+| `lint` | `ruff check .`, `black --check .`, `mypy adapt_agent`, and `scripts/check_action_refs.py` (every workflow action is pinned to a commit that really is the release its comment names). |
 | `test` | `pip install -e ".[dev]"` -- **no framework, no pydantic** -- and the whole suite with `--cov-fail-under=85`, on Python 3.10, 3.11, 3.12, 3.13 and 3.14. |
 | `frameworks` | One job per framework extra (`langgraph`, `pydantic-ai`, `crewai`, `openai-agents`, `claude-agent`, `google-adk`, `microsoft-agent-framework`), each `.[dev,<extra>]` at its latest release on Python 3.12, running the whole suite so the `test_real_*` files execute. |
 | `frameworks-floor` | The same, with each framework pinned to the minimum its extra declares. It is `continue-on-error` (non-blocking) until it has been seen green; if you change a floor in `pyproject.toml`, this job is what validates it. |
 | `mutation` | `scripts/mutation_check.py` (below). |
 | `held-out` | The base branch's tests against your change (below). |
-| `build` | Builds the sdist and wheel, installs the wheel and smoke-tests the import. |
+| `min-deps` | The suite on Python 3.10 with the core dependencies pinned to the floors `pyproject.toml` declares (`typing-extensions==4.5.0`, `pyyaml==6.0`). |
+| `docs` | `mkdocs build --strict`: a broken link or a page missing from the nav fails. |
+| `build` | Builds the sdist and wheel and runs `twine check --strict` on them. |
+| `wheel-smoke` | Installs the built wheel into a clean environment on Linux, macOS and Windows and runs the CLI for real: `evaluate`, `train --check`, `train --save-config`, `install skill`. |
+| `sdist` | Unpacks the built sdist with no checkout around it and runs the whole suite from it, so a file the tests read cannot be missing from the sdist. |
+
+A `timing` marker is registered for tests that assert on wall-clock time, so
+they can be left out on a loaded machine with `pytest -m "not timing"`. Mark
+any new test that compares an elapsed time against a bound.
+
+`black` and `ruff` are pinned to one minor line in the `dev` extra, the same
+line `.pre-commit-config.yaml` uses, so CI and the hook cannot disagree. Bump
+both together.
 
 ### Pre-commit hooks
 

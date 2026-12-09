@@ -75,15 +75,27 @@ class AgentEvaluator:
 
     Provides comprehensive evaluation metrics and benchmarking
     capabilities for agent quality assessment.
+
+    Retention: every evaluation is kept, newest ``max_results`` of them, for
+    :meth:`get_evaluation_results` and :meth:`compute_aggregate_metrics`. By
+    default the kept record includes the **raw** input, output and expected
+    output -- whatever the agent was asked and said, personal data included,
+    for the life of the evaluator. Pass ``store_payloads=False`` to keep only
+    the agent id and the metric scores (the record *returned* by
+    :meth:`evaluate_response` still carries the payloads), and call
+    :meth:`clear` to drop what has been kept.
     """
 
-    def __init__(self, max_results: int = 1000):
+    def __init__(self, max_results: int = 1000, store_payloads: bool = True):
         """Initialize the AgentEvaluator.
 
         Args:
             max_results: Maximum number of evaluation results to store in memory.
+            store_payloads: Whether the stored records keep the raw input,
+                output and expected output. ``False`` stores scores only.
         """
         self.max_results = max_results
+        self.store_payloads = store_payloads
         self._evaluation_results: deque[dict[str, Any]] = deque(maxlen=max_results)
         self._custom_metrics: dict[str, Callable] = {}
 
@@ -116,9 +128,10 @@ class AgentEvaluator:
             expected_output: Expected output (if available)
 
         Returns:
-            Evaluation results
+            Evaluation results, payloads included (whatever ``store_payloads``
+            says about the stored copy).
         """
-        results = {
+        results: dict[str, Any] = {
             "agent_id": agent_id,
             "input": input_data,
             "output": output_data,
@@ -132,12 +145,23 @@ class AgentEvaluator:
                 score = metric_func(output_data, expected_output)
                 results["metrics"][metric_name] = score
             except Exception as e:
-                logger.error(f"Error computing metric {metric_name}: {e}")
+                # The exception text can quote the output being scored.
+                logger.error("Error computing metric %s: %s", metric_name, type(e).__name__)
+                logger.debug("Metric %s failure detail", metric_name, exc_info=True)
                 results["metrics"][metric_name] = None
 
-        self._evaluation_results.append(results)
+        if self.store_payloads:
+            self._evaluation_results.append(results)
+        else:
+            self._evaluation_results.append(
+                {"agent_id": agent_id, "metrics": dict(results["metrics"])}
+            )
 
         return results
+
+    def clear(self) -> None:
+        """Drop every stored evaluation result (registered metrics are kept)."""
+        self._evaluation_results.clear()
 
     def compute_aggregate_metrics(
         self,

@@ -22,8 +22,9 @@ a grade.
 
 Token usage is recorded without changing the ``-> str`` contract:
 :attr:`ModelProvider.last_usage` holds the latest call's counts and
-:attr:`ModelProvider.usage` accumulates them, for every provider whose SDK
-response shape is verified (Anthropic, OpenAI and OpenAI-compatible, Gemini).
+:attr:`ModelProvider.usage` accumulates them, for every provider that reports
+it (Anthropic, OpenAI and OpenAI-compatible, Gemini, Bedrock, Mistral, Cohere,
+Hugging Face).
 
 Examples::
 
@@ -82,8 +83,8 @@ AZURE_OPENAI_DEFAULT_DEPLOYMENT = "gpt-4o-mini"
 GEMINI_DEFAULT_MODEL = "gemini-3.5-flash"
 #: Unverified (SDK not installed where this table was refreshed).
 MISTRAL_DEFAULT_MODEL = "mistral-large-latest"
-#: Unverified (SDK not installed where this table was refreshed).
-COHERE_DEFAULT_MODEL = "command-r-plus"
+#: Cohere: Command A, the model the cohere SDK's own v2 chat reference uses.
+COHERE_DEFAULT_MODEL = "command-a-03-2025"
 #: Unverified (gateway catalogue, no SDK-shipped evidence).
 GROQ_DEFAULT_MODEL = "llama-3.3-70b-versatile"
 #: Unverified (gateway catalogue, no SDK-shipped evidence).
@@ -92,8 +93,12 @@ TOGETHER_DEFAULT_MODEL = "meta-llama/Llama-3.3-70B-Instruct-Turbo"
 OPENROUTER_DEFAULT_MODEL = "openai/gpt-4o-mini"
 #: Unverified (whatever the local Ollama server has pulled).
 OLLAMA_DEFAULT_MODEL = "llama3.1"
-#: Unverified (boto3 not installed where this table was refreshed).
-BEDROCK_DEFAULT_MODEL = "anthropic.claude-3-5-sonnet-20241022-v2:0"
+#: Bedrock (``bedrock-runtime`` Converse): Claude Opus 5.5 through the global
+#: cross-region inference profile, as listed in Anthropic's Bedrock model
+#: table. Current models are not invocable by bare model id (on-demand
+#: throughput is refused), so the id carries a profile prefix; use
+#: ``us.``/``eu.``/... instead of ``global.`` to pin a geography.
+BEDROCK_DEFAULT_MODEL = "global.anthropic.claude-opus-5-5"
 #: Unverified (Hub model id, no SDK-shipped evidence).
 HUGGINGFACE_DEFAULT_MODEL = "meta-llama/Llama-3.3-70B-Instruct"
 
@@ -358,10 +363,19 @@ class ModelProvider(ABC):
 
     Args:
         model: The model / deployment identifier this provider targets.
-        temperature: Default sampling temperature.
+        temperature: Default sampling temperature; ``None`` sends none and
+            leaves the model's own default in force.
         max_tokens: Default maximum tokens to generate (the class's
             :attr:`default_max_tokens` when omitted).
         system: Optional default system instruction applied to every call.
+        timeout: Per-request timeout in **seconds**, handed to the vendor SDK
+            client this provider builds (and applied to an injected Anthropic
+            or OpenAI client). ``None`` keeps the SDK's own default, which is
+            long -- ten minutes for Anthropic and OpenAI, none at all for
+            ``google-genai`` -- so set one for unattended runs. A timed-out
+            call is a transient error and is retried by the caller's
+            :class:`~adapt_agent.optimization.retry.RetryPolicy`; bound the
+            total with ``RetryPolicy(deadline=...)``.
     """
 
     name: str = "provider"
@@ -377,14 +391,22 @@ class ModelProvider(ABC):
         self,
         model: str,
         *,
-        temperature: float = 0.0,
+        temperature: float | None = 0.0,
         max_tokens: int | None = None,
         system: str | None = None,
+        timeout: float | None = None,
     ):
+        if timeout is not None:
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+                raise ValueError(f"timeout must be a positive number of seconds, got {timeout!r}")
         self.model = model
         self.temperature = temperature
         self.max_tokens = self.default_max_tokens if max_tokens is None else max_tokens
         self.system = system
+        self.timeout = None if timeout is None else float(timeout)
+        #: Per-thread usage accumulator, so a caller can attribute tokens to
+        #: its own call under concurrency (``last_usage`` is shared).
+        self._thread_local = threading.local()
         #: Usage of the most recent completed call, or ``None``.
         self.last_usage: TokenUsage | None = None
         #: Running total across every call on this instance.
@@ -544,6 +566,16 @@ class ModelProvider(ABC):
     def _record_usage(self, input_tokens: Any, output_tokens: Any) -> None:
         """Record one call's token counts in ``last_usage`` and ``usage``."""
         current = TokenUsage(_int(input_tokens), _int(output_tokens), 1)
+        mine = getattr(self._thread_local, "usage", None)
+        self._thread_local.usage = (
+            current
+            if mine is None
+            else TokenUsage(
+                mine.input_tokens + current.input_tokens,
+                mine.output_tokens + current.output_tokens,
+                mine.calls + 1,
+            )
+        )
         with self._usage_lock:
             self.last_usage = current
             self.usage = TokenUsage(
@@ -551,6 +583,64 @@ class ModelProvider(ABC):
                 self.usage.output_tokens + current.output_tokens,
                 self.usage.calls + 1,
             )
+
+    def _reset_thread_usage(self) -> None:
+        """Forget the calling thread's accumulated usage (see :meth:`_thread_usage`)."""
+        self._thread_local.usage = None
+
+    def _thread_usage(self) -> TokenUsage | None:
+        """Usage recorded on the calling thread since :meth:`_reset_thread_usage`.
+
+        ``last_usage`` is one slot shared by every thread using this provider,
+        so under a concurrent harness it belongs to whichever call finished
+        last. This is per thread: reset, call, read.
+        """
+        return getattr(self._thread_local, "usage", None)
+
+    def _checked_text(
+        self,
+        text: Any,
+        finish: Any,
+        *,
+        truncated: tuple[str, ...],
+        refused: tuple[str, ...] = (),
+        failed: tuple[str, ...] = (),
+    ) -> str:
+        """Return ``text``, or raise the typed error its finish reason calls for.
+
+        Shared by the providers whose response is ``(text, finish reason)``.
+        The comparison is case-insensitive; an unknown or missing reason is
+        treated as finished, and blank text is always :class:`EmptyResponseError`.
+        """
+        body: str = text if isinstance(text, str) else ""
+        reason = finish.lower() if isinstance(finish, str) else None
+        if reason is not None and reason in refused:
+            raise self._response_error(
+                RefusedResponseError,
+                f"withheld its output (finish reason {finish})",
+                stop_reason=finish,
+                partial_text=body,
+            )
+        if reason is not None and reason in truncated:
+            raise self._response_error(
+                TruncatedResponseError,
+                f"stopped at its token limit (finish reason {finish}, max_tokens="
+                f"{self.max_tokens}) before finishing; raise max_tokens",
+                stop_reason=finish,
+                partial_text=body,
+            )
+        if reason is not None and reason in failed:
+            raise self._response_error(
+                ProviderResponseError,
+                f"did not produce a usable completion (finish reason {finish})",
+                stop_reason=finish,
+                partial_text=body,
+            )
+        if not body.strip():
+            raise self._response_error(
+                EmptyResponseError, f"returned no text (finish reason {finish})", stop_reason=finish
+            )
+        return body
 
     def _response_error(
         self,
@@ -596,6 +686,21 @@ def _configure_sdk_retries(client: Any, sdk_max_retries: int | None) -> Any:
     if not callable(with_options):
         return client
     return with_options(max_retries=sdk_max_retries)
+
+
+def _configure_sdk_timeout(client: Any, timeout: float | None) -> Any:
+    """Return an injected ``client`` with its request timeout set to ``timeout``.
+
+    Only for a client that exposes ``with_options`` and a ``timeout`` (the
+    Anthropic and OpenAI clients); anything else is returned untouched, and
+    ``None`` leaves the client as configured.
+    """
+    if timeout is None or not hasattr(client, "timeout"):
+        return client
+    with_options = getattr(client, "with_options", None)
+    if not callable(with_options):
+        return client
+    return with_options(timeout=timeout)
 
 
 class CallableProvider(ModelProvider):
@@ -697,7 +802,13 @@ class AnthropicProvider(ModelProvider):
         super().__init__(model, **kw)
         self._api_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
         self._sdk_max_retries = sdk_max_retries
-        self._client = None if client is None else _configure_sdk_retries(client, sdk_max_retries)
+        self._client = (
+            None
+            if client is None
+            else _configure_sdk_timeout(
+                _configure_sdk_retries(client, sdk_max_retries), self.timeout
+            )
+        )
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -710,6 +821,8 @@ class AnthropicProvider(ModelProvider):
             kwargs: dict[str, Any] = {"api_key": self._api_key}
             if self._sdk_max_retries is not None:
                 kwargs["max_retries"] = self._sdk_max_retries
+            if self.timeout is not None:
+                kwargs["timeout"] = self.timeout
             self._client = anthropic.Anthropic(**kwargs)
         return self._client
 
@@ -825,12 +938,20 @@ class OpenAIProvider(ModelProvider):
         self._api_key = api_key or os.environ.get(self.api_key_env)
         self._base_url = base_url or self.default_base_url
         self._sdk_max_retries = sdk_max_retries
-        self._client = None if client is None else _configure_sdk_retries(client, sdk_max_retries)
+        self._client = (
+            None
+            if client is None
+            else _configure_sdk_timeout(
+                _configure_sdk_retries(client, sdk_max_retries), self.timeout
+            )
+        )
 
     def _client_kwargs(self) -> dict[str, Any]:
         kwargs: dict[str, Any] = {}
         if self._sdk_max_retries is not None:
             kwargs["max_retries"] = self._sdk_max_retries
+        if self.timeout is not None:
+            kwargs["timeout"] = self.timeout
         return kwargs
 
     def _get_client(self) -> Any:
@@ -927,7 +1048,9 @@ class OpenAIProvider(ModelProvider):
                 stop_reason=finish,
                 partial_text=content if isinstance(content, str) else "",
             )
-        if content is None:
+        if content is None or (isinstance(content, str) and not content.strip()):
+            # Blank is empty too: "" graded by a judge is a non-answer scored
+            # as an answer.
             raise self._response_error(
                 EmptyResponseError, f"returned no text (finish_reason={finish})", stop_reason=finish
             )
@@ -1064,6 +1187,14 @@ def _enum_name(value: Any) -> str | None:
     return name if isinstance(name, str) else str(name)
 
 
+def _legacy_enum_name(value: Any) -> str | None:
+    """Name of a ``google.generativeai`` proto enum (``.name``), else ``str``."""
+    if value is None:
+        return None
+    name = getattr(value, "name", None)
+    return name if isinstance(name, str) else str(value)
+
+
 class GeminiProvider(ModelProvider):
     """Google Gemini provider (uses the ``google-genai`` SDK, imported lazily).
 
@@ -1077,9 +1208,22 @@ class GeminiProvider(ModelProvider):
     (The legacy package, which is not maintained, keeps its old behaviour.)
     google-genai does not retry unless ``http_options.retry_options`` is set,
     so no retry layer stacks under the library's own.
+
+    Two defaults differ from the other providers, both on Google's guidance:
+
+    * ``temperature`` defaults to ``None`` -- nothing is sent and the model
+      uses its own default. Google "strongly recommends" leaving Gemini 3
+      models at ``1.0`` and warns that lower values can cause looping or
+      degraded reasoning. Pass ``temperature=`` explicitly to override.
+    * ``max_tokens`` defaults to 32768, because thinking tokens count against
+      ``max_output_tokens``; the old 1024 was spent thinking and every reply
+      came back ``MAX_TOKENS``.
     """
 
     name = "gemini"
+    #: Thinking counts toward ``max_output_tokens``; Google's guidance for an
+    #: existing app with a lower limit is to raise it to 32,768.
+    default_max_tokens = 32768
 
     def __init__(
         self,
@@ -1089,6 +1233,7 @@ class GeminiProvider(ModelProvider):
         client: Any = None,
         **kw: Any,
     ):
+        kw.setdefault("temperature", None)
         super().__init__(model, **kw)
         self._api_key = (
             api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
@@ -1101,7 +1246,11 @@ class GeminiProvider(ModelProvider):
             try:
                 from google import genai  # lazy, modern SDK
 
-                self._client = genai.Client(api_key=self._api_key)
+                client_kwargs: dict[str, Any] = {"api_key": self._api_key}
+                if self.timeout is not None:
+                    # google-genai takes its timeout in milliseconds.
+                    client_kwargs["http_options"] = {"timeout": int(self.timeout * 1000)}
+                self._client = genai.Client(**client_kwargs)
             except ImportError:
                 try:
                     import google.generativeai as genai_legacy  # lazy, legacy SDK
@@ -1128,13 +1277,62 @@ class GeminiProvider(ModelProvider):
 
     def complete(self, prompt: str, **overrides: Any) -> str:
         client = self._get_client()
-        if self._legacy:  # google.generativeai: not installed in CI, kept as it was
-            cfg = self._resolved(overrides)
-            full_prompt = f"{cfg['system']}\n\n{prompt}" if cfg["system"] else prompt
-            model = client.GenerativeModel(self.model)
-            response = model.generate_content(full_prompt)
-            return getattr(response, "text", "") or ""
+        if self._legacy:
+            return self._complete_legacy(client, prompt, overrides)
         return self._generate(client, prompt, self._config(overrides))
+
+    def _complete_legacy(self, client: Any, prompt: str, overrides: dict[str, Any]) -> str:
+        """The unmaintained ``google.generativeai`` path.
+
+        Sends the token limit and sampling parameters, keeps the system text
+        out of the prompt where the package's ``GenerativeModel`` accepts
+        ``system_instruction``, and reads the block / finish reason instead of
+        returning ``""`` for a blocked or truncated reply.
+        """
+        cfg = self._resolved(overrides)
+        sampling = self._sampling(overrides)
+        generation_config: dict[str, Any] = {"max_output_tokens": cfg["max_tokens"], **sampling}
+        model_cls = client.GenerativeModel
+        full_prompt = prompt
+        if cfg["system"] and _accepts_keyword(model_cls, "system_instruction"):
+            model = model_cls(self.model, system_instruction=cfg["system"])
+        else:
+            model = model_cls(self.model)
+            if cfg["system"]:
+                full_prompt = f"{cfg['system']}\n\n{prompt}"
+        generate = model.generate_content
+        call_kwargs: dict[str, Any] = {}
+        if _accepts_keyword(generate, "generation_config"):
+            call_kwargs["generation_config"] = generation_config
+        if self.timeout is not None and _accepts_keyword(generate, "request_options"):
+            call_kwargs["request_options"] = {"timeout": self.timeout}
+        response = generate(full_prompt, **call_kwargs)
+        feedback = getattr(response, "prompt_feedback", None)
+        blocked = _legacy_enum_name(getattr(feedback, "block_reason", None))
+        if blocked and blocked not in ("BLOCK_REASON_UNSPECIFIED", "0"):
+            raise self._response_error(
+                RefusedResponseError,
+                f"blocked the prompt (block_reason={blocked})",
+                stop_reason=blocked,
+            )
+        candidates = getattr(response, "candidates", None)
+        finish = None
+        if candidates:
+            try:
+                finish = _legacy_enum_name(getattr(candidates[0], "finish_reason", None))
+            except Exception:  # noqa: BLE001 -- an unindexable container
+                finish = None
+        try:
+            # `.text` raises ValueError when the candidate carries no text part.
+            text = response.text
+        except Exception:  # noqa: BLE001
+            text = ""
+        return self._checked_text(
+            text,
+            finish,
+            truncated=("max_tokens", "2"),
+            refused=tuple(r.lower() for r in _GEMINI_BLOCKED) + ("3", "4"),
+        )
 
     def complete_json(self, prompt: str, schema: dict[str, Any], **overrides: Any) -> str:
         client = self._get_client()
@@ -1189,7 +1387,7 @@ class GeminiProvider(ModelProvider):
                 stop_reason=finish,
                 partial_text=text,
             )
-        if not text:
+        if not text.strip():
             raise self._response_error(
                 EmptyResponseError, f"returned no text (finish_reason={finish})", stop_reason=finish
             )
@@ -1199,8 +1397,12 @@ class GeminiProvider(ModelProvider):
 class MistralProvider(ModelProvider):
     """Mistral provider (uses the ``mistralai`` SDK, imported lazily).
 
-    The SDK is not verified against this code (it is not a test dependency),
-    so the request and response shapes are unchanged and no stop reason is read.
+    The SDK is not a test dependency, so the request shape is the documented
+    one and is exercised only against stubs. The response's ``finish_reason``
+    is read: ``length`` / ``model_length`` raise
+    :class:`TruncatedResponseError`, ``error`` raises
+    :class:`ProviderResponseError`, and blank text raises
+    :class:`EmptyResponseError`.
     """
 
     name = "mistral"
@@ -1223,7 +1425,10 @@ class MistralProvider(ModelProvider):
                 from mistralai import Mistral  # lazy
             except ImportError as exc:  # pragma: no cover
                 raise ImportError("MistralProvider requires 'mistralai'") from exc
-            self._client = Mistral(api_key=self._api_key)
+            client_kwargs: dict[str, Any] = {"api_key": self._api_key}
+            if self.timeout is not None:
+                client_kwargs["timeout_ms"] = int(self.timeout * 1000)  # the SDK takes ms
+            self._client = Mistral(**client_kwargs)
         return self._client
 
     def complete(self, prompt: str, **overrides: Any) -> str:
@@ -1241,14 +1446,39 @@ class MistralProvider(ModelProvider):
             **sampling,
         }
         response = self._call_remembering(client.chat.complete, kwargs)
-        return response.choices[0].message.content or ""
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            self._record_usage(
+                getattr(usage, "prompt_tokens", 0), getattr(usage, "completion_tokens", 0)
+            )
+        choice = response.choices[0]
+        content = getattr(choice.message, "content", None)
+        # A reasoning model returns a list of chunks; only the text ones are the answer.
+        text = _join_text_blocks(content) if isinstance(content, list) else content
+        return self._checked_text(
+            text,
+            getattr(choice, "finish_reason", None),
+            truncated=("length", "model_length"),
+            refused=("content_filter",),
+            failed=("error",),
+        )
 
 
 class CohereProvider(ModelProvider):
     """Cohere provider (uses the ``cohere`` SDK v2, imported lazily).
 
-    The SDK is not verified against this code (it is not a test dependency),
-    so the request and response shapes are unchanged and no stop reason is read.
+    The SDK is not a test dependency, so the request shape is the documented
+    v2 one and is exercised only against stubs. ``max_tokens`` is sent, and
+    the response's ``finish_reason`` is read: ``MAX_TOKENS`` raises
+    :class:`TruncatedResponseError`, ``ERROR`` / ``TIMEOUT`` raise
+    :class:`ProviderResponseError`, and blank text raises
+    :class:`EmptyResponseError`.
+
+    Args:
+        sdk_max_retries: Retry count for the SDK's own retry layer (default
+            ``0``, so it does not stack under the library's
+            :class:`~adapt_agent.optimization.retry.RetryPolicy`). ``None``
+            keeps the SDK default (2).
     """
 
     name = "cohere"
@@ -1262,6 +1492,7 @@ class CohereProvider(ModelProvider):
         client: Any = None,
         **kw: Any,
     ):
+        self._sdk_max_retries = kw.pop("sdk_max_retries", 0)
         super().__init__(model, **kw)
         self._api_key = api_key or os.environ.get("COHERE_API_KEY")
         self._client = client
@@ -1272,7 +1503,12 @@ class CohereProvider(ModelProvider):
                 import cohere  # lazy
             except ImportError as exc:  # pragma: no cover
                 raise ImportError("CohereProvider requires 'cohere'") from exc
-            self._client = cohere.ClientV2(api_key=self._api_key)
+            client_kwargs: dict[str, Any] = {"api_key": self._api_key}
+            if self.timeout is not None:
+                client_kwargs["timeout"] = self.timeout
+            if self._sdk_max_retries is not None:
+                client_kwargs["max_retries"] = self._sdk_max_retries
+            self._client = cohere.ClientV2(**client_kwargs)
         return self._client
 
     def complete(self, prompt: str, **overrides: Any) -> str:
@@ -1283,20 +1519,50 @@ class CohereProvider(ModelProvider):
         if cfg["system"]:
             messages.append({"role": "system", "content": cfg["system"]})
         messages.append({"role": "user", "content": prompt})
-        kwargs: dict[str, Any] = {"model": self.model, "messages": messages, **sampling}
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": cfg["max_tokens"],
+            **sampling,
+        }
         response = self._call_remembering(client.chat, kwargs)
-        return _join_text_blocks(getattr(response.message, "content", ""))
+        tokens = getattr(getattr(response, "usage", None), "tokens", None)
+        if tokens is not None:
+            self._record_usage(
+                getattr(tokens, "input_tokens", 0), getattr(tokens, "output_tokens", 0)
+            )
+        finish = getattr(response, "finish_reason", None)
+        return self._checked_text(
+            _join_text_blocks(getattr(response.message, "content", "") or ""),
+            finish if isinstance(finish, str) else _enum_name(finish),
+            truncated=("max_tokens",),
+            failed=("error", "timeout"),
+        )
 
 
 class BedrockProvider(ModelProvider):
     """AWS Bedrock provider via the Converse API (uses ``boto3``, imported lazily).
 
-    ``boto3`` is not verified against this code (it is not a test dependency),
-    so the request and response shapes are unchanged and no stop reason is read.
+    ``boto3`` is not a test dependency, so the request shape is the documented
+    Converse one and is exercised only against stubs. The response's
+    ``stopReason`` is read: ``max_tokens`` / ``model_context_window_exceeded``
+    raise :class:`TruncatedResponseError`, ``content_filtered`` /
+    ``guardrail_intervened`` raise :class:`RefusedResponseError`,
+    ``malformed_model_output`` / ``malformed_tool_use`` raise
+    :class:`ProviderResponseError`, and blank text raises
+    :class:`EmptyResponseError`.
+
+    Args:
+        sdk_max_retries: Retries botocore itself makes (default ``0``, so its
+            retry layer does not stack under the library's
+            :class:`~adapt_agent.optimization.retry.RetryPolicy`). ``None``
+            keeps botocore's default. Ignored for an injected ``client``.
     """
 
     name = "bedrock"
     max_temperature = 1.0
+    #: Current Claude models think, and thinking counts against ``maxTokens``.
+    default_max_tokens = 16000
 
     def __init__(
         self,
@@ -1306,6 +1572,7 @@ class BedrockProvider(ModelProvider):
         client: Any = None,
         **kw: Any,
     ):
+        self._sdk_max_retries = kw.pop("sdk_max_retries", 0)
         super().__init__(model, **kw)
         self._region = region_name or os.environ.get("AWS_REGION", "us-east-1")
         self._client = client
@@ -1316,7 +1583,25 @@ class BedrockProvider(ModelProvider):
                 import boto3  # lazy
             except ImportError as exc:  # pragma: no cover
                 raise ImportError("BedrockProvider requires 'boto3'") from exc
-            self._client = boto3.client("bedrock-runtime", region_name=self._region)
+            client_kwargs: dict[str, Any] = {"region_name": self._region}
+            options: dict[str, Any] = {}
+            if self.timeout is not None:
+                options["read_timeout"] = self.timeout
+                options["connect_timeout"] = min(self.timeout, 60.0)
+            if self._sdk_max_retries is not None:
+                # `total_max_attempts` counts the first request, unlike the
+                # legacy-mode `max_attempts`.
+                options["retries"] = {
+                    "total_max_attempts": self._sdk_max_retries + 1,
+                    "mode": "standard",
+                }
+            if options:
+                import importlib
+
+                # botocore ships with boto3.
+                config_cls = importlib.import_module("botocore.config").Config
+                client_kwargs["config"] = config_cls(**options)
+            self._client = boto3.client("bedrock-runtime", **client_kwargs)
         return self._client
 
     def complete(self, prompt: str, **overrides: Any) -> str:
@@ -1351,12 +1636,29 @@ class BedrockProvider(ModelProvider):
                 return client.converse(**retry)
 
         response = _converse(**kwargs)
-        blocks = response["output"]["message"]["content"]
-        return "".join(b.get("text", "") for b in blocks)
+        usage = response.get("usage") if isinstance(response, dict) else None
+        if isinstance(usage, dict):
+            self._record_usage(usage.get("inputTokens", 0), usage.get("outputTokens", 0))
+        message = (response.get("output") or {}).get("message") or {}
+        blocks = message.get("content") or []
+        text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        return self._checked_text(
+            text,
+            response.get("stopReason"),
+            truncated=("max_tokens", "model_context_window_exceeded"),
+            refused=("content_filtered", "guardrail_intervened"),
+            failed=("malformed_model_output", "malformed_tool_use"),
+        )
 
 
 class HuggingFaceProvider(ModelProvider):
-    """Hugging Face Inference provider (uses ``huggingface_hub``, imported lazily)."""
+    """Hugging Face Inference provider (uses ``huggingface_hub``, imported lazily).
+
+    The response's ``finish_reason`` is read: ``length`` raises
+    :class:`TruncatedResponseError`, ``content_filter`` raises
+    :class:`RefusedResponseError`, and blank text raises
+    :class:`EmptyResponseError`.
+    """
 
     name = "huggingface"
 
@@ -1380,7 +1682,10 @@ class HuggingFaceProvider(ModelProvider):
                 from huggingface_hub import InferenceClient  # lazy
             except ImportError as exc:  # pragma: no cover
                 raise ImportError("HuggingFaceProvider requires 'huggingface_hub'") from exc
-            self._client = InferenceClient(model=self.model, token=self._api_key)
+            client_kwargs: dict[str, Any] = {"model": self.model, "token": self._api_key}
+            if self.timeout is not None:
+                client_kwargs["timeout"] = self.timeout
+            self._client = InferenceClient(**client_kwargs)
         return self._client
 
     def complete(self, prompt: str, **overrides: Any) -> str:
@@ -1395,7 +1700,18 @@ class HuggingFaceProvider(ModelProvider):
         response = self._call_remembering(
             lambda **kw: client.chat_completion(messages, **kw), kwargs
         )
-        return response.choices[0].message.content or ""
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            self._record_usage(
+                getattr(usage, "prompt_tokens", 0), getattr(usage, "completion_tokens", 0)
+            )
+        choice = response.choices[0]
+        return self._checked_text(
+            getattr(choice.message, "content", None),
+            getattr(choice, "finish_reason", None),
+            truncated=("length",),
+            refused=("content_filter",),
+        )
 
 
 # -- registry -----------------------------------------------------------------

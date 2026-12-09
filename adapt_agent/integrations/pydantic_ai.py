@@ -132,6 +132,7 @@ for an agent you did not build, pass the capability per run instead.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import dataclasses
 from collections.abc import AsyncIterator, Callable, Mapping
@@ -140,7 +141,13 @@ from typing import TYPE_CHECKING, Any
 
 from adapt_agent.core.governance import GovernanceGate, ToolDecision, ToolPolicy
 from adapt_agent.exceptions import SecurityBlockedError
-from adapt_agent.integrations._common import as_state, build_gate, optional_import, traced
+from adapt_agent.integrations._common import (
+    as_state,
+    build_gate,
+    optional_import,
+    traced,
+    with_rendering,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from adapt_agent.adversarial import AdversarialDefense
@@ -253,7 +260,31 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
     wrapper = optional_import("pydantic_ai.models.wrapper", "pydantic-ai", "governance_capability")
     tools = optional_import("pydantic_ai.tools", "pydantic-ai", "governance_capability")
 
-    request_parts = (messages.UserPromptPart, messages.ToolReturnPart, messages.RetryPromptPart)
+    def _part_types(*names: str) -> tuple[type, ...]:
+        found = (getattr(messages, name, None) for name in names)
+        return tuple(kind for kind in found if isinstance(kind, type))
+
+    # Everything a model reads that the developer did not write: the user's
+    # prompt, and whatever a tool returned -- a function tool (a request part),
+    # or a provider-hosted one such as web search or code execution, whose
+    # return arrives *inside* the model's response and is replayed with the
+    # history. System prompts and instructions are the developer's own.
+    tool_return_parts = _part_types(
+        "BaseToolReturnPart", "ToolReturnPart", "NativeToolReturnPart", "BuiltinToolReturnPart"
+    )
+    hosted_return_parts = _part_types("NativeToolReturnPart", "BuiltinToolReturnPart")
+    untrusted_parts = (
+        messages.UserPromptPart,
+        messages.RetryPromptPart,
+        *tool_return_parts,
+        *_part_types("RetryFeedbackPart", "CompactionPart", "SpeechPart"),
+    )
+    # What the model itself wrote in a response, beyond plain text.
+    authored_parts = (
+        messages.TextPart,
+        *_part_types("ThinkingPart", "CompactionPart", "SpeechPart"),
+    )
+    speech_parts = _part_types("SpeechPart")
 
     class _ScreenedStreamModel(wrapper.WrapperModel):  # type: ignore[name-defined]
         """Drains a streamed response, screens it, then replays it.
@@ -284,7 +315,7 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
             ) as live:
                 events = [event async for event in live]
                 response = live.get()
-            self._governance._screen_response(response, model_request_parameters)
+            await self._governance._screen_response(response, model_request_parameters)
             yield models.CompletedStreamedResponse(
                 response, model_request_parameters=model_request_parameters, replay_events=events
             )
@@ -391,10 +422,10 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
             texts: list[dict[str, Any]] = []
             for message in request_context.messages:
                 for part in getattr(message, "parts", ()):
-                    if not isinstance(part, request_parts) or id(part) in self._screened:
+                    if not isinstance(part, untrusted_parts) or id(part) in self._screened:
                         continue
                     self._screened[id(part)] = part
-                    content = getattr(part, "content", None)
+                    content = _part_content(part)
                     # A RetryPromptPart's non-string content is Pydantic's own
                     # validation report on the model's arguments, not new input.
                     if isinstance(part, messages.RetryPromptPart) and not isinstance(content, str):
@@ -402,28 +433,64 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
                     role = "user" if isinstance(part, messages.UserPromptPart) else "tool"
                     texts.append({"role": role, "content": content})
             # Policy runs on every request, even with nothing new to screen: a
-            # tool may have changed `deps` since the last one.
-            self.gate.review_input(texts, state=self._state(ctx, texts))
+            # tool may have changed `deps` since the last one. Off the event
+            # loop: a scan of a long tool return is CPU work.
+            state = self._state(ctx, texts)
+            await asyncio.to_thread(self.gate.review_input, texts, state=state)
             return request_context
 
         async def after_model_request(
             self, ctx: Any, *, request_context: Any, response: Any
         ) -> Any:
-            self.gate.review_output(_response_texts(response))
+            await self._review_response(response, [])
             return response
+
+        async def _review_response(self, response: Any, extra: list[Any]) -> None:
+            """Screen one model response: what it wrote, and what hosted tools fed it.
+
+            A provider-hosted tool (web search, code execution, a hosted MCP
+            server) runs inside the model request, so no tool hook ever sees
+            it; its return part is the first -- and only -- place the content
+            is visible. It is screened as the tool result it is. The model has
+            already read it, so a block here ends the run rather than
+            preventing the read; ``on_tool_violation="refuse"`` cannot apply.
+            """
+            authored = [*_response_texts(response), *extra]
+            hosted = [
+                part
+                for part in response.parts
+                if isinstance(part, hosted_return_parts) and id(part) not in self._screened
+            ]
+
+            def review() -> list[ToolDecision]:
+                self.gate.review_output(authored)
+                return [
+                    self.gate.check_tool_result(
+                        str(getattr(part, "tool_name", "") or "hosted_tool"),
+                        getattr(part, "content", None),
+                    )
+                    for part in hosted
+                ]
+
+            for part, decision in zip(hosted, await asyncio.to_thread(review), strict=True):
+                self._observe(decision)
+                if decision.blocked:
+                    raise SecurityBlockedError(decision.reason, list(decision.threats))
+                self._screened[id(part)] = part
 
         def get_wrapper_model(self, model: Any) -> Any:
             return _ScreenedStreamModel(model, self) if self.buffer_streams else None
 
-        def _screen_response(self, response: Any, parameters: Any) -> None:
+        async def _screen_response(self, response: Any, parameters: Any) -> None:
             output_tools = {tool.name for tool in getattr(parameters, "output_tools", ())}
-            payload: list[Any] = list(_response_texts(response))
-            payload.extend(
-                part.args
-                for part in response.parts
-                if isinstance(part, messages.ToolCallPart) and part.tool_name in output_tools
+            await self._review_response(
+                response,
+                [
+                    part.args
+                    for part in response.parts
+                    if isinstance(part, messages.ToolCallPart) and part.tool_name in output_tools
+                ],
             )
-            self.gate.review_output(payload)
 
         # -- output -----------------------------------------------------------
 
@@ -431,7 +498,7 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
             # Plain text was screened at `after_model_request`; a deferred-request
             # bundle is not an answer (its calls are screened when they run).
             if not isinstance(output, (str, tools.DeferredToolRequests)):
-                self.gate.review_output(output)
+                await asyncio.to_thread(self.gate.review_output, output)
             return output
 
         # -- tools ------------------------------------------------------------
@@ -445,7 +512,9 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
         async def before_tool_execute(
             self, ctx: Any, *, call: Any, tool_def: Any, args: Any
         ) -> Any:
-            decision = self.gate.check_tool_call(tool_def.name, args, state=self._state(ctx, []))
+            decision = await asyncio.to_thread(
+                self.gate.check_tool_call, tool_def.name, args, state=self._state(ctx, [])
+            )
             self._observe(decision)
             action = decision.resolve(approvals_supported=self.approvals)
             if action == "ask":
@@ -471,8 +540,11 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
         async def after_tool_execute(
             self, ctx: Any, *, call: Any, tool_def: Any, args: Any, result: Any
         ) -> Any:
-            decision = self.gate.check_tool_result(
-                tool_def.name, result, state=self._state(ctx, [])
+            decision = await asyncio.to_thread(
+                self.gate.check_tool_result,
+                tool_def.name,
+                with_rendering(result),
+                state=self._state(ctx, []),
             )
             self._observe(decision)
             if decision.blocked:
@@ -500,8 +572,22 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
                 },
             )
 
-    def _response_texts(response: Any) -> list[str]:
-        return [part.content for part in response.parts if isinstance(part, messages.TextPart)]
+    def _part_content(part: Any) -> Any:
+        if isinstance(part, speech_parts):
+            return getattr(part, "transcript", None)
+        return getattr(part, "content", None)
+
+    def _response_texts(response: Any) -> list[Any]:
+        # Text, and the rest of what the model wrote: thinking (returned to the
+        # caller and replayed to the model), a compaction summary, a spoken
+        # transcript. Binary file parts carry no text and are not screened.
+        return [
+            content
+            for part in response.parts
+            if isinstance(part, authored_parts)
+            and isinstance(content := _part_content(part), str)
+            and content
+        ]
 
     GovernanceCapability.__module__ = __name__
     _CAPABILITY_CLASS = GovernanceCapability

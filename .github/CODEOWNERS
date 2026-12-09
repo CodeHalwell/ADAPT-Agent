@@ -13,9 +13,19 @@
 /adapt_agent/adapters/        @CodeHalwell
 /adapt_agent/integrations/    @CodeHalwell
 
+# The optimizer decides what counts as an improvement, and the CLI turns that
+# into an exit code a CI job trusts. Loosening either makes a failing gate pass
+# just as surely as loosening a security test does.
+/adapt_agent/optimization/    @CodeHalwell
+/adapt_agent/cli/             @CodeHalwell
+
 /tests/                       @CodeHalwell
-/scripts/mutation_check.py    @CodeHalwell
-/scripts/heldout_check.py     @CodeHalwell
+/scripts/                     @CodeHalwell
+# The regression journal the mutation check replays.
+/.jules/                      @CodeHalwell
 /.github/                     @CodeHalwell
+# What gets built, published and installed.
+/pyproject.toml               @CodeHalwell
+/MANIFEST.in                  @CodeHalwell
 /docs/security.md             @CodeHalwell
 /SECURITY.md                  @CodeHalwell

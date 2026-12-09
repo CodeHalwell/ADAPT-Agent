@@ -173,6 +173,24 @@ class Middleware:
         del self._middleware_metadata[name]
         return True
 
+    @staticmethod
+    def _checked(middleware: Callable, returned: Any) -> dict[str, Any]:
+        """The stage's return value, or ``TypeError`` if it is not the data.
+
+        A stage that mutates in place and forgets ``return data`` hands back
+        ``None``; the next stage (or the caller) then failed somewhere
+        unrelated with ``'NoneType' object is not subscriptable``. That is a
+        stage failure like any other, so it is raised *here*, named, and
+        handled by the pipeline's ``fail_closed`` setting: abort, or log and
+        carry on with the data as the stage left it.
+        """
+        if not isinstance(returned, dict):
+            raise TypeError(
+                f"middleware {getattr(middleware, '__name__', middleware)!r} returned "
+                f"{type(returned).__name__}, not the data dict (missing `return data`?)"
+            )
+        return returned
+
     def process_input(self, data: dict[str, Any], copy: bool = True) -> dict[str, Any]:
         """Process data through pre-middleware pipeline.
 
@@ -194,7 +212,7 @@ class Middleware:
 
         for middleware in self._pre_middleware:
             try:
-                result = middleware(result)
+                result = self._checked(middleware, middleware(result))
             except Exception as e:
                 if self.fail_closed:
                     logger.error(
@@ -234,7 +252,7 @@ class Middleware:
 
         for middleware in self._post_middleware:
             try:
-                result = middleware(result)
+                result = self._checked(middleware, middleware(result))
             except Exception as e:
                 if self.fail_closed:
                     logger.error(

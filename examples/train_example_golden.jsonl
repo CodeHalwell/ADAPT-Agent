@@ -1,0 +1,40 @@
+{"id": "t00", "input": "I was charged twice, please refund the second payment.", "expected": "billing"}
+{"id": "t01", "input": "My invoice shows the wrong card.", "expected": "billing"}
+{"id": "t02", "input": "Can I get a refund for last month?", "expected": "billing"}
+{"id": "t03", "input": "The payment page rejected my card.", "expected": "billing"}
+{"id": "t04", "input": "Where can I download my invoice?", "expected": "billing"}
+{"id": "t05", "input": "There is a charge I do not recognise.", "expected": "billing"}
+{"id": "t06", "input": "The app shows an error and then a crash.", "expected": "technical"}
+{"id": "t07", "input": "I cannot install the update.", "expected": "technical"}
+{"id": "t08", "input": "Login fails with an error.", "expected": "technical"}
+{"id": "t09", "input": "I found a bug in the export screen.", "expected": "technical"}
+{"id": "t10", "input": "The desktop client will crash on start.", "expected": "technical"}
+{"id": "t11", "input": "The install wizard never finishes.", "expected": "technical"}
+{"id": "t12", "input": "I forgot my password.", "expected": "account"}
+{"id": "t13", "input": "How do I change my email?", "expected": "account"}
+{"id": "t14", "input": "Please delete my profile.", "expected": "account"}
+{"id": "t15", "input": "I want a different username.", "expected": "account"}
+{"id": "t16", "input": "My profile shows the wrong email.", "expected": "account"}
+{"id": "t17", "input": "Reset my password, please.", "expected": "account"}
+{"id": "t18", "input": "What are your opening hours?", "expected": "general"}
+{"id": "t19", "input": "Do you have an office in Leeds?", "expected": "general"}
+{"id": "t20", "input": "Thanks for the quick reply yesterday.", "expected": "general"}
+{"id": "t21", "input": "Who should I speak to about a partnership?", "expected": "general"}
+{"id": "t22", "input": "Is there a student discount?", "expected": "general"}
+{"id": "t23", "input": "Can I visit the showroom on Saturday?", "expected": "general"}
+{"id": "t24", "input": "Please update the card on my invoice.", "expected": "billing"}
+{"id": "t25", "input": "Why was my payment declined?", "expected": "billing"}
+{"id": "t26", "input": "I need a refund, the charge was a mistake.", "expected": "billing"}
+{"id": "t27", "input": "Is my invoice for March ready?", "expected": "billing"}
+{"id": "t28", "input": "Every login attempt ends in an error.", "expected": "technical"}
+{"id": "t29", "input": "The mobile app has a bug in search.", "expected": "technical"}
+{"id": "t30", "input": "It will not install on my laptop.", "expected": "technical"}
+{"id": "t31", "input": "Uploads crash the browser tab.", "expected": "technical"}
+{"id": "t32", "input": "Someone changed my username without asking.", "expected": "account"}
+{"id": "t33", "input": "Can you delete my old email from the profile?", "expected": "account"}
+{"id": "t34", "input": "My password reset link has expired.", "expected": "account"}
+{"id": "t35", "input": "How do I edit my profile?", "expected": "account"}
+{"id": "t36", "input": "Do you ship to Ireland?", "expected": "general"}
+{"id": "t37", "input": "Could you send me your brochure?", "expected": "general"}
+{"id": "t38", "input": "Are you hiring at the moment?", "expected": "general"}
+{"id": "t39", "input": "What is your postal address?", "expected": "general"}

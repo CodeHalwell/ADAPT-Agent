@@ -137,15 +137,117 @@ def _unwrap_crewai_output(value: Any) -> Any:
 
 
 def _is_claude_result_message(value: Any) -> bool:
-    """Claude Agent SDK ``ResultMessage``: final ``result`` text + ``subtype``."""
+    """Claude Agent SDK ``ResultMessage``: final ``result`` text + ``subtype``.
+
+    An *error* result (``is_error`` set, or an ``error_*`` subtype such as
+    ``error_max_turns``) matches too, even though it carries no ``result``
+    text: it is the run's terminal message, and it says there is no answer.
+    """
     if not hasattr(value, "subtype"):
         return False
     result = getattr(value, "result", None)
-    return isinstance(result, str)
+    return isinstance(result, str) or _is_error_result(value)
+
+
+def _is_error_result(value: Any) -> bool:
+    """A terminal run-result message reporting that the run failed.
+
+    Shape-based (Claude Agent SDK ``ResultMessage``): a ``subtype`` *and* a
+    ``result`` slot, with ``is_error`` true or an ``error*`` subtype. A stream
+    that ends in one has no final answer -- text an earlier turn produced on
+    the way to the failure is not it.
+    """
+    if not (hasattr(value, "subtype") and hasattr(value, "result")):
+        return False
+    if getattr(value, "is_error", False) is True:
+        return True
+    subtype = getattr(value, "subtype", None)
+    return isinstance(subtype, str) and subtype.lower().startswith("error")
 
 
 def _unwrap_claude_result_message(value: Any) -> Any:
+    if _is_error_result(value):
+        return ""
     return getattr(value, "result", None)
+
+
+# -- message roles ---------------------------------------------------------------
+
+_ASSISTANT_ROLES = frozenset({"assistant", "ai", "model", "aimessage", "assistantmessage"})
+_OTHER_ROLES = frozenset(
+    {
+        "user",
+        "human",
+        "system",
+        "developer",
+        "tool",
+        "function",
+        "tool_result",
+        "humanmessage",
+        "usermessage",
+        "systemmessage",
+        "toolmessage",
+        "functionmessage",
+    }
+)
+
+
+def _role_token(raw: Any) -> str | None:
+    """Normalise a role-ish value (string or enum) to a known role token."""
+    raw = getattr(raw, "value", raw)
+    if not isinstance(raw, str):
+        return None
+    token = raw.strip().lower()
+    if token.endswith("chunk"):  # LangChain streaming: "AIMessageChunk"
+        token = token[: -len("chunk")]
+    if token in _ASSISTANT_ROLES:
+        return "assistant"
+    if token in _OTHER_ROLES:
+        return "other"
+    return None
+
+
+def _message_role(item: Any) -> str | None:
+    """Classify a stream element as ``"assistant"``, ``"other"`` or unknown.
+
+    ``"other"`` covers every speaker whose text is *not* the agent's answer:
+    the user's prompt, a system prompt, a tool result. ``None`` means the
+    element carries no recognisable role (a plain record, a content block, a
+    framework result object), so role filtering does not apply to it.
+
+    Recognised: a ``role`` (OpenAI/Anthropic dicts and SDK objects, Microsoft
+    Agent Framework's enum-like role), a LangChain ``type`` (``human`` /
+    ``ai`` / ``tool`` / ...), a Google ADK event's ``author`` and
+    ``content.role``, and -- for the Claude Agent SDK, whose message classes
+    carry neither -- the class name (``UserMessage`` / ``AssistantMessage`` /
+    ``SystemMessage``).
+    """
+    if item is None or isinstance(item, (str, bytes, int, float, bool)):
+        return None
+    if isinstance(item, Mapping):
+        for key in ("role", "type"):
+            role = _role_token(item.get(key))
+            if role is not None:
+                return role
+        return None
+    try:
+        for name in ("role", "type"):
+            role = _role_token(getattr(item, name, None))
+            if role is not None:
+                return role
+        content = getattr(item, "content", None)
+        if content is not None and hasattr(content, "parts"):
+            role = _role_token(getattr(content, "role", None))
+            if role is not None:
+                return role
+            if _role_token(getattr(item, "author", None)) == "other":
+                return "other"
+    except Exception:
+        return None
+    class_name = type(item).__name__.lower()
+    # Only ``*Message`` class names: a record class that happens to be called
+    # ``Model`` or ``Tool`` is not a conversation turn.
+    return _role_token(class_name) if class_name.endswith("message") else None
 
 
 def _is_maf_response(value: Any) -> bool:
@@ -479,6 +581,23 @@ def _unwrap_stream(value: Sequence[Any], depth: int) -> Any:
     for item in reversed(value):
         if item is None or isinstance(item, (str, bytes, int, float, bool)):
             continue
+        if _is_error_result(item):
+            # The run failed: there is no payload, and what an earlier turn
+            # said on the way to the failure is not one.
+            return ""
+        role = _message_role(item)
+        if role == "other":
+            # The user's prompt or a tool result is never the agent's answer.
+            continue
+        if role == "assistant":
+            # The final assistant turn *is* the answer, even when it is empty.
+            # When it cannot be peeled here (a plain ``{"role", "content"}``
+            # dict), the stream goes back whole and text extraction -- which
+            # applies the same role rules -- reads the answer out of it.
+            unwrapped = _unwrap_envelope(item, depth - 1)
+            if unwrapped is item or unwrapped is None or unwrapped == "":
+                return value
+            return unwrapped
         if _is_declared_model(item) and not _is_recognised_wrapper(item):
             # A list of declared *records* is the answer, not a stream with the
             # answer in its last element. Converting one and returning it would
@@ -636,10 +755,31 @@ def _extract_sequence(value: Sequence[Any], depth: int) -> Any:
     """Scan a message/event stream from the end for the final extractable text."""
     if not value:
         return ""
+    conversation = False
     for item in reversed(value):
+        if _is_error_result(item):
+            # The run ended in an error result (e.g. Claude ``error_max_turns``):
+            # there is no answer, and interim text from an earlier turn must
+            # not be scored as one.
+            return ""
+        role = _message_role(item)
+        if role == "other":
+            # A user prompt, system prompt or tool result is never the answer.
+            # Scoring it would let an agent that said nothing "answer" with
+            # the question, or with whatever a tool returned.
+            conversation = True
+            continue
         extracted = _extract(item, depth - 1)
+        if role == "assistant":
+            # The *final* assistant turn is the answer. If it is empty (the
+            # run stopped on a tool call, or the model returned nothing), the
+            # output is empty -- an earlier turn's text is not the answer.
+            return extracted if isinstance(extracted, str) else ""
         if isinstance(extracted, str) and extracted.strip():
             return extracted
+    if conversation:
+        # A conversation with no assistant turn at all: the agent said nothing.
+        return ""
     # No element yielded text: hand the sequence back unchanged so structured
     # outputs (e.g. a list of records scored by a custom metric) survive.
     return value

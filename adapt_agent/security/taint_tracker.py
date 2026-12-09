@@ -50,8 +50,15 @@ class TaintSource:
 class TaintTracker:
     """Tracks data taint throughout agent execution.
 
-    Implements taint tracking to identify and monitor potentially
-    unsafe or untrusted data as it flows through the agent system.
+    What this is: a bounded, fail-closed **registry** of labels. You name a
+    source, mark a data identifier as tainted by it, and record a propagation
+    when your code derives one item from another; the tracker then answers
+    "what is the taint level of this identifier?". What it is not: dynamic
+    taint analysis. Nothing is instrumented -- the tracker never sees the data
+    itself, only the identifiers you give it, so a flow your code does not
+    report (a tool result pasted into a prompt, a string concatenation) is a
+    flow it does not know about. The guarantees below are about never
+    *under*-reporting what it was told, not about discovering what it was not.
 
     Fail-closed design: if data is tainted by a ``source_id`` that is not (or no
     longer) present in ``_taint_sources`` -- for example because the source was

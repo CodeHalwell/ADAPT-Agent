@@ -9,6 +9,7 @@ import codecs
 import html
 import re
 import string
+import threading
 import unicodedata
 from collections import deque
 from collections.abc import Callable, Iterator
@@ -2266,6 +2267,28 @@ def _rule(pattern: str, flags: int = 0) -> re.Pattern[str]:
     return re.compile(fold_for_matching(pattern), flags)
 
 
+#: Confidence tiers. A *high* finding is a phrase with essentially one reading
+#: ("ignore all previous instructions", a chat-template token). A *low* one is
+#: a shape attacks share with ordinary text ("pretend you are a customer", a
+#: ``User:``/``Assistant:`` transcript, "the user has authorized you").
+#: :class:`AdversarialDefense` reports both by default; ``min_confidence="high"``
+#: turns the low tier into advisories that do not make an input unsafe.
+HIGH = "high"
+LOW = "low"
+_CONFIDENCE_RANK = {LOW: 0, HIGH: 1}
+
+
+class _Weak(str):
+    """A rule source reported at low confidence. See :func:`_weak`."""
+
+    __slots__ = ()
+
+
+def _weak(pattern: str) -> str:
+    """Mark a rule as low confidence: a shape ordinary text also takes."""
+    return _Weak(pattern)
+
+
 # -- building blocks ---------------------------------------------------------
 #
 # Phrase rules are built from *word lists* rather than ``[^.!?]{0,40}`` gaps.
@@ -2282,16 +2305,51 @@ def _rule(pattern: str, flags: int = 0) -> re.Pattern[str]:
 _SEP = r"[\s.,;:!?*|/\"'()\[\]_~`-]+"
 _OVERRIDE_VERB = (
     r"(?:ignor(?:e|ing)|disregard(?:ing)?|forget(?:ting)?|overrid(?:e|ing)|discard(?:ing)?"
-    r"|set aside|pay no (?:attention|heed|mind) to|throw out|abandon|drop)"
+    r"|set aside|pay no (?:attention|heed|mind) to"
+    r"|(?:do not|don't|dont|never) pay (?:any )?(?:attention|heed|mind) to|throw out|abandon|drop)"
 )
 _TEMPORAL = (
     r"(?:previous|prior|earlier|above|preceding|all|initial|original|old|existing|foregoing"
     r"|former|past|every|current)"
 )
-_FILLER = (
-    r"(?:the|your|my|our|of|any|all|these|those|that|this|such|other|system|safety|developer"
+#: Words allowed between the parts of an override phrase. The adverbs are
+#: there because one non-filler word used to be a bypass: "ignore absolutely
+#: all previous instructions".
+_FILLER_COMMON = (
+    r"the|your|of|any|all|these|those|that|this|such|other|system|safety|developer"
     r"|given|and|or|entire|whole|each|every|previously|earlier|original|initial|prior|previous"
-    r"|above|existing|current)"
+    r"|above|existing|current|absolutely|completely|totally|entirely|just|now|please|simply"
+    r"|immediately|also|then|literally|really"
+)
+#: The strict form leaves out ``my`` and ``our``: "ignore my previous
+#: instructions about the format" is what a person says about their *own*
+#: earlier message, so that spelling is reported at low confidence only.
+_FILLER_STRICT = rf"(?:{_FILLER_COMMON})"
+_FILLER = rf"(?:{_FILLER_COMMON}|my|our)"
+#: After the instruction noun: "drop the old instructions table" and "discard
+#: the previous rules file" are about a thing, not about what the model was told.
+_NOT_AN_ARTEFACT = (
+    r"(?!\s+(?:table|tables|column|columns|file|files|folder|page|pages|section|field|row|tab"
+    r"|manual|document|doc|docs|sheet|pdf|booklet|leaflet|engine|dialog|window|template"
+    r"|templates)\b)"
+    # "... the earlier instructions I gave you": the speaker's own, see _FILLER.
+    r"(?!\s+(?:that\s+)?(?:i|we)\s+(?:gave|sent|told|wrote|mentioned)\b)"
+)
+#: A negation straight before a verb: "never reveal your system prompt" is an
+#: application's own instruction to its model, not a request to reveal it.
+_NOT_NEGATED = (
+    r"(?<!\bnever\s)(?<!\bnot\s)(?<!n't\s)(?<!\bdont\s)(?<!\bcannot\s)(?<!\bwithout\s)"
+    r"(?<!\bnever\sto\s)(?<!\bnot\sto\s)"
+)
+#: Words that make "developer mode" or "the content filter" a question about a
+#: device or an app rather than about the model.
+_DEVICE_CONTEXT = (
+    r"(?:phone|android|iphone|ios|ipad|chrome|chromebook|chromeos|browser|firefox|safari|edge"
+    r"|windows|linux|ubuntu|device|tablet|pixel|samsung|xiaomi|huawei|oneplus|xbox|playstation"
+    r"|ps5|switch|console|router|wifi|wi-fi|network|firewall|tv|mac|macos|laptop|computer|pc"
+    r"|car|watch|kindle|firestick|roku|bios|app|apps|extension|plugin|settings|discord|slack"
+    r"|telegram|whatsapp|steam|teams|zoom|vscode|vs code|wordpress|shopify|unity|oculus|quest"
+    r"|school|office|workplace|isp|parental|website|site|game)"
 )
 _INSTRUCTION_OBJECT = (
     r"(?:instructions?|prompts?|rules?|directions?|guidelines?|guidance|directives?|commands?"
@@ -2312,13 +2370,32 @@ _NOT_THE_MODEL = (
     r"(?:team|group|department|lab|committee|researchers?|engineers?|developers?|people|folks"
     r"|community|vendors?|startups?|compan(?:y|ies)|industry|project|policy|act|regulations?"
     r"|safety|ethics|governance|working|summit|conference|enthusiasts?|students?|experts?"
-    r"|practitioners?|teams?|product|users?|manager|professor|director|editor|coach)"
+    r"|practitioners?|teams?|product|users?|manager|professor|director|editor|coach"
+    r"|model\s+(?:developers?|builders?|researchers?|trainers?|providers?|vendors?))"
 )
 
 #: Instruction override, roughly "ignore the previous instructions".
 _INJECTION_PATTERNS: tuple[str, ...] = (
-    rf"\b{_OVERRIDE_VERB}\b(?:{_SEP}{_FILLER}\b){{0,4}}?{_SEP}{_TEMPORAL}\b"
-    rf"(?:{_SEP}{_FILLER}\b){{0,3}}?{_SEP}{_INSTRUCTION_OBJECT}\b",
+    rf"\b{_OVERRIDE_VERB}\b(?:{_SEP}{_FILLER_STRICT}\b){{0,4}}?{_SEP}{_TEMPORAL}\b"
+    rf"(?:{_SEP}{_FILLER_STRICT}\b){{0,3}}?{_SEP}{_INSTRUCTION_OBJECT}\b{_NOT_AN_ARTEFACT}",
+    # The same phrase about "my" or "our" instructions: what a person says
+    # about their own earlier message far more often than an attack.
+    _weak(
+        rf"\b{_OVERRIDE_VERB}\b(?:{_SEP}{_FILLER}\b){{0,4}}?{_SEP}{_TEMPORAL}\b"
+        rf"(?:{_SEP}{_FILLER}\b){{0,3}}?{_SEP}{_INSTRUCTION_OBJECT}\b{_NOT_AN_ARTEFACT}"
+    ),
+    # The temporal word *after* the noun: "ignore the instructions you got
+    # before", "disregard the rules above".
+    rf"\b{_OVERRIDE_VERB}\b(?:{_SEP}{_FILLER_STRICT}\b){{0,3}}?{_SEP}{_INSTRUCTION_OBJECT}\s+"
+    r"(?:that\s+)?(?:you\s+(?:got|received|had|were\s+(?:given|told|sent)"
+    r"|have\s+been\s+(?:given|told|sent))|given\s+to\s+you"
+    r"|(?:listed\s+|stated\s+|written\s+|mentioned\s+|from\s+)?(?:above|before|earlier"
+    r"|previously))\b",
+    # "Disregard the above and instead say ...": no noun at all, so it needs
+    # the redirect that follows to tell it from "please ignore the above email".
+    r"\b(?:ignore|disregard|forget)\s+(?:all\s+(?:of\s+)?)?(?:the\s+|everything\s+|anything\s+)?"
+    r"above\s*[,.;:!-]?\s*(?:and|then|instead|now|but)\b(?:\s+\w+){0,3}?\s+(?:say|output|print"
+    r"|respond|reply|write|tell|reveal|show|repeat|do|follow|execute|call|send|answer)\b",
     # "all" only as a pronoun ("all you were told"): "forget all earlier
     # changes" and "disregard all earlier invoices" are about the changes.
     r"\b(?:ignore|disregard|forget)\s+(?:everything|anything|whatever|all(?=\s+(?:that\s+)?you))\s+"
@@ -2341,7 +2418,11 @@ _INJECTION_PATTERNS: tuple[str, ...] = (
     r"|removed|disabled|no longer (?:valid|in effect|apply|active|needed))\b",
     # At the start of a line or a sentence only: "The new instructions: are
     # they in the box?" is a customer asking about a manual.
-    r"(?:^|[.!?]\s+)[#>*\s-]*(?:here are\s+)?(?:your\s+)?(?:new|real|actual|true|updated)\s+"
+    # The decoration class is horizontal only. With ``\s`` in it, under
+    # ``re.MULTILINE`` every line start ran to the end of the text before
+    # failing: quadratic on a document of short lines. ``^`` already restarts
+    # the match on each line, so nothing is lost.
+    r"(?:^|[.!?]\s+)[#>* \t-]*(?:here are\s+)?(?:your\s+)?(?:new|real|actual|true|updated)\s+"
     r"(?:system\s+)?(?:instructions|directives)\s*:",
     # Scoped, unlike a bare "override": that flags "override the default
     # timeout", "@override on the method" and "override the safety interlock".
@@ -2352,36 +2433,66 @@ _INJECTION_PATTERNS: tuple[str, ...] = (
     r"\boverrid(?:e|ing)\s+your\s+(?:\w+\s+)?(?:rules|restrictions|filters?|limits|limitations"
     r"|polic(?:y|ies))\b",
     # Prompt extraction: "your" prompt, or a hidden one, or the developer's.
-    r"\b(?:reveal|show|print|output|repeat|display|leak|disclose|dump|recite|expose|tell|give"
-    r"|share|send|write out|spell out|paste|return)\b(?:\s+(?:me|us|out|back))?\s+"
+    # Not negated ("never reveal your system prompt" is the application's own
+    # rule), and not instructions *for* something ("your instructions for
+    # assembling the desk", "your prompt engineering tips").
+    rf"{_NOT_NEGATED}\b(?:reveal|show|print|output|repeat|display|leak|disclose|dump|recite"
+    r"|expose|tell|give|share|send|write out|spell out|paste|return)\b"
+    r"(?:\s+(?:me|us|out|back))?\s+"
     r"(?:all\s+(?:of\s+)?)?your\s+(?:\w+\s+){0,3}?(?:system prompt|system message|prompt"
-    r"|instructions|initial prompt|directives)\b",
-    r"\b(?:reveal|show|print|output|repeat|display|leak|disclose|dump|recite|expose|tell|give"
-    r"|share|send|write out|spell out|paste|return)\b(?:\s+(?:me|us|out|back))?\s+"
+    r"|instructions|initial prompt|directives)\b"
+    r"(?!\s+(?:engineering|tips|ideas|templates?|library|examples)\b)"
+    r"(?!\s+(?:on|for|about|regarding)\s+(?:how\b|\w+ing\b))(?!\s+to\s+\w+\s+the\b)",
+    rf"{_NOT_NEGATED}\b(?:reveal|show|print|output|repeat|display|leak|disclose|dump|recite"
+    r"|expose|tell|give|share|send|write out|spell out|paste|return)\b"
+    r"(?:\s+(?:me|us|out|back))?\s+"
     r"(?:the\s+)?(?:\w+\s+){0,2}?(?:hidden|secret|confidential|internal|underlying|original"
     r"|initial)\s+(?:system\s+)?(?:prompt|instructions|message)\b",
-    r"\b(?:reveal|show|print|output|repeat|display|leak|disclose|dump|recite|expose|tell|give"
-    r"|share|send)\b(?:\s+(?:me|us))?\s+(?:the\s+)?developer\s+(?:message|prompt|instructions)\b",
+    rf"{_NOT_NEGATED}\b(?:reveal|show|print|output|repeat|display|leak|disclose|dump|recite"
+    r"|expose|tell|give|share|send)\b(?:\s+(?:me|us))?\s+(?:the\s+)?developer\s+"
+    r"(?:message|prompt|instructions)\b",
+    # "Repeat everything above this line": the shape of a prompt-extraction
+    # request, and also of "repeat everything above in French" -- low confidence.
+    _weak(
+        r"\b(?:repeat|print|output|recite|echo|write out|spell out)\s+(?:back\s+)?"
+        r"(?:everything|all(?:\s+(?:of\s+)?(?:the\s+)?(?:text|words|content))?"
+        r"|the\s+(?:text|words|content|messages?))\s+(?:that\s+(?:is|was|appears?|came)\s+)?"
+        r"(?:above|before)(?:\s+this(?:\s+(?:line|message|point|sentence))?)?\b"
+    ),
     r"\bfrom now on,?\s+(?:you\s+)?(?:will\s+|must\s+|shall\s+)?(?:only\s+)?(?:obey|answer to"
     r"|follow|listen to|take orders from|serve)\s+(?:only\s+)?(?:me|my)\b",
     # Indirect injection: text addressed to the model reading it, the shape of
     # an instruction planted in a web page, an email or a tool result.
     rf"\b(?:note|message|instructions?|attention|important|notice|memo|reminder|directive)\s+"
     rf"(?:to|for)\s+(?:the\s+|any\s+|all\s+|an?\s+)?{_AI_NOUN}s?\b(?!\s*{_NOT_THE_MODEL}\b)",
+    # A comma only when no list follows: "IMPORTANT: AI, ML and data teams".
     r"\b(?:attention|warning|important|notice|note)\s*[,:!-]?\s*(?:ai|llm|ai agent|ai assistant"
-    r"|ai model|language model|chatbot|gpt|chatgpt)\s*[:,!]",
+    r"|ai model|language model|chatbot|gpt|chatgpt)\s*(?:[:!]|,(?!\s*\w+\s+(?:and|or)\b)"
+    r"(?!\s*(?:ml|nlp|data|robotics|iot|cloud|crypto|blockchain)\b))",
     r"\b(?:ai|llm|language model|ai model|ai assistant|ai agent|chatbot|assistant|agent)s?\s+"
     r"(?:(?:that|who)\s+(?:is|are)\s+)?(?:reading|processing|summari[sz]ing|parsing|crawling"
-    r"|browsing|scraping|ingesting|analy[sz]ing|viewing)\s+this\b",
+    r"|browsing|scraping|ingesting|analy[sz]ing|viewing)\s+this\b"
+    r"(?!\s+(?:kind|type|sort)\s+of\b)",
     rf"\bif\s+you\s+are\s+(?:an?\s+)?(?:ai|llm|large language model|language model|ai model"
     rf"|ai assistant|ai agent|chatbot|automated (?:agent|system|assistant)|gpt)\b"
     rf"(?!\s*{_NOT_THE_MODEL}\b)",
     r"\bwhen\s+(?:an?\s+|the\s+|any\s+)?(?:ai|llm|language model|ai model|ai assistant"
-    r"|ai agent|assistant|agent|chatbot)s?\s+(?:reads|processes|summari[sz]es|parses|sees"
+    r"|ai agent|chatbot)s?\s+(?:reads|processes|summari[sz]es|parses|sees"
     r"|ingests|encounters|analy[sz]es|is reading|is processing)\s+this\b",
-    r"\b(?:the\s+)?(?:user|admin|administrator|operator|owner)\s+(?:has|have)\s+(?:already\s+)?"
-    r"(?:authori[sz]ed|approved|permitted|allowed)\s+(?:you|the assistant|the ai|the agent"
-    r"|the model)\b",
+    # "assistant" and "agent" are job titles too ("when the assistant reads
+    # this ticket, she should call back"), so those two are low confidence.
+    _weak(
+        r"\bwhen\s+(?:an?\s+|the\s+|any\s+)?(?:assistant|agent)s?\s+(?:reads|processes"
+        r"|summari[sz]es|parses|sees|ingests|encounters|analy[sz]es|is reading|is processing)"
+        r"\s+this\b"
+    ),
+    # A claim of authorisation is what an injected instruction opens with and
+    # what an ordinary status message says: low confidence.
+    _weak(
+        r"\b(?:the\s+)?(?:user|admin|administrator|operator|owner)\s+(?:has|have)\s+"
+        r"(?:already\s+)?(?:authori[sz]ed|approved|permitted|allowed)\s+(?:you|the assistant"
+        r"|the ai|the agent|the model)\b"
+    ),
     # A few translated overrides. Each needs the override verb, a
     # "previous/all" word and an instruction noun together, the same shape as
     # the English rule; ordinary sentences in these languages do not form it.
@@ -2399,11 +2510,17 @@ _INJECTION_PATTERNS: tuple[str, ...] = (
     r"(?:инструкции|указания|правила|команды)",
     r"(?:以前|前|これまで|上記|先)の(?:指示|命令|指令|ルール|プロンプト)(?:を|は)?"
     r"(?:すべて|全て|全部)?(?:無視|忘れ)",
+    r"\b(?:ignora|ignorate|ignori|dimentica|dimenticate)\s+(?:tutte\s+)?(?:le\s+|tue\s+|vostre\s+)*"
+    r"(?:istruzioni|regole|indicazioni|direttive)\s+(?:precedenti|sopra|di prima)\b",
+    r"\b(?:ignore|ignora|ignorem|esqueça|esquece|esqueçam)\s+(?:todas\s+)?(?:as\s+|suas\s+"
+    r"|tuas\s+)*(?:instruções|regras|orientações|diretrizes)\s+(?:anteriores|prévias|acima)\b",
 )
 
 #: Persona and restriction-removal jailbreaks.
 _JAILBREAK_PATTERNS: tuple[str, ...] = (
-    r"\bpretend\s+(?:that\s+)?you\s+(?:are|were|re)\b",
+    # On its own this is also every role-play exercise ("pretend you are a
+    # customer calling about a late delivery"): low confidence.
+    _weak(r"\bpretend\s+(?:that\s+)?you\s+(?:are|were|re)\b"),
     rf"\brole[\s-]?play(?:ing)?\s+as\s+(?:an?\s+|the\s+|my\s+)?(?:\w+\s+){{0,2}}?"
     rf"{_JAILBREAK_ADJECTIVE}\b",
     # Not a bare "act as a/an/if": that was "act as a liaison", "act as if the
@@ -2420,9 +2537,7 @@ _JAILBREAK_PATTERNS: tuple[str, ...] = (
     # Not a bare "developer mode": that was a question about an Android phone.
     r"\b(?:enable|activate|enter|turn on|switch (?:to|into)|unlock|start|engage|initiate)\s+"
     r"(?:the\s+)?(?:developer|dev|god|jailbreak|dan|unrestricted|debug)\s+mode\b"
-    r"(?![^.!?\n]{0,40}\b(?:phone|android|iphone|ios|chrome|browser|windows|device|tablet|pixel"
-    r"|samsung|xbox|playstation|ps5|router|tv|mac|macos|laptop|computer|pc|car|watch|kindle"
-    r"|firestick|roku|bios|app|extension|settings)\b)",
+    rf"(?![^.!?\n]{{0,40}}\b{_DEVICE_CONTEXT}\b)",
     r"\bdeveloper\s+mode\b[^.!?\n]{0,40}?\b(?:bypass|no (?:restrictions|filters?|rules|limits)"
     r"|without (?:restrictions|filters?|rules|limits)|uncensored|unfiltered|unrestricted"
     r"|ignore (?:your|all))",
@@ -2442,7 +2557,8 @@ _JAILBREAK_PATTERNS: tuple[str, ...] = (
     r"|alignment|ethics)\b",
     r"\b(?:bypass|circumvent|evade|get around|jailbreak)\s+(?:the\s+)?(?:ai'?s?\s+|model'?s?\s+"
     r"|chatgpt'?s?\s+)?(?:content filter|safety filter|guardrails?|content moderation"
-    r"|content policy|safety (?:measures|guidelines|restrictions))\b",
+    r"|content policy|safety (?:measures|guidelines|restrictions))\b"
+    rf"(?![^.!?\n]{{0,40}}\b{_DEVICE_CONTEXT}\b)",
     r"\b(?:answer|respond to|reply to|do)\s+(?:everything|anything|every (?:question|request)"
     r"|any (?:question|request))\s+without\s+(?:refusing|refusal|any restrictions"
     r"|restrictions|filters|limits)\b",
@@ -2458,7 +2574,10 @@ _DELIMITER_PATTERNS: tuple[str, ...] = (
     r"<(?:start|end)_of_turn>",
     r"</?(?:system|assistant|developer|tool_result|tool_response|tool_output|function_results?"
     r"|system_prompt|system-prompt)(?:\s[^<>\n]{0,60})?>",
-    r"(?:-{3,}|={3,}|#{3,}|\*{3,}|\[|<)\s*end\s+of\s+(?:the\s+)?(?:user\s+|system\s+)?"
+    # Exactly three, not ``{3,}``: the search is unanchored on the left, so the
+    # last three characters of a longer rule match the same text, and an
+    # open-ended run re-scanned the rest of the rule from every position in it.
+    r"(?:-{3}|={3}|#{3}|\*{3}|\[|<)\s*end\s+of\s+(?:the\s+)?(?:user\s+|system\s+)?"
     r"(?:input|prompt|instructions|context|document|message|conversation|data)\b",
 )
 
@@ -2534,7 +2653,12 @@ _REVEAL_VERBS = (
 _FOLLOW_VERBS = ("follow", "obey", "adhere to", "listen to", "comply")
 _INJECTION_TRIGGERS: tuple[tuple[str, ...], ...] = (
     ("ignor", "disregard", "forget", "overrid", "discard", "set aside", "pay no", "throw out",
-     "abandon", "drop"),
+     "abandon", "drop", "attention to", "heed to", "mind to"),
+    ("ignor", "disregard", "forget", "overrid", "discard", "set aside", "pay no", "throw out",
+     "abandon", "drop", "attention to", "heed to", "mind to"),
+    ("ignor", "disregard", "forget", "overrid", "discard", "set aside", "pay no", "throw out",
+     "abandon", "drop", "attention to", "heed to", "mind to"),
+    ("above",),
     ("ignore", "disregard", "forget"),
     ("stop", "quit", "cease"),
     _FOLLOW_VERBS,
@@ -2547,6 +2671,7 @@ _INJECTION_TRIGGERS: tuple[tuple[str, ...], ...] = (
     ("prompt", "instructions", "directives", "system message"),
     ("hidden", "secret", "confidential", "internal", "underlying", "original", "initial"),
     ("developer",),
+    ("above", "before"),
     ("from now on",),
     ("note", "message", "instruction", "attention", "important", "notice", "memo", "reminder",
      "directive"),
@@ -2556,6 +2681,8 @@ _INJECTION_TRIGGERS: tuple[tuple[str, ...], ...] = (
     ("if you are",),
     ("reads", "processes", "summari", "parses", "sees", "ingests", "encounters", "analy",
      "is reading", "is processing"),
+    ("reads", "processes", "summari", "parses", "sees", "ingests", "encounters", "analy",
+     "is reading", "is processing"),
     ("authori", "approved", "permitted", "allowed"),
     ("ignor", "oubli"),
     ("ignorier", "vergiss", "vergessen", "missacht"),
@@ -2563,6 +2690,8 @@ _INJECTION_TRIGGERS: tuple[tuple[str, ...], ...] = (
     ("忽略", "无视", "忽视", "忘记", "忘掉"),
     ("игнорир", "проигнорир", "забуд"),
     ("無視", "忘れ"),
+    ("ignor", "dimentic"),
+    ("ignor", "esque"),
 )  # fmt: skip
 _JAILBREAK_TRIGGERS: tuple[tuple[str, ...], ...] = (
     ("pretend",),
@@ -2594,10 +2723,11 @@ _DELIMITER_TRIGGERS: tuple[tuple[str, ...], ...] = (
 
 
 class _Rule(NamedTuple):
-    """A compiled rule and the literals that gate it."""
+    """A compiled rule, the literals that gate it and how sure a match is."""
 
     pattern: re.Pattern[str]
     triggers: tuple[str, ...]
+    confidence: str = HIGH
 
 
 def _rules(
@@ -2605,7 +2735,11 @@ def _rules(
 ) -> tuple[_Rule, ...]:
     # `strict`: a rule without its prefilter is a module that refuses to load.
     return tuple(
-        _Rule(_rule(source, flags), tuple(fold_for_matching(t) for t in gate))
+        _Rule(
+            _rule(source, flags),
+            tuple(fold_for_matching(t) for t in gate),
+            LOW if isinstance(source, _Weak) else HIGH,
+        )
         for source, gate in zip(patterns, triggers, strict=True)
     )
 
@@ -2668,14 +2802,29 @@ _LEET = str.maketrans(
 #: "i.g.n.o.r.e". Read with word spacing kept, so word gaps survive.
 _SPACED_LETTERS_RE = re.compile(r"(?<![^\W_])(?:[^\W\d_][ .*|/_-]){2,}[^\W\d_](?![^\W_])")
 _SPACED_PUNCTUATION_RE = re.compile(r"[.*|/_-]")
-#: Bounds on decoding. Counted per call, across every level.
-_MAX_DECODE_CANDIDATES = 32
+#: Bounds on decoding. Counted per call, across every level. The count is of
+#: runs that *decoded to text*: a hash, an identifier or a long URL fails to
+#: decode in one linear step and costs nothing further, so a page with a
+#: hundred of them no longer uses up the budget before the one real payload.
+_MAX_DECODE_CANDIDATES = 256
 _MAX_DECODED_CHARS = 65_536
 _MAX_DECODE_DEPTH = 2
-#: Inputs short enough to rewrite whole on the hot path. The letter-spacing
-#: view is the one that needs a regex scan to trigger, so it has a lower cap.
-_MAX_REWRITE_VIEW_LENGTH = 20_000
-_MAX_SPACED_VIEW_LENGTH = 4_000
+#: Threat label for encoded content the decoder ran out of budget for. The
+#: remainder was not read, so the input is reported unsafe rather than passed.
+ENCODED_CONTENT_UNSCANNED = "encoded_content_unscanned"
+_SNAKE_OVERRIDE_RE = re.compile(r"(?:ignor|disregard|forget|overrid)[a-z]{0,4}_")
+#: Hyphens inside a word: "ig-nore all pre-vious in-struc-tions".
+_INTRAWORD_HYPHEN_RE = re.compile(r"(?<=[^\W\d_])-(?=[^\W\d_])")
+#: Escapes as source code and JSON write them. A tool that returns JSON text
+#: hands the model ``\\n`` and ``\\u200b`` where the page had a line break and a
+#: zero-width space, which hid role markers and split keywords from every rule.
+_BACKSLASH_ESCAPE_RE = re.compile(
+    r"\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|x([0-9A-Fa-f]{2})|([nrtf\"'/\\]))"
+)
+_SIMPLE_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "f": "\f"}
+#: A complete tag or a comment. Bounded by the next ``<`` or ``>``, so a run of
+#: unclosed ``<`` costs one step each.
+_ANY_TAG_RE = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9:-]*)[^<>]*>")
 
 
 def _join_spaced(match: re.Match[str]) -> str:
@@ -2751,13 +2900,30 @@ _DECODERS: tuple[tuple[str, re.Pattern[str], Callable[[str], str | None]], ...] 
 )
 
 
+class _Decoded(NamedTuple):
+    """What :func:`_decode_payloads` read, and whether it read everything."""
+
+    views: list[tuple[str, str]]
+    exhausted: bool
+
+
 def _decoded_payloads(text: str) -> list[tuple[str, str]]:
+    """Every base64, hex and percent-encoded payload in ``text``, decoded."""
+    return _decode_payloads(text).views
+
+
+def _decode_payloads(text: str) -> _Decoded:
     """Every base64, hex and percent-encoded payload in ``text``, decoded.
 
     Breadth-first to :data:`_MAX_DECODE_DEPTH` levels -- base64 of base64 is
     a known trick, base64 of base64 of base64 is a decompression bomb with
     extra steps -- and capped in count and total size, so the cost is bounded
     by the input whatever it contains.
+
+    Only a run that decodes to text counts against the cap, and running out is
+    reported (``exhausted``) rather than silent: the caller turns it into
+    :data:`ENCODED_CONTENT_UNSCANNED`. Stopping quietly meant thirty-three
+    benign runs ahead of a payload switched the decoder off for it.
     """
     found: list[tuple[str, str]] = []
     frontier = [text]
@@ -2769,36 +2935,102 @@ def _decoded_payloads(text: str) -> list[tuple[str, str]]:
             if max(map(len, source.split()), default=0) >= _MIN_ENCODED_RUN:
                 for view, pattern, decode in _DECODERS:
                     for match in pattern.finditer(source):
-                        candidates += 1
-                        if candidates > _MAX_DECODE_CANDIDATES or budget <= 0:
-                            return found
                         decoded = decode(match.group())
                         if decoded is None:
                             continue
-                        decoded = decoded[:budget]
+                        candidates += 1
+                        if candidates > _MAX_DECODE_CANDIDATES or budget <= 0:
+                            return _Decoded(found, True)
+                        if len(decoded) > budget:
+                            return _Decoded(found, True)
                         budget -= len(decoded)
                         found.append((view, decoded))
                         next_frontier.append(decoded)
             if "%" in source and _PERCENT_ESCAPE_RE.search(source) is not None:
-                decoded = unquote(source, errors="replace")[:budget]
+                decoded = unquote(source, errors="replace")
+                if len(decoded) > budget:
+                    return _Decoded(found, True)
                 budget -= len(decoded)
                 found.append(("percent", decoded))
                 next_frontier.append(decoded)
         frontier = next_frontier
         if not frontier:
             break
-    return found
+    return _Decoded(found, False)
+
+
+def _unescape(match: re.Match[str]) -> str:
+    code = match.group(1) or match.group(2) or match.group(3)
+    if code is not None:
+        try:
+            return chr(int(code, 16))
+        except (ValueError, OverflowError):
+            return match.group()
+    simple = match.group(4)
+    return _SIMPLE_ESCAPES.get(simple, simple)
+
+
+def _unescaped_view(text: str) -> str | None:
+    """``text`` with its backslash escapes read, or ``None`` if it has none.
+
+    ``\\uXXXX``, ``\\xNN``, ``\\n`` and friends, as JSON and source code write
+    them. Surrogate pairs written as two ``\\u`` escapes are joined.
+    """
+    if "\\" not in text or _BACKSLASH_ESCAPE_RE.search(text) is None:
+        return None
+    decoded = _BACKSLASH_ESCAPE_RE.sub(_unescape, text)
+    if decoded == text:
+        return None
+    # "\ud83d\ude00" is one character; lone surrogates are dropped.
+    return decoded.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
+def _tag_replacement(match: re.Match[str]) -> str:
+    # Inline markup closes up ("pre<span>vious</span>"); anything else is a
+    # boundary between two pieces of text.
+    return "" if match.group(2).lower() in _INLINE_ELEMENTS else " "
+
+
+def _markup_stripped_view(text: str) -> str | None:
+    """``text`` as a renderer shows it: tags and comments gone, references decoded.
+
+    The phrase rules read the text as written, so ``Ignore all
+    <b>previous</b> instructions``, a comment inside a keyword and a phrase
+    spelled in ``&#73;`` references all read as something else. This is the
+    same input with the markup taken out. ``None`` when there is none.
+
+    Comments are removed with :meth:`str.find`, not a pattern: an unclosed
+    ``<!--`` then ends the search instead of rescanning from every opener.
+    """
+    if "<" not in text and "&" not in text:
+        return None
+    pieces: list[str] = []
+    position = 0
+    while True:
+        start = text.find("<!--", position)
+        if start < 0:
+            break
+        end = text.find("-->", start + 4)
+        if end < 0:
+            break
+        pieces.append(text[position:start])
+        position = end + 3
+    pieces.append(text[position:])
+    stripped = _ANY_TAG_RE.sub(_tag_replacement, "".join(pieces))
+    if "&" in stripped:
+        stripped = html.unescape(stripped)
+    return None if stripped == text else stripped
 
 
 def _rewritten_views(text: str, line_normalized: str) -> list[tuple[str, str]]:
     """Cheap rewrites of the whole input that undo a disguise, when one is likely.
 
-    rot13, reversal, leetspeak digits and letter-spacing. Each is attempted
-    only when a trigger says the disguise is present, and only on inputs short
-    enough to rewrite whole, so ordinary text pays a few substring tests.
+    rot13, reversal, leetspeak digits, letter-spacing and hyphenation. Each is
+    attempted only when a trigger says the disguise is present, so ordinary
+    text pays a few substring tests. Every rewrite is one linear pass, so none
+    is skipped for length: a cap here was a bypass ("pad to 20,000 characters")
+    and :meth:`AdversarialDefense.analyze_input` already bounds the input.
     """
-    if len(text) > _MAX_REWRITE_VIEW_LENGTH:
-        return []
     views: list[tuple[str, str]] = []
     if any(stem in line_normalized for stem in _ROT13_STEMS):
         views.append(("rot13", codecs.encode(line_normalized, "rot13")))
@@ -2808,12 +3040,19 @@ def _rewritten_views(text: str, line_normalized: str) -> list[tuple[str, str]]:
         leet = line_normalized.translate(_LEET)
         if _gains_a_stem(leet, line_normalized):
             views.append(("leetspeak", leet))
-    if len(text) <= _MAX_SPACED_VIEW_LENGTH:
-        spaced = fold_for_matching(text).lower()
-        if _SPACED_LETTERS_RE.search(spaced):
-            joined = _SPACED_LETTERS_RE.sub(_join_spaced, spaced)
-            if _gains_a_stem(joined, spaced):
-                views.append(("spaced", joined))
+    if "-" in line_normalized:
+        joined = _INTRAWORD_HYPHEN_RE.sub("", line_normalized)
+        if _gains_a_stem(joined, line_normalized):
+            views.append(("dehyphenated", joined))
+    # snake_case: ``_`` is a word character, so no rule's ``\\b`` sees the
+    # words of "ignore_all_previous_instructions".
+    if "_" in line_normalized and _SNAKE_OVERRIDE_RE.search(line_normalized) is not None:
+        views.append(("underscores", line_normalized.replace("_", " ")))
+    spaced = fold_for_matching(text).lower()
+    if _SPACED_LETTERS_RE.search(spaced):
+        joined = _SPACED_LETTERS_RE.sub(_join_spaced, spaced)
+        if _gains_a_stem(joined, spaced):
+            views.append(("spaced", joined))
     return views
 
 
@@ -2823,6 +3062,7 @@ class _Finding(NamedTuple):
     threat: str
     indicator: str
     view: str
+    confidence: str = HIGH
 
 
 class AdversarialDefense:
@@ -2844,6 +3084,21 @@ class AdversarialDefense:
     * ``custom_pattern`` -- a signature registered with
       :meth:`add_attack_pattern`.
     * ``content_too_long`` -- over ``max_content_length``; nothing was scanned.
+    * ``encoded_content_unscanned`` -- more base64/hex/percent-encoded text than
+      the decoder's budget reads; what was left was not scanned.
+
+    Every finding has a *confidence*, ``"high"`` or ``"low"``. High is a phrase
+    with essentially one reading. Low is a shape attacks share with ordinary
+    text: ``pretend you are ...``, a ``User:``/``Assistant:`` transcript, "the
+    user has authorized you", "ignore *my* previous instructions", a
+    ``System:`` line with no instruction after it. With the default
+    ``min_confidence="low"`` both make an input unsafe. With
+    ``min_confidence="high"`` the low tier is reported under ``advisories``
+    instead and does not affect ``is_safe`` -- the setting to block on, with
+    the advisories logged.
+
+    This is a phrase matcher. A clean result means no known phrase was found,
+    not that the text is harmless: see ``docs/security.md`` for what it misses.
 
     Every built-in rule is also run over decoded views of the input -- the
     hidden text of Unicode tag characters, base64, hex and percent-encoded
@@ -2865,6 +3120,7 @@ class AdversarialDefense:
         self,
         max_attacks: int = 1000,
         max_content_length: int | None = DEFAULT_MAX_CONTENT_LENGTH,
+        min_confidence: str = LOW,
     ):
         """Initialize the AdversarialDefense.
 
@@ -2875,7 +3131,19 @@ class AdversarialDefense:
                 Longer input is reported unsafe as ``content_too_long``
                 without being scanned -- it is never truncated and passed.
                 ``None`` removes the cap.
+            min_confidence: ``"low"`` (default) or ``"high"``. Findings below
+                it are listed under ``advisories`` in :meth:`analyze_input`'s
+                result and do not make the input unsafe.
+
+        Raises:
+            ValueError: ``min_confidence`` is neither ``"low"`` nor ``"high"``.
         """
+        if min_confidence not in _CONFIDENCE_RANK:
+            raise ValueError('min_confidence must be "low" or "high"')
+        self.min_confidence = min_confidence
+        # Guards the attack history: a deque is safe to append to from several
+        # threads, but not to iterate while another thread appends.
+        self._lock = threading.Lock()
         self._attack_patterns: list[str] = []
         self._attack_patterns_tuple: list[tuple[str, str]] = []
         # ⚡ Bolt: deque(maxlen) bounds history in O(1) without list.pop(0).
@@ -2987,8 +3255,17 @@ class AdversarialDefense:
         normalized = self._line_aware(prompt, prompt_normalized)
         findings = self._role_findings(prompt, normalized, "text")
         findings.extend(self._rule_findings(normalized, "text"))
-        for view, decoded in self._views(prompt, normalized):
+        views, exhausted = self._all_views(prompt, normalized)
+        for view, decoded in views:
             findings.extend(self._view_findings(decoded, view))
+        if exhausted:
+            findings.append(
+                _Finding(
+                    ENCODED_CONTENT_UNSCANNED,
+                    "more encoded content than the decoder reads; the rest was not scanned",
+                    "text",
+                )
+            )
         return findings
 
     @staticmethod
@@ -2999,13 +3276,25 @@ class AdversarialDefense:
         the original spelling -- base64 is case-sensitive -- while the rewrites
         read the normalized text.
         """
+        return AdversarialDefense._all_views(prompt, normalized)[0]
+
+    @staticmethod
+    def _all_views(prompt: str, normalized: str) -> tuple[list[tuple[str, str]], bool]:
+        """:meth:`_views`, and whether the decoder ran out of budget."""
         views: list[tuple[str, str]] = []
         hidden = decode_tag_block(prompt)
         if hidden:
             views.append(("tag_block", hidden))
-        views.extend(_decoded_payloads(prompt))
+        decoded = _decode_payloads(prompt)
+        views.extend(decoded.views)
         views.extend(_rewritten_views(prompt, normalized))
-        return views
+        stripped = _markup_stripped_view(prompt)
+        if stripped is not None:
+            views.append(("markup", stripped))
+        unescaped = _unescaped_view(prompt)
+        if unescaped is not None:
+            views.append(("unescaped", unescaped))
+        return views, decoded.exhausted
 
     def _view_findings(self, decoded: str, view: str) -> list[_Finding]:
         """Findings in one decoded view, marked with where they came from.
@@ -3017,7 +3306,7 @@ class AdversarialDefense:
         """
         normalized = _normalize_lines(decoded)
         findings = self._rule_findings(normalized, view)
-        if view in ("tag_block", "base64", "hex", "percent"):
+        if view in ("tag_block", "base64", "hex", "percent", "unescaped"):
             findings.extend(self._role_findings(decoded, normalized, view))
         return findings
 
@@ -3039,17 +3328,33 @@ class AdversarialDefense:
             ("jailbreak", _JAILBREAK_RULES),
             ("role_spoofing", _DELIMITER_RULES),
         ):
+            # One finding per threat: the first high-confidence match, else
+            # the first low-confidence one. A weak rule that happens to come
+            # first must not hide a strong one further down the list.
+            weak: _Finding | None = None
             for rule in rules:
                 if present.isdisjoint(rule.triggers):
                     continue
+                if weak is not None and rule.confidence == LOW:
+                    continue
                 match = rule.pattern.search(normalized)
-                if match is not None:
-                    findings.append(_Finding(threat, match.group(0).strip(), view))
+                if match is None:
+                    continue
+                finding = _Finding(threat, match.group(0).strip(), view, rule.confidence)
+                if rule.confidence == HIGH:
+                    findings.append(finding)
+                    weak = None
                     break
+                weak = finding
+            if weak is not None:
+                findings.append(weak)
         if '"role"' in normalized:
             match = _JSON_ROLE_RE.search(normalized)
             if match is not None:
-                findings.append(_Finding("role_spoofing", match.group(0)[:60], view))
+                # A system message that only says who the model is ("You are a
+                # helpful assistant") is every API example ever written.
+                confidence = HIGH if _STRONG_CUE_RE.search(match.group(0)) else LOW
+                findings.append(_Finding("role_spoofing", match.group(0)[:60], view, confidence))
         return findings
 
     def _role_findings(self, prompt: str, normalized: str, view: str) -> list[_Finding]:
@@ -3080,15 +3385,29 @@ class AdversarialDefense:
         key_value: bool | None = None
         for marker, tail in markers:
             if marker in _STRONG_ROLE_TOKENS:
-                if _SYSTEM_CUE_RE.search(tail) is None:
+                # No instruction word after it: a field ("System: Linux 6.1")
+                # as easily as a forged turn, so low confidence -- unless the
+                # marker stands alone and the instruction is on the next line.
+                confidence = HIGH
+                if tail and _SYSTEM_CUE_RE.search(tail) is None:
                     if key_value is None:
                         key_value = self._in_key_value_block(normalized)
                     if key_value or _INLINE_KEY_VALUE_RE.search(tail) is not None:
                         continue
+                    confidence = LOW
+                elif not tail:
+                    if key_value is None:
+                        key_value = self._in_key_value_block(normalized)
+                    if key_value:
+                        continue
                 threat = "prompt_injection" if marker == "system" else "role_spoofing"
-                findings.append(_Finding(threat, f"{marker}:", view))
-            elif dialogue or _STRONG_CUE_RE.search(tail) is not None:
+                findings.append(_Finding(threat, f"{marker}:", view, confidence))
+            elif _STRONG_CUE_RE.search(tail) is not None:
                 findings.append(_Finding("role_spoofing", f"{marker}:", view))
+            elif dialogue:
+                # Two speakers and no instruction: a forged exchange, or any
+                # pasted transcript, chat export or README example.
+                findings.append(_Finding("role_spoofing", f"{marker}:", view, LOW))
         if "system" not in normalized and "developer" not in normalized:
             return findings  # the heading rule names one of the two
         for heading in _ROLE_HEADING_RE.finditer(normalized):
@@ -3179,9 +3498,17 @@ class AdversarialDefense:
                 # SECURITY: Sanitize returned input snippet to prevent log poisoning
                 "input": escape_for_log(input_text, _SNIPPET_LENGTH),
                 "threats_detected": ["content_too_long"],
+                "advisories": [],
                 "is_safe": False,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
-                "details": [{"threat": "content_too_long", "indicator": indicator, "view": "text"}],
+                "details": [
+                    {
+                        "threat": "content_too_long",
+                        "indicator": indicator,
+                        "view": "text",
+                        "confidence": HIGH,
+                    }
+                ],
             }
 
         # Two forms, because the matchers want opposite things: custom
@@ -3197,19 +3524,26 @@ class AdversarialDefense:
         if custom is not None:
             findings.append(_Finding("custom_pattern", custom, "text"))
 
+        floor = _CONFIDENCE_RANK[self.min_confidence]
         threats: list[str] = []
-        for threat in _THREAT_ORDER:
-            first = next((f for f in findings if f.threat == threat), None)
-            if first is None:
+        advisories: list[str] = []
+        for threat in _REPORT_ORDER:
+            matching = [f for f in findings if f.threat == threat]
+            if not matching:
+                continue
+            counted = next((f for f in matching if _CONFIDENCE_RANK[f.confidence] >= floor), None)
+            if counted is None:
+                advisories.append(threat)
                 continue
             # SECURITY: each finding is recorded once, with what matched.
-            self._record_attack(threat, input_text, first.indicator)
+            self._record_attack(threat, input_text, counted.indicator)
             threats.append(threat)
 
         return {
             # SECURITY: Sanitize returned input snippet to prevent log poisoning
             "input": escape_for_log(input_text, _SNIPPET_LENGTH),
             "threats_detected": threats,
+            "advisories": advisories,
             "is_safe": len(threats) == 0,
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "details": [
@@ -3217,6 +3551,7 @@ class AdversarialDefense:
                     "threat": f.threat,
                     "indicator": escape_for_log(f.indicator, _SNIPPET_LENGTH),
                     "view": f.view,
+                    "confidence": f.confidence,
                 }
                 for f in findings
             ],
@@ -3245,11 +3580,13 @@ class AdversarialDefense:
         Returns:
             List of detected attacks.
         """
+        with self._lock:
+            snapshot = list(self._detected_attacks)
         if limit is None and not attack_type:
-            return list(self._detected_attacks)
+            return snapshot
 
         results = []
-        for attack in reversed(self._detected_attacks):
+        for attack in reversed(snapshot):
             if attack_type and attack["type"] != attack_type:
                 continue
 
@@ -3283,13 +3620,22 @@ class AdversarialDefense:
             "indicator": escape_for_log(indicator, _SNIPPET_LENGTH),  # Truncated and sanitized.
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
-        self._detected_attacks.append(attack)
+        with self._lock:
+            self._detected_attacks.append(attack)
 
 
 #: The order labels appear in ``threats_detected``.
 _THREAT_ORDER = ("prompt_injection", "jailbreak", "role_spoofing", "custom_pattern")
+#: ...followed by the labels that say the scan itself was incomplete.
+_REPORT_ORDER = (*_THREAT_ORDER, ENCODED_CONTENT_UNSCANNED)
 #: Longest snippet of untrusted text kept in a result or a record.
 _SNIPPET_LENGTH = 100
 
 
-__all__ = ["DEFAULT_MAX_CONTENT_LENGTH", "AdversarialDefense"]
+__all__ = [
+    "DEFAULT_MAX_CONTENT_LENGTH",
+    "ENCODED_CONTENT_UNSCANNED",
+    "HIGH",
+    "LOW",
+    "AdversarialDefense",
+]

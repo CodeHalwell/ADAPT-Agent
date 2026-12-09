@@ -103,7 +103,14 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from adapt_agent.core.governance import GovernanceGate, ToolDecision, ToolPolicy
 from adapt_agent.exceptions import SecurityBlockedError
-from adapt_agent.integrations._common import as_state, build_gate, optional_import
+from adapt_agent.integrations._common import (
+    ScreenedItems,
+    as_state,
+    build_gate,
+    error_summary,
+    optional_import,
+    review_history,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from adapt_agent.adversarial import AdversarialDefense
@@ -203,6 +210,10 @@ class _Run:
 
 
 _RUN: ContextVar[_Run | None] = ContextVar("adapt_crewai_run", default=None)
+# The `with hooks:` blocks open in this context, innermost last.
+_OPEN_SCOPES: ContextVar[tuple[tuple[Any, contextlib.ExitStack], ...]] = ContextVar(
+    "adapt_crewai_scopes", default=()
+)
 
 
 def _current_run() -> _Run:
@@ -288,8 +299,11 @@ class CrewAIGovernance:
             "steps": screen_steps,
         }
         self._installed: list[tuple[Any, Callable[[Any], Any]]] = []
-        self._stack: list[contextlib.ExitStack] = []
         self._points: list[tuple[Any, Callable[[Any], Any]]] | None = None
+        # Messages already screened clean: CrewAI resends the whole
+        # conversation on every model call, and rescanning it makes a long run
+        # quadratic. Keyed by content, so an edited message is screened again.
+        self._seen = ScreenedItems()
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -374,13 +388,27 @@ class CrewAIGovernance:
             yield self
 
     def __enter__(self) -> CrewAIGovernance:
+        # The open scopes live in a context variable, not on the instance: one
+        # hooks object is routinely shared by concurrent threads or tasks, and
+        # an instance-level stack would let one block's exit close another's
+        # scope -- leaving the first ungoverned mid-run.
         stack = contextlib.ExitStack()
         stack.enter_context(self.scope())
-        self._stack.append(stack)
+        _OPEN_SCOPES.set((*_OPEN_SCOPES.get(), (self, stack)))
         return self
 
     def __exit__(self, *exc_info: Any) -> None:
-        self._stack.pop().close()
+        entries = list(_OPEN_SCOPES.get())
+        for index in range(len(entries) - 1, -1, -1):
+            if entries[index][0] is self:
+                _, stack = entries.pop(index)
+                _OPEN_SCOPES.set(tuple(entries))
+                stack.close()
+                return
+        raise RuntimeError(
+            "CrewAIGovernance.__exit__ without a matching __enter__ in this context. "
+            "Enter and exit the hooks in the same thread or task."
+        )
 
     # -- plumbing ------------------------------------------------------------
 
@@ -512,9 +540,20 @@ class CrewAIGovernance:
         self._screen_output("post_step", ctx.payload, "step output")
         return None
 
-    def _screen_input(self, point: str, payload: Any, state: dict[str, Any], what: str) -> None:
+    def _screen_input(
+        self,
+        point: str,
+        payload: Any,
+        state: dict[str, Any],
+        what: str,
+        *,
+        history: bool = False,
+    ) -> None:
         try:
-            threats = self.gate.review_input(payload, state=state)
+            if history:
+                threats = review_history(self.gate, payload, self._seen, state=state)
+            else:
+                threats = self.gate.review_input(payload, state=state)
         except SecurityBlockedError as err:
             self._record(point, "block", what, err.threats)
             raise _blocked(err.reason, err.threats) from None
@@ -546,10 +585,14 @@ class CrewAIGovernance:
         self._span_open(run, "model", key, "crewai.model_call")
         try:
             self._screen_input(
-                "pre_model_call", incoming, self._state(ctx, incoming), "model input"
+                "pre_model_call",
+                incoming,
+                self._state(ctx, incoming),
+                "model input",
+                history=True,
             )
         except BaseException as exc:
-            self._span_close(run, "model", key, "error", str(exc))
+            self._span_close(run, "model", key, "error", error_summary(exc))
             raise
         return None
 
@@ -559,7 +602,7 @@ class CrewAIGovernance:
         try:
             self._screen_output("post_model_call", ctx.response, "model output")
         except BaseException as exc:
-            self._span_close(run, "model", key, "error", str(exc))
+            self._span_close(run, "model", key, "error", error_summary(exc))
             raise
         self._span_close(run, "model", key, "completed")
         return None

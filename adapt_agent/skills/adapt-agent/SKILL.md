@@ -24,7 +24,9 @@ pip install adapt-agent          # or: uv add adapt-agent
 The core install is dependency-light. Framework extras (`adapt-agent[langgraph]`,
 `[microsoft-agent-framework]`, `[google-adk]`, `[pydantic-ai]`, `[crewai]`,
 `[openai-agents]`, `[claude-agent]`) install the framework itself — you need one
-only if your agent already uses it. `[otel]` adds the OpenTelemetry bridge.
+only if your agent already uses it. `[otel]` adds the OpenTelemetry bridge. An
+LLM judge needs its provider's SDK: `[anthropic]`, `[openai]`, `[gemini]`, or
+`[judges]` for all three.
 **Install one framework per environment**: `[all]` omits CrewAI (it pins
 `openai<3`), so give CrewAI its own environment.
 
@@ -307,7 +309,8 @@ adapt evaluate "myapp.agents:build()" --data evals/golden.jsonl \
 ```
 
 Exit codes: `0` passed, `1` could not run, `2` usage, `3` `--fail-under` missed,
-`4` rows errored (**always** when every row errored), `5` rows dropped as transient
+`4` rows errored (**always** when every row errored, or a metric failed on every
+row), `5` rows dropped as transient
 (**always** when every row was), `6` regressed against the baseline. **Without a
 gate flag an eval scoring 0% still exits 0**, so always pass `--fail-under`. An
 exception raised by your agent is a failed row, not a dropped one.
@@ -348,7 +351,10 @@ held-out gain is **not applied** (`validation_rejected`, `rejected_config`).
 `to_config` writes `{component: {parameter: value}}` YAML for an
 **optimize → diff → review → commit** loop — machine-rewritten prompts should not
 reach production unread. `adapt-agent optimize` takes `--alpha`, `--repeats`,
-`--holdout-fraction`, `--val-data`, `--save-config`.
+`--holdout-fraction`, `--val-data`, `--save-config`. **Without `--save-config`
+the CLI's winner is printed and then lost** when the process exits; `--output`
+writes the full result as JSON and `--fail-if-not-improved` exits `7` when the
+run did not produce a significant, held-out-confirmed gain.
 `references/optimization.md` covers multi-agent systems, the other strategies and
 the declarative `adapt-agent train config.yaml` flow.
 

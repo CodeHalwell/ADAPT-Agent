@@ -15,13 +15,20 @@ This shows the full ADAPT-Agent optimization loop end to end:
     different providers) for the real thing.
 4.  A **CoordinateAscentOptimizer** that searches for a better prompt against
     the training rows, and counts the winner as an improvement only if the gain
-    is statistically significant and holds up on **held-out** rows. With a
-    handful of rows it cannot be, and the result says so.
+    is statistically significant and holds up on **held-out** rows. Forty rows
+    (thirty to search on, ten held out) is enough for a large gain to be
+    confirmed; with a handful it cannot be, and the result says so rather than
+    claiming a win.
+5.  The winning configuration is **saved to a file and loaded back** -- in a
+    real project that file is what you review, commit and apply at start-up.
 
 Run it with:
 
     python examples/06_optimize_with_golden_dataset.py
 """
+
+import tempfile
+from pathlib import Path
 
 from adapt_agent.optimization import (
     CoordinateAscentOptimizer,
@@ -32,6 +39,7 @@ from adapt_agent.optimization import (
     Parameter,
     ParameterKind,
     exact_match,
+    load_tuned_config,
 )
 
 # --- A tiny multi-component agent "spread across the codebase" -------------- #
@@ -47,6 +55,40 @@ _CAPITALS = {
     "Egypt": "Cairo",
     "Spain": "Madrid",
     "Kenya": "Nairobi",
+    "Peru": "Lima",
+    "Norway": "Oslo",
+    "Ghana": "Accra",
+    "Greece": "Athens",
+    "Ireland": "Dublin",
+    "Portugal": "Lisbon",
+    "Austria": "Vienna",
+    "Poland": "Warsaw",
+    "Hungary": "Budapest",
+    "Finland": "Helsinki",
+    "Sweden": "Stockholm",
+    "Denmark": "Copenhagen",
+    "Belgium": "Brussels",
+    "Chile": "Santiago",
+    "Cuba": "Havana",
+    "Iceland": "Reykjavik",
+    "Jordan": "Amman",
+    "Lebanon": "Beirut",
+    "Nepal": "Kathmandu",
+    "Qatar": "Doha",
+    "Senegal": "Dakar",
+    "Thailand": "Bangkok",
+    "Uganda": "Kampala",
+    "Vietnam": "Hanoi",
+    "Zambia": "Lusaka",
+    "Latvia": "Riga",
+    "Estonia": "Tallinn",
+    "Croatia": "Zagreb",
+    "Serbia": "Belgrade",
+    "Bulgaria": "Sofia",
+    "Romania": "Bucharest",
+    "Tunisia": "Tunis",
+    "Morocco": "Rabat",
+    "Kuwait": "Kuwait City",
 }
 
 
@@ -95,15 +137,12 @@ def main() -> None:
     #    result generalises rather than having memorised the training rows.
     data = GoldenDataset.from_list(
         [
-            {"input": "What is the capital of France?", "expected": "Paris"},
-            {"input": "What is the capital of Japan?", "expected": "Tokyo"},
-            {"input": "What is the capital of Italy?", "expected": "Rome"},
-            {"input": "What is the capital of Egypt?", "expected": "Cairo"},
-            {"input": "What is the capital of Spain?", "expected": "Madrid"},
-            {"input": "What is the capital of Kenya?", "expected": "Nairobi"},
+            {"input": f"What is the capital of {country}?", "expected": capital}
+            for country, capital in _CAPITALS.items()
         ]
     )
-    train, holdout = data.split(0.67, seed=0)
+    train, holdout = data.split(0.75, seed=0)
+    print(f"Golden dataset: {len(train)} rows to search on, {len(holdout)} held out")
 
     # 2. Wrap the agent. The tunable prompt is declared as a Parameter bound to
     #    the live SHARED dict, so mutating it changes what the specialist does.
@@ -149,8 +188,32 @@ def main() -> None:
         f"Held-out score: {result.validation_baseline_score} -> {result.validation_score}"
         f" (rejected by the gate: {result.validation_rejected})"
     )
+    # Read the verdict, not just the scores: "best" is higher whenever anything
+    # was tried, but only a significant gain counts as an improvement.
+    if result.improved:
+        print(
+            f"Verdict: a confirmed improvement (p={result.p_value:.4f} over {result.n_rows} rows)"
+        )
+    else:
+        print(
+            "Verdict: not confirmed -- the dataset is too small or the gain too noisy to "
+            f"tell ({result.rejected_reason or 'not significant'})"
+        )
     print("Final prompt applied in place:", SHARED["capital_prompt"])
     print("Answer for France now:", orchestrator("What is the capital of France?"))
+
+    # 5. Keep it. `best_config` lives in this process only; the file is what you
+    #    review, commit, and apply when the application starts.
+    tuned_path = Path(tempfile.mkdtemp()) / "tuned.yaml"
+    result.to_config(tuned_path)
+    print(f"\nSaved to {tuned_path.name}:")
+    print(tuned_path.read_text(encoding="utf-8").rstrip())
+
+    SHARED["capital_prompt"] = "Answer the question."  # a fresh process starts untuned...
+    agent.apply(load_tuned_config(tuned_path))  # ...and loads the reviewed config
+    print(
+        "Reloaded from the file, answer for Japan:", orchestrator("What is the capital of Japan?")
+    )
 
 
 if __name__ == "__main__":

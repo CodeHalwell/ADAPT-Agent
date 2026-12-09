@@ -52,8 +52,8 @@ python examples/14_end_to_end_support_desk.py     # everything together
 | Optimization | the six optimizers, `make_default_optimizer` | 06, 13 |
 | Validation gate, independent judge | `val_dataset=`, `proposer_judge=` | 06, 13 |
 | Significance of an improvement | `OptimizationResult.significant`, `p_value` | 06 |
-| Exporting a tuned config | `to_config`, `load_tuned_config` | 13 |
-| Training from a config file | `TrainingConfig`, `adapt-agent train` | 07 |
+| Exporting and reloading a tuned config | `to_config`, `load_tuned_config`, `--save-config` | 06, 13 |
+| Training from a config file | `TrainingConfig`, `adapt-agent train` | 07, `train.example.yaml` |
 | Runtime performance hints | `AgentOptimizer` | 13 |
 | Command line | `adapt-agent ...` | 15 |
 
@@ -135,18 +135,33 @@ different one rewrites the prompt from failures (`proposer_judge=`), so the
 model that writes a candidate is not the one that marks it -- and a
 `CoordinateAscentOptimizer` that searches against the training rows and applies
 the winner to the live agent only if it holds up on **held-out** rows
-(`val_dataset=`, the validation gate). The result prints its significance
-verdict (`significant=False (p=0.25, n=2)`): two held-out rows are too few for
-any gain to be significant, so the change is applied on the point estimate and
-reported as unproven. Swap the stubs for two different real providers, and a
-larger dataset, for real optimization.
+(`val_dataset=`, the validation gate). The dataset has 40 rows, split 30 for
+the search and 10 held out, which is enough for the gain to be judged
+significant; the result prints that verdict with its p-value and row count. It
+then saves the winner with `to_config("tuned.yaml")`, loads it back with
+`load_tuned_config` and applies it to a fresh agent, which is the step that
+makes a tuned agent usable after the process exits. Swap the stubs for two
+different real providers for real optimization.
 
 ### `07_train_from_yaml.py`
 Runs the same kind of optimization from a **declarative training config**
 instead of hand-written optimizer code. The script builds the config in-process
-(the structure you would normally put in a `train.yaml`; see
-[`train.example.yaml`](train.example.yaml)) and runs it offline. This is what
-`adapt-agent train train.yaml` does from the command line.
+(the structure you would normally put in a `train.yaml`) and runs it offline.
+This is what `adapt-agent train train.yaml` does from the command line.
+
+### `train.example.yaml`
+A training config that runs as it stands, offline, against
+[`train_example_app.py`](train_example_app.py) (a small keyword router) and
+[`train_example_golden.jsonl`](train_example_golden.jsonl) (40 labelled
+tickets). Paths in it are relative, so run it from this directory:
+
+```bash
+cd examples
+adapt train train.example.yaml --check                   # validate; runs nothing
+adapt train train.example.yaml --save-config tuned.yaml  # search, then keep the winner
+```
+
+The commented `judge:` section shows what to add for an LLM judge.
 
 ### `08_agent_evals.py`
 Runs **one-call evals** (`evaluate_agent`) against agents shaped like each of
