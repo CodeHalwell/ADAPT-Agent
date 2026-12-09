@@ -1446,6 +1446,7 @@ class Optimizer:
                     "val_dataset is empty, so the validation gate could not check anything. "
                     "Pass val_dataset=None to optimize without one."
                 )
+            self._holdout_note = self._overlap_note(dataset, val_dataset)
             return dataset, val_dataset, False
         self._holdout_note = ""
         fraction = self.holdout_fraction
@@ -1479,7 +1480,23 @@ class Optimizer:
             len(holdout),
             len(dataset),
         )
+        self._holdout_note = self._overlap_note(train, holdout)
         return train, holdout, True
+
+    @staticmethod
+    def _overlap_note(train: GoldenDataset, holdout: GoldenDataset) -> str:
+        """Say so when held-out rows also appear in the training rows."""
+        try:
+            shared = train.overlap(holdout)
+        except Exception:  # a dataset-like object without the helper
+            return ""
+        if not shared:
+            return ""
+        return (
+            f"Held-out leak: {len(shared)} of the {len(holdout)} held-out rows have an input "
+            "that also appears in the training rows, so the held-out check is not on unseen "
+            "data for them. Deduplicate the golden set (GoldenDataset.duplicates())."
+        )
 
     def _holdout_has_power(self, n_holdout: int) -> bool:
         """Whether an automatic hold-out of this size could confirm ``holdout_mde``."""

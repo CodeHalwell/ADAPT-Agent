@@ -366,7 +366,10 @@ def walk_texts(data: Any) -> TextExtraction:
             # seen.
             fields = _structured_fields(value)
             if fields is not None:
+                before = len(texts)
                 _each(fields, child)
+                if len(texts) == before:
+                    _rendered(value, cls)
                 return
         except _BudgetExhausted:
             raise
@@ -408,14 +411,8 @@ def walk_texts(data: Any) -> TextExtraction:
         # Last, when nothing above produced any text: what ``str()`` gives,
         # if the class says how it is written. That is the form a framework
         # sends to the model for an object it does not otherwise understand.
-        if len(texts) == found_before and _has_custom_text(cls):
-            try:
-                rendered = str(value)
-            except Exception:
-                reasons.setdefault("error", None)
-                return
-            if rendered:
-                texts.append(rendered)
+        if len(texts) == found_before:
+            _rendered(value, cls)
         # Nothing readable anywhere on it, and it holds objects this walk
         # declined to open: not "no text", but "text, if any, unseen". Say so
         # rather than call it clean. (An object that did give up text is
@@ -423,6 +420,20 @@ def walk_texts(data: Any) -> TextExtraction:
         # must be.)
         if len(texts) == found_before and unread:
             reasons.setdefault("opaque", None)
+
+    def _rendered(value: Any, cls: type) -> None:
+        """Add ``str(value)`` when the class defines one; note a failure."""
+        if not _has_custom_text(cls):
+            return
+        try:
+            rendered = str(value)
+        except _BudgetExhausted:
+            raise
+        except Exception:
+            reasons.setdefault("error", None)
+            return
+        if rendered:
+            texts.append(rendered)
 
     try:
         _walk(data, 0)

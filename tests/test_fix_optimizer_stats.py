@@ -271,8 +271,11 @@ def test_a_winner_that_does_not_reproduce_switches_the_run_to_repeats():
     """A flaky candidate beside a steady baseline slips past the baseline-only probe."""
     rng = random.Random(1)
     state, agent = _agent(
+        # "steady" is right on every other row; "flaky" on a random half.
         lambda prompt, question: (
-            "no" if prompt == "steady" else ("yes" if rng.random() < 0.5 else "no")
+            ("yes" if int(question[1:]) % 2 else "no")
+            if prompt == "steady"
+            else ("yes" if rng.random() < 0.5 else "no")
         ),
         ["steady", "flaky"],
     )
@@ -289,7 +292,7 @@ def test_a_winner_that_does_not_reproduce_switches_the_run_to_repeats():
     result = GridSearchOptimizer(harness()).optimize(agent, rows(12))
     assert result.nondeterministic is True
     assert result.repeats > 1
-    assert any("non-deterministic" in note for note in result.recommendations)
+    assert state["a.prompt"] == "steady"  # the lucky draw was not applied
 
 
 def test_a_reproducible_winner_costs_one_confirming_pass():
@@ -339,3 +342,17 @@ def test_fingerprint_duplicates_and_overlap():
     assert [len(group) for group in data.duplicates()] == [2]
     other = GoldenDataset([Example(inputs="q2", expected="b"), Example(inputs="q9", expected="z")])
     assert len(data.overlap(other)) == 1
+
+
+def test_a_held_out_row_that_is_also_a_training_row_is_reported():
+    _, agent = _agent(lambda prompt, question: "yes" if prompt == "good" else "no", ["b", "good"])
+    val = GoldenDataset(
+        [Example(inputs="q0", expected="yes")]
+        + [Example(inputs=f"v{i}", expected="yes") for i in range(9)]
+    )
+    result = GridSearchOptimizer(harness()).optimize(agent, rows(10), val_dataset=val)
+    assert any("Held-out leak: 1 of the 10" in note for note in result.recommendations)
+    clean = GridSearchOptimizer(harness()).optimize(
+        agent, rows(10), val_dataset=GoldenDataset(list(val)[1:])
+    )
+    assert not any("Held-out leak" in note for note in clean.recommendations)

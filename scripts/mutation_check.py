@@ -74,6 +74,8 @@ _MIDDLEWARE = "adapt_agent/core/middleware.py"
 _DEFENSE = "adapt_agent/adversarial/__init__.py"
 _TEXT = "adapt_agent/security/_text.py"
 _OBSERVER = "adapt_agent/observability/__init__.py"
+_OTEL = "adapt_agent/observability/otel.py"
+_PATCHES = "adapt_agent/patches/__init__.py"
 _OPTIMIZERS = "adapt_agent/optimization/optimizers.py"
 _GOVERNED = "adapt_agent/adapters/_governed.py"
 
@@ -114,6 +116,7 @@ _TESTS_GATE = _tests(
     "core",
     "security",
     "integrations",
+    "fix_security_gate",
 )
 _TESTS_POLICY = _tests(
     "policy",
@@ -123,6 +126,7 @@ _TESTS_POLICY = _tests(
     "security",
     "governance_properties",
     "core",
+    "fix_security_gate",
 )
 # pytest runs files in the order given and stops at the first failure. The two
 # files holding wall-clock "is linear in its length" tests go last: under a
@@ -136,7 +140,9 @@ _TESTS_DETECTOR = _tests(
     "core",
     "governance_properties",
     "mutant_kills",
+    "fix_security_gate",
     "detector_hardening",
+    "fix_security_detector",
     "adversarial",
 )
 _TESTS_OBSERVER = _tests(
@@ -145,9 +151,13 @@ _TESTS_OBSERVER = _tests(
     "observability_hardening",
     "observability_otel",
     "governance_properties",
+    "fix_security_observability",
 )
-_TESTS_MEMORY = _tests("memory", "core", "governance_properties")
-_TESTS_MIDDLEWARE = _tests("middleware", "core", "adapters", "governed_adapters")
+_TESTS_MEMORY = _tests("memory", "core", "governance_properties", "fix_security_gate")
+_TESTS_MIDDLEWARE = _tests(
+    "middleware", "core", "adapters", "governed_adapters", "fix_security_gate"
+)
+_TESTS_PATCHES = _tests("patches", "policy_hardening", "fix_security_gate")
 _TESTS_OPTIMIZER_GATE = _tests(
     "optimize_optimizers", "optimizer_significance", "cli_optimize", "optimization"
 )
@@ -516,8 +526,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-structured-fields",
         _GATE,
-        "            if fields is not None:\n                _each(fields, child)",
-        "            if False:\n                _each(fields, child)",
+        "            if fields is not None:\n                before = len(texts)",
+        "            if False:\n                before = len(texts)",
         "fields of a structured output are scanned",
         tests=_TESTS_GATE,
     ),
@@ -547,8 +557,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "policy-default-fail-open",
         _POLICY,
-        "def __init__(self, max_violations: int = 1000, fail_closed: bool = True):",
-        "def __init__(self, max_violations: int = 1000, fail_closed: bool = False):",
+        "        fail_closed: bool = True,\n        strict_lookups",
+        "        fail_closed: bool = False,\n        strict_lookups",
         "an unevaluable rule is a violation unless fail-open is asked for",
         tests=_TESTS_POLICY,
     ),
@@ -653,6 +663,151 @@ MUTANTS: tuple[Mutant, ...] = (
         "long-term memory holds at most its capacity",
         "2025-05-10 - [Memory Exhaustion DoS in MemorySystem]",
         tests=_TESTS_MEMORY,
+    ),
+    # ------------------------------------------------------------- 0.7.0 fixes
+    Mutant(
+        "defense-decode-exhaustion-silent",
+        _DEFENSE,
+        "        if exhausted:\n            findings.append(",
+        "        if False:\n            findings.append(",
+        "encoded content past the decode budget is reported, not passed",
+        tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "defense-min-confidence-ignored",
+        _DEFENSE,
+        "            if counted is None:\n                advisories.append(threat)\n                continue",
+        "            if counted is None:\n                counted = matching[0]",
+        "min_confidence='high' turns low-confidence findings into advisories",
+        tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "gate-json-strings-not-unwrapped",
+        _GATE,
+        "        unwrapped, complete = _unwrap_json(texts)",
+        "        unwrapped, complete = texts, True",
+        "a JSON-encoded string is scanned as the strings inside it",
+        tests=_TESTS_GATE,
+    ),
+    Mutant(
+        "gate-scan-timeout-silent",
+        _GATE,
+        "            if time.monotonic() > deadline:\n                threats.append(SCAN_TIMEOUT)\n                return",
+        "            if time.monotonic() > deadline:\n                return",
+        "text left unread when the scan budget runs out is reported",
+        tests=_TESTS_GATE,
+    ),
+    Mutant(
+        "gate-trusted-roles-on-tool-results",
+        _GATE,
+        "threats = self._scan_input(result, role_aware=False)",
+        "threats = self._scan_input(result, role_aware=True)",
+        "a tool result cannot claim a trusted role",
+        tests=_TESTS_GATE,
+    ),
+    Mutant(
+        "gate-opaque-object-clean",
+        _GATE,
+        '            reasons.setdefault("opaque", None)',
+        "            pass",
+        "an object that gives up no text but holds unread objects is not clean",
+        tests=_TESTS_GATE,
+    ),
+    Mutant(
+        "gate-own-attributes-unread",
+        _GATE,
+        "                if type(inner) in _PLAIN_VALUE_TYPES:\n                    _walk(inner, child)",
+        "                if type(inner) in _PLAIN_VALUE_TYPES:\n                    pass",
+        "an object's own string attributes are scanned",
+        tests=_TESTS_GATE,
+    ),
+    Mutant(
+        "tool-policy-non-string-name-raises",
+        _GATE,
+        "        if not isinstance(tool_name, str):\n            # Nothing a pattern can be matched against: refuse, don't raise.\n            return BLOCK, INVALID_TOOL_NAME",
+        "        if False:\n            return BLOCK, INVALID_TOOL_NAME",
+        "a non-string tool name is blocked, never raised or allowed",
+        tests=_TESTS_GATE,
+    ),
+    Mutant(
+        "policy-bool-passes-numeric-limit",
+        _POLICY,
+        "                if op_type in _ORDERING_OPS and (",
+        "                if False and (",
+        "a bool is not a quantity: ordering one is an evaluation error",
+        tests=_TESTS_POLICY,
+    ),
+    Mutant(
+        "policy-strict-lookups-ignored",
+        _POLICY,
+        "                if self.strict_lookups:",
+        "                if False:",
+        "under strict_lookups a missing key is an evaluation error",
+        tests=_TESTS_POLICY,
+    ),
+    Mutant(
+        "fw-custom-filter-snippet-quoted",
+        _FIREWALL,
+        '                description="Content blocked by custom filter",\n                metadata={"content_snippet": self._redact_snippet(content, opaque=True)},',
+        '                description="Content blocked by custom filter",\n                metadata={"content_snippet": self._redact_snippet(content)},',
+        "a custom-filter block stores a fingerprint, not the content",
+        tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "memory-search-returns-live-records",
+        _MEMORY,
+        '                results.append({k: v for k, v in item.items() if k != "_seq"})',
+        "                results.append(item)",
+        "search results are copies of the stored records",
+        tests=_TESTS_MEMORY,
+    ),
+    Mutant(
+        "memory-listing-counts-as-access",
+        _MEMORY,
+        "        counts = bool(query.strip())",
+        "        counts = True",
+        "an empty query lists items without counting an access",
+        tests=_TESTS_MEMORY,
+    ),
+    Mutant(
+        "middleware-none-return-propagates",
+        _MIDDLEWARE,
+        "        if not isinstance(returned, dict):",
+        "        if False:",
+        "a stage that does not return the data is a stage failure",
+        tests=_TESTS_MIDDLEWARE,
+    ),
+    Mutant(
+        "patch-applied-once-for-all-targets",
+        _PATCHES,
+        "        held = self._applied.get(patch_id, {}).get(id(target))\n        if held is None:\n            return False",
+        "        held = self._applied.get(patch_id)\n        if not held:\n            return False\n        return True",
+        "a patch is tracked per target",
+        tests=_TESTS_PATCHES,
+    ),
+    Mutant(
+        "patch-version-requirement-unenforced",
+        _PATCHES,
+        "            if not self._version_allows(patch_id, patch, version):",
+        "            if False:",
+        "a patch outside its version requirement is not applied",
+        tests=_TESTS_PATCHES,
+    ),
+    Mutant(
+        "observer-foreign-error-text-recorded",
+        _OBSERVER,
+        "                    if self.record_error_messages\n",
+        "                    if True\n",
+        "a foreign exception's message is not recorded unless asked for",
+        tests=_TESTS_OBSERVER,
+    ),
+    Mutant(
+        "otel-ended-span-left-current",
+        _OTEL,
+        "            attachment.ended = True\n            self._unwind()",
+        "            attachment.ended = True",
+        "an ended span is not left as the current span",
+        tests=_TESTS_OBSERVER,
     ),
     # ----------------------------------------------------------------- middleware
     Mutant(
@@ -816,8 +971,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gov-output-not-refused",
         _GOVERNED,
-        "            if out_threats and adapter.block_on_violation:",
-        "            if False:",
+        "        if out_threats and adapter.block_on_violation:",
+        "        if False:",
         "the adapter refuses an output its firewall flagged",
         tests=_TESTS_GATE,
     ),

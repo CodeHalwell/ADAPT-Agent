@@ -500,7 +500,8 @@ def test_a_patch_is_applied_once_even_when_applied_concurrently():
         time.sleep(0.01)
 
     manager.register_patch("p", "fw", "d", slow_patch)
-    threads = [threading.Thread(target=manager.apply_patch, args=("p", object())) for _ in range(8)]
+    target = object()
+    threads = [threading.Thread(target=manager.apply_patch, args=("p", target)) for _ in range(8)]
     for t in threads:
         t.start()
     for t in threads:
