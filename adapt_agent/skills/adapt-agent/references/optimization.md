@@ -181,6 +181,22 @@ held-out score and `validation_baseline_score` the untuned agent's. An empty
 `val_dataset` raises `ValueError`; `validation_gate=False` turns the gate off. A
 few-shot block is never scored on the rows it was copied from.
 
+### Budgets, timeouts and resuming
+
+`max_evals` counts trials, and a trial can cost several passes. To bound what is
+actually spent, every optimizer (and `make_default_optimizer`) takes
+`max_agent_calls`, `max_seconds`, `max_tokens` and `max_cost`. They are checked
+between passes; when one is reached the search stops, the final verdict still
+runs, and `result.budget_exhausted` names the limit. `max_tokens` / `max_cost`
+count only what the agent or judge reports. `EvaluationHarness(timeout=30)` bounds
+one call to the agent. `checkpoint_path="run.jsonl"` appends every measurement, so
+the same command re-run after a crash reuses them (deterministic targets only).
+
+If anything escapes `optimize()` (`Ctrl-C`, a provider outage) the agent is put
+back as it arrived and the exception carries `partial_result`: the history so
+far, with the best configuration found in `rejected_config` (found, not verified,
+not applied).
+
 If one `LLMJudge` both rewrites prompts and scores them, pass a second judge on
 a different model as `proposer_judge=` (on any optimizer or
 `make_default_optimizer`). Otherwise `result.recommendations` gains an
@@ -330,9 +346,23 @@ before the run starts (extension, parent directory), so a typo costs nothing.
 | `--save-config FILE` | write the winning configuration (`.json`, `.yaml`, `.yml`) |
 | `--output FILE` | write the full result as JSON: scores, verdict, trials, recommendations, gates |
 | `--fail-if-not-improved` | exit `7` unless `improved` is true (a significant gain, not rejected on held-out rows) |
+| `--fail-if-not-verified` | stricter: exit `7` unless `verified` is true (confirmed on held-out rows) |
+| `--max-agent-calls N` / `--max-seconds S` / `--max-tokens N` | stop the search by what it has spent; the verdict still runs on the best found and the summary prints `stopped by` |
+| `--timeout S` | give up on one agent call after `S` seconds (the row is an error) |
+| `--checkpoint PATH` | JSON Lines log of every measurement; re-running the same command resumes |
+
+The run limits are flags only: the training config has no keys for them.
+
+The summary prints, under `significant:`, `verified` (yes only for a held-out
+gain), `headline` (the gain to quote), `inconclusive` (a held-out gain that could
+not be confirmed), `detectable` (the smallest gain the check could have confirmed)
+and `stopped by` (a run limit). On `Ctrl-C` or an error mid-run the agent is
+restored, the best configuration found so far is printed as *not verified, not
+applied*, `--save-config` is not written, and `--output` gets the partial result.
 
 Exit codes: `0` ran, `1` could not run (bad target, dataset or judge, nothing
-tunable), `2` usage, `7` `--fail-if-not-improved` not met.
+tunable) or failed mid-run, `2` usage, `7` a `--fail-if-not-*` gate not met,
+`130` interrupted.
 
 ## Practical notes
 
@@ -397,5 +427,12 @@ form `OptimizableAgent.apply` expects:
 ```python
 from adapt_agent.optimization import load_tuned_config
 
-target.apply(load_tuned_config("specialists/.config/tuned.yaml"))
+config = load_tuned_config("specialists/.config/tuned.yaml", agent=target)  # warns on drift
+target.apply(config)     # strict: a renamed or read-only knob raises ConfigApplyError
 ```
+
+`apply()` is strict: a key that names no parameter, a read-only parameter, or a
+value outside `bounds` raises `ConfigApplyError` before anything is written, and a
+write that fails part-way is rolled back. `apply(config, strict=False)` skips such
+keys. `agent=` compares the file's baseline fingerprints with the live agent and
+warns when its other settings have moved on.

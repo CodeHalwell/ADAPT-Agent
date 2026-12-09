@@ -759,9 +759,7 @@ class PolicyEnforcer:
                 # ``True > 500`` is a well-formed ``False`` in Python, so a
                 # state carrying ``amount=True`` walked past ``amount > 500``.
                 # A bool is not a quantity: ordering one is an error.
-                if op_type in _ORDERING_OPS and (
-                    isinstance(left, bool) or isinstance(right, bool)
-                ):
+                if op_type in _ORDERING_OPS and (isinstance(left, bool) or isinstance(right, bool)):
                     raise ValueError("Ordering comparison involves a bool, not a number")
                 if not self._OPERATORS[op_type](left, right):
                     return False

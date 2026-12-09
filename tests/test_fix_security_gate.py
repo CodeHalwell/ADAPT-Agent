@@ -360,9 +360,7 @@ def test_a_missing_key_is_a_quiet_no_by_default_and_an_error_under_strict_lookup
 
 def test_strict_lookups_respects_short_circuiting():
     strict = PolicyEnforcer(strict_lookups=True)
-    strict.add_rule(
-        "refund", "d", "tool['name'] == 'refund' and tool['arguments']['amount'] > 500"
-    )
+    strict.add_rule("refund", "d", "tool['name'] == 'refund' and tool['arguments']['amount'] > 500")
     assert strict.check_tool({"name": "search", "arguments": {}}) == []
     assert strict.check_tool({"name": "refund", "arguments": {}}) == ["refund"]
 

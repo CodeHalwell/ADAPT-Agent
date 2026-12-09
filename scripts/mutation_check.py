@@ -216,8 +216,8 @@ def _hook_mutants() -> tuple[Mutant, ...]:
     still returns the framework's expected shape -- it just governs nothing.
     """
     sites = (
-        ("agent-framework", "agent_framework", "resolved.review_input(", "input"),
-        ("agent-framework", "agent_framework", "resolved.review_output(", "output"),
+        ("agent-framework", "agent_framework", "resolved.review_input,", "input"),
+        ("agent-framework", "agent_framework", "gate.review_output(", "output"),
         ("claude-agent", "claude_agent", "resolved.review_input(", "input"),
         ("crewai", "crewai", "resolved.review_input(", "input"),
         ("crewai", "crewai", "resolved.review_output(", "output"),
@@ -228,7 +228,7 @@ def _hook_mutants() -> tuple[Mutant, ...]:
         ("langgraph", "langgraph", "gate.review_output(", "output"),
         ("openai-guardrail", "openai_agents", "resolved.scan_input(", "input"),
         ("openai-guardrail", "openai_agents", "resolved.scan_output(", "output"),
-        ("openai-hooks", "openai_agents", "resolved.review_input(", "input"),
+        ("openai-hooks", "openai_agents", "review_history(", "input"),
         ("openai-hooks", "openai_agents", "resolved.review_output(", "output"),
         ("pydantic-ai", "pydantic_ai", "resolved.review_output(", "output"),
     )
@@ -237,7 +237,9 @@ def _hook_mutants() -> tuple[Mutant, ...]:
             f"hook-{name}-{direction}",
             f"adapt_agent/integrations/{module}.py",
             call,
-            _NO_OP,
+            # A call site is replaced by a call; a function handed to
+            # ``asyncio.to_thread(fn, ...)`` by the function alone.
+            _NO_OP[:-1] + "," if call.endswith(",") else _NO_OP,
             f"the {name} hook screens its {direction}",
             tests=_BINDING_TESTS[module],
         )
@@ -1654,16 +1656,16 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "hook-openai-tool-call",
         "adapt_agent/integrations/openai_agents.py",
-        "decision = self.call_decision(name, ctx.tool_arguments, ctx)",
-        'decision = self.call_decision(name, "{}", ctx)',
+        "self.call_decision, name, ctx.tool_arguments, ctx",
+        'self.call_decision, name, "{}", ctx',
         "the OpenAI tool-input guardrail screens the arguments",
         tests=_TESTS_OPENAI,
     ),
     Mutant(
         "hook-openai-tool-result",
         "adapt_agent/integrations/openai_agents.py",
-        "decision = self.result_decision(ctx.tool_name, data.output, ctx)",
-        'decision = self.result_decision(ctx.tool_name, "", ctx)',
+        "self.result_decision, ctx.tool_name, data.output, ctx",
+        'self.result_decision, ctx.tool_name, "", ctx',
         "the OpenAI tool-output guardrail screens the result",
         tests=_TESTS_OPENAI,
     ),
@@ -1732,8 +1734,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "hook-agent-framework-tool-call",
         "adapt_agent/integrations/agent_framework.py",
-        "decision = resolved.check_tool_call(name, arguments, state=state)",
-        "decision = " + _ALLOW_TOOL + "name, arguments, state=state)",
+        "resolved.check_tool_call, name, arguments, state=state",
+        _ALLOW_TOOL[:-1] + ", name, arguments, state=state",
         "the MAF function middleware screens every tool call",
         tests=_TESTS_MAF,
     ),
@@ -1748,7 +1750,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "hook-agent-framework-chat-input",
         "adapt_agent/integrations/agent_framework.py",
-        "threats = model_gate.scan_input(_content_payload(screened))",
+        "threats = await asyncio.to_thread(scan_history, model_gate, screened, seen)",
         "threats = []",
         "the MAF chat middleware screens every model call",
         tests=_TESTS_MAF,
@@ -1764,7 +1766,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "hook-agent-framework-output-tool-requests",
         "adapt_agent/integrations/agent_framework.py",
-        "        if kind in _TOOL_REQUEST_KINDS:\n            return []",
+        "        if result.type in _TOOL_REQUEST_KINDS:\n            return []",
         "        if False:\n            return []",
         "output screening leaves tool requests to the tool seam",
         tests=_TESTS_MAF,

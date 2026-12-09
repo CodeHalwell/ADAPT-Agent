@@ -159,9 +159,14 @@ result.significance_basis # where it was measured ("training" here: no held-out 
 result.verified           # True only when confirmed on held-out rows
 ```
 
-`result.improved` is `True` only when the gain passed that test. On a small
-dataset the honest answer is often *inconclusive*: the result says so, and
-`result.recommendations` explains what would settle it (usually: more rows).
+`result.improved` is `True` only when the gain passed that test, and
+`result.verified` only when it passed on held-out rows.
+`result.headline_improvement` is the gain to quote: the held-out one when there
+was a held-out check, since the training-row figure flatters the winner. When
+a held-out check sees a gain it cannot confirm, `result.inconclusive` is `True`
+and `result.min_detectable_effect` says how large a gain that check could have
+confirmed; `result.recommendations` explains what would settle it (usually:
+more rows).
 Do not read a non-significant "best" as a win.
 [What "improved" means](optimization.md#what-improved-means) has the detail.
 
@@ -171,6 +176,27 @@ general-purpose pipeline, and with a judge it proposes prompt rewrites from the
 rows that failed. Every optimizer takes `max_evals` — keep it low until you
 know what a run costs, because with a live model each evaluation is a pass
 over the dataset.
+
+A search can also be stopped by what it spends, and bounded per call:
+
+```python
+from adapt_agent.optimization import EvaluationHarness, GridSearchOptimizer, exact_match
+
+harness = EvaluationHarness([exact_match()], timeout=30)   # seconds per call to the agent
+optimizer = GridSearchOptimizer(
+    harness,
+    max_evals=30,
+    max_agent_calls=2000,          # or max_seconds=, max_tokens=, max_cost=
+    checkpoint_path="run.jsonl",   # re-running after a crash reuses what was measured
+)
+```
+
+When a limit is reached the search stops, the verdict still runs on the best
+configuration found, and `result.budget_exhausted` names the limit. If the run
+is interrupted (`Ctrl-C`, a provider outage) the agent is put back as it was,
+and the exception carries `partial_result` with the trials so far.
+[Budgets](optimization.md#budgets) and
+[resuming a run](optimization.md#resuming-a-run) have the detail.
 
 ## 5. Save the result
 
@@ -201,9 +227,17 @@ should not reach production without a person seeing the change.
 from adapt_agent.optimization import load_tuned_config
 
 SETTINGS["prompt"] = "Answer the question."      # a fresh process starts untuned
-agent.apply(load_tuned_config(tuned))
+agent.apply(load_tuned_config(tuned, agent=agent))
 my_agent("2 + 3")                                # '5'
 ```
+
+`apply` is strict: a key that names no parameter, a read-only parameter or a
+value outside a parameter's bounds raises `ConfigApplyError` before anything is
+written. A tuned file whose knob was renamed by a framework upgrade therefore
+fails at start-up instead of quietly running the untuned agent
+(`apply(config, strict=False)` skips such keys). Passing `agent=` to
+`load_tuned_config` also warns when the agent's other settings have moved on
+from the ones the file was tuned against.
 
 ## 7. The same from the command line
 
@@ -218,7 +252,9 @@ adapt optimize "myapp.agents:build()" --data golden.jsonl --metric exact_match \
 ```
 
 `optimize` prints the verdict next to the numbers, and warns if you did not
-pass `--save-config`. For anything beyond a few flags, describe the run in a
+pass `--save-config`. `--max-agent-calls`, `--max-seconds`, `--max-tokens` and
+`--timeout` bound what a run can spend, and `--checkpoint run.jsonl` makes it
+resumable. For anything beyond a few flags, describe the run in a
 file and check it before spending anything:
 
 ```bash

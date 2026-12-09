@@ -9,6 +9,7 @@ checked without running it, and a flag error that showed the wrong usage.
 from __future__ import annotations
 
 import json
+import pathlib
 import sys
 
 import pytest
@@ -484,3 +485,228 @@ def test_baseline_only_flags_need_a_baseline(flag, tmp_path, monkeypatch, capsys
     )
     captured = capsys.readouterr()
     assert "needs --baseline" in captured.out + captured.err
+
+
+# -- run limits, the evidence behind a verdict, and interrupted runs ----------
+
+
+def test_run_limits_reach_the_optimizer_and_the_harness(env, monkeypatch, capsys):
+    module, data, _ = env
+    seen = {}
+    real = cli._build_optimizer
+
+    def capture(name, harness, *args, **kwargs):
+        seen["timeout"] = harness.timeout
+        seen["limits"] = kwargs.get("limits")
+        return real(name, harness, *args, **kwargs)
+
+    monkeypatch.setattr(cli, "_build_optimizer", capture)
+    args = _optimize(
+        module,
+        data,
+        "--max-agent-calls",
+        "500",
+        "--max-seconds",
+        "60",
+        "--max-tokens",
+        "100000",
+        "--timeout",
+        "2.5",
+    )
+    assert main(args) == cli.EXIT_OK
+    assert seen["timeout"] == 2.5
+    assert seen["limits"] == {"max_agent_calls": 500, "max_seconds": 60.0, "max_tokens": 100000}
+
+
+def test_an_exhausted_budget_is_named_in_the_summary_and_the_json(env, capsys):
+    module, data, _ = env
+    # Twelve rows: one pass for the baseline fits, the search does not.
+    args = _optimize(module, data, "--max-agent-calls", "12")
+    assert main(args) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "stopped by : max_agent_calls=12" in out
+    assert main([*args, "--json"]) == cli.EXIT_OK
+    assert json.loads(capsys.readouterr().out)["budget_exhausted"].startswith("max_agent_calls=12")
+
+
+@pytest.mark.parametrize(
+    "flag", ["--max-agent-calls", "--max-seconds", "--max-tokens", "--timeout"]
+)
+def test_a_run_limit_of_zero_is_refused_before_the_agent_runs(flag, env, capsys):
+    module, data, tmp_path = env
+    assert main(_optimize(module, data, flag, "0")) == cli.EXIT_COULD_NOT_RUN
+    assert f"{flag} must be greater than 0" in capsys.readouterr().out
+    assert _calls(tmp_path, module) == 0
+
+
+def test_train_takes_the_same_run_limits(env, monkeypatch, capsys):
+    from adapt_agent.optimization import config as training
+
+    module, data, tmp_path = env
+    (tmp_path / "limited_app.py").write_text(
+        f"from {module} import build\n\nagent = build()\n", encoding="utf-8"
+    )
+    monkeypatch.delitem(sys.modules, "limited_app", raising=False)
+    config = _write_config(tmp_path, "limited_app", data).replace("\\", "/")
+    text = pathlib.Path(config).read_text(encoding="utf-8").replace(":run", ":agent")
+    pathlib.Path(config).write_text(text, encoding="utf-8")
+    built = {}
+    real = training.build_optimizer
+
+    def capture(cfg, harness, judge):
+        built["harness"] = harness
+        built["optimizer"] = real(cfg, harness, judge)
+        return built["optimizer"]
+
+    monkeypatch.setattr(training, "build_optimizer", capture)
+    checkpoint = tmp_path / "run.jsonl"
+    code = main(
+        [
+            "train",
+            config,
+            "--max-agent-calls",
+            "400",
+            "--timeout",
+            "3",
+            "--checkpoint",
+            str(checkpoint),
+        ]
+    )
+    assert code == cli.EXIT_OK, capsys.readouterr().out
+    assert built["optimizer"].max_agent_calls == 400
+    assert built["harness"].timeout == 3.0
+    assert checkpoint.is_file() and checkpoint.read_text(encoding="utf-8").strip()
+
+
+def test_a_checkpoint_saves_paying_for_the_same_measurements_twice(env, capsys):
+    module, data, tmp_path = env
+    checkpoint = tmp_path / "ckpt" / "run.jsonl"
+    checkpoint.parent.mkdir()
+    args = _optimize(module, data, "--checkpoint", str(checkpoint))
+    assert main(args) == cli.EXIT_OK
+    first = _calls(tmp_path, module)
+    assert checkpoint.read_text(encoding="utf-8").strip()
+    assert main(args) == cli.EXIT_OK
+    assert _calls(tmp_path, module) - first < first
+
+
+def test_the_summary_says_whether_the_gain_was_verified_on_unseen_rows(env, capsys):
+    module, data, tmp_path = env
+    assert main(_optimize(module, data)) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "verified   : no -- measured on the rows the search selected on" in out
+    assert "headline   : +1.0000 on training rows" in out
+
+    held = tmp_path / "held.jsonl"
+    rows = [{"input": f"q{i}", "expected": f"a{i}"} for i in range(100, 112)]
+    held.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    assert main(_optimize(module, data, "--val-data", str(held))) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "verified   : yes, confirmed on held-out rows" in out
+    assert "headline   : +1.0000 on held-out rows" in out
+    assert "detectable :" in out
+
+
+def test_the_json_result_carries_the_evidence_fields(env, capsys):
+    module, data, _ = env
+    assert main(_optimize(module, data, "--json")) == cli.EXIT_OK
+    payload = json.loads(capsys.readouterr().out)
+    for field in (
+        "verified",
+        "headline_improvement",
+        "inconclusive",
+        "min_detectable_effect",
+        "budget_exhausted",
+    ):
+        assert field in payload, field
+    assert payload["verified"] is False and payload["improved"] is True
+
+
+def test_fail_if_not_verified_is_stricter_than_fail_if_not_improved(env, capsys):
+    module, data, tmp_path = env
+    # Significant on the training rows: improved, but nothing unseen confirmed it.
+    assert main(_optimize(module, data, "--fail-if-not-improved")) == cli.EXIT_OK
+    assert main(_optimize(module, data, "--fail-if-not-verified")) == cli.EXIT_NOT_IMPROVED
+    assert "not confirmed on held-out rows (--fail-if-not-verified)" in capsys.readouterr().out
+
+    held = tmp_path / "held.jsonl"
+    rows = [{"input": f"q{i}", "expected": f"a{i}"} for i in range(100, 112)]
+    held.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    args = _optimize(module, data, "--val-data", str(held), "--fail-if-not-verified")
+    assert main(args) == cli.EXIT_OK
+
+
+_INTERRUPTING = """
+STATE = {"prompt": "start", "calls": 0}
+
+
+def run(q):
+    STATE["calls"] += 1
+    if STATE["calls"] > 50:
+        raise KeyboardInterrupt
+    return "a" + q[1:] if STATE["prompt"] == "good" else "wrong"
+
+
+def build():
+    from adapt_agent.optimization import OptimizableAgent, Parameter, ParameterKind
+
+    p = Parameter(
+        "agent.prompt",
+        ParameterKind.PROMPT,
+        candidates=["start", "good", "other", "another"],
+        getter=lambda: STATE["prompt"],
+        setter=lambda v: STATE.__setitem__("prompt", v),
+        component="agent",
+    )
+    return OptimizableAgent.from_callable(run, parameters=[p], name="agent")
+"""
+
+
+def test_ctrl_c_reports_what_was_found_and_that_the_agent_was_restored(env, capsys):
+    _, data, tmp_path = env
+    (tmp_path / "interrupting.py").write_text(_INTERRUPTING, encoding="utf-8")
+    sys.modules.pop("interrupting", None)
+    output = tmp_path / "partial.json"
+    saved = tmp_path / "tuned.yaml"
+    args = [
+        "optimize",
+        "interrupting:build()",
+        "--data",
+        data,
+        "--metric",
+        "exact_match",
+        "--optimizer",
+        "grid",
+        "--output",
+        str(output),
+        "--save-config",
+        str(saved),
+    ]
+    try:
+        assert main(args) == cli.EXIT_INTERRUPTED == 130
+        out = capsys.readouterr().out
+        assert "Interrupted" in out
+        assert "restored to the configuration it started with" in out
+        assert "agent.prompt = 'good'" in out and "not verified, not applied" in out
+        assert "Pass --checkpoint PATH" in out
+        assert sys.modules["interrupting"].STATE["prompt"] == "start"
+        assert not saved.exists(), "an unfinished search must not write a tuned config"
+        partial = json.loads(output.read_text(encoding="utf-8"))
+        assert partial["status"] == "interrupted" and partial["agent_restored"] is True
+        assert partial["interrupted"] == "KeyboardInterrupt"
+    finally:
+        sys.modules.pop("interrupting", None)
+
+
+def test_an_optimizable_agent_target_raises_no_warning(env, recwarn):
+    """`wrap(runner=None)` on a built OptimizableAgent used to trip its ignored-argument warning."""
+    module, data, _ = env
+    assert main(_optimize(module, data)) == cli.EXIT_OK
+    assert not [w for w in recwarn if "IGNORED" in str(w.message)]
+
+
+def test_a_runner_with_an_optimizable_agent_target_is_an_error_not_a_dropped_flag(env, capsys):
+    module, data, _ = env
+    args = _optimize(module, data, "--runner", f"{module}:flat")
+    assert main(args) == cli.EXIT_COULD_NOT_RUN
+    assert "--runner cannot be combined" in capsys.readouterr().out

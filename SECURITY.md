@@ -81,6 +81,17 @@ In scope:
   supplied is not a vulnerability, but a config key that leaks a credential or
   redirects graded output to another host would be.
 
+What the detection controls promise, so a report can be judged against it:
+`AdversarialDefense` and `Firewall` are pattern-based screens. A **bypass of a
+documented guarantee** is a vulnerability — a control that fails open on an
+error, an input that makes scanning super-linear, content the gate could not
+read being passed as clean instead of reported (`unscannable`,
+`payload_too_large`, `scan_timeout`, `encoded_content_unscanned`), a secret
+stored verbatim in a security event or span. A **paraphrase, misspelling or
+novel encoding that no rule recognises** is a detection gap, not a
+vulnerability: `docs/security.md` ("What is not covered") lists the known ones,
+and reports of new ones are welcome as ordinary issues.
+
 Out of scope:
 
 - Vulnerabilities in third-party frameworks (LangGraph, Microsoft Agent Framework,

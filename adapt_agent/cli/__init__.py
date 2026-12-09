@@ -256,6 +256,47 @@ def _add_optimize_result_arguments(sub: Any) -> None:
         help="Exit 7 unless the run found an improvement that passed its significance "
         "check (for CI: 'did tuning actually help?').",
     )
+    sub.add_argument(
+        "--fail-if-not-verified",
+        action="store_true",
+        help="Stricter: exit 7 unless the gain was confirmed on held-out rows the search "
+        "never saw (needs --val-data / a val_path, or a dataset big enough to split).",
+    )
+    limits = sub.add_argument_group(
+        "run limits",
+        "Stop a search by what it spends. The best configuration found so far is kept.",
+    )
+    limits.add_argument(
+        "--max-agent-calls",
+        type=int,
+        metavar="N",
+        help="Stop the search after N calls to the agent, retries included.",
+    )
+    limits.add_argument(
+        "--max-seconds",
+        type=float,
+        metavar="SECONDS",
+        help="Stop the search after this much wall-clock time.",
+    )
+    limits.add_argument(
+        "--max-tokens",
+        type=int,
+        metavar="N",
+        help="Stop the search after N reported tokens (agent and judge). An agent that "
+        "reports no usage is not limited by this.",
+    )
+    limits.add_argument(
+        "--timeout",
+        type=float,
+        metavar="SECONDS",
+        help="Give up on one call to the agent after this long; the row counts as an error.",
+    )
+    limits.add_argument(
+        "--checkpoint",
+        metavar="PATH",
+        help="Append every measured configuration to this JSON Lines file. Re-running the "
+        "same command after a crash reads them back instead of paying for them again.",
+    )
 
 
 def _prog_name() -> str:
@@ -1169,6 +1210,18 @@ def _build_target(args: Any) -> Any:
         # that drives the whole system; the components supply the tunable knobs.
         runner = resolve_runner(explicit_runner if explicit_runner is not None else target_obj)
         return OptimizableAgent.from_components(components, runner=runner, name=args.target)
+    if isinstance(target_obj, OptimizableAgent):
+        # Already built: its runner and search space are fixed, so a --runner
+        # here would be dropped. Say so rather than tune something else.
+        if explicit_runner is not None:
+            raise ValueError(
+                f"--runner cannot be combined with {args.target!r}: it is already an "
+                "OptimizableAgent, which carries its own runner. Drop --runner, or build "
+                "the OptimizableAgent with the runner you want."
+            )
+        return target_obj
+    if explicit_runner is None:
+        return wrap(target_obj, name=args.target)
     return wrap(target_obj, runner=explicit_runner, name=args.target)
 
 
@@ -1183,6 +1236,7 @@ def _build_optimizer(
     alpha: float | None = None,
     repeats: int | None = None,
     holdout_fraction: float | None = None,
+    limits: dict[str, Any] | None = None,
 ) -> Any:
     """Instantiate the requested optimizer strategy."""
     acceptance: dict[str, Any] = {
@@ -1194,6 +1248,7 @@ def _build_optimizer(
         )
         if value is not None
     }
+    acceptance.update(limits or {})
     from adapt_agent.optimization import (
         BootstrapFewShotOptimizer,
         CoordinateAscentOptimizer,
@@ -1602,6 +1657,139 @@ def _check_writable_path(path: str, flag: str, extensions: tuple[str, ...] | Non
         raise ValueError(f"{flag} {path!r}: directory {parent!r} is not writable")
 
 
+_LIMIT_FLAGS = (
+    ("max_agent_calls", "--max-agent-calls"),
+    ("max_seconds", "--max-seconds"),
+    ("max_tokens", "--max-tokens"),
+    ("timeout", "--timeout"),
+)
+
+
+def _run_limits(args: Any) -> tuple[dict[str, Any], float | None]:
+    """The optimizer's run-limit keywords and the harness's per-call timeout.
+
+    Checked here so a bad value is a usage error before anything is imported
+    or called, with the flag's own name in the message.
+    """
+    for attr, flag in _LIMIT_FLAGS:
+        value = getattr(args, attr, None)
+        if value is not None and not value > 0:
+            raise ValueError(f"{flag} must be greater than 0, got {value}")
+    limits: dict[str, Any] = {
+        key: getattr(args, key)
+        for key in ("max_agent_calls", "max_seconds", "max_tokens")
+        if getattr(args, key, None) is not None
+    }
+    checkpoint = getattr(args, "checkpoint", None)
+    if checkpoint:
+        _check_writable_path(checkpoint, "--checkpoint")
+        limits["checkpoint_path"] = checkpoint
+    return limits, getattr(args, "timeout", None)
+
+
+def _train_with_limits(config: Any, limits: dict[str, Any], timeout: float | None) -> Any:
+    """``run_training`` with run limits from the command line.
+
+    The training-config schema has no keys for these, so they are set on the
+    harness and optimizer the config builds. The steps are ``run_training``'s.
+    """
+    from pathlib import Path
+
+    from adapt_agent.optimization import config as training
+    from adapt_agent.optimization.config import TrainingConfigError
+
+    judge = training.build_judge(config.judge)
+    check_ready = getattr(judge, "check_ready", None)
+    if callable(check_ready):
+        try:
+            check_ready()
+        except Exception as exc:
+            raise TrainingConfigError(
+                f"judge provider cannot be used: {type(exc).__name__}: {exc}"
+            ) from exc
+    harness = training.build_harness(config, judge)
+    if timeout is not None:
+        harness.timeout = timeout
+    target = training.build_target(config)
+    optimizer = training.build_optimizer(config, harness, judge)
+    for key, value in limits.items():
+        setattr(optimizer, key, Path(value) if key == "checkpoint_path" else value)
+    val_dataset = None
+    if config.dataset.val_path:
+        spec = config.dataset
+        val_dataset = training.build_dataset(
+            type(spec)(
+                path=spec.val_path,
+                format=spec.format,
+                input_key=spec.input_key,
+                expected_key=spec.expected_key,
+            )
+        )
+    dataset = training.build_dataset(config.dataset)
+    if not dataset:
+        raise TrainingConfigError("dataset is empty")
+    return optimizer.optimize(target, dataset, val_dataset=val_dataset)
+
+
+#: Exit status for a run stopped by Ctrl-C (the shell convention, 128 + SIGINT).
+EXIT_INTERRUPTED = 130
+
+
+def _report_interrupted(args: Any, exc: BaseException) -> int:
+    """A run that stopped part-way: say what it found and what state the agent is in."""
+    interrupted = isinstance(exc, KeyboardInterrupt)
+    code = EXIT_INTERRUPTED if interrupted else EXIT_COULD_NOT_RUN
+    partial = getattr(exc, "partial_result", None)
+    message = "interrupted (Ctrl-C)" if interrupted else f"{type(exc).__name__}: {exc}"
+    if partial is None:
+        if interrupted:
+            if args.json:
+                print(json.dumps({"status": "interrupted", "error": message}, indent=2))
+            else:
+                print("Interrupted before the search started. Nothing was changed.")
+            return code
+        return _fail(exc, args.json)  # type: ignore[arg-type]
+
+    payload = partial.to_dict()
+    payload["status"] = "interrupted" if interrupted else "error"
+    payload["error"] = message
+    payload["agent_restored"] = True
+    output = getattr(args, "output", None)
+    if output:
+        try:
+            with open(output, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=2, default=str)
+                handle.write("\n")
+        except OSError:
+            output = None
+    if args.json:
+        print(json.dumps(payload, indent=2, default=str))
+        return code
+
+    found = getattr(partial, "rejected_config", None) or {}
+    print(f"{'Interrupted' if interrupted else 'Stopped by an error'}: {message}")
+    print("  The agent was restored to the configuration it started with.")
+    print(f"  trials completed : {len(getattr(partial, 'history', None) or [])}")
+    print(f"  baseline         : {partial.baseline_score:.4f}")
+    if found:
+        print(f"  best found so far: {partial.best_score:.4f} (not verified, not applied)")
+        for key, value in found.items():
+            preview = repr(value)
+            print(f"    - {key} = {preview if len(preview) <= 80 else preview[:77] + '...'}")
+    else:
+        print("  nothing better than the baseline had been found.")
+    if getattr(args, "save_config", None):
+        print("  --save-config was not written: an unfinished search has no verdict.")
+    if output:
+        print(f"  partial result written to: {output}")
+    checkpoint = getattr(args, "checkpoint", None)
+    if checkpoint:
+        print(f"  Re-run the same command to resume from {checkpoint}.")
+    else:
+        print("  Pass --checkpoint PATH to make a run resumable.")
+    return code
+
+
 def _check_result_paths(args: Any) -> None:
     """Validate every path an ``optimize`` / ``train`` run will write at the end."""
     save_path = getattr(args, "save_config", None)
@@ -1616,8 +1804,16 @@ def _finish_optimization(args: Any, result: Any, title: str) -> int:
     """Save, export, print and gate an optimization result (``optimize`` and ``train``)."""
     save_path = getattr(args, "save_config", None)
     output = getattr(args, "output", None)
-    improved = bool(getattr(result, "improved", False))
-    gate_failed = bool(getattr(args, "fail_if_not_improved", False)) and not improved
+    # `improved` is the library's verdict: a significant gain that the final
+    # check did not reject. `best_score > baseline_score` is not it, and neither
+    # is `significant` alone (a held-out check can still reject the winner).
+    # `verified` is stricter: the gain was confirmed on rows the search never saw.
+    gate_failures: list[str] = []
+    if getattr(args, "fail_if_not_improved", False) and not getattr(result, "improved", False):
+        gate_failures.append("no confirmed improvement (--fail-if-not-improved)")
+    if getattr(args, "fail_if_not_verified", False) and not getattr(result, "verified", False):
+        gate_failures.append("the gain was not confirmed on held-out rows (--fail-if-not-verified)")
+    gate_failed = bool(gate_failures)
     exit_code = EXIT_NOT_IMPROVED if gate_failed else EXIT_OK
     skipped: list[str] = []
     try:
@@ -1630,9 +1826,7 @@ def _finish_optimization(args: Any, result: Any, title: str) -> int:
         payload["gates"] = {
             "passed": not gate_failed,
             "exit_code": exit_code,
-            "failures": (
-                ["no confirmed improvement (--fail-if-not-improved)"] if gate_failed else []
-            ),
+            "failures": gate_failures,
         }
         if output:
             with open(output, "w", encoding="utf-8") as handle:
@@ -1651,6 +1845,8 @@ def _finish_optimization(args: Any, result: Any, title: str) -> int:
     if result.validation_score is not None:
         print(f"  validation : {result.validation_score:.4f}")
     print(f"  significant: {_significance_line(result)}")
+    for line in _evidence_lines(result):
+        print(line)
     print(f"  evaluations: {result.n_evals}")
     if result.best_config:
         print("  best config:")
@@ -1678,11 +1874,8 @@ def _finish_optimization(args: Any, result: Any, title: str) -> int:
         )
     if output:
         print(f"  full result written to: {output}")
-    if gate_failed:
-        print(
-            f"  GATE FAILED (exit {EXIT_NOT_IMPROVED}): no confirmed improvement "
-            "(--fail-if-not-improved)"
-        )
+    for failure in gate_failures:
+        print(f"  GATE FAILED (exit {EXIT_NOT_IMPROVED}): {failure}")
     return exit_code
 
 
@@ -1696,6 +1889,7 @@ def _cmd_optimize(args: Any) -> int:
             raise ValueError("--concurrency must be at least 1")
         if args.max_evals < 1:
             raise ValueError("--max-evals must be at least 1")
+        limits, timeout = _run_limits(args)
         target = _build_target(args)
         dataset = _load_dataset(args.data)
         val_dataset = _load_dataset(args.val_data) if args.val_data else None
@@ -1706,6 +1900,7 @@ def _cmd_optimize(args: Any) -> int:
             primary_metric=primary,
             output_extractor=_output_extractor(args),
             concurrency=max(1, args.concurrency),
+            timeout=timeout,
         )
         optimizer = _build_optimizer(
             args.optimizer,
@@ -1717,10 +1912,14 @@ def _cmd_optimize(args: Any) -> int:
             alpha=args.alpha,
             repeats=args.repeats,
             holdout_fraction=args.holdout_fraction,
+            limits=limits,
         )
-        result = optimizer.optimize(target, dataset, val_dataset=val_dataset)
     except Exception as exc:
         return _fail(exc, args.json)
+    try:
+        result = optimizer.optimize(target, dataset, val_dataset=val_dataset)
+    except (KeyboardInterrupt, Exception) as exc:
+        return _report_interrupted(args, exc)
 
     return _finish_optimization(
         args, result, f"Optimized '{args.target}' with strategy '{args.optimizer}':"
@@ -1749,6 +1948,49 @@ def _significance_line(result: Any) -> str:
     if reason and verdict == "no":
         details.append(str(reason))
     return f"{verdict} ({', '.join(details)})" if details else verdict
+
+
+def _evidence_lines(result: Any) -> list[str]:
+    """What the verdict rests on: where it was measured and what it could have shown."""
+    lines: list[str] = []
+    basis = getattr(result, "significance_basis", None)
+    where = {
+        "held_out": "held-out rows",
+        "held_out_auto": "held-out rows (automatic split)",
+        "training": "training rows",
+    }.get(str(basis), "")
+    if getattr(result, "verified", False):
+        lines.append(f"  verified   : yes, confirmed on {where or 'held-out rows'}")
+    elif getattr(result, "significant", False):
+        lines.append(
+            "  verified   : no -- measured on the rows the search selected on; pass "
+            "--val-data (or val_path) for a check on unseen rows"
+        )
+    else:
+        lines.append("  verified   : no")
+    headline = getattr(result, "headline_improvement", None)
+    if headline is not None:
+        suffix = f" on {where}" if where else ""
+        note = (
+            "flattered by the selection; a held-out check gives the figure to quote"
+            if str(basis) == "training"
+            else "the gain to quote"
+        )
+        lines.append(f"  headline   : {headline:+.4f}{suffix} ({note})")
+    if getattr(result, "inconclusive", False):
+        lines.append(
+            "  inconclusive: the final check saw a gain it could not confirm; "
+            "more rows would settle it"
+        )
+    mde = getattr(result, "min_detectable_effect", None)
+    if mde is not None:
+        lines.append(
+            f"  detectable : {mde:+.4f} is the smallest gain this check could have confirmed"
+        )
+    exhausted = getattr(result, "budget_exhausted", "")
+    if exhausted:
+        lines.append(f"  stopped by : {exhausted} (the search ended early; the verdict still ran)")
+    return lines
 
 
 def _print_skipped(skipped: list[str]) -> None:
@@ -1784,10 +2026,17 @@ def _cmd_train(args: Any) -> int:
         config_dir = os.path.dirname(os.path.abspath(args.config_file))
         if config_dir not in sys.path:
             sys.path.append(config_dir)
+        limits, timeout = _run_limits(args)
         config = load_training_config(args.config_file)
-        result = run_training(config)
     except Exception as exc:
         return _fail(exc, args.json)
+    try:
+        if limits or timeout is not None:
+            result = _train_with_limits(config, limits, timeout)
+        else:
+            result = run_training(config)
+    except (KeyboardInterrupt, Exception) as exc:
+        return _report_interrupted(args, exc)
 
     return _finish_optimization(args, result, f"Trained from '{args.config_file}':")
 

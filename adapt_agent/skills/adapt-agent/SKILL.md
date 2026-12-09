@@ -347,13 +347,20 @@ candidate is accepted only when it wins an exact paired test (`alpha`, default
 verdict is confirmed on held-out data when there is some (`val_dataset`, or an
 automatic split once the golden set has about 200 rows); otherwise it rests on
 the training rows, corrected for the candidates tried, and `result.verified` is
-`False`. On fewer than five rows the best guess is still applied but
+`False`. Quote `result.headline_improvement`, not `improvement` (training rows
+flatter the winner); `result.inconclusive` means a held-out gain was seen but
+could not be confirmed. On fewer than five rows the best guess is still applied but
 `improved` is `False`: say so rather than reporting a win. A winner that shows no
 held-out gain is **not applied** (`validation_rejected`, `rejected_config`).
 `to_config` writes `{component: {parameter: value}}` YAML for an
 **optimize → diff → review → commit** loop — machine-rewritten prompts should not
 reach production unread. `adapt-agent optimize` takes `--alpha`, `--repeats`,
-`--holdout-fraction`, `--val-data`, `--save-config`. **Without `--save-config`
+`--holdout-fraction`, `--val-data`, `--save-config`, and the run limits
+`--max-agent-calls`, `--max-seconds`, `--max-tokens`, `--timeout` and
+`--checkpoint` (in Python: the same names on the optimizer,
+`EvaluationHarness(timeout=)` and `checkpoint_path=`). `agent.apply(config)` is
+strict and raises `ConfigApplyError` on a key the agent no longer has;
+`load_tuned_config(path, agent=agent)` warns when the agent has drifted. **Without `--save-config`
 the CLI's winner is printed and then lost** when the process exits; `--output`
 writes the full result as JSON and `--fail-if-not-improved` exits `7` when
 `improved` is false.

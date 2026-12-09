@@ -82,7 +82,8 @@ class MemorySystem:
         # outnumber the live ones by more than a constant factor.
         if len(self._eviction_heap) > 4 * len(self._long_term) + 64:
             self._eviction_heap = [
-                (entry["access_count"], entry["_seq"], key) for key, entry in self._long_term.items()
+                (entry["access_count"], entry["_seq"], key)
+                for key, entry in self._long_term.items()
             ]
             heapq.heapify(self._eviction_heap)
 

@@ -85,7 +85,7 @@ Three things to know before you trust a number from this:
 
 - **`improved` is a statistical verdict, not "best > baseline".** The winner has to pass a paired significance test, corrected for the number of candidates tried. Give the optimizer held-out rows (`val_dataset=`) and it must also show its gain there, which is the stronger check: `result.verified` says whether that happened. With a handful of rows no result can be significant, and the output says so rather than claiming a win. Small golden sets tell you little; see [what "improved" means](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/optimization.md#what-improved-means).
 - **The tuned configuration lives in the process until you save it.** `to_config` (or `--save-config` on the command line) is what makes it outlive the run.
-- **Real runs cost money.** With an LLM judge or a live agent every evaluation is a model call. Start with a small dataset and a low `max_evals`.
+- **Real runs cost money.** With an LLM judge or a live agent every evaluation is a model call. Start with a small dataset and a low `max_evals`, and cap the spend: `max_agent_calls`, `max_seconds`, `max_tokens` and `max_cost` stop a search, `EvaluationHarness(timeout=...)` bounds one call, and `checkpoint_path` lets an interrupted run resume. An interrupted run puts the agent back as it was.
 
 ### With a real agent
 
@@ -146,7 +146,8 @@ See [docs/evals.md](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/ev
 - **Optimizers** — `make_default_optimizer` (a pipeline), `CoordinateAscentOptimizer`, `GridSearchOptimizer`, `RandomSearchOptimizer`, `EvolutionaryOptimizer`, `BootstrapFewShotOptimizer`.
 - **What can be tuned** — prompts, few-shot examples, models, hyperparameters, routing knobs and tool allow-lists; an LLM judge can propose prompt rewrites from the rows that failed.
 - **Significance-tested acceptance** — a paired sign-flip test on per-row deltas, a held-out check when you supply `val_dataset` (or the dataset is large enough to split), re-measurement of non-deterministic agents; the result reports `significant`, `p_value` and a confidence interval.
-- **Tuned configs as artefacts** — `result.to_config("tuned.yaml")` / `load_tuned_config`, so the loop is *optimise → diff → review → commit*.
+- **Tuned configs as artefacts** — `result.to_config("tuned.yaml")` / `load_tuned_config`, so the loop is *optimise → diff → review → commit*. `apply()` is strict, so a tuned file that no longer matches the agent fails loudly, and `load_tuned_config(path, agent=agent)` warns when the agent has drifted from what the file was tuned against.
+- **Budgets and resumable runs** — limits on agent calls, time, tokens and cost; a per-call timeout; a checkpoint file that makes a crashed run cheap to repeat.
 
 See [docs/optimization.md](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/optimization.md).
 

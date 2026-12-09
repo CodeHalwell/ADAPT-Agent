@@ -18,6 +18,18 @@ from adapt_agent.observability.otel import (  # noqa: E402
 )
 
 
+@pytest.fixture(autouse=True)
+def _clean_context():
+    """Each test starts with no current span, whatever earlier tests left behind."""
+    from opentelemetry import context as otel_context
+
+    token = otel_context.attach(otel_context.Context())
+    try:
+        yield
+    finally:
+        otel_context.detach(token)
+
+
 class _Collector(sdk_trace.SpanProcessor):
     def __init__(self) -> None:
         self.ended: list = []

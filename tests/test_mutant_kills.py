@@ -140,7 +140,10 @@ def test_adk_stream_is_screened_as_its_aggregate_not_chunk_by_chunk(
         refusal_text="refused",
         approvals=False,
         buffer_stream=True,
-        stream_holdback=None,
+        # A holdback, so each chunk is screened as it arrives (with none, the
+        # stream is screened once, whole, at the final response) -- and one
+        # longer than the chunk, so nothing is released yet.
+        stream_holdback=64,
         label_per_agent=False,
         tools_governed=False,
     )

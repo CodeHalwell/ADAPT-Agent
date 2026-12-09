@@ -296,6 +296,36 @@ which belong to `evaluate`. Plus:
 | `--save-config FILE` | Write the winning configuration where `load_tuned_config` reads it back: `.json` as flat `{"component.knob": value}`, `.yaml`/`.yml` nested by component via `OptimizationResult.to_config`. Values that cannot round-trip -- live tool lists, callables, SDK objects -- are **not** written (a stand-in string would break the agent when re-applied); they are named under `_provenance.unexportable` (JSON) or a comment header (YAML) and on the console. |
 | `--output PATH` | Write the full result as JSON: everything `--json` prints, to a file, alongside the human-readable output. |
 | `--fail-if-not-improved` | Exit `7` unless `improved` is true: a gain that passed its significance check and was not rejected on held-out rows. |
+| `--fail-if-not-verified` | Stricter. Exit `7` unless `verified` is true: the gain was confirmed on held-out rows the search never saw. Needs `--val-data`, or a dataset large enough for the automatic split. |
+| `--max-agent-calls N` | Stop the search after `N` calls to the agent, retries included. Fewer than one pass over the dataset is an error before anything runs. |
+| `--max-seconds SECONDS` | Stop the search after this much wall-clock time. |
+| `--max-tokens N` | Stop the search after `N` reported tokens (agent and judge). An agent that reports no usage is not limited by it. |
+| `--timeout SECONDS` | Give up on one call to the agent after this long; that row counts as an error. |
+| `--checkpoint PATH` | Append every measured configuration and trial to a JSON Lines file. Run the same command again after a crash and those measurements are read back rather than paid for again. Delete the file to start clean. |
+
+The limits are checked between passes over the dataset, so a run can overshoot
+by one pass. When one is reached the search stops, the final verdict still runs
+on the best configuration found, and the summary names the limit
+(`stopped by : max_agent_calls=...`; `budget_exhausted` in JSON).
+
+**Reading the summary.** Under `significant:` the run prints what that verdict
+rests on:
+
+| Line | Meaning |
+| --- | --- |
+| `verified` | `yes` only when the gain was significant on **held-out** rows. `no` with `significant: yes` means it was measured on the rows the search selected on: corrected for a lucky pick among the candidates, but not for a candidate fitted to those rows. |
+| `headline` | The gain to quote: the held-out gain when there was a held-out check, otherwise the training-row improvement, which flatters the winner. |
+| `inconclusive` | The final check saw a gain it could not confirm. Different from no gain: more rows would settle it. |
+| `detectable` | The smallest gain the final check could have confirmed on its rows. If this is `+0.5`, a ten-point gain was never going to pass. |
+| `stopped by` | A run limit ended the search early. |
+
+**Interrupted runs.** On `Ctrl-C`, or an error part-way through, the agent is
+put back to the configuration it started with and the CLI prints the trials
+completed and the best configuration found so far, marked *not verified, not
+applied*. `--save-config` is not written, because an unfinished search has no
+verdict; `--output` receives the partial result with `"status": "interrupted"`.
+The exit code is `130` for `Ctrl-C` and `1` for an error. With `--checkpoint`,
+running the same command again resumes.
 | `--concurrency N` | Rows evaluated at once per trial. |
 | `--verbose` | Log each trial. |
 
@@ -384,9 +414,12 @@ Training config is valid. Nothing was imported or run.
 An unknown key anywhere in the config is an error, so a typo such as
 `max_eval:` cannot silently fall back to the default budget.
 
-`--save-config`, `--output` and `--fail-if-not-improved` behave exactly as
-they do for [`optimize`](#adapt-agent-optimize), including the up-front path
-check and the exit codes. The config's
+`--save-config`, `--output`, `--fail-if-not-improved`, `--fail-if-not-verified`
+and the run limits (`--max-agent-calls`, `--max-seconds`, `--max-tokens`,
+`--timeout`, `--checkpoint`) behave exactly as they do for
+[`optimize`](#adapt-agent-optimize), including the up-front path check and the
+exit codes. The run limits are command-line only: the config file has no keys
+for them. The config's
 `judge:` section accepts only `provider`, `model`, `adversarial`, `scale`,
 `pass_threshold`, `score_is_normalized`, `criteria`, `metric_name`, `rubric`,
 `max_failures`, `on_error`, `temperature`, `max_tokens`, `timeout` (seconds

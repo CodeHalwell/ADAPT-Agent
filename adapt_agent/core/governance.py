@@ -181,6 +181,8 @@ def _has_custom_text(cls: type) -> bool:
     if cls.__module__ == "builtins":
         return False
     return cls.__str__ is not object.__str__ or cls.__repr__ is not object.__repr__
+
+
 _BYTES = (bytes, bytearray, memoryview)
 
 
