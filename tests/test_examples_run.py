@@ -84,6 +84,11 @@ def test_the_example_training_config_runs_as_it_stands(tmp_path):
     examples = REPO_ROOT / "examples"
     check = _cli("train", "train.example.yaml", "--check", cwd=examples)
     assert check.returncode == 0, check.stdout + check.stderr
+    # From another directory too: the dataset and the target module are found
+    # beside the config, not only in the working directory.
+    elsewhere = _cli("train", str(examples / "train.example.yaml"), "--json", cwd=tmp_path)
+    assert elsewhere.returncode == 0, elsewhere.stdout + elsewhere.stderr
+    assert json.loads(elsewhere.stdout)["improved"] is True
 
     tuned = tmp_path / "tuned.json"
     run = _cli(

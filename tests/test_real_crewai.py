@@ -852,3 +852,61 @@ def test_every_crewai_example_runs_against_the_installed_crewai(script):
     assert result.returncode == 0, result.stderr[-2000:]
     assert result.stdout.strip()
     assert "Traceback" not in result.stderr
+
+
+# --------------------------------------------------------------------------- #
+# Hardening: shared hooks across overlapping runs, history read once
+# --------------------------------------------------------------------------- #
+
+
+@needs_hooks
+def test_one_hooks_object_governs_overlapping_runs_in_two_threads():
+    """A block's exit must not un-govern another thread's run in mid-flight."""
+    import threading
+
+    hooks = hooks_for(tool_policy=ToolPolicy(deny=["delete_db"]))
+    inside, release = threading.Event(), threading.Event()
+    outcome: dict[str, Any] = {}
+
+    def long_run() -> None:
+        try:
+            with hooks:
+                inside.set()
+                release.wait(10)
+                crew, _ = make_crew([act("delete_db", {"name": "prod"}), FINAL], [delete_db])
+                outcome["raw"] = crew.kickoff(inputs={"topic": "x"}).raw
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=long_run)
+    worker.start()
+    assert inside.wait(10)
+    with hooks:  # a second run enters and leaves while the first is still open
+        pass
+    release.set()
+    worker.join(60)
+    assert "error" not in outcome, outcome.get("error")
+    assert RAN == [], "the first run lost its governance when the second block exited"
+
+
+@needs_hooks
+def test_the_model_hook_reads_each_message_once_over_a_tool_loop():
+    seen: list[str] = []
+
+    class Counting(Firewall):
+        def check_input(self, text: str) -> bool:  # type: ignore[override]
+            seen.append(text)
+            return super().check_input(text)
+
+    replies = [act("lookup", {"term": f"t{i}"}) for i in range(3)] + [FINAL]
+    crew, llm = make_crew(replies, [lookup])
+    with integ.governance_hooks(firewall=Counting(), screen_boundaries=False, screen_tools=False):
+        crew.kickoff(inputs={"topic": "x"})
+    assert len(llm.seen) >= 3
+    prompts = [text for text in seen if "Tell me about x" in text]
+    assert len(prompts) == 1  # the task prompt went to the model every call, scanned once
+
+
+def test_the_adapter_passes_its_payload_budget_to_the_hooks():
+    adapter = CrewAIAdapter(hooks=True, max_payload_chars=40, firewall=firewall())
+    assert adapter.gate.max_payload_chars == 40

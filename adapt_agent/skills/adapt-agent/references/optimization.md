@@ -136,13 +136,18 @@ SciPy).
 | `min_improvement` | `1e-3` | minimum mean per-row gain (the effect size) |
 | `repeats` | auto | re-measure each comparison this many times (incumbent and challenger alternately). Default: once, or **3 when the baseline is found non-deterministic** (it is measured twice at the start). Setting it skips detection |
 | `detect_nondeterminism` | `True` | the extra baseline pass |
-| `holdout_fraction` | `0.25` | share held out for the final check when no `val_dataset` is given; needs `min_holdout_rows` (default 10) on each side, i.e. from about 38 rows |
+| `holdout_fraction` | `0.25` | share held out for the final check when no `val_dataset` is given. Taken only when the hold-out could confirm a gain of `holdout_mde` (default `0.1`): about 200 rows at the defaults. Below that the whole set is searched |
+| `holdout_mde` | `0.1` | the gain an automatic hold-out must be able to confirm before one is taken; `None` leaves only `min_holdout_rows` (default 10) |
 | `allow_small_sample` | `True` | decide under-powered comparisons on the point estimate |
 
 * **The final verdict needs a held-out gain.** With a `val_dataset` (or the
   automatic split) the winner is applied only if it does *better* than the untuned
-  agent there. Smaller sets are judged on the training rows, and the result says
-  that flatters the winner.
+  agent there. Smaller sets are judged on the training rows, with the p-value
+  corrected for the number of candidates compared; the result then has
+  `significance_basis="training"` and `verified=False`, and says that this
+  flatters the winner. `verified=True` means the gain was confirmed on rows the
+  search never saw. Pass `val_dataset` whenever you can: an explicit one is
+  always used, whatever its size.
 * **Small samples report what they are.** With `n` rows the strongest evidence
   (every row improves) has `p = 0.5**n`, so below five rows nothing can be
   significant at `alpha=0.05`. By default the best guess is still applied so a toy
@@ -254,9 +259,11 @@ is a separate `dataset.val_path` file rather than a `split` fraction; and
 `detect_nondeterminism`; a setting the default pipeline cannot honour is refused
 rather than ignored. The `judge:` section accepts only `provider`, `model`,
 `adversarial`, `scale`, `pass_threshold`, `score_is_normalized`, `criteria`,
-`metric_name`, `rubric`, `max_failures`, `on_error`, `temperature`, `max_tokens` and
-`system`; `base_url` and `api_key` are refused (set keys in the provider's
-environment variable). **A config file is trusted code**: `target:` entries are
+`metric_name`, `rubric`, `max_failures`, `on_error`, `temperature`, `max_tokens`,
+`timeout` (seconds per judge call), `retry_deadline` (total seconds one judge call
+may spend across retries) and `system`; `base_url` and `api_key` are refused (set
+keys in the provider's environment variable). `judge: anthropic` is shorthand for
+`judge: {provider: anthropic}`. **A config file is trusted code**: `target:` entries are
 imported and may be called. Every `parameters[].component` must also name a component declared under
 `target.components`, or `adapt-agent train` fails at build time with
 `references unknown component` — the config parses either way, so this one
@@ -268,10 +275,12 @@ adapt-agent train train.yaml --save-config tuned.yaml     # or .json; same as op
 adapt-agent validate train.yaml                           # same check as --check
 ```
 
-Relative paths in the config (`dataset.path`, `val_path`) and a bare module in
-`target.entrypoint` resolve against the directory you run from, so run it from
-the directory the config was written for. `examples/train.example.yaml` in the
-repository runs offline as it stands (`cd examples` first).
+Relative paths in the config (`dataset.path`, `val_path`) are looked for beside
+the config file first, then in the directory you run from; the config's
+directory is also importable, so a `target.entrypoint` module that sits next to
+it is found. `examples/train.example.yaml` in the repository runs offline as it
+stands. An unknown key anywhere in the config is an error (a typo such as
+`max_eval:` no longer falls back to the default silently).
 
 Or from Python: `load_training_config(path)` → `run_training(config)`. Unknown
 metric/provider/optimizer names raise `TrainingConfigError`; hyperparameter
@@ -320,7 +329,7 @@ before the run starts (extension, parent directory), so a typo costs nothing.
 | --- | --- |
 | `--save-config FILE` | write the winning configuration (`.json`, `.yaml`, `.yml`) |
 | `--output FILE` | write the full result as JSON: scores, verdict, trials, recommendations, gates |
-| `--fail-if-not-improved` | exit `7` unless the run ended with a significant gain that held on held-out rows |
+| `--fail-if-not-improved` | exit `7` unless `improved` is true (a significant gain, not rejected on held-out rows) |
 
 Exit codes: `0` ran, `1` could not run (bad target, dataset or judge, nothing
 tunable), `2` usage, `7` `--fail-if-not-improved` not met.

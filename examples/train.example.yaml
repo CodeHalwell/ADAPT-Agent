@@ -24,7 +24,9 @@ target:
     router: "train_example_app:router"
 
 dataset:
-  path: "train_example_golden.jsonl"   # .jsonl / .json / .csv
+  # .jsonl / .json / .csv. A relative path is looked for beside this file
+  # first, then in the directory you run from.
+  path: "train_example_golden.jsonl"
   # format: jsonl                      # optional; inferred from the extension
   # input_key: question                # optional explicit column overrides
   # expected_key: answer

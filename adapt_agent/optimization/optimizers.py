@@ -254,14 +254,15 @@ class OptimizationResult:
     #: configuration was not applied; it is in :attr:`rejected_config`.
     inconclusive: bool = False
     #: Candidate configurations the search compared before the final check.
-    #: On the training basis the verdict's significance level is divided by
-    #: this (a Bonferroni correction): picking the best of fifty candidates
-    #: and testing it at 5% on the rows that picked it is a 35% false-positive
-    #: rate, not 5%. ``1`` on the held-out basis, where one configuration is
-    #: tested once on rows the search never saw.
+    #: On the training basis the winner's p-value is adjusted for having been
+    #: selected among them (:attr:`p_value` is the adjusted one): picking the
+    #: best of fifty candidates and testing it at 5% on the rows that picked it
+    #: is a 35% false-positive rate, not 5%. ``1`` on the held-out basis,
+    #: where one configuration is tested once on rows the search never saw.
     n_comparisons: int = 1
-    #: The significance level the verdict actually used: :attr:`alpha` on the
-    #: held-out basis, ``alpha / n_comparisons`` on the training basis.
+    #: The significance level the verdict actually used. :attr:`alpha` unless
+    #: some candidates' per-row results were unavailable for the selection
+    #: adjustment, in which case the level is divided to cover them.
     alpha_corrected: float | None = None
     #: Calls made to the agent over the whole run, retries included.
     agent_calls: int = 0
@@ -777,12 +778,21 @@ class Optimizer:
             (only ``min_holdout_rows`` applies). An explicit ``val_dataset``
             is always used, whatever its size; the result reports what it
             could have confirmed (``min_detectable_effect``).
-        correct_multiple_comparisons: On the training basis, test the winner
-            at ``alpha / n`` where ``n`` is the number of candidate
-            configurations the search compared (Bonferroni; default ``True``).
-            ``False`` tests at ``alpha`` as releases before 0.7 did, which with
-            fifty candidates of no real effect reports an improvement about a
-            third of the time.
+        correct_multiple_comparisons: On the training basis, adjust the
+            winner's p-value for having been picked as the best of every
+            candidate the search compared on those rows (a max-statistic
+            sign-flip test; default ``True``). ``False`` tests the winner as if
+            it had been the only candidate, as earlier releases did, which
+            with fifty candidates of no real effect reports an improvement
+            about a third of the time. Not applied to a non-deterministic
+            target, whose final comparison is measured afresh after the
+            selection.
+        allow_empty_search: Return the untuned baseline, as earlier releases
+            did, when the strategy finds no parameter it can vary. The default
+            (``False``) raises :class:`~adapt_agent.exceptions.NoTunableParametersError`
+            before anything is evaluated: a run that cannot change anything
+            is nearly always a wiring mistake, and reporting it as
+            "no improvement found" hides that.
         max_agent_calls: Stop the search once the run has made this many calls
             to the agent, retries included (default ``None``: no limit). See
             *Budgets* below.
@@ -921,6 +931,7 @@ class Optimizer:
         allow_small_sample: bool = True,
         holdout_mde: float | None = 0.1,
         correct_multiple_comparisons: bool = True,
+        allow_empty_search: bool = False,
         max_agent_calls: int | None = None,
         max_seconds: float | None = None,
         max_tokens: int | None = None,
@@ -974,6 +985,7 @@ class Optimizer:
         self.allow_small_sample = allow_small_sample
         self.holdout_mde = holdout_mde
         self.correct_multiple_comparisons = correct_multiple_comparisons
+        self.allow_empty_search = allow_empty_search
         self.max_agent_calls = max_agent_calls
         self.max_seconds = max_seconds
         self.max_tokens = max_tokens
@@ -1152,6 +1164,8 @@ class Optimizer:
 
     def _require_tunable(self, target: OptimizableAgent) -> None:
         """Refuse an empty search space before a single evaluation is spent."""
+        if getattr(self, "allow_empty_search", False):
+            return
         try:
             names = self._tunable_names(target)
         except Exception:  # a custom strategy's own enumeration; let the run decide
@@ -1165,7 +1179,8 @@ class Optimizer:
             f"{target.name!r} it can vary (parameters present: {declared}; "
             f"{len(space.optimizable())} writable). Declare the knobs with parameters=[...] "
             "or components={...}, give a parameter candidates/bounds, or pick a strategy "
-            "whose proposers cover its kind. Nothing was evaluated."
+            "whose proposers cover its kind (allow_empty_search=True returns the baseline "
+            "instead). Nothing was evaluated."
         )
 
     def _begin_run(self, train: GoldenDataset) -> bool:
@@ -1234,8 +1249,8 @@ class Optimizer:
                 continue
             family.append(
                 [
-                    (rows[i] - incumbent[i]) if rows[i] is not None else 0.0  # type: ignore[operator]
-                    for i in kept
+                    (value - base) if value is not None and base is not None else 0.0
+                    for value, base in ((rows[i], incumbent[i]) for i in kept)
                 ]
             )
         if not family:

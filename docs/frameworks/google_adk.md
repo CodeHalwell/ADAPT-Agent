@@ -255,7 +255,9 @@ With a holdback, a match longer than `N` characters can have its beginning
 released before it completes: set `N` to at least the longest string your rules
 must catch. Because the hook rewrites the events the `Runner` yields, buffering
 works for a bare `Runner` as well as through the adapter. Live (bidi) runs are
-not buffered.
+not buffered. Without a holdback the response is scanned once, when complete;
+with one, the growing text is scanned on every chunk before anything is
+released, which costs more on very long responses.
 
 ---
 

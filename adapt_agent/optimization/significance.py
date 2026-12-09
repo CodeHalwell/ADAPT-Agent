@@ -415,7 +415,7 @@ def selection_adjusted_p_value(
 
     if len(rows) <= _MAX_STAT_EXACT_ROWS:
         hits = 0
-        total = 2 ** len(rows)
+        total: int = 2 ** len(rows)
         for pattern in range(total):
             signs = [1.0 if pattern >> bit & 1 else -1.0 for bit in range(len(rows))]
             if reached(signs):

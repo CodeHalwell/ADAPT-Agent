@@ -872,8 +872,28 @@ class EvaluationHarness:
             return True
         return is_infrastructure_error(exc)
 
-    def _should_retry_agent(self, exc: BaseException, attempt: int) -> bool:
-        return self.retry.should_retry(exc, attempt) and self._agent_failure_is_transient(exc)
+    def _should_retry_agent(
+        self, exc: BaseException, attempt: int, *, elapsed: float | None = None
+    ) -> bool:
+        return self._policy_should_retry(
+            exc, attempt, elapsed
+        ) and self._agent_failure_is_transient(exc)
+
+    def _policy_should_retry(self, exc: BaseException, attempt: int, elapsed: float | None) -> bool:
+        """Ask the policy, passing the elapsed time so its ``deadline`` applies.
+
+        A custom policy written before ``elapsed`` existed is asked without it.
+        """
+        try:
+            return bool(self.retry.should_retry(exc, attempt, elapsed=elapsed))
+        except TypeError:
+            return bool(self.retry.should_retry(exc, attempt))
+
+    def _policy_delay(self, exc: BaseException, attempt: int, elapsed: float | None) -> float:
+        try:
+            return float(self.retry.delay_for(exc, attempt, elapsed=elapsed))
+        except TypeError:
+            return float(self.retry.delay_for(exc, attempt))
 
     def _call_with_retry(
         self, runner: Callable[[Any], Any], payload: Any, index: int
@@ -881,6 +901,7 @@ class EvaluationHarness:
         """Run the agent once, retrying excusable failures. ``(output, attempts, error)``."""
         policy = self.retry
         attempt = 1
+        started = time.monotonic()
         while True:
             try:
                 timeout = getattr(self, "timeout", None)
@@ -888,9 +909,10 @@ class EvaluationHarness:
                     return runner(payload), attempt, None
                 return _call_with_timeout(runner, payload, timeout), attempt, None
             except Exception as exc:  # non-fatal: retry if transient, else record
-                if not self._should_retry_agent(exc, attempt):
+                elapsed = time.monotonic() - started
+                if not self._should_retry_agent(exc, attempt, elapsed=elapsed):
                     return None, attempt, exc
-                delay = policy.delay_for(exc, attempt)
+                delay = self._policy_delay(exc, attempt, elapsed)
                 logger.info(
                     "Transient error on example %d (attempt %d/%d), retrying in %.2fs: %s",
                     index,
@@ -910,6 +932,7 @@ class EvaluationHarness:
     ) -> tuple[Any, int, Exception | None]:
         policy = self.retry
         attempt = 1
+        started = time.monotonic()
         while True:
             try:
                 timeout = getattr(self, "timeout", None)
@@ -922,9 +945,10 @@ class EvaluationHarness:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # non-fatal: retry if transient, else record
-                if not self._should_retry_agent(exc, attempt):
+                elapsed = time.monotonic() - started
+                if not self._should_retry_agent(exc, attempt, elapsed=elapsed):
                     return None, attempt, exc
-                delay = policy.delay_for(exc, attempt)
+                delay = self._policy_delay(exc, attempt, elapsed)
                 logger.info(
                     "Transient error on example %d (attempt %d/%d), retrying in %.2fs: %s",
                     index,
@@ -1318,6 +1342,7 @@ class EvaluationHarness:
         through a harness.
         """
         policy = self.retry
+        started = time.monotonic()
         # Read once, and duck-typed, since a metric need only be callable with
         # a name -- a caller's own object is not required to have the field.
         declared = getattr(metric, "on_error", None)
@@ -1390,8 +1415,9 @@ class EvaluationHarness:
                         exc,
                     )
                     return 0.0, True, None
-                if policy.should_retry(exc, attempt):
-                    delay = policy.delay_for(exc, attempt)
+                elapsed = time.monotonic() - started
+                if self._policy_should_retry(exc, attempt, elapsed):
+                    delay = self._policy_delay(exc, attempt, elapsed)
                     logger.info(
                         "Metric %s hit a transient error on example %d (attempt %d/%d), "
                         "retrying in %.2fs: %s",

@@ -146,17 +146,20 @@ If nothing tunable is found, `optimize` raises rather than reporting a result.
 
 `best_score > baseline_score` is not the test. A candidate that scores higher
 on a few rows may simply have been lucky, so the optimizer runs a paired
-significance test on the per-row differences, and — when the dataset is large
-enough — confirms the winner on rows it held out from the search.
+significance test on the per-row differences, corrected for the number of
+candidates it compared. Given held-out rows (`val_dataset=`, or an automatic
+split once the golden set has about 200 rows) it also confirms the winner on
+rows the search never saw.
 
 ```python
 result.significant        # True: the gain passed the test
 result.p_value            # how likely a gain this large is by chance
 result.n_rows             # how many rows the verdict rests on
-result.significance_basis # where it was measured (held-out rows, here)
+result.significance_basis # where it was measured ("training" here: no held-out rows)
+result.verified           # True only when confirmed on held-out rows
 ```
 
-`result.improved` is `True` only when the gain was confirmed. On a small
+`result.improved` is `True` only when the gain passed that test. On a small
 dataset the honest answer is often *inconclusive*: the result says so, and
 `result.recommendations` explains what would settle it (usually: more rows).
 Do not read a non-significant "best" as a win.

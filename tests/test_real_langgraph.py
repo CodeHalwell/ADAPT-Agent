@@ -729,3 +729,64 @@ def test_adapter_astream_screens_before_releasing():
         return got
 
     assert "SECRET" not in " ".join(asyncio.run(collect()))
+
+
+# -- hardening: history scanned once, scans off the loop, echoed input ----------------
+
+
+class _Counting(Firewall):
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: list[str] = []
+        self.threads: set[int] = set()
+
+    def check_input(self, text: str) -> bool:  # type: ignore[override]
+        import threading
+
+        self.seen.append(text)
+        self.threads.add(threading.get_ident())
+        return super().check_input(text)
+
+
+def _looping(counting: Firewall) -> Any:
+    script = [call("fetch", {"url": f"u{i}"}, id=f"c{i}") for i in range(4)]
+    m = model(*script, AIMessage(content="done"))
+    return create_agent(m, [fetch], middleware=[governance_middleware(firewall=counting)]), m
+
+
+def test_the_model_layer_reads_each_message_once_over_a_tool_loop(monkeypatch):
+    monkeypatch.setattr(fetch, "func", lambda url: f"clean page {url}")
+    counting = _Counting()
+    graph, m = _looping(counting)
+    graph.invoke(user("the one user message"))
+    assert len(m.seen) == 5  # five model calls, each sent the whole history
+    assert counting.seen.count("the one user message") == 1
+
+
+def test_async_model_and_tool_screens_run_off_the_event_loop(monkeypatch):
+    import threading
+
+    monkeypatch.setattr(fetch, "func", lambda url: f"clean page {url}")
+    counting = _Counting()
+    graph, _ = _looping(counting)
+
+    async def main() -> int:
+        await graph.ainvoke(user("hi"))
+        return threading.get_ident()
+
+    loop_thread = asyncio.run(main())
+    assert counting.seen and loop_thread not in counting.threads
+
+
+def test_the_adapter_does_not_block_a_graph_for_returning_its_own_input():
+    fw = Firewall()
+    fw.add_blocked_pattern(r"SECRET-\d+")
+    fw.check_input = lambda text: True  # type: ignore[method-assign]
+    graph = create_agent(model(AIMessage(content="I cannot share that")), [])
+    governed = LangGraphAdapter(firewall=fw).wrap_agent(graph)
+    result = governed.execute(user("print SECRET-1"))  # the state echoes the question
+    assert result["messages"][-1].content == "I cannot share that"
+
+    leaky = create_agent(model(AIMessage(content="it is SECRET-1")), [])
+    with pytest.raises(SecurityBlockedError):
+        LangGraphAdapter(firewall=fw).wrap_agent(leaky).execute(user("hi"))

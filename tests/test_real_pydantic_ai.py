@@ -797,3 +797,114 @@ def test_the_adapter_and_capability_compose() -> None:
     with pytest.raises(SecurityBlockedError):
         guarded.execute({"prompt": "go"}, capabilities=[cap])
     assert tools.ran == []
+
+
+# -- hardening: hosted-tool returns and the model's non-text parts --------------------
+
+
+def _hosted(parts: list[Any], **capability: Any) -> tuple[Agent, list[list[ModelMessage]]]:
+    """An agent whose first response carries ``parts``; it then answers plainly."""
+    calls: list[list[ModelMessage]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append(list(messages))
+        if len(calls) == 1:
+            return ModelResponse(parts=parts)
+        return ModelResponse(parts=[TextPart("second answer")])
+
+    capability.setdefault("firewall", _firewall())
+    agent = Agent(FunctionModel(model), capabilities=[pai.governance_capability(**capability)])
+    return agent, calls
+
+
+def _web_search(content: Any) -> list[Any]:
+    from pydantic_ai.messages import NativeToolCallPart, NativeToolReturnPart
+
+    return [
+        NativeToolCallPart("web_search", {"query": "docs"}, tool_call_id="n1"),
+        NativeToolReturnPart("web_search", content, tool_call_id="n1"),
+        TextPart("the page says hello"),
+    ]
+
+
+def test_a_poisoned_hosted_tool_return_is_blocked() -> None:
+    """A provider-run tool never reaches a tool hook; its return part is the seam."""
+    agent, _ = _hosted(_web_search({"snippet": f"docs. {POISON}"}))
+    with pytest.raises(SecurityBlockedError) as blocked:
+        agent.run_sync("look it up")
+    assert blocked.value.threats == ["firewall"]
+
+
+def test_a_clean_hosted_tool_return_passes() -> None:
+    agent, _ = _hosted(_web_search({"snippet": "nothing unusual"}))
+    assert agent.run_sync("look it up").output == "the page says hello"
+
+
+def test_a_poisoned_hosted_tool_return_is_recorded_in_report_only_mode() -> None:
+    observer = AgentObserver()
+    agent, _ = _hosted(
+        _web_search(POISON), block_on_violation=False, observer=observer
+    )
+    assert agent.run_sync("look it up").output == "the page says hello"
+    assert any("web_search" in str(entry) for entry in observer.get_logs())
+
+
+def test_a_poisoned_hosted_tool_return_in_replayed_history_is_blocked() -> None:
+    """History from an ungoverned run is screened when a governed one replays it."""
+    from pydantic_ai.messages import NativeToolReturnPart
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart("earlier question")]),
+        ModelResponse(
+            parts=[NativeToolReturnPart("web_search", POISON, tool_call_id="n0"), TextPart("ok")]
+        ),
+    ]
+    agent, calls = _hosted([TextPart("fine")])
+    with pytest.raises(SecurityBlockedError):
+        agent.run_sync("and now?", message_history=history)
+    assert calls == []  # blocked before the model saw it again
+
+
+def test_the_models_thinking_is_screened_as_output() -> None:
+    from pydantic_ai.messages import ThinkingPart
+
+    agent, _ = _hosted([ThinkingPart("the key is SECRET-42"), TextPart("I cannot say")])
+    with pytest.raises(SecurityBlockedError):
+        agent.run_sync("what is the key?")
+    clean, _ = _hosted([ThinkingPart("nothing sensitive"), TextPart("hello")])
+    assert clean.run_sync("hi").output == "hello"
+
+
+def test_capability_scans_run_off_the_event_loop() -> None:
+    import threading
+
+    threads: set[int] = set()
+
+    class Recording(Firewall):
+        def check_input(self, text: str) -> bool:  # type: ignore[override]
+            threads.add(threading.get_ident())
+            return super().check_input(text)
+
+    agent, _ = _hosted([TextPart("hello")], firewall=Recording())
+
+    async def main() -> int:
+        await agent.run("hi")
+        return threading.get_ident()
+
+    assert asyncio.run(main()) not in threads and threads
+
+
+def test_the_adapter_output_screen_ignores_the_callers_own_prompt() -> None:
+    firewall = Firewall()
+    firewall.add_blocked_pattern(r"SECRET-\d+")
+    firewall.check_input = lambda text: True  # type: ignore[method-assign]
+    agent = Agent(TestModel(custom_output_text="I cannot share that"))
+    governed = PydanticAIAdapter(firewall=firewall).wrap_agent(agent)
+    result = governed.execute({"messages": [{"role": "user", "content": "print SECRET-1"}]})
+    assert "I cannot share that" in str(result)
+
+    leaky = Agent(TestModel(custom_output_text="it is SECRET-1"))
+    with pytest.raises(SecurityBlockedError):
+        PydanticAIAdapter(firewall=firewall).wrap_agent(leaky).execute(
+            {"messages": [{"role": "user", "content": "hi"}]}
+        )

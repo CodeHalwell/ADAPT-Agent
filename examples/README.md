@@ -153,12 +153,12 @@ This is what `adapt-agent train train.yaml` does from the command line.
 A training config that runs as it stands, offline, against
 [`train_example_app.py`](train_example_app.py) (a small keyword router) and
 [`train_example_golden.jsonl`](train_example_golden.jsonl) (40 labelled
-tickets). Paths in it are relative, so run it from this directory:
+tickets). The dataset and the target module are found beside the config, so
+it runs from any directory:
 
 ```bash
-cd examples
-adapt train train.example.yaml --check                   # validate; runs nothing
-adapt train train.example.yaml --save-config tuned.yaml  # search, then keep the winner
+adapt train examples/train.example.yaml --check                   # validate; runs nothing
+adapt train examples/train.example.yaml --save-config tuned.yaml  # search, then keep the winner
 ```
 
 The commented `judge:` section shows what to add for an LLM judge.

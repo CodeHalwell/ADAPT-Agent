@@ -71,7 +71,7 @@ agent = OptimizableAgent.from_callable(my_agent, parameters=[
     )
 ])
 result = GridSearchOptimizer(EvaluationHarness([exact_match()])).optimize(agent, data)
-print(result)            # baseline=0.000, best=1.000, ..., significant=True (p=..., n=10)
+print(result)            # train_baseline=0.000, train_best=1.000, ..., significant=True
 
 # 3. Save the winner as a file you can read, diff and commit.
 if result.improved:
@@ -83,7 +83,7 @@ agent.apply(load_tuned_config("tuned.yaml"))
 
 Three things to know before you trust a number from this:
 
-- **`improved` is a statistical verdict, not "best > baseline".** With forty rows, ten are held out and the winner has to show its gain on those. With a handful of rows no result can be significant, and the output says *inconclusive* rather than claiming a win. Small golden sets tell you little; see [what "improved" means](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/optimization.md#what-improved-means).
+- **`improved` is a statistical verdict, not "best > baseline".** The winner has to pass a paired significance test, corrected for the number of candidates tried. Give the optimizer held-out rows (`val_dataset=`) and it must also show its gain there, which is the stronger check: `result.verified` says whether that happened. With a handful of rows no result can be significant, and the output says so rather than claiming a win. Small golden sets tell you little; see [what "improved" means](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/optimization.md#what-improved-means).
 - **The tuned configuration lives in the process until you save it.** `to_config` (or `--save-config` on the command line) is what makes it outlive the run.
 - **Real runs cost money.** With an LLM judge or a live agent every evaluation is a model call. Start with a small dataset and a low `max_evals`.
 
@@ -145,7 +145,7 @@ See [docs/evals.md](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/ev
 - **`OptimizableAgent`** — wraps a single agent, a team of specialists, an orchestrator with sub-agents or a workflow as one tunable unit.
 - **Optimizers** — `make_default_optimizer` (a pipeline), `CoordinateAscentOptimizer`, `GridSearchOptimizer`, `RandomSearchOptimizer`, `EvolutionaryOptimizer`, `BootstrapFewShotOptimizer`.
 - **What can be tuned** — prompts, few-shot examples, models, hyperparameters, routing knobs and tool allow-lists; an LLM judge can propose prompt rewrites from the rows that failed.
-- **Significance-tested acceptance** — a paired sign-flip test on per-row deltas, a held-out check when the dataset is large enough, re-measurement of non-deterministic agents; the result reports `significant`, `p_value` and a confidence interval.
+- **Significance-tested acceptance** — a paired sign-flip test on per-row deltas, a held-out check when you supply `val_dataset` (or the dataset is large enough to split), re-measurement of non-deterministic agents; the result reports `significant`, `p_value` and a confidence interval.
 - **Tuned configs as artefacts** — `result.to_config("tuned.yaml")` / `load_tuned_config`, so the loop is *optimise → diff → review → commit*.
 
 See [docs/optimization.md](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/optimization.md).

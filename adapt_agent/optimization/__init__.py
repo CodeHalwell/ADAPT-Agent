@@ -46,6 +46,7 @@ from adapt_agent.optimization.evaluation import (
     EvaluationHarness,
     EvaluationReport,
     ExampleResult,
+    RowTimeoutError,
     aresolve_runner,
     resolve_runner,
 )
@@ -87,6 +88,7 @@ from adapt_agent.optimization.optimizers import (
     PipelineOptimizer,
     RandomSearchOptimizer,
     Trial,
+    TunedConfig,
     load_tuned_config,
     make_default_optimizer,
 )
@@ -135,7 +137,11 @@ from adapt_agent.optimization.runners import (
     langgraph_inputs,
     openai_agents_runner,
 )
-from adapt_agent.optimization.significance import PairedComparison, compare_rows
+from adapt_agent.optimization.significance import (
+    PairedComparison,
+    compare_rows,
+    min_detectable_effect,
+)
 from adapt_agent.optimization.target import OptimizableAgent, wrap
 from adapt_agent.optimization.trajectory import (
     no_forbidden_tools,
@@ -149,6 +155,7 @@ __all__ = [
     "DEFAULT_NONDETERMINISTIC_REPEATS",
     "PairedComparison",
     "compare_rows",
+    "min_detectable_effect",
     # legacy runtime metrics
     "AgentOptimizer",
     # parameters
@@ -191,6 +198,7 @@ __all__ = [
     "EvaluationHarness",
     "EvaluationReport",
     "ExampleResult",
+    "RowTimeoutError",
     "resolve_runner",
     "aresolve_runner",
     "RetryPolicy",
@@ -242,6 +250,7 @@ __all__ = [
     "Optimizer",
     "OptimizationResult",
     "load_tuned_config",
+    "TunedConfig",
     "Trial",
     "GridSearchOptimizer",
     "RandomSearchOptimizer",

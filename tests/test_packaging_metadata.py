@@ -160,6 +160,14 @@ def test_judge_provider_extras_exist_and_are_bounded(pyproject) -> None:
     assert {n.strip() for n in inner.group(1).split(",")} == set(expected)
 
 
+def test_the_regex_extra_installs_the_engine_the_metric_imports(pyproject) -> None:
+    """`regex_match` bounds a row-supplied pattern by time only when `regex` is importable."""
+    (req,) = _extras(pyproject)["regex"]
+    assert _req_name(req) == "regex" and ">=" in req
+    source = (ROOT / "adapt_agent" / "optimization" / "metrics.py").read_text(encoding="utf-8")
+    assert 'import_module("regex")' in source
+
+
 def test_provider_import_errors_name_a_package_an_extra_installs(pyproject) -> None:
     """The ImportError a missing SDK raises must point at something installable."""
     source = (ROOT / "adapt_agent" / "optimization" / "providers.py").read_text(encoding="utf-8")

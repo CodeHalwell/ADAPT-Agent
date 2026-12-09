@@ -344,8 +344,10 @@ result.to_config("specialists/.config/tuned.yaml")   # reviewable file, not just
 **`improved` is a significance verdict, not `best_score > baseline_score`.** A
 candidate is accepted only when it wins an exact paired test (`alpha`, default
 `0.05`), a non-deterministic target is measured `repeats` times, and the final
-verdict needs a gain on held-out data (`val_dataset`, or an automatic split from
-about 38 rows). On fewer than five rows the best guess is still applied but
+verdict is confirmed on held-out data when there is some (`val_dataset`, or an
+automatic split once the golden set has about 200 rows); otherwise it rests on
+the training rows, corrected for the candidates tried, and `result.verified` is
+`False`. On fewer than five rows the best guess is still applied but
 `improved` is `False`: say so rather than reporting a win. A winner that shows no
 held-out gain is **not applied** (`validation_rejected`, `rejected_config`).
 `to_config` writes `{component: {parameter: value}}` YAML for an
@@ -353,8 +355,8 @@ held-out gain is **not applied** (`validation_rejected`, `rejected_config`).
 reach production unread. `adapt-agent optimize` takes `--alpha`, `--repeats`,
 `--holdout-fraction`, `--val-data`, `--save-config`. **Without `--save-config`
 the CLI's winner is printed and then lost** when the process exits; `--output`
-writes the full result as JSON and `--fail-if-not-improved` exits `7` when the
-run did not produce a significant, held-out-confirmed gain.
+writes the full result as JSON and `--fail-if-not-improved` exits `7` when
+`improved` is false.
 `references/optimization.md` covers multi-agent systems, the other strategies and
 the declarative `adapt-agent train config.yaml` flow.
 

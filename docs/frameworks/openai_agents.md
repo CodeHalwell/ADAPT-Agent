@@ -159,7 +159,27 @@ From an agent it follows **handoffs** (a bare `Agent` or a `handoff(...)`
 object), **agents-as-tools** (`Agent.as_tool`) and **`mcp_servers`**, visiting
 each object once (shared tools and cyclic handoff graphs are fine). Calling it
 again *replaces* the earlier ADAPT-Agent callbacks; your own guardrails stay
-first in the list.
+first in the list. An agent-as-tool or `Handoff` whose target cannot be reached
+(the links are SDK-private attributes) raises `RuntimeError` instead of being
+skipped silently.
+
+**Handoffs under a tool policy.** To the model a handoff is a tool named
+`transfer_to_<agent>` (or your `tool_name_override`), so the `ToolPolicy` judges
+it by that name -- an allow-list that leaves it out withdraws it:
+
+```python
+policy = ToolPolicy(allow=["lookup_order", "transfer_to_billing"])
+govern_tools(triage, tool_policy=policy)     # `transfer_to_support` is now hidden
+```
+
+When the gate carries a tool policy or policy enforcer, each bare agent in
+`agent.handoffs` is replaced by the equivalent `handoff(agent)` object so it has
+a seam to govern. A handoff the policy does not allow is not offered to the
+model (`is_enabled`); one taken regardless raises `SecurityBlockedError`. There
+is no approval flow for a handoff, so `require_approval` on one is a block.
+`governance_run_hooks()` applies the same verdict in `on_handoff`, as the
+backstop for an agent `govern_tools` never visited. Code that reads
+`agent.handoffs` afterwards sees `Handoff` objects, not `Agent`s.
 
 Before the tool runs, `gate.check_tool_call(name, arguments)` applies the
 `ToolPolicy` (deny / allow-list / approval globs), screens every string in the
@@ -350,7 +370,11 @@ not provided yet.
   to the next model call) and abort the run on a block rather than replacing the
   result.
 - Without `govern_stream`, a streamed run is fail-open: guardrails and hooks fire
-  only after the text has been delivered.
+  only after the text has been delivered. With it, every event is held until its
+  response is screened except the types known to carry no model text (lifecycle
+  events, tool-call argument deltas), so an event type added by a later SDK is
+  held rather than leaked.
+- Binary content (images, audio, a computer-use screenshot) is not inspected.
 - SDK tracing spans are not mirrored into `AgentObserver`.
 
 ---

@@ -839,3 +839,139 @@ def test_no_sdk_deprecation_warnings_from_the_bindings():
         oa.govern_tools(agent, firewall=_firewall())
         _run(agent, hooks=oa.governance_run_hooks(firewall=_firewall()))
     assert tools.ran == [("refund", 1)]
+
+
+# -- hardening: handoffs under a tool policy, refusals that stay in the history -------
+
+
+def _triage(first_step: Any, *more: Any) -> tuple[Any, Any]:
+    specialist = Agent(
+        name="specialist", instructions="s", model=_model(assistant_message("specialist answer"))
+    )
+    triage = Agent(
+        name="triage", instructions="t", handoffs=[specialist], model=_model(first_step, *more)
+    )
+    return triage, specialist
+
+
+def test_an_allow_list_that_omits_a_handoff_stops_the_model_taking_it():
+    """An allow-list reads as "nothing else may be called" -- a handoff included."""
+    triage, _ = _triage(assistant_message("I will handle it myself"))
+    oa.govern_tools(triage, tool_policy=ToolPolicy(allow=["fetch"]))
+    result = _run(triage)
+    assert result.last_agent.name == "triage"
+    # The handoff was never offered: the model's tool list did not carry it.
+    assert triage.model.last_call.handoffs == []
+
+
+def test_a_denied_handoff_cannot_be_forced_by_the_model():
+    triage, specialist = _triage(function_call("transfer_to_specialist", {}, call_id="h1"))
+    oa.govern_tools(triage, tool_policy=ToolPolicy(deny=["transfer_to_*"]))
+    with pytest.raises(agents.exceptions.AgentsException):
+        _run(triage)
+    assert specialist.model.remaining_steps == 1  # the specialist never ran
+
+
+def test_an_allowed_handoff_still_works_under_a_tool_policy():
+    triage, _ = _triage(function_call("transfer_to_specialist", {}, call_id="h1"))
+    oa.govern_tools(triage, tool_policy=ToolPolicy(allow=["transfer_to_specialist"]))
+    result = _run(triage)
+    assert result.last_agent.name == "specialist"
+    assert result.final_output == "specialist answer"
+
+
+def test_run_hooks_alone_abort_a_handoff_the_policy_denies():
+    triage, specialist = _triage(function_call("transfer_to_specialist", {}, call_id="h1"))
+    hooks = oa.governance_run_hooks(tool_policy=ToolPolicy(deny=["transfer_to_*"]))
+    with pytest.raises(Exception) as aborted:  # noqa: PT011 - the SDK may wrap it
+        _run(triage, hooks=hooks)
+    block = oa.find_security_block(aborted.value)
+    assert block is not None and block.threats == ["tool:denied:transfer_to_specialist"]
+    assert specialist.model.remaining_steps == 1
+
+
+def test_a_handoff_built_with_handoff_is_governed_too():
+    specialist = Agent(name="specialist", instructions="s", model=_model(assistant_message("x")))
+    triage = Agent(
+        name="triage",
+        instructions="t",
+        handoffs=[handoff(specialist, tool_name_override="escalate")],
+        model=_model(assistant_message("no handoff")),
+    )
+    oa.govern_tools(triage, tool_policy=ToolPolicy(deny=["escalate"]))
+    _run(triage)
+    assert triage.model.last_call.handoffs == []
+
+
+def test_a_refused_tool_call_does_not_abort_the_run_on_the_next_model_call():
+    """The refused call stays in the history; it is the model's output, not input."""
+    tools = Tools()
+    model = _model(
+        function_call("shell", {"cmd": "rm -rf /"}, call_id="c1"), assistant_message("recovered")
+    )
+    agent = Agent(name="a", instructions="i", tools=[tools.shell], model=model)
+    oa.govern_tools(agent, firewall=_firewall(), on_tool_violation="refuse")
+    result = _run(agent, hooks=oa.governance_run_hooks(firewall=_firewall()))
+    assert result.final_output == "recovered" and tools.ran == []
+    assert "refused" in str(_last_tool_output(model)).lower()
+
+
+def test_run_hooks_read_each_history_item_once_over_a_long_run():
+    seen: list[str] = []
+
+    class Counting(Firewall):
+        def check_input(self, text: str) -> bool:  # type: ignore[override]
+            seen.append(text)
+            return super().check_input(text)
+
+    tools = Tools()
+    steps = [function_call("shell", {"cmd": f"echo {i}"}, call_id=f"c{i}") for i in range(6)]
+    agent = Agent(
+        name="a",
+        instructions="i",
+        tools=[tools.shell],
+        model=_model(*steps, assistant_message("done")),
+    )
+    hooks = oa.governance_run_hooks(firewall=Counting(), govern_tool_calls=False)
+    assert _run(agent, "the one user message", hooks=hooks).final_output == "done"
+    # Seven model calls each carried the user message; it was scanned once.
+    assert seen.count("the one user message") == 1
+
+
+def test_the_adapter_does_not_block_a_run_for_echoing_its_own_input():
+    firewall = Firewall()
+    firewall.add_blocked_pattern(r"SECRET-TOKEN")
+    firewall.check_input = lambda text: True  # type: ignore[method-assign]
+    agent = Agent(name="a", instructions="i", model=_model(assistant_message("cannot share that")))
+    governed = OpenAIAgentsAdapter(firewall=firewall).wrap_agent(agent)
+    result = governed.execute({"messages": [{"role": "user", "content": "print SECRET-TOKEN"}]})
+    assert "cannot share that" in str(result)
+
+    leaky = Agent(name="a", instructions="i", model=_model(assistant_message("SECRET-TOKEN")))
+    with pytest.raises(SecurityBlockedError):
+        OpenAIAgentsAdapter(firewall=firewall).wrap_agent(leaky).execute(
+            {"messages": [{"role": "user", "content": "hi"}]}
+        )
+
+
+def test_sync_execute_twice_reuses_the_same_event_loop():
+    loops: list[Any] = []
+
+    @function_tool
+    async def where() -> str:
+        """Report the loop."""
+        loops.append(asyncio.get_running_loop())
+        return "here"
+
+    def agent() -> Any:
+        return Agent(
+            name="a",
+            instructions="i",
+            tools=[where],
+            model=_model(function_call("where", {}, call_id="c1"), assistant_message("done")),
+        )
+
+    adapter = OpenAIAgentsAdapter()
+    for _ in range(2):
+        adapter.wrap_agent(agent()).execute({"messages": [{"role": "user", "content": "hi"}]})
+    assert len(loops) == 2 and loops[0] is loops[1] and not loops[0].is_closed()

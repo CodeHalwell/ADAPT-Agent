@@ -209,7 +209,10 @@ score ([details](evals.md#what-counts-as-transient)).
 | `--fail-on-error` | Exit `4` if any row errored (the agent raised, or a metric failed). |
 | `--fail-on-incomplete` | Exit `5` if any row was dropped as transient, i.e. the score covers part of the dataset. |
 | `--baseline RESULTS.json` | Compare with a previous `--output` file: per-metric deltas, rows that regressed / improved / appeared / disappeared. |
-| `--fail-on-regression` | With `--baseline`: exit `6` if a metric's aggregate or any row's score dropped by more than `--regression-tolerance` (default `0`). |
+| `--fail-on-regression` | With `--baseline`: exit `6` if a metric's aggregate or any row's score dropped by more than the tolerance. |
+| `--regression-tolerance DELTA` | Drop tolerated before `--fail-on-regression` fires (default `0`, right for deterministic metrics). An LLM-judged metric moves between identical runs: give it the spread you measured (`0.02`–`0.05` is typical). |
+| `--row-regression-tolerance DELTA` | The same for a single row's score (default: `--regression-tolerance`). One judged row is noisier than the mean, so this is usually higher. |
+| `--fail-on-missing` | With `--baseline`: exit `6` if rows in the baseline are absent from this run. Removing the rows an agent fails raises its score; this catches it. Missing rows are always reported, with or without the flag. |
 | `--output PATH` | Write full per-row results as JSON (the `--baseline` input). |
 | `--junit PATH` | Write JUnit XML: one testcase per row × metric; failures carry expected / actual / input (truncated; the document is size-capped). |
 
@@ -223,7 +226,7 @@ Exit codes:
 | `3` | `--fail-under` missed. |
 | `4` | Rows errored with `--fail-on-error` -- **always** when every row errored, or when a metric failed on every row (its `0.0` is then an error default, not a score: typically a check the rows do not declare data for). |
 | `5` | Rows dropped as transient with `--fail-on-incomplete` -- **always** when every row was. |
-| `6` | Regressed against `--baseline` with `--fail-on-regression`. |
+| `6` | Regressed against `--baseline` with `--fail-on-regression`, or baseline rows are missing with `--fail-on-missing`. |
 
 When several gates fail, the most severe code wins (`4`, `5`, `3`, `6`) and each
 failure is printed. With `--json`, stdout carries the summary, `completeness`,
@@ -286,13 +289,13 @@ which belong to `evaluate`. Plus:
 | `--seed` | RNG seed for reproducible search (default 0). |
 | `--alpha` | Significance level a gain must meet to count as an improvement (default `0.05`). |
 | `--repeats` | Measure each comparison this many times, incumbent and challenger interleaved. Default: once, or three times when the agent is detected to be non-deterministic (a baseline re-run whose per-row results differ). |
-| `--holdout-fraction` | Share of the dataset held out for the final check when `--val-data` is not given (default `0.25`; the split happens only when both parts keep at least 10 rows; `0` disables it). |
+| `--holdout-fraction` | Share of the dataset held out for the final check when `--val-data` is not given (default `0.25`). The split is taken only when the held-out part could confirm a ten-point gain, about 200 rows at the defaults; a smaller dataset is searched whole and judged on its training rows with a correction for the candidates tried. `0` disables it. |
 | `--component NAME=module:attr` | Register a framework component to introspect for tunable knobs (repeatable). With components, `target`/`--runner` is the system entrypoint. |
 | `--runner module:attr` | Explicit runner callable driving the whole system. |
 | `--val-data FILE` | Held-out dataset; its score is reported as `validation`, and the tuned config is applied only if it shows a **gain** over the untuned agent on it (significant under the paired test, or a positive point estimate on a set too small for any outcome to be significant). Otherwise the agent is left unchanged and `validation_rejected` is set. |
 | `--save-config FILE` | Write the winning configuration where `load_tuned_config` reads it back: `.json` as flat `{"component.knob": value}`, `.yaml`/`.yml` nested by component via `OptimizationResult.to_config`. Values that cannot round-trip -- live tool lists, callables, SDK objects -- are **not** written (a stand-in string would break the agent when re-applied); they are named under `_provenance.unexportable` (JSON) or a comment header (YAML) and on the console. |
 | `--output PATH` | Write the full result as JSON: everything `--json` prints, to a file, alongside the human-readable output. |
-| `--fail-if-not-improved` | Exit `7` unless the run found an improvement that passed its significance check. |
+| `--fail-if-not-improved` | Exit `7` unless `improved` is true: a gain that passed its significance check and was not rejected on held-out rows. |
 | `--concurrency N` | Rows evaluated at once per trial. |
 | `--verbose` | Log each trial. |
 
@@ -363,7 +366,8 @@ adapt-agent train train.yaml --output result.json --fail-if-not-improved
 
 `--check` parses the config, applies every validation the run would (unknown
 keys, option types and ranges, the judge section), confirms the dataset files
-exist, and prints what the run would do -- without importing the target or
+exist (a relative path is looked for beside the config, then in the working
+directory), and prints what the run would do -- without importing the target or
 calling a model. It exits `1` listing the problems otherwise. Run it before a
 paid run; `adapt validate train.yaml` does the same.
 
@@ -385,7 +389,10 @@ they do for [`optimize`](#adapt-agent-optimize), including the up-front path
 check and the exit codes. The config's
 `judge:` section accepts only `provider`, `model`, `adversarial`, `scale`,
 `pass_threshold`, `score_is_normalized`, `criteria`, `metric_name`, `rubric`,
-`max_failures`, `on_error`, `temperature`, `max_tokens` and `system`; anything
+`max_failures`, `on_error`, `temperature`, `max_tokens`, `timeout` (seconds
+per judge call), `retry_deadline` (total seconds one call may spend across
+retries) and `system`; `judge: anthropic` is shorthand for
+`judge: {provider: anthropic}`. Anything
 else -- notably `base_url` and `api_key` -- is refused, so a config cannot send
 graded outputs to another host or carry a credential (use the provider's
 environment variable). `metrics:` entries are names or mappings for metrics

@@ -59,6 +59,9 @@ pip install "adapt-agent[openai]"                      # OpenAI (also Azure Open
 pip install "adapt-agent[gemini]"                      # Gemini
 pip install "adapt-agent[judges]"                      # all three
 
+# A regex engine with a timeout, for dataset rows that carry their own pattern
+pip install "adapt-agent[regex]"
+
 # Agent frameworks -- one per environment
 pip install "adapt-agent[langgraph]"                   # LangGraph
 pip install "adapt-agent[microsoft-agent-framework]"   # Microsoft Agent Framework

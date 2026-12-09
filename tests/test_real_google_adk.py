@@ -819,3 +819,62 @@ def test_mcp_tools_pass_through_the_plugin(tmp_path):
     run(go(runner_for(LlmAgent(name="m", instruction="m", tools=[filtered], model=llm))))
     offered = [d.name for t in llm.requests[0].config.tools for d in t.function_declarations]
     assert sorted(offered) == ["srv_echo", "srv_fetch"]
+
+
+# -- hardening: history scanned once, screens off the loop, cheap buffering -----------
+
+
+class _Counting(Firewall):
+    def __init__(self) -> None:
+        super().__init__()
+        self.inputs: list[str] = []
+        self.outputs: list[str] = []
+        self.threads: set[int] = set()
+
+    def check_input(self, text: str) -> bool:  # type: ignore[override]
+        import threading
+
+        self.inputs.append(text)
+        self.threads.add(threading.get_ident())
+        return super().check_input(text)
+
+    def check_output(self, text: str) -> bool:  # type: ignore[override]
+        self.outputs.append(text)
+        return super().check_output(text)
+
+
+def test_the_plugin_reads_each_history_item_once_and_off_the_event_loop():
+    import threading
+
+    counting = _Counting()
+    tools = Tools()
+    script = [call("fetch", url=f"u{i}") for i in range(4)]
+    llm = model(*script, "done")
+    agent = LlmAgent(name="w", instruction="w", tools=[tools.fetch("clean page")], model=llm)
+    runner = runner_for(agent, governance_plugin(firewall=counting))
+
+    async def main() -> int:
+        await drive(runner, "the one user message")
+        return threading.get_ident()
+
+    loop_thread = run(main())
+    assert len(tools.ran) == 4
+    # Five model requests carried the user's message; the request screen read
+    # it once (the user-message screen reads it once more, at the boundary).
+    assert counting.inputs.count("the one user message") <= 2
+    assert loop_thread not in counting.threads
+
+
+def test_buffering_without_a_holdback_scans_the_response_once_not_per_chunk():
+    counting = _Counting()
+    chunks = [f"part {i} " for i in range(20)]
+    agent = LlmAgent(name="s", instruction="s", model=ChunkedModel(model="c", chunks=chunks))
+    runner = runner_for(agent, governance_plugin(firewall=counting, buffer_stream=True))
+
+    async def go() -> list:
+        return await drive(runner, "hi", run_config=RunConfig(streaming_mode=StreamingMode.SSE))
+
+    events = run(go())
+    assert texts([e for e in events if not e.partial]) == ["".join(chunks)]
+    # Nothing is released before the final response, so only it needs a scan.
+    assert len([text for text in counting.outputs if text.startswith("part 0")]) == 1

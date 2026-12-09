@@ -443,6 +443,8 @@ def test_report_to_dict():
         "partial_metrics": [],
         "metric_samples": {"echo": 2},
         "avg_latency": report.avg_latency,
+        "n_agent_calls": 2,
+        "usage": {},
     }
     # aggregate is a copy, not the same object.
     assert d["aggregate"] is not report.aggregate

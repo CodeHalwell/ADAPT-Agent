@@ -373,3 +373,114 @@ def test_row_summary_does_not_contradict_itself(env, capsys):
     assert main(["evaluate", f"{module}:flat", "--data", data, "--metric", "exact_match"]) == 0
     out = capsys.readouterr().out
     assert "12 scored (of which 0 errored and count as 0)" in out
+
+
+# -- baseline comparison: missing rows and a per-row tolerance ----------------
+
+
+def _baseline_fixture(tmp_path, monkeypatch, scores: dict[str, str]):
+    """A dataset, a baseline recorded from an all-correct agent, then an agent answering `scores`."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    rows = [{"id": f"r{i}", "input": f"q{i}", "expected": "ok"} for i in range(4)]
+    full = tmp_path / "full.jsonl"
+    full.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    baseline = tmp_path / "baseline.json"
+    (tmp_path / "base_good.py").write_text("def agent(q):\n    return 'ok'\n", encoding="utf-8")
+    sys.modules.pop("base_good", None)
+    recorded = main(
+        [
+            "evaluate",
+            "base_good:agent",
+            "--data",
+            str(full),
+            "--metric",
+            "exact_match",
+            "--output",
+            str(baseline),
+        ]
+    )
+    assert recorded == cli.EXIT_OK
+    (tmp_path / "base_app.py").write_text(
+        f"ANSWERS = {scores!r}\n\n\ndef agent(q):\n    return ANSWERS.get(q, 'wrong')\n",
+        encoding="utf-8",
+    )
+    sys.modules.pop("base_app", None)
+    return rows, full, baseline
+
+
+def test_fail_on_missing_catches_a_dataset_that_lost_rows(tmp_path, monkeypatch, capsys) -> None:
+    """Deleting the rows an agent fails raises its score; only the row set shows it."""
+    rows, _, baseline = _baseline_fixture(tmp_path, monkeypatch, {f"q{i}": "ok" for i in range(4)})
+    trimmed = tmp_path / "trimmed.jsonl"
+    trimmed.write_text("\n".join(json.dumps(r) for r in rows[:3]), encoding="utf-8")
+    common = [
+        "evaluate",
+        "base_app:agent",
+        "--data",
+        str(trimmed),
+        "--baseline",
+        str(baseline),
+        "--metric",
+        "exact_match",
+    ]
+
+    capsys.readouterr()
+    assert main([*common, "--fail-on-regression"]) == cli.EXIT_OK
+    capsys.readouterr()
+    assert main([*common, "--fail-on-missing"]) == cli.EXIT_REGRESSION
+    assert "1 baseline row(s) are missing" in capsys.readouterr().out
+
+
+def test_fail_on_missing_passes_when_every_baseline_row_is_present(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    _, full, baseline = _baseline_fixture(tmp_path, monkeypatch, {f"q{i}": "ok" for i in range(4)})
+    args = [
+        "evaluate",
+        "base_app:agent",
+        "--data",
+        str(full),
+        "--baseline",
+        str(baseline),
+        "--metric",
+        "exact_match",
+    ]
+    assert main([*args, "--fail-on-missing", "--fail-on-regression"]) == cli.EXIT_OK
+
+
+def test_row_regression_tolerance_is_separate_from_the_aggregate_one(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """One row dropping 1.0 moves the mean by 0.25: the two tolerances gate different things."""
+    answers = {f"q{i}": "ok" for i in range(4)}
+    answers["q3"] = "no"
+    _, full, baseline = _baseline_fixture(tmp_path, monkeypatch, answers)
+    args = [
+        "evaluate",
+        "base_app:agent",
+        "--data",
+        str(full),
+        "--baseline",
+        str(baseline),
+        "--metric",
+        "exact_match",
+        "--fail-on-regression",
+        "--regression-tolerance",
+        "0.3",
+    ]
+    # Row tolerance defaults to the aggregate one, so the 1.0 row drop still fails.
+    assert main(args) == cli.EXIT_REGRESSION
+    capsys.readouterr()
+    assert main([*args, "--row-regression-tolerance", "1.0"]) == cli.EXIT_OK
+
+
+@pytest.mark.parametrize("flag", [["--fail-on-missing"], ["--row-regression-tolerance", "0.1"]])
+def test_baseline_only_flags_need_a_baseline(flag, tmp_path, monkeypatch, capsys) -> None:
+    _, full, _ = _baseline_fixture(tmp_path, monkeypatch, {})
+    assert (
+        main(["evaluate", "base_app:agent", "--data", str(full), "--metric", "exact_match", *flag])
+        == cli.EXIT_COULD_NOT_RUN
+    )
+    captured = capsys.readouterr()
+    assert "needs --baseline" in captured.out + captured.err

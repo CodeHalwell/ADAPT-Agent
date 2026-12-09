@@ -215,7 +215,22 @@ def _add_gating_arguments(sub: Any) -> None:
         type=float,
         default=0.0,
         metavar="DELTA",
-        help="Score drop tolerated before --fail-on-regression fires (default 0).",
+        help="Score drop tolerated before --fail-on-regression fires (default 0). For an "
+        "LLM-judged metric give the run-to-run spread you measured, or every run regresses.",
+    )
+    gate.add_argument(
+        "--row-regression-tolerance",
+        type=float,
+        default=None,
+        metavar="DELTA",
+        help="The same for a single row's score (default: --regression-tolerance). One "
+        "judged row is noisier than the mean, so this is usually set higher.",
+    )
+    gate.add_argument(
+        "--fail-on-missing",
+        action="store_true",
+        help="With --baseline: exit 6 if rows in the baseline are absent from this run. "
+        "Dropping the rows an agent fails raises its score; this catches that.",
     )
     out = sub.add_argument_group("result export")
     out.add_argument("--output", metavar="PATH", help="Write full per-row results as JSON to PATH.")
@@ -1300,12 +1315,28 @@ def _evaluate_gates(
         value = report.aggregate.get(metric, 0.0)
         if value < cutoff:
             failed.append((EXIT_THRESHOLD, f"{metric} = {value:.4f} < {cutoff:.4f} (--fail-under)"))
-    if comparison is not None and args.fail_on_regression and comparison.has_regression:
+    if (
+        comparison is not None
+        and args.fail_on_regression
+        and (comparison.regressed_metrics or comparison.regressed_rows)
+    ):
         failed.append(
             (
                 EXIT_REGRESSION,
                 f"regressed against baseline: metrics {comparison.regressed_metrics}, "
                 f"{len(comparison.regressed_rows)} row score(s) dropped (--fail-on-regression)",
+            )
+        )
+    if (
+        comparison is not None
+        and getattr(args, "fail_on_missing", False)
+        and comparison.missing_rows
+    ):
+        failed.append(
+            (
+                EXIT_REGRESSION,
+                f"{len(comparison.missing_rows)} baseline row(s) are missing from this run "
+                "(--fail-on-missing)",
             )
         )
     order = [EXIT_ERRORS, EXIT_INCOMPLETE, EXIT_THRESHOLD, EXIT_REGRESSION]
@@ -1331,6 +1362,10 @@ def _cmd_evaluate(args: Any) -> int:
     try:
         if args.fail_on_regression and not args.baseline:
             raise ValueError("--fail-on-regression needs --baseline RESULTS.json")
+        if args.fail_on_missing and not args.baseline:
+            raise ValueError("--fail-on-missing needs --baseline RESULTS.json")
+        if args.row_regression_tolerance is not None and not args.baseline:
+            raise ValueError("--row-regression-tolerance needs --baseline RESULTS.json")
         if args.concurrency < 1:
             raise ValueError("--concurrency must be at least 1")
         target = _build_target(args)
@@ -1346,7 +1381,13 @@ def _cmd_evaluate(args: Any) -> int:
         )
         report = harness.evaluate(target, dataset, concurrency=args.concurrency)
         comparison = (
-            reporting.compare_runs(report, baseline, tolerance=args.regression_tolerance)
+            reporting.compare_runs(
+                report,
+                baseline,
+                tolerance=args.regression_tolerance,
+                row_tolerance=args.row_regression_tolerance,
+                fail_on_missing=args.fail_on_missing,
+            )
             if baseline is not None
             else None
         )
@@ -1426,7 +1467,13 @@ def _cmd_evaluate(args: Any) -> int:
     if failed:
         for code, message in failed:
             print(f"  GATE FAILED (exit {code}): {message}")
-    elif thresholds or args.fail_on_error or args.fail_on_incomplete or args.fail_on_regression:
+    elif (
+        thresholds
+        or args.fail_on_error
+        or args.fail_on_incomplete
+        or args.fail_on_regression
+        or args.fail_on_missing
+    ):
         print("  gates: all passed")
     return exit_code
 
@@ -1729,6 +1776,14 @@ def _cmd_train(args: Any) -> int:
 
     try:
         _check_result_paths(args)
+        # A config names its target as `module:attribute`, and the module usually
+        # sits beside the config. Make that directory importable too (appended,
+        # like the working directory, so an installed package still wins), so
+        # `adapt train path/to/train.yaml` works from anywhere -- as its dataset
+        # paths already do.
+        config_dir = os.path.dirname(os.path.abspath(args.config_file))
+        if config_dir not in sys.path:
+            sys.path.append(config_dir)
         config = load_training_config(args.config_file)
         result = run_training(config)
     except Exception as exc:

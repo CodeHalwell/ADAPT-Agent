@@ -265,10 +265,12 @@ class _ToolGovernor:
         name = request.tool_call["name"]
         with traced(self.observer, self.gate.agent_id, f"langgraph.tool:{name}"):
             state = self._state(request)
-            outcome = self._before(request, state)
+            # Screens run in a worker thread (they are CPU work); the copied
+            # context keeps LangGraph's `interrupt()` working from inside one.
+            outcome = await asyncio.to_thread(self._before, request, state)
             if not _is_request(outcome):
                 return outcome
-            return self._after(outcome, await handler(outcome), state)
+            return await asyncio.to_thread(self._after, outcome, await handler(outcome), state)
 
     # -- stages ------------------------------------------------------------------
 

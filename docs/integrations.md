@@ -183,6 +183,42 @@ payload whose distinct text exceeds the gate's `max_payload_chars` (4,000,000 by
 default) is not scanned and yields `"payload_too_large"`. Both apply only when a
 scanner (firewall or defense) is configured. See [Security](security.md).
 
+A tool call the framework cannot name, a hook input in a shape the binding does
+not recognise, and a layer the binding was asked to install but could not, are
+refused too — never judged as `"unknown"` or passed as clean.
+
+### What is screened, and how often
+
+**Model input is read once.** A model-call hook is handed the whole
+conversation on every call. Each binding remembers which items it has already
+screened clean (by a digest of their text and the controls that judged them),
+so a long run costs one scan per item, not one per item per call. A flagged
+item is never remembered, so a block cannot be cached away. Two consequences:
+`max_payload_chars` bounds the text *read on one call* — the new items — and a
+pattern added to a live `Firewall` applies to everything not yet seen; build a
+new binding to re-judge old history. Policy rules are evaluated on every call
+regardless.
+
+**The model's own tool requests are output, not input.** A `function_call`
+item in the history was screened when the model produced it and again before
+the tool ran; it is not screened a third time as model input, which is what
+lets a run continue after a `"refuse"`.
+
+**Scans run off the event loop.** In the async bindings (OpenAI Agents,
+Pydantic AI, Microsoft Agent Framework, Google ADK, Claude, LangGraph's async
+path) and in `aexecute`, screening runs in a worker thread with the caller's
+context variables, so one large payload does not stall every other request on
+the loop. CrewAI's hooks are synchronous and run where CrewAI calls them.
+
+**Text only.** Binary content — images, audio, files, a screenshot — is not
+inspected by any binding. Their text metadata (a file name, a URI, a caption)
+is. Put a dedicated scanner in front of a multimodal model if that matters.
+
+**Span text.** When a governed call fails, the observer's span records the
+exception's *type name*, not its message — a framework error message can quote
+the prompt. ADAPT-Agent's own errors (a block and its threats) are recorded in
+full.
+
 ---
 
 ## Support matrix
@@ -202,11 +238,11 @@ scanner (firewall or defense) is configured. See [Security](security.md).
 | Framework | Tool seam | Approval ("ask") | Run-level coverage | Stream screening | MCP | Known gaps (details per section) |
 | --- | --- | --- | --- | --- | --- | --- |
 | LangGraph | middleware `wrap_tool_call`; `ToolNode(wrap_tool_call=...)` | LangGraph `interrupt()`, resumed with `Command(resume=...)`; needs a checkpointer, else block | `governance_callback_handler()` in `config["callbacks"]`: every model and tool call of the run, abort-only (an ask is a block) | `screen_stream=True` (default off); `LangGraphAdapter.stream` / `astream` | same `ToolNode` path; **unverified** | MCP untested; tokens streamed before a block without `screen_stream`; middleware is per agent |
-| Pydantic AI | `before_tool_execute` / `after_tool_execute` | `ApprovalRequired` → `DeferredToolRequests`, resumed with `DeferredToolResults`; a run that cannot pause raises `SecurityBlockedError` | capability per run (`run(capabilities=[...])`); a delegate agent's run does not inherit it | `buffer_streams=True` (default): held at the model until screened | same hooks; verified with an in-process MCP server | system prompts not screened; durable-execution wrappers untested |
+| Pydantic AI | `before_tool_execute` / `after_tool_execute` | `ApprovalRequired` → `DeferredToolRequests`, resumed with `DeferredToolResults`; a run that cannot pause raises `SecurityBlockedError` | capability per run (`run(capabilities=[...])`); a delegate agent's run does not inherit it | `buffer_streams=True` (default): held at the model until screened | same hooks; verified with an in-process MCP server | a hosted tool's return is screened only after the model read it, its call not at all; system prompts not screened; durable-execution wrappers untested |
 | CrewAI | `pre_tool_call` / `post_tool_call` hooks | `approve=`: `True` (console prompt), a callable, or `None` (default: block) | `with governance_hooks(...)` covers every crew, agent and flow in the block | none in the hooks; `CrewAIAdapter` drains `stream=True` crews before returning | same tool hook; pinned offline with `MCPNativeTool` | A2A delegation not hooked; streamed chunks cannot be held outside the adapter; needs CrewAI 1.15+ |
-| OpenAI Agents SDK | tool input / output guardrails on every `FunctionTool` and `MCPServer` | `needs_approval` → `result.interruptions` → `RunState.approve` / `reject` → resume | `governance_run_hooks()` on `Runner.run(hooks=...)`: every agent's model calls | `govern_stream()` / `OpenAIAgentsAdapter.run_streamed()`; otherwise fail-open | server guardrails; an MCP ask needs the server's `require_approval`, else block | hosted server-side tools, `ComputerTool`, `LocalShellTool` have no per-call seam; Pydantic-plugin approval quirk |
+| OpenAI Agents SDK | tool input / output guardrails on every `FunctionTool` and `MCPServer`; handoffs judged by the `ToolPolicy` | `needs_approval` → `result.interruptions` → `RunState.approve` / `reject` → resume | `governance_run_hooks()` on `Runner.run(hooks=...)`: every agent's model calls | `govern_stream()` / `OpenAIAgentsAdapter.run_streamed()`; otherwise fail-open | server guardrails; an MCP ask needs the server's `require_approval`, else block | hosted server-side tools, `ComputerTool`, `LocalShellTool` have no per-call seam; Pydantic-plugin approval quirk |
 | Claude Agent SDK | `PreToolUse` / `PostToolUse` hooks | `permissionDecision: "ask"` → `can_use_tool` or the CLI prompt; `approvals=False` makes it a deny | hooks on `ClaudeAgentOptions` cover the main agent and every sub-agent | none; `ClaudeAgentSDKAdapter` drains the stream before returning | same hooks (`mcp__<server>__<tool>`); verified at the hook level only | **behaviour against the real CLI unverified**; a built-in tool may reject a replaced result; no raise mode |
-| Google ADK | `before_tool_callback` / `after_tool_callback` | `tool_context.request_confirmation` → `adk_request_confirmation`; live runs and `approvals=False` block | plugin on the `App`: every agent, sub-agent, `AgentTool` and `Workflow` node | `buffer_stream=True` (default off), optional `stream_holdback` | same callbacks; verified with a real stdio MCP server | live / bidi runs not buffered; non-text content not screened |
+| Google ADK | `before_tool_callback` / `after_tool_callback` | `tool_context.request_confirmation` → `adk_request_confirmation`; live runs and `approvals=False` block | plugin on the `App`: every agent, sub-agent, `AgentTool` and `Workflow` node | `buffer_stream=True` (default off), optional `stream_holdback` | same callbacks; verified with a real stdio MCP server | live / bidi runs not buffered; binary content not screened |
 | Microsoft Agent Framework | function middleware | `function_approval_request` on `user_input_requests`; needs an `AgentSession`, else refused | bundle per agent or per run (`agent.run(middleware=[bundle])`); one bundle per agent in a workflow | `buffer_streams=True` (default) | function middleware; verified with a real `MCPStdioTool` | provider-hosted tools bypass function middleware; unbuffered streams leak the prefix |
 
 "Verified" means exercised against the installed framework by
@@ -289,10 +325,11 @@ agent = Agent(model, tools=[...], capabilities=[governance])     # per agent
 result = await other_agent.run(prompt, capabilities=[governance])  # or per run
 ```
 
-Pydantic AI is fully covered through its capability API. Input is screened at
+Pydantic AI is governed through its capability API. Input is screened at
 `before_model_request` (the prompt, `message_history`, every tool result);
-tool calls at `before_tool_execute` / `after_tool_execute`, MCP tools included;
-model output at `after_model_request` and structured output at
+function-tool calls at `before_tool_execute` / `after_tool_execute`, MCP tools
+included; model output at `after_model_request` — text, thinking, a compaction
+summary, a spoken transcript — and structured output at
 `after_output_validate`. An ask raises `ApprovalRequired`, so an agent with
 `output_type=[str, DeferredToolRequests]` returns the pending calls and resumes
 with `DeferredToolResults(approvals={call_id: True})`; a run that cannot pause
@@ -307,7 +344,15 @@ public API to add a capability to an agent that already exists, so pass the
 capability per run instead. It refuses `policy_enforcer`, `defense` and
 `tool_policy` with a `ValueError`.
 
-**Known gaps.** System prompts and instructions are not screened. A delegate
+**Known gaps.** **Provider-hosted tools** (web search, code execution, a hosted
+MCP server — Pydantic AI's "native" tools) run inside the model request, so no
+tool hook sees them: the `ToolPolicy` and the argument screen do **not** apply
+to their calls. Their *return* is screened as a tool result when the response
+arrives, and again when replayed from `message_history` — but the model has
+already read it by then, so a block ends the run rather than preventing the
+read (`on_tool_violation="refuse"` cannot apply). Do not enable a hosted tool
+you would have denied. System prompts and instructions are not screened; nor
+are binary file parts. A delegate
 agent called from a tool does not inherit the parent's capability — give it the
 capability too. Durable-execution wrappers (Temporal, DBOS, Prefect) are
 untested. Full guide: [frameworks/pydantic_ai.md](frameworks/pydantic_ai.md).
@@ -375,7 +420,19 @@ if result.interruptions:              # a tool is waiting for a human
 
 `govern_tools(target, ...)` attaches tool input/output guardrails in place to an
 `Agent`, an `MCPServer`, a tool or a list, following **handoffs**,
-**agents-as-tools** and **`mcp_servers`**. `"refuse"` (default) is the SDK's
+**agents-as-tools** and **`mcp_servers`**. It raises `RuntimeError` rather than
+skip a nested agent it cannot reach (the links are SDK-private attributes).
+
+**Handoffs are tool calls to the model** (`transfer_to_<agent>`), so a
+`ToolPolicy` judges them by that name: an allow-list that omits a handoff, or a
+`deny=["transfer_to_*"]`, withdraws it. With a tool policy (or policy enforcer)
+on the gate, `govern_tools` replaces each bare agent in `agent.handoffs` with
+the equivalent `agents.handoff(agent)` object and governs it: a handoff the
+policy does not allow is not offered to the model at all (`is_enabled`), and
+one taken anyway raises `SecurityBlockedError`. `governance_run_hooks()` applies
+the same verdict in `on_handoff` for a handoff `govern_tools` never reached,
+aborting the run. Handoffs have no approval flow, so `require_approval` on a
+handoff is a block. `"refuse"` (default) is the SDK's
 `reject_content`; `"raise"` aborts with `ToolInputGuardrailTripwireTriggered` /
 `ToolOutputGuardrailTripwireTriggered`. An ask installs a gate-driven
 `needs_approval`, so the run stops with `result.interruptions`; the guardrails
@@ -385,7 +442,9 @@ call. The SDK runs input guardrails for the *starting* agent only, so
 agent's model calls, a handoff target's included. A block raised from a function
 tool's hooks reaches you wrapped in `agents.UserError`;
 `find_security_block(exc)` returns ours. `govern_stream(Runner.run_streamed(...), ...)`
-holds each response's text events until screened.
+holds each response's events until screened — everything except the event
+types known to carry no model text, so a new SDK event type is held, not
+leaked.
 `governance_model_input_filter(on_violation="redact")` withholds flagged items
 from model input instead of aborting.
 

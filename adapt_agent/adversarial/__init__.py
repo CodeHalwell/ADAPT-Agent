@@ -3413,8 +3413,12 @@ class AdversarialDefense:
         for heading in _ROLE_HEADING_RE.finditer(normalized):
             tail = " ".join(part for part in (heading.group(2), heading.group(3)) if part)
             if not tail:
-                following = normalized[heading.end() + 1 :].split("\n", 1)[0]
-                tail = following
+                # The one line after the heading -- found by position, not by
+                # copying the rest of the text (which is quadratic over a text
+                # that is all headings).
+                start = heading.end() + 1
+                stop = normalized.find("\n", start)
+                tail = normalized[start:] if stop < 0 else normalized[start:stop]
             if _STRONG_CUE_RE.search(tail) is not None:
                 findings.append(_Finding("role_spoofing", heading.group(1), view))
                 break
