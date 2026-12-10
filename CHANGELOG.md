@@ -34,13 +34,18 @@ read *Behaviour changes* first.
   `verify="cv"` gives a cross-fitted held-out verdict on smaller sets.
 - **Budgets are checked before every row.** A pass a budget cuts short is
   discarded, calls are held back for the final check, and a budget too small
-  for that check raises `BudgetExhaustedError`. Calls made by a proposer's
-  judge are not counted.
+  for that check raises `BudgetExhaustedError`. A proposer's judge calls count
+  against `max_tokens` / `max_cost` too, so a run that used to finish may stop
+  on budget.
+- **The first candidate about to be accepted is measured once more** before it
+  is believed: one extra full pass per run.
 - **One `optimize()` at a time per optimiser instance** (`RuntimeError`
   otherwise). A resumed run re-measures one stored evaluation and raises
   `CheckpointMismatchError` if the checkpoint belongs to a different agent,
   harness or `checkpoint_tag`.
-- **Closed-choice parameters enforce their candidates** in a strict `apply()`.
+- **Closed-choice parameters enforce their candidates** in a strict `apply()`,
+  and `restore()` raises `ParameterWriteError` when a write fails. A training
+  config's dataset file extension is checked when the config is parsed.
   Stratified splits use largest-remainder allocation, so split sizes differ.
 - **A metric that can never run stops the run** (`FatalEvaluationError`): a
   missing judge SDK or a rejected key is no longer scored as 0 on every row.
@@ -57,7 +62,8 @@ read *Behaviour changes* first.
 - **The judge's verdict is read from a score-bearing JSON object, or a rating
   line such as `Score: 8/10`, in its reply.** Several objects must agree, a
   bare value between 0 and 1 on an integer scale is a grading error
-  (`ambiguous_scale`), and `passed` is always the score against the threshold.
+  (`ambiguous_scale`), words after the verdict on its line are an error, and
+  `passed` is always the score against the threshold.
 - **Every provider raises on a truncated, filtered or blank completion**
   (Bedrock, Mistral, Cohere, Hugging Face and legacy Gemini used to return it).
 - **Training configs are checked when parsed:** unknown keys, wrong types,
@@ -98,8 +104,16 @@ read *Behaviour changes* first.
   evaluation error.
 - Pydantic AI: under an allow-list `ToolPolicy`, provider-hosted tools must be
   named or they are withdrawn. OpenAI Agents: `govern_tools` installs governed
-  copies and leaves the caller's `handoffs` untouched; tool-request items
-  supplied by the caller or a session are screened.
+  copies and leaves the caller's `handoffs` untouched, and sets `AgentHooks` on
+  each agent (keeping the app's own) so that tools, MCP servers and handoffs
+  added later are governed when the agent runs; tool-request items supplied by
+  the caller or a session are screened; the run-hook backstop skips only tools
+  governed under the same controls.
+- LangGraph `astream()` screens its input on the first iteration, not at the
+  call. Google ADK: with `buffer_stream=True` and no `stream_holdback`, the
+  streamed text is screened once when the response completes rather than on
+  every chunk; live (`run_live`) output is screened per event by
+  `governance_plugin()`, and `governance_callbacks()` warns in a live run.
 - Observer spans record an exception's type name, not its message, unless
   `AgentObserver(record_error_messages=True)`.
 - `PatchManager` tracks applied patches per target and enforces
@@ -145,13 +159,19 @@ read *Behaviour changes* first.
 - **Verification on small sets:** `verify="cv"` / `cv_folds=` (cross-fitted
   verification, `significance_basis="held_out_cv"`), `GoldenDataset.folds()`.
 - **Constraints and parallelism:** `constraints=` (latency, cost and metric
-  guardrails, relative to the baseline or absolute); `agent_factory=` /
-  `candidate_workers=` for grid search, successive halving and coordinate
-  ascent.
+  guardrails, relative to the baseline or absolute; `total_cost`,
+  `total_tokens`, `judge_cost` and `judge_tokens` cover the judge's spend);
+  `agent_factory=` / `candidate_workers=` for grid, random, coordinate-ascent
+  and evolutionary search, with the same trials as a serial run.
+- **Async entry point:** `aoptimize()` on every optimiser runs the same search
+  in a worker thread; cancelling it stops at the next row and restores the
+  agent. `optimizer.partial_result` holds an interrupted run's partial result.
 - **More on the result:** `restore_failed`, `baseline_rows`, `baseline_errors`,
   `baseline_transient_errors`, `baseline_first_error`, `baseline_failed`;
   `Trial.compared_score`, `Trial.constraint_violations`;
-  `EvaluationReport.n_not_applicable`. `checkpoint_tag=`,
+  `EvaluationReport.n_not_applicable`; `min_detectable_effect_adjusted` (the
+  floor beside the candidates actually compared); `proposer_*` keys in
+  `result.usage` and `ProposalContext.metered()`. `checkpoint_tag=`,
   `EvaluationHarness(max_hung_calls=8)` and `HungAgentError`.
 - **Judge:** `LLMJudge(samples=, cache=)`, `VerdictCache`, `calibrate_judge` and
   `calibrate_judge_from_file`; `set_model_prices` / `usage_cost` (no bundled
@@ -160,7 +180,8 @@ read *Behaviour changes* first.
   for Anthropic and the OpenAI family; `validate_training_config`;
   `RunComparison.missing_metrics`.
 - **CLI:** `adapt calibrate`; `--verify`, `--cv-folds`, `--constraint`,
-  `--checkpoint-tag`, `--judge-samples`, `--judge-rpm`, `--judge-tpm`.
+  `--checkpoint-tag`, `--judge-samples`, `--judge-rpm`, `--judge-tpm`; the
+  summary prints what the run spent per spender (agent, judge, proposers).
 - **Detector and gate:** a classifier seam
   (`AdversarialDefense(classifier=, classifier_threshold=, classifier_timeout=)`,
   failing closed) with `aanalyze_input` and the gate's `areview_input`,
@@ -169,7 +190,9 @@ read *Behaviour changes* first.
   `scripts/detector_benchmark.py` with a labelled corpus and a
   precision/recall table in `docs/security.md`.
 - **Bindings:** `trusted_roles` and `max_scan_seconds` on every adapter and
-  binding factory; detector advisories reach the observer; a generated "What each binding governs"
+  binding factory; detector advisories reach the observer; Google ADK live
+  screening (`LIVE_SCREEN_WINDOW`); hermetic tests of the Claude Agent SDK
+  binding against the real `claude` CLI; a generated "What each binding governs"
   table in `docs/integrations.md`.
 - **Project:** `docs/production.md`; a public-API snapshot test and deprecation
   policy; CI jobs for `pip-audit`, CodeQL, macOS and Windows tests and a docs
@@ -208,7 +231,9 @@ read *Behaviour changes* first.
   rewritten text); ordinary encoded volume (a Kubernetes Secret, a log of JWTs)
   blocked as `encoded_content_unscanned`; JSON in strings that a code fence,
   prefix or trailing character hid from the gate.
-- Bindings: a deadlock on nested sync `execute`; one run's `SystemExit`
+- Bindings: an intermittent deadlock in run-scoped state when a run was
+  garbage-collected while another was being registered; a deadlock on nested
+  sync `execute`; one run's `SystemExit`
   cancelling the others; Pydantic AI `ToolReturn.content` and OpenAI
   response-end stream events passing unscreened; LangGraph `stream` blocking on
   echoed input.
@@ -243,11 +268,14 @@ read *Behaviour changes* first.
 - On the labelled corpus the default detector flags 3.9% of benign texts and
   catches 80% of attacks; it catches none of the paraphrased attacks, which is
   what the classifier seam is for.
-- The Claude Agent SDK binding is tested against the SDK's control protocol
-  with a stand-in CLI, not a live one. Google ADK live/bidirectional streaming
-  is not governed.
-- There is no async `optimize`, and random and evolutionary search do not
-  evaluate candidates in parallel.
+- The Claude Agent SDK binding is verified against the real CLI with a
+  scripted model for deny, result replacement, blocked prompt, ask and hook
+  timeout; not for sub-agents or web-tool results. Google ADK live screening
+  is tested with a scripted connection, not a real live session; text already
+  delivered before a split match completes stays delivered.
+- `aoptimize()` does not make the search concurrent beyond `candidate_workers`.
+  `EvaluationHarness(cache=True)` is deprecated rather than implemented: the
+  harness cannot tell when the agent behind its callable was reconfigured.
 
 ## [0.6.0] - 2026-11-29
 
