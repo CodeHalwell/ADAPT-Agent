@@ -7,7 +7,9 @@ and nothing noticed. These run each top-level example as a user would and
 check the outcome it exists to demonstrate.
 """
 
+import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -55,6 +57,83 @@ def test_the_optimization_example_actually_optimizes():
     assert "improvement=+1.000" in out
     assert "Answer for France now: Paris" in out
     assert "rejected by the gate: False" in out
+
+
+def test_the_optimization_example_saves_and_reloads_its_winner():
+    """A tuned agent nobody can load again is not a result; the example must show the reload."""
+    out = _run(REPO_ROOT / "examples" / "06_optimize_with_golden_dataset.py").stdout
+    assert "Golden dataset: 30 rows" in out
+    assert "Reloaded from the file, answer for Japan: Tokyo" in out
+
+
+def _cli(*args: str, cwd: Path) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(REPO_ROOT), env.get("PYTHONPATH")]))
+    return subprocess.run(
+        [sys.executable, "-m", "adapt_agent.cli", *args],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+def test_the_example_training_config_runs_as_it_stands(tmp_path):
+    """`train.example.yaml` used to name a module and a dataset that did not exist."""
+    examples = REPO_ROOT / "examples"
+    check = _cli("train", "train.example.yaml", "--check", cwd=examples)
+    assert check.returncode == 0, check.stdout + check.stderr
+    # From another directory too: the dataset and the target module are found
+    # beside the config, not only in the working directory.
+    elsewhere = _cli("train", str(examples / "train.example.yaml"), "--json", cwd=tmp_path)
+    assert elsewhere.returncode == 0, elsewhere.stdout + elsewhere.stderr
+    assert json.loads(elsewhere.stdout)["improved"] is True
+
+    tuned = tmp_path / "tuned.json"
+    run = _cli(
+        "train",
+        "train.example.yaml",
+        "--save-config",
+        str(tuned),
+        "--fail-if-not-improved",
+        "--json",
+        cwd=examples,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    payload = json.loads(run.stdout)
+    assert payload["improved"] is True
+    assert payload["best_score"] > payload["baseline_score"]
+    saved = json.loads(tuned.read_text(encoding="utf-8"))
+    assert any(key.startswith("router.") for key in saved)
+
+
+def _readme_python_blocks() -> list[str]:
+    text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    return re.findall(r"```python\n(.*?)```", text, flags=re.DOTALL)
+
+
+def test_the_readme_lead_example_runs_and_improves(tmp_path):
+    """The first thing a reader copies must work offline and end with a saved, better agent."""
+    lead = _readme_python_blocks()[0]
+    script = tmp_path / "readme_lead.py"
+    script.write_text(
+        lead
+        + "\nassert result.improved, result\nassert result.best_score > result.baseline_score\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(REPO_ROOT), env.get("PYTHONPATH")]))
+    done = subprocess.run(
+        [sys.executable, str(script)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (tmp_path / "tuned.yaml").is_file()
 
 
 def test_the_guardrail_verification_example_shows_each_outcome():

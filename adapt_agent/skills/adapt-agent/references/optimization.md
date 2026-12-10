@@ -136,13 +136,18 @@ SciPy).
 | `min_improvement` | `1e-3` | minimum mean per-row gain (the effect size) |
 | `repeats` | auto | re-measure each comparison this many times (incumbent and challenger alternately). Default: once, or **3 when the baseline is found non-deterministic** (it is measured twice at the start). Setting it skips detection |
 | `detect_nondeterminism` | `True` | the extra baseline pass |
-| `holdout_fraction` | `0.25` | share held out for the final check when no `val_dataset` is given; needs `min_holdout_rows` (default 10) on each side, i.e. from about 38 rows |
+| `holdout_fraction` | `0.25` | share held out for the final check when no `val_dataset` is given. Taken only when the hold-out could confirm a gain of `holdout_mde` (default `0.1`): about 200 rows at the defaults. Below that the whole set is searched |
+| `holdout_mde` | `0.1` | the gain an automatic hold-out must be able to confirm before one is taken; `None` leaves only `min_holdout_rows` (default 10) |
 | `allow_small_sample` | `True` | decide under-powered comparisons on the point estimate |
 
 * **The final verdict needs a held-out gain.** With a `val_dataset` (or the
   automatic split) the winner is applied only if it does *better* than the untuned
-  agent there. Smaller sets are judged on the training rows, and the result says
-  that flatters the winner.
+  agent there. Smaller sets are judged on the training rows, with the p-value
+  corrected for the number of candidates compared; the result then has
+  `significance_basis="training"` and `verified=False`, and says that this
+  flatters the winner. `verified=True` means the gain was confirmed on rows the
+  search never saw. Pass `val_dataset` whenever you can: an explicit one is
+  always used, whatever its size.
 * **Small samples report what they are.** With `n` rows the strongest evidence
   (every row improves) has `p = 0.5**n`, so below five rows nothing can be
   significant at `alpha=0.05`. By default the best guess is still applied so a toy
@@ -153,7 +158,13 @@ SciPy).
   `ci_low` / `ci_high`, `n_rows`, `repeats`, `alpha`, `significance_basis`
   (`"held_out"`, `"held_out_auto"`, `"training"`), `nondeterministic`,
   `untuned_parameters`, `rejected_reason`; each `Trial` has its own `delta`,
-  `p_value`, `significant`. A non-deterministic target costs `2 * repeats` passes
+  `p_value`, `significant`. `min_detectable_effect` is the smallest gain the
+  final check could have confirmed for one candidate chosen in advance;
+  `min_detectable_effect_adjusted` is the same floor for the best of
+  `n_comparisons` candidates on the rows that picked it (equal on a held-out
+  basis, larger on the training basis, `None` when no gain could have been
+  confirmed). A `delta` below it was never going to be confirmed: use fewer
+  candidates, more rows, a `val_dataset` or `verify="cv"`. A non-deterministic target costs `2 * repeats` passes
   per trial.
 * **`validation_tolerance` is inert** (a `FutureWarning`): the gate requires a gain,
   not a bounded loss.
@@ -175,6 +186,49 @@ their agent was improved. `validation_score` is the applied configuration's
 held-out score and `validation_baseline_score` the untuned agent's. An empty
 `val_dataset` raises `ValueError`; `validation_gate=False` turns the gate off. A
 few-shot block is never scored on the rows it was copied from.
+
+### Budgets, timeouts and resuming
+
+`max_evals` counts trials, and a trial can cost several passes. To bound what is
+actually spent, every optimizer (and `make_default_optimizer`) takes
+`max_agent_calls`, `max_seconds`, `max_tokens` and `max_cost`. They are checked
+between passes; when one is reached the search stops, the final verdict still
+runs, and `result.budget_exhausted` names the limit. `max_tokens` / `max_cost`
+count three spenders, each under its own keys in `result.usage`: the agent
+(`input_tokens`, `output_tokens`, `cost_usd`), the scoring judge (`judge_*`) and
+the proposers' judge calls: critiques, prompt rewrites, tool suggestions
+(`proposer_input_tokens`, `proposer_output_tokens`, `proposer_cost_usd`,
+`proposer_calls`). Only what is reported is counted; a bare-callable judge is
+counted as `proposer_calls` alone. A custom proposer is metered when it calls
+`ctx.metered(ctx.judge)`. `EvaluationHarness(timeout=30)` bounds
+one call to the agent. `checkpoint_path="run.jsonl"` appends every measurement, so
+the same command re-run after a crash reuses them (deterministic targets only).
+
+If anything escapes `optimize()` (`Ctrl-C`, a provider outage) the agent is put
+back as it arrived and the exception carries `partial_result`: the history so
+far, with the best configuration found in `rejected_config` (found, not verified,
+not applied). The same object is on `optimizer.partial_result`.
+
+**Guardrails.** `constraints={"latency_p95": ("<=", 1.2)}` refuses a candidate
+more than 20% slower than the baseline (a third element `"absolute"` makes it a
+plain bound). Measures: `latency`, `latency_p95`, `cost` / `tokens` (the agent's
+own spend), `judge_cost` / `judge_tokens` (the scoring judge's), `total_cost` /
+`total_tokens` (both), a metric's name or a usage key. Proposer spend is not a
+constraint measure; it is in the run budgets.
+
+**Parallel candidates.** `agent_factory=build_agent, candidate_workers=4` (a
+factory returning a fresh, independent copy each call) lets grid search, random
+search, coordinate ascent and the evolutionary strategy measure candidates side
+by side; trials and verdict are identical to a serial run. Nothing is parallel
+on a non-deterministic target or with `cache_evaluations=False`. Total
+concurrency is `candidate_workers × harness.concurrency`.
+
+**From async code.** `await optimizer.aoptimize(agent, data)` takes the
+arguments of `optimize()` and runs it on a worker thread; the search itself does
+not become concurrent. A cancellation stops at the next row boundary (calls in
+flight finish), restores the agent, then raises `CancelledError`; read the trials
+so far from `optimizer.partial_result`, since `asyncio.wait_for` raises a
+`TimeoutError` that does not carry them.
 
 If one `LLMJudge` both rewrites prompts and scores them, pass a second judge on
 a different model as `proposer_judge=` (on any optimizer or
@@ -254,18 +308,28 @@ is a separate `dataset.val_path` file rather than a `split` fraction; and
 `detect_nondeterminism`; a setting the default pipeline cannot honour is refused
 rather than ignored. The `judge:` section accepts only `provider`, `model`,
 `adversarial`, `scale`, `pass_threshold`, `score_is_normalized`, `criteria`,
-`metric_name`, `rubric`, `max_failures`, `on_error`, `temperature`, `max_tokens` and
-`system`; `base_url` and `api_key` are refused (set keys in the provider's
-environment variable). **A config file is trusted code**: `target:` entries are
+`metric_name`, `rubric`, `max_failures`, `on_error`, `temperature`, `max_tokens`,
+`timeout` (seconds per judge call), `retry_deadline` (total seconds one judge call
+may spend across retries) and `system`; `base_url` and `api_key` are refused (set
+keys in the provider's environment variable). `judge: anthropic` is shorthand for
+`judge: {provider: anthropic}`. **A config file is trusted code**: `target:` entries are
 imported and may be called. Every `parameters[].component` must also name a component declared under
 `target.components`, or `adapt-agent train` fails at build time with
 `references unknown component` — the config parses either way, so this one
 only surfaces when you run it.
 
 ```bash
-adapt-agent train train.yaml
+adapt-agent train train.yaml --check                      # validate only: imports and runs nothing
 adapt-agent train train.yaml --save-config tuned.yaml     # or .json; same as optimize
+adapt-agent validate train.yaml                           # same check as --check
 ```
+
+Relative paths in the config (`dataset.path`, `val_path`) are looked for beside
+the config file first, then in the directory you run from; the config's
+directory is also importable, so a `target.entrypoint` module that sits next to
+it is found. `examples/train.example.yaml` in the repository runs offline as it
+stands. An unknown key anywhere in the config is an error (a typo such as
+`max_eval:` no longer falls back to the default silently).
 
 Or from Python: `load_training_config(path)` → `run_training(config)`. Unknown
 metric/provider/optimizer names raise `TrainingConfigError`; hyperparameter
@@ -300,7 +364,50 @@ toy dataset expect `improved: false`.
 Values that cannot round-trip (live tool lists, callables, SDK objects) are **not
 written**: a stand-in string would break the agent when re-applied. They are named
 under `_provenance.unexportable` (JSON) or a comment header (YAML) and on the
-console. `adapt-agent train --save-config` does the same.
+console. `adapt-agent train --save-config` does the same. The JSON form also
+records under `_provenance` whether the result was significant, its p-value,
+interval and row count, and the library version, so a reviewer can see what the
+file's values were based on.
+
+**The CLI does not keep the winner unless you ask.** The tuned agent lives in
+the process that ran the search; without `--save-config` the run prints
+`NOT SAVED` and the configuration is gone when it exits. The path is checked
+before the run starts (extension, parent directory), so a typo costs nothing.
+
+| Flag (`optimize` and `train`) | Effect |
+| --- | --- |
+| `--save-config FILE` | write the winning configuration (`.json`, `.yaml`, `.yml`) |
+| `--output FILE` | write the full result as JSON: scores, verdict, trials, recommendations, gates |
+| `--fail-if-not-improved` | exit `7` unless `improved` is true (a significant gain, not rejected on held-out rows) |
+| `--fail-if-not-verified` | stricter: exit `7` unless `verified` is true (confirmed on held-out rows) |
+| `--max-agent-calls N` / `--max-seconds S` / `--max-tokens N` | stop the search by what it has spent; the verdict still runs on the best found and the summary prints `stopped by` |
+| `--timeout S` | give up on one agent call after `S` seconds (the row is an error) |
+| `--checkpoint PATH` | JSON Lines log of every measurement; re-running the same command resumes. A file from a different run is refused (`CheckpointMismatchError`, exit 1) |
+| `--checkpoint-tag LABEL` | label the checkpoint must carry (e.g. the agent's version); a file under another label is refused |
+| `--verify cv` / `--cv-folds K` | confirm by K-fold cross-validation (default 5) when the set is too small for a hold-out; costs K + 1 searches; reported as `significance_basis: held_out_cv` |
+| `--constraint "MEASURE<=LIMIT"` | guardrail a candidate must keep (repeatable): `latency`, `latency_p95`, `cost`, `tokens`, `judge_cost`, `judge_tokens`, `total_cost`, `total_tokens`, a metric or usage key; relative to the baseline unless `:absolute` is appended |
+| `adapt calibrate labels.jsonl --judge P --min-kappa 0.6` | check a judge against human labels before trusting it; exit 3 below the bar |
+
+The same limits can be set in a training config under `optimizer:` as
+`max_agent_calls`, `max_seconds`, `max_tokens`, `timeout`, `checkpoint_path`,
+`checkpoint_tag`, `verify`, `cv_folds` and `constraints`
+(`constraints: {latency_p95: "<= 1.2"}`); a flag overrides the config's value.
+A hung agent (`HungAgentError`) exits 4; `restore_failed: true` in the result
+means the agent could not be put back and must be rebuilt.
+
+The summary prints, under `significant:`, `verified` (yes only for a held-out
+gain), `headline` (the gain to quote), `inconclusive` (a held-out gain that could
+not be confirmed), `detectable` (the smallest gain the check could have confirmed,
+with the adjusted figure for the best of N candidates beside it when they differ)
+and `stopped by` (a run limit); `spent` lists calls, tokens and cost for the
+agent, the judge and the proposers. On `Ctrl-C` or an error mid-run the agent is
+restored, the best configuration found so far is printed as *not verified, not
+applied*, `--save-config` is not written, and `--output` gets the partial result.
+
+Exit codes: `0` ran, `1` could not run (bad target, dataset or judge, nothing
+tunable) or failed mid-run, `2` usage, `4` every agent call failed on the
+baseline (nothing was measured), `7` a `--fail-if-not-*` gate not met, `130`
+interrupted.
 
 ## Practical notes
 
@@ -316,7 +423,8 @@ console. `adapt-agent train --save-config` does the same.
 - **Default model IDs live in `adapt_agent.optimization.providers`**
   (`ANTHROPIC_DEFAULT_MODEL = "claude-opus-5-5"`, `OPENAI_DEFAULT_MODEL`,
   `GEMINI_DEFAULT_MODEL`, `DEFAULT_MODELS`). Pass `model=` to pin one; the default
-  can move with a library upgrade.
+  can move with a library upgrade. Providers absent from `DEFAULT_MODELS` (Azure,
+  Groq, Together, OpenRouter, Ollama, Hugging Face) require `model=`.
 - **Provider and judge errors are not scores.** A truncated, refused or empty judge
   response, an out-of-range or NaN score, and a configuration error surface as
   errors rather than a plausible number; SDK clients are built with
@@ -365,5 +473,12 @@ form `OptimizableAgent.apply` expects:
 ```python
 from adapt_agent.optimization import load_tuned_config
 
-target.apply(load_tuned_config("specialists/.config/tuned.yaml"))
+config = load_tuned_config("specialists/.config/tuned.yaml", agent=target)  # warns on drift
+target.apply(config)     # strict: a renamed or read-only knob raises ConfigApplyError
 ```
+
+`apply()` is strict: a key that names no parameter, a read-only parameter, or a
+value outside `bounds` raises `ConfigApplyError` before anything is written, and a
+write that fails part-way is rolled back. `apply(config, strict=False)` skips such
+keys. `agent=` compares the file's baseline fingerprints with the live agent and
+warns when its other settings have moved on.

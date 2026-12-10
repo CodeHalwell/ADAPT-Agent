@@ -47,6 +47,13 @@ Every crew, agent and flow that runs inside the block is covered -- delegation
 targets and the second agent of a crew included, which attaching a hook per agent
 would silently skip. Prefer the `with` form: it uses CrewAI's execution-scoped
 registry (worker threads and `asyncio.to_thread` inherit it) and removes itself.
+One hooks object may be shared: overlapping `with hooks:` blocks in different
+threads or tasks each keep their own scope, and nest. Enter and exit a block in
+the same thread or task. A block exited somewhere else (an `ExitStack` or a
+fixture torn down in another task) is closed as well as it can be: the exit
+does not raise over whatever error the block is leaving with, but CrewAI's own
+scope cannot be reset from another context, so the hooks stay registered where
+they were entered until that context ends, and a `RuntimeWarning` says so.
 `hooks.install()` / `hooks.uninstall()` register process-wide instead -- which
 governs every crew in the process, including unrelated ones; `install_hooks(...)`
 is the one-liner. `agents=["Researcher"]` limits governance to named roles.

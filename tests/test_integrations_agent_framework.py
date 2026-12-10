@@ -278,7 +278,10 @@ def test_the_agent_layer_policy_sees_the_session_state():
 
     def run(score):
         context = SimpleNamespace(
-            messages=[], result=None, session=SimpleNamespace(state={"trust_score": score})
+            messages=[],
+            result=None,
+            client_kwargs={},
+            session=SimpleNamespace(state={"trust_score": score}),
         )
 
         async def call_next():

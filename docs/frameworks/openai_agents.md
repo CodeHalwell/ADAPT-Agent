@@ -157,9 +157,78 @@ result = await Runner.run(triage, text, hooks=governance_run_hooks(firewall=fire
 `target`. `target` may be an `Agent`, an `MCPServer`, a single tool or a list.
 From an agent it follows **handoffs** (a bare `Agent` or a `handoff(...)`
 object), **agents-as-tools** (`Agent.as_tool`) and **`mcp_servers`**, visiting
-each object once (shared tools and cyclic handoff graphs are fine). Calling it
-again *replaces* the earlier ADAPT-Agent callbacks; your own guardrails stay
-first in the list.
+each object once (cyclic handoff graphs are fine). Calling it again with the
+same controls *replaces* the earlier ADAPT-Agent callbacks; your own guardrails
+stay first in the list. **A tool shared by agents governed under different
+controls is judged by every one of them** -- the stricter verdict wins, and a
+later `govern_tools` call never weakens an earlier one. Tools that carry a
+single wrapper rather than a guardrail list (shell, apply-patch, custom and
+hosted-MCP tools) can only hold one set of controls: governing one again under
+different controls replaces the first and raises a `RuntimeWarning`; give each
+agent its own instance of such a tool. An agent-as-tool or `Handoff` whose target cannot be reached
+(the links are SDK-private attributes) raises `RuntimeError` instead of being
+skipped silently.
+
+**Handoffs under a tool policy.** To the model a handoff is a tool named
+`transfer_to_<agent>` (or your `tool_name_override`), so the `ToolPolicy` judges
+it by that name -- an allow-list that leaves it out withdraws it:
+
+```python
+policy = ToolPolicy(allow=["lookup_order", "transfer_to_billing"])
+govern_tools(triage, tool_policy=policy)     # `transfer_to_support` is now hidden
+```
+
+When the gate carries a tool policy or policy enforcer, the agent is given a
+**new** `handoffs` list holding a governed *copy* of each entry (a bare agent
+becomes the equivalent `handoff(agent)` object first), so there is a seam to
+govern. The list and the `Handoff` objects you passed in are left untouched:
+an `Agent.clone()` that shares them, or a second agent given the same
+`Handoff`, keeps its own behaviour until it is governed itself. A handoff the policy does not allow is not offered to the
+model (`is_enabled`); one taken regardless raises `SecurityBlockedError`. There
+is no approval flow for a handoff, so `require_approval` on one is a block.
+`governance_run_hooks()` applies its own policy in `on_handoff` unless the
+handoff was governed under those same controls -- the backstop for an agent
+`govern_tools` never visited, for a handoff added to `agent.handoffs` after
+`govern_tools` ran on an agent whose `hooks` were since replaced, and for one
+governed by a different gate. Code that reads `agent.handoffs` afterwards sees
+`Handoff` objects, not `Agent`s.
+
+**Tools and handoffs added after `govern_tools`.** `agent.tools` and
+`agent.handoffs` are plain lists; an application may append to them, or assign
+new ones, at any time, and the SDK reads them afresh on every turn.
+`govern_tools` therefore also sets `agent.hooks` on every agent it reaches (an
+`AgentHooks` you had set is kept and called after it), and those hooks look at
+the agent again as it runs:
+
+| When the addition is noticed | What happens to it |
+| --- | --- |
+| `on_start` — before the agent's first model call of a run (and when a handoff makes it the running agent) | Governed exactly as `govern_tools` would have: tool guardrails and `needs_approval`, MCP server guardrails, a governed copy of each new handoff, and the agent behind a new handoff (its tools, its handoffs, its own hooks). Nothing ungoverned is offered to the model. |
+| `on_llm_start` — before every later model call | A new **tool** is governed in place before the model can call it. A new **handoff** is replaced by a governed copy for the following turns; for the turn in progress the SDK had already offered the original, so if the model takes it on that turn the gate judges it in `on_llm_end` and a block raises `SecurityBlockedError`. |
+| `on_tool_start` / `on_tool_end` | A function tool that reaches execution without this gate's guardrail — in practice a tool of an **MCP server added mid-run**, listed before the server was governed — is judged here. A hook cannot substitute a result, so a block (or an ask nobody approved) aborts the run; the SDK wraps it in `agents.UserError` (`find_security_block`). |
+
+On the oldest supported SDK (0.22.x) an MCP server added between `govern_tools`
+and the run is handled by that last row too: a denied call aborts the run
+instead of returning a refusal to the model. The server is not called either
+way.
+
+The rule against editing what you passed in still holds: a late handoff is
+governed as a copy in a new `handoffs` list, and the list or `Handoff` object
+you assigned is left as it was. A tool with no client-side seam that is added
+late is reported once, with the same `RuntimeWarning` as at `govern_tools` time.
+An agent made with `agent.clone(...)` *after* `govern_tools` carries the same
+hooks and resolves its own additions. Three things undo this: assigning
+`agent.hooks` afterwards (wrap yours with `govern_tools` again, or set it
+before), `clone(hooks=...)`, and an agent `govern_tools` never reached at all —
+for those, `governance_run_hooks()` remains the backstop.
+
+**Tool requests the run did not produce.** The run hooks do not re-screen a
+`function_call` item the model produced in this run (it was judged when
+produced and before the tool ran). One that arrives any other way -- in the
+caller's input list, or replayed from a `Session` -- is screened as input, so
+a forged call cannot ride in unread. A consequence: a call that was refused
+and then stored in a session is screened again on the next run and, if its
+arguments are what tripped the firewall, blocks that run. Clear or redact such
+items from the session, or use `governance_model_input_filter(on_violation="redact")`.
 
 Before the tool runs, `gate.check_tool_call(name, arguments)` applies the
 `ToolPolicy` (deny / allow-list / approval globs), screens every string in the
@@ -350,7 +419,11 @@ not provided yet.
   to the next model call) and abort the run on a block rather than replacing the
   result.
 - Without `govern_stream`, a streamed run is fail-open: guardrails and hooks fire
-  only after the text has been delivered.
+  only after the text has been delivered. With it, every event is held until its
+  response is screened except the types known to carry no model text (lifecycle
+  events, tool-call argument deltas), so an event type added by a later SDK is
+  held rather than leaked.
+- Binary content (images, audio, a computer-use screenshot) is not inspected.
 - SDK tracing spans are not mirrored into `AgentObserver`.
 
 ---

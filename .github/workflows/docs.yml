@@ -1,0 +1,109 @@
+name: Docs
+
+# Builds the documentation site and, for a release, publishes it to GitHub
+# Pages.
+#
+#   - Pull requests that touch the docs: build with `--strict` and attach the
+#     built site to the run, so a reviewer can open what will be published.
+#     (ci.yml builds the docs on every change as well; that job is the gate.
+#     This one exists for the preview and never deploys.)
+#   - A release: release.yml calls this workflow once the package is on PyPI,
+#     so the published manual always describes a version people can install.
+#   - `workflow_dispatch`: publish the current branch by hand, for a docs-only
+#     fix between releases.
+#
+# Publishing needs GitHub Pages to be enabled for the repository with
+# "GitHub Actions" as its source -- a one-time setting described in
+# docs/releasing.md. Until it is, the deploy is SKIPPED with a notice rather
+# than failed: a release must not go red because an optional site is off.
+
+on:
+  pull_request:
+    paths:
+      - "docs/**"
+      - "mkdocs.yml"
+      - "README.md"
+      - ".github/workflows/docs.yml"
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deployment at a time, and never cancel one that has started: a half
+# published site is worse than a slightly late one.
+concurrency:
+  group: docs-${{ github.event_name == 'pull_request' && github.event.pull_request.number || 'deploy' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build the site
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: read # ask whether Pages is enabled; nothing is written here
+    outputs:
+      pages: ${{ steps.pages.outputs.enabled }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install docs dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[docs]"
+      - name: Build (strict)
+        run: mkdocs build --strict --site-dir site
+
+      # Pull requests: the site as a downloadable artifact. Nothing is deployed.
+      - name: Attach the built site for review
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs-site-preview
+          path: site/
+          retention-days: 7
+
+      # Deploying to a repository where Pages is off fails with an error that
+      # says little. Ask first, and skip cleanly when it is not set up.
+      - name: Is GitHub Pages enabled with the Actions source?
+        id: pages
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          build_type="$(gh api "repos/${GITHUB_REPOSITORY}/pages" --jq '.build_type' 2>/dev/null || true)"
+          if [ "${build_type}" = "workflow" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Docs not published::GitHub Pages is not enabled with the 'GitHub Actions' source (found: '${build_type:-none}'). The site built cleanly; see docs/releasing.md to turn publishing on."
+          fi
+
+      - name: Upload the Pages artifact
+        if: steps.pages.outputs.enabled == 'true'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site/
+
+  deploy:
+    name: Publish to GitHub Pages
+    needs: build
+    if: github.event_name != 'pull_request' && needs.build.outputs.pages == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write # publish the site
+      id-token: write # prove to Pages that this run is the one deploying
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

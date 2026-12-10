@@ -492,24 +492,24 @@ def test_openai_defaults():
 
 
 def test_groq_config():
-    p = GroqProvider(client=FakeOpenAIClient())
+    p = GroqProvider("llama-x", client=FakeOpenAIClient())
     assert p.api_key_env == "GROQ_API_KEY"
     assert p.default_base_url == "https://api.groq.com/openai/v1"
     assert p._base_url == "https://api.groq.com/openai/v1"
-    assert p.model == "llama-3.3-70b-versatile"
+    assert p.model == "llama-x"
     assert p.complete("x") == "gpt-says-hi"
 
 
 def test_together_config():
-    p = TogetherProvider(client=FakeOpenAIClient())
+    p = TogetherProvider("llama-x", client=FakeOpenAIClient())
     assert p.api_key_env == "TOGETHER_API_KEY"
     assert p.default_base_url == "https://api.together.xyz/v1"
     assert p._base_url == "https://api.together.xyz/v1"
-    assert p.model == "meta-llama/Llama-3.3-70B-Instruct-Turbo"
+    assert p.model == "llama-x"
 
 
 def test_openrouter_config():
-    p = OpenRouterProvider(client=FakeOpenAIClient())
+    p = OpenRouterProvider("openai/gpt-4o-mini", client=FakeOpenAIClient())
     assert p.api_key_env == "OPENROUTER_API_KEY"
     assert p.default_base_url == "https://openrouter.ai/api/v1"
     assert p._base_url == "https://openrouter.ai/api/v1"
@@ -517,7 +517,7 @@ def test_openrouter_config():
 
 
 def test_ollama_config_and_placeholder_key():
-    p = OllamaProvider(client=FakeOpenAIClient())
+    p = OllamaProvider("llama3.1", client=FakeOpenAIClient())
     assert p.api_key_env == "OLLAMA_API_KEY"
     assert p.default_base_url == "http://localhost:11434/v1"
     assert p._base_url == "http://localhost:11434/v1"
@@ -527,12 +527,13 @@ def test_ollama_config_and_placeholder_key():
 
 
 def test_ollama_explicit_api_key():
-    p = OllamaProvider(client=FakeOpenAIClient(), api_key="real-key")
+    p = OllamaProvider("llama3.1", client=FakeOpenAIClient(), api_key="real-key")
     assert p._api_key == "real-key"
 
 
 def test_azure_openai_config():
     p = AzureOpenAIProvider(
+        "my-deployment",
         client=FakeOpenAIClient("azure-hi"),
         azure_endpoint="https://x.openai.azure.com",
         api_version="2024-99-99",
@@ -570,8 +571,13 @@ def test_gemini_provider_with_injected_client():
     client = FakeGeminiClient("hello gemini")
     p = GeminiProvider(client=client)
     assert p.complete("prompt") == "hello gemini"
-    assert client.models.last["model"] == "gemini-3.5-flash"
+    assert client.models.last["model"] == "gemini-3.8-flash"
     assert client.models.last["contents"] == "prompt"
+    # Gemini's own default temperature is used unless one is asked for:
+    # Google advises against lowering it on current models.
+    assert "temperature" not in client.models.last["config"]
+    pinned = GeminiProvider(client=client, temperature=0.0)
+    pinned.complete("prompt")
     assert client.models.last["config"]["temperature"] == 0.0
 
 
@@ -626,9 +632,12 @@ def test_mistral_provider_with_system():
     assert client.chat.last["messages"][0] == {"role": "system", "content": "sys"}
 
 
-def test_mistral_none_content_returns_empty():
-    client = FakeMistralClient(None)
-    assert MistralProvider(client=client).complete("p") == ""
+def test_mistral_none_content_is_an_empty_response_error():
+    # A blank completion used to come back as "" and be graded as an answer.
+    from adapt_agent.optimization.providers import EmptyResponseError
+
+    with pytest.raises(EmptyResponseError):
+        MistralProvider(client=FakeMistralClient(None)).complete("p")
 
 
 # Cohere ----------------------------------------------------------------------
@@ -658,7 +667,7 @@ def test_cohere_provider_with_injected_client_string_content():
     client = FakeCohereClient("hello cohere")
     p = CohereProvider(client=client)
     assert p.complete("prompt") == "hello cohere"
-    assert client.last["model"] == "command-r-plus"
+    assert client.last["model"] == "command-a-03-2025"
 
 
 def test_cohere_provider_list_content_blocks():
@@ -695,7 +704,7 @@ def test_bedrock_provider_with_injected_client():
     client = FakeBedrockClient("hello bedrock")
     p = BedrockProvider(client=client)
     assert p.complete("prompt") == "hello bedrock"
-    assert client.last["modelId"] == "anthropic.claude-3-5-sonnet-20241022-v2:0"
+    assert client.last["modelId"] == "global.anthropic.claude-opus-5-5"
     assert client.last["messages"][0]["content"][0]["text"] == "prompt"
     assert "system" not in client.last
 
@@ -731,22 +740,24 @@ class FakeHFClient:
 
 def test_huggingface_provider_with_injected_client():
     client = FakeHFClient("hello hf")
-    p = HuggingFaceProvider(client=client)
+    p = HuggingFaceProvider("org/some-model", client=client)
     assert p.complete("prompt") == "hello hf"
-    assert client.last["model"] == "meta-llama/Llama-3.3-70B-Instruct"
+    assert client.last["model"] == "org/some-model"
     assert client.last["messages"][-1] == {"role": "user", "content": "prompt"}
 
 
 def test_huggingface_provider_with_system():
     client = FakeHFClient("x")
-    p = HuggingFaceProvider(client=client, system="sys")
+    p = HuggingFaceProvider("org/some-model", client=client, system="sys")
     p.complete("prompt")
     assert client.last["messages"][0] == {"role": "system", "content": "sys"}
 
 
-def test_huggingface_none_content_returns_empty():
-    client = FakeHFClient(None)
-    assert HuggingFaceProvider(client=client).complete("p") == ""
+def test_huggingface_none_content_is_an_empty_response_error():
+    from adapt_agent.optimization.providers import EmptyResponseError
+
+    with pytest.raises(EmptyResponseError):
+        HuggingFaceProvider("org/some-model", client=FakeHFClient(None)).complete("p")
 
 
 # -- Every vendor provider is registered and constructs offline ----------------
@@ -833,6 +844,10 @@ def test_get_provider_constructs_all_vendor_classes():
     for name in available_providers():
         if name == "callable":
             p = get_provider(name, fn=lambda prompt: "x")
+        elif name in P.MODEL_REQUIRED_PROVIDERS:
+            with pytest.raises(ValueError, match="has no default model"):
+                get_provider(name)
+            p = get_provider(name, model="some-model")
         else:
             p = get_provider(name)
         assert isinstance(p, ModelProvider)
@@ -1016,7 +1031,7 @@ def test_openai_prefers_max_completion_tokens_and_gateways_keep_max_tokens():
     assert "max_completion_tokens" in client.chat.completions.last_kwargs
     assert "max_tokens" not in client.chat.completions.last_kwargs
     client = FakeOpenAIClient()
-    GroqProvider(client=client).complete("q")
+    GroqProvider("llama-x", client=client).complete("q")
     assert "max_tokens" in client.chat.completions.last_kwargs
 
 
@@ -1024,7 +1039,7 @@ def test_openai_prefers_max_completion_tokens_and_gateways_keep_max_tokens():
 def test_openai_token_param_rejection_is_recovered_and_remembered(rejected):
     client = _rejecting_openai(rejected)
     cls = OpenAIProvider if rejected == "max_completion_tokens" else GroqProvider
-    p = cls(client=client)
+    p = cls("some-model", client=client)
     assert p.complete("a") == "hello"
     assert p.complete("b") == "hello"
     calls = client.chat.completions.calls
@@ -1056,10 +1071,10 @@ def test_openai_length_and_refusal_are_typed_failures():
 
 def test_azure_has_no_stale_default_api_version(monkeypatch):
     monkeypatch.delenv("OPENAI_API_VERSION", raising=False)
-    p = AzureOpenAIProvider(client=FakeOpenAIClient(), azure_endpoint="https://x")
+    p = AzureOpenAIProvider("dep", client=FakeOpenAIClient(), azure_endpoint="https://x")
     assert p._api_version is None
     monkeypatch.setenv("OPENAI_API_VERSION", "from-env")
-    assert AzureOpenAIProvider(client=FakeOpenAIClient())._api_version == "from-env"
+    assert AzureOpenAIProvider("dep", client=FakeOpenAIClient())._api_version == "from-env"
 
 
 def test_callable_provider_typeerror_inside_fn_propagates_and_runs_once():
@@ -1079,5 +1094,8 @@ def test_judges_take_their_defaults_from_the_provider_table():
 
     for judge_cls in set(JUDGE_REGISTRY.values()):
         name = judge_cls.provider_cls.name
+        if name in P.MODEL_REQUIRED_PROVIDERS:
+            assert judge_cls.default_model is None and name not in P.DEFAULT_MODELS, name
+            continue
         assert judge_cls.default_model == P.DEFAULT_MODELS[name], name
         assert judge_cls.provider_cls().model == P.DEFAULT_MODELS[name], name

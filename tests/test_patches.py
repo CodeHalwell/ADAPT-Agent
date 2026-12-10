@@ -1,6 +1,8 @@
 """Tests for the PatchManager."""
 
-from adapt_agent.patches import PatchManager
+import pytest
+
+from adapt_agent.patches import PatchManager, _parse_requirement, _release, _satisfies
 
 
 def test_register_and_apply_patch_calls_func_and_sets_applied():
@@ -114,3 +116,84 @@ def test_list_patches_metadata_applied_flag_and_framework_filter():
     assert autogen_patches[0]["patch_id"] == "p2"
 
     assert manager.list_patches(framework="nonexistent") == []
+
+
+# --- PEP 440 ordering -------------------------------------------------------
+#
+# The version a patch is checked against is whatever the installed framework
+# reports, and frameworks ship pre-releases, post-releases and (rarely) epochs.
+
+
+def _applies(requirement: str, version: str) -> bool:
+    manager = PatchManager()
+    manager.register_patch("p", "fw", "d", lambda target: None, version_requirement=requirement)
+    return manager.apply_patch("p", object(), version=version)
+
+
+@pytest.mark.parametrize(
+    ("requirement", "version", "expected"),
+    [
+        # A release candidate is before the release it is a candidate for.
+        (">=2.0", "2.0.0rc1", False),
+        (">=2.0", "2.0.0", True),
+        ("<2", "2.0rc1", False),
+        ("<2", "1.9rc1", True),
+        (">=1.0", "2.0a1", True),
+        ("==2.0", "2.0b2", False),
+        ("==2.0.*", "2.0b2", True),
+        (">=2.0", "2.0.dev3", False),
+        # A post-release is after it, and is not the same version.
+        ("==1.4", "1.4.post1", False),
+        ("<=1.4", "1.4.post1", False),
+        (">=1.4", "1.4.post1", True),
+        (">1.4", "1.4.post1", False),
+        (">1.4", "1.4.1", True),
+        ("==1.4", "1.4-1", False),
+        # An epoch outranks every version without one.
+        ("<2", "1!0.5", False),
+        (">=2", "1!0.5", True),
+        ("==0.5", "1!0.5", False),
+        ("~=0.5", "1!0.5", False),
+        # Spellings PEP 440 normalises.
+        (">=2.0", "v2.0", True),
+        (">=2.0", "2.0.0+cu121", True),
+        ("==2.0", "2.0.0+local.1", True),
+        (">=2.0", "2.0.0.RC1", False),
+        (">=2.0", "2.0-preview2", False),
+        ("~=1.4", "1.9", True),
+        ("~=1.4", "2.0", False),
+        ("~=1.4.2", "1.4.9", True),
+        ("~=1.4.2", "1.5.0", False),
+    ],
+)
+def test_versions_are_ordered_as_pep_440_orders_them(requirement, version, expected):
+    assert _applies(requirement, version) is expected
+
+
+@pytest.mark.parametrize("version", ["", "latest", "1.x", "1..2", "1.0+", "abc1.0"])
+def test_a_version_that_is_not_pep_440_does_not_satisfy_a_requirement(version, caplog):
+    assert _release(version) is None
+    with caplog.at_level("WARNING"):
+        assert _applies(">=0", version) is False
+    assert "not a PEP 440 version" in caplog.text
+
+
+def test_the_ordering_agrees_with_packaging_where_it_is_installed():
+    packaging_version = pytest.importorskip("packaging.version")
+    specifiers = pytest.importorskip("packaging.specifiers")
+    versions = [
+        "1.3", "1.4", "1.4.0", "1.4rc1", "1.4a2", "1.4.dev1", "1.4.post1", "1.4.post1.dev2",
+        "1.4.1", "1.5b1", "2.0", "2.0rc1", "2", "0.9", "1!0.5", "1!2.0", "1.4+local", "2.0.0.post3",
+    ]  # fmt: skip
+    requirements = [
+        ">=1.4", ">1.4", "<=1.4", "<1.4", "==1.4", "!=1.4", "~=1.4", "==1.4.*", "!=1.4.*",
+        ">=1.4,<2", "<2", ">=2.0", "==2", "~=1.4.0", ">1.4.0", "<2.0.0",
+    ]  # fmt: skip
+    for requirement in requirements:
+        spec = specifiers.SpecifierSet(requirement)
+        clauses = _parse_requirement(requirement)
+        for version in versions:
+            parsed = _release(version)
+            assert parsed is not None, version
+            expected = spec.contains(packaging_version.Version(version), prereleases=True)
+            assert _satisfies(parsed, clauses) is expected, (requirement, version)

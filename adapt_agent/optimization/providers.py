@@ -22,8 +22,9 @@ a grade.
 
 Token usage is recorded without changing the ``-> str`` contract:
 :attr:`ModelProvider.last_usage` holds the latest call's counts and
-:attr:`ModelProvider.usage` accumulates them, for every provider whose SDK
-response shape is verified (Anthropic, OpenAI and OpenAI-compatible, Gemini).
+:attr:`ModelProvider.usage` accumulates them, for every provider that reports
+it (Anthropic, OpenAI and OpenAI-compatible, Gemini, Bedrock, Mistral, Cohere,
+Hugging Face).
 
 Examples::
 
@@ -45,15 +46,21 @@ Examples::
 from __future__ import annotations
 
 import asyncio
+import functools
+import importlib
 import inspect
 import logging
+import math
 import os
 import re
 import threading
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+
+from adapt_agent.optimization.pricing import usage_cost
 
 logger = logging.getLogger(__name__)
 
@@ -74,44 +81,69 @@ logger = logging.getLogger(__name__)
 
 #: Anthropic: Claude Opus 5.5, the current Opus.
 ANTHROPIC_DEFAULT_MODEL = "claude-opus-5-5"
-#: OpenAI: the OpenAI Agents SDK's own default model (openai-agents 0.26).
+#: OpenAI: the OpenAI Agents SDK's own default model; listed in the openai
+#: SDK's ``ChatModel`` type (openai 3.66).
 OPENAI_DEFAULT_MODEL = "gpt-5.6-luna"
-#: Azure OpenAI takes a *deployment* name the operator chose. Unverified.
-AZURE_OPENAI_DEFAULT_DEPLOYMENT = "gpt-4o-mini"
-#: Google: Google ADK's ``LlmAgent.DEFAULT_MODEL`` (google-adk 2.15).
-GEMINI_DEFAULT_MODEL = "gemini-3.5-flash"
-#: Unverified (SDK not installed where this table was refreshed).
+#: Azure OpenAI takes a *deployment* name the operator chose, so there is no
+#: default: pass ``model=`` or set ``AZURE_OPENAI_DEPLOYMENT``.
+AZURE_OPENAI_DEFAULT_DEPLOYMENT: str | None = None
+#: Google: the current Flash model. ``gemini-3.5-flash`` (the previous default
+#: here) is deprecated and silently re-routed to another model by the API, so
+#: a run "on 3.5" was no longer a run on 3.5.
+GEMINI_DEFAULT_MODEL = "gemini-3.8-flash"
+#: Mistral: the rolling alias the mistralai SDK's own examples use (3.11).
 MISTRAL_DEFAULT_MODEL = "mistral-large-latest"
-#: Unverified (SDK not installed where this table was refreshed).
-COHERE_DEFAULT_MODEL = "command-r-plus"
-#: Unverified (gateway catalogue, no SDK-shipped evidence).
-GROQ_DEFAULT_MODEL = "llama-3.3-70b-versatile"
-#: Unverified (gateway catalogue, no SDK-shipped evidence).
-TOGETHER_DEFAULT_MODEL = "meta-llama/Llama-3.3-70B-Instruct-Turbo"
-#: Unverified (gateway catalogue, no SDK-shipped evidence).
-OPENROUTER_DEFAULT_MODEL = "openai/gpt-4o-mini"
-#: Unverified (whatever the local Ollama server has pulled).
-OLLAMA_DEFAULT_MODEL = "llama3.1"
-#: Unverified (boto3 not installed where this table was refreshed).
-BEDROCK_DEFAULT_MODEL = "anthropic.claude-3-5-sonnet-20241022-v2:0"
-#: Unverified (Hub model id, no SDK-shipped evidence).
-HUGGINGFACE_DEFAULT_MODEL = "meta-llama/Llama-3.3-70B-Instruct"
+#: Cohere: Command A, the model the cohere SDK's own v2 chat reference uses.
+COHERE_DEFAULT_MODEL = "command-a-03-2025"
+#: No default. Groq's catalogue turns over quickly and the id that used to be
+#: the default here (``llama-3.3-70b-versatile``) has been reported retired;
+#: a guessed id fails every call with a 404. Pass ``model=``.
+GROQ_DEFAULT_MODEL: str | None = None
+#: No default. Together retired the previous default
+#: (``meta-llama/Llama-3.3-70B-Instruct-Turbo``) from serverless. Pass ``model=``.
+TOGETHER_DEFAULT_MODEL: str | None = None
+#: No default: OpenRouter is a gateway to other vendors' models, so there is
+#: no model that is "OpenRouter's". Pass ``model=`` (``vendor/model``).
+OPENROUTER_DEFAULT_MODEL: str | None = None
+#: No default: an Ollama server serves whatever was pulled onto it. Pass ``model=``.
+OLLAMA_DEFAULT_MODEL: str | None = None
+#: Bedrock (``bedrock-runtime`` Converse): Claude Opus 5.5 through the global
+#: cross-region inference profile, as listed in Anthropic's Bedrock model
+#: table. Current models are not invocable by bare model id (on-demand
+#: throughput is refused), so the id carries a profile prefix; use
+#: ``us.``/``eu.``/... instead of ``global.`` to pin a geography.
+BEDROCK_DEFAULT_MODEL = "global.anthropic.claude-opus-5-5"
+#: No default: which Hub models are served depends on the inference provider
+#: behind the account, so no single id is safe to assume. Pass ``model=``.
+HUGGINGFACE_DEFAULT_MODEL: str | None = None
 
-#: Every default above, keyed by provider name.
+#: The default model of every provider that has one, keyed by provider name.
 DEFAULT_MODELS: dict[str, str] = {
     "anthropic": ANTHROPIC_DEFAULT_MODEL,
     "openai": OPENAI_DEFAULT_MODEL,
-    "azure_openai": AZURE_OPENAI_DEFAULT_DEPLOYMENT,
     "gemini": GEMINI_DEFAULT_MODEL,
     "mistral": MISTRAL_DEFAULT_MODEL,
     "cohere": COHERE_DEFAULT_MODEL,
-    "groq": GROQ_DEFAULT_MODEL,
-    "together": TOGETHER_DEFAULT_MODEL,
-    "openrouter": OPENROUTER_DEFAULT_MODEL,
-    "ollama": OLLAMA_DEFAULT_MODEL,
     "bedrock": BEDROCK_DEFAULT_MODEL,
-    "huggingface": HUGGINGFACE_DEFAULT_MODEL,
 }
+
+#: Providers with no default model: constructing one without ``model=`` raises
+#: ``ValueError`` rather than sending a guessed id that fails on every call.
+MODEL_REQUIRED_PROVIDERS: frozenset[str] = frozenset(
+    {"azure_openai", "groq", "together", "openrouter", "ollama", "huggingface"}
+)
+
+
+def _require_model(provider: str, model: str | None, hint: str) -> str:
+    """``model``, or a ``ValueError`` explaining that ``provider`` has no default."""
+    if isinstance(model, str) and model.strip():
+        return model
+    raise ValueError(
+        f"The {provider!r} provider has no default model: {hint} "
+        f"(for example {provider}:<model> on the command line, model=... in code, "
+        f"or judge.model in a training config)."
+    )
+
 
 #: Substrings identifying Anthropic models that reject user-set sampling
 #: parameters (``temperature`` / ``top_p`` / ``top_k``) with a 400 error.
@@ -339,14 +371,169 @@ class TokenUsage:
     input_tokens: int = 0
     output_tokens: int = 0
     calls: int = 0
+    #: What the tokens cost, in USD, when a price is registered for the model
+    #: (:func:`adapt_agent.optimization.pricing.set_model_prices`); ``None``
+    #: otherwise -- an unknown cost is not a cost of zero.
+    cost_usd: float | None = None
 
     @property
     def total_tokens(self) -> int:
         return self.input_tokens + self.output_tokens
 
+    def plus(self, other: TokenUsage) -> TokenUsage:
+        """The sum of two usages; the cost is known only if either part's is."""
+        if self.cost_usd is None and other.cost_usd is None:
+            cost = None
+        else:
+            cost = (self.cost_usd or 0.0) + (other.cost_usd or 0.0)
+        return TokenUsage(
+            self.input_tokens + other.input_tokens,
+            self.output_tokens + other.output_tokens,
+            self.calls + other.calls,
+            cost,
+        )
+
+
+class RateLimiter:
+    """A thread-safe token bucket that keeps calls under a provider's rate limit.
+
+    Retrying a 429 works, but every rejected request is a wasted round trip and
+    a concurrent harness can spend most of its time backing off. This waits
+    *before* sending instead.
+
+    Args:
+        requests_per_minute: Calls allowed per minute. A full minute's
+            allowance may be used in a burst; after that calls are spaced.
+        tokens_per_minute: Tokens (input + output) allowed per minute. Token
+            counts are only known after a call, so they are debited then and
+            the *next* calls wait until the bucket is back above zero.
+
+    One limiter may be shared by several providers that draw on the same
+    account limit: pass it as ``rate_limiter=`` to each.
+    """
+
+    def __init__(
+        self,
+        requests_per_minute: float | None = None,
+        tokens_per_minute: float | None = None,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ):
+        for label, value in (
+            ("requests_per_minute", requests_per_minute),
+            ("tokens_per_minute", tokens_per_minute),
+        ):
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"{label} must be a number, got {value!r}")
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{label} must be greater than 0, got {value!r}")
+        self.requests_per_minute = requests_per_minute
+        self.tokens_per_minute = tokens_per_minute
+        self._clock = clock
+        self._sleep = sleep
+        self._lock = threading.Lock()
+        self._requests = float(requests_per_minute or 0.0)
+        self._tokens = float(tokens_per_minute or 0.0)
+        self._updated = clock()
+        #: Seconds callers have spent waiting, in total.
+        self.waited = 0.0
+
+    def _refill(self) -> None:
+        now = self._clock()
+        elapsed = max(0.0, now - self._updated)
+        self._updated = now
+        if self.requests_per_minute:
+            rate = self.requests_per_minute / 60.0
+            self._requests = min(self.requests_per_minute, self._requests + elapsed * rate)
+        if self.tokens_per_minute:
+            rate = self.tokens_per_minute / 60.0
+            self._tokens = min(self.tokens_per_minute, self._tokens + elapsed * rate)
+
+    def acquire(self) -> float:
+        """Block until one more call is allowed; returns the seconds waited."""
+        waited = 0.0
+        while True:
+            with self._lock:
+                self._refill()
+                wait = 0.0
+                if self.requests_per_minute and self._requests < 1.0:
+                    wait = (1.0 - self._requests) / (self.requests_per_minute / 60.0)
+                if self.tokens_per_minute and self._tokens <= 0.0:
+                    rate = self.tokens_per_minute / 60.0
+                    wait = max(wait, (1.0 - self._tokens) / rate)
+                if wait <= 0.0:
+                    if self.requests_per_minute:
+                        self._requests -= 1.0
+                    self.waited += waited
+                    return waited
+            self._sleep(wait)
+            waited += wait
+
+    def record_tokens(self, tokens: float) -> None:
+        """Debit the tokens a finished call used."""
+        if not self.tokens_per_minute or tokens <= 0:
+            return
+        with self._lock:
+            self._refill()
+            self._tokens -= float(tokens)
+
+
+def _rate_limited(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap a provider's ``complete`` / ``complete_json`` with its rate limiter."""
+
+    @functools.wraps(fn)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        limiter = getattr(self, "rate_limiter", None)
+        local = getattr(self, "_thread_local", None)
+        if limiter is None or local is None or getattr(local, "in_call", False):
+            return fn(self, *args, **kwargs)
+        limiter.acquire()
+        local.in_call = True  # a subclass calling super().complete() waits once
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            local.in_call = False
+
+    wrapper._adapt_rate_limited = True  # type: ignore[attr-defined]
+    return wrapper
+
 
 def _int(value: Any) -> int:
-    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+    """A token count as a non-negative int; anything unusable counts as 0.
+
+    Floats are accepted because the Cohere SDK types its token counts as
+    ``float`` (``9.0``); refusing them recorded every Cohere call as free.
+    """
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return max(value, 0)
+    if isinstance(value, float) and math.isfinite(value):
+        return max(int(value), 0)
+    return 0
+
+
+def _require_anthropic_credentials(client: Any) -> None:
+    """Refuse an Anthropic client the SDK built with nothing to authenticate with.
+
+    The SDK constructs a client without a key and fails on the first request.
+    Only a client that visibly has *none* of its credential sources is
+    refused, and only for Anthropic's own endpoint: a gateway behind a custom
+    ``base_url`` may not need a key at all.
+    """
+    missing = object()
+    sources = [getattr(client, name, missing) for name in ("api_key", "auth_token", "credentials")]
+    if sources[0] is missing or any(s is not None and s is not missing for s in sources):
+        return
+    if "anthropic.com" not in str(getattr(client, "base_url", "anthropic.com")):
+        return
+    raise ValueError(
+        "The 'anthropic' provider needs credentials: set ANTHROPIC_API_KEY "
+        "(or ANTHROPIC_AUTH_TOKEN), or pass api_key=."
+    )
 
 
 class ModelProvider(ABC):
@@ -358,13 +545,35 @@ class ModelProvider(ABC):
 
     Args:
         model: The model / deployment identifier this provider targets.
-        temperature: Default sampling temperature.
+        temperature: Default sampling temperature; ``None`` sends none and
+            leaves the model's own default in force.
         max_tokens: Default maximum tokens to generate (the class's
             :attr:`default_max_tokens` when omitted).
         system: Optional default system instruction applied to every call.
+        timeout: Per-request timeout in **seconds**, handed to the vendor SDK
+            client this provider builds (and applied to an injected Anthropic
+            or OpenAI client). ``None`` keeps the SDK's own default, which is
+            long -- ten minutes for Anthropic and OpenAI, none at all for
+            ``google-genai`` -- so set one for unattended runs. A timed-out
+            call is a transient error and is retried by the caller's
+            :class:`~adapt_agent.optimization.retry.RetryPolicy`; bound the
+            total with ``RetryPolicy(deadline=...)``.
+        requests_per_minute: Stay under this many calls a minute by waiting
+            before a call rather than being rejected after it (see
+            :class:`RateLimiter`). ``None``: no limit.
+        tokens_per_minute: The same for tokens (input + output).
+        rate_limiter: A :class:`RateLimiter` to use instead -- share one
+            between providers that draw on the same account limit.
     """
 
     name: str = "provider"
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        for method in ("complete", "complete_json"):
+            fn = cls.__dict__.get(method)
+            if callable(fn) and not getattr(fn, "_adapt_rate_limited", False):
+                setattr(cls, method, _rate_limited(fn))
 
     #: Highest sampling temperature this provider's API accepts. Requested
     #: temperatures are clamped into ``[0, max_temperature]`` before the call.
@@ -377,14 +586,37 @@ class ModelProvider(ABC):
         self,
         model: str,
         *,
-        temperature: float = 0.0,
+        temperature: float | None = 0.0,
         max_tokens: int | None = None,
         system: str | None = None,
+        timeout: float | None = None,
+        requests_per_minute: float | None = None,
+        tokens_per_minute: float | None = None,
+        rate_limiter: RateLimiter | None = None,
     ):
+        if rate_limiter is not None and (
+            requests_per_minute is not None or tokens_per_minute is not None
+        ):
+            raise ValueError(
+                "pass either rate_limiter= or requests_per_minute=/tokens_per_minute=, not both"
+            )
+        if rate_limiter is None and (
+            requests_per_minute is not None or tokens_per_minute is not None
+        ):
+            rate_limiter = RateLimiter(requests_per_minute, tokens_per_minute)
+        #: Waits before each call so the provider's rate limit is not hit.
+        self.rate_limiter: RateLimiter | None = rate_limiter
+        if timeout is not None:
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+                raise ValueError(f"timeout must be a positive number of seconds, got {timeout!r}")
         self.model = model
         self.temperature = temperature
         self.max_tokens = self.default_max_tokens if max_tokens is None else max_tokens
         self.system = system
+        self.timeout = None if timeout is None else float(timeout)
+        #: Per-thread usage accumulator, so a caller can attribute tokens to
+        #: its own call under concurrency (``last_usage`` is shared).
+        self._thread_local = threading.local()
         #: Usage of the most recent completed call, or ``None``.
         self.last_usage: TokenUsage | None = None
         #: Running total across every call on this instance.
@@ -425,13 +657,36 @@ class ModelProvider(ABC):
         return type(self).complete_json is not ModelProvider.complete_json
 
     async def acomplete(self, prompt: str, **overrides: Any) -> str:
-        """Async twin of :meth:`complete`, run on a worker thread.
+        """Async twin of :meth:`complete`.
 
-        Keeps an event loop responsive while a provider call is in flight. It
-        reuses the synchronous client, so usage accounting and remembered
-        parameter rejections are shared with :meth:`complete`.
+        The base implementation runs :meth:`complete` on a worker thread: the
+        event loop stays responsive, and usage accounting and remembered
+        parameter rejections are shared with the synchronous path. Providers
+        whose SDK has an async client (Anthropic, OpenAI and the
+        OpenAI-compatible ones) override this to use it, so thousands of
+        concurrent calls do not need thousands of threads.
         """
         return await asyncio.to_thread(self.complete, prompt, **overrides)
+
+    async def _acall_remembering(
+        self, fn: Callable[..., Any], kwargs: dict[str, Any], *, token_keys: tuple[str, ...] = ()
+    ) -> Any:
+        """Async twin of :meth:`_call_remembering` (same recoveries, same memory)."""
+        if self.rate_limiter is not None:
+            await asyncio.to_thread(self.rate_limiter.acquire)
+        for _ in range(len(token_keys) + 2):
+            try:
+                return await fn(**kwargs)
+            except Exception as exc:  # noqa: BLE001 - re-raised unless recoverable
+                rejected = _rejected_param(exc)
+                if self._swap_token_key(kwargs, rejected, token_keys) is not None:
+                    continue
+                stripped = _strip_sampling(kwargs) if _sampling_error(exc) else None
+                if stripped is None:
+                    raise
+                self._sampling_rejected = True
+                kwargs = stripped
+        return await fn(**kwargs)
 
     def __call__(self, prompt: str, **overrides: Any) -> str:
         return self.complete(prompt, **overrides)
@@ -544,13 +799,78 @@ class ModelProvider(ABC):
     def _record_usage(self, input_tokens: Any, output_tokens: Any) -> None:
         """Record one call's token counts in ``last_usage`` and ``usage``."""
         current = TokenUsage(_int(input_tokens), _int(output_tokens), 1)
+        current.cost_usd = usage_cost(self.model, current)
+        mine = getattr(self._thread_local, "usage", None)
+        self._thread_local.usage = current if mine is None else mine.plus(current)
         with self._usage_lock:
             self.last_usage = current
-            self.usage = TokenUsage(
-                self.usage.input_tokens + current.input_tokens,
-                self.usage.output_tokens + current.output_tokens,
-                self.usage.calls + 1,
+            self.usage = self.usage.plus(current)
+        if self.rate_limiter is not None:
+            self.rate_limiter.record_tokens(current.total_tokens)
+
+    def _reset_thread_usage(self) -> None:
+        """Forget the calling thread's accumulated usage (see :meth:`_thread_usage`)."""
+        self._thread_local.usage = None
+
+    def _thread_usage(self) -> TokenUsage | None:
+        """Usage recorded on the calling thread since :meth:`_reset_thread_usage`.
+
+        ``last_usage`` is one slot shared by every thread using this provider,
+        so under a concurrent harness it belongs to whichever call finished
+        last. This is per thread: reset, call, read.
+        """
+        return getattr(self._thread_local, "usage", None)
+
+    def _checked_text(
+        self,
+        text: Any,
+        finish: Any,
+        *,
+        truncated: tuple[str, ...],
+        refused: tuple[str, ...] = (),
+        failed: tuple[str, ...] = (),
+        finished: tuple[str, ...] | None = None,
+    ) -> str:
+        """Return ``text``, or raise the typed error its finish reason calls for.
+
+        Shared by the providers whose response is ``(text, finish reason)``.
+        The comparison is case-insensitive and blank text is always
+        :class:`EmptyResponseError`. A missing reason is treated as finished.
+        An *unrecognised* one is too, unless ``finished`` lists the reasons
+        that mean a normal stop -- then anything else is a
+        :class:`ProviderResponseError`, for vendors that keep adding ways for
+        a generation to end badly.
+        """
+        body: str = text if isinstance(text, str) else ""
+        reason = finish.lower() if isinstance(finish, str) else None
+        if reason is not None and reason in refused:
+            raise self._response_error(
+                RefusedResponseError,
+                f"withheld its output (finish reason {finish})",
+                stop_reason=finish,
+                partial_text=body,
             )
+        if reason is not None and reason in truncated:
+            raise self._response_error(
+                TruncatedResponseError,
+                f"stopped at its token limit (finish reason {finish}, max_tokens="
+                f"{self.max_tokens}) before finishing; raise max_tokens",
+                stop_reason=finish,
+                partial_text=body,
+            )
+        unexpected = finished is not None and reason is not None and reason not in finished
+        if reason is not None and (reason in failed or unexpected):
+            raise self._response_error(
+                ProviderResponseError,
+                f"did not produce a usable completion (finish reason {finish})",
+                stop_reason=finish,
+                partial_text=body,
+            )
+        if not body.strip():
+            raise self._response_error(
+                EmptyResponseError, f"returned no text (finish reason {finish})", stop_reason=finish
+            )
+        return body
 
     def _response_error(
         self,
@@ -596,6 +916,21 @@ def _configure_sdk_retries(client: Any, sdk_max_retries: int | None) -> Any:
     if not callable(with_options):
         return client
     return with_options(max_retries=sdk_max_retries)
+
+
+def _configure_sdk_timeout(client: Any, timeout: float | None) -> Any:
+    """Return an injected ``client`` with its request timeout set to ``timeout``.
+
+    Only for a client that exposes ``with_options`` and a ``timeout`` (the
+    Anthropic and OpenAI clients); anything else is returned untouched, and
+    ``None`` leaves the client as configured.
+    """
+    if timeout is None or not hasattr(client, "timeout"):
+        return client
+    with_options = getattr(client, "with_options", None)
+    if not callable(with_options):
+        return client
+    return with_options(timeout=timeout)
 
 
 class CallableProvider(ModelProvider):
@@ -691,13 +1026,22 @@ class AnthropicProvider(ModelProvider):
         *,
         api_key: str | None = None,
         client: Any = None,
+        async_client: Any = None,
         sdk_max_retries: int | None = 0,
         **kw: Any,
     ):
         super().__init__(model, **kw)
         self._api_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
         self._sdk_max_retries = sdk_max_retries
-        self._client = None if client is None else _configure_sdk_retries(client, sdk_max_retries)
+        self._client_injected = client is not None
+        self._async_client = async_client
+        self._client = (
+            None
+            if client is None
+            else _configure_sdk_timeout(
+                _configure_sdk_retries(client, sdk_max_retries), self.timeout
+            )
+        )
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -710,8 +1054,54 @@ class AnthropicProvider(ModelProvider):
             kwargs: dict[str, Any] = {"api_key": self._api_key}
             if self._sdk_max_retries is not None:
                 kwargs["max_retries"] = self._sdk_max_retries
-            self._client = anthropic.Anthropic(**kwargs)
+            if self.timeout is not None:
+                kwargs["timeout"] = self.timeout
+            client = anthropic.Anthropic(**kwargs)
+            _require_anthropic_credentials(client)
+            self._client = client
         return self._client
+
+    def _get_async_client(self) -> Any:
+        """The SDK's async client, or ``None`` when one cannot be derived.
+
+        Built with the same settings as the sync client. When only a sync
+        ``client`` was injected there is nothing to build an async twin from,
+        so :meth:`acomplete` falls back to a worker thread.
+        """
+        if self._async_client is None and not self._client_injected:
+            import anthropic  # lazy
+
+            kwargs: dict[str, Any] = {"api_key": self._api_key}
+            if self._sdk_max_retries is not None:
+                kwargs["max_retries"] = self._sdk_max_retries
+            if self.timeout is not None:
+                kwargs["timeout"] = self.timeout
+            async_client = anthropic.AsyncAnthropic(**kwargs)
+            _require_anthropic_credentials(async_client)
+            self._async_client = async_client
+        return self._async_client
+
+    async def acomplete(self, prompt: str, **overrides: Any) -> str:
+        client = self._get_async_client()
+        if client is None:
+            return await super().acomplete(prompt, **overrides)
+        acreate = client.messages.create
+        cfg = self._resolved(overrides)
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": cfg["max_tokens"],
+            "messages": [{"role": "user", "content": prompt}],
+            **self._sampling(overrides, acreate),
+        }
+        if cfg["system"]:
+            kwargs["system"] = cfg["system"]
+        try:
+            message = await self._acall_remembering(acreate, kwargs)
+        except ValueError as exc:
+            if "streaming is required" not in str(exc).lower():
+                raise
+            return await super().acomplete(prompt, **overrides)  # the sync path streams
+        return self._finish(message)
 
     def _request(self, prompt: str, overrides: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
         cfg = self._resolved(overrides)
@@ -728,7 +1118,7 @@ class AnthropicProvider(ModelProvider):
 
     def complete(self, prompt: str, **overrides: Any) -> str:
         create, kwargs = self._request(prompt, overrides)
-        return self._finish(self._call_remembering(create, kwargs))
+        return self._finish(self._send(create, kwargs))
 
     def complete_json(self, prompt: str, schema: dict[str, Any], **overrides: Any) -> str:
         create, kwargs = self._request(prompt, overrides)
@@ -737,7 +1127,31 @@ class AnthropicProvider(ModelProvider):
                 "the installed anthropic SDK's messages.create has no output_config"
             )
         kwargs["output_config"] = {"format": {"type": "json_schema", "schema": schema}}
-        return self._finish(self._call_remembering(create, kwargs))
+        return self._finish(self._send(create, kwargs))
+
+    def _send(self, create: Any, kwargs: dict[str, Any]) -> Any:
+        """Call ``messages.create``, streaming when the SDK insists on it.
+
+        The SDK refuses a non-streaming request whose ``max_tokens`` could run
+        past ten minutes (``ValueError: Streaming is required ...``) before
+        anything is sent. A large ``max_tokens`` is a legitimate setting, so
+        the same request goes through ``messages.stream`` and the final
+        message is assembled from it.
+        """
+        try:
+            return self._call_remembering(create, kwargs)
+        except ValueError as exc:
+            if "streaming is required" not in str(exc).lower():
+                raise
+            stream = getattr(self._get_client().messages, "stream", None)
+            if stream is None:
+                raise
+
+            def _streamed(**call_kwargs: Any) -> Any:
+                with stream(**call_kwargs) as events:
+                    return events.get_final_message()
+
+            return self._call_remembering(_streamed, kwargs)
 
     def _finish(self, message: Any) -> str:
         """Check the stop reason, record usage, and return the text."""
@@ -818,6 +1232,7 @@ class OpenAIProvider(ModelProvider):
         api_key: str | None = None,
         base_url: str | None = None,
         client: Any = None,
+        async_client: Any = None,
         sdk_max_retries: int | None = 0,
         **kw: Any,
     ):
@@ -825,16 +1240,37 @@ class OpenAIProvider(ModelProvider):
         self._api_key = api_key or os.environ.get(self.api_key_env)
         self._base_url = base_url or self.default_base_url
         self._sdk_max_retries = sdk_max_retries
-        self._client = None if client is None else _configure_sdk_retries(client, sdk_max_retries)
+        self._client_injected = client is not None
+        self._async_client = async_client
+        self._client = (
+            None
+            if client is None
+            else _configure_sdk_timeout(
+                _configure_sdk_retries(client, sdk_max_retries), self.timeout
+            )
+        )
 
     def _client_kwargs(self) -> dict[str, Any]:
         kwargs: dict[str, Any] = {}
         if self._sdk_max_retries is not None:
             kwargs["max_retries"] = self._sdk_max_retries
+        if self.timeout is not None:
+            kwargs["timeout"] = self.timeout
         return kwargs
+
+    def _require_api_key(self) -> None:
+        if not self._api_key and self.api_key_env != "OPENAI_API_KEY":
+            # Given api_key=None the openai SDK falls back to OPENAI_API_KEY --
+            # which would send the user's OpenAI key to another company's
+            # endpoint. Refuse instead.
+            raise ValueError(
+                f"The {self.name!r} provider needs an API key: set {self.api_key_env} "
+                "or pass api_key=. (OPENAI_API_KEY is not used for this provider.)"
+            )
 
     def _get_client(self) -> Any:
         if self._client is None:
+            self._require_api_key()
             try:
                 import openai  # lazy
             except ImportError as exc:  # pragma: no cover - environment-dependent
@@ -846,6 +1282,42 @@ class OpenAIProvider(ModelProvider):
                 kwargs["base_url"] = self._base_url
             self._client = openai.OpenAI(**kwargs)
         return self._client
+
+    def _get_async_client(self) -> Any:
+        """The SDK's async client, or ``None`` when one cannot be derived."""
+        if self._async_client is None and not self._client_injected:
+            self._async_client = self._build_async_client()
+        return self._async_client
+
+    def _build_async_client(self) -> Any:
+        self._require_api_key()
+        import openai  # lazy
+
+        kwargs: dict[str, Any] = {"api_key": self._api_key, **self._client_kwargs()}
+        if self._base_url:
+            kwargs["base_url"] = self._base_url
+        return openai.AsyncOpenAI(**kwargs)
+
+    async def acomplete(self, prompt: str, **overrides: Any) -> str:
+        client = self._get_async_client()
+        if client is None:
+            return await super().acomplete(prompt, **overrides)
+        acreate = client.chat.completions.create
+        cfg = self._resolved(overrides)
+        messages = []
+        if cfg["system"]:
+            messages.append({"role": "system", "content": cfg["system"]})
+        messages.append({"role": "user", "content": prompt})
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            self._token_key(acreate): cfg["max_tokens"],
+            **self._sampling(overrides, acreate),
+        }
+        response = await self._acall_remembering(
+            acreate, kwargs, token_keys=("max_completion_tokens", "max_tokens")
+        )
+        return self._finish(response)
 
     def _token_key(self, create: Any) -> str:
         if self._token_key_override is not None:
@@ -927,7 +1399,9 @@ class OpenAIProvider(ModelProvider):
                 stop_reason=finish,
                 partial_text=content if isinstance(content, str) else "",
             )
-        if content is None:
+        if content is None or (isinstance(content, str) and not content.strip()):
+            # Blank is empty too: "" graded by a judge is a non-answer scored
+            # as an answer.
             raise self._response_error(
                 EmptyResponseError, f"returned no text (finish_reason={finish})", stop_reason=finish
             )
@@ -952,7 +1426,7 @@ class AzureOpenAIProvider(OpenAIProvider):
 
     def __init__(
         self,
-        model: str = AZURE_OPENAI_DEFAULT_DEPLOYMENT,
+        model: str | None = AZURE_OPENAI_DEFAULT_DEPLOYMENT,
         *,
         api_key: str | None = None,
         azure_endpoint: str | None = None,
@@ -960,6 +1434,11 @@ class AzureOpenAIProvider(OpenAIProvider):
         client: Any = None,
         **kw: Any,
     ):
+        model = _require_model(
+            self.name,
+            model or os.environ.get("AZURE_OPENAI_DEPLOYMENT"),
+            "pass your Azure deployment name as model=, or set AZURE_OPENAI_DEPLOYMENT",
+        )
         super().__init__(model, api_key=api_key, client=client, **kw)
         self._azure_endpoint = azure_endpoint or os.environ.get("AZURE_OPENAI_ENDPOINT")
         self._api_version = api_version or os.environ.get("OPENAI_API_VERSION")
@@ -979,6 +1458,18 @@ class AzureOpenAIProvider(OpenAIProvider):
                 kwargs["azure_endpoint"] = self._azure_endpoint
             self._client = openai.AzureOpenAI(**kwargs)
         return self._client
+
+    def _build_async_client(self) -> Any:
+        import openai  # lazy
+
+        kwargs: dict[str, Any] = {
+            "api_key": self._api_key,
+            "api_version": self._api_version,
+            **self._client_kwargs(),
+        }
+        if self._azure_endpoint:
+            kwargs["azure_endpoint"] = self._azure_endpoint
+        return openai.AsyncAzureOpenAI(**kwargs)
 
 
 class _OpenAICompatibleProvider(OpenAIProvider):
@@ -1000,8 +1491,9 @@ class GroqProvider(_OpenAICompatibleProvider):
     api_key_env = "GROQ_API_KEY"
     default_base_url = "https://api.groq.com/openai/v1"
 
-    def __init__(self, model: str = GROQ_DEFAULT_MODEL, **kw: Any):
-        super().__init__(model, **kw)
+    def __init__(self, model: str | None = GROQ_DEFAULT_MODEL, **kw: Any):
+        hint = "pass a model id from Groq's current model list as model="
+        super().__init__(_require_model(self.name, model, hint), **kw)
 
 
 class TogetherProvider(_OpenAICompatibleProvider):
@@ -1011,8 +1503,9 @@ class TogetherProvider(_OpenAICompatibleProvider):
     api_key_env = "TOGETHER_API_KEY"
     default_base_url = "https://api.together.xyz/v1"
 
-    def __init__(self, model: str = TOGETHER_DEFAULT_MODEL, **kw: Any):
-        super().__init__(model, **kw)
+    def __init__(self, model: str | None = TOGETHER_DEFAULT_MODEL, **kw: Any):
+        hint = "pass a model id from Together's current serverless list as model="
+        super().__init__(_require_model(self.name, model, hint), **kw)
 
 
 class OpenRouterProvider(_OpenAICompatibleProvider):
@@ -1022,8 +1515,9 @@ class OpenRouterProvider(_OpenAICompatibleProvider):
     api_key_env = "OPENROUTER_API_KEY"
     default_base_url = "https://openrouter.ai/api/v1"
 
-    def __init__(self, model: str = OPENROUTER_DEFAULT_MODEL, **kw: Any):
-        super().__init__(model, **kw)
+    def __init__(self, model: str | None = OPENROUTER_DEFAULT_MODEL, **kw: Any):
+        hint = "pass an OpenRouter model id (vendor/model) as model="
+        super().__init__(_require_model(self.name, model, hint), **kw)
 
 
 class OllamaProvider(_OpenAICompatibleProvider):
@@ -1037,8 +1531,11 @@ class OllamaProvider(_OpenAICompatibleProvider):
     api_key_env = "OLLAMA_API_KEY"
     default_base_url = "http://localhost:11434/v1"
 
-    def __init__(self, model: str = OLLAMA_DEFAULT_MODEL, *, api_key: str | None = None, **kw: Any):
-        super().__init__(model, api_key=api_key or "ollama", **kw)
+    def __init__(
+        self, model: str | None = OLLAMA_DEFAULT_MODEL, *, api_key: str | None = None, **kw: Any
+    ):
+        hint = "pass the name of a model pulled onto the server (see `ollama list`) as model="
+        super().__init__(_require_model(self.name, model, hint), api_key=api_key or "ollama", **kw)
 
 
 #: Gemini finish reasons meaning the vendor withheld or blocked the output.
@@ -1064,6 +1561,14 @@ def _enum_name(value: Any) -> str | None:
     return name if isinstance(name, str) else str(name)
 
 
+def _legacy_enum_name(value: Any) -> str | None:
+    """Name of a ``google.generativeai`` proto enum (``.name``), else ``str``."""
+    if value is None:
+        return None
+    name = getattr(value, "name", None)
+    return name if isinstance(name, str) else str(value)
+
+
 class GeminiProvider(ModelProvider):
     """Google Gemini provider (uses the ``google-genai`` SDK, imported lazily).
 
@@ -1077,9 +1582,22 @@ class GeminiProvider(ModelProvider):
     (The legacy package, which is not maintained, keeps its old behaviour.)
     google-genai does not retry unless ``http_options.retry_options`` is set,
     so no retry layer stacks under the library's own.
+
+    Two defaults differ from the other providers, both on Google's guidance:
+
+    * ``temperature`` defaults to ``None`` -- nothing is sent and the model
+      uses its own default. Google "strongly recommends" leaving Gemini 3
+      models at ``1.0`` and warns that lower values can cause looping or
+      degraded reasoning. Pass ``temperature=`` explicitly to override.
+    * ``max_tokens`` defaults to 32768, because thinking tokens count against
+      ``max_output_tokens``; the old 1024 was spent thinking and every reply
+      came back ``MAX_TOKENS``.
     """
 
     name = "gemini"
+    #: Thinking counts toward ``max_output_tokens``; Google's guidance for an
+    #: existing app with a lower limit is to raise it to 32,768.
+    default_max_tokens = 32768
 
     def __init__(
         self,
@@ -1089,6 +1607,7 @@ class GeminiProvider(ModelProvider):
         client: Any = None,
         **kw: Any,
     ):
+        kw.setdefault("temperature", None)
         super().__init__(model, **kw)
         self._api_key = (
             api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
@@ -1101,7 +1620,11 @@ class GeminiProvider(ModelProvider):
             try:
                 from google import genai  # lazy, modern SDK
 
-                self._client = genai.Client(api_key=self._api_key)
+                client_kwargs: dict[str, Any] = {"api_key": self._api_key}
+                if self.timeout is not None:
+                    # google-genai takes its timeout in milliseconds.
+                    client_kwargs["http_options"] = {"timeout": int(self.timeout * 1000)}
+                self._client = genai.Client(**client_kwargs)
             except ImportError:
                 try:
                     import google.generativeai as genai_legacy  # lazy, legacy SDK
@@ -1128,13 +1651,63 @@ class GeminiProvider(ModelProvider):
 
     def complete(self, prompt: str, **overrides: Any) -> str:
         client = self._get_client()
-        if self._legacy:  # google.generativeai: not installed in CI, kept as it was
-            cfg = self._resolved(overrides)
-            full_prompt = f"{cfg['system']}\n\n{prompt}" if cfg["system"] else prompt
-            model = client.GenerativeModel(self.model)
-            response = model.generate_content(full_prompt)
-            return getattr(response, "text", "") or ""
+        if self._legacy:
+            return self._complete_legacy(client, prompt, overrides)
         return self._generate(client, prompt, self._config(overrides))
+
+    def _complete_legacy(self, client: Any, prompt: str, overrides: dict[str, Any]) -> str:
+        """The unmaintained ``google.generativeai`` path.
+
+        Sends the token limit and sampling parameters, keeps the system text
+        out of the prompt where the package's ``GenerativeModel`` accepts
+        ``system_instruction``, and reads the block / finish reason instead of
+        returning ``""`` for a blocked or truncated reply.
+        """
+        cfg = self._resolved(overrides)
+        sampling = self._sampling(overrides)
+        generation_config: dict[str, Any] = {"max_output_tokens": cfg["max_tokens"], **sampling}
+        model_cls = client.GenerativeModel
+        full_prompt = prompt
+        if cfg["system"] and _accepts_keyword(model_cls, "system_instruction"):
+            model = model_cls(self.model, system_instruction=cfg["system"])
+        else:
+            model = model_cls(self.model)
+            if cfg["system"]:
+                full_prompt = f"{cfg['system']}\n\n{prompt}"
+        generate = model.generate_content
+        call_kwargs: dict[str, Any] = {}
+        if _accepts_keyword(generate, "generation_config"):
+            call_kwargs["generation_config"] = generation_config
+        if self.timeout is not None and _accepts_keyword(generate, "request_options"):
+            call_kwargs["request_options"] = {"timeout": self.timeout}
+        response = generate(full_prompt, **call_kwargs)
+        feedback = getattr(response, "prompt_feedback", None)
+        blocked = _legacy_enum_name(getattr(feedback, "block_reason", None))
+        if blocked and blocked not in ("BLOCK_REASON_UNSPECIFIED", "0"):
+            raise self._response_error(
+                RefusedResponseError,
+                f"blocked the prompt (block_reason={blocked})",
+                stop_reason=blocked,
+            )
+        candidates = getattr(response, "candidates", None)
+        finish = None
+        if candidates:
+            try:
+                finish = _legacy_enum_name(getattr(candidates[0], "finish_reason", None))
+            except Exception:  # noqa: BLE001 -- an unindexable container
+                finish = None
+        try:
+            # `.text` raises ValueError when the candidate carries no text part.
+            text = response.text
+        except Exception:  # noqa: BLE001
+            text = ""
+        return self._checked_text(
+            text,
+            finish,
+            truncated=("max_tokens", "2"),
+            refused=tuple(r.lower() for r in _GEMINI_BLOCKED) + ("3", "4"),
+            finished=("stop", "1"),
+        )
 
     def complete_json(self, prompt: str, schema: dict[str, Any], **overrides: Any) -> str:
         client = self._get_client()
@@ -1189,7 +1762,18 @@ class GeminiProvider(ModelProvider):
                 stop_reason=finish,
                 partial_text=text,
             )
-        if not text:
+        if finish is not None and finish != "STOP":
+            # Allow-list, not block-list: Gemini keeps adding finish reasons
+            # (MALFORMED_FUNCTION_CALL, UNEXPECTED_TOOL_CALL, MALFORMED_RESPONSE,
+            # OTHER, ...) and each new one used to pass as a normal answer,
+            # partial text and all.
+            raise self._response_error(
+                ProviderResponseError,
+                f"did not finish normally (finish_reason={finish})",
+                stop_reason=finish,
+                partial_text=text,
+            )
+        if not text.strip():
             raise self._response_error(
                 EmptyResponseError, f"returned no text (finish_reason={finish})", stop_reason=finish
             )
@@ -1199,8 +1783,12 @@ class GeminiProvider(ModelProvider):
 class MistralProvider(ModelProvider):
     """Mistral provider (uses the ``mistralai`` SDK, imported lazily).
 
-    The SDK is not verified against this code (it is not a test dependency),
-    so the request and response shapes are unchanged and no stop reason is read.
+    The SDK is not a test dependency, so the request shape is the documented
+    one and is exercised only against stubs. The response's ``finish_reason``
+    is read: ``length`` / ``model_length`` raise
+    :class:`TruncatedResponseError`, ``error`` raises
+    :class:`ProviderResponseError`, and blank text raises
+    :class:`EmptyResponseError`.
     """
 
     name = "mistral"
@@ -1219,11 +1807,28 @@ class MistralProvider(ModelProvider):
 
     def _get_client(self) -> Any:
         if self._client is None:
+            if not self._api_key:
+                # The SDK builds a client without a key and fails on the first
+                # request; say so before a run starts.
+                raise ValueError(
+                    "The 'mistral' provider needs an API key: set MISTRAL_API_KEY or pass api_key=."
+                )
+            # mistralai 2.x moved the client to ``mistralai.client``; 1.x has
+            # it at the top level.
             try:
-                from mistralai import Mistral  # lazy
-            except ImportError as exc:  # pragma: no cover
-                raise ImportError("MistralProvider requires 'mistralai'") from exc
-            self._client = Mistral(api_key=self._api_key)
+                module = importlib.import_module("mistralai.client")
+                mistral_cls = module.Mistral
+            except (ImportError, AttributeError):
+                try:
+                    mistral_cls = importlib.import_module("mistralai").Mistral
+                except (ImportError, AttributeError) as exc:
+                    raise ImportError(
+                        "MistralProvider requires 'mistralai' (pip install mistralai)"
+                    ) from exc
+            client_kwargs: dict[str, Any] = {"api_key": self._api_key}
+            if self.timeout is not None:
+                client_kwargs["timeout_ms"] = int(self.timeout * 1000)  # the SDK takes ms
+            self._client = mistral_cls(**client_kwargs)
         return self._client
 
     def complete(self, prompt: str, **overrides: Any) -> str:
@@ -1241,14 +1846,39 @@ class MistralProvider(ModelProvider):
             **sampling,
         }
         response = self._call_remembering(client.chat.complete, kwargs)
-        return response.choices[0].message.content or ""
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            self._record_usage(
+                getattr(usage, "prompt_tokens", 0), getattr(usage, "completion_tokens", 0)
+            )
+        choice = response.choices[0]
+        content = getattr(choice.message, "content", None)
+        # A reasoning model returns a list of chunks; only the text ones are the answer.
+        text = _join_text_blocks(content) if isinstance(content, list) else content
+        return self._checked_text(
+            text,
+            getattr(choice, "finish_reason", None),
+            truncated=("length", "model_length"),
+            refused=("content_filter",),
+            failed=("error",),
+        )
 
 
 class CohereProvider(ModelProvider):
     """Cohere provider (uses the ``cohere`` SDK v2, imported lazily).
 
-    The SDK is not verified against this code (it is not a test dependency),
-    so the request and response shapes are unchanged and no stop reason is read.
+    The SDK is not a test dependency, so the request shape is the documented
+    v2 one and is exercised only against stubs. ``max_tokens`` is sent, and
+    the response's ``finish_reason`` is read: ``MAX_TOKENS`` raises
+    :class:`TruncatedResponseError`, ``ERROR`` / ``TIMEOUT`` raise
+    :class:`ProviderResponseError`, and blank text raises
+    :class:`EmptyResponseError`.
+
+    Args:
+        sdk_max_retries: Retry count for the SDK's own retry layer (default
+            ``0``, so it does not stack under the library's
+            :class:`~adapt_agent.optimization.retry.RetryPolicy`). ``None``
+            keeps the SDK default (2).
     """
 
     name = "cohere"
@@ -1262,6 +1892,7 @@ class CohereProvider(ModelProvider):
         client: Any = None,
         **kw: Any,
     ):
+        self._sdk_max_retries = kw.pop("sdk_max_retries", 0)
         super().__init__(model, **kw)
         self._api_key = api_key or os.environ.get("COHERE_API_KEY")
         self._client = client
@@ -1272,7 +1903,12 @@ class CohereProvider(ModelProvider):
                 import cohere  # lazy
             except ImportError as exc:  # pragma: no cover
                 raise ImportError("CohereProvider requires 'cohere'") from exc
-            self._client = cohere.ClientV2(api_key=self._api_key)
+            client_kwargs: dict[str, Any] = {"api_key": self._api_key}
+            if self.timeout is not None:
+                client_kwargs["timeout"] = self.timeout
+            if self._sdk_max_retries is not None:
+                client_kwargs["max_retries"] = self._sdk_max_retries
+            self._client = cohere.ClientV2(**client_kwargs)
         return self._client
 
     def complete(self, prompt: str, **overrides: Any) -> str:
@@ -1283,20 +1919,50 @@ class CohereProvider(ModelProvider):
         if cfg["system"]:
             messages.append({"role": "system", "content": cfg["system"]})
         messages.append({"role": "user", "content": prompt})
-        kwargs: dict[str, Any] = {"model": self.model, "messages": messages, **sampling}
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": cfg["max_tokens"],
+            **sampling,
+        }
         response = self._call_remembering(client.chat, kwargs)
-        return _join_text_blocks(getattr(response.message, "content", ""))
+        tokens = getattr(getattr(response, "usage", None), "tokens", None)
+        if tokens is not None:
+            self._record_usage(
+                getattr(tokens, "input_tokens", 0), getattr(tokens, "output_tokens", 0)
+            )
+        finish = getattr(response, "finish_reason", None)
+        return self._checked_text(
+            _join_text_blocks(getattr(response.message, "content", "") or ""),
+            finish if isinstance(finish, str) else _enum_name(finish),
+            truncated=("max_tokens",),
+            failed=("error", "timeout"),
+        )
 
 
 class BedrockProvider(ModelProvider):
     """AWS Bedrock provider via the Converse API (uses ``boto3``, imported lazily).
 
-    ``boto3`` is not verified against this code (it is not a test dependency),
-    so the request and response shapes are unchanged and no stop reason is read.
+    ``boto3`` is not a test dependency, so the request shape is the documented
+    Converse one and is exercised only against stubs. The response's
+    ``stopReason`` is read: ``max_tokens`` / ``model_context_window_exceeded``
+    raise :class:`TruncatedResponseError`, ``content_filtered`` /
+    ``guardrail_intervened`` raise :class:`RefusedResponseError`,
+    ``malformed_model_output`` / ``malformed_tool_use`` raise
+    :class:`ProviderResponseError`, and blank text raises
+    :class:`EmptyResponseError`.
+
+    Args:
+        sdk_max_retries: Retries botocore itself makes (default ``0``, so its
+            retry layer does not stack under the library's
+            :class:`~adapt_agent.optimization.retry.RetryPolicy`). ``None``
+            keeps botocore's default. Ignored for an injected ``client``.
     """
 
     name = "bedrock"
     max_temperature = 1.0
+    #: Current Claude models think, and thinking counts against ``maxTokens``.
+    default_max_tokens = 16000
 
     def __init__(
         self,
@@ -1306,6 +1972,7 @@ class BedrockProvider(ModelProvider):
         client: Any = None,
         **kw: Any,
     ):
+        self._sdk_max_retries = kw.pop("sdk_max_retries", 0)
         super().__init__(model, **kw)
         self._region = region_name or os.environ.get("AWS_REGION", "us-east-1")
         self._client = client
@@ -1316,7 +1983,33 @@ class BedrockProvider(ModelProvider):
                 import boto3  # lazy
             except ImportError as exc:  # pragma: no cover
                 raise ImportError("BedrockProvider requires 'boto3'") from exc
-            self._client = boto3.client("bedrock-runtime", region_name=self._region)
+            client_kwargs: dict[str, Any] = {"region_name": self._region}
+            options: dict[str, Any] = {}
+            if self.timeout is not None:
+                options["read_timeout"] = self.timeout
+                options["connect_timeout"] = min(self.timeout, 60.0)
+            if self._sdk_max_retries is not None:
+                # `total_max_attempts` counts the first request, unlike the
+                # legacy-mode `max_attempts`.
+                options["retries"] = {
+                    "total_max_attempts": self._sdk_max_retries + 1,
+                    "mode": "standard",
+                }
+            if options:
+                # botocore ships with boto3.
+                config_cls = importlib.import_module("botocore.config").Config
+                client_kwargs["config"] = config_cls(**options)
+            if not os.environ.get("AWS_BEARER_TOKEN_BEDROCK"):
+                # boto3 builds a client without credentials and fails on the
+                # first request; resolve them now (environment, profile, SSO,
+                # container or instance role) so a run stops before it starts.
+                if boto3.Session().get_credentials() is None:
+                    raise ValueError(
+                        "The 'bedrock' provider found no AWS credentials: set "
+                        "AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY, AWS_PROFILE or "
+                        "AWS_BEARER_TOKEN_BEDROCK, or run where a role is attached."
+                    )
+            self._client = boto3.client("bedrock-runtime", **client_kwargs)
         return self._client
 
     def complete(self, prompt: str, **overrides: Any) -> str:
@@ -1351,24 +2044,42 @@ class BedrockProvider(ModelProvider):
                 return client.converse(**retry)
 
         response = _converse(**kwargs)
-        blocks = response["output"]["message"]["content"]
-        return "".join(b.get("text", "") for b in blocks)
+        usage = response.get("usage") if isinstance(response, dict) else None
+        if isinstance(usage, dict):
+            self._record_usage(usage.get("inputTokens", 0), usage.get("outputTokens", 0))
+        message = (response.get("output") or {}).get("message") or {}
+        blocks = message.get("content") or []
+        text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        return self._checked_text(
+            text,
+            response.get("stopReason"),
+            truncated=("max_tokens", "model_context_window_exceeded"),
+            refused=("content_filtered", "guardrail_intervened"),
+            failed=("malformed_model_output", "malformed_tool_use"),
+        )
 
 
 class HuggingFaceProvider(ModelProvider):
-    """Hugging Face Inference provider (uses ``huggingface_hub``, imported lazily)."""
+    """Hugging Face Inference provider (uses ``huggingface_hub``, imported lazily).
+
+    The response's ``finish_reason`` is read: ``length`` raises
+    :class:`TruncatedResponseError`, ``content_filter`` raises
+    :class:`RefusedResponseError`, and blank text raises
+    :class:`EmptyResponseError`.
+    """
 
     name = "huggingface"
 
     def __init__(
         self,
-        model: str = HUGGINGFACE_DEFAULT_MODEL,
+        model: str | None = HUGGINGFACE_DEFAULT_MODEL,
         *,
         api_key: str | None = None,
         client: Any = None,
         **kw: Any,
     ):
-        super().__init__(model, **kw)
+        hint = "pass a Hub model id your inference provider serves as model="
+        super().__init__(_require_model(self.name, model, hint), **kw)
         self._api_key = (
             api_key or os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACEHUB_API_TOKEN")
         )
@@ -1380,7 +2091,10 @@ class HuggingFaceProvider(ModelProvider):
                 from huggingface_hub import InferenceClient  # lazy
             except ImportError as exc:  # pragma: no cover
                 raise ImportError("HuggingFaceProvider requires 'huggingface_hub'") from exc
-            self._client = InferenceClient(model=self.model, token=self._api_key)
+            client_kwargs: dict[str, Any] = {"model": self.model, "token": self._api_key}
+            if self.timeout is not None:
+                client_kwargs["timeout"] = self.timeout
+            self._client = InferenceClient(**client_kwargs)
         return self._client
 
     def complete(self, prompt: str, **overrides: Any) -> str:
@@ -1395,7 +2109,18 @@ class HuggingFaceProvider(ModelProvider):
         response = self._call_remembering(
             lambda **kw: client.chat_completion(messages, **kw), kwargs
         )
-        return response.choices[0].message.content or ""
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            self._record_usage(
+                getattr(usage, "prompt_tokens", 0), getattr(usage, "completion_tokens", 0)
+            )
+        choice = response.choices[0]
+        return self._checked_text(
+            getattr(choice.message, "content", None),
+            getattr(choice, "finish_reason", None),
+            truncated=("length",),
+            refused=("content_filter",),
+        )
 
 
 # -- registry -----------------------------------------------------------------
@@ -1495,7 +2220,9 @@ __all__ = [
     "EmptyResponseError",
     "StructuredOutputUnsupported",
     "TokenUsage",
+    "RateLimiter",
     "DEFAULT_MODELS",
+    "MODEL_REQUIRED_PROVIDERS",
     "register_provider",
     "available_providers",
     "get_provider",

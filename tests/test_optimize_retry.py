@@ -1359,7 +1359,9 @@ def test_every_provider_judge_accepts_the_retry_policy(judge_cls) -> None:
     `AnthropicJudge(retry=...)` raised TypeError and the option this release
     adds was unreachable from all 13 provider judges.
     """
-    judge = judge_cls(retry=RetryPolicy(attempts=1))
+    # An explicit model: half the providers (gateways, deployments, local
+    # servers) have no default and refuse to be built without one.
+    judge = judge_cls(model="some-model", retry=RetryPolicy(attempts=1))
     assert judge.retry.attempts == 1
 
 

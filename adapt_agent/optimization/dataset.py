@@ -13,6 +13,7 @@ deterministic when a seed is supplied so optimization runs are reproducible.
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import random
 from collections.abc import Iterable, Iterator
@@ -29,6 +30,21 @@ _INPUT_KEYS = ("inputs", "input", "question", "prompt", "query", "request")
 #: treat a model's own answer as ground truth. Pass ``expected_key="output"``
 #: explicitly if a particular file really stores the gold answer under that name.
 _EXPECTED_KEYS = ("expected", "expected_output", "answer", "label", "target", "gold")
+
+
+def _stable(value: Any) -> str:
+    """A deterministic text rendering of a row field, for hashing and grouping."""
+    try:
+        return json.dumps(value, sort_keys=True, ensure_ascii=False, default=repr)
+    except (TypeError, ValueError):
+        return repr(value)
+
+
+def _metadata_key(name: str) -> Any:
+    def _key(example: Example) -> Any:
+        return example.metadata.get(name)
+
+    return _key
 
 
 @dataclass
@@ -273,6 +289,7 @@ class GoldenDataset:
         *,
         seed: int | None = None,
         shuffle: bool = True,
+        stratify_by: str | Any = None,
     ) -> tuple[GoldenDataset, GoldenDataset]:
         """Split into ``(train, holdout)`` datasets by fraction.
 
@@ -280,12 +297,122 @@ class GoldenDataset:
             train: Fraction (0..1) of examples assigned to the training split.
             seed: Seed for the optional shuffle (reproducible splits).
             shuffle: Shuffle before splitting (recommended for ordered data).
+            stratify_by: Keep each group's share the same on both sides. A
+                metadata key (``"category"``) or a callable
+                ``Example -> hashable``. The hold-out is the size a plain
+                split would give it, shared between the groups in proportion
+                (largest remainder), so a common category is not over- or
+                under-represented by the luck of the shuffle. A group too
+                small to earn a whole row may still get none.
+                ``None`` (default) is a plain split.
         """
         if not 0.0 <= train <= 1.0:
             raise ValueError("train fraction must be between 0 and 1")
         source = self.shuffled(seed) if shuffle else self
-        cut = int(round(len(source) * train))
-        return source[:cut], source[cut:]  # type: ignore[return-value]
+        if stratify_by is None:
+            cut = int(round(len(source) * train))
+            return source[:cut], source[cut:]  # type: ignore[return-value]
+        key = stratify_by if callable(stratify_by) else _metadata_key(stratify_by)
+        groups: dict[str, list[Example]] = {}
+        for example in source:
+            groups.setdefault(_stable(key(example)), []).append(example)
+        # Largest-remainder apportionment: the hold-out has the same size a
+        # plain split would give it, and each group's share of it is as close
+        # to proportional as whole rows allow. Rounding each group on its own
+        # does neither -- a hundred categories of two rows at train=0.75 all
+        # round to "keep both", and the hold-out comes out empty.
+        total_held = len(source) - int(round(len(source) * train))
+        ideal = {name: len(members) * (1.0 - train) for name, members in groups.items()}
+        take = {name: min(len(groups[name]), int(share + 1e-9)) for name, share in ideal.items()}
+        spare = total_held - sum(take.values())
+        by_remainder = sorted(groups, key=lambda name: ideal[name] - take[name], reverse=True)
+        for name in by_remainder:  # stable: ties go to the group met first in the shuffle
+            if spare <= 0:
+                break
+            if take[name] < len(groups[name]):
+                take[name] += 1
+                spare -= 1
+        kept: list[Example] = []
+        held: list[Example] = []
+        for name, members in groups.items():
+            cut = len(members) - take[name]
+            kept.extend(members[:cut])
+            held.extend(members[cut:])
+        return GoldenDataset(kept), GoldenDataset(held)
+
+    def folds(
+        self, k: int = 5, *, seed: int | None = None, stratify_by: str | Any = None
+    ) -> list[tuple[GoldenDataset, GoldenDataset]]:
+        """``k`` cross-validation splits: ``[(train, test), ...]``.
+
+        Every row is in exactly one ``test`` part, and each ``train`` part is
+        the rest. Rows are shuffled with ``seed`` first; with ``stratify_by``
+        (a metadata key or a callable, as in :meth:`split`) each group is
+        dealt across the folds in turn so every fold sees every group.
+        """
+        return [
+            (
+                GoldenDataset(
+                    self._examples[i] for i in range(len(self._examples)) if i not in set(test)
+                ),
+                GoldenDataset(self._examples[i] for i in test),
+            )
+            for test in self.fold_indices(k, seed=seed, stratify_by=stratify_by)
+        ]
+
+    def fold_indices(
+        self, k: int = 5, *, seed: int | None = None, stratify_by: str | Any = None
+    ) -> list[list[int]]:
+        """The row indices of each of ``k`` test folds (see :meth:`folds`)."""
+        n = len(self._examples)
+        if isinstance(k, bool) or not isinstance(k, int) or k < 2:
+            raise ValueError(f"k must be an integer of at least 2, got {k!r}")
+        if k > n:
+            raise ValueError(f"cannot cut {n} row(s) into {k} folds")
+        order = list(range(n))
+        random.Random(seed).shuffle(order)
+        if stratify_by is not None:
+            key = stratify_by if callable(stratify_by) else _metadata_key(stratify_by)
+            groups: dict[str, list[int]] = {}
+            for index in order:
+                groups.setdefault(_stable(key(self._examples[index])), []).append(index)
+            order = [index for members in groups.values() for index in members]
+        folds: list[list[int]] = [[] for _ in range(k)]
+        for position, index in enumerate(order):
+            folds[position % k].append(index)
+        return [sorted(fold) for fold in folds]
+
+    def fingerprint(self) -> str:
+        """A short, stable hash of the rows (inputs, expected, metadata), in order.
+
+        Two datasets with the same fingerprint hold the same rows in the same
+        order, so a measurement made against one is a measurement of the
+        other. Used to key persisted evaluations (an optimizer's
+        ``checkpoint_path``). Values that are not JSON-serialisable contribute
+        their ``repr``.
+        """
+        digest = hashlib.sha256()
+        for example in self._examples:
+            digest.update(_stable([example.inputs, example.expected, example.metadata]).encode())
+            digest.update(b"\x00")
+        return digest.hexdigest()[:16]
+
+    def duplicates(self) -> list[list[int]]:
+        """Groups of row indices that share the same input and expected output.
+
+        A duplicated row is counted twice in every score, and a pair that lands
+        on both sides of a train/hold-out split makes the hold-out no longer
+        unseen. Returns only groups of two or more, in first-appearance order.
+        """
+        seen: dict[str, list[int]] = {}
+        for index, example in enumerate(self._examples):
+            seen.setdefault(_stable([example.inputs, example.expected]), []).append(index)
+        return [indices for indices in seen.values() if len(indices) > 1]
+
+    def overlap(self, other: GoldenDataset) -> list[int]:
+        """Indices of ``other``'s rows whose *input* also appears in this dataset."""
+        mine = {_stable(example.inputs) for example in self._examples}
+        return [i for i, example in enumerate(other) if _stable(example.inputs) in mine]
 
     def sample(self, n: int, *, seed: int | None = None) -> GoldenDataset:
         """Return a random subset of up to ``n`` examples (without replacement)."""

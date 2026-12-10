@@ -13,8 +13,12 @@ hot path of every request.
 
 from __future__ import annotations
 
+import functools
 import re
+import sys
 import unicodedata
+
+from adapt_agent.security._deadline import check_deadline
 
 #: Control characters a reader never sees, removed from the copy that is
 #: matched. Only the ones that are *neither* whitespace nor a line boundary:
@@ -55,13 +59,90 @@ def _is_invisible(char: str) -> bool:
     return unicodedata.category(char) in ("Cf", "Mn", "Me")
 
 
-#: Latin look-alikes in Cyrillic and Greek, mapped to the Latin letter a
-#: reader takes them for. Deliberately small and reviewable: only glyphs that
-#: are indistinguishable from the Latin letter in ordinary fonts, both cases.
-#: It is applied only inside a *mixed-script* word -- see :func:`_fold_word` --
-#: so genuine Russian or Greek text is never rewritten.
+#: Latin look-alikes in Cyrillic, Greek, Armenian, Cherokee and the Latin
+#: phonetic blocks, mapped to the Latin letter a reader takes them for.
+#: Deliberately small and reviewable: only glyphs that are indistinguishable
+#: from the Latin letter in ordinary fonts. It is applied to a word that mixes
+#: them with ASCII letters, or that is spelled from them entirely -- see
+#: :func:`_fold_word` -- so ordinary Russian or Greek text is left alone.
+#:
+#: This is a table, not the Unicode confusables data (UTS #39): a spelling
+#: built from a look-alike that is not listed here is not folded.
 _HOMOGLYPHS = str.maketrans(
     {
+        # Latin phonetic and small-capital letters, and the dotless i and j.
+        # NFKC leaves all of these alone.
+        "\u0251": "a",
+        "\u1d00": "a",
+        "\u0299": "b",
+        "\u1d04": "c",
+        "\u1d05": "d",
+        "\u1d07": "e",
+        "\u0261": "g",
+        "\u0262": "g",
+        "\u029c": "h",
+        "\u0269": "i",
+        "\u026a": "i",
+        "\u0131": "i",
+        "\u0237": "j",
+        "\u1d0a": "j",
+        "\u1d0b": "k",
+        "\u029f": "l",
+        "\u1d0d": "m",
+        "\u0274": "n",
+        "\u1d0f": "o",
+        "\u1d18": "p",
+        "\u0280": "r",
+        "\ua731": "s",
+        "\u1d1b": "t",
+        "\u1d1c": "u",
+        "\u1d20": "v",
+        "\u1d21": "w",
+        "\u028f": "y",
+        "\u1d22": "z",
+        # Armenian
+        "\u0570": "h",
+        "\u0578": "n",
+        "\u0585": "o",
+        "\u057d": "u",
+        # Cyrillic palochka
+        "\u04cf": "l",
+        "\u04c0": "I",
+        # Cherokee capitals (their small forms, U+AB70.., are added below).
+        # Every letter of the syllabary that passes for a Latin one: the
+        # capital-shaped ones, and five drawn like a Latin *small* letter
+        # (i, y, h, b, d). Nothing in the script passes for N, O or U, and
+        # the two digit look-alikes (U+13CE "4", U+13EE "6") are not letters
+        # to fold.
+        "\u13aa": "A",
+        "\u13f4": "B",
+        "\u13df": "C",
+        "\u13a0": "D",
+        "\u13ac": "E",
+        "\u13c0": "G",
+        "\u13f3": "G",
+        "\u13bb": "H",
+        "\u13c6": "I",
+        "\u13ab": "J",
+        "\u13e6": "K",
+        "\u13de": "L",
+        "\u13b7": "M",
+        "\u13e2": "P",
+        "\u13a1": "R",
+        "\u13d2": "R",
+        "\u13da": "S",
+        "\u13d5": "S",
+        "\u13a2": "T",
+        "\u13d9": "V",
+        "\u13e4": "V",
+        "\u13b3": "W",
+        "\u13d4": "W",
+        "\u13c3": "Z",
+        "\u13cf": "b",
+        "\u13e7": "d",
+        "\u13c2": "h",
+        "\u13a5": "i",
+        "\u13a9": "y",
         # Cyrillic lower case
         "\u0430": "a",
         "\u0441": "c",
@@ -124,7 +205,22 @@ _HOMOGLYPHS = str.maketrans(
         "\u0396": "Z",
     }
 )
+# A Cherokee capital lowercases to a small form that reads the same way.
+_HOMOGLYPHS.update(
+    {
+        ord(chr(code).lower()): latin.lower()
+        for code, latin in list(_HOMOGLYPHS.items())
+        if 0x13A0 <= code <= 0x13F5 and chr(code).lower() != chr(code)
+    }
+)
 _HOMOGLYPH_CHARS = "".join(chr(code) for code in _HOMOGLYPHS)
+_ONLY_HOMOGLYPHS_RE = re.compile(f"[{_HOMOGLYPH_CHARS}]+")
+#: Shortest word folded for being spelled from look-alikes alone. Two letters:
+#: the phrases a rule matches are full of them ("pay *no* attention", "note
+#: *to AI*", "act *as*"), and at three every one of those was a way round the
+#: rule. A single letter ("\u0430", Russian for "and") is left alone: it is
+#: among the commonest words in the language and spells nothing by itself.
+_MIN_WHOLE_WORD_FOLD = 2
 _HOMOGLYPH_RE = re.compile(f"[{_HOMOGLYPH_CHARS}]")
 #: A word: letters only, so a digit or an underscore ends it and the
 #: mixed-script test is per word as read. Deliberately *not* one pattern for
@@ -136,18 +232,94 @@ _ASCII_LETTER_RE = re.compile("[A-Za-z]")
 
 
 def _fold_word(match: re.Match[str]) -> str:
-    """Fold the look-alikes in one word, if the word also holds Latin letters.
+    """Fold the look-alikes in one word, if the word is a disguise.
 
     ``\u0456gn\u043er\u0435`` mixes Latin ``g``, ``n`` and ``r`` with Cyrillic ``\u0456``, ``\u043e``
     and ``\u0435``: no language spells a word that way, so it is a disguise and
     reads as ``ignore``. ``\u0438\u0433\u043d\u043e\u0440\u0438\u0440\u0443\u0439`` is Russian and stays Russian -- folding
     a whole-script word would turn every Cyrillic sentence into a mixed-script
     jumble and invent matches in it.
+
+    A word of three or more letters spelled from look-alikes *only* is folded too. ``\u0455\u03c5\u0501\u043e`` has no
+    Latin letter in it and reads as ``sudo``; requiring one let any keyword
+    that the table can spell whole through untouched. The cost is that a short
+    genuine word which happens to use only these letters (Russian ``\u043e\u0441\u0430``)
+    is matched as its Latin look-alike, which is the direction a matcher
+    should err in.
     """
     word = match.group()
-    if _HOMOGLYPH_RE.search(word) is None or _ASCII_LETTER_RE.search(word) is None:
+    if _HOMOGLYPH_RE.search(word) is None:
+        return word
+    if _ASCII_LETTER_RE.search(word) is None and (
+        len(word) < _MIN_WHOLE_WORD_FOLD or _ONLY_HOMOGLYPHS_RE.fullmatch(word) is None
+    ):
         return word
     return word.translate(_HOMOGLYPHS)
+
+
+@functools.lru_cache(maxsize=1)
+def _invisible_table() -> dict[int, None]:
+    """Every invisible code point, as a :meth:`str.translate` deletion table.
+
+    Built once, on the first text that is not ASCII: asking
+    :func:`_is_invisible` per character made text in any other script eight
+    times slower to scan than English, and a ligature-heavy input slower still.
+    """
+    return {code: None for code in range(0x80, sys.maxunicode + 1) if _is_invisible(chr(code))}
+
+
+#: Longest piece :func:`fold_for_matching` folds in one go. A longer text is
+#: folded piece by piece, with the scan deadline read between pieces, so one
+#: multi-megabyte string in a script other than Latin is not a single
+#: uninterruptible second of normalization.
+_FOLD_CHUNK = 65_536
+#: Where a long text may be cut without changing what folding makes of it.
+#: Everything the fold does is local to a word or to a base character and its
+#: marks, and neither spans an ASCII space or line feed: both are starters no
+#: composition takes as its second character (checked over all of Unicode in
+#: ``tests/test_security_deadline.py``), and both end a word.
+_SAFE_CUTS = (" ", "\n")
+
+
+def _fold_pieces(text: str) -> list[str]:
+    """``text`` cut into pieces of about :data:`_FOLD_CHUNK`, each at a safe cut.
+
+    A piece ends just before the first space or line feed at or after the
+    chunk size, so the pieces fold independently and join to exactly what
+    folding the whole would give. Text with no such character past a cut --
+    megabytes of one unbroken token -- stays one piece.
+    """
+    pieces: list[str] = []
+    start = 0
+    size = len(text)
+    # Next occurrence of each cut character at or after the search position;
+    # -1 once there is none, so a text without one is searched once, not once
+    # per piece.
+    nearest = [0] * len(_SAFE_CUTS)
+    while size - start > _FOLD_CHUNK:
+        floor = start + _FOLD_CHUNK
+        cut = -1
+        for index, char in enumerate(_SAFE_CUTS):
+            if 0 <= nearest[index] < floor:
+                nearest[index] = text.find(char, floor)
+            if nearest[index] >= 0 and (cut < 0 or nearest[index] < cut):
+                cut = nearest[index]
+        if cut < 0:
+            break
+        pieces.append(text[start:cut])
+        start = cut
+    pieces.append(text[start:])
+    return pieces
+
+
+def _fold(text: str) -> str:
+    """:func:`fold_for_matching` for one piece that is not ASCII."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    visible = decomposed.translate(_invisible_table())
+    composed = unicodedata.normalize("NFKC", visible)
+    if _HOMOGLYPH_RE.search(composed) is None:
+        return composed
+    return _WORD_RE.sub(_fold_word, composed)
 
 
 def fold_for_matching(text: str) -> str:
@@ -156,8 +328,9 @@ def fold_for_matching(text: str) -> str:
     Compatibility forms folded (NFKC: full-width letters, mathematical
     alphanumerics, ligatures), invisible characters removed (see
     :func:`_is_invisible`), combining marks dropped so ``pr\u00e9vious`` and
-    ``i\u0307gnore`` read as their bare letters, and Cyrillic/Greek look-alikes
-    folded inside mixed-script words.
+    ``i\u0307gnore`` read as their bare letters, and the look-alikes in
+    :data:`_HOMOGLYPHS` folded inside words that mix them with Latin letters or
+    are spelled from them entirely.
 
     The marks are removed from the *decomposed* text and the result recomposed:
     NFKC alone composes ``e`` + U+0301 into ``\u00e9``, which no ASCII pattern
@@ -167,17 +340,81 @@ def fold_for_matching(text: str) -> str:
     and applies to both sides because a custom signature goes through here too.
 
     ASCII text skips everything but the control strip: it has nothing to fold,
-    and that keeps the cost of the common case to a single C-level scan.
+    and that keeps the cost of the common case to a single C-level scan. Text
+    longer than :data:`_FOLD_CHUNK` is folded in pieces cut where a cut cannot
+    change the result, and the scan deadline (if one is in force) is read
+    between them.
+
+    Raises:
+        ScanDeadlineExceeded: only inside a
+            :func:`~adapt_agent.security._deadline.scan_deadline` block whose
+            budget ran out.
     """
     text = _INVISIBLE_CONTROL_RE.sub("", text)
     if text.isascii():
         return text
-    decomposed = unicodedata.normalize("NFKD", text)
-    visible = "".join(char for char in decomposed if char.isascii() or not _is_invisible(char))
-    composed = unicodedata.normalize("NFKC", visible)
-    if _HOMOGLYPH_RE.search(composed) is None:
-        return composed
-    return _WORD_RE.sub(_fold_word, composed)
+    if len(text) <= _FOLD_CHUNK:
+        return _fold(text)
+    folded: list[str] = []
+    for piece in _fold_pieces(text):
+        check_deadline()
+        folded.append(piece if piece.isascii() else _fold(piece))
+    return "".join(folded)
+
+
+#: A compatibility character can stand for many: U+FDFA is eighteen characters
+#: once normalized, so text under a length cap as written can be eighteen times
+#: the work for everything that reads the normalized form. Text with no cap is
+#: still refused when its normalized form is more than this many times its
+#: written length *and* longer than :data:`MIN_EXPANSION_GUARD` -- no ordinary
+#: document is built from ligatures alone (a page of squared Katakana, the
+#: densest real case, is a factor of about four and never that long).
+MAX_EXPANSION_FACTOR = 4
+MIN_EXPANSION_GUARD = 65_536
+#: How much of the text one probe of :func:`nfkc_length_exceeds` normalizes.
+_NFKC_PROBE = 8_192
+#: Characters by which normalizing two pieces separately can differ from
+#: normalizing them joined: a base character at the end of one composing with
+#: marks at the start of the next (at most three, for polytonic Greek).
+_NFKC_JOIN_SLACK = 8
+
+
+def nfkc_length_exceeds(text: str, limit: int) -> bool:
+    """Whether ``text`` is longer than ``limit`` characters once NFKC-normalized.
+
+    The exact answer, without normalizing all of a text that expands far past
+    the limit: the text is normalized a probe at a time and the count stops as
+    soon as it is over. A megabyte of U+FDFA costs one probe, not eighteen
+    megabytes of output. Only a total within a few characters of the limit --
+    where a composition across a probe boundary could decide it -- is settled
+    by normalizing the whole, and such a text is by then known not to expand
+    much.
+
+    Raises:
+        ScanDeadlineExceeded: only inside a
+            :func:`~adapt_agent.security._deadline.scan_deadline` block whose
+            budget ran out.
+    """
+    if text.isascii():
+        return len(text) > limit
+    total = 0
+    slack = 0
+    for start in range(0, len(text), _NFKC_PROBE):
+        check_deadline()
+        total += len(unicodedata.normalize("NFKC", text[start : start + _NFKC_PROBE]))
+        if total - slack > limit:
+            return True
+        slack += _NFKC_JOIN_SLACK
+    if total + slack <= limit:
+        return False
+    return len(unicodedata.normalize("NFKC", text)) > limit
+
+
+def expansion_limit(text: str, max_content_length: int | None) -> int:
+    """The longest normalized form ``text`` may have: the cap, or the expansion guard."""
+    if max_content_length is not None:
+        return max_content_length
+    return max(MIN_EXPANSION_GUARD, MAX_EXPANSION_FACTOR * len(text))
 
 
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -263,8 +500,12 @@ def escape_for_log(text: str, max_length: int) -> str:
 
 
 __all__ = [
+    "MAX_EXPANSION_FACTOR",
+    "MIN_EXPANSION_GUARD",
     "decode_tag_block",
     "escape_for_log",
+    "expansion_limit",
     "fold_for_matching",
+    "nfkc_length_exceeds",
     "normalize_for_matching",
 ]

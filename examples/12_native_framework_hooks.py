@@ -287,6 +287,9 @@ class _MafContext:
     messages: list
     result: object = None
     trace: list = field(default_factory=list)
+    # The framework hands agent middleware this mapping; the binding adds its
+    # tool and model-call layers to it, and refuses to run if it is missing.
+    client_kwargs: dict = field(default_factory=dict)
 
 
 def adk_seam(gate: GovernanceGate) -> None:

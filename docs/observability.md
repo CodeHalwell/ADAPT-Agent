@@ -222,6 +222,22 @@ largely attacker-influenced (prompts, model output, exception text). So:
   own secret formats should supply its own. A redactor that raises makes the
   value be stored as `"[redaction failed]"`, never verbatim.
 
+- **Exception text.** `end_trace(error=exc)` records the exception's *class
+  name* as the result, not its message: a provider's 400 echoes the prompt, a
+  `KeyError` names the key and a failed request prints its headers; with
+  `otel` on, that text would leave the process as the span status description.
+  That holds for the library's own exceptions too — some of them are built
+  from a provider's error — with two exceptions made of fixed text and your
+  own configuration: a `SecurityBlockedError` is described by its threat
+  labels (`SecurityBlockedError: firewall, policy:no_pii`; a
+  `tool:denied:<name>` label is cut to `tool:denied`, since the name is
+  whatever the model wrote), and a `MissingDependencyError` keeps its
+  message. This is `adapt_agent.observability.describe_error(exc)`, exported
+  for code that ends traces itself.
+  `AgentObserver(record_error_messages=True)` restores the pre-0.7.0
+  behaviour (any exception's message, redacted, escaped and capped at
+  `max_error_length`). A `result=` you pass yourself is stored as given.
+
 `escape_text` is exported for code that wants the same guarantee elsewhere.
 
 ### Thread safety
@@ -320,14 +336,28 @@ observer = AgentObserver(otel=OTelBridge(tracer, agent_operation_name="invoke_ag
 `invoke_agent` span will show two per run; a backend that counts agent
 invocations from spans can filter on `adapt_agent.trace_id` or use another name.
 
-**Limits.** `start_trace` and `end_trace` are separate calls, so the span is
-made current with a context token. If `end_trace` runs in a different thread or
-task than `start_trace`, the span is still ended correctly, but the token cannot
-be detached from the other context, which keeps the (ended) span as its current
-span until that thread or task finishes. Pass `OTelBridge(..., activate=False)`
-if your code starts and ends traces in different contexts. The bridge is
-telemetry, not a control: an exception from the OpenTelemetry pipeline is
-counted in `otel_errors` and logged, never raised into the request.
+`provider_name="openai"` (or `"aws.bedrock"`, `"gcp.vertex_ai"`, …) adds
+`gen_ai.provider.name` to the agent spans. The GenAI conventions require that
+attribute on `invoke_agent` spans, but a governance layer does not know which
+provider the agent it wraps is calling and the attribute is a discriminator
+backends key on, so it is emitted only when you say what it is.
+
+**How the span is made current.** `start_trace` and `end_trace` are separate
+calls, possibly in different threads or tasks, so the bridge cannot use a
+`with` block or hand a context token back to the context that issued it. What
+it makes current is a stand-in for the span that knows when the trace has
+ended: until then it *is* the trace's span (same span context, attributes and
+events), and from then on it reads as whatever span was current before the
+trace started. So wherever `end_trace` runs — the same task, another task,
+a worker thread, a copied context — a span opened afterwards is parented to
+what was there before the trace, or is a root, and never to a trace that has
+finished. Traces ended out of order unwind the same way, baggage and other
+context values set while the trace ran are kept, and with no SDK configured
+(the no-op tracer) nested traces behave as they do without the bridge. Pass
+`OTelBridge(..., activate=False)` to export spans without making them
+current at all. The bridge is telemetry, not a control: an
+exception from the OpenTelemetry pipeline is counted in `otel_errors` and
+logged, never raised into the request.
 
 ---
 
@@ -382,6 +412,14 @@ evaluator.get_evaluation_results(agent_id="agent-007", limit=20)
 
 `compute_aggregate_metrics` averages each metric over results where the score is
 not `None`. The result store is bounded by `max_results` (oldest dropped).
+
+**Retention.** By default each stored result keeps the raw `input`, `output`
+and `expected` — whatever the agent was asked and said, for the life of the
+evaluator. `AgentEvaluator(store_payloads=False)` stores only the agent id and
+the scores (the dict `evaluate_response` *returns* still has the payloads);
+`evaluator.clear()` drops what has been stored. A metric that raises is logged
+by exception class only, since its message tends to quote the output it was
+scoring.
 
 ---
 

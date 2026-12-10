@@ -68,7 +68,7 @@ def test_end_trace_stores_threat_labels_and_derives_them_from_the_error():
     t2 = obs.get_traces()[1]
     assert t2["threats"] == ["prompt_injection"]
     assert t2["error_type"] == "SecurityBlockedError"
-    assert t2["result"] == "Output blocked by security controls"
+    assert t2["result"] == "SecurityBlockedError: prompt_injection"
 
 
 def test_report_only_threats_are_recorded_without_a_block():

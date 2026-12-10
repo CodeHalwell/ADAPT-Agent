@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import importlib
 import math
 import re
 import unicodedata
@@ -269,16 +270,47 @@ def _require_finite(name: str, raw: Any) -> None:
 MAX_ROW_PATTERN_LENGTH = 512
 
 
+#: Longest output a row-supplied pattern is run against when the optional
+#: ``regex`` package (which supports a matching timeout) is not installed.
+#: Python's ``re`` cannot be interrupted, and even a well-formed pattern with a
+#: single ``+`` is quadratic for an unanchored search, so the input is bounded
+#: instead: at this length the worst case the static screen admits is seconds,
+#: not hours.
+MAX_ROW_PATTERN_INPUT = 10_000
+
+#: Seconds a row-supplied pattern may run when ``regex`` *is* installed.
+ROW_PATTERN_TIMEOUT = 2.0
+
+#: A bounded repeat this large behaves like an unbounded one for backtracking.
+_LARGE_REPEAT = 64
+
+#: Characters used to decide whether two single-character sub-patterns can
+#: match the same character (ASCII plus a few non-ASCII representatives).
+_OVERLAP_SAMPLE = "".join(chr(c) for c in range(128)) + "éαЖ中٣ "
+
+
 def check_untrusted_pattern(pattern: str) -> None:
     """Refuse a regex from untrusted input that could backtrack catastrophically.
 
     Python's ``re`` has no timeout, so a dataset row carrying ``(a+)+$`` hangs
     the whole evaluation on a modest input. This is a static screen, not a
-    proof of safety: it rejects patterns over :data:`MAX_ROW_PATTERN_LENGTH`
-    and any *quantified* sub-pattern that itself contains a quantifier or an
-    alternation -- ``(a+)+``, ``(a*)*``, ``(a|aa)+`` -- which are the shapes
-    behind exponential backtracking. Bounded repeats such as ``(ab){2}`` and
-    plain quantifiers such as ``\\d+`` pass.
+    proof of safety. It rejects:
+
+    * patterns over :data:`MAX_ROW_PATTERN_LENGTH`;
+    * a *quantified* sub-pattern that itself contains a quantifier or an
+      alternation, or that can match the empty string -- ``(a+)+``, ``(a*)*``,
+      ``(a|aa)+``, ``(?:a?){30}`` -- the shapes behind exponential
+      backtracking;
+    * two quantifiers in a row that can match the same character with nothing
+      mandatory between them -- ``\\d+\\d+``, ``a*a*a*b`` -- which backtrack
+      polynomially, one degree per quantifier;
+    * backreferences (``(a+)\\1``), which make matching NP-hard.
+
+    Bounded repeats such as ``(ab){2}``, plain quantifiers such as ``\\d+``, and
+    separated or disjoint ones such as ``\\d+\\.\\d+`` and ``\\s*\\d+`` pass.
+    What passes can still be quadratic for an unanchored search, which is why
+    :func:`regex_match` also bounds the input (:data:`MAX_ROW_PATTERN_INPUT`)
+    or the time (:data:`ROW_PATTERN_TIMEOUT`) for a row-supplied pattern.
 
     Raises:
         ValueError: If the pattern is too long, does not compile, or is
@@ -293,42 +325,379 @@ def check_untrusted_pattern(pattern: str) -> None:
         parsed = _sre_parse.parse(pattern)
     except re.error as exc:
         raise ValueError(f"row-supplied regex does not compile: {exc}") from exc
-    if _has_nested_repeat(parsed, inside_repeat=False):
+    hint = "or pass the pattern in code via regex_match(pattern=...)"
+    if _has_nested_repeat(parsed):
         raise ValueError(
             f"row-supplied regex {pattern!r} nests a quantifier or alternation inside a "
             "quantified group, which can backtrack catastrophically; rewrite it "
-            "without the nesting, or pass the pattern in code via regex_match(pattern=...)"
+            f"without the nesting, {hint}"
+        )
+    if _has_backreference(parsed):
+        raise ValueError(
+            f"row-supplied regex {pattern!r} uses a backreference, which cannot be "
+            f"matched in bounded time; rewrite it without one, {hint}"
+        )
+    if _has_adjacent_overlapping_repeats(parsed):
+        raise ValueError(
+            f"row-supplied regex {pattern!r} has consecutive quantifiers that can match "
+            "the same text (like \\d+\\d+), which backtracks polynomially; merge "
+            f"them into one quantifier, {hint}"
         )
 
 
-def _has_nested_repeat(subpattern: Any, *, inside_repeat: bool) -> bool:
-    repeat_ops = {_sre_constants.MAX_REPEAT, _sre_constants.MIN_REPEAT}
+def _repeat_ops() -> set[Any]:
+    ops = {_sre_constants.MAX_REPEAT, _sre_constants.MIN_REPEAT}
     possessive = getattr(_sre_constants, "POSSESSIVE_REPEAT", None)
     if possessive is not None:
-        repeat_ops.add(possessive)
+        ops.add(possessive)
+    return ops
+
+
+def _is_open_repeat(high: Any) -> bool:
+    """A repeat count large enough to backtrack like an unbounded one."""
+    return high is _sre_constants.MAXREPEAT or high > _LARGE_REPEAT
+
+
+def _nullable(subpattern: Any) -> bool:
+    """Whether ``subpattern`` can match the empty string."""
+    try:
+        low, _high = subpattern.getwidth()
+    except Exception:  # noqa: BLE001 -- unknown shape: assume the unsafe answer
+        return True
+    return bool(low == 0)
+
+
+def _repeat_limit(high: Any) -> float:
+    return math.inf if high is _sre_constants.MAXREPEAT else float(high)
+
+
+def _literal_branches_are_disjoint(branches: Any) -> bool:
+    """Alternatives that are plain literal strings starting with different characters.
+
+    ``(yes|no)+`` is deterministic: the next character picks the branch, so
+    there is nothing to backtrack over. ``(a|ab)+`` is not.
+    """
+    firsts: set[str] = set()
+    for branch in branches:
+        items = list(branch)
+        if not items or any(op is not _sre_constants.LITERAL for op, _av in items):
+            return False
+        first = chr(items[0][1]).lower()
+        if first in firsts:
+            return False
+        firsts.add(first)
+    return True
+
+
+def _has_nested_repeat(subpattern: Any, *, outer: float = 0.0) -> bool:
+    """A quantifier (or ambiguous alternation) inside a quantified group.
+
+    ``outer`` is the largest repeat count of the enclosing quantifiers: ``0``
+    outside any, ``inf`` under an open one. Two things are *not* nesting:
+
+    * an exact count (``\\d{3}``) is a fixed sequence, whatever encloses it:
+      ``(,\\d{3})*`` has one way to match;
+    * a small bounded repeat inside a small bounded repeat
+      (``(\\d{1,3}\\.){3}``): each iteration has ``k`` possible lengths, so
+      there are at most ``k ** outer`` ways to match, and that is allowed up
+      to :data:`_LARGE_REPEAT`. ``(a{1,8}){1,8}`` -- 8**8 ways -- is not.
+    """
+    repeat_ops = _repeat_ops()
     for op, av in subpattern:
         if op in repeat_ops:
-            _low, high, body = av
-            unbounded = high is _sre_constants.MAXREPEAT or high > 1
-            if unbounded and inside_repeat:
+            low, high, body = av
+            limit = _repeat_limit(high)
+            if limit > 1 and _nullable(body):
+                # (a?){30}, (a*)+: every iteration may consume nothing, so the
+                # engine tries every way of distributing the text over them.
                 return True
-            if _has_nested_repeat(body, inside_repeat=inside_repeat or unbounded):
+            choices = limit - low + 1  # how many lengths this repeat can take
+            if choices > 1 and outer:
+                if outer == math.inf or choices == math.inf:
+                    return True
+                if outer * math.log(choices) > math.log(_LARGE_REPEAT):
+                    return True
+            inner_outer = max(outer, limit) if limit > 1 else outer
+            if _has_nested_repeat(body, outer=inner_outer):
                 return True
         elif op is _sre_constants.SUBPATTERN:
-            if _has_nested_repeat(av[-1], inside_repeat=inside_repeat):
+            if _has_nested_repeat(av[-1], outer=outer):
                 return True
         elif op is _sre_constants.BRANCH:
-            if inside_repeat:
+            if outer and not _literal_branches_are_disjoint(av[1]):
                 return True
-            if any(_has_nested_repeat(b, inside_repeat=False) for b in av[1]):
+            if any(_has_nested_repeat(b, outer=outer) for b in av[1]):
                 return True
         elif op in (_sre_constants.ASSERT, _sre_constants.ASSERT_NOT):
-            if _has_nested_repeat(av[1], inside_repeat=inside_repeat):
+            if _has_nested_repeat(av[1], outer=outer):
                 return True
         elif getattr(_sre_constants, "ATOMIC_GROUP", None) is op:
-            if _has_nested_repeat(av, inside_repeat=inside_repeat):
+            if _has_nested_repeat(av, outer=outer):
                 return True
     return False
+
+
+def _children(op: Any, av: Any) -> list[Any]:
+    """The sub-patterns directly inside one parsed item."""
+    if op in _repeat_ops():
+        return [av[2]]
+    if op is _sre_constants.SUBPATTERN:
+        return [av[-1]]
+    if op is _sre_constants.BRANCH:
+        return list(av[1])
+    if op in (_sre_constants.ASSERT, _sre_constants.ASSERT_NOT):
+        return [av[1]]
+    if getattr(_sre_constants, "ATOMIC_GROUP", None) is op:
+        return [av]
+    return []
+
+
+def _has_backreference(subpattern: Any) -> bool:
+    groupref = {_sre_constants.GROUPREF, getattr(_sre_constants, "GROUPREF_EXISTS", None)}
+    groupref.add(getattr(_sre_constants, "GROUPREF_IGNORE", None))
+    for op, av in subpattern:
+        if op in groupref:
+            return True
+        if any(_has_backreference(child) for child in _children(op, av)):
+            return True
+    return False
+
+
+def _category_matcher(category: Any) -> Callable[[str], bool] | None:
+    name = str(category)
+    base: Callable[[str], bool] | None
+    if "DIGIT" in name:
+        base = str.isdigit
+    elif "SPACE" in name:
+        base = str.isspace
+    elif "WORD" in name:
+
+        def base(ch: str) -> bool:
+            return ch.isalnum() or ch == "_"
+
+    else:
+        return None
+    if "NOT_" in name:
+        positive = base
+
+        def negated(ch: str) -> bool:
+            return not positive(ch)
+
+        return negated
+    return base
+
+
+def _code_range(lo: int, hi: int) -> Callable[[str], bool]:
+    def _test(ch: str) -> bool:
+        return lo <= ord(ch) <= hi
+
+    return _test
+
+
+def _class_matcher(items: Any) -> Callable[[str], bool] | None:
+    """A predicate for the members of a ``[...]`` class, else ``None``."""
+    negate = False
+    tests: list[Callable[[str], bool]] = []
+    for op, av in items:
+        if op is _sre_constants.NEGATE:
+            negate = True
+        elif op is _sre_constants.LITERAL:
+            tests.append(_code_range(av, av))
+        elif op is _sre_constants.RANGE:
+            tests.append(_code_range(av[0], av[1]))
+        elif op is _sre_constants.CATEGORY:
+            test = _category_matcher(av)
+            if test is None:
+                return None
+            tests.append(test)
+        else:
+            return None
+
+    def _match(ch: str) -> bool:
+        # Case-insensitive matching is the default for regex_match, so compare
+        # every case form: [a-z]+ and [A-Z]+ overlap under IGNORECASE.
+        forms = {ch, ch.lower(), ch.upper()}
+        hit = any(test(form) for form in forms for test in tests)
+        return hit != negate
+
+    return _match
+
+
+def _single_char_matcher(body: Any) -> Callable[[str], bool] | None:
+    """A predicate for a repeat body that is exactly one character class, else ``None``."""
+    items = list(body)
+    if len(items) != 1:
+        return None
+    op, av = items[0]
+    if op is _sre_constants.SUBPATTERN:
+        return _single_char_matcher(av[-1])
+    if op is _sre_constants.LITERAL:
+        return _class_matcher([(op, av)])
+    if op is _sre_constants.ANY:
+        return _always
+    if op is _sre_constants.IN:
+        return _class_matcher(av)
+    return None
+
+
+def _first_char_matcher(body: Any) -> Callable[[str], bool] | None:
+    """A predicate for the mandatory first character of a multi-item body, else ``None``."""
+    items = list(body)
+    if not items:
+        return None
+    op, av = items[0]
+    if op is _sre_constants.SUBPATTERN:
+        return _first_char_matcher(av[-1])
+    if op is _sre_constants.LITERAL:
+        return _class_matcher([(op, av)])
+    if op is _sre_constants.ANY:
+        return _always
+    if op is _sre_constants.IN:
+        return _class_matcher(av)
+    return None
+
+
+def _always(_ch: str) -> bool:
+    return True
+
+
+def _may_overlap(first: Any, second: Any) -> bool:
+    """Whether two repeat bodies can match a common character (unsure -> ``True``)."""
+    a = _single_char_matcher(first)
+    # The later repeat only competes with the earlier one for the character it
+    # *starts* with: \d+(,\d{3})* is unambiguous because "," is not a digit.
+    b = _single_char_matcher(second) or _first_char_matcher(second)
+    if a is None or b is None:
+        return True
+    return any(a(ch) and b(ch) for ch in _OVERLAP_SAMPLE)
+
+
+def _has_adjacent_overlapping_repeats(subpattern: Any) -> bool:
+    """Two open quantifiers in sequence, nothing mandatory between, overlapping."""
+    repeat_ops = _repeat_ops()
+    pending: list[Any] = []  # bodies of open repeats not yet "closed" by a mandatory item
+    for op, av in subpattern:
+        if op in repeat_ops and _is_open_repeat(av[1]):
+            body = av[2]
+            if any(_may_overlap(prev, body) for prev in pending):
+                return True
+            if av[0] > 0:
+                # A mandatory repeat that shares no character with the ones
+                # before it separates them from what follows: in \d+\D+\d+
+                # the two \d+ can never compete for the same text.
+                pending = [body]
+            else:
+                pending.append(body)
+        elif op in repeat_ops:
+            # A small bounded repeat (x?, x{2,3}) between two open ones: it
+            # separates them only if it must consume something.
+            if av[0] > 0:
+                pending = []
+        elif op is _sre_constants.AT:
+            pass  # an anchor consumes nothing and separates nothing
+        else:
+            try:
+                low = _sre_parse.SubPattern(subpattern.state, [(op, av)]).getwidth()[0]
+            except Exception:  # noqa: BLE001
+                low = 1
+            if low > 0:
+                pending = []
+        if any(_has_adjacent_overlapping_repeats(child) for child in _children(op, av)):
+            return True
+    return False
+
+
+def _has_open_repeat(subpattern: Any) -> bool:
+    repeat_ops = _repeat_ops()
+    for op, av in subpattern:
+        if op in repeat_ops and _is_open_repeat(av[1]):
+            return True
+        if any(_has_open_repeat(child) for child in _children(op, av)):
+            return True
+    return False
+
+
+def _compile_row_pattern(source: str, flags: int) -> Callable[[str], bool]:
+    """Compile a row-supplied pattern into a bounded ``search`` predicate.
+
+    Two bounds, because the static screen admits patterns that are still
+    quadratic for an unanchored search and ``re`` cannot be interrupted:
+
+    * with the optional ``regex`` package installed, the search runs under
+      :data:`ROW_PATTERN_TIMEOUT` and a timeout is a row error;
+    * otherwise the output is limited to :data:`MAX_ROW_PATTERN_INPUT`
+      characters, and a longer output is a row error rather than a hang (or a
+      silently truncated search).
+    """
+    check_untrusted_pattern(source)
+    try:
+        # Optional: the only engine here with a timeout.
+        _regex: Any = importlib.import_module("regex")
+    except ImportError:
+        _regex = None
+    if _regex is not None:
+        try:
+            timed = _regex.compile(source, flags)
+        except Exception:  # noqa: BLE001 -- a syntax `regex` reads differently
+            timed = None
+        if timed is not None:
+
+            def _timed(text: str) -> bool:
+                try:
+                    return timed.search(text, timeout=ROW_PATTERN_TIMEOUT) is not None
+                except TimeoutError as exc:
+                    raise ValueError(
+                        f"row-supplied regex {source!r} did not finish within "
+                        f"{ROW_PATTERN_TIMEOUT}s on this output"
+                    ) from exc
+
+            return _timed
+    compiled = re.compile(source, flags)
+    # Without an open quantifier the search is linear, so nothing to bound.
+    bounded = _has_open_repeat(_sre_parse.parse(source))
+
+    def _bounded(text: str) -> bool:
+        if bounded and len(text) > MAX_ROW_PATTERN_INPUT:
+            raise ValueError(
+                f"output is {len(text)} characters, over the {MAX_ROW_PATTERN_INPUT}-"
+                "character limit for a row-supplied regex (Python's re has no timeout); "
+                "install the 'regex' package to lift the limit, or pass the pattern in "
+                "code via regex_match(pattern=...)"
+            )
+        return compiled.search(text) is not None
+
+    return _bounded
+
+
+class MetricNotApplicable(ValueError):
+    """A metric has nothing to measure on this row.
+
+    Raised by the reference metrics for a row with no ``expected`` value. It is
+    not a failure of the agent or of the metric: the evaluation harness leaves
+    such a row out of that metric's mean and reports how many rows were left
+    out, instead of counting it as a metric error. Raise it from a custom
+    metric for the same effect.
+
+    A subclass of :class:`ValueError`, so code that caught the ``ValueError``
+    these metrics used to raise keeps working.
+    """
+
+
+def _require_reference(name: str, expected: Any) -> None:
+    """Decline to score a row that has no reference.
+
+    ``expected is None`` means the row is unlabelled. Comparing an output to
+    "nothing" is not a measurement: an empty answer on an unlabelled row used
+    to come back as a perfect ``exact_match``. The metric does not apply to
+    that row (:class:`MetricNotApplicable`). Give the row an ``expected`` value
+    (``""`` if an empty answer really is the right one), or score mixed
+    datasets with ``checks`` so each row names the check that applies to it.
+    """
+    if expected is None:
+        raise MetricNotApplicable(
+            f"{name} has no reference for this row: expected is None. Label the row, "
+            "or use the 'checks' metric so each row declares how it is scored."
+        )
 
 
 # -- built-in metric factories ------------------------------------------------
@@ -345,11 +714,15 @@ def exact_match(*, normalize: bool = True, punctuation: bool | str = "edge") -> 
     mode = _punct_mode(punctuation)
 
     def _fn(output: Any, expected: Any) -> float:
+        _require_reference("exact_match", expected)
         if normalize:
-            same = normalize_text(output, strip_punct=mode) == normalize_text(
-                expected, strip_punct=mode
-            )
-            return 1.0 if same else 0.0
+            out = normalize_text(output, strip_punct=mode)
+            exp = normalize_text(expected, strip_punct=mode)
+            if not out and not exp:
+                # Both normalised away to nothing. That is only a match if the
+                # raw texts agree: "?" is not the empty answer.
+                return 1.0 if _to_text(output).strip() == _to_text(expected).strip() else 0.0
+            return 1.0 if out == exp else 0.0
         return 1.0 if output == expected else 0.0
 
     return Metric("exact_match", _fn)
@@ -370,6 +743,7 @@ def contains(*, normalize: bool = True, word_boundary: bool | None = None) -> Me
     bounded = normalize if word_boundary is None else word_boundary
 
     def _fn(output: Any, expected: Any) -> float:
+        _require_reference("contains", expected)
         out = normalize_text(output) if normalize else _to_text(output)
         exp = normalize_text(expected) if normalize else _to_text(expected)
         if not exp:
@@ -387,7 +761,9 @@ def _is_word(char: str) -> bool:
     return bool(re.match(r"\w", char))
 
 
-def regex_match(pattern: str | None = None, *, flags: int = re.IGNORECASE) -> Metric:
+def regex_match(
+    pattern: str | None = None, *, flags: int = re.IGNORECASE, untrusted: bool = False
+) -> Metric:
     """1.0 iff the output matches a regex.
 
     With an explicit ``pattern`` the expected value is ignored. Without one, the
@@ -395,30 +771,49 @@ def regex_match(pattern: str | None = None, *, flags: int = re.IGNORECASE) -> Me
     that carry a different acceptance regex per row).
 
     A row-supplied pattern is untrusted input: it is screened by
-    :func:`check_untrusted_pattern` (length cap, no nested quantifiers) before
-    it is compiled. A row with no pattern -- ``expected`` is ``None`` or empty
-    -- is an error for that row, not a pass: the empty pattern matches every
-    output, so scoring it 1.0 would hide an unlabeled row as a success.
+    :func:`check_untrusted_pattern` (length cap, no nested or consecutive
+    overlapping quantifiers, no backreferences) before it is compiled, and it
+    runs under a bound -- a timeout when the optional ``regex`` package is
+    installed, otherwise a :data:`MAX_ROW_PATTERN_INPUT`-character limit on the
+    output. That applies to a pattern taken from ``expected`` and to one given
+    in a row's ``{"check": {"name": "regex_match", "pattern": ...}}``. A row
+    with no pattern -- ``expected`` is ``None`` or empty -- is an error for
+    that row, not a pass: the empty pattern matches every output, so scoring
+    it 1.0 would hide an unlabeled row as a success.
+
+    Args:
+        pattern: The pattern, for every row. Written in code it is the
+            author's and is neither screened nor bounded.
+        flags: ``re`` flags.
+        untrusted: Treat ``pattern`` as untrusted input (screen and bound it).
+            Set automatically for a pattern that comes from a dataset row.
     """
-    compiled = re.compile(pattern, flags) if pattern is not None else None
-    cache: dict[str, re.Pattern[str]] = {}
+    row_search: Callable[[str], bool] | None = None
+    compiled: re.Pattern[str] | None = None
+    if pattern is not None and untrusted:
+        row_search = _compile_row_pattern(pattern, flags)
+    elif pattern is not None:
+        compiled = re.compile(pattern, flags)
+    cache: dict[str, Callable[[str], bool]] = {}
 
     def _fn(output: Any, expected: Any) -> float:
-        rx = compiled
-        if rx is None:
+        text = _to_text(output)
+        if compiled is not None:
+            return 1.0 if compiled.search(text) else 0.0
+        search = row_search
+        if search is None:
             source = _to_text(expected)
             if not source:
                 raise ValueError(
                     "regex_match has no pattern for this row: expected is empty and no "
                     "pattern= was given"
                 )
-            rx = cache.get(source)
-            if rx is None:
-                check_untrusted_pattern(source)
-                rx = re.compile(source, flags)
+            search = cache.get(source)
+            if search is None:
+                search = _compile_row_pattern(source, flags)
                 if len(cache) < 1024:
-                    cache[source] = rx
-        return 1.0 if rx.search(_to_text(output)) else 0.0
+                    cache[source] = search
+        return 1.0 if search(text) else 0.0
 
     return Metric("regex_match", _fn)
 
@@ -432,6 +827,7 @@ def token_f1() -> Metric:
     """
 
     def _fn(output: Any, expected: Any) -> float:
+        _require_reference("token_f1", expected)
         pred, gold = _tokens(output), _tokens(expected)
         if not pred and not gold:
             return 1.0
@@ -459,6 +855,7 @@ def jaccard() -> Metric:
     """Jaccard similarity over the set of tokens."""
 
     def _fn(output: Any, expected: Any) -> float:
+        _require_reference("jaccard", expected)
         a, b = set(_tokens(output)), set(_tokens(expected))
         if not a and not b:
             return 1.0
@@ -495,6 +892,7 @@ def numeric_close(
         raise ValueError(f"which must be one of {_NUMBER_PICKS}, got {which!r}")
 
     def _fn(output: Any, expected: Any) -> float:
+        _require_reference("numeric_close", expected)
         exp_num = _extract_number(expected)
         if exp_num is None or not math.isfinite(exp_num):
             return 0.0
@@ -517,6 +915,7 @@ def json_subset(*, strict_types: bool = True) -> Metric:
     """
 
     def _fn(output: Any, expected: Any) -> float:
+        _require_reference("json_subset", expected)
         out = _as_mapping(output)
         exp = _as_mapping(expected)
         if out is None or exp is None or not exp:
@@ -593,8 +992,13 @@ def field_match(
 
     def _fn(output: Any, expected: Any) -> float:
         out, exp = _as_mapping(output), _as_mapping(expected)
+        _require_reference(name or field, expected)
         if out is None or exp is None or field not in exp or field not in out:
             return missing
+        if exp[field] is None:
+            # An explicit null is a label here ("this field should be empty"),
+            # unlike a row with no `expected` at all.
+            return 1.0 if out[field] is None or _to_text(out[field]).strip() == "" else 0.0
         return inner(out[field], exp[field])
 
     return Metric(name or field, _fn, structural=True)
@@ -610,9 +1014,20 @@ def field_metrics(fields: Sequence[str], **options: Any) -> list[Metric]:
 
 
 def levenshtein_ratio() -> Metric:
-    """Normalised edit-distance similarity in ``[0, 1]`` (1.0 == identical)."""
+    """Normalised edit-distance similarity in ``[0, 1]`` (1.0 == identical).
+
+    Exact for any pair whose length product is within
+    :data:`LEVENSHTEIN_EXACT_CELLS` (about 100,000 x 100,000 characters, a
+    few seconds; two 10,000-character documents take milliseconds). Only
+    beyond that is the distance computed inside a diagonal band, so a row
+    costs a bounded amount of work: that result is still exact when the texts
+    are close (the true distance fits in the band) and is otherwise a
+    conservative *lower bound* on the similarity -- a long passage inserted or
+    moved can be under-credited, never over-credited.
+    """
 
     def _fn(output: Any, expected: Any) -> float:
+        _require_reference("levenshtein_ratio", expected)
         a, b = normalize_text(output), normalize_text(expected)
         if not a and not b:
             return 1.0
@@ -682,7 +1097,9 @@ def checks(
             metric_list = [resolved_default]
         else:
             spec_list = list(spec) if isinstance(spec, (list, tuple)) else [spec]
-            metric_list = [_resolve_check(item, judge_metric, cache) for item in spec_list]
+            metric_list = [
+                _resolve_check(item, judge_metric, cache, untrusted=True) for item in spec_list
+            ]
         if not metric_list:
             raise ValueError("example declares an empty check list")
         # The dispatcher is marked structural, so the harness hands it the
@@ -713,8 +1130,20 @@ def _judge_check_metric(judge: Any) -> Metric | None:
     return coerce_metric(judge, default_name="judge")
 
 
-def _resolve_check(spec: Any, judge_metric: Metric | None, cache: dict[Any, Metric]) -> Metric:
-    """Resolve one check specification into a :class:`Metric`."""
+def _resolve_check(
+    spec: Any,
+    judge_metric: Metric | None,
+    cache: dict[Any, Metric],
+    *,
+    untrusted: bool = False,
+) -> Metric:
+    """Resolve one check specification into a :class:`Metric`.
+
+    ``untrusted=True`` marks a specification read from a dataset row: a regex
+    it carries (``{"name": "regex_match", "pattern": ...}``, directly or as the
+    inner check of ``field_match``) is screened and bounded like a pattern in
+    ``expected``, instead of being compiled as if the author had written it.
+    """
     if isinstance(spec, Metric):
         return spec
     if callable(spec):
@@ -752,6 +1181,15 @@ def _resolve_check(spec: Any, judge_metric: Metric | None, cache: dict[Any, Metr
     factory = metric_factory(spec)
     if factory is None:
         raise KeyError(f"Unknown check {spec!r}. Available: {available_metric_names()}")
+    if untrusted and "pattern" in params:
+        if spec == "regex_match" or (
+            spec == "field_match" and params.get("check") == "regex_match"
+        ):
+            params["untrusted"] = True
+        else:
+            raise ValueError(
+                f"check {spec!r} does not take a row-supplied 'pattern'; only regex_match does"
+            )
     metric = factory(**params)
     if key is not None:
         cache[key] = metric
@@ -982,24 +1420,121 @@ def _mapping_from_text(text: str) -> dict[str, Any] | None:
     return None
 
 
-def _levenshtein(a: str, b: str) -> int:
+#: ``len(a) * len(b)`` up to which ``levenshtein_ratio`` is exact (the
+#: bit-parallel path, see :func:`_levenshtein_exact`). Past it the computation
+#: is confined to a diagonal band (see :func:`_levenshtein`).
+LEVENSHTEIN_EXACT_CELLS = 10_000_000_000
+
+#: Cells the banded fallback may fill; these are Python-level cells, so the
+#: budget is far smaller than the exact path's.
+LEVENSHTEIN_BAND_CELLS = 5_000_000
+
+
+def _levenshtein(a: str, b: str, *, max_cells: int | None = None) -> int:
+    """Edit distance between ``a`` and ``b``; banded past ``max_cells``.
+
+    Within the budget (``len(a) * len(b) <= max_cells``, default
+    :data:`LEVENSHTEIN_EXACT_CELLS`) this is the exact distance. Past it only a
+    band around the diagonal is filled, :data:`LEVENSHTEIN_BAND_CELLS` cells
+    wide in total (``max_cells`` when given). A band restricts the alignments considered, so the value returned
+    is exact whenever the true distance fits in the band and is otherwise an
+    over-estimate -- never an under-estimate.
+    """
     if a == b:
         return 0
     if not a:
         return len(b)
     if not b:
         return len(a)
-    # Two-row dynamic programming (O(min(len)) memory).
+    # A shared prefix or suffix costs nothing; dropping it shrinks the table.
+    start = 0
+    limit = min(len(a), len(b))
+    while start < limit and a[start] == b[start]:
+        start += 1
+    end = 0
+    while end < limit - start and a[-1 - end] == b[-1 - end]:
+        end += 1
+    a, b = a[start : len(a) - end], b[start : len(b) - end]
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
     if len(a) < len(b):
         a, b = b, a
-    previous = list(range(len(b) + 1))
-    for i, ca in enumerate(a, 1):
-        current = [i]
-        for j, cb in enumerate(b, 1):
-            cost = 0 if ca == cb else 1
-            current.append(min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + cost))
-        previous = current
-    return previous[-1]
+    n, m = len(a), len(b)
+    budget = LEVENSHTEIN_EXACT_CELLS if max_cells is None else max_cells
+    if n * m <= budget:
+        return _levenshtein_exact(a, b)
+    if max_cells is None:
+        budget = LEVENSHTEIN_BAND_CELLS
+    return _levenshtein_banded(a, b, max(1, budget // (2 * n)))
+
+
+def _levenshtein_exact(a: str, b: str) -> int:
+    """Exact edit distance, bit-parallel (Myers 1999, in Hyyro's formulation).
+
+    ``b`` (the shorter string) becomes one bit per character of an arbitrary-
+    precision integer, and each character of ``a`` updates the whole column in
+    a handful of big-integer operations, so the work is ``len(a) * len(b) / 64``
+    machine words instead of ``len(a) * len(b)`` Python-level cells -- two
+    10,000-character documents take milliseconds, not a minute.
+    """
+    m = len(b)
+    mask = (1 << m) - 1
+    top = 1 << (m - 1)
+    positions: dict[str, int] = {}
+    for index, char in enumerate(b):
+        positions[char] = positions.get(char, 0) | (1 << index)
+    plus, minus, score = mask, 0, m
+    for char in a:
+        eq = positions.get(char, 0)
+        xv = eq | minus
+        xh = (((eq & plus) + plus) ^ plus) | eq
+        ph = minus | (~(xh | plus) & mask)
+        mh = plus & xh
+        if ph & top:
+            score += 1
+        elif mh & top:
+            score -= 1
+        ph = ((ph << 1) | 1) & mask
+        mh = (mh << 1) & mask
+        plus = mh | (~(xv | ph) & mask)
+        minus = ph & xv
+    return score
+
+
+def _levenshtein_banded(a: str, b: str, half_width: int) -> int:
+    """Edit distance restricted to a band around the (scaled) diagonal.
+
+    ``a`` is the longer string. Row ``i`` fills columns within ``half_width``
+    of ``i * len(b) / len(a)``, so the band always contains both corners and
+    consecutive rows overlap. Cells outside it count as unreachable.
+    """
+    n, m = len(a), len(b)
+    inf = n + m + 1
+    lo_prev, hi_prev = 0, min(m, half_width)
+    previous = list(range(lo_prev, hi_prev + 1))
+    for i in range(1, n + 1):
+        centre = i * m // n
+        lo, hi = max(0, centre - half_width), min(m, centre + half_width)
+        ca = a[i - 1]
+        current: list[int] = []
+        for j in range(lo, hi + 1):
+            best = inf
+            if lo_prev <= j <= hi_prev:  # deletion from a
+                best = previous[j - lo_prev] + 1
+            if j > 0:
+                if j - 1 >= lo:  # insertion into a
+                    left = current[j - 1 - lo] + 1
+                    if left < best:
+                        best = left
+                if lo_prev <= j - 1 <= hi_prev:  # substitution / match
+                    diag = previous[j - 1 - lo_prev] + (0 if ca == b[j - 1] else 1)
+                    if diag < best:
+                        best = diag
+            current.append(best)
+        previous, lo_prev, hi_prev = current, lo, hi
+    return min(previous[m - lo_prev], n + m)
 
 
 __all__ = [
@@ -1024,7 +1559,11 @@ __all__ = [
     "metric_factory",
     "register_metric",
     "NonFiniteScoreError",
+    "MetricNotApplicable",
     "check_untrusted_pattern",
     "MAX_ROW_PATTERN_LENGTH",
+    "MAX_ROW_PATTERN_INPUT",
+    "ROW_PATTERN_TIMEOUT",
+    "LEVENSHTEIN_EXACT_CELLS",
     "get_metric",
 ]

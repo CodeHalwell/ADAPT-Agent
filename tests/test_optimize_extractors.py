@@ -57,8 +57,9 @@ def test_empty_stream_is_empty_text():
 def test_cyclic_structure_terminates():
     payload: dict = {}
     payload["output"] = payload  # self-referential
-    # Must terminate (bounded depth) and hand something back without raising.
-    extract_output_text(payload)
+    # Must terminate (bounded depth) and hand the structure back: there is no
+    # text at the bottom of a cycle.
+    assert extract_output_text(payload) is payload
 
 
 # -- Pydantic AI ----------------------------------------------------------------

@@ -31,6 +31,7 @@ Example -- an orchestrator with two specialist sub-agents::
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -313,12 +314,21 @@ class OptimizableAgent:
         """Capture current values of all parameters (for restore)."""
         return self._space.snapshot()
 
-    def apply(self, config: dict[str, Any]) -> None:
-        """Apply a candidate configuration to the live components."""
-        self._space.apply(config)
+    def apply(self, config: dict[str, Any], *, strict: bool = True) -> None:
+        """Apply a configuration to the live components.
+
+        Strict by default: an unknown key, a read-only parameter or a value
+        outside a parameter's ``bounds`` raises
+        :class:`~adapt_agent.exceptions.ConfigApplyError` before anything is
+        written, and a setter that raises (or has no effect) raises
+        :class:`~adapt_agent.exceptions.ParameterWriteError` after rolling the
+        call back. ``strict=False`` skips unknown and read-only keys instead.
+        See :meth:`SearchSpace.apply`.
+        """
+        self._space.apply(config, strict=strict)
 
     def restore(self, snapshot: dict[str, Any]) -> None:
-        """Restore a previously captured snapshot."""
+        """Restore a previously captured snapshot (raises if it could not)."""
         self._space.restore(snapshot)
 
     def describe(self) -> dict[str, Any]:
@@ -400,6 +410,27 @@ def wrap(
     :class:`OptimizableAgent` for what ``exclude``/``replace`` do.
     """
     if isinstance(target, OptimizableAgent):
+        ignored = [
+            label
+            for label, given in (
+                ("runner", runner is not None),
+                ("components", components is not None),
+                ("parameters", parameters is not None),
+                ("exclude", exclude is not None),
+            )
+            if given
+        ]
+        if ignored:
+            # Dropping them silently meant `optimize(target, parameters=[...])`
+            # searched the target's *old* space and reported on that.
+            warnings.warn(
+                f"wrap()/optimize() received {', '.join(ignored)}= together with an existing "
+                "OptimizableAgent; they are IGNORED because its runner and search space are "
+                "already built. Pass them to the OptimizableAgent constructor, or use "
+                "add_parameter().",
+                UserWarning,
+                stacklevel=3,
+            )
         return target
     if components is not None:
         return OptimizableAgent.from_components(

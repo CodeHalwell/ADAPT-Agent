@@ -4,7 +4,7 @@ ADAPT-Agent: Adversarial Defense & Policy Training for LLM Agents
 A comprehensive library for LLM agent optimization and security.
 """
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 # Core exports
 # Framework adapters

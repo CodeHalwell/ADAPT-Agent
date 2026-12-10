@@ -31,6 +31,7 @@ from typing import Any
 # "development" status and have renamed attributes before, which is why they
 # live in one block and are not imported from the (incubating) package itself.
 GEN_AI_OPERATION_NAME = "gen_ai.operation.name"
+GEN_AI_PROVIDER_NAME = "gen_ai.provider.name"
 GEN_AI_AGENT_ID = "gen_ai.agent.id"
 GEN_AI_AGENT_NAME = "gen_ai.agent.name"
 GEN_AI_TOOL_NAME = "gen_ai.tool.name"
@@ -94,14 +95,86 @@ def to_attributes(values: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _active_span_class(span_base: type) -> type:
+    """The span type the bridge puts in the context, built on OpenTelemetry's ``Span``.
+
+    ``start_trace`` and ``end_trace`` are separate calls, possibly in separate
+    threads, tasks or context copies, so the bridge cannot promise to take its
+    span off every context that ever saw it. What it can do is make a span
+    that is left behind harmless: this stand-in is the real span while the
+    trace runs, and once it has ended it *is* the span that was current
+    before it, for every purpose a later caller has -- parenting a new span,
+    reading the trace id, setting an attribute. A dead span is then never a
+    parent, wherever it lingers.
+    """
+
+    class ActiveSpan(span_base):
+        __slots__ = ("_span", "_previous", "_ended", "_bridge", "_attached", "_before")
+
+        def __init__(self, span: Any, previous: Any, bridge: Any, before: Any) -> None:
+            self._span = span
+            self._previous = previous
+            self._ended = False
+            self._bridge = bridge
+            self._attached: Any = None
+            self._before = before
+
+        def _target(self) -> Any:
+            return self._previous if self._ended else self._span
+
+        def get_span_context(self) -> Any:
+            return self._target().get_span_context()
+
+        def is_recording(self) -> bool:
+            return bool(self._target().is_recording())
+
+        def end(self, end_time: int | None = None) -> None:
+            self._target().end(end_time)
+
+        def set_attributes(self, attributes: Any) -> None:
+            self._target().set_attributes(attributes)
+
+        def set_attribute(self, key: str, value: Any) -> None:
+            self._target().set_attribute(key, value)
+
+        def add_event(self, *args: Any, **kwargs: Any) -> None:
+            self._target().add_event(*args, **kwargs)
+
+        def add_link(self, *args: Any, **kwargs: Any) -> None:
+            self._target().add_link(*args, **kwargs)
+
+        def update_name(self, name: str) -> None:
+            self._target().update_name(name)
+
+        def set_status(self, *args: Any, **kwargs: Any) -> None:
+            self._target().set_status(*args, **kwargs)
+
+        def record_exception(self, *args: Any, **kwargs: Any) -> None:
+            self._target().record_exception(*args, **kwargs)
+
+        def __getattr__(self, name: str) -> Any:
+            # ``name``, ``attributes``, ``context``: whatever the SDK's span
+            # offers beyond the API, for code that reads the current span.
+            if name.startswith("__"):
+                raise AttributeError(name)
+            return getattr(self._target(), name)
+
+    return ActiveSpan
+
+
 class SpanHandle:
-    """A started span plus the context token that made it current, if any."""
+    """A started span, and the stand-in that made it current, if any.
 
-    __slots__ = ("span", "token")
+    ``token`` is kept for callers that read it; it is always ``None`` (the
+    bridge no longer holds context tokens -- see :class:`OTelBridge`).
+    """
 
-    def __init__(self, span: Any, token: Any) -> None:
+    __slots__ = ("span", "token", "_active")
+
+    def __init__(self, span: Any, token: Any = None, active: Any = None) -> None:
         self.span = span
         self.token = token
+        self._active = active
 
 
 class OTelBridge:
@@ -122,6 +195,28 @@ class OTelBridge:
             ``start_trace`` and ``end_trace``, so spans the framework opens in
             between become its children. On by default.
 
+            ``start_trace`` and ``end_trace`` are separate calls, so this is
+            not a ``with`` block: a trace may be ended in another thread,
+            another task, or a copy of the context than the one that started
+            it, where the starting context cannot be reached. Two things
+            keep that safe. The span is taken off the context wherever the
+            bridge next runs and finds it ended on top (``start`` and ``end``
+            both look), without context tokens, so nothing is ever detached
+            in the wrong place. And until then, an ended span left current
+            behaves as the span that was current before it: a span a
+            framework opens afterwards is parented to the *enclosing* trace,
+            or is a root -- never to the trace that has ended.
+
+            Pass ``activate=False`` to leave the context alone entirely;
+            spans the framework opens are then siblings of the trace, not
+            children.
+        provider_name: ``gen_ai.provider.name`` to put on agent spans (the
+            GenAI conventions require it on ``invoke_agent`` spans; it names
+            the telemetry flavour, e.g. ``"openai"``, ``"aws.bedrock"``).
+            Omitted by default: a governance layer does not know which
+            provider the wrapped agent calls, and a guessed discriminator is
+            worse than none. Set it when you do know.
+
     Raises:
         MissingDependencyError: If ``opentelemetry-api`` is not installed --
             loudly, because an observer asked to export spans that silently
@@ -135,6 +230,7 @@ class OTelBridge:
         tracer_provider: Any = None,
         agent_operation_name: str = OPERATION_INVOKE_AGENT,
         activate: bool = True,
+        provider_name: str | None = None,
     ) -> None:
         try:
             from opentelemetry import context as otel_context
@@ -160,6 +256,30 @@ class OTelBridge:
         self.tracer = tracer
         self.agent_operation_name = agent_operation_name
         self.activate = activate
+        self.provider_name = provider_name
+        self._active_cls = _active_span_class(otel_trace.Span)
+
+    def _unwind(self) -> None:
+        """Take every *ended* span of ours off the top of this context.
+
+        Called wherever the bridge already runs (``start`` and ``end``). Not
+        with a token: a token can only be reset in the context that made it,
+        and this may be a different thread, task or context copy. The span
+        key is set back instead, which works in any of them.
+        """
+        while True:
+            current: Any = self._trace.get_current_span()
+            # Ours, and ended? (Another bridge's stand-in is left to it.)
+            if getattr(current, "_bridge", None) is not self or not current._ended:
+                return
+            if self._context.get_current() is current._attached:
+                # Nothing else changed since: put back the very context that
+                # was current before the trace started.
+                self._context.attach(current._before)
+            else:
+                # Other values were set meanwhile (baggage, a framework's
+                # own keys): keep them, and move only the span back.
+                self._context.attach(self._trace.set_span_in_context(current._previous))
 
     def start(
         self,
@@ -170,14 +290,24 @@ class OTelBridge:
         activate: bool | None = None,
     ) -> SpanHandle:
         """Start a span as a child of ``parent``, or of the current context."""
+        self._unwind()
+        if (
+            self.provider_name is not None
+            and attributes.get(GEN_AI_OPERATION_NAME) == self.agent_operation_name
+            and GEN_AI_PROVIDER_NAME not in attributes
+        ):
+            attributes = {**attributes, GEN_AI_PROVIDER_NAME: self.provider_name}
         ctx = self._trace.set_span_in_context(parent.span) if parent is not None else None
         span = self.tracer.start_span(
             name, context=ctx, kind=self._internal, attributes=to_attributes(attributes)
         )
-        token = None
-        if self.activate if activate is None else activate:
-            token = self._context.attach(self._trace.set_span_in_context(span))
-        return SpanHandle(span, token)
+        if not (self.activate if activate is None else activate):
+            return SpanHandle(span)
+        before = self._context.get_current()
+        active = self._active_cls(span, self._trace.get_current_span(before), self, before)
+        active._attached = self._trace.set_span_in_context(active, before)
+        self._context.attach(active._attached)
+        return SpanHandle(span, None, active)
 
     def ids(self, handle: SpanHandle) -> tuple[str, str] | None:
         """``(trace_id, span_id)`` as lowercase hex, or ``None`` for a no-op span."""
@@ -203,12 +333,8 @@ class OTelBridge:
         The status is left UNSET on success, as the conventions recommend for
         instrumentation; ``error_type`` marks it ERROR.
 
-        The context token is detached only when this span is still the current
-        one *here*. ``start_trace`` and ``end_trace`` are separate calls, and a
-        caller may end a trace from another thread or task than the one that
-        started it; detaching a token there raises inside OpenTelemetry (which
-        logs it as an error) and cannot restore anything meaningful anyway --
-        the context the token belongs to is the other thread's.
+        The span stops being current here if this context has it on top,
+        and otherwise wherever the bridge next finds it (see ``activate``).
         """
         span = handle.span
         if attributes:
@@ -217,9 +343,9 @@ class OTelBridge:
             span.set_attribute(ERROR_TYPE, error_type)
             span.set_status(self._status_cls(self._error_code, description))
         span.end()
-        token, handle.token = handle.token, None
-        if token is not None and self._trace.get_current_span() is span:
-            self._context.detach(token)
+        if handle._active is not None:
+            handle._active._ended = True
+        self._unwind()
 
 
 __all__ = [
@@ -239,6 +365,7 @@ __all__ = [
     "GEN_AI_AGENT_ID",
     "GEN_AI_AGENT_NAME",
     "GEN_AI_OPERATION_NAME",
+    "GEN_AI_PROVIDER_NAME",
     "GEN_AI_TOOL_CALL_ID",
     "GEN_AI_TOOL_NAME",
     "OPERATION_EXECUTE_TOOL",

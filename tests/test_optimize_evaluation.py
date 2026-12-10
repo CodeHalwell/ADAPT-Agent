@@ -379,15 +379,16 @@ def test_report_below_named_metric_excludes_errors():
     assert report.below("always", 0.0) == []
 
 
-def test_harness_cache_flag_is_noop_and_reevaluates():
-    # The reserved cache flag must not change behaviour: the agent is re-run.
+def test_harness_cache_flag_is_deprecated_and_reevaluates():
+    # The flag never cached anything; it now says so. The agent is re-run.
     calls = []
 
     def runner(x):
         calls.append(x)
         return x
 
-    h = EvaluationHarness(_echo_match(), cache=True)
+    with pytest.warns(DeprecationWarning, match="cache=True"):
+        h = EvaluationHarness(_echo_match(), cache=True)
     assert h.cache is True
     h.evaluate(runner, _dataset())
     h.evaluate(runner, _dataset())
@@ -442,7 +443,10 @@ def test_report_to_dict():
         "is_complete": True,
         "partial_metrics": [],
         "metric_samples": {"echo": 2},
+        "n_not_applicable": {},
         "avg_latency": report.avg_latency,
+        "n_agent_calls": 2,
+        "usage": {},
     }
     # aggregate is a copy, not the same object.
     assert d["aggregate"] is not report.aggregate

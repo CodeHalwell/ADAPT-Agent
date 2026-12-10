@@ -34,6 +34,7 @@ Quick start::
     print(result)   # baseline vs best, with the best config applied in place
 """
 
+from adapt_agent.optimization.calibration import JudgeCalibration, calibrate_judge
 from adapt_agent.optimization.config import (
     TrainingConfig,
     TrainingConfigError,
@@ -46,6 +47,8 @@ from adapt_agent.optimization.evaluation import (
     EvaluationHarness,
     EvaluationReport,
     ExampleResult,
+    HungAgentError,
+    RowTimeoutError,
     aresolve_runner,
     resolve_runner,
 )
@@ -59,10 +62,11 @@ from adapt_agent.optimization.extractors import (
     extract_usage,
     register_extractor,
 )
-from adapt_agent.optimization.judge import CompletionFn, JudgeVerdict, LLMJudge
+from adapt_agent.optimization.judge import CompletionFn, JudgeVerdict, LLMJudge, VerdictCache
 from adapt_agent.optimization.metrics import (
     BUILTIN_METRICS,
     Metric,
+    MetricNotApplicable,
     checks,
     contains,
     exact_match,
@@ -87,11 +91,13 @@ from adapt_agent.optimization.optimizers import (
     PipelineOptimizer,
     RandomSearchOptimizer,
     Trial,
+    TunedConfig,
     load_tuned_config,
     make_default_optimizer,
 )
 from adapt_agent.optimization.parameters import Parameter, ParameterKind, SearchSpace
 from adapt_agent.optimization.performance import AgentOptimizer
+from adapt_agent.optimization.pricing import set_model_prices, usage_cost
 from adapt_agent.optimization.proposers import (
     CandidateProposer,
     FewShotProposer,
@@ -110,6 +116,7 @@ from adapt_agent.optimization.providers import (
     EchoProvider,
     ModelProvider,
     OpenAIProvider,
+    RateLimiter,
     as_provider,
     available_providers,
     get_provider,
@@ -135,7 +142,11 @@ from adapt_agent.optimization.runners import (
     langgraph_inputs,
     openai_agents_runner,
 )
-from adapt_agent.optimization.significance import PairedComparison, compare_rows
+from adapt_agent.optimization.significance import (
+    PairedComparison,
+    compare_rows,
+    min_detectable_effect,
+)
 from adapt_agent.optimization.target import OptimizableAgent, wrap
 from adapt_agent.optimization.trajectory import (
     no_forbidden_tools,
@@ -146,9 +157,16 @@ from adapt_agent.optimization.trajectory import (
 )
 
 __all__ = [
+    "JudgeCalibration",
+    "RateLimiter",
+    "VerdictCache",
+    "calibrate_judge",
+    "set_model_prices",
+    "usage_cost",
     "DEFAULT_NONDETERMINISTIC_REPEATS",
     "PairedComparison",
     "compare_rows",
+    "min_detectable_effect",
     # legacy runtime metrics
     "AgentOptimizer",
     # parameters
@@ -174,6 +192,7 @@ __all__ = [
     "register_provider",
     # metrics
     "Metric",
+    "MetricNotApplicable",
     "exact_match",
     "contains",
     "regex_match",
@@ -191,6 +210,8 @@ __all__ = [
     "EvaluationHarness",
     "EvaluationReport",
     "ExampleResult",
+    "HungAgentError",
+    "RowTimeoutError",
     "resolve_runner",
     "aresolve_runner",
     "RetryPolicy",
@@ -242,6 +263,7 @@ __all__ = [
     "Optimizer",
     "OptimizationResult",
     "load_tuned_config",
+    "TunedConfig",
     "Trial",
     "GridSearchOptimizer",
     "RandomSearchOptimizer",

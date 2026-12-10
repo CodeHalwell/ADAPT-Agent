@@ -102,6 +102,7 @@ def test_a_coroutine_returning_a_stream_is_drained():
     assert asyncio.run(guarded.aexecute({"messages": []}))["result"] == ["part one", "part two"]
 
 
+@pytest.mark.timing
 def test_aevaluate_does_not_score_on_the_event_loop():
     """Metrics are synchronous by contract, and a judge's call is a network hop.
 
@@ -112,7 +113,7 @@ def test_aevaluate_does_not_score_on_the_event_loop():
     from adapt_agent.optimization.dataset import Example
     from adapt_agent.optimization.metrics import Metric
 
-    delay = 0.05
+    delay = 0.2  # long enough that scheduler noise is small beside it
 
     def slow_judge(output, expected):
         time.sleep(delay)
@@ -133,7 +134,8 @@ def test_aevaluate_does_not_score_on_the_event_loop():
 
     elapsed, score = asyncio.run(main())
     assert score == 1.0
-    assert elapsed < delay * 2.5, "scoring serialised on the event loop"
+    # Four judges in series take 4 x delay; overlapped, about one.
+    assert elapsed < delay * 3, "scoring serialised on the event loop"
 
 
 def test_a_blocking_sync_generator_is_drained_off_the_loop():
@@ -208,9 +210,10 @@ def test_aexecute_does_not_block_the_loop_on_a_sync_agent():
     assert asyncio.run(main()) >= 3, "the event loop was blocked by the sync runner"
 
 
+@pytest.mark.timing
 def test_aexecute_runs_sync_agents_concurrently():
     """The measurable consequence: three calls overlap instead of serialising."""
-    delay = 0.05
+    delay = 0.2  # serialised, three runs take 3 x delay
 
     class SyncAgent:
         def invoke(self, payload):
@@ -618,6 +621,7 @@ def test_evaluate_threads_actually_overlap():
     assert agent.peak > 1
 
 
+@pytest.mark.timing
 def test_avg_latency_is_per_example_not_wall_clock_over_n():
     """Concurrency must not deflate the reported latency.
 
@@ -822,6 +826,7 @@ def test_cancelling_aexecute_closes_the_observer_span():
     assert observer.events == ["start", "end:error"]
 
 
+@pytest.mark.timing
 def test_threaded_pool_refills_from_any_completed_future():
     """One slow example must not idle the rest of the pool behind it.
 

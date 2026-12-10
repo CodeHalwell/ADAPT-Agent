@@ -107,6 +107,64 @@ def redact_secrets(text: str) -> str:
     return text
 
 
+def describe_error(exc: BaseException, limit: int = 200) -> str:
+    """A description of ``exc`` that is safe to export in a span status.
+
+    An exception raised by a framework, a model client or the caller's own tool
+    routinely quotes what it was handling: a provider's 400 echoes the prompt,
+    a ``KeyError`` names the key, a validation error prints the value, a failed
+    request prints its ``Authorization`` header. A span status leaves the
+    process with the span, so that text would leave with it.
+
+    So nearly everything is reduced to its class name, which is what an
+    operator needs to tell a timeout from a crash. Two exceptions, both built
+    from fixed text and the operator's own configuration:
+
+    * :class:`~adapt_agent.exceptions.SecurityBlockedError` is described by its
+      threat *labels* -- ``SecurityBlockedError: firewall, tool:denied`` -- not
+      its message, which for a refused tool call quotes the tool name the
+      model chose. A ``tool:...:<name>`` label is cut before the name for the
+      same reason.
+    * :class:`~adapt_agent.exceptions.MissingDependencyError` keeps its message
+      (which package to install).
+
+    The library's other errors are not exempt: several wrap a provider's or a
+    metric's exception and repeat its text. The result is capped at ``limit``
+    and not escaped -- the observer escapes whatever it stores.
+    """
+    from adapt_agent.exceptions import MissingDependencyError, SecurityBlockedError
+
+    name = type(exc).__name__
+    if isinstance(exc, SecurityBlockedError):
+        labels = _distinct_labels(getattr(exc, "threats", None))
+        text = f"{name}: {', '.join(labels)}" if labels else name
+        return text[: max(limit, 0)]
+    if isinstance(exc, MissingDependencyError):
+        text = str(exc)
+        return text[: max(limit, 0)] if text else name
+    return name
+
+
+#: What a threat label may look like to be exported: an identifier, with the
+#: separators the gate and the policy engine use.
+_SAFE_LABEL_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+
+
+def _distinct_labels(threats: Any) -> list[str]:
+    """Threat labels fit to leave the process, each once, in order."""
+    labels: dict[str, None] = {}
+    if not isinstance(threats, (list, tuple)):
+        return []
+    for threat in threats:
+        if not isinstance(threat, str):
+            continue
+        if threat.startswith("tool:"):
+            # "tool:denied:<name>": the name is whatever the model wrote.
+            threat = ":".join(threat.split(":", 2)[:2])
+        labels.setdefault(threat if _SAFE_LABEL_RE.fullmatch(threat) else "other", None)
+    return list(labels)
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -183,6 +241,13 @@ class AgentObserver:
             ended in an error status and an exception's message. Exception text
             routinely quotes the prompt, the model's output or a credential, so
             it is kept short by default.
+        record_error_messages: What ``end_trace(error=exc)`` records as the
+            result when none is given. ``False`` (the default) records
+            :func:`describe_error` -- the message of the library's own errors,
+            and only the class name of anything else. ``True`` records the
+            exception's message whatever raised it (redacted, escaped and
+            capped at ``max_error_length``), as before 0.7.0; it is exported
+            as the span status description when ``otel`` is on.
         redactor: Callable applied to every stored free-text string *before*
             escaping and truncation, e.g. :func:`redact_secrets`. A redactor
             that raises makes the text be stored as ``"[redaction failed]"``,
@@ -205,6 +270,7 @@ class AgentObserver:
         max_error_length: int = 200,
         redactor: Callable[[str], str] | None = None,
         otel: Any = False,
+        record_error_messages: bool = False,
     ):
         for name, value in (
             ("max_logs", max_logs),
@@ -227,6 +293,7 @@ class AgentObserver:
         self.max_text_length = max_text_length
         self.max_error_length = max_error_length
         self.redactor = redactor
+        self.record_error_messages = bool(record_error_messages)
         self.otel = self._make_bridge(otel)
         # One lock for all state. The critical sections are a few dict/deque
         # operations each; text cleaning and every OpenTelemetry call (span
@@ -463,16 +530,21 @@ class AgentObserver:
                     victim = next(iter(self._traces))
                     self._stats["active_traces_evicted"] += 1
                     orphans.append((self._spans.pop(victim, None), "evicted"))
-                    logger.warning(
-                        "AgentObserver evicted an active trace (all %d stored traces are "
-                        "active); its end_trace will be counted as unknown",
-                        self.max_traces,
-                    )
                 del self._traces[victim]
                 self._clock.pop(victim, None)
             snapshot = self._snapshot(record)
 
         for orphan, reason in orphans:
+            if reason == "evicted":
+                # Logged after the lock is released: it is not reentrant, and a
+                # logging handler that writes back into this observer (a
+                # handler forwarding library logs to ``observer.log``) would
+                # wait on it for ever.
+                logger.warning(
+                    "AgentObserver evicted an active trace (all %d stored traces are "
+                    "active); its end_trace will be counted as unknown",
+                    self.max_traces,
+                )
             self._end_orphan_span(orphan, reason)
         return snapshot
 
@@ -512,7 +584,12 @@ class AgentObserver:
                 if isinstance(found, (list, tuple)):
                     threats = found
             if result is None:
-                result = self._clean(error, self.max_error_length)
+                described = (
+                    error
+                    if self.record_error_messages
+                    else describe_error(error, self.max_error_length)
+                )
+                result = self._clean(described, self.max_error_length)
         labels = self._clean_threats(threats)
         if failed and isinstance(result, str):
             result = self._clean(result, self.max_error_length)
@@ -1178,4 +1255,4 @@ class AgentObserver:
         return stats
 
 
-__all__ = ["AgentObserver", "ToolSpan", "escape_text", "redact_secrets"]
+__all__ = ["AgentObserver", "ToolSpan", "describe_error", "escape_text", "redact_secrets"]

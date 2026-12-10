@@ -24,7 +24,9 @@ pip install adapt-agent          # or: uv add adapt-agent
 The core install is dependency-light. Framework extras (`adapt-agent[langgraph]`,
 `[microsoft-agent-framework]`, `[google-adk]`, `[pydantic-ai]`, `[crewai]`,
 `[openai-agents]`, `[claude-agent]`) install the framework itself — you need one
-only if your agent already uses it. `[otel]` adds the OpenTelemetry bridge.
+only if your agent already uses it. `[otel]` adds the OpenTelemetry bridge. An
+LLM judge needs its provider's SDK: `[anthropic]`, `[openai]`, `[gemini]`, or
+`[judges]` for all three.
 **Install one framework per environment**: `[all]` omits CrewAI (it pins
 `openai<3`), so give CrewAI its own environment.
 
@@ -143,8 +145,12 @@ Things to decide, and get right, because each fails quietly:
   the binding's state has no such key. `add_rule` rejects an unknown `action`
   (`warn`, `block`, `modify`, `require_approval`) or `severity`. Keep `message`
   rules and `state` rules on separate enforcers; tool rules name `tool`.
-* **The Claude Agent SDK binding is unverified against the real CLI**, and
-  LangGraph MCP tools are untested; CrewAI A2A delegation is not hooked.
+* **Know what was not exercised.** The Claude Agent SDK binding is verified
+  against the real CLI with a scripted model (deny, replaced result, blocked
+  prompt, ask, hook timeout), but not for sub-agents or the results of the
+  CLI's web tools. Google ADK live (`run_live`) output is screened per event,
+  never held back. LangGraph MCP tools are untested; CrewAI A2A delegation is
+  not hooked.
 
 ### Wrapping the boundary
 
@@ -307,7 +313,8 @@ adapt evaluate "myapp.agents:build()" --data evals/golden.jsonl \
 ```
 
 Exit codes: `0` passed, `1` could not run, `2` usage, `3` `--fail-under` missed,
-`4` rows errored (**always** when every row errored), `5` rows dropped as transient
+`4` rows errored (**always** when every row errored, or a metric failed on every
+row), `5` rows dropped as transient
 (**always** when every row was), `6` regressed against the baseline. **Without a
 gate flag an eval scoring 0% still exits 0**, so always pass `--fail-under`. An
 exception raised by your agent is a failed row, not a dropped one.
@@ -341,14 +348,32 @@ result.to_config("specialists/.config/tuned.yaml")   # reviewable file, not just
 **`improved` is a significance verdict, not `best_score > baseline_score`.** A
 candidate is accepted only when it wins an exact paired test (`alpha`, default
 `0.05`), a non-deterministic target is measured `repeats` times, and the final
-verdict needs a gain on held-out data (`val_dataset`, or an automatic split from
-about 38 rows). On fewer than five rows the best guess is still applied but
+verdict is confirmed on held-out data when there is some (`val_dataset`, or an
+automatic split once the golden set has about 200 rows); otherwise it rests on
+the training rows, corrected for the candidates tried, and `result.verified` is
+`False`. Quote `result.headline_improvement`, not `improvement` (training rows
+flatter the winner); `result.inconclusive` means a held-out gain was seen but
+could not be confirmed. On fewer than five rows the best guess is still applied but
 `improved` is `False`: say so rather than reporting a win. A winner that shows no
 held-out gain is **not applied** (`validation_rejected`, `rejected_config`).
 `to_config` writes `{component: {parameter: value}}` YAML for an
 **optimize → diff → review → commit** loop — machine-rewritten prompts should not
 reach production unread. `adapt-agent optimize` takes `--alpha`, `--repeats`,
-`--holdout-fraction`, `--val-data`, `--save-config`.
+`--holdout-fraction`, `--val-data`, `--save-config`, and the run limits
+`--max-agent-calls`, `--max-seconds`, `--max-tokens`, `--timeout`,
+`--checkpoint` / `--checkpoint-tag`, `--verify cv` / `--cv-folds` for a set too
+small to hold rows back, and `--constraint "latency_p95<=1.2"` to refuse a
+candidate that is slower or dearer than the baseline allows (in Python: the same names on the optimizer,
+`EvaluationHarness(timeout=)` and `checkpoint_path=`). The token and cost limits
+count the agent, the scoring judge and the proposers' rewrites
+(`proposer_*` in `result.usage`). In an event loop, `await
+optimizer.aoptimize(...)` is the same call; a cancellation restores the agent
+and leaves the trials so far on `optimizer.partial_result`. `agent.apply(config)` is
+strict and raises `ConfigApplyError` on a key the agent no longer has;
+`load_tuned_config(path, agent=agent)` warns when the agent has drifted. **Without `--save-config`
+the CLI's winner is printed and then lost** when the process exits; `--output`
+writes the full result as JSON and `--fail-if-not-improved` exits `7` when
+`improved` is false.
 `references/optimization.md` covers multi-agent systems, the other strategies and
 the declarative `adapt-agent train config.yaml` flow.
 
@@ -370,8 +395,9 @@ the declarative `adapt-agent train config.yaml` flow.
   (so `report.is_complete` is `False`). **Your agent's own exceptions are failures**
   unless they show infrastructure provenance. Gate on `--fail-on-incomplete`.
 - **Default model IDs changed** (`claude-opus-5-5`, `gpt-5.6-luna`,
-  `gemini-3.5-flash`) and SDK clients run with `max_retries=0`; Azure needs an
-  explicit `api_version`. Pass `model=` to pin.
+  `gemini-3.8-flash`) and SDK clients run with `max_retries=0`; Azure needs an
+  explicit `api_version`. Azure, Groq, Together, OpenRouter, Ollama and Hugging
+  Face have **no** default model: pass `model=`. Pin it for the others too.
 - **A structured (non-text) output survives extraction unchanged**, so score it
   with `json_subset` or `field_metrics`, not `exact_match`.
 - **Unlabeled rows are fine** for judge-graded evals; `expected` is optional.

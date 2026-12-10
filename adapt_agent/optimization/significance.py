@@ -26,6 +26,7 @@ verdict, rather than letting a perfect-looking sweep on four rows read as proof.
 
 from __future__ import annotations
 
+import bisect
 import math
 import random
 from collections.abc import Iterable, Sequence
@@ -45,6 +46,12 @@ _NORMAL_APPROX_MIN_ROWS = 30
 #: Monte Carlo draws when neither exact enumeration nor the normal
 #: approximation is appropriate.
 _MONTE_CARLO_DRAWS = 20_000
+#: The best-of-family test enumerates every sign assignment up to this many
+#: changed rows, and samples above it (bounded work: draws x candidates x rows).
+_MAX_STAT_EXACT_ROWS = 12
+_MAX_STAT_MIN_DRAWS = 400
+_MAX_STAT_MAX_DRAWS = 5_000
+_MAX_STAT_WORK = 4_000_000
 #: Bootstrap resamples for the reported interval, and the row count above which
 #: a normal interval replaces the bootstrap (to keep long runs cheap).
 _BOOTSTRAP_RESAMPLES = 2_000
@@ -67,6 +74,27 @@ def min_rows_for_significance(alpha: float) -> int:
     return max(1, math.ceil(math.log(alpha) / math.log(0.5) - 1e-9))
 
 
+def min_detectable_effect(n_rows: int, alpha: float) -> float | None:
+    """The smallest mean gain a pass/fail metric could ever show as significant.
+
+    The most favourable outcome for a given gain is "some rows improve, none
+    regress", and with ``k`` such rows the one-sided p-value is ``0.5 ** k``.
+    Reaching ``alpha`` therefore needs ``k = min_rows_for_significance(alpha)``
+    improved rows, i.e. a mean gain of at least ``k / n_rows`` -- with any
+    regression at all it needs more. This is a floor on what the check can
+    confirm, not a power calculation: a true gain *equal* to it is confirmed
+    only about half the time.
+
+    Returns ``None`` when ``n_rows`` is too small for any outcome to be
+    significant. For a graded (non 0/1) metric the figure is in units of
+    "rows that fully flip", so read it as an upper bound on sensitivity.
+    """
+    needed = min_rows_for_significance(alpha)
+    if n_rows < needed:
+        return None
+    return needed / n_rows
+
+
 @dataclass(frozen=True)
 class PairedComparison:
     """The outcome of a paired comparison between two configurations.
@@ -84,9 +112,14 @@ class PairedComparison:
         alpha: Significance level the verdict uses.
         min_effect: Minimum mean delta required on top of significance.
         repeats: Measurements per configuration that were averaged per row.
-        ci_low: Lower end of a two-sided ``1 - alpha`` interval for
+        ci_low: Lower end of a two-sided ``1 - 2 * alpha`` interval for
             :attr:`delta`, when one was computed (bootstrap, or a normal
-            interval on long runs). For reporting; the verdict uses the test.
+            interval on long runs) -- a 90% interval at ``alpha=0.05``. That
+            width is the one consistent with the **one-sided** test at
+            ``alpha``: its lower end is a one-sided ``1 - alpha`` lower bound,
+            so a significant gain has ``ci_low`` above zero (up to the
+            difference between a bootstrap and an exact test). For reporting;
+            the verdict uses the test.
         ci_high: Upper end of that interval.
     """
 
@@ -107,8 +140,36 @@ class PairedComparison:
         return min_rows_for_significance(self.alpha)
 
     @property
+    def n_changed(self) -> int:
+        """Rows whose score differs between the two configurations (non-ties).
+
+        Only these carry evidence: the test conditions on them, so a
+        comparison is significant only if at least :attr:`min_rows` rows
+        changed, however many were compared.
+        """
+        return self.n_better + self.n_worse
+
+    @property
+    def confidence(self) -> float:
+        """Coverage of the ``[ci_low, ci_high]`` interval (``1 - 2 * alpha``)."""
+        return max(0.0, 1.0 - 2.0 * self.alpha)
+
+    @property
+    def min_detectable_effect(self) -> float | None:
+        """See :func:`min_detectable_effect`, for this comparison's rows."""
+        return min_detectable_effect(self.n_rows, self.alpha)
+
+    @property
     def decidable(self) -> bool:
-        """Whether this many rows could have shown significance at all."""
+        """Whether this many rows could have shown significance at all.
+
+        Counts every compared row, ties included, on purpose. A comparison
+        that is *not* decidable may be accepted on its point estimate
+        (``allow_small_sample``); counting only the rows that changed would
+        extend that leniency to "three of thirty rows moved", which is a real
+        absence of evidence rather than a dataset too small to hold any. See
+        :attr:`n_changed` for the rows that actually carry the test.
+        """
         return self.n_rows >= self.min_rows
 
     @property
@@ -120,7 +181,7 @@ class PairedComparison:
         """A one-line, human-readable account of the comparison."""
         interval = ""
         if self.ci_low is not None and self.ci_high is not None:
-            interval = f", {1 - self.alpha:.0%} CI [{self.ci_low:+.4f}, {self.ci_high:+.4f}]"
+            interval = f", {self.confidence:.0%} CI [{self.ci_low:+.4f}, {self.ci_high:+.4f}]"
         text = (
             f"delta {self.delta:+.4f} over {self.n_rows} row(s) "
             f"({self.n_better} better, {self.n_worse} worse{interval}), "
@@ -134,6 +195,11 @@ class PairedComparison:
                 f"(even if every row improved, p={0.5 ** self.n_rows:.4f}; "
                 f"at least {self.min_rows} needed)"
             )
+        elif self.n_changed < self.min_rows and self.delta > 0:
+            text += (
+                f"; only {self.n_changed} row(s) changed, and at least {self.min_rows} must "
+                "improve for a gain to be significant"
+            )
         return text
 
     def to_dict(self) -> dict[str, Any]:
@@ -145,6 +211,9 @@ class PairedComparison:
             "n_rows": self.n_rows,
             "n_better": self.n_better,
             "n_worse": self.n_worse,
+            "n_changed": self.n_changed,
+            "confidence": self.confidence,
+            "min_detectable_effect": self.min_detectable_effect,
             "repeats": self.repeats,
             "alpha": self.alpha,
             "min_effect": self.min_effect,
@@ -175,6 +244,10 @@ def row_scores(report: EvaluationReport | None) -> list[float | None] | None:
             return None
         seen += 1
         if result.transient or primary in result.transient_metrics:
+            continue
+        if primary in getattr(result, "not_applicable", ()):
+            # The primary metric had nothing to say about this row (no
+            # reference to compare with); it pairs with nothing.
             continue
         scores[result.index] = float(result.scores.get(primary, 0.0))
     return scores if seen == n_rows else None
@@ -227,8 +300,9 @@ def compare_rows(
         min_effect: Mean delta that must be exceeded as well.
         exclude: Row indices to leave out (e.g. rows a candidate was built from).
         repeats: Recorded on the result; the scores are already averaged.
-        interval: Also compute a two-sided ``1 - alpha`` interval for the mean
-            delta (a seeded bootstrap; normal on long runs). Costs more than
+        interval: Also compute a two-sided ``1 - 2 * alpha`` interval for the
+            mean delta (a seeded bootstrap; normal on long runs), matching the
+            one-sided test. Costs more than
             the test, so the search leaves it off and the final verdict asks.
         seed: Seed for any resampling, so a result is reproducible.
     """
@@ -288,6 +362,189 @@ def sign_flip_p_value(deltas: Sequence[float], *, seed: int | None = 0) -> float
     return (hits + 1) / (_MONTE_CARLO_DRAWS + 1)
 
 
+def selection_adjusted_p_value(
+    best: Sequence[float],
+    family: Sequence[Sequence[float]],
+    *,
+    seed: int | None = 0,
+) -> float:
+    """One-sided p-value for the *best of several* candidates on the same rows.
+
+    ``best`` holds the winner's per-row deltas against the baseline and
+    ``family`` those of every candidate the search compared on those rows (the
+    winner included or not; it is added). Testing the winner alone ignores that
+    it was picked for scoring highest on exactly these rows. Here the null
+    distribution is that of the **largest studentised gain** across the
+    family: each row's sign is flipped for all candidates together -- which
+    keeps the correlation between candidates that share most of a
+    configuration -- and the p-value is the share of sign assignments under
+    which some candidate does at least as well as the winner did
+    (Westfall-Young "max-T"). With one candidate it is the plain sign-flip
+    test; it is never smaller than that.
+
+    Each candidate's statistic is ``sum(d) / sqrt(sum(d ** 2))``: its total
+    gain in units of its own noise. The denominator does not change when
+    signs are flipped, so the test stays exact, and it puts every candidate
+    on one scale. Comparing raw sums instead lets a rival that merely
+    *changes many rows* -- thirty flips in both directions, no gain -- swing
+    further under the null than a clean winner that fixes twelve rows and
+    breaks none, and so mask it: with fifty such rivals on sixty rows the raw
+    version discarded that winner 96% of the time, worse than dividing the
+    level by fifty.
+
+    A candidate that is clearly *worse* than the baseline is left out of the
+    family (the recentring of Hansen's test for superior predictive ability:
+    mean delta below ``-se * sqrt(2 ln ln n)``). Flipping its signs would turn
+    a large real loss into a large imaginary gain, and one bad candidate would
+    then hide every real improvement found beside it.
+
+    Exact for up to 12 changed rows, a seeded Monte Carlo estimate above.
+    """
+    n = len(best)
+    observed_sum = sum(best)
+    best_norm = math.sqrt(sum(d * d for d in best))
+    if observed_sum <= _TIE or best_norm <= _TIE:
+        return 1.0
+    observed = observed_sum / best_norm
+    threshold = observed - 1e-9
+    columns: list[list[float]] = []
+    seen: set[tuple[float, ...]] = set()
+    first = tuple(best)
+    used: list[tuple[float, ...]] = []
+    for candidate in [first, *family]:
+        vector = candidate if candidate is first else tuple(candidate)
+        if len(vector) != n or vector in seen:
+            continue
+        seen.add(vector)
+        norm = math.sqrt(sum(d * d for d in vector))
+        if norm <= _TIE:
+            continue
+        # A candidate that cannot reach the winner's statistic under any signs
+        # (every changed row counted in its favour) can never be the maximum.
+        if sum(abs(d) for d in vector) / norm < threshold:
+            continue
+        if vector is not first and _clearly_worse(vector):
+            continue
+        used.append(tuple(d / norm for d in vector))
+    rows = [i for i in range(n) if any(abs(v[i]) > _TIE for v in used)]
+    if not rows:
+        return 1.0
+    columns = [[v[i] for i in rows] for v in used]
+
+    def reached(signs: Sequence[float]) -> bool:
+        for column in columns:
+            if sum(s * d for s, d in zip(signs, column, strict=True)) >= threshold:
+                return True
+        return False
+
+    if len(rows) <= _MAX_STAT_EXACT_ROWS:
+        hits = 0
+        total: int = 2 ** len(rows)
+        for pattern in range(total):
+            signs = [1.0 if pattern >> bit & 1 else -1.0 for bit in range(len(rows))]
+            if reached(signs):
+                hits += 1
+        return hits / total
+    work = max(1, len(rows) * len(columns))
+    draws = max(_MAX_STAT_MIN_DRAWS, min(_MAX_STAT_MAX_DRAWS, _MAX_STAT_WORK // work))
+    rng = random.Random(seed)
+    hits = 0
+    for _ in range(draws):
+        if reached([1.0 if rng.random() < 0.5 else -1.0 for _ in rows]):
+            hits += 1
+    return (hits + 1) / (draws + 1)
+
+
+def selection_adjusted_min_detectable_effect(
+    family: Sequence[Sequence[float]],
+    n_rows: int,
+    alpha: float,
+    *,
+    seed: int | None = 0,
+) -> float | None:
+    """The smallest gain the *selection-adjusted* check could have confirmed.
+
+    :func:`min_detectable_effect` is the floor for one candidate chosen in
+    advance: ``k`` rows improve, none regress, ``0.5 ** k <= alpha``. A winner
+    picked as the best of several is tested against the largest studentised
+    gain across the whole family (:func:`selection_adjusted_p_value`), and
+    that asks for more. The most favourable winner -- ``k`` rows improved,
+    none broken -- has the statistic ``sqrt(k)``, and its adjusted p-value is
+    at least the share of sign assignments under which *some candidate in
+    ``family``* reaches ``sqrt(k)``. This returns ``k / n_rows`` for the
+    smallest ``k`` at which that share is at most ``alpha`` (and
+    ``0.5 ** k <= alpha`` too).
+
+    ``family`` holds the per-row deltas against the baseline of every
+    candidate the search compared, each of length ``n_rows``. Like the plain
+    figure this is a floor, not a power calculation: a gain below it could not
+    have been confirmed on these rows beside these candidates, whichever rows
+    it fell on; a gain equal to it is confirmed only some of the time. It is
+    never below :func:`min_detectable_effect`, and equals it for a family
+    that never changes a row. Candidates clearly worse than the baseline are
+    left out, as the test leaves them out.
+
+    Returns ``None`` when no gain on ``n_rows`` rows could have been confirmed
+    at all. Exact for up to 12 changed rows, a seeded Monte Carlo estimate
+    above (the same rule as the test).
+    """
+    needed = min_rows_for_significance(alpha)
+    if n_rows < needed:
+        return None
+    used: list[tuple[float, ...]] = []
+    seen: set[tuple[float, ...]] = set()
+    for candidate in family:
+        vector = tuple(candidate)
+        if len(vector) != n_rows or vector in seen:
+            continue
+        seen.add(vector)
+        norm = math.sqrt(sum(d * d for d in vector))
+        if norm <= _TIE or _clearly_worse(vector):
+            continue
+        used.append(tuple(d / norm for d in vector))
+    rows = [i for i in range(n_rows) if any(abs(v[i]) > _TIE for v in used)]
+    if not rows:
+        return needed / n_rows
+    columns = [[v[i] for i in rows] for v in used]
+
+    def largest(signs: Sequence[float]) -> float:
+        return max(sum(s * d for s, d in zip(signs, column, strict=True)) for column in columns)
+
+    exact = len(rows) <= _MAX_STAT_EXACT_ROWS
+    if exact:
+        maxima = [
+            largest([1.0 if pattern >> bit & 1 else -1.0 for bit in range(len(rows))])
+            for pattern in range(2 ** len(rows))
+        ]
+    else:
+        work = max(1, len(rows) * len(columns))
+        draws = max(_MAX_STAT_MIN_DRAWS, min(_MAX_STAT_MAX_DRAWS, _MAX_STAT_WORK // work))
+        rng = random.Random(seed)
+        maxima = [
+            largest([1.0 if rng.random() < 0.5 else -1.0 for _ in rows]) for _ in range(draws)
+        ]
+    maxima.sort()
+    for k in range(needed, n_rows + 1):
+        hits = len(maxima) - bisect.bisect_left(maxima, math.sqrt(k) - 1e-9)
+        share = hits / len(maxima) if exact else (hits + 1) / (len(maxima) + 1)
+        if share <= alpha:
+            return k / n_rows
+    return None
+
+
+def _clearly_worse(deltas: Sequence[float]) -> bool:
+    """Whether a candidate's mean delta is far enough below zero to leave the family."""
+    n = len(deltas)
+    if n < 3:
+        return False
+    mean = sum(deltas) / n
+    if mean >= 0:
+        return False
+    variance = sum((d - mean) ** 2 for d in deltas) / (n - 1)
+    standard_error = math.sqrt(variance / n)
+    return mean < -standard_error * math.sqrt(2 * math.log(math.log(n)))
+
+
 def _exact_tail(scaled: Sequence[int], observed: int) -> float | None:
     """Exact ``P(sum >= observed)`` over all sign assignments, or ``None``.
 
@@ -313,21 +570,29 @@ def _exact_tail(scaled: Sequence[int], observed: int) -> float | None:
 
 
 def _interval(deltas: Sequence[float], alpha: float, seed: int | None) -> tuple[float, float]:
-    """Two-sided ``1 - alpha`` interval for the mean delta."""
+    """Two-sided ``1 - 2 * alpha`` interval for the mean delta.
+
+    Each tail holds ``alpha``, so the lower end is the one-sided ``1 - alpha``
+    lower bound that corresponds to the one-sided test the verdict uses. (A
+    two-sided ``1 - alpha`` interval, reported before, put ``alpha / 2`` in
+    each tail and so routinely included zero for a gain the test called
+    significant.)
+    """
     n = len(deltas)
     mean = sum(deltas) / n
     if n == 1:
         return mean, mean
+    tail = min(alpha, 0.5)
     if n > _BOOTSTRAP_MAX_ROWS:
         variance = sum((d - mean) ** 2 for d in deltas) / (n - 1)
-        half = NormalDist().inv_cdf(1 - alpha / 2) * math.sqrt(variance / n)
+        half = NormalDist().inv_cdf(1 - tail) * math.sqrt(variance / n)
         return mean - half, mean + half
     rng = random.Random(seed)
     means = sorted(
         sum(deltas[rng.randrange(n)] for _ in range(n)) / n for _ in range(_BOOTSTRAP_RESAMPLES)
     )
-    low = means[int(math.floor((alpha / 2) * (_BOOTSTRAP_RESAMPLES - 1)))]
-    high = means[int(math.ceil((1 - alpha / 2) * (_BOOTSTRAP_RESAMPLES - 1)))]
+    low = means[int(math.floor(tail * (_BOOTSTRAP_RESAMPLES - 1)))]
+    high = means[int(math.ceil((1 - tail) * (_BOOTSTRAP_RESAMPLES - 1)))]
     return low, high
 
 
@@ -335,8 +600,11 @@ __all__ = [
     "PairedComparison",
     "compare_rows",
     "mean_rows",
+    "min_detectable_effect",
     "min_rows_for_significance",
     "row_scores",
     "rows_differ",
+    "selection_adjusted_min_detectable_effect",
+    "selection_adjusted_p_value",
     "sign_flip_p_value",
 ]

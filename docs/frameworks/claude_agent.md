@@ -54,11 +54,39 @@ async for message in query(prompt="...", options=options):
     ...
 ```
 
-> **Not verified end to end.** The CLI cannot run offline, so the test-suite
-> (`tests/test_real_claude_agent.py`) drives the hook callables directly with
-> inputs shaped like the SDK's `*HookInput` TypedDicts and validates every output
-> against the SDK's output TypedDicts. How the CLI *acts* on those outputs rests
-> on the SDK's own documentation strings, quoted below.
+> **Verified against a live CLI, with a scripted model.** Two layers of tests,
+> both on the installed SDK and at the declared floor (0.2.177):
+>
+> - `tests/test_real_claude_agent.py` — the Python side of the control channel.
+>   The hook callables, called with inputs shaped like the SDK's `*HookInput`
+>   TypedDicts, return only keys and values the SDK's output TypedDicts define;
+>   and through the SDK's own client and control protocol (with a stand-in for
+>   the CLI process) every hook is registered with its `timeout` and
+>   `onFailure`, and answered in the SDK's wire form.
+> - `tests/test_real_claude_cli.py` — the **real CLI** (the binary bundled in
+>   the `claude-agent-sdk` wheel; 2.1.317 and 2.1.337 at the time of writing)
+>   running its real agent loop, with only the model replaced by a local
+>   stand-in for the Messages API. It asserts on what the CLI did: whether the
+>   tool body ran and what the next model request contained. It runs wherever
+>   the SDK and its bundled CLI are installed, takes nothing from the machine's
+>   environment or home directory, and makes no network call.
+>
+> What the second file establishes, per CLI version tested:
+>
+> | Claim | Observed |
+> |---|---|
+> | A `deny` stops the tool | The tool body never ran — for an MCP tool, `Bash`, `WebFetch` and `WebSearch`, even when `allowed_tools` pre-approved them — and the model received an error result carrying the gate's reason. |
+> | Blocked arguments stop the tool | Same, with the threat label `firewall`. |
+> | `updatedToolOutput` replaces what the model reads | The next model request carried the redacted result and not the flagged text, for an MCP tool and for the built-in `Read`. |
+> | A blocked prompt is dropped | The agent loop made no model request at all. |
+> | An `ask` reaches the approver first | `can_use_tool` was called before the tool ran; its allow ran the tool, its deny did not. With `approvals=False` the call was denied. |
+> | A hook that outlives its `timeout` | The CLI refused the call ("hook did not respond before its timeout … The tool call was not executed") about `timeout` seconds in, and the run went on. |
+>
+> Still **not** exercised against a live CLI: sub-agents (`Task`), the
+> *results* of `WebFetch` / `WebSearch` (they need the network), built-in tools
+> other than `Read` and `Bash`, `PostToolUseFailure`, and any CLI version other
+> than the two above. Run one governed session against your CLI version before
+> relying on those.
 
 ### What `governance_hooks` registers
 
@@ -95,17 +123,22 @@ every sub-agent**; each tool-lifecycle hook input carries `agent_id` /
   sent to the model", all tool kinds, MCP included) to the original response with
   each flagged string replaced by a refusal placeholder -- same keys, same types,
   because the SDK documents that a built-in tool's replacement that does not match
-  its output schema "is rejected and the original output is kept". **Residual
-  gap:** that rule means a built-in tool whose schema constrains a flagged field
-  could keep its original output, and a CLI that ignores `updatedToolOutput` keeps
-  it too. Where that is not acceptable, deny the tool in `ToolPolicy` so it never
-  runs. `PostToolUseFailure` text cannot be replaced at all; a flagged error gets
+  its output schema "is rejected and the original output is kept". Against a
+  live CLI the replacement was honoured for an MCP tool and for the built-in
+  `Read`. **Residual gap:** the SDK's rule still means a built-in tool whose
+  schema constrains a flagged field could keep its original output (only `Read`
+  was tried), and a CLI that ignores `updatedToolOutput` keeps it too. Where
+  that is not acceptable, deny the tool in `ToolPolicy` so it never runs. `PostToolUseFailure` text cannot be replaced at all; a flagged error gets
   an `additionalContext` warning and a span.
 - **Failure:** the SDK counts a hook that raises or times out as *no decision*
   unless the matcher sets `on_failure="block"`. The governance matchers set it,
   carry an explicit `timeout` (default 30 s, `timeout=`), and the callbacks also
   catch their own exceptions and return the block decision. (A CLI that cannot
   honour `on_failure` makes the SDK raise `CLIConnectionError` when it connects.)
+  A synchronous `state=` callable is called in a worker thread, like the scan
+  itself, so a slow lookup cannot stall the SDK's event loop (which also has to
+  deliver the CLI's refusal when the hook times out); make it thread-safe. An
+  `async def` one is awaited on the loop.
 
 ### Policy state: which keys exist, per event
 

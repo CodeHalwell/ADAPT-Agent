@@ -44,11 +44,12 @@ Example
 
 import inspect
 import uuid
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterator, Mapping
 from contextvars import ContextVar
 from typing import Any
 
 from adapt_agent.adapters._governed import GovernedAdapter, Runner, _extract_texts, _GovernedAgent
+from adapt_agent.core.governance import walk_texts
 from adapt_agent.core.types import Agent
 from adapt_agent.exceptions import AdapterError, SecurityBlockedError
 
@@ -87,6 +88,60 @@ def _unpack_graph_output(result: Any) -> Any:
     return value
 
 
+_NO_CONTENT = object()
+
+
+def _message_content(message: Any) -> Any:
+    """A message's content, whatever shape it is in: dict, ``(role, text)`` or object."""
+    if isinstance(message, str):
+        return message
+    if isinstance(message, Mapping):
+        return message.get("content", _NO_CONTENT)
+    if isinstance(message, tuple) and len(message) == 2:
+        return message[1]
+    return getattr(message, "content", _NO_CONTENT)
+
+
+def _same_content(produced: Any, given: Any) -> bool:
+    """Whether a message in the final state is one the caller supplied.
+
+    Compared by content, not identity: a graph's reducer turns the caller's
+    ``{"role": "user", "content": ...}`` into a message object. Anything that
+    cannot be compared is treated as new, and so is screened.
+    """
+    if produced is given:
+        return True
+    try:
+        left, right = _message_content(produced), _message_content(given)
+        return left is not _NO_CONTENT and right is not _NO_CONTENT and bool(left == right)
+    except Exception:
+        return False
+
+
+def _without_echo(result: Mapping[str, Any], produced: list[Any], given: Any) -> Any:
+    """``result`` with the caller's own leading messages reduced to what is new in them."""
+    added: list[Any] = []
+    echoed = 0
+    for ours, theirs in zip(produced, given, strict=False):
+        if not _same_content(ours, theirs):
+            break
+        echoed += 1
+        # Same content is not the same message: a node may have rewritten it
+        # (by id) with the secret somewhere else. Whatever text it carries
+        # that the caller's did not is the run's, and is screened.
+        theirs_texts = set(walk_texts(theirs).texts)
+        walk = walk_texts(ours)
+        if walk.incomplete:
+            added.append(ours)
+        else:
+            added.extend(text for text in walk.texts if text not in theirs_texts)
+    if not echoed:
+        return result
+    view = dict(result)
+    view["messages"] = [*added, *produced[echoed:]]
+    return view
+
+
 async def _aunpack(awaitable: Any) -> Any:
     return _unpack_graph_output(await awaitable)
 
@@ -117,6 +172,25 @@ class LangGraphAdapter(GovernedAdapter):
         if inspect.isawaitable(raw):
             return _aunpack(raw)
         return _unpack_graph_output(raw)
+
+    def _output_view(self, result: Any, input_data: Any = None) -> Any:
+        """The final state without the messages the caller put in.
+
+        A graph's final state begins with the conversation it was given, so
+        screening it whole applies the *output* rules to the user's own input
+        (already screened by the input rules) and blocks an answer for what the
+        question said. The leading messages whose content equals the input's,
+        position by position, are left out -- but only their content: any other
+        text such a message has gained (a ``name``, ``additional_kwargs``, a
+        new id) is not the caller's and is screened. So is every message the
+        run added, and every other state key.
+        """
+        if not isinstance(result, Mapping) or not isinstance(input_data, Mapping):
+            return result
+        produced, given = result.get("messages"), input_data.get("messages")
+        if not isinstance(produced, list) or not isinstance(given, (list, tuple)) or not given:
+            return result
+        return _without_echo(result, produced, given)
 
     def wrap_agent(self, agent: Any) -> Agent:
         """Wrap a compiled graph; the result also offers governed streaming."""
@@ -162,7 +236,7 @@ class _LangGraphGovernedAgent(_GovernedAgent):
         finally:
             _RUN_CONFIG.reset(token)
 
-    def _before(self, input_data: Any) -> tuple[str, Any]:
+    def _input_stages(self, input_data: Any) -> Generator[Any, list[str], Any]:
         """The shared input stages, with a ``Command`` judged against its thread.
 
         A ``Command(resume=...)`` carries an answer, not a conversation: the
@@ -180,7 +254,7 @@ class _LangGraphGovernedAgent(_GovernedAgent):
         silently does nothing.
         """
         if not _is_command(input_data):
-            return super()._before(input_data)
+            return (yield from super()._input_stages(input_data))
         adapter = self._adapter
         if adapter.middleware is not None and adapter.middleware.has_input_stages:
             raise AdapterError(
@@ -188,7 +262,7 @@ class _LangGraphGovernedAgent(_GovernedAgent):
                 "processes dict payloads, but execute() received a Command. Resume "
                 "the thread through an adapter without pre-middleware."
             )
-        threats = adapter._screen_input(input_data)
+        threats = yield input_data
         if threats and adapter.block_on_violation:
             self._refused(threats, stage="input")
             raise SecurityBlockedError("Input blocked by security controls", threats)
@@ -198,10 +272,7 @@ class _LangGraphGovernedAgent(_GovernedAgent):
             policy_threats = [f"policy:{v}" for v in blocking]
             self._refused(policy_threats, stage="policy")
             raise SecurityBlockedError("Input blocked by policy", policy_threats)
-        trace_id = uuid.uuid4().hex
-        if adapter.observer is not None:
-            adapter.observer.start_trace(trace_id, adapter.agent_id, adapter.operation)
-        return trace_id, input_data
+        return input_data
 
     def _thread_state(self, command: Any) -> dict[str, Any]:
         values: dict[str, Any] = {}
@@ -243,24 +314,31 @@ class _LangGraphGovernedAgent(_GovernedAgent):
         except BaseException as exc:
             self._trace_error(trace_id, exc)
             raise
-        return self._screen_sync(trace_id, source, run_kwargs)
+        return self._screen_sync(trace_id, source, run_kwargs, payload)
 
     def astream(self, input_data: Any, **run_kwargs: Any) -> AsyncIterator[Any]:
         """Governed ``graph.astream(...)``: ``async for item in agent.astream(...)``.
 
-        Input is screened when this is called, before the graph starts.
+        Input is screened on the first iteration, before the graph starts --
+        in a worker thread, like every scan of :meth:`aexecute`, so a large
+        input does not stall the event loop.
 
         Raises:
-            SecurityBlockedError: From the input stages immediately; from an
-                item while iterating.
+            SecurityBlockedError: From the input stages on the first iteration;
+                from an item while iterating.
             AdapterError: If the wrapped object has no ``astream`` method.
         """
         method = getattr(self._agent, "astream", None)
         if not callable(method):
             raise AdapterError("The wrapped LangGraph object has no astream() method.")
+        return self._astream(method, input_data, run_kwargs)
+
+    async def _astream(
+        self, method: Any, input_data: Any, run_kwargs: dict[str, Any]
+    ) -> AsyncIterator[Any]:
         token = _RUN_CONFIG.set(run_kwargs.get("config"))
         try:
-            trace_id, payload = self._before(input_data)
+            trace_id, payload = await self._abefore(input_data)
         finally:
             _RUN_CONFIG.reset(token)
         try:
@@ -268,12 +346,19 @@ class _LangGraphGovernedAgent(_GovernedAgent):
         except BaseException as exc:
             self._trace_error(trace_id, exc)
             raise
-        return self._screen_async(trace_id, source, run_kwargs)
+        screened = self._screen_async(trace_id, source, run_kwargs, payload)
+        try:
+            async for item in screened:
+                yield item
+        finally:
+            await screened.aclose()
 
     # -- screening ---------------------------------------------------------------
 
-    def _screen_sync(self, trace_id: str, source: Any, run_kwargs: dict[str, Any]) -> Iterator[Any]:
-        buffer = _MessageBuffer(self, run_kwargs)
+    def _screen_sync(
+        self, trace_id: str, source: Any, run_kwargs: dict[str, Any], payload: Any = None
+    ) -> Iterator[Any]:
+        buffer = _MessageBuffer(self, run_kwargs, payload)
         try:
             for item in source:
                 yield from buffer.push(item)
@@ -288,9 +373,9 @@ class _LangGraphGovernedAgent(_GovernedAgent):
         self._close_trace(trace_id)
 
     async def _screen_async(
-        self, trace_id: str, source: Any, run_kwargs: dict[str, Any]
-    ) -> AsyncIterator[Any]:
-        buffer = _MessageBuffer(self, run_kwargs)
+        self, trace_id: str, source: Any, run_kwargs: dict[str, Any], payload: Any = None
+    ) -> AsyncGenerator[Any, None]:
+        buffer = _MessageBuffer(self, run_kwargs, payload)
         try:
             async for item in source:
                 for released in buffer.push(item):
@@ -368,8 +453,12 @@ class _MessageBuffer:
     parts. A ``messages`` datum is ``(chunk, metadata)``.
     """
 
-    def __init__(self, agent: _LangGraphGovernedAgent, run_kwargs: dict[str, Any]):
+    def __init__(
+        self, agent: _LangGraphGovernedAgent, run_kwargs: dict[str, Any], payload: Any = None
+    ):
         self._agent = agent
+        #: What the caller put in: a ``values`` event restates it.
+        self._payload = payload
         mode = run_kwargs.get("stream_mode", "values")
         self._modes_listed = isinstance(mode, (list, tuple))
         self._single_mode = None if self._modes_listed else mode
@@ -408,7 +497,11 @@ class _MessageBuffer:
                 self._close(key)
             return self._drain()
         # Not a message chunk: screened on its own, and released in its turn.
-        self._agent._screen_items([data])
+        # A `values` event is the whole state so far, which begins with the
+        # caller's own messages: screened as `execute` screens a final state,
+        # without them.
+        view = self._agent._adapter._output_view(data, self._payload) if mode == "values" else data
+        self._agent._screen_items([view])
         for key in self._finished_by(_hashable(ns), mode, data):
             self._close(key)
         self._queue.append(_Held(item, ready=True))

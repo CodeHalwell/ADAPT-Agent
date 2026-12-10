@@ -101,6 +101,8 @@ class MafContext:
     def __init__(self, texts, result=None):
         self.messages = [type("Msg", (), {"text": t, "role": "user"})() for t in texts]
         self.result = result
+        # Where `governance_middleware` installs its tool and model-call layers.
+        self.client_kwargs = {}
 
 
 def _run_maf(middleware, context):
@@ -347,9 +349,13 @@ def test_claude_hooks_block_tool_input_injection():
 
     hooks = ca.governance_hooks(firewall=_firewall(), agent_id="assistant")
     callback = hooks["PreToolUse"][0].hooks[0]
-    clean = asyncio.run(callback({"tool_input": {"content": "hello"}}, "id", {}))
+    clean = asyncio.run(
+        callback({"tool_name": "Write", "tool_input": {"content": "hello"}}, "id", {})
+    )
     assert clean == {}
-    blocked = asyncio.run(callback({"tool_input": {"content": INJECTION}}, "id", {}))
+    blocked = asyncio.run(
+        callback({"tool_name": "Write", "tool_input": {"content": INJECTION}}, "id", {})
+    )
     assert blocked["decision"] == "block"
     assert "assistant" in blocked["reason"]
 
@@ -1149,7 +1155,11 @@ def test_native_hook_trace_closes_on_cancellation():
             await asyncio.sleep(10)
 
         task = asyncio.ensure_future(middleware(MafContext(["hi"]), call_next))
-        await asyncio.sleep(0.01)
+        # Cancel once the trace is open, however long the input scan takes.
+        for _ in range(500):
+            if observer.events:
+                break
+            await asyncio.sleep(0.01)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

@@ -386,8 +386,13 @@ def test_astream_screens_and_input_is_screened_before_the_graph_starts():
 
     with pytest.raises(SecurityBlockedError):
         asyncio.run(collect())
+
+    async def first(stream: Any) -> Any:
+        return await stream.__anext__()
+
+    blocked_input = agent.astream({"messages": ["SECRET-2"]})  # screened on first use
     with pytest.raises(SecurityBlockedError):
-        agent.astream({"messages": ["SECRET-2"]})
+        asyncio.run(first(blocked_input))
     with pytest.raises(SecurityBlockedError):
         agent.stream({"messages": ["SECRET-2"]})
 

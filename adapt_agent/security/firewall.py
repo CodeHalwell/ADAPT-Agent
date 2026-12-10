@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import threading
 from collections import deque
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -29,7 +30,17 @@ from re import Pattern
 from typing import Any, NamedTuple, cast
 
 from adapt_agent.core.types import AgentMessage, SecurityEvent
-from adapt_agent.security._text import escape_for_log, normalize_for_matching
+from adapt_agent.security._deadline import (
+    ScanDeadlineExceeded,
+    check_deadline,
+    remaining_seconds,
+)
+from adapt_agent.security._text import (
+    escape_for_log,
+    expansion_limit,
+    nfkc_length_exceeds,
+    normalize_for_matching,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +55,9 @@ _LENGTH_SCRUB_WINDOW = 1_000
 #: Seconds one pattern may spend on one search, when the ``regex`` module is
 #: available to enforce it.
 PATTERN_TIMEOUT = 1.0
+#: The shortest time limit handed to the engine when a scan deadline has all
+#: but run out.
+_MIN_PATTERN_TIMEOUT = 0.001
 
 
 def _load_regex_engine() -> Any:
@@ -70,6 +84,20 @@ class _PatternTimeout(Exception):
     """A pattern ran out of time on one input."""
 
 
+def _time_limit() -> float:
+    """Seconds one pattern may run now: :data:`PATTERN_TIMEOUT`, or less.
+
+    Under a scan deadline (a governance gate's ``max_scan_seconds``) a search
+    gets what is left of it when that is the smaller figure, so a slow pattern
+    cannot carry a scan past its budget by its own time limit. Never zero:
+    the engine reads a zero timeout as "none".
+    """
+    left = remaining_seconds()
+    if left is None:
+        return PATTERN_TIMEOUT
+    return max(min(PATTERN_TIMEOUT, left), _MIN_PATTERN_TIMEOUT)
+
+
 class _CompiledPattern(NamedTuple):
     """A pattern as :mod:`re` compiled it, and as the time-limited engine did."""
 
@@ -79,7 +107,7 @@ class _CompiledPattern(NamedTuple):
     def search(self, text: str) -> bool:
         if self.limited is not None:
             try:
-                return self.limited.search(text, timeout=PATTERN_TIMEOUT) is not None
+                return self.limited.search(text, timeout=_time_limit()) is not None
             except TimeoutError as exc:
                 raise _PatternTimeout from exc
         return self.compiled.search(text) is not None
@@ -87,7 +115,7 @@ class _CompiledPattern(NamedTuple):
     def fullmatch(self, text: str) -> bool:
         if self.limited is not None:
             try:
-                return self.limited.fullmatch(text, timeout=PATTERN_TIMEOUT) is not None
+                return self.limited.fullmatch(text, timeout=_time_limit()) is not None
             except TimeoutError as exc:
                 raise _PatternTimeout from exc
         return self.compiled.fullmatch(text) is not None
@@ -95,7 +123,7 @@ class _CompiledPattern(NamedTuple):
     def sub(self, replacement: str, text: str) -> str:
         if self.limited is not None:
             try:
-                return cast(str, self.limited.sub(replacement, text, timeout=PATTERN_TIMEOUT))
+                return cast(str, self.limited.sub(replacement, text, timeout=_time_limit()))
             except TimeoutError as exc:
                 raise _PatternTimeout from exc
         return self.compiled.sub(replacement, text)
@@ -403,10 +431,28 @@ class Firewall:
         self._blocked_count = 0
         # Bounded by the number of blocked patterns: keyed by pattern source.
         self._pattern_hits: dict[str, int] = {}
+        # Guards the counters and the event log. A verdict never depends on
+        # them, but two threads blocking at once lost increments, and reading
+        # the log while another thread appended raised.
+        self._lock = threading.RLock()
         self.max_content_length = max_content_length
         self.max_events = max_events
         self.whitelist_mode = whitelist_mode
         self.normalize = normalize
+        #: Bumped on every change that can alter a verdict (a pattern, filter
+        #: or setting). A cache of verdicts keyed on it is never stale.
+        self.revision = 0
+
+    #: Settings whose change alters a verdict; assigning one bumps ``revision``.
+    _VERDICT_SETTINGS = frozenset({"max_content_length", "whitelist_mode", "normalize"})
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in self._VERDICT_SETTINGS and "revision" in self.__dict__:
+            with self._lock:
+                object.__setattr__(self, name, value)
+                object.__setattr__(self, "revision", self.revision + 1)
+            return
+        object.__setattr__(self, name, value)
 
     def add_blocked_pattern(self, pattern: str, flags: int = 0) -> None:
         """Add a regex pattern to block.
@@ -421,8 +467,10 @@ class Firewall:
         """
         self._reject_catastrophic(pattern, flags)
         compiled = _compile(pattern, flags)
-        self._blocked.append(compiled)
-        self._blocked_patterns.append(compiled.compiled)
+        with self._lock:
+            self._blocked.append(compiled)
+            self._blocked_patterns.append(compiled.compiled)
+            self.revision += 1
 
     def add_allowed_pattern(self, pattern: str, flags: int = 0) -> None:
         """Add a regex pattern to explicitly allow.
@@ -437,8 +485,10 @@ class Firewall:
         """
         self._reject_catastrophic(pattern, flags)
         compiled = _compile(pattern, flags)
-        self._allowed.append(compiled)
-        self._allowed_patterns.append(compiled.compiled)
+        with self._lock:
+            self._allowed.append(compiled)
+            self._allowed_patterns.append(compiled.compiled)
+            self.revision += 1
 
     @staticmethod
     def _reject_catastrophic(pattern: str, flags: int = 0) -> None:
@@ -456,7 +506,9 @@ class Firewall:
         Args:
             filter_func: Function that returns True if content should be blocked
         """
-        self._custom_filters.append(filter_func)
+        with self._lock:
+            self._custom_filters.append(filter_func)
+            self.revision += 1
 
     @staticmethod
     def _truncate_escaped(text: str, max_length: int) -> str:
@@ -468,7 +520,9 @@ class Firewall:
         """
         return escape_for_log(text, max_length)
 
-    def _redact_snippet(self, content: str, scrub_window: int | None = None) -> str:
+    def _redact_snippet(
+        self, content: str, scrub_window: int | None = None, *, opaque: bool = False
+    ) -> str:
         """Return a non-sensitive snippet for storage in a security event.
 
         The same form on every path: the content with every blocked pattern
@@ -480,10 +534,32 @@ class Firewall:
         ``scrub_window`` bounds how much is scrubbed, for content the length
         cap has already refused: scrubbing all of it would run every pattern
         over the input the cap exists to keep them from.
+
+        Two cases keep no cleartext at all, only the hash:
+
+        * ``opaque`` -- a custom filter made (or could have made) the
+          decision. The firewall cannot know which part of the content the
+          filter objected to, so it cannot redact it.
+        * With ``normalize`` on, a pattern can match the folded form only
+          (``sk-`` + zero-width space + key). That match has no span in the
+          text as written, so the snippet is cut from the *folded* text with
+          the match redacted there, never from the unredacted original.
         """
         digest = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()[:12]
+        if opaque:
+            return f"…(sha256:{digest})"
         visible = content if scrub_window is None else content[:scrub_window]
-        safe_snippet = self._truncate_escaped(self.sanitize(visible), _SNIPPET_CHARS)
+        scrubbed = self.sanitize(visible)
+        if self.normalize and self._blocked:
+            try:
+                folded = normalize_for_matching(scrubbed)
+            except ScanDeadlineExceeded:
+                # The verdict is already reached; only the snippet is not, and
+                # one that cannot be redacted in time is not stored.
+                return f"…(sha256:{digest})"
+            if folded != scrubbed and self.sanitize(folded) != folded:
+                scrubbed = self.sanitize(folded)
+        safe_snippet = self._truncate_escaped(scrubbed, _SNIPPET_CHARS)
         return f"{safe_snippet}…(sha256:{digest})"
 
     def _decide(self, content: str) -> tuple[bool, str, str | None]:
@@ -496,10 +572,22 @@ class Firewall:
         Returns:
             ``(allowed, reason, detail)``. ``reason`` is one of ``"length"``,
             ``"blocked_pattern"``, ``"pattern_timeout"``, ``"custom_filter"``,
-            ``"custom_filter_error"`` (all blocked), ``"allowed_pattern"`` or
-            ``"no_match"`` (allowed). ``detail`` is the matching pattern's
-            source where there is one.
+            ``"custom_filter_error"``, ``"scan_timeout"`` (all blocked),
+            ``"allowed_pattern"`` or ``"no_match"`` (allowed). ``detail`` is
+            the matching pattern's source where there is one.
+
+            ``"scan_timeout"`` only happens under a scan deadline (a
+            governance gate's ``max_scan_seconds``): it ran out between two
+            of the steps below, so no verdict was reached and the content is
+            blocked.
         """
+        try:
+            return self._decide_in_time(content)
+        except ScanDeadlineExceeded:
+            return False, "scan_timeout", None
+
+    def _decide_in_time(self, content: str) -> tuple[bool, str, str | None]:
+        """:meth:`_decide`, reading the scan deadline between its steps."""
         # SECURITY: DoS protection by limiting content length. Always first, in
         # both modes: it is what bounds the cost of every regex below, the
         # allowed patterns included. Checking it after the whitelist ran those
@@ -519,13 +607,25 @@ class Firewall:
         # and, when normalizing, its normalized form -- either one blocks.
         forms = [content]
         if self.normalize:
+            # Compatibility forms expand under normalization (one U+FDFA is
+            # eighteen characters), so a string under the cap as written can
+            # be many times the work. The cap is on what the patterns read --
+            # and with no cap, text that is mostly expansion is refused all
+            # the same (four megabytes of U+FDFA is seventy-two to match).
+            # Counted a probe at a time: refusing costs one probe.
+            if not content.isascii() and nfkc_length_exceeds(
+                content, expansion_limit(content, self.max_content_length)
+            ):
+                return False, "length", None
             normalized = normalize_for_matching(content)
             if normalized != content:
                 forms.append(normalized)
         for pattern in self._blocked:
             try:
-                if any(pattern.search(form) for form in forms):
-                    return False, "blocked_pattern", pattern.compiled.pattern
+                for form in forms:
+                    check_deadline()
+                    if pattern.search(form):
+                        return False, "blocked_pattern", pattern.compiled.pattern
             except _PatternTimeout:
                 # SECURITY: a pattern that cannot reach a verdict blocks.
                 logger.warning("Blocked pattern timed out: %r", pattern.compiled.pattern)
@@ -533,9 +633,12 @@ class Firewall:
 
         # Check custom filters.
         for filter_func in self._custom_filters:
+            check_deadline()
             try:
                 if filter_func(content):
                     return False, "custom_filter", None
+            except ScanDeadlineExceeded:
+                raise  # a filter that scans under the same deadline
             except Exception as e:  # noqa: BLE001 - fail closed on any filter error
                 # Log error and block on filter failure (fail-closed).
                 logger.error("Error in custom filter: %s", e)
@@ -558,6 +661,7 @@ class Firewall:
         the closed direction for an allowlist.
         """
         for pattern in self._allowed:
+            check_deadline()
             try:
                 if pattern.fullmatch(content):
                     return pattern.compiled.pattern
@@ -624,12 +728,17 @@ class Firewall:
                     f"{self.max_content_length}"
                 ),
                 metadata={
-                    "content_snippet": self._redact_snippet(content, _LENGTH_SCRUB_WINDOW),
+                    "content_snippet": self._redact_snippet(
+                        content, _LENGTH_SCRUB_WINDOW, opaque=bool(self._custom_filters)
+                    ),
                     "length": len(content),
                 },
             )
         elif reason == "blocked_pattern":
-            self._pattern_hits[cast(str, detail)] = self._pattern_hits.get(cast(str, detail), 0) + 1
+            with self._lock:
+                self._pattern_hits[cast(str, detail)] = (
+                    self._pattern_hits.get(cast(str, detail), 0) + 1
+                )
             self._record_security_event(
                 event_type=event_type,
                 severity="high",
@@ -653,12 +762,25 @@ class Firewall:
                     "content_snippet": self._redact_snippet(content, 0),
                 },
             )
+        elif reason == "scan_timeout":
+            self._record_security_event(
+                event_type=event_type,
+                severity="high",
+                description="Content blocked: the scan budget ran out before a verdict",
+                metadata={
+                    # No scrubbing, as for a pattern that timed out: the
+                    # budget is spent, and scrubbing runs every pattern again.
+                    "content_snippet": self._redact_snippet(
+                        content, 0, opaque=bool(self._custom_filters)
+                    ),
+                },
+            )
         elif reason == "custom_filter":
             self._record_security_event(
                 event_type=event_type,
                 severity="medium",
                 description="Content blocked by custom filter",
-                metadata={"content_snippet": self._redact_snippet(content)},
+                metadata={"content_snippet": self._redact_snippet(content, opaque=True)},
             )
         else:  # custom_filter_error
             self._record_security_event(
@@ -666,13 +788,14 @@ class Firewall:
                 severity="high",
                 description="Content blocked due to custom filter error",
                 metadata={
-                    "content_snippet": self._redact_snippet(content),
+                    "content_snippet": self._redact_snippet(content, opaque=True),
                     # SECURITY: never the exception text -- events are read by
                     # people who should not see internals.
                     "error": "An error occurred",
                 },
             )
-        self._blocked_count += 1
+        with self._lock:
+            self._blocked_count += 1
         return False
 
     def check_input(self, content: str) -> bool:
@@ -755,7 +878,8 @@ class Firewall:
         Returns:
             List of security events
         """
-        events = list(self._security_events)
+        with self._lock:
+            events = list(self._security_events)
 
         if severity:
             # ⚡ Bolt: Fast path for finding limited recent events with a specific severity
@@ -815,4 +939,5 @@ class Firewall:
             "metadata": metadata,
         }
         # ⚡ Bolt: deque(maxlen) bounds the ring buffer in O(1) without list.pop(0).
-        self._security_events.append(event)
+        with self._lock:
+            self._security_events.append(event)

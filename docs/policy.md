@@ -208,6 +208,53 @@ all is not listed.
 [`examples/09_verifying_your_guardrails.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/09_verifying_your_guardrails.py)
 runs all of this end to end, offline.
 
+### Missing keys, and `strict_lookups`
+
+A lookup of a key that is not there yields `None`. What happens next depends
+on the comparison:
+
+| Condition, with `amount` / `tier` absent | Default | `strict_lookups=True` |
+|---|---|---|
+| `state['amount'] > 500` (ordering) | error → **violation** (fail-closed) | error → violation |
+| `state['tier'] == 'free'` (equality) | quiet **pass** | error → violation |
+| `state['tier'] in ['free', 'trial']` (membership) | quiet **pass** | error → violation |
+
+So by default a `block` or `require_approval` rule written with `==` or `in`
+does nothing when its key is missing. That is the long-standing behaviour and
+is convenient for optional flags; it is the wrong default for a control.
+`PolicyEnforcer(strict_lookups=True)` makes a missing key an evaluation error
+like any other, which then follows `fail_closed`. An explicit `None` is data,
+not a missing key: `state['tier'] == None` still works. `and`/`or`
+short-circuit as in Python, so `tool['name'] == 'refund' and
+tool['arguments']['amount'] > 500` never looks at `amount` for another tool.
+
+It stays opt-in, for `block` and `require_approval` rules too. One enforcer is
+usually checked against several shapes of state — a rule about `tier` meets
+states that carry none, and the shipped guardrail-verification example relies
+on exactly that reading as "does not apply" — so a strict default would turn
+rules that are working as written into blocks on upgrade. Turn it on for a
+new deployment, and use `vacuous_rules()` to find the rules it would affect
+in an existing one.
+
+`PolicyEnforcer.revision` is an integer that increases whenever a rule is
+added or removed or `fail_closed` / `strict_lookups` is assigned; include it
+in the key of anything that caches a policy verdict.
+
+### Booleans are not numbers
+
+In Python `True > 500` is a well-formed `False`, so a state carrying
+`amount=True` used to walk past `state['amount'] > 500`. Since 0.7.0 a bool on
+either side of an ordering comparison (`<`, `<=`, `>`, `>=`) or in arithmetic
+is an evaluation error — a violation under the default fail-closed setting.
+
+The same holds where a bool meets a number in an equality or a membership
+test: `True == 1` is true in Python, so `state['attempts'] == 1` used to match
+a state carrying `attempts=True`, and `state['level'] in [1, 2]` found
+`level=True`. Both are now evaluation errors, as is `state['flag'] == True`
+when `flag` is `1`. Like against like is unchanged: `state['flag'] == True`
+on a bool, `state['n'] == 1` on `1.0`, and a bool compared with a string or
+`None` is simply unequal.
+
 ### `and` / `or`
 
 These behave as in Python: they yield one of their operands, not a bool. So
@@ -340,6 +387,15 @@ lock.
 ## Trust and taint guarantees
 
 These are the companions the policy engine is normally run with.
+
+Both are **ledgers, not judges**. `TrustManager` stores one number per agent
+id and changes it only when your code calls `update_trust_score`;
+`evaluate_agent_state` is a fixed example heuristic (−0.1 per recorded policy
+violation, a constant `confidence` of 0.8) whose result is returned, not
+stored. `TaintTracker` records the labels and propagations you report by
+identifier; it never sees the data and instruments nothing, so a flow your code
+does not report is one it does not know about. The guarantees below are about
+never *under*-reporting what they were told.
 
 **`TrustManager`**
 

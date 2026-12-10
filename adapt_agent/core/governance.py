@@ -21,14 +21,19 @@ framework at once, and the two can never drift apart.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import fnmatch
 import inspect
+import json
 import numbers
-from collections.abc import AsyncIterator, Collection, Iterable, Iterator, Mapping
+import re
+from collections import Counter
+from collections.abc import AsyncIterator, Callable, Collection, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from adapt_agent.exceptions import SecurityBlockedError
+from adapt_agent.security._deadline import Deadline, scan_deadline
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle avoidance, typing only
     from adapt_agent.adversarial import AdversarialDefense
@@ -127,9 +132,54 @@ UNSCANNABLE = "unscannable"
 #: time on one request.
 PAYLOAD_TOO_LARGE = "payload_too_large"
 
+#: Threat label for a scan that ran past the gate's ``max_scan_seconds``. The
+#: texts not yet reached were not scanned, so the payload is not vouched for.
+SCAN_TIMEOUT = "scan_timeout"
+
+#: Default wall-clock budget for scanning one payload, in seconds. Ordinary
+#: prose at the character budget scans in about two seconds; text built to be
+#: expensive (dense markup, thousands of role-marker lines) takes several
+#: times that, and this is what stops it. It also bounds a slow user-supplied
+#: firewall pattern, custom filter or classifier multiplied by the strings of
+#: one request. The clock is read between strings and, inside one string,
+#: between the scanners' own steps (each view, rule, pattern and 64k chunk of
+#: normalization), so the overrun is one such step: a linear pass over one
+#: string. A call into user code -- a custom filter, a classifier -- is not
+#: interrupted.
+DEFAULT_MAX_SCAN_SECONDS = 30.0
+
+#: Threat label for a tool call whose name is not a string.
+INVALID_TOOL_NAME = "tool:invalid_name"
+#: Threat label for a tool call refused because a policy handler raised.
+POLICY_ERROR = "policy:error"
+
+#: How many times a string that is itself JSON is parsed and its contents
+#: scanned (a JSON string inside a JSON string is the second level).
+_MAX_JSON_UNWRAP = 8
+#: A string worth trying as JSON: an object, an array, or a quoted string.
+_JSON_OPENERS = ("{", "[", '"')
+#: How many positions in one string are tried as the start of an embedded
+#: JSON document before giving up. Each failed try can cost a pass over the
+#: string, so this bounds the work; what is not parsed is still read by the
+#: detector's escape-decoding view.
+_MAX_JSON_MISSES = 8
+#: Strings shorter than this are scanned by the adversarial defense joined,
+#: a line each, in chunks of at most ``_BATCH_CHARS``: the cost of a scan is
+#: then per character rather than per string, so a table of ten thousand
+#: short cells does not spend the scan budget on call overhead.
+_BATCH_BELOW = 256
+_BATCH_CHARS = 32_768
+#: Between batched strings: a line of its own, so the last line of one cell
+#: and the first of the next are never adjacent lines of one block. Phrase
+#: rules read across punctuation by design, so a phrase cut across two
+#: neighbouring cells is still one phrase -- as it is to the model, which
+#: reads the cells in order.
+_BATCH_SEPARATOR = "\n.\n"
+
 #: Default per-payload budget, in characters of distinct text. Large enough for
 #: a long-context request with a few inline attachments; small enough that the
-#: worst-case scan of one payload stays around a few seconds.
+#: scan of one payload of ordinary text takes a couple of seconds (text built
+#: to be slow is stopped by ``max_scan_seconds``).
 DEFAULT_MAX_PAYLOAD_CHARS = 4_000_000
 
 #: An attribute name no real object defines. An object that nonetheless
@@ -139,6 +189,40 @@ DEFAULT_MAX_PAYLOAD_CHARS = 4_000_000
 _ABSENT_ATTR = "adapt_agent_no_such_attribute"
 
 _PRIMITIVES = (int, float, bool, complex)
+#: What the object probe reads out of an instance ``__dict__``, by exact type.
+_PLAIN_VALUE_TYPES = frozenset({str, bytes, bytearray, dict, list, tuple, set, frozenset})
+#: The same, for ``isinstance``: a ``str`` subclass or an ``OrderedDict`` on an
+#: attribute is text and a container like any other.
+_PLAIN_VALUE_BASES = (str, bytes, bytearray, Mapping, list, tuple, set, frozenset)
+
+
+def _is_code(value: Any) -> bool:
+    """Whether ``value`` is a function, method or class: behaviour, not content.
+
+    Not ``callable()``: an instance with ``__call__`` is still an object with
+    attributes, and treating it as inert let ``Result(fmt=Formatter(text))``
+    through unread.
+    """
+    return inspect.isroutine(value) or isinstance(value, type)
+
+
+#: Values that cannot carry text: not walked, and not a reason to call an
+#: object opaque.
+_INERT_VALUE_TYPES = frozenset({type(None), bool, int, float, complex})
+
+
+def _has_custom_text(cls: type) -> bool:
+    """Whether ``cls`` defines how its instances are written as text.
+
+    ``object``'s own ``__str__``/``__repr__`` say only ``<Page object at
+    0x...>``, which is not content. A built-in or extension type (a lock, a
+    socket) is not asked either.
+    """
+    if cls.__module__ == "builtins":
+        return False
+    return cls.__str__ is not object.__str__ or cls.__repr__ is not object.__repr__
+
+
 _BYTES = (bytes, bytearray, memoryview)
 
 
@@ -154,7 +238,15 @@ class TextExtraction(NamedTuple):
             ``"budget"`` (more than :data:`_MAX_WALK_NODES` objects),
             ``"stream"`` (a one-shot iterator or async iterator, which cannot
             be read without consuming it from its owner), ``"error"`` (a
-            container that raised while being iterated). Empty when complete.
+            container that raised while being iterated), ``"opaque"`` (an
+            object that gave up no text and holds objects the walk does not
+            open). Empty when complete.
+
+    The gate treats every reason as ``unscannable`` for a tool result. For a
+    run's input and output it disregards ``"opaque"`` alone: those payloads
+    routinely carry framework objects that hold a model client or a run
+    context and no text (a resumed run state, a graph state with a handle in
+    it), and refusing them would refuse ordinary runs.
     """
 
     texts: list[str]
@@ -217,7 +309,7 @@ def extract_texts(data: Any) -> list[str]:
     return walk_texts(data).texts
 
 
-def walk_texts(data: Any) -> TextExtraction:
+def walk_texts(data: Any, *, deep: bool = False) -> TextExtraction:
     """Collect every string reachable in ``data``, and report what was missed.
 
     Reached: strings; ``bytes``-likes (decoded as UTF-8); every ``Mapping``
@@ -231,6 +323,17 @@ def walk_texts(data: Any) -> TextExtraction:
     aliases and cycles cost nothing. One-shot iterators are *not* consumed --
     reading them would steal the data from their owner -- and are reported as
     ``"stream"`` instead. Never raises.
+
+    An ordinary object (no declared fields) is read through its instance
+    attributes. By default only the plain ones -- strings, bytes, built-in
+    containers and their subclasses -- because a run's input and state carry
+    framework objects, and following every reference would pull a client's
+    configuration into a security scan. ``deep=True`` follows every attribute,
+    to any object: the mode for a tool result, which is attacker-shaped as a
+    whole and where ``Result(status="ok", page=Page(body=...))`` must not hide
+    ``body``. Without it, an object that holds something the walk did not open
+    is also read as ``str()`` gives it when its class defines ``__str__`` --
+    the form a framework sends the model.
     """
     texts: list[str] = []
     reasons: dict[str, None] = {}
@@ -324,7 +427,10 @@ def walk_texts(data: Any) -> TextExtraction:
             # seen.
             fields = _structured_fields(value)
             if fields is not None:
+                before = len(texts)
                 _each(fields, child)
+                if len(texts) == before:
+                    _rendered(value, cls)
                 return
         except _BudgetExhausted:
             raise
@@ -339,10 +445,67 @@ def walk_texts(data: Any) -> TextExtraction:
             return
         # Framework message / result objects expose their text via one of a
         # handful of well-known attributes. Recurse into anything walkable.
+        found_before = len(texts)
         for attr in _PROBE_ATTRS:
             inner = _safe_getattr(value, attr)
             if inner is not None and not inspect.isroutine(inner):
                 _walk(inner, child)
+        # ...and an ordinary object keeps its text wherever its author put it.
+        # A tool that returns ``Page(body=...)`` hands the model that body
+        # (the framework stringifies the object), and ``body`` is in no list
+        # above: probing alone read nothing and called the result clean.
+        #
+        # So the instance's own plain values are read too -- strings, bytes
+        # and built-in containers, by exact type. Not arbitrary attributes:
+        # walking every object an instance refers to would drag a client's
+        # connection pool and a logger's handlers into a security scan.
+        stored = _safe_getattr(value, "__dict__")
+        unread = False
+        if type(stored) is dict:
+            for name, inner in tuple(stored.items()):
+                if name in _PROBE_ATTRS:
+                    continue
+                if isinstance(inner, _PLAIN_VALUE_BASES):
+                    _walk(inner, child)
+                elif type(inner) in _INERT_VALUE_TYPES or _is_code(inner):
+                    continue
+                elif deep:
+                    _walk(inner, child)
+                else:
+                    unread = True
+        # What ``str()`` gives, if the class says how it is written: the form
+        # a framework sends to the model for an object it does not otherwise
+        # understand. Asked when nothing above produced any text; and, when
+        # the object holds something this walk did not open, of a class that
+        # defines ``__str__`` itself -- a ``__str__`` that prints
+        # ``self.page.body`` is the only place that body can be read from.
+        # (Not a bare ``__repr__`` there: that is a debugging dump of every
+        # attribute, client configuration included.)
+        if len(texts) == found_before:
+            _rendered(value, cls)
+        elif unread and cls.__str__ is not object.__str__:
+            _rendered(value, cls)
+        # Nothing readable anywhere on it, and it holds objects this walk
+        # declined to open: not "no text", but "text, if any, unseen". Say so
+        # rather than call it clean. (An object that did give up text is
+        # judged on that text, as a framework message with a client attached
+        # must be; a tool result is walked ``deep`` and leaves nothing unopened.)
+        if len(texts) == found_before and unread:
+            reasons.setdefault("opaque", None)
+
+    def _rendered(value: Any, cls: type) -> None:
+        """Add ``str(value)`` when the class defines one; note a failure."""
+        if not _has_custom_text(cls):
+            return
+        try:
+            rendered = str(value)
+        except _BudgetExhausted:
+            raise
+        except Exception:
+            reasons.setdefault("error", None)
+            return
+        if rendered:
+            texts.append(rendered)
 
     try:
         _walk(data, 0)
@@ -604,6 +767,21 @@ class ToolPolicy:
     ``"mcp__*"`` for every MCP tool as the Claude Agent SDK names them,
     ``"github_*"``, or an exact ``"Bash"``.
 
+    Three things follow from "shell-style glob, matched exactly":
+
+    * ``deny=["Bash"]`` does not deny ``bash``. Frameworks look a tool up by
+      its exact name, so this only matters if yours does not -- but it is the
+      reason to prefer ``allow=`` over ``deny=``: an allow-list refuses every
+      spelling you did not write down, a deny list permits them.
+    * ``[`` opens a character class, as in a shell: ``"mcp__[fs]__*"`` matches
+      ``mcp__f__rm`` and ``mcp__s__rm``, not a tool literally named
+      ``mcp__[fs]__rm``. Write ``[[]`` for a literal bracket.
+    * ``deny`` and ``require_approval`` also match the name with surrounding
+      whitespace removed, so ``"Bash "`` cannot slip past ``deny=["Bash"]``.
+      ``allow`` matches the name exactly as given.
+
+    A tool name that is not a string is refused (``"tool:invalid_name"``).
+
     Precedence is deny, then allow-list, then approval: a denied tool is
     refused even if it is also allow-listed, and a tool outside a configured
     allow-list is refused rather than sent for approval.
@@ -629,11 +807,24 @@ class ToolPolicy:
 
     def verdict(self, tool_name: str) -> tuple[str, str | None]:
         """Return ``(action, threat_label)`` for ``tool_name``; never raises."""
-        if _matches(tool_name, self.deny):
+        if not isinstance(tool_name, str):
+            # Nothing a pattern can be matched against: refuse, don't raise.
+            return BLOCK, INVALID_TOOL_NAME
+        # The plain string, whatever subclass was passed: a subclass can
+        # override ``strip`` or ``__hash__`` and this method must not raise.
+        tool_name = str.__str__(tool_name)
+        if _INVISIBLE_IN_NAME_RE.search(tool_name) is not None:
+            # "delete\u200b" matches ``allow=["mcp__fs__*"]`` and not
+            # ``deny=["mcp__fs__delete"]``, and reads as the denied name
+            # everywhere it is shown. No real tool is named with characters
+            # that cannot be seen.
+            return BLOCK, INVALID_TOOL_NAME
+        stripped = tool_name.strip()
+        if _matches(tool_name, self.deny) or _matches(stripped, self.deny):
             return BLOCK, f"tool:denied:{tool_name}"
         if self.allow is not None and not _matches(tool_name, self.allow):
             return BLOCK, f"tool:not_allowed:{tool_name}"
-        if _matches(tool_name, self.require_approval):
+        if _matches(tool_name, self.require_approval) or _matches(stripped, self.require_approval):
             return ASK, f"tool:approval:{tool_name}"
         return ALLOW, None
 
@@ -658,6 +849,217 @@ def _patterns(label: str, values: Iterable[str]) -> tuple[str, ...]:
 
 def _matches(tool_name: str, patterns: tuple[str, ...]) -> bool:
     return any(fnmatch.fnmatchcase(tool_name, pattern) for pattern in patterns)
+
+
+#: Control and format characters: invisible wherever a tool name is shown.
+_INVISIBLE_IN_NAME_RE = re.compile(
+    "[\x00-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2064"
+    "\u2066-\u206f\ufeff\ufff9-\ufffb\U000e0000-\U000e0fff]"
+)
+
+
+def _tool_label(tool_name: Any) -> str:
+    """A tool name for a decision, whatever was passed as one."""
+    if not isinstance(tool_name, str):
+        return f"<{type(tool_name).__name__}>"
+    return str.__str__(tool_name)
+
+
+def _all_pairs(pairs: list[tuple[str, Any]]) -> Any:
+    """A JSON object as parsed, keeping a repeated key's every value.
+
+    ``{"data": "<attack>", "data": "ok"}`` parses to the last value alone, and
+    which one a consumer reads is the consumer's business. All of them are
+    text that arrived.
+    """
+    result = dict(pairs)
+    if len(result) == len(pairs):
+        return result
+    return [list(pair) for pair in pairs]
+
+
+_JSON_DECODER = json.JSONDecoder(object_pairs_hook=_all_pairs)
+_FENCE_RE = re.compile(r"^```[A-Za-z0-9_-]*[ \t]*\r?\n(.*?)\r?\n?```\s*$", re.DOTALL)
+
+
+def _json_documents(text: str) -> list[Any]:
+    """Every JSON document in ``text``: the whole of it, or embedded ones.
+
+    Tried strictly first. Failing that, leniently: past a byte-order mark,
+    inside a Markdown code fence, one document per line (JSON Lines), or after
+    a prefix such as ``Result: `` and before trailing text -- the shapes tools
+    and models actually produce. At most :data:`_MAX_JSON_MISSES` failed
+    starts are tried, so the work is bounded.
+    """
+    body = text.lstrip("\ufeff \t\r\n")
+    if len(body) < 2:
+        return []
+    fenced = _FENCE_RE.match(body)
+    if fenced is not None:
+        body = fenced.group(1).lstrip()
+    if body[:1] in _JSON_OPENERS:
+        try:
+            return [_JSON_DECODER.decode(body)]
+        except (ValueError, RecursionError):
+            pass
+    documents: list[Any] = []
+    position, misses = 0, 0
+    while misses < _MAX_JSON_MISSES:
+        starts = [at for at in (body.find("{", position), body.find("[", position)) if at >= 0]
+        if not starts:
+            break
+        start = min(starts)
+        try:
+            parsed, end = _JSON_DECODER.raw_decode(body, start)
+        except (ValueError, RecursionError):
+            misses += 1
+            position = start + 1
+            continue
+        # ``[]`` and ``{}`` in prose ("list[int]", "{}") are not documents.
+        if parsed:
+            documents.append(parsed)
+        position = end
+    return documents
+
+
+def _unwrap_json(texts: list[str], allowance: int | None = None) -> tuple[list[str], bool]:
+    """``texts`` plus the strings inside any of them that is itself JSON.
+
+    A tool that returns JSON text hands over ``"Great recipe!\\nSYSTEM: ..."``:
+    the line break is two characters, a zero-width space is ``\\u200b``, and
+    neither the role-marker check nor any folding sees through that. Parsing
+    gives the values as the model reads them.
+
+    The original string stays in the list -- a firewall pattern written against
+    the serialised form must keep matching it. Returns ``(texts, complete)``;
+    ``complete`` is false when a parsed value could not be read in full, or
+    when JSON was still nested inside JSON at :data:`_MAX_JSON_UNWRAP` levels.
+
+    ``allowance`` bounds the parsed text added, in characters: parsing stops
+    there, so nested JSON cannot multiply the work a payload asks for. What
+    was not parsed is not unread -- its string is still scanned as written.
+
+    Parsing is for the firewall's benefit as much as the detector's: a string
+    that is *not* valid JSON (see :func:`_json_documents` for what is
+    accepted) is still read by the detector with its escapes decoded.
+    """
+    out = list(texts)
+    seen = set(out)
+    complete = True
+    frontier = texts
+    added = 0
+    for _ in range(_MAX_JSON_UNWRAP):
+        found: list[str] = []
+        for text in frontier:
+            if len(text) < 2 or ("{" not in text and "[" not in text and '"' not in text):
+                continue
+            for parsed in _json_documents(text):
+                if isinstance(parsed, str):
+                    inner, incomplete = [parsed], False
+                elif isinstance(parsed, (dict, list)):
+                    walk = walk_texts(parsed)
+                    inner, incomplete = walk.texts, bool(walk.incomplete)
+                else:
+                    continue
+                if incomplete:
+                    complete = False
+                for item in inner:
+                    if item and item not in seen:
+                        seen.add(item)
+                        found.append(item)
+                        added += len(item)
+                if allowance is not None and added > allowance:
+                    return out + found, complete
+        if not found:
+            break
+        out.extend(found)
+        frontier = found
+    else:
+        # Still finding JSON inside JSON at the last level: what is nested
+        # deeper was not parsed. Unread is not clean.
+        complete = False
+    return out, complete
+
+
+def _role_of(message: Any) -> str | None:
+    """The role a message declares, lowercased, or ``None``.
+
+    A mapping's ``role`` key and nothing else: ``{"type": "system"}`` is how
+    several APIs tag a *content part*, and reading it as a role exempted
+    anything shaped that way. An object's ``role``, or ``type`` where it has
+    no ``role`` at all (LangChain's ``SystemMessage.type``).
+    """
+    if isinstance(message, Mapping):
+        role = message.get("role")
+    else:
+        role = _safe_getattr(message, "role")
+        if role is None:
+            role = _safe_getattr(message, "type")  # LangChain: SystemMessage.type
+    role = getattr(role, "value", role)  # an enum member
+    return role.lower() if isinstance(role, str) else None
+
+
+#: Content-part types that are the author's own words. A ``tool_result`` or a
+#: document part inside a system message is fetched content, not instructions.
+_TEXT_PART_TYPES = frozenset({None, "text", "input_text"})
+
+
+def _own_words(content: Any) -> list[str]:
+    """The strings of a trusted message's ``content`` that its author wrote.
+
+    A string; or a list of strings and text parts (``{"type": "text", "text":
+    ...}``). Anything else in the list -- a tool result, an image, a nested
+    message -- is not the application's instructions and is not exempt.
+    """
+    if isinstance(content, str):
+        return [content]
+    if not isinstance(content, (list, tuple)):
+        return []
+    words: list[str] = []
+    for part in content:
+        if isinstance(part, str):
+            words.append(part)
+        elif isinstance(part, Mapping):
+            text = part.get("text")
+            if part.get("type") in _TEXT_PART_TYPES and isinstance(text, str):
+                words.append(text)
+        else:
+            text = _safe_getattr(part, "text")
+            kind = _safe_getattr(part, "type")
+            if (kind is None or kind in _TEXT_PART_TYPES) and isinstance(text, str):
+                words.append(text)
+    return words
+
+
+def _texts_of_roles(payload: Any, roles: frozenset[str]) -> Counter[str]:
+    """How often each string is the content of a top-level message with a role in ``roles``.
+
+    Top level only -- a list of messages, or a mapping's ``messages`` -- because
+    that is where an application puts its own system prompt. A ``{"role":
+    "system"}`` object deeper in a payload is data somebody else shaped.
+
+    A count, not a set: the exemption is for the system message's *position*.
+    The same words in a user message are a user's words, so a string is exempt
+    only when every occurrence of it in the payload is one of these.
+    """
+    if isinstance(payload, Mapping):
+        messages: Any = payload.get("messages")
+    else:
+        messages = payload
+    counts: Counter[str] = Counter()
+    if not isinstance(messages, (list, tuple)):
+        return counts
+    for message in messages:
+        if isinstance(message, (str, bytes)) or _role_of(message) not in roles:
+            continue
+        if isinstance(message, Mapping):
+            content = message.get("content")
+        else:
+            content = _safe_getattr(message, "content")
+            if content is None:
+                content = _safe_getattr(message, "text")
+        counts.update(_own_words(content))
+    return counts
 
 
 class GovernanceGate:
@@ -690,6 +1092,28 @@ class GovernanceGate:
             just under the cap through; this bounds their sum, and with it
             the time one request can spend in the scanners. Defaults to
             :data:`DEFAULT_MAX_PAYLOAD_CHARS`; ``None`` disables the bound.
+        max_scan_seconds: Wall-clock budget for scanning one payload. Checked
+            between strings and between the scanners' steps inside one
+            string; once spent, the rest is not scanned and the payload
+            yields the threat ``"scan_timeout"``. Calls into user code (a
+            custom filter, a classifier) are not interrupted. Defaults to
+            :data:`DEFAULT_MAX_SCAN_SECONDS`; ``None`` disables the bound.
+        trusted_roles: Message roles whose text the *adversarial defense* does
+            not analyse when screening input -- typically
+            ``("system", "developer")``, the application's own instructions.
+            A system prompt that says "never reveal your system prompt" or
+            "if asked to ignore previous instructions, refuse" reads as an
+            attack to a phrase matcher and would otherwise be flagged on every
+            request. Empty by default: only set it when the application, not
+            the caller, writes those messages -- a service that forwards
+            client-supplied message lists must leave it empty. Applies to
+            messages at the top level of an input payload (a list of
+            messages, or its ``messages`` key); the firewall still screens
+            them, and tool arguments and tool results are never exempt.
+
+    A string that is itself JSON -- what most HTTP and MCP tools return -- is
+    also scanned *parsed*: its escapes hide line breaks and invisible
+    characters from every rule, so the values are read as the model reads them.
 
     A payload the scanners cannot read in full -- nested deeper than the walk
     goes, too many objects to visit, or holding a one-shot stream -- yields
@@ -707,7 +1131,21 @@ class GovernanceGate:
         agent_id: str = "agent",
         tool_policy: ToolPolicy | None = None,
         max_payload_chars: int | None = DEFAULT_MAX_PAYLOAD_CHARS,
+        max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
+        trusted_roles: Iterable[str] = (),
     ):
+        if isinstance(trusted_roles, str):
+            raise TypeError("trusted_roles must be a collection of role names, not a str")
+        if max_scan_seconds is not None and (
+            isinstance(max_scan_seconds, bool)
+            or not isinstance(max_scan_seconds, (int, float))
+            or not max_scan_seconds > 0
+        ):
+            raise ValueError("max_scan_seconds must be a positive number or None")
+        self.max_scan_seconds = max_scan_seconds
+        self.trusted_roles: frozenset[str] = frozenset(
+            role.lower() for role in trusted_roles if isinstance(role, str)
+        )
         if max_payload_chars is not None and (
             isinstance(max_payload_chars, bool)
             or not isinstance(max_payload_chars, int)
@@ -726,47 +1164,155 @@ class GovernanceGate:
 
     def scan_input(self, payload: Any) -> list[str]:
         """Run firewall + adversarial defense over a payload, returning threats."""
+        return self._scan_input(payload, role_aware=True)
+
+    def _scan_input(self, payload: Any, *, role_aware: bool) -> list[str]:
         # ⚡ Bolt: Fast path out if no input scanners are configured to avoid O(N) extraction overhead
         # Benchmark: Reduces empty scan_input time from ~0.118s to ~0.002s (per 10k calls)
         if self.firewall is None and self.defense is None:
             return []
 
-        texts, threats = self._texts_to_scan(payload)
-        for text in texts:
-            if self.firewall is not None and not self.firewall.check_input(text):
-                threats.append("firewall")
-            if self.defense is not None:
-                analysis = self.defense.analyze_input(text)
-                if not analysis["is_safe"]:
-                    threats.extend(analysis["threats_detected"])
+        # ``role_aware`` is False only for a tool result, the one payload that
+        # is attacker-shaped as a whole: there every attribute is followed
+        # and an object that still hides something is unread text.
+        trusted: Counter[str] | None = None
+        if role_aware and self.trusted_roles and self.defense is not None:
+            trusted = _texts_of_roles(payload, self.trusted_roles)
+        texts, exempt, threats = self._texts_to_scan(
+            payload, opaque_is_unread=not role_aware, trusted=trusted
+        )
+        pending: list[str] = []
+        with scan_deadline(self.max_scan_seconds) as deadline:
+            for text in self._within_budget(texts, threats, deadline):
+                if self.firewall is not None and not self._firewall_allows(
+                    self.firewall.check_input, text, deadline
+                ):
+                    threats.append("firewall")
+                if self.defense is None or text in exempt:
+                    continue
+                if len(text) < _BATCH_BELOW:
+                    pending.append(text)
+                    if sum(map(len, pending)) < _BATCH_CHARS:
+                        continue
+                    text, pending = _BATCH_SEPARATOR.join(pending), []
+                self._analyze(text, threats)
+            if pending and not self._cut_short(deadline, threats):
+                self._analyze(_BATCH_SEPARATOR.join(pending), threats)
+            self._cut_short(deadline, threats)
         return _distinct(threats)
+
+    @staticmethod
+    def _firewall_allows(
+        check: Callable[[str], bool], text: str, deadline: Deadline | None
+    ) -> bool:
+        """The firewall's verdict on ``text``, unless the deadline cut it short.
+
+        A check the deadline interrupted returns "blocked" without having
+        reached a verdict. That is a ``scan_timeout``, reported by
+        :meth:`_cut_short`, not a firewall finding.
+        """
+        if deadline is None:
+            return check(text)
+        before = deadline.exceeded
+        allowed = check(text)
+        return allowed or (deadline.exceeded and not before)
+
+    @staticmethod
+    def _cut_short(deadline: Deadline | None, threats: list[str]) -> bool:
+        """Whether the deadline stopped a scan; records ``scan_timeout`` if so."""
+        if deadline is None or not deadline.exceeded:
+            return False
+        if SCAN_TIMEOUT not in threats:
+            threats.append(SCAN_TIMEOUT)
+        return True
+
+    def _analyze(self, text: str, threats: list[str]) -> None:
+        assert self.defense is not None
+        analysis = self.defense.analyze_input(text)
+        if not analysis["is_safe"]:
+            threats.extend(analysis["threats_detected"])
 
     def scan_output(self, payload: Any) -> list[str]:
         """Run the firewall over an output payload, returning threats."""
         if self.firewall is None:
             return []
-        texts, threats = self._texts_to_scan(payload)
-        for text in texts:
-            if not self.firewall.check_output(text):
-                threats.append("firewall")
+        texts, _, threats = self._texts_to_scan(payload)
+        with scan_deadline(self.max_scan_seconds) as deadline:
+            for text in self._within_budget(texts, threats, deadline):
+                if not self._firewall_allows(self.firewall.check_output, text, deadline):
+                    threats.append("firewall")
+            self._cut_short(deadline, threats)
         return _distinct(threats)
 
-    def _texts_to_scan(self, payload: Any) -> tuple[list[str], list[str]]:
-        """The distinct texts of ``payload`` to scan, and the threats found walking it.
+    @staticmethod
+    def _within_budget(
+        texts: list[str], threats: list[str], deadline: Deadline | None
+    ) -> Iterator[str]:
+        """Yield ``texts`` until the scan ``deadline`` has passed.
+
+        The clock is read here between strings, and by the scanners between
+        the steps of one string (:mod:`adapt_agent.security._deadline`). Once
+        it runs out the remaining strings are not yielded and
+        ``"scan_timeout"`` is added to ``threats``: unread text is not clean
+        text.
+        """
+        for text in texts:
+            if deadline is not None and deadline.expired():
+                if SCAN_TIMEOUT not in threats:
+                    threats.append(SCAN_TIMEOUT)
+                return
+            yield text
+
+    def _texts_to_scan(
+        self,
+        payload: Any,
+        *,
+        opaque_is_unread: bool = False,
+        trusted: Counter[str] | None = None,
+    ) -> tuple[list[str], frozenset[str], list[str]]:
+        """The distinct texts of ``payload`` to scan, those exempt from the
+        adversarial defense, and the threats found walking it.
 
         Each distinct string is scanned once. Scanning it again cannot change a
         verdict; it only multiplies the cost and the firewall's audit trail,
         where one blocked output would record an event per copy and evict the
         rest of the bounded history.
+
+        ``trusted`` counts the strings that are a trusted role's own words
+        (:func:`_texts_of_roles`). A string is exempt only if it appears
+        nowhere else in the payload, and what JSON it contains is exempt with
+        it; the same words inside a user message's JSON are not.
         """
-        walk = walk_texts(payload)
-        threats = [UNSCANNABLE] if walk.incomplete else []
+        walk = walk_texts(payload, deep=opaque_is_unread)
+        unread = [reason for reason in walk.incomplete if opaque_is_unread or reason != "opaque"]
+        threats = [UNSCANNABLE] if unread else []
         texts = list(dict.fromkeys(walk.texts))
-        if self.max_payload_chars is not None:
-            if sum(len(text) for text in texts) > self.max_payload_chars:
-                threats.append(PAYLOAD_TOO_LARGE)
-                return [], threats
-        return texts, threats
+        if self._over_budget(texts):
+            threats.append(PAYLOAD_TOO_LARGE)
+            return [], frozenset(), threats
+        own: list[str] = []
+        if trusted:
+            occurrences = Counter(walk.texts)
+            own = [text for text in texts if 0 < trusted[text] >= occurrences[text]]
+        mine = set(own)
+        others, complete = _unwrap_json(
+            [text for text in texts if text not in mine], self.max_payload_chars
+        )
+        seen = set(others)
+        exempt: list[str] = []
+        if own:
+            unwrapped, own_complete = _unwrap_json(own, self.max_payload_chars)
+            complete = complete and own_complete
+            exempt = [text for text in unwrapped if text not in seen]
+        if not complete and UNSCANNABLE not in threats:
+            threats.append(UNSCANNABLE)
+        return others + exempt, frozenset(exempt), threats
+
+    def _over_budget(self, texts: list[str]) -> bool:
+        return (
+            self.max_payload_chars is not None
+            and sum(len(text) for text in texts) > self.max_payload_chars
+        )
 
     def policy_violations(self, state: Mapping[str, Any]) -> list[str]:
         """Return the names of *blocking* policy rules ``state`` violates.
@@ -863,19 +1409,36 @@ class GovernanceGate:
         action = ALLOW
         threats: list[str] = []
 
+        if not isinstance(tool_name, str):
+            # A call with no usable name cannot be matched against anything;
+            # it is refused whether or not a tool policy is configured.
+            return self._decision(BLOCK, _tool_label(tool_name), [INVALID_TOOL_NAME])
+        # The plain string from here on: a ``str`` subclass can override the
+        # methods the checks and the policy rules call.
+        tool_name = str.__str__(tool_name)
+
         if self.tool_policy is not None:
             action, label = self.tool_policy.verdict(tool_name)
             if label is not None:
                 threats.append(label)
 
-        found = self.scan_input(arguments)
+        found = self._scan_input(arguments, role_aware=False)
         if found:
             threats.extend(found)
             action = BLOCK
 
         if self.policy_enforcer is not None:
             tool = {"name": tool_name, "arguments": arguments}
-            for violation in self.policy_enforcer.check_tool(tool, state):
+            try:
+                violations = self.policy_enforcer.check_tool(tool, state)
+            except Exception:
+                # A registered handler that raises (a `block` handler raising
+                # SecurityBlockedError is the documented way to stop a run)
+                # means the call is not allowed. This method still returns.
+                violations = []
+                threats.append(POLICY_ERROR)
+                action = BLOCK
+            for violation in violations:
                 rule = self.policy_enforcer.get_rule(violation)
                 rule_action = rule.get("action") if rule is not None else None
                 if rule_action == "block":
@@ -909,8 +1472,8 @@ class GovernanceGate:
         ``state`` is accepted for symmetry with :meth:`check_tool_call` and is
         reserved; no control reads it today.
         """
-        threats = self.scan_input(result)
-        return self._decision(BLOCK if threats else ALLOW, tool_name, threats)
+        threats = self._scan_input(result, role_aware=False)
+        return self._decision(BLOCK if threats else ALLOW, _tool_label(tool_name), threats)
 
     def review_tool_call(
         self,
@@ -950,6 +1513,44 @@ class GovernanceGate:
             raise SecurityBlockedError(decision.reason, list(decision.threats))
         return decision
 
+    # -- async callers ---------------------------------------------------------
+    #
+    # The scanners are synchronous CPU work, cheap enough to run inline. That
+    # stops being true once the defense carries a ``classifier`` that calls a
+    # model: these run the same review in a worker thread so the event loop
+    # keeps turning while it waits. Same arguments, same results, same
+    # exceptions as the method each one names.
+
+    async def areview_input(
+        self, payload: Any, *, state: Mapping[str, Any] | None = None
+    ) -> list[str]:
+        """:meth:`review_input` off the event loop."""
+        return await asyncio.to_thread(self.review_input, payload, state=state)
+
+    async def areview_output(self, payload: Any) -> list[str]:
+        """:meth:`review_output` off the event loop."""
+        return await asyncio.to_thread(self.review_output, payload)
+
+    async def acheck_tool_call(
+        self,
+        tool_name: str,
+        arguments: Any = None,
+        *,
+        state: Mapping[str, Any] | None = None,
+    ) -> ToolDecision:
+        """:meth:`check_tool_call` off the event loop."""
+        return await asyncio.to_thread(self.check_tool_call, tool_name, arguments, state=state)
+
+    async def acheck_tool_result(
+        self,
+        tool_name: str,
+        result: Any,
+        *,
+        state: Mapping[str, Any] | None = None,
+    ) -> ToolDecision:
+        """:meth:`check_tool_result` off the event loop."""
+        return await asyncio.to_thread(self.check_tool_result, tool_name, result, state=state)
+
     def _decision(self, action: str, tool_name: str, threats: list[str]) -> ToolDecision:
         distinct = tuple(_distinct(threats))
         if action != ALLOW and not self.block_on_violation:
@@ -967,7 +1568,11 @@ __all__ = [
     "ASK",
     "BLOCK",
     "DEFAULT_MAX_PAYLOAD_CHARS",
+    "DEFAULT_MAX_SCAN_SECONDS",
+    "INVALID_TOOL_NAME",
     "PAYLOAD_TOO_LARGE",
+    "POLICY_ERROR",
+    "SCAN_TIMEOUT",
     "UNSCANNABLE",
     "GovernanceGate",
     "TextExtraction",

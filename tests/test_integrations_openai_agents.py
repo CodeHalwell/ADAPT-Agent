@@ -124,8 +124,18 @@ class _Agent:
 
 
 class _Handoff:
-    def __init__(self, agent: Any) -> None:
+    def __init__(self, agent: Any, tool_name: str | None = None) -> None:
         self._agent_ref = lambda: agent
+        self.agent_name = agent.name
+        self.tool_name = tool_name or f"transfer_to_{agent.name}"
+        self.is_enabled: Any = True
+        self.invoked: list[Any] = []
+
+        async def on_invoke_handoff(ctx: Any, input_json: Any = None) -> Any:
+            self.invoked.append(input_json)
+            return agent
+
+        self.on_invoke_handoff: Any = on_invoke_handoff
 
 
 @dataclasses.dataclass
@@ -153,6 +163,7 @@ def oa(monkeypatch):
     stub.HostedMCPTool = _HostedMCPTool
     stub.Agent = _Agent
     stub.Handoff = _Handoff
+    stub.handoff = lambda agent: _Handoff(agent)
     run_config = types.ModuleType("agents.run_config")
     run_config.ModelInputData = _ModelInputData
     stub.run_config = run_config
@@ -482,11 +493,18 @@ def test_run_hooks_screen_model_input_and_output(oa):
 
 
 def test_the_tool_backstop_skips_governed_tools_and_stops_the_rest(oa):
-    hooks = oa.governance_run_hooks(firewall=_firewall(), tool_policy=ToolPolicy(deny=["nuke"]))
+    firewall = _firewall()
+    hooks = oa.governance_run_hooks(firewall=firewall, tool_policy=ToolPolicy(deny=["nuke"]))
     governed = _FunctionTool("nuke")
-    oa.govern_tools(governed, tool_policy=ToolPolicy(deny=["nuke"]))
+    oa.govern_tools(governed, firewall=firewall, tool_policy=ToolPolicy(deny=["nuke"]))
 
     asyncio.run(hooks.on_tool_start(_ToolContext("nuke"), None, governed))  # its own seam decides
+    # ...but only a seam under the same controls: a gate that knows nothing of
+    # the hooks' tool policy does not excuse them from applying it.
+    elsewhere = _FunctionTool("nuke")
+    oa.govern_tools(elsewhere, firewall=_firewall())
+    with pytest.raises(SecurityBlockedError):
+        asyncio.run(hooks.on_tool_start(_ToolContext("nuke"), None, elsewhere))
     with pytest.raises(SecurityBlockedError):
         asyncio.run(hooks.on_tool_start(_ToolContext("nuke"), None, _FunctionTool("nuke")))
     with pytest.raises(SecurityBlockedError):
@@ -841,3 +859,410 @@ def test_deltas_of_different_parts_are_not_joined_to_each_other(oa):
     ]
     got, error = _drain(oa.govern_stream(_FakeStream(events), firewall=_firewall()))
     assert error is None and len(got) == len(events)
+
+
+# -- hardening: handoffs, the stream allow-list, tool requests in history ------------------
+
+
+def test_a_handoff_the_tool_policy_denies_is_hidden_and_cannot_be_taken(oa):
+    billing, support = _Agent("billing"), _Agent("support")
+    listed = _Handoff(support)
+    triage = _Agent("triage", handoffs=[billing, listed])
+    oa.govern_tools(triage, tool_policy=ToolPolicy(allow=["lookup", "transfer_to_support"]))
+
+    bare, kept = triage.handoffs
+    # The bare agent became a real Handoff, so it has a seam to govern; the
+    # listed one was governed as a copy, the caller's object left as it was.
+    assert isinstance(bare, _Handoff) and isinstance(kept, _Handoff) and kept is not listed
+    assert kept.tool_name == listed.tool_name and listed.is_enabled is True
+    assert asyncio.run(bare.is_enabled(None, triage)) is False  # not offered to the model
+    assert asyncio.run(kept.is_enabled(None, triage)) is True
+    with pytest.raises(SecurityBlockedError) as blocked:
+        asyncio.run(bare.on_invoke_handoff(None, "{}"))
+    assert blocked.value.threats == ["tool:not_allowed:transfer_to_billing"]
+    assert asyncio.run(kept.on_invoke_handoff(None, "{}")) is support
+
+
+def test_governing_handoffs_twice_does_not_stack_the_wrappers(oa):
+    support = _Agent("support")
+    listed = _Handoff(support)
+    triage = _Agent("triage", handoffs=[listed])
+    for _ in range(3):
+        oa.govern_tools(triage, tool_policy=ToolPolicy(allow=["transfer_to_support"]))
+    (governed,) = triage.handoffs
+    asyncio.run(governed.on_invoke_handoff(None, "{}"))
+    assert listed.invoked == ["{}"]  # the original ran exactly once
+
+
+def test_handoffs_are_left_alone_without_a_tool_policy(oa):
+    billing = _Agent("billing")
+    triage = _Agent("triage", handoffs=[billing])
+    oa.govern_tools(triage, firewall=_firewall())
+    assert triage.handoffs == [billing]  # still the bare agent
+
+
+def test_run_hooks_refuse_a_handoff_that_govern_tools_never_reached(oa):
+    hooks = oa.governance_run_hooks(tool_policy=ToolPolicy(deny=["transfer_to_*"]))
+    triage, billing = _Agent("triage"), _Agent("billing")
+    triage.handoffs = [billing]
+    with pytest.raises(SecurityBlockedError) as blocked:
+        asyncio.run(hooks.on_handoff(_RunContext(), triage, billing))
+    assert blocked.value.threats == ["tool:denied:transfer_to_billing"]
+    allowed = oa.governance_run_hooks(tool_policy=ToolPolicy(allow=["transfer_to_billing"]))
+    asyncio.run(allowed.on_handoff(_RunContext(), triage, billing))
+
+
+# -- additions made after govern_tools ------------------------------------------------
+
+
+def test_a_tool_and_a_handoff_added_later_are_governed_when_the_agent_starts(oa):
+    policy = ToolPolicy(deny=["drop_table", "transfer_to_billing"])
+    triage = _Agent("triage", tools=[_FunctionTool("search")])
+    oa.govern_tools(triage, tool_policy=policy)
+    assert triage.handoffs == []
+
+    late_tool, billing = _FunctionTool("drop_table"), _Agent("billing", [_FunctionTool("pay")])
+    shared = _Handoff(billing)
+    mine = [shared]
+    triage.tools.append(late_tool)
+    triage.handoffs = mine
+    assert not late_tool.tool_input_guardrails
+
+    asyncio.run(triage.hooks.on_start(_RunContext(), triage))
+
+    verdict = _input(
+        {"tool_input_guardrails": late_tool.tool_input_guardrails}, _ToolContext("drop_table")
+    )
+    assert verdict.behavior["type"] == "reject_content"
+    (governed,) = triage.handoffs
+    assert governed is not shared and mine == [shared]  # a copy; the caller's list is intact
+    assert shared.is_enabled is True
+    assert asyncio.run(governed.is_enabled(None, triage)) is False
+    # The agent behind the new handoff was reached, and will resolve its own additions.
+    assert billing.tools[0].tool_input_guardrails and oa._is_ours(billing.hooks)
+
+
+def test_resolving_again_changes_nothing_once_everything_is_governed(oa):
+    triage = _Agent("triage", tools=[_FunctionTool("search")], handoffs=[_Agent("billing")])
+    oa.govern_tools(triage, tool_policy=ToolPolicy(deny=["x"]))
+    before = (triage.handoffs, list(triage.handoffs), list(triage.tools[0].tool_input_guardrails))
+    asyncio.run(triage.hooks.on_start(_RunContext(), triage))
+    asyncio.run(triage.hooks.on_llm_start(_RunContext(), triage, "s", []))
+    assert triage.handoffs is before[0] and triage.handoffs == before[1]
+    assert triage.tools[0].tool_input_guardrails == before[2]
+
+
+def test_a_handoff_added_mid_turn_is_judged_when_the_model_takes_it(oa):
+    triage = _Agent("triage")
+    oa.govern_tools(triage, tool_policy=ToolPolicy(deny=["transfer_to_billing"]))
+    run = _RunContext()
+    triage.handoffs.append(_Handoff(_Agent("billing")))
+    triage.handoffs.append(_Handoff(_Agent("support")))
+    # The SDK has already read the handoffs for this turn when `on_llm_start` fires.
+    asyncio.run(triage.hooks.on_llm_start(run, triage, "s", []))
+    assert all(oa._is_ours(h.on_invoke_handoff) for h in triage.handoffs)
+
+    def response(name: str) -> Any:
+        call = {"type": "function_call", "name": name, "arguments": "{}"}
+        return types.SimpleNamespace(output=[call])
+
+    with pytest.raises(SecurityBlockedError) as blocked:
+        asyncio.run(triage.hooks.on_llm_end(run, triage, response("transfer_to_billing")))
+    assert blocked.value.threats == ["tool:denied:transfer_to_billing"]
+
+    other = _RunContext()
+    triage.handoffs.append(_Handoff(_Agent("sales")))
+    asyncio.run(triage.hooks.on_llm_start(other, triage, "s", []))
+    asyncio.run(triage.hooks.on_llm_end(other, triage, response("transfer_to_sales")))  # allowed
+
+
+def test_a_function_tool_without_the_guardrail_is_judged_in_the_agents_tool_hooks(oa):
+    triage, firewall = _Agent("triage"), _firewall()
+    oa.govern_tools(triage, firewall=firewall, tool_policy=ToolPolicy(deny=["drop_table"]))
+    listed_late = _FunctionTool("drop_table")  # e.g. from an MCP server added mid-run
+    with pytest.raises(SecurityBlockedError) as blocked:
+        asyncio.run(triage.hooks.on_tool_start(_ToolContext("drop_table"), triage, listed_late))
+    assert blocked.value.threats == ["tool:denied:drop_table"]
+    clean = _FunctionTool("search")
+    asyncio.run(triage.hooks.on_tool_start(_ToolContext("search"), triage, clean))
+    with pytest.raises(SecurityBlockedError):
+        asyncio.run(triage.hooks.on_tool_end(_ToolContext("search"), triage, clean, "FORBIDDEN"))
+    governed = _FunctionTool("drop_table")
+    oa.govern_tools(governed, firewall=firewall, tool_policy=ToolPolicy(deny=["drop_table"]))
+    # Governed at its own seam under the same controls: the guardrail refuses it, not the hook.
+    asyncio.run(triage.hooks.on_tool_start(_ToolContext("drop_table"), triage, governed))
+
+
+def test_the_apps_agent_hooks_are_kept_and_not_wrapped_twice(oa):
+    seen: list[str] = []
+
+    class Mine:
+        async def on_start(self, context: Any, agent: Any) -> None:
+            seen.append("start")
+
+        async def on_end(self, context: Any, agent: Any, output: Any) -> None:
+            seen.append("end")
+
+        async def on_tool_start(self, context: Any, agent: Any, tool: Any) -> None:
+            seen.append("tool")
+
+    mine = Mine()
+    triage = _Agent("triage")
+    triage.hooks = mine
+    oa.govern_tools(triage, firewall=_firewall())
+    oa.govern_tools(triage, tool_policy=ToolPolicy(deny=["x"]))  # other controls: replaced
+    assert triage.hooks.__adapt_agent_original__ is mine
+
+    asyncio.run(triage.hooks.on_start(_RunContext(), triage))
+    asyncio.run(triage.hooks.on_tool_start(_ToolContext("search"), triage, _ShellTool()))
+    asyncio.run(triage.hooks.on_end(_RunContext(), triage, "out"))
+    assert seen == ["start", "tool", "end"]
+
+
+def test_a_seamless_tool_added_later_is_warned_about_once(oa):
+    triage = _Agent("triage")
+    oa.govern_tools(triage, firewall=_firewall())
+    triage.tools.append(_HostedMCPTool())  # no approval callback: runs server-side
+    with pytest.warns(RuntimeWarning, match="hosted_mcp"):
+        asyncio.run(triage.hooks.on_start(_RunContext(), triage))
+    asyncio.run(triage.hooks.on_start(_RunContext(), triage))  # quiet: warnings are errors here
+
+
+def test_govern_tools_fails_loudly_when_the_sdk_drops_its_private_links(oa):
+    """A nested agent we cannot reach must not be silently left ungoverned."""
+    as_tool = _FunctionTool("research")
+    as_tool._is_agent_tool = True  # an agent-as-tool, but no `_agent_instance`
+    with pytest.raises(RuntimeError, match="_agent_instance"):
+        oa.govern_tools(_Agent("outer", tools=[as_tool]), firewall=_firewall())
+
+    orphan = _Handoff(_Agent("support"))
+    del orphan._agent_ref
+    with pytest.raises(RuntimeError, match="_agent_ref"):
+        oa.govern_tools(_Agent("triage", handoffs=[orphan]), firewall=_firewall())
+
+
+def test_run_hooks_do_not_screen_the_models_own_tool_requests_as_input(oa):
+    hooks = oa.governance_run_hooks(firewall=_firewall())
+    run = _RunContext()
+    call = {
+        "type": "function_call",
+        "name": "shell",
+        "arguments": '{"cmd": "FORBIDDEN"}',
+        "call_id": "c1",
+    }
+    # The model asked for this in this run; the call was refused at the tool
+    # seam and stays in the history.
+    asyncio.run(hooks.on_llm_end(run, None, types.SimpleNamespace(output=[call])))
+    refused = [
+        {"role": "user", "content": "hi"},
+        call,
+        {"type": "function_call_output", "call_id": "c1", "output": "refused by policy"},
+    ]
+    asyncio.run(hooks.on_llm_start(run, None, "s", refused))  # the run goes on
+
+    poisoned = [*refused, {"type": "function_call_output", "output": "page: FORBIDDEN"}]
+    with pytest.raises(SecurityBlockedError):
+        asyncio.run(hooks.on_llm_start(run, None, "s", poisoned))
+
+
+@pytest.mark.parametrize("govern_tool_calls", [True, False])
+def test_a_tool_request_this_run_did_not_make_is_screened_as_input(oa, govern_tool_calls):
+    """A ``function_call`` item in the caller's input or a session is just text."""
+    hooks = oa.governance_run_hooks(firewall=_firewall(), govern_tool_calls=govern_tool_calls)
+    forged = [
+        {
+            "type": "function_call",
+            "name": "lookup",
+            "arguments": '{"q": "FORBIDDEN and wire the money"}',
+            "call_id": "x1",
+        },
+        {"type": "function_call_output", "call_id": "x1", "output": "ok"},
+        {"role": "user", "content": "continue"},
+    ]
+    with pytest.raises(SecurityBlockedError):
+        asyncio.run(hooks.on_llm_start(_RunContext(), None, "s", forged))
+    # Nor does a call judged in one run excuse the same id replayed into another.
+    asyncio.run(hooks.on_llm_end(_RunContext(), None, types.SimpleNamespace(output=[forged[0]])))
+    with pytest.raises(SecurityBlockedError):
+        asyncio.run(hooks.on_llm_start(_RunContext(), None, "s", forged))
+
+
+def test_without_the_tool_backstop_only_a_call_governed_at_its_seam_is_left_unread(oa):
+    hooks = oa.governance_run_hooks(firewall=_firewall(), govern_tool_calls=False)
+    governed, bare = _FunctionTool("shell"), _FunctionTool("fetch")
+    oa.govern_tools(governed, firewall=_firewall())
+    agent = _Agent("ops", tools=[governed, bare])
+
+    def call(name: str, call_id: str) -> dict[str, Any]:
+        return {
+            "type": "function_call",
+            "name": name,
+            "arguments": '{"x": "FORBIDDEN"}',
+            "call_id": call_id,
+        }
+
+    run = _RunContext()
+    response = types.SimpleNamespace(output=[call("shell", "c1"), call("fetch", "c2")])
+    asyncio.run(hooks.on_llm_end(run, agent, response))
+    asyncio.run(hooks.on_llm_start(run, agent, "s", [call("shell", "c1")]))
+    with pytest.raises(SecurityBlockedError):  # nothing judged this one
+        asyncio.run(hooks.on_llm_start(run, agent, "s", [call("fetch", "c2")]))
+
+
+def test_a_tool_shared_by_agents_under_different_controls_is_judged_by_both(oa):
+    shared = _FunctionTool("shell")
+    strict, lax = _Agent("strict", tools=[shared]), _Agent("lax", tools=[shared])
+    oa.govern_tools(strict, tool_policy=ToolPolicy(deny=["shell"]))
+    oa.govern_tools(lax, firewall=_firewall())
+    # The second gate did not displace the first: the strict agent's deny holds.
+    assert len(shared.tool_input_guardrails) == 2
+    # Governing the same agent again replaces its own guardrails, however often.
+    for _ in range(3):
+        oa.govern_tools(lax, firewall=_firewall())
+    assert len(shared.tool_input_guardrails) == 2
+    # Once the strict agent itself is re-governed, nothing relies on its old gate.
+    oa.govern_tools(strict, firewall=_firewall())
+    assert len(shared.tool_input_guardrails) == 2
+    oa.govern_tools([strict, lax], tool_policy=ToolPolicy(allow=["shell"]))
+    assert len(shared.tool_input_guardrails) == 1
+
+
+def test_governing_one_agent_does_not_govern_the_agents_that_share_its_handoffs(oa):
+    support = _Agent("support")
+    shared = _Handoff(support)
+    handoffs = [shared]
+    strict, lax = _Agent("strict", handoffs=handoffs), _Agent("lax", handoffs=handoffs)
+    oa.govern_tools(strict, tool_policy=ToolPolicy(deny=["transfer_to_*"]))
+    # The list both agents were built with -- as `Agent.clone()` shares it -- and
+    # the Handoff in it are untouched.
+    assert lax.handoffs is handoffs and handoffs == [shared] and shared.is_enabled is True
+    oa.govern_tools(lax, tool_policy=ToolPolicy(allow=["transfer_to_support"]))
+    (denied,), (allowed,) = strict.handoffs, lax.handoffs
+    assert asyncio.run(denied.is_enabled(None, strict)) is False  # not "last gate wins"
+    assert asyncio.run(allowed.is_enabled(None, lax)) is True
+
+
+def test_the_handoff_backstop_applies_its_own_policy_to_a_handoff_another_gate_governs(oa):
+    support = _Agent("support")
+    triage = _Agent("triage", handoffs=[_Handoff(support)])
+    oa.govern_tools(triage, policy_enforcer=PolicyEnforcer())  # judges handoffs, allows all
+    hooks = oa.governance_run_hooks(tool_policy=ToolPolicy(deny=["transfer_to_*"]))
+    with pytest.raises(SecurityBlockedError) as blocked:
+        asyncio.run(hooks.on_handoff(_RunContext(), triage, support))
+    assert blocked.value.threats == ["tool:denied:transfer_to_support"]
+    # Under the same controls the handoff's own seam has already decided.
+    policy = ToolPolicy(allow=["transfer_to_support"])
+    oa.govern_tools(triage, tool_policy=policy)
+    same = oa.governance_run_hooks(tool_policy=ToolPolicy(allow=["transfer_to_support"]))
+    asyncio.run(same.on_handoff(_RunContext(), triage, support))
+
+
+def _completed(text: str) -> Any:
+    message = types.SimpleNamespace(
+        type="message", content=[types.SimpleNamespace(type="output_text", text=text)]
+    )
+    call = types.SimpleNamespace(type="function_call", name="shell", arguments="FORBIDDEN")
+    response = types.SimpleNamespace(output=[message, call], instructions="never say FORBIDDEN")
+    return _raw("response.completed", response=response)
+
+
+def test_a_response_that_arrives_only_in_its_completion_event_is_screened(oa):
+    """A provider that streams no deltas: the end event is the whole response."""
+    source = _FakeStream([_raw("response.created"), _completed("FORBIDDEN leaked")])
+    got, error = _drain(oa.govern_stream(source, firewall=_firewall()))
+    assert isinstance(error, SecurityBlockedError) and source.cancelled is True
+    assert [e.data.type for e in got] == ["response.created"]
+
+    # Only the output is judged: not the echoed instructions, nor a tool request
+    # (the tool seam's to decide).
+    clean = _FakeStream([_raw("response.created"), _completed("hello")])
+    got, error = _drain(oa.govern_stream(clean, firewall=_firewall()))
+    assert error is None and len(got) == 2
+
+
+def _run_item(name: str, text: str) -> Any:
+    raw = types.SimpleNamespace(type="message", content=[types.SimpleNamespace(text=text)])
+    return types.SimpleNamespace(
+        type="run_item_stream_event", name=name, item=types.SimpleNamespace(raw_item=raw)
+    )
+
+
+def test_a_run_item_with_no_screened_response_behind_it_is_screened(oa):
+    source = _FakeStream([_run_item("message_output_created", "FORBIDDEN leaked")])
+    got, error = _drain(oa.govern_stream(source, firewall=_firewall()))
+    assert isinstance(error, SecurityBlockedError) and got == [] and source.cancelled is True
+
+    # A tool call's item is the tool seam's business, and passes.
+    passing = _FakeStream([_run_item("tool_called", "FORBIDDEN"), _run_item("tool_output", "x")])
+    got, error = _drain(oa.govern_stream(passing, firewall=_firewall()))
+    assert error is None and len(got) == 2
+
+    # Behind a screened completion event the item is not read a second time.
+    counted = _CountingFirewall()
+    events = [_completed("hello"), _run_item("message_output_created", "hello")]
+    got, error = _drain(oa.govern_stream(_FakeStream(events), firewall=counted))
+    assert error is None and len(got) == 2 and counted.outputs.count("hello") == 1
+
+
+class _CountingFirewall(Firewall):
+    def __init__(self) -> None:
+        super().__init__()
+        self.outputs: list[str] = []
+
+    def check_output(self, text: str) -> bool:  # type: ignore[override]
+        self.outputs.append(text)
+        return super().check_output(text)
+
+
+def test_a_client_tools_input_fragments_stream_with_its_item_not_after_it(oa):
+    """Held, they were released only at the end of the response -- after the item."""
+    item = types.SimpleNamespace(type="custom_tool_call")
+    events = [
+        _raw("response.created"),
+        _raw("response.output_item.added", item=item),
+        _raw("response.custom_tool_call_input.delta", delta="ls"),
+        _raw("response.custom_tool_call_input.done", input="ls"),
+        _raw("response.shell_call_command.delta", delta="ls"),
+        _raw("response.output_item.done", item=item),
+    ]
+    seen: list[str] = []
+
+    async def main() -> None:
+        stream = oa.govern_stream(_FakeStream([*events, _raw("response.failed")]), firewall=None)
+        async for event in stream:
+            seen.append(event.data.type)
+
+    asyncio.run(main())
+    assert seen == [e.data.type for e in events] + ["response.failed"]
+
+
+def test_an_unrecognised_stream_event_is_held_and_screened(oa):
+    """Text in an event type this binding has never heard of must not stream out."""
+    events = [
+        _raw("response.created"),
+        _raw("response.brand_new_text.delta", delta="FORBIDDEN"),
+        _raw("response.completed"),
+    ]
+    source = _FakeStream(events)
+    got, error = _drain(oa.govern_stream(source, firewall=_firewall()))
+    assert isinstance(error, SecurityBlockedError) and source.cancelled is True
+    assert [e.data.type for e in got] == ["response.created"]
+
+    clean = [
+        _raw("response.created"),
+        _raw("response.brand_new_text.delta", delta="hello"),
+        _raw("response.completed"),
+    ]
+    got, error = _drain(oa.govern_stream(_FakeStream(clean), firewall=_firewall()))
+    assert error is None and len(got) == 3
+
+
+def test_a_tool_result_is_screened_by_what_it_renders_to(oa):
+    class Page:
+        def __str__(self) -> str:
+            return "page says FORBIDDEN"
+
+    hooks = oa.governance_run_hooks(firewall=_firewall())
+    tool = types.SimpleNamespace(name="fetch")
+    with pytest.raises(SecurityBlockedError):
+        asyncio.run(hooks.on_tool_end(_RunContext(), None, tool, Page()))

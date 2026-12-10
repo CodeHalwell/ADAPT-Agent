@@ -121,3 +121,217 @@ def test_security_md_supports_the_current_minor_line() -> None:
     assert supported == [
         f"{major}.{minor}"
     ], f"SECURITY.md lists {supported} as supported; the current line is {major}.{minor}.x"
+
+
+def test_license_is_declared_the_pep_639_way(pyproject) -> None:
+    """A table (`{text = "MIT"}`) and the licence classifier are both deprecated."""
+    project = pyproject["project"]
+    assert project["license"] == "MIT"
+    assert project["license-files"] == ["LICENSE"]
+    assert (ROOT / "LICENSE").is_file()
+    assert not [c for c in project["classifiers"] if c.startswith("License ::")]
+    (setuptools_req,) = [
+        r for r in pyproject["build-system"]["requires"] if _req_name(r) == "setuptools"
+    ]
+    floor = int(setuptools_req.split(">=", 1)[1].split(".", 1)[0])
+    assert floor >= 77, "PEP 639 license metadata needs setuptools >= 77"
+
+
+def test_the_package_is_described_as_what_it_is(pyproject) -> None:
+    """Evaluation and optimisation lead; the description is what PyPI search shows."""
+    description = pyproject["project"]["description"].lower()
+    assert description.startswith("evaluate and optimise")
+    assert "guardrails" in description
+    keywords = pyproject["project"]["keywords"]
+    assert keywords.index("optimization") < keywords.index("security")
+
+
+def test_judge_provider_extras_exist_and_are_bounded(pyproject) -> None:
+    """A judge needs its provider's SDK; without an extra there is no install story."""
+    extras = _extras(pyproject)
+    expected = {"anthropic": "anthropic", "openai": "openai", "gemini": "google-genai"}
+    for extra, package in expected.items():
+        reqs = extras[extra]
+        assert reqs, extra
+        for req in reqs:
+            assert _req_name(req) == package
+            assert ">=" in req, f"{extra}: {req!r} has no lower bound"
+    (umbrella,) = extras["judges"]
+    inner = re.search(r"\[([^\]]+)\]", umbrella)
+    assert inner is not None
+    assert {n.strip() for n in inner.group(1).split(",")} == set(expected)
+
+
+def test_the_regex_extra_installs_the_engine_the_metric_imports(pyproject) -> None:
+    """`regex_match` bounds a row-supplied pattern by time only when `regex` is importable."""
+    (req,) = _extras(pyproject)["regex"]
+    assert _req_name(req) == "regex" and ">=" in req
+    source = (ROOT / "adapt_agent" / "optimization" / "metrics.py").read_text(encoding="utf-8")
+    assert 'import_module("regex")' in source
+
+
+def test_provider_import_errors_name_a_package_an_extra_installs(pyproject) -> None:
+    """The ImportError a missing SDK raises must point at something installable."""
+    source = (ROOT / "adapt_agent" / "optimization" / "providers.py").read_text(encoding="utf-8")
+    extras = _extras(pyproject)
+    for extra in ("anthropic", "openai"):
+        req = extras[extra][0]
+        assert f"import {_req_name(req)}" in source
+
+
+def test_formatter_and_linter_pins_agree_with_pre_commit(pyproject) -> None:
+    """CI's `black --check` and the pre-commit hook must be the same formatter."""
+    dev = {_req_name(r): r for r in _extras(pyproject)["dev"]}
+    text = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+
+    def hook_rev(repo: str) -> tuple[int, ...]:
+        match = re.search(rf"{re.escape(repo)}\s+rev:\s*v?([\d.]+)", text)
+        assert match is not None, repo
+        return tuple(int(p) for p in match.group(1).split("."))
+
+    for tool, repo in (("black", "psf/black"), ("ruff", "astral-sh/ruff-pre-commit")):
+        req = dev[tool]
+        assert "~=" in req, f"{tool} must be pinned to a release line, got {req!r}"
+        floor = tuple(int(p) for p in req.split("~=", 1)[1].split("."))
+        rev = hook_rev(repo)
+        # `~=X.Y` admits X.*; `~=X.Y.Z` admits X.Y.*. The hook must be inside it.
+        assert (
+            rev[: len(floor) - 1] == floor[:-1] and rev >= floor
+        ), f"pre-commit runs {tool} {rev}, which the dev extra's {req!r} does not admit"
+
+
+def test_the_timing_marker_is_registered(pyproject) -> None:
+    markers = pyproject["tool"]["pytest"]["ini_options"]["markers"]
+    assert any(m.startswith("timing:") for m in markers)
+
+
+def test_no_notebook_or_agent_scratch_files_at_the_repo_root() -> None:
+    assert not list(ROOT.glob("*.ipynb")), "notebooks do not belong in this repository"
+    assert not (ROOT / ".jules" / "bolt.md").exists()
+
+
+def test_the_sdist_manifest_ships_what_the_test_suite_reads() -> None:
+    """The sdist includes tests/, so it must include the files those tests open."""
+    manifest = (ROOT / "MANIFEST.in").read_text(encoding="utf-8")
+    for needed in (
+        "recursive-include tests *.py *.json",
+        "recursive-include scripts *.py",
+        "recursive-include .github",
+        "include mkdocs.yml",
+        "include .pre-commit-config.yaml",
+        "include .jules/sentinel.md",
+    ):
+        assert needed in manifest, f"MANIFEST.in no longer has: {needed}"
+    assert "prune .github" not in manifest
+
+
+def test_the_pypi_readme_has_no_relative_links_or_images() -> None:
+    """README.md is the PyPI long description, where a relative path is a dead link."""
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    relative = [
+        target
+        for target in re.findall(r"!?\[[^\]\n]*\]\(([^)\s]+)", text)
+        if not re.match(r"(?:https?:|mailto:|#)", target)
+    ]
+    assert not relative, f"README.md has links PyPI cannot resolve: {relative}"
+
+
+def test_every_provider_extra_installs_on_the_oldest_supported_python(pyproject) -> None:
+    """`google-genai>=3.0` needs Python 3.11 while this package declares 3.10.
+
+    An extra that cannot be installed on a supported interpreter is a broken
+    promise, so a floor above the oldest Python must carry a marker and have a
+    sibling requirement that covers the rest.
+    """
+    assert pyproject["project"]["requires-python"] == ">=3.10"
+    gemini = _extras(pyproject)["gemini"]
+    unmarked = [r for r in gemini if ";" not in r]
+    assert not unmarked, f"gemini needs a per-Python floor, got {unmarked}"
+    markers = sorted(r.split(";", 1)[1].strip() for r in gemini)
+    assert markers == ["python_version < '3.11'", "python_version >= '3.11'"]
+
+
+# --- test configuration and workflow structure --------------------------------
+
+
+def _workflow(name: str) -> dict:
+    import yaml
+
+    return yaml.safe_load((ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8"))
+
+
+def _triggers(workflow: dict) -> dict:
+    # YAML 1.1 reads the bare key `on` as the boolean True.
+    return workflow.get("on") or workflow[True]
+
+
+def test_warnings_are_errors_and_unknown_markers_are_refused(pyproject: dict) -> None:
+    options = pyproject["tool"]["pytest"]["ini_options"]
+    assert "--strict-markers" in options["addopts"]
+    assert "--strict-config" in options["addopts"]
+    filters = options["filterwarnings"]
+    assert filters[0] == "error", "the first filter must turn every warning into an error"
+    # A deprecation raised from this package must never be downgraded.
+    assert "error::DeprecationWarning:adapt_agent" in filters
+    # Every exception to "error" names a category or a message: no blanket ignore.
+    for entry in filters[1:]:
+        assert entry not in ("ignore", "default", "always"), entry
+
+
+def test_the_minimum_framework_versions_job_gates_the_build() -> None:
+    jobs = _workflow("ci.yml")["jobs"]
+    assert "continue-on-error" not in jobs["frameworks-floor"]
+    assert "continue-on-error" not in jobs["frameworks"]
+
+
+def test_ci_audits_dependencies_and_runs_on_other_operating_systems() -> None:
+    jobs = _workflow("ci.yml")["jobs"]
+    audit = " ".join(step.get("run", "") for step in jobs["audit"]["steps"])
+    assert "pip-audit" in audit and "--strict" in audit
+    systems = jobs["test-os"]["strategy"]["matrix"]["os"]
+    assert any("windows" in s for s in systems) and any("macos" in s for s in systems)
+
+
+def test_the_docs_workflow_never_deploys_from_a_pull_request() -> None:
+    workflow = _workflow("docs.yml")
+    assert {"pull_request", "workflow_call", "workflow_dispatch"} <= set(_triggers(workflow))
+    assert workflow["permissions"] == {"contents": "read"}
+    deploy = workflow["jobs"]["deploy"]
+    assert "pull_request" in deploy["if"] and "needs.build.outputs.pages" in deploy["if"]
+    assert deploy["permissions"] == {"pages": "write", "id-token": "write"}
+    # Only the build job may hold the upload step, and only once Pages is known to be on.
+    uploads = [
+        step
+        for step in workflow["jobs"]["build"]["steps"]
+        if "upload-pages-artifact" in step.get("uses", "")
+    ]
+    assert len(uploads) == 1 and "steps.pages.outputs.enabled" in uploads[0]["if"]
+
+
+def test_a_release_publishes_the_docs_only_after_pypi() -> None:
+    docs = _workflow("release.yml")["jobs"]["docs"]
+    assert docs["uses"] == "./.github/workflows/docs.yml"
+    assert "publish-pypi" in docs["needs"]
+    assert "prerelease" in docs["if"]
+    # Nothing that publishes the package may wait for the docs.
+    for name, job in _workflow("release.yml")["jobs"].items():
+        needs = job.get("needs", [])
+        needs = [needs] if isinstance(needs, str) else needs
+        assert "docs" not in needs, f"{name} must not depend on the docs job"
+
+
+def test_code_scanning_has_only_the_permissions_it_needs() -> None:
+    workflow = _workflow("codeql.yml")
+    assert workflow["permissions"] == {"contents": "read"}
+    (job,) = workflow["jobs"].values()
+    assert job["permissions"]["security-events"] == "write"
+
+
+def test_the_slow_marker_is_registered_and_nothing_in_ci_deselects_it(pyproject: dict) -> None:
+    """Under --strict-markers an unregistered marker is a collection error."""
+    markers = pyproject["tool"]["pytest"]["ini_options"]["markers"]
+    assert any(m.startswith("slow:") for m in markers)
+    assert any(m.startswith("timing:") for m in markers)
+    assert "not slow" not in pyproject["tool"]["pytest"]["ini_options"]["addopts"]
+    for workflow in (ROOT / ".github" / "workflows").glob("*.yml"):
+        assert "not slow" not in workflow.read_text(encoding="utf-8"), workflow.name

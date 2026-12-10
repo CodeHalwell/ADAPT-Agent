@@ -96,14 +96,27 @@ import hashlib
 import re
 import threading
 import uuid
-from collections.abc import Callable, Iterator, Sequence
+import warnings
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
-from adapt_agent.core.governance import GovernanceGate, ToolDecision, ToolPolicy
+from adapt_agent.core.governance import (
+    DEFAULT_MAX_SCAN_SECONDS,
+    GovernanceGate,
+    ToolDecision,
+    ToolPolicy,
+)
 from adapt_agent.exceptions import SecurityBlockedError
-from adapt_agent.integrations._common import as_state, build_gate, optional_import
+from adapt_agent.integrations._common import (
+    ScreenedItems,
+    as_state,
+    build_gate,
+    error_summary,
+    optional_import,
+    review_history,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from adapt_agent.adversarial import AdversarialDefense
@@ -200,9 +213,16 @@ class _Run:
     refusals: dict[int, str] = field(default_factory=dict)
     #: Open observer spans, keyed by the call they belong to.
     spans: dict[tuple[str, int], str] = field(default_factory=dict)
+    #: Messages this run has already screened clean. CrewAI resends the whole
+    #: conversation on every model call; rescanning it is quadratic.
+    seen: ScreenedItems = field(default_factory=ScreenedItems)
 
 
 _RUN: ContextVar[_Run | None] = ContextVar("adapt_crewai_run", default=None)
+# The `with hooks:` blocks open in this context, innermost last.
+_OPEN_SCOPES: ContextVar[tuple[tuple[Any, contextlib.ExitStack], ...]] = ContextVar(
+    "adapt_crewai_scopes", default=()
+)
 
 
 def _current_run() -> _Run:
@@ -288,8 +308,11 @@ class CrewAIGovernance:
             "steps": screen_steps,
         }
         self._installed: list[tuple[Any, Callable[[Any], Any]]] = []
-        self._stack: list[contextlib.ExitStack] = []
         self._points: list[tuple[Any, Callable[[Any], Any]]] | None = None
+        # Every `with` block of this object that is open, in any context: the
+        # fallback for an exit that runs in a different context from its enter.
+        self._open_blocks: list[contextlib.ExitStack] = []
+        self._open_lock = threading.Lock()
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -374,13 +397,52 @@ class CrewAIGovernance:
             yield self
 
     def __enter__(self) -> CrewAIGovernance:
+        # The open scopes live in a context variable, not on the instance: one
+        # hooks object is routinely shared by concurrent threads or tasks, and
+        # an instance-level stack would let one block's exit close another's
+        # scope -- leaving the first ungoverned mid-run.
         stack = contextlib.ExitStack()
         stack.enter_context(self.scope())
-        self._stack.append(stack)
+        _OPEN_SCOPES.set((*_OPEN_SCOPES.get(), (self, stack)))
+        with self._open_lock:
+            self._open_blocks.append(stack)
         return self
 
     def __exit__(self, *exc_info: Any) -> None:
-        self._stack.pop().close()
+        entries = list(_OPEN_SCOPES.get())
+        for index in range(len(entries) - 1, -1, -1):
+            if entries[index][0] is self:
+                _, stack = entries.pop(index)
+                _OPEN_SCOPES.set(tuple(entries))
+                with self._open_lock:
+                    if stack in self._open_blocks:
+                        self._open_blocks.remove(stack)
+                stack.close()
+                return
+        # Entered in another context: an `ExitStack` or a fixture torn down in
+        # a different task, a block opened on one thread and closed on another.
+        # Raising here would replace whatever exception the block is exiting
+        # with, so the innermost block still open is closed instead.
+        with self._open_lock:
+            orphan = self._open_blocks.pop() if self._open_blocks else None
+        if orphan is None:
+            raise RuntimeError(
+                "CrewAIGovernance.__exit__ without a matching __enter__: no `with` block "
+                "of these hooks is open."
+            )
+        try:
+            orphan.close()
+        except (ValueError, RuntimeError, LookupError):
+            # CrewAI's scope is itself bound to the context that opened it and
+            # cannot be reset from here; it ends with that context.
+            warnings.warn(
+                "CrewAI governance hooks were exited in a different context (thread or "
+                "task) from the one that entered them. The scoped hooks stay registered "
+                "in the entering context until it ends; enter and exit in the same "
+                "thread or task to end them deterministically.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     # -- plumbing ------------------------------------------------------------
 
@@ -512,9 +574,21 @@ class CrewAIGovernance:
         self._screen_output("post_step", ctx.payload, "step output")
         return None
 
-    def _screen_input(self, point: str, payload: Any, state: dict[str, Any], what: str) -> None:
+    def _screen_input(
+        self,
+        point: str,
+        payload: Any,
+        state: dict[str, Any],
+        what: str,
+        *,
+        history: bool = False,
+    ) -> None:
         try:
-            threats = self.gate.review_input(payload, state=state)
+            if history:
+                seen = _current_run().seen
+                threats = review_history(self.gate, payload, seen, state=state)
+            else:
+                threats = self.gate.review_input(payload, state=state)
         except SecurityBlockedError as err:
             self._record(point, "block", what, err.threats)
             raise _blocked(err.reason, err.threats) from None
@@ -546,10 +620,14 @@ class CrewAIGovernance:
         self._span_open(run, "model", key, "crewai.model_call")
         try:
             self._screen_input(
-                "pre_model_call", incoming, self._state(ctx, incoming), "model input"
+                "pre_model_call",
+                incoming,
+                self._state(ctx, incoming),
+                "model input",
+                history=True,
             )
         except BaseException as exc:
-            self._span_close(run, "model", key, "error", str(exc))
+            self._span_close(run, "model", key, "error", error_summary(exc))
             raise
         return None
 
@@ -559,7 +637,7 @@ class CrewAIGovernance:
         try:
             self._screen_output("post_model_call", ctx.response, "model output")
         except BaseException as exc:
-            self._span_close(run, "model", key, "error", str(exc))
+            self._span_close(run, "model", key, "error", error_summary(exc))
             raise
         self._span_close(run, "model", key, "completed")
         return None
@@ -656,6 +734,8 @@ def governance_hooks(
     block_on_violation: bool = True,
     agent_id: str = "agent",
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     observer: Any = None,
     on_tool_violation: ToolViolationMode = "refuse",
     approve: bool | Approver | None = None,
@@ -699,6 +779,9 @@ def governance_hooks(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
+        observer=observer,
     )
     return CrewAIGovernance(
         resolved,

@@ -31,7 +31,7 @@ import re
 import threading
 import weakref
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
@@ -174,6 +174,17 @@ def _status_of(exc: BaseException) -> int | None:
                 return value
             if isinstance(value, str) and value.isdigit():
                 return int(value)
+    # botocore's ``ClientError.response`` is a plain dict, with the status
+    # under ``ResponseMetadata``. Without this a Bedrock 503 or 429 that is
+    # not named "Throttling" read as permanent, and a 403 was not seen as an
+    # authentication failure.
+    response = getattr(exc, "response", None)
+    if isinstance(response, Mapping):
+        metadata = response.get("ResponseMetadata")
+        if isinstance(metadata, Mapping):
+            value = metadata.get("HTTPStatusCode")
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value
     return None
 
 
@@ -404,6 +415,15 @@ class RetryPolicy:
             server asked earns another rejection -- and is not slept through
             either: the retry is abandoned at once with a warning, and the
             failure is reported as a transient one that outlived its retries.
+        deadline: Longest total time, in seconds, one retry loop may spend on a
+            single call -- attempts and waits together, measured from the first
+            attempt. ``None`` (the default) leaves it unbounded. Once the
+            elapsed time reaches it no further attempt is made, and a wait is
+            shortened so it cannot overrun it. With a per-request provider
+            ``timeout`` this bounds the worst case for one call at roughly
+            ``deadline + timeout`` instead of ``attempts * timeout`` plus every
+            backoff. Callers pass the elapsed time to :meth:`should_retry` and
+            :meth:`delay_for`; without it the deadline cannot be applied.
 
     A server ``x-should-retry: false`` header also ends retrying (the failure
     is still *classified* as transient or not by ``is_transient``).
@@ -424,16 +444,43 @@ class RetryPolicy:
     is_transient: Callable[[BaseException], bool] = field(default=is_transient_error)
     respect_retry_after: bool = True
     max_retry_after: float = 120.0
+    deadline: float | None = None
 
-    def should_retry(self, exc: BaseException, attempt: int) -> bool:
+    def __post_init__(self) -> None:
+        if self.deadline is not None and (
+            isinstance(self.deadline, bool)
+            or not isinstance(self.deadline, (int, float))
+            or not self.deadline > 0
+        ):
+            raise ValueError(
+                f"deadline must be a positive number of seconds, got {self.deadline!r}"
+            )
+
+    def _past_deadline(self, elapsed: float | None) -> bool:
+        return self.deadline is not None and elapsed is not None and elapsed >= self.deadline
+
+    def should_retry(
+        self, exc: BaseException, attempt: int, *, elapsed: float | None = None
+    ) -> bool:
         """Whether a failure on 1-based ``attempt`` earns another try.
 
         ``attempt=0`` asks only whether ``exc`` is transient -- callers use it
         to classify a failure after its retries are spent -- so the server's
         retry directives, which say whether *another attempt now* is worth it,
         are consulted for ``attempt >= 1`` only.
+
+        ``elapsed`` is the time in seconds since the first attempt began; when
+        it has reached :attr:`deadline` no further attempt is made.
         """
         if attempt >= max(1, self.attempts):
+            return False
+        if attempt >= 1 and self._past_deadline(elapsed):
+            logger.warning(
+                "Not retrying: %.1fs elapsed, past this policy's deadline of %.1fs (%s).",
+                elapsed,
+                self.deadline,
+                exc,
+            )
             return False
         try:
             transient = bool(self.is_transient(exc))
@@ -457,12 +504,22 @@ class RetryPolicy:
                 return False
         return True
 
-    def delay_for(self, exc: BaseException, attempt: int) -> float:
+    def delay_for(self, exc: BaseException, attempt: int, *, elapsed: float | None = None) -> float:
         """Seconds to wait before retry number ``attempt`` (1-based).
 
         A server-requested wait is used as given, up to ``max_retry_after``
-        (beyond which :meth:`should_retry` refuses the retry instead).
+        (beyond which :meth:`should_retry` refuses the retry instead). With
+        ``elapsed`` and a :attr:`deadline`, the wait is shortened so it ends at
+        the deadline at the latest.
         """
+        return self._within_deadline(self._raw_delay(exc, attempt), elapsed)
+
+    def _within_deadline(self, delay: float, elapsed: float | None) -> float:
+        if self.deadline is None or elapsed is None:
+            return delay
+        return max(0.0, min(delay, self.deadline - elapsed))
+
+    def _raw_delay(self, exc: BaseException, attempt: int) -> float:
         if self.respect_retry_after:
             requested = retry_after_seconds(exc)
             if requested is not None:

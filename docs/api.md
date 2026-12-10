@@ -14,7 +14,20 @@ from adapt_agent import (
 )
 ```
 
-`__version__` is also exported (`"0.6.0"` at the time of writing).
+`__version__` is also exported.
+
+## Names that are easy to confuse
+
+| Name | What it is | What it is not |
+| --- | --- | --- |
+| `evaluate_agent`, `EvaluationHarness` (`adapt_agent.evaluation`, `adapt_agent.optimization`) | Scores an agent against a golden dataset. This is the eval entry point. | |
+| `AgentEvaluator` (top level) | A small in-process recorder for metrics you compute yourself at run time. | It does not read a dataset or run an agent. |
+| The optimizers: `GridSearchOptimizer`, `CoordinateAscentOptimizer`, `make_default_optimizer`, ... (`adapt_agent.optimization`) | Search an agent's prompts, models and parameters against a golden dataset. | |
+| `AgentOptimizer` (top level) | Records run times and token counts and suggests where to look. | It changes nothing and searches nothing. |
+| `adapt validate` | Checks a config file's structure. | It does not validate an agent or use validation data. |
+| `val_dataset=`, `--val-data` | Held-out rows used to confirm an optimizer's winner. | Nothing to do with `adapt validate`. |
+| `adapt optimize` / `adapt train` | The same search; `optimize` takes flags, `train` takes a YAML or JSON file. | No model weights are trained by either. |
+| `adapt monitor` | Prints one snapshot of the metrics in the current process and exits. | It does not stay running or watch a deployed agent. |
 
 ---
 
@@ -39,13 +52,17 @@ Key methods:
 
 ### PolicyEnforcer
 
-`PolicyEnforcer(max_violations=1000, fail_closed=True)`
+`PolicyEnforcer(max_violations=1000, fail_closed=True, strict_lookups=False)`
 
 Evaluates declarative rules written in a safe, restricted expression language
 against messages and state. See [Policy Enforcement](policy.md).
 
 `fail_closed` decides what a rule that **cannot be evaluated** at run time
 means: a violation (`True`, the default since 0.5.0) or no violation (`False`).
+
+`revision` is an integer that goes up whenever the rules or a setting change.
+The bindings compare it to decide whether text already screened clean must be
+judged again; `Firewall` and `AdversarialDefense` carry the same attribute.
 
 Key methods:
 
@@ -80,7 +97,7 @@ Module constants in `adapt_agent.core.policy`:
 
 ### GovernanceGate
 
-`GovernanceGate(*, firewall=None, defense=None, policy_enforcer=None, block_on_violation=True, agent_id="agent", tool_policy=None, max_payload_chars=4_000_000)`
+`GovernanceGate(*, firewall=None, defense=None, policy_enforcer=None, block_on_violation=True, agent_id="agent", tool_policy=None, max_payload_chars=4_000_000, max_scan_seconds=30.0, trusted_roles=())`
 
 From `adapt_agent.core` (also re-exported by `adapt_agent.integrations`). The
 one implementation of the security controls that every adapter and native
@@ -100,6 +117,21 @@ binding runs. See [Native framework bindings](integrations.md#the-common-model).
   `"block"` only. Never raises.
 - `review_tool_call(...)`, `review_tool_result(...)` — the same, raising
   `SecurityBlockedError` on a block (an `"ask"` is returned).
+- `areview_input(payload, *, state=None)`, `areview_output(payload)`,
+  `acheck_tool_call(tool_name, arguments=None, *, state=None)`,
+  `acheck_tool_result(tool_name, result, *, state=None)` — async twins of the
+  four above, with the same results and exceptions. They run the gate in a
+  worker thread, so a large payload or a slow classifier does not stall the
+  event loop. Policy rules, custom filters and `state=` callables therefore
+  run off the loop and must be thread-safe.
+
+`max_scan_seconds` (default 30; `None` for no limit) bounds the time one
+payload's scan may take. `trusted_roles` names message roles whose text the
+adversarial defense does not analyse when screening input, typically
+`("system", "developer")`: the application's own instructions, which a phrase
+matcher would otherwise flag on every request. The firewall still screens
+them. It is empty by default; set it only when the application, not the
+caller, writes those messages.
 
 `max_payload_chars` bounds the distinct text of one payload: over it, nothing is
 scanned and the threat is `"payload_too_large"` (`None` disables the bound). A
@@ -209,6 +241,8 @@ Key methods:
   has blocked content.
 - `get_security_events(severity=None, limit=None) -> list[SecurityEvent]`
 - `get_stats() -> dict`
+- `revision` — an integer that goes up when a pattern, a filter or a setting
+  changes (see [PolicyEnforcer](#policyenforcer)).
 
 ### TaintTracker
 
@@ -247,11 +281,31 @@ Value object describing a taint origin. Attributes: `source_id`, `source_type`,
 
 ### AdversarialDefense
 
-`AdversarialDefense(max_attacks=1000, max_content_length=100_000)`
+`AdversarialDefense(max_attacks=1000, max_content_length=100_000, min_confidence="high", classifier=None, classifier_threshold=0.5, classifier_timeout=None)`
 
 Detects prompt injection, jailbreaks, and custom patterns; bounds the attack
 store and sanitizes recorded content against log poisoning. See
 [Security Model](security.md).
+
+- `min_confidence` — `"high"` (the default since 0.7.0) or `"low"`. Every
+  finding is high or low confidence. At `"high"` a low-confidence finding is
+  listed under `advisories` in the report and does not make the input unsafe;
+  at `"low"` every finding is a threat, as before 0.7.0. See
+  [confidence tiers](security.md#confidence-tiers).
+- `adapt_agent.adversarial.llm_classifier(complete, *, prompt=..., chunk_chars=...)`
+  wraps any plain or async prompt-to-reply callable as a `classifier`; it
+  raises on a reply it cannot read, so the defense fails closed. See
+  `docs/security.md`. `adapt_agent.adversarial.SCAN_TIMEOUT` is the threat
+  label reported when `max_scan_seconds` runs out.
+- `classifier` — your own model as a second opinion: a plain or async callable
+  taking the text and returning a bool (`True` = attack) or a score in
+  `[0, 1]`. It is asked only about
+  input the rules did not block. A score at or above `classifier_threshold`
+  is the threat `classifier`. It fails closed: an exception, a timeout
+  (`classifier_timeout` seconds; `None` waits) or an answer that is not a
+  bool or a finite number is the threat `classifier_error`. See
+  [bring your own classifier](security.md#bring-your-own-classifier).
+- `revision` — an integer that goes up when a pattern or a setting changes.
 
 Key methods:
 
@@ -259,17 +313,22 @@ Key methods:
 - `detect_jailbreak(prompt, prompt_lower=None) -> bool`
 - `detect_custom_pattern(prompt, prompt_lower=None) -> bool`
 - `detect_role_spoofing(prompt) -> bool` — forged role turns and tags
-- `analyze_input(input_text) -> dict` (`is_safe`, `threats_detected`, `details`,
-  ...); input over `max_content_length` is reported as `content_too_long`
+- `analyze_input(input_text) -> dict` (`is_safe`, `threats_detected`,
+  `advisories`, `details`, ...); input over `max_content_length` is reported
+  as `content_too_long`
+- `await aanalyze_input(input_text) -> dict` — the same from async code. Use it
+  with an async `classifier`: `analyze_input` reports `classifier_error`
+  rather than block a running event loop.
 - `add_attack_pattern(pattern)`
 - `get_detected_attacks(attack_type=None, limit=None) -> list[dict]`
 
 ### AgentEvaluator
 
-`AgentEvaluator(max_results=1000)`
+`AgentEvaluator(max_results=1000, store_payloads=True)`
 
-Scores responses with custom metrics and aggregates them. See
-[Observability](observability.md#agentevaluator).
+Records scores from metric functions you register and aggregates them, in
+process. To score an agent against a golden dataset, use `evaluate_agent`
+(below) instead. See [Observability](observability.md#agentevaluator).
 
 Key methods:
 
@@ -305,8 +364,50 @@ Companion utilities (importable from `adapt_agent.evaluation` and
   session per call.
 - `checks(default="exact_match", judge=None, aggregate="min")` — the per-row
   check dispatcher metric (rows declare `{"check": ...}` in metadata).
-- `EvaluationHarness(metrics, ..., output_extractor=None)` — the underlying
-  measurement engine; see [Optimization & Evaluation](optimization.md).
+- `EvaluationHarness(metrics, ..., output_extractor=None, timeout=None, max_hung_calls=8)`
+  — the underlying measurement engine; see
+  [Optimization & Evaluation](optimization.md). `timeout` bounds one call to
+  the agent in seconds. A synchronous call that overruns cannot be killed,
+  only abandoned on its thread; once `max_hung_calls` abandoned calls are
+  still running the evaluation stops with `HungAgentError`. `cache=True` is
+  deprecated: it has never cached anything, warns with a `DeprecationWarning`
+  and will be removed rather than implemented, because the harness cannot see
+  when the agent behind its callable was reconfigured
+  ([why](optimization.md#evaluation-reports)). Cache the judge's verdicts
+  with `LLMJudge(cache=...)` instead.
+- `EvaluationReport.n_not_applicable` — `{metric: rows}` for rows a metric
+  declared itself not applicable to by raising `MetricNotApplicable` (the
+  reference metrics do so for a row with no `expected`). Those rows are
+  outside that metric's mean rather than zeros in it. Raise it from a custom
+  metric for the same effect; it subclasses `ValueError`.
+
+### Judges: sampling, caching and calibration
+
+`LLMJudge(complete, *, rubric=..., pass_threshold=0.6, scale=10, max_failures=8, on_error=0.0, adversarial=False, score_is_normalized=False, retry=None, samples=1, cache=None)`
+
+- `samples` — grade each output this many times and report the mean. Costs
+  `samples` calls per row.
+- `cache` — reuse verdicts instead of paying for them again: `True` for an
+  in-memory cache, a path for one kept on disk, or a `VerdictCache`. Error
+  verdicts are never cached.
+- `VerdictCache(path=None)` — the cache itself, to share between judges.
+  `path` is a JSON Lines file, appended to and safe to delete; `None` keeps
+  it in memory. Thread-safe; `hits` and `misses` count lookups.
+- `calibrate_judge(judge, rows, *, threshold=None, criteria=None) -> JudgeCalibration`
+  — grade human-labelled rows (`input`, `output`, and `label` and/or
+  `human_score`) and report the agreement. `threshold` defaults to the judge's
+  `pass_threshold`.
+  `calibrate_judge_from_file(judge, path, *, threshold=None, criteria=None)`
+  (from `adapt_agent.optimization.calibration`) reads the rows from a
+  `.jsonl`, `.json` or `.csv` file; it is what
+  [`adapt calibrate`](cli.md#adapt-agent-calibrate) runs.
+- `JudgeCalibration` — `n`, `threshold`, `accuracy`, `cohen_kappa`,
+  `precision`, `recall`, the confusion counts `true_positive`,
+  `false_positive`, `true_negative`, `false_negative`, `correlation` and
+  `mean_abs_error` (rows with a `human_score`), `n_errors` (rows the judge
+  could not grade), `disagreements`, and `to_dict()`.
+
+See [Running Evals](evals.md).
 
 ### Trajectory metrics
 
@@ -337,12 +438,15 @@ order, with their arguments. See [Running Evals](evals.md#trajectory-tool-call-e
 - `to_junit(report, path=None, *, thresholds=None, ...) -> str` — JUnit XML, one
   test case per row × metric.
 - `load_results(path) -> dict`;
-  `compare_runs(current, baseline, *, tolerance=0.0) -> RunComparison` —
-  per-metric deltas and the rows that regressed or improved.
+  `compare_runs(current, baseline, *, tolerance=0.0, row_tolerance=None, fail_on_missing=False) -> RunComparison`
+  — per-metric deltas and the rows that regressed or improved.
+  `RunComparison.missing_rows` and `missing_metrics` list what the baseline
+  scored and the current run did not; with `fail_on_missing=True` either makes
+  `has_regression` true.
 
 ### AgentObserver
 
-`AgentObserver(max_logs=1000, max_traces=1000, max_metrics=1000, max_events_per_trace=1000, max_metric_names=1000, *, max_text_length=10000, max_error_length=200, redactor=None, otel=False)`
+`AgentObserver(max_logs=1000, max_traces=1000, max_metrics=1000, max_events_per_trace=1000, max_metric_names=1000, *, max_text_length=10000, max_error_length=200, redactor=None, otel=False, record_error_messages=False)`
 
 Records traces, events, logs, metrics, refusals and tool verdicts with bounded
 storage and log-poisoning defenses. `otel=True` (or a `Tracer`, or an
@@ -395,10 +499,63 @@ Shared constructor options (keyword-only): `max_evals=50`, `seed=0`,
   unproven.
 - `proposer_judge=None` — a separate judge for critique and prompt rewriting, so
   the model that writes a candidate is not the one that scores it.
+- `verify="holdout"`, `cv_folds=5` — how the final verdict is reached.
+  `"holdout"` uses held-out rows when there are any. `"cv"` cross-validates,
+  for a set too small to give up a hold-out: the search is repeated on all but
+  one part of the data and its winner scored on the part it never saw, for
+  every part. It costs `cv_folds + 1` searches and needs two rows per fold; an
+  explicit `val_dataset` takes precedence.
+- `constraints=None` — guardrails a candidate must keep to be accepted,
+  `{measure: (op, limit)}` with `op` `"<="` or `">="`. `measure` is
+  `"latency"` (mean seconds per row), `"latency_p95"`, `"cost"` or `"tokens"`
+  (the agent's own spend per pass), `"judge_cost"` or `"judge_tokens"` (what
+  the scoring judge spent grading that pass), `"total_cost"` or
+  `"total_tokens"` (both together), a metric's name or a usage key. `limit`
+  is relative to the baseline, so `{"latency_p95": ("<=", 1.2)}` allows 20%
+  slower; a third element `"absolute"` makes it a plain bound. A trial that
+  breaks one records `Trial.constraint_violations` and is never accepted.
+  What proposers spend is a cost of the run, not of a candidate: it counts
+  against the run limits below, not against a constraint. See
+  [guardrails](optimization.md#guardrails-constraints-relative-to-the-baseline).
+- `agent_factory=None`, `candidate_workers=4` — a callable returning a fresh,
+  independent copy of the agent. With it, grid search, random search,
+  coordinate ascent and the evolutionary strategy measure candidates side by
+  side, each on its own copy; the trials and the verdict are identical to a
+  serial run, and the same seed gives the same trials with or without
+  workers. Proposing stays serial, and nothing is parallel on a
+  non-deterministic target or with `cache_evaluations=False`. See
+  [evaluating candidates in parallel](optimization.md#evaluating-candidates-in-parallel).
+- `max_agent_calls`, `max_seconds`, `max_tokens`, `max_cost` (all `None`) — run
+  limits. `max_tokens` and `max_cost` count three spenders: the agent, the
+  scoring judge, and the proposers' judge calls (critiques, prompt rewrites,
+  tool suggestions). Each counts only what is reported; an agent or judge
+  that reports no usage is not limited by them. `max_cost` counts money only
+  for models given a price with `set_model_prices`. See
+  [budgets](optimization.md#budgets).
+- `checkpoint_path=None`, `checkpoint_tag=None` — append every measurement to
+  a JSON Lines file and read it back on a re-run. A file written for other
+  rows, metrics, parameters or another `checkpoint_tag` raises
+  `CheckpointMismatchError` before anything is evaluated.
 
 `validation_tolerance` is no longer used; passing it emits a `FutureWarning`.
 
 `optimize(agent, dataset, *, val_dataset=None, ...) -> OptimizationResult`
+
+`await aoptimize(agent, dataset, *, val_dataset=None, ...) -> OptimizationResult`
+— the same call for code that lives in an event loop. It runs `optimize()` on
+a worker thread so the loop stays free; nothing about the search becomes
+concurrent. A cancellation stops the run at the next row boundary (rows in
+flight finish), puts the agent back to the configuration it arrived with, and
+only then raises `asyncio.CancelledError`. A second `aoptimize()` on an
+instance that is running raises `RuntimeError`. See
+[from async code](optimization.md#from-async-code-aoptimize).
+
+`optimizer.partial_result` — the `OptimizationResult` of the last interrupted
+run (`optimize()` or `aoptimize()`): the history so far, with the best
+configuration found in `rejected_config`. The exception carries the same
+object as `exc.partial_result`, but under asyncio the exception that reaches
+you is often a different one (`asyncio.wait_for` raises `TimeoutError`), so
+read it here. `None` again once a run finishes.
 
 `OptimizationResult` reports the verdict's evidence: `significant`, `delta`,
 `p_value`, `ci_low`, `ci_high`, `n_rows`, `repeats`, `alpha`,
@@ -406,6 +563,52 @@ Shared constructor options (keyword-only): `max_evals=50`, `seed=0`,
 validation-gate fields `validation_baseline_score`, `validation_rejected`,
 `rejected_config`, `rejected_reason`. `improved` is `True` only for a
 significant gain. See [Optimization](optimization.md#what-improved-means).
+
+- `min_detectable_effect` — the smallest mean gain the final check could have
+  confirmed on its rows, for a single candidate chosen in advance.
+- `min_detectable_effect_adjusted` — the same floor for what the check
+  actually tested: the best of `n_comparisons` candidates, on the rows that
+  picked it. Equal to `min_detectable_effect` on a held-out basis or with one
+  candidate; larger on the training basis, the more candidates were compared.
+  `None` when no gain could have been confirmed beside that many. Both are
+  floors, not power
+  ([what the check could have confirmed](optimization.md#what-the-check-could-have-confirmed)).
+- `agent_calls`, `usage` — what the run spent: calls to the agent (retries
+  included) and the summed usage where it was reported. `usage` keeps the
+  three spenders apart: the agent's `input_tokens`, `output_tokens` (or
+  `total_tokens`) and `cost_usd`; the scoring judge's `judge_input_tokens`,
+  `judge_output_tokens` and `judge_cost_usd`; the proposers'
+  `proposer_input_tokens`, `proposer_output_tokens`, `proposer_cost_usd` and
+  `proposer_calls`. A proposer judge that is a bare callable reports nothing
+  and is counted as `proposer_calls` only.
+- `budget_exhausted` — which run limit stopped the search, if one did.
+- `significance_basis` — where the verdict was measured: `"training"`,
+  `"held_out"` (a `val_dataset`), `"held_out_auto"` (the automatic split) or
+  `"held_out_cv"` (cross-validation; `cv_folds` and `cv_agreement` say how).
+- `baseline_rows`, `baseline_errors`, `baseline_transient_errors`,
+  `baseline_first_error` — how the baseline pass went: rows run, rows on which
+  the agent raised (scored 0), rows dropped as transient provider failures,
+  and the first error message. `baseline_failed` is `True` when every baseline
+  row errored, so no score exists to improve on.
+- `restore_failed` — `True` when a run that stopped early could not put the
+  agent back as it was. Rebuild the agent rather than carry on with it.
+
+Training configs (`adapt_agent.optimization.config`):
+`validate_training_config(config)` runs every check that needs no import of
+user code, no file and no network, and raises `TrainingConfigError`;
+`parse_training_config` calls it, and so does `adapt train --check`.
+`parse_constraint_specs(raw)` turns a config's `constraints` mapping
+(`"<= 1.2"`, `["<=", 1.2]` or `[">=", 0.95, "absolute"]`) into the mapping the
+optimizers take.
+
+Proposers (`adapt_agent.optimization.proposers`): a custom `Proposer` receives
+a `ProposalContext`. Reach its judge through `ctx.metered(ctx.judge)` — as the
+built-in proposers do — so that what the call spends is added to
+`result.usage` under `proposer_*` and counted by `max_tokens` / `max_cost`.
+`metered()` returns the judge itself when there is none or when no optimizer
+is metering the context (`ctx.judge_meter` is `None`); a call made once a run
+budget is spent raises `BudgetExhaustedError`, which ends the search, so let
+it propagate.
 
 ### Significance testing
 
@@ -418,12 +621,23 @@ normal approximation takes over for long runs of continuous deltas).
 count that could ever be significant (5 at `alpha=0.05`). `PairedComparison`
 and `compare_rows` are also importable from `adapt_agent.optimization`.
 
+`selection_adjusted_min_detectable_effect(family, n_rows, alpha, *, seed=0) -> float | None`
+is the smallest clean gain (`k` rows fixed, none broken, returned as
+`k / n_rows`) whose selection-adjusted p-value could have reached `alpha`
+beside the candidates in `family`: the per-row deltas against the baseline of
+every candidate the search compared, each of length `n_rows`. It is never
+below `min_detectable_effect(n_rows, alpha)`, and `None` when no gain on those
+rows could have been confirmed at all. It is what
+`OptimizationResult.min_detectable_effect_adjusted` reports.
+
 ### Model providers
 
 `get_provider(name, **kwargs) -> ModelProvider` (from `adapt_agent`, or
 `adapt_agent.optimization.providers`). `DEFAULT_MODELS` maps each provider name
-to the model used when none is given (`"anthropic": "claude-opus-5-5"`, ...). A
-`ModelProvider(model, *, temperature=0.0, max_tokens=None, system=None)` offers:
+to the model used when none is given (`"anthropic": "claude-opus-5-5"`, ...).
+Providers that are not in it (Azure OpenAI, Groq, Together, OpenRouter, Ollama,
+Hugging Face) have no default and raise without `model=`. A
+`ModelProvider(model, *, temperature=0.0, max_tokens=None, system=None, timeout=None, requests_per_minute=None, tokens_per_minute=None, rate_limiter=None)` offers:
 
 - `complete(prompt, **overrides) -> str`, and `acomplete(...)`, its async twin.
 - `complete_json(prompt, schema, **overrides) -> str` — output constrained to a
@@ -437,12 +651,32 @@ A call that succeeded but produced no usable answer raises a
 `partial_text`) subclass: `TruncatedResponseError`, `RefusedResponseError` or
 `EmptyResponseError`. Messages never quote the model's text.
 
+Rate limits and prices:
+
+- `requests_per_minute`, `tokens_per_minute` — stay under the provider's limit
+  by waiting before a call instead of retrying a 429. `None` means no limit.
+- `RateLimiter(requests_per_minute=None, tokens_per_minute=None)` — the limiter
+  itself. Pass one as `rate_limiter=` to several providers that draw on the
+  same account limit; it cannot be combined with the two options above.
+- `set_model_prices(prices, *, replace=False)` — tell the library what you pay,
+  in USD per million tokens: `{"model": (input, output)}` or
+  `{"model": {"input": ..., "output": ...}}`, with `"*"` for any model not
+  listed. No price list is shipped. Once set, `cost_usd` appears wherever
+  tokens do, and an optimizer's `max_cost` has something to count.
+- `usage_cost(model, usage, prices=None) -> float | None` — the cost of one
+  usage record, or `None` for a model with no price (never zero).
+
+Both are importable from `adapt_agent.optimization`. See
+[latency, tokens and cost](evals.md#latency-tokens-and-cost).
+
 ### AgentOptimizer
 
 `AgentOptimizer(max_metrics=1000, max_suggestions=1000)`
 
-Records performance samples and suggests improvements (slow execution / high
-token usage). See [Observability](observability.md#agentoptimizer).
+Records performance samples and suggests where to look (slow execution, high
+token usage). It is a runtime hint collector: it does not change the agent. The
+classes that search prompts, models and parameters are the
+[optimizers](#optimizers). See [Observability](observability.md#agentoptimizer).
 
 Key methods:
 
@@ -458,14 +692,16 @@ Key methods:
 `PatchManager()`
 
 Registers and applies framework patches, tracking which have been applied
-(idempotent re-apply; a raising patch returns `False`).
+**per target** (idempotent re-apply to the same target; a raising patch returns
+`False`). A patch registered with a `version_requirement` is applied only when
+the `version` passed to `apply_patch` satisfies it.
 
 Key methods:
 
 - `register_patch(patch_id, framework, description, patch_func, version_requirement=None)`
-- `apply_patch(patch_id, target) -> bool`
+- `apply_patch(patch_id, target, version=None) -> bool`
 - `list_patches(framework=None) -> list[dict]`
-- `is_applied(patch_id) -> bool`
+- `is_applied(patch_id, target=None) -> bool`
 
 ### BaseAdapter
 
@@ -483,8 +719,14 @@ Concrete helpers: `validate_agent(agent) -> bool`,
 All concrete adapters subclass `GovernedAdapter`, which implements the shared
 governance pipeline. Its keyword-only constructor takes `firewall`, `defense`,
 `policy_enforcer`, `observer`, `middleware`, `agent_id`, `block_on_violation`,
-`tool_policy` and `max_payload_chars`, and exposes them as one `gate`
-(`GovernanceGate`). A wrapped agent's `execute(input_data, **run_kwargs)` /
+`tool_policy`, `max_payload_chars`, `max_scan_seconds`, `trusted_roles` and
+`run_timeout` (seconds one run may take before it is cancelled with
+`TimeoutError`, wherever the framework call is awaited; a framework's own
+blocking run method cannot be interrupted, so a synchronous entry point is not
+timed; `None` sets no limit), and
+exposes them as one `gate` (`GovernanceGate`). The detector's threshold is set
+on the `defense` you pass in (`AdversarialDefense(min_confidence=...)`), not on
+the adapter; findings below it are logged as advisories and never block. A wrapped agent's `execute(input_data, **run_kwargs)` /
 `aexecute(...)` forward the keyword arguments to the framework's run method.
 Available from `adapt_agent.adapters`: `LangGraphAdapter`,
 `MicrosoftAgentFrameworkAdapter`, `GoogleADKAdapter`, `PydanticAIAdapter`,
@@ -521,6 +763,22 @@ From `adapt_agent.exceptions`:
 - `IncompleteEvaluationError` — an evaluation could not score every row and the
   caller needs all of them (an optimizer's baseline that stays incomplete).
 - `SkillError` — installing or reading a bundled agent skill failed.
+- `CheckpointMismatchError` (also a `ValueError`) — a `checkpoint_path` file
+  belongs to a different optimisation: other rows, metrics, parameters or
+  `checkpoint_tag`. Raised before anything is evaluated; the file is left as
+  it was.
+- `BudgetExhaustedError`, `NoTunableParametersError`, `ConfigApplyError`,
+  `ParameterWriteError`, `FatalEvaluationError` — see
+  [Optimization & Evaluation](optimization.md).
+
+From `adapt_agent.optimization`:
+
+- `HungAgentError` (a `FatalEvaluationError`) — too many calls to the agent
+  overran the harness `timeout` and are still running
+  (`EvaluationHarness(max_hung_calls=)`).
+- `MetricNotApplicable` (a `ValueError`) — a metric has nothing to measure on
+  this row; the harness leaves the row out of that metric's mean and counts it
+  in `EvaluationReport.n_not_applicable`.
 
 `ProviderResponseError` and its subclasses live in
 `adapt_agent.optimization.providers` (see [Model providers](#model-providers)).

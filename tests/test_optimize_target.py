@@ -377,19 +377,28 @@ def test_snapshot_apply_restore_mutates_live_state():
     assert agent.run(None) == "v0"
 
 
-def test_apply_ignores_unknown_keys():
+def test_apply_refuses_unknown_keys_unless_lenient():
+    from adapt_agent.exceptions import ConfigApplyError
+
     store = {"prompt": "a"}
     p = _dict_param("agent.prompt", store, "prompt", candidates=["a", "b"])
     agent = OptimizableAgent.from_callable(lambda x: x, parameters=[p])
-    agent.apply({"does.not.exist": "ignored", "agent.prompt": "b"})
+    config = {"does.not.exist": "ignored", "agent.prompt": "b"}
+    with pytest.raises(ConfigApplyError, match="does.not.exist"):
+        agent.apply(config)
+    assert store["prompt"] == "a"
+    agent.apply(config, strict=False)
     assert store["prompt"] == "b"
 
 
-def test_apply_skips_readonly_parameter():
-    # A parameter without a setter is read-only and should be skipped silently.
+def test_apply_refuses_a_readonly_parameter_unless_lenient():
+    from adapt_agent.exceptions import ConfigApplyError
+
     ro = Parameter(name="ro", kind=ParameterKind.MODEL, value="m", getter=lambda: "m")
     agent = OptimizableAgent.from_callable(lambda x: x, parameters=[ro])
-    agent.apply({"ro": "other"})  # no exception
+    with pytest.raises(ConfigApplyError, match="read-only"):
+        agent.apply({"ro": "other"})
+    agent.apply({"ro": "other"}, strict=False)  # skipped, as before
     assert agent.search_space["ro"].read() == "m"
 
 

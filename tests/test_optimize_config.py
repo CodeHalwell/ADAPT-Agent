@@ -57,7 +57,7 @@ def test_parse_requires_dataset_path():
 def test_parse_rejects_unknown_metric():
     with pytest.raises(TrainingConfigError):
         parse_training_config(
-            {"target": {"entrypoint": "m:a"}, "dataset": {"path": "x"}, "metrics": ["nope"]}
+            {"target": {"entrypoint": "m:a"}, "dataset": {"path": "x.jsonl"}, "metrics": ["nope"]}
         )
 
 
@@ -66,7 +66,7 @@ def test_parse_rejects_unknown_optimizer():
         parse_training_config(
             {
                 "target": {"entrypoint": "m:a"},
-                "dataset": {"path": "x"},
+                "dataset": {"path": "x.jsonl"},
                 "optimizer": {"type": "bogus"},
             }
         )
@@ -77,7 +77,7 @@ def test_parse_rejects_unknown_kind():
         parse_training_config(
             {
                 "target": {"entrypoint": "m:a"},
-                "dataset": {"path": "x"},
+                "dataset": {"path": "x.jsonl"},
                 "parameters": [{"name": "p", "kind": "not_a_kind", "component": "c", "attr": "x"}],
             }
         )
@@ -87,7 +87,7 @@ def test_judge_spec_parsed():
     cfg = parse_training_config(
         {
             "target": {"entrypoint": "m:a"},
-            "dataset": {"path": "x"},
+            "dataset": {"path": "x.jsonl"},
             "judge": {"provider": "anthropic", "model": "claude-opus-4-8", "adversarial": True},
         }
     )
@@ -165,7 +165,7 @@ def test_default_optimizer_honors_suggest_tools_false():
     cfg = parse_training_config(
         {
             "target": {"entrypoint": "builtins:str"},
-            "dataset": {"path": "x"},
+            "dataset": {"path": "x.jsonl"},
             "optimizer": {"type": "default", "suggest_tools": False},
         }
     )
@@ -300,7 +300,7 @@ def test_build_target_non_callable_entrypoint_is_friendly_error():
     cfg = parse_training_config(
         {
             "target": {"entrypoint": "math:pi"},  # a float, not callable
-            "dataset": {"path": "x"},
+            "dataset": {"path": "x.jsonl"},
         }
     )
     with pytest.raises(TrainingConfigError):
@@ -312,7 +312,7 @@ def test_invalid_seed_is_friendly_error():
         parse_training_config(
             {
                 "target": {"entrypoint": "builtins:str"},
-                "dataset": {"path": "x"},
+                "dataset": {"path": "x.jsonl"},
                 "optimizer": {"seed": [1, 2, 3]},  # not an int
             }
         )
@@ -327,7 +327,7 @@ def test_min_improvement_threaded_into_default_optimizer():
     cfg = parse_training_config(
         {
             "target": {"entrypoint": "builtins:str"},
-            "dataset": {"path": "x"},
+            "dataset": {"path": "x.jsonl"},
             "optimizer": {"type": "default", "max_evals": 20, "min_improvement": 0.05},
         }
     )
@@ -395,3 +395,100 @@ def test_the_default_pipeline_refuses_a_setting_it_cannot_honour() -> None:
     assert _pipeline_acceptance_kwargs(OptimizerSpec(alpha=0.1)) == {"alpha": 0.1}
     with pytest.raises(TrainingConfigError, match="detect_nondeterminism"):
         _pipeline_acceptance_kwargs(OptimizerSpec(detect_nondeterminism=False))
+
+
+# --- run limits in the config and as run_training overrides -----------------
+
+
+def _limits_config(tmp_path, optimizer):
+    data = tmp_path / "rows.jsonl"
+    data.write_text('{"input": "a", "expected": "a"}\n')
+    return {
+        "target": {"entrypoint": "tests.test_optimize_config:_limits_agent"},
+        "dataset": {"path": str(data)},
+        "optimizer": optimizer,
+    }
+
+
+def _limits_agent(payload):
+    return payload
+
+
+def test_run_limits_parse_into_the_optimizer_spec(tmp_path):
+    from adapt_agent.optimization.config import parse_training_config
+
+    config = parse_training_config(
+        _limits_config(
+            tmp_path,
+            {
+                "max_agent_calls": 50,
+                "max_seconds": 30,
+                "max_tokens": 1000,
+                "timeout": 5,
+                "checkpoint_path": "trials.jsonl",
+            },
+        )
+    )
+    spec = config.optimizer
+    assert (spec.max_agent_calls, spec.max_seconds, spec.max_tokens) == (50, 30.0, 1000)
+    assert spec.timeout == 5.0
+    assert spec.limit_kwargs() == {
+        "max_agent_calls": 50,
+        "max_seconds": 30.0,
+        "max_tokens": 1000,
+        "checkpoint_path": "trials.jsonl",
+    }
+
+
+@pytest.mark.parametrize(
+    "key", ["max_agent_calls", "max_seconds", "max_tokens", "max_cost", "timeout"]
+)
+def test_a_run_limit_must_be_positive(tmp_path, key):
+    from adapt_agent.optimization.config import TrainingConfigError, parse_training_config
+
+    with pytest.raises(TrainingConfigError, match=key):
+        parse_training_config(_limits_config(tmp_path, {key: 0}))
+
+
+def test_run_limits_reach_the_built_optimizer_and_harness(tmp_path, monkeypatch):
+    from adapt_agent.optimization import config as training
+
+    seen = {}
+
+    def fake_optimize(self, target, dataset, val_dataset=None):
+        seen["optimizer"] = self
+        return "result"
+
+    for strategy in ("default", "grid"):
+        config = training.parse_training_config(
+            _limits_config(tmp_path, {"type": strategy, "max_agent_calls": 7})
+        )
+        harness = training.build_harness(config, None)
+        optimizer = training.build_optimizer(config, harness, None)
+        assert optimizer.max_agent_calls == 7
+
+    config = training.parse_training_config(_limits_config(tmp_path, {"type": "grid"}))
+    monkeypatch.setattr(training.GridSearchOptimizer, "optimize", fake_optimize, raising=True)
+    assert training.run_training(config, max_agent_calls=3, timeout=2.5, max_seconds=None)
+    assert seen["optimizer"].max_agent_calls == 3
+    assert seen["optimizer"].harness.timeout == 2.5
+    # the caller's config object is not modified by an override
+    assert config.optimizer.max_agent_calls is None
+
+
+def test_run_training_refuses_an_unknown_or_non_positive_override(tmp_path):
+    from adapt_agent.optimization import config as training
+
+    config = training.parse_training_config(_limits_config(tmp_path, {"type": "grid"}))
+    with pytest.raises(TypeError, match="max_evals"):
+        training.run_training(config, max_evals=3)
+    with pytest.raises(training.TrainingConfigError, match="max_seconds"):
+        training.run_training(config, max_seconds=0)
+
+
+def test_a_training_config_can_cap_spend(tmp_path):
+    from adapt_agent.optimization.config import parse_training_config
+
+    spec = parse_training_config(_limits_config(tmp_path, {"max_cost": 2.5})).optimizer
+    assert spec.max_cost == 2.5
+    assert spec.limit_kwargs()["max_cost"] == 2.5

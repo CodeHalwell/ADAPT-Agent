@@ -44,6 +44,26 @@ def test_search_substring_case_insensitive_with_limit():
     assert len(limited) == 1
 
 
+def test_an_empty_query_lists_everything_and_a_blank_one_is_an_ordinary_substring():
+    mem = MemorySystem()
+    mem.store_short_term("a", "two words")
+    mem.store_short_term("b", "oneword")
+    mem.store_short_term("c", "tab\there")
+
+    def counts() -> list[int]:
+        return [item["access_count"] for item in mem._short_term_memory]
+
+    assert {r["key"] for r in mem.search("")} == {"a", "b", "c"}
+    # Whitespace is matched literally: it does not match everything.
+    assert [r["key"] for r in mem.search(" ")] == ["a"]
+    assert [r["key"] for r in mem.search("\t")] == ["c"]
+    assert mem.search("   ") == []
+    # ...and neither kind of query counts as an access.
+    assert counts() == [0, 0, 0]
+    mem.search("words")
+    assert counts() == [1, 0, 0]
+
+
 def test_short_term_capacity_eviction_drops_oldest():
     mem = MemorySystem(short_term_capacity=2)
     mem.store_short_term("first", 1)

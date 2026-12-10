@@ -121,19 +121,22 @@ def test_write_read_only_raises():
         p.write(1)
 
 
-def test_write_failing_setter_is_caught_and_marks_non_optimizable():
+def test_write_failing_setter_raises_and_keeps_the_parameter_optimizable():
+    from adapt_agent.exceptions import ParameterWriteError
+
     def boom(_):
         raise RuntimeError("frozen attribute")
 
     p = make_param(setter=boom, value="orig")
     assert p.optimizable is True
-    # The failing setter must not propagate out of write().
-    p.write("new")
-    # Value is left unchanged and the parameter is now non-optimizable so the
-    # optimizer stops retrying it.
+    # A value that was not applied must be reported, never passed over.
+    with pytest.raises(ParameterWriteError, match="frozen attribute") as info:
+        p.write("new")
+    assert info.value.parameter == p.name
     assert p.value == "orig"
-    assert p._write_failed is True
-    assert p.optimizable is False
+    assert p._write_failed is True  # informational only
+    # One refused value is a failed candidate, not a dead knob.
+    assert p.optimizable is True
 
 
 def test_parameter_write_failed_defaults_false():
@@ -390,7 +393,9 @@ def test_snapshot_apply_restore_round_trip():
     assert c2.value == 0.5
 
 
-def test_apply_ignores_unknown_and_readonly_keys():
+def test_apply_refuses_unknown_and_readonly_keys_unless_lenient():
+    from adapt_agent.exceptions import ConfigApplyError
+
     cell = Cell("orig")
     s = SearchSpace(
         [
@@ -398,7 +403,12 @@ def test_apply_ignores_unknown_and_readonly_keys():
             make_param("ro", value="ro"),  # read-only, has no setter
         ]
     )
-    s.apply({"known": "new", "unknown": "x", "ro": "changed"})
+    config = {"known": "new", "unknown": "x", "ro": "changed"}
+    with pytest.raises(ConfigApplyError) as info:
+        s.apply(config)
+    assert info.value.unknown == ["unknown"] and info.value.read_only == ["ro"]
+    assert cell.value == "orig"  # validated first: nothing was written
+    s.apply(config, strict=False)
     assert cell.value == "new"
     assert s["ro"].value == "ro"
 
@@ -417,7 +427,9 @@ def test_restore_skips_params_without_setter():
     assert s["no_setter"].value == "keep"
 
 
-def test_apply_does_not_propagate_failing_setter():
+def test_apply_rolls_back_when_a_setter_fails():
+    from adapt_agent.exceptions import ParameterWriteError
+
     cell = Cell("ok")
 
     def boom(_):
@@ -430,25 +442,28 @@ def test_apply_does_not_propagate_failing_setter():
             bad,
         ]
     )
-    # The frozen "bad" knob must not crash apply(); the good knob still applies.
-    s.apply({"good": "new", "bad": "whatever"})
-    assert cell.value == "new"
+    # Half a configuration is not the configuration: the good knob is put back.
+    with pytest.raises(ParameterWriteError, match="bad"):
+        s.apply({"good": "new", "bad": "whatever"})
+    assert cell.value == "ok"
     assert bad.value == "orig"
-    assert bad.optimizable is False
 
 
-def test_restore_failing_setter_does_not_raise():
+def test_restore_raises_when_a_value_could_not_be_put_back():
+    from adapt_agent.exceptions import ParameterWriteError
+
     def boom(_):
         raise RuntimeError("cannot write")
 
     p = make_param("p", setter=boom, value="orig")
     s = SearchSpace([p])
-    # restore() must never raise mid-cleanup. write() now swallows the setter
-    # error itself (leaving the cached value untouched and marking the parameter
-    # non-optimizable), so restore's own fallback never fires.
-    s.restore({"p": "fallback"})
+    # The live value is not the snapshot's and cannot be made so: say it.
+    with pytest.raises(ParameterWriteError, match="NOT in the state"):
+        s.restore({"p": "fallback"})
     assert p.value == "orig"
-    assert p._write_failed is True
+    # A setter that fails on a value the parameter already holds restored nothing
+    # and lost nothing.
+    s.restore({"p": "orig"})
 
 
 # -- grid ---------------------------------------------------------------------

@@ -222,7 +222,9 @@ def test_random_search_finds_best_and_is_seeded():
 def test_random_search_no_optimizable_params_returns_baseline():
     # An agent with no settable params -> search short-circuits.
     agent = OptimizableAgent.from_callable(lambda q: "WRONG", name="ro")
-    res = RandomSearchOptimizer(harness(), seed=0).optimize(agent, dataset())
+    res = RandomSearchOptimizer(harness(), seed=0, allow_empty_search=True).optimize(
+        agent, dataset()
+    )
     assert res.n_evals == 0
     assert res.best_config == {}
     assert res.best_score == res.baseline_score
@@ -280,9 +282,9 @@ def test_coordinate_ascent_min_improvement_gating():
 def test_coordinate_ascent_no_params_for_kind_returns_early():
     # Restrict to ROUTING kind which the toy agent has none of.
     _, agent = build_toy()
-    res = CoordinateAscentOptimizer(harness(), seed=0, kinds=(ParameterKind.ROUTING,)).optimize(
-        agent, dataset()
-    )
+    res = CoordinateAscentOptimizer(
+        harness(), seed=0, kinds=(ParameterKind.ROUTING,), allow_empty_search=True
+    ).optimize(agent, dataset())
     assert res.n_evals == 0
     assert res.best_config == {}
 
@@ -328,7 +330,9 @@ def test_coordinate_ascent_no_supporting_proposer_skips_param():
         setter=lambda v: state.__setitem__("m", v),
     )
     agent = OptimizableAgent.from_callable(lambda q: "WRONG", parameters=[param])
-    res = CoordinateAscentOptimizer(harness(), seed=0).optimize(agent, dataset())
+    res = CoordinateAscentOptimizer(harness(), seed=0, allow_empty_search=True).optimize(
+        agent, dataset()
+    )
     assert res.n_evals == 0
     assert res.best_config == {}
 
@@ -456,6 +460,20 @@ def test_bootstrap_few_shot_does_not_reward_a_block_for_its_own_rows():
     assert res.improved is False
     assert state["few_shot"] == ""
     assert all(not t.accepted for t in res.history) and res.history
+    # `score` is still the mean over every row (the copied rows inflate it);
+    # `compared_score` is what the block scored on the rows it was judged on.
+    for trial in res.history:
+        assert trial.score > 0.0
+        assert trial.compared_score == 0.0
+        assert trial.n_excluded_rows == 3
+        assert trial.to_dict()["compared_score"] == 0.0
+
+
+def test_a_trial_with_no_excluded_rows_has_no_compared_score():
+    state, agent = build_toy(prompt="BAD", gate="prompt", prompt_candidates=["BAD", GOOD_PROMPT])
+    res = GridSearchOptimizer(harness()).optimize(agent, dataset())
+    assert res.history
+    assert all(t.compared_score is None and t.n_excluded_rows == 0 for t in res.history)
 
 
 # -- EvolutionaryOptimizer ----------------------------------------------------
@@ -474,7 +492,9 @@ def test_evolutionary_improves_over_generations():
 
 def test_evolutionary_no_params_returns_baseline():
     agent = OptimizableAgent.from_callable(lambda q: "WRONG", name="ro")
-    res = EvolutionaryOptimizer(harness(), seed=0).optimize(agent, dataset())
+    res = EvolutionaryOptimizer(harness(), seed=0, allow_empty_search=True).optimize(
+        agent, dataset()
+    )
     assert res.n_evals == 0
     assert res.best_config == {}
 
@@ -490,9 +510,9 @@ def test_evolutionary_mutate_no_supporting_proposer():
         setter=lambda v: state.__setitem__("m", v),
     )
     agent = OptimizableAgent.from_callable(lambda q: "WRONG", parameters=[param])
-    res = EvolutionaryOptimizer(harness(), seed=0, population=4, generations=3).optimize(
-        agent, dataset()
-    )
+    res = EvolutionaryOptimizer(
+        harness(), seed=0, population=4, generations=3, allow_empty_search=True
+    ).optimize(agent, dataset())
     # No improvement possible; best stays at baseline.
     assert not res.improved
 
@@ -791,12 +811,14 @@ def test_pipeline_cache_skips_redundant_full_dataset_passes():
 
     # Uncached: baseline runs for the pipeline and both stages, the pipeline's
     # one non-determinism check (a second baseline run), plus both grid
-    # candidates per stage = 8 full-dataset passes. Cached: the pipeline
-    # baseline, its non-determinism check (always a real re-run) and the single
-    # novel configuration.
+    # candidates per stage = 8 full-dataset passes, and one more: the candidate
+    # about to be accepted on a single measurement is measured a second time
+    # first (a real re-run in either mode). Cached: the pipeline baseline, its
+    # non-determinism check (always a real re-run), the single novel
+    # configuration and that confirming re-run.
     n = len(dataset())
-    assert runs_uncached == 8 * n
-    assert runs_cached == 3 * n
+    assert runs_uncached == 9 * n
+    assert runs_cached == 4 * n
 
 
 def test_stage_level_cache_opt_out_is_respected():
@@ -804,7 +826,7 @@ def test_stage_level_cache_opt_out_is_respected():
     # cache entirely (they re-measure), even though the pipeline itself caches.
     runs, result = _run_two_stage_pipeline(cache=True, stage_cache=False)
     assert result.best_score == 1.0
-    assert runs == 8 * len(dataset())
+    assert runs == 9 * len(dataset())  # 8 passes + the winner's confirming re-run
 
 
 def test_eval_config_reuses_the_baseline_report_for_identical_state():
@@ -897,8 +919,9 @@ def test_cache_is_scoped_to_the_harness():
     # harness differs, so nothing from stage 1 is reusable: its baseline and
     # the non-baseline candidate are measured fresh (its other candidate
     # matches its own baseline measurement). Plus the pipeline's one
-    # non-determinism check: 1 + 1 + 1 + 2 full-dataset passes.
-    assert counter["runs"] == 5 * len(dataset())
+    # non-determinism check and the confirming re-run of the candidate about
+    # to be accepted: 1 + 1 + 1 + 2 + 1 full-dataset passes.
+    assert counter["runs"] == 6 * len(dataset())
 
 
 def test_pipeline_cache_opt_out_reaches_default_stages():
@@ -906,7 +929,7 @@ def test_pipeline_cache_opt_out_reaches_default_stages():
     # their default True) from quietly building private per-stage caches.
     runs, result = _run_two_stage_pipeline(cache=False, stage_cache=True)
     assert result.best_score == 1.0
-    assert runs == 8 * len(dataset())
+    assert runs == 9 * len(dataset())  # 8 passes + the winner's confirming re-run
 
 
 def test_pipeline_tolerates_stage_that_skipped_optimizer_init():
@@ -1064,7 +1087,9 @@ def test_gate_measures_the_baseline_once_when_nothing_was_tuned():
     original = h.evaluate
     h.evaluate = lambda target, data: (calls.append(len(data)), original(target, data))[1]
 
-    res = GridSearchOptimizer(h, seed=0).optimize(agent, train, val_dataset=held_out)
+    res = GridSearchOptimizer(h, seed=0, allow_empty_search=True).optimize(
+        agent, train, val_dataset=held_out
+    )
 
     assert res.best_config == {}
     assert res.validation_rejected is False

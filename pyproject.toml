@@ -1,5 +1,7 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+# 77 is the first setuptools that reads the PEP 639 `license` expression and
+# `license-files` below.
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,10 +9,11 @@ name = "adapt-agent"
 # Single-sourced from adapt_agent.__version__ (see [tool.setuptools.dynamic]),
 # so the package and the distribution can never disagree.
 dynamic = ["version"]
-description = "ADAPT-Agent: Adversarial Defense & Policy Training for LLM Agents - A comprehensive library for LLM agent optimization and security"
+description = "Evaluate and optimise LLM agents against golden datasets, with built-in guardrails. Works with LangGraph, Pydantic AI, CrewAI, the OpenAI Agents SDK, the Claude Agent SDK, Google ADK and Microsoft Agent Framework."
 readme = "README.md"
 requires-python = ">=3.10"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     {name = "Daniel Halwell", email = "danielhalwell@gmail.com"},
 ]
@@ -22,20 +25,19 @@ keywords = [
     "agents",
     "evals",
     "evaluation",
+    "optimization",
+    "prompt-optimization",
+    "golden-dataset",
     "llm-as-judge",
     "agent-skills",
+    "guardrails",
     "security",
-    "optimization",
-    "adversarial",
     "policy",
-    "trust",
-    "ai-safety",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
@@ -44,6 +46,7 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Testing",
     "Topic :: Security",
     "Typing :: Typed",
 ]
@@ -57,8 +60,12 @@ dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
     "hypothesis>=6.100",
-    "black>=23.0",
-    "ruff>=0.1.0",
+    # The formatter and linter are pinned to the minor line .pre-commit-config.yaml
+    # uses, so `black --check` in CI and the pre-commit hook cannot disagree and a
+    # new formatter release cannot turn main red on an unrelated commit. Bump both
+    # files together (tests/test_packaging_metadata.py checks they agree).
+    "black~=26.10",
+    "ruff~=0.17.6",
     "mypy>=1.0",
     "build>=1.0",
     # In-memory span exporter for the OpenTelemetry bridge tests.
@@ -69,14 +76,53 @@ docs = [
     "mkdocs-material>=9.0",
 ]
 
+# LLM-provider SDKs for the LLM-as-judge and the judge-driven proposers. The
+# library imports each lazily, so none is needed until a judge with that
+# provider is built -- at which point a missing SDK is an ImportError naming the
+# package. These extras are the supported way to get one:
+#
+#     pip install "adapt-agent[anthropic]"     # --judge claude
+#     pip install "adapt-agent[openai]"        # --judge openai (also azure_openai, groq,
+#                                              #   together, openrouter, ollama: all
+#                                              #   reached through the openai SDK)
+#     pip install "adapt-agent[gemini]"        # --judge gemini
+#     pip install "adapt-agent[judges]"        # all three
+#
+# Each floor is the first release of the major line the provider layer's
+# contract tests (tests/test_provider_sdk_contracts.py) were run against.
+# Mistral, Cohere, Bedrock and Hugging Face have no extra: install their SDK
+# (`mistralai`, `cohere`, `boto3`, `huggingface_hub`) directly.
+anthropic = [
+    "anthropic>=2.0",
+]
+openai = [
+    "openai>=3.0",
+]
+# google-genai 3.x needs Python 3.11; this package supports 3.10, where the 2.x
+# line is the newest that installs. Both floors pass the contract tests.
+gemini = [
+    "google-genai>=3.0; python_version >= '3.11'",
+    "google-genai>=2.0; python_version < '3.11'",
+]
+judges = [
+    "adapt-agent[anthropic,openai,gemini]",
+]
+# A regex engine with a timeout. A golden-dataset row may carry its own pattern
+# (the `regex` check); the standard library's `re` cannot be interrupted, so
+# without this the output searched is capped in length instead. Install it when
+# dataset rows come from somewhere you do not control.
+regex = [
+    "regex>=2024.4.16",
+]
+
 # Framework extras. Each floor is the lowest release at which the whole test
-# suite -- the `test_real_*` files included -- passes with that framework
-# installed, found by bisecting its releases. Below a floor the native binding
-# does not hold: a streamed answer that was blocked is still delivered, a denied
-# MCP tool call goes through, or the binding's approval flow raises. The floors
-# are exercised by the `frameworks-floor` job in .github/workflows/ci.yml (a
-# floor nobody installs is only a guess), so raise or lower one only together
-# with a green run of that job at the new pin.
+# suite -- the `test_real_*` files included -- passed with that framework
+# installed, found by bisecting its releases locally. Below a floor the native
+# binding does not hold: a streamed answer that was blocked is still delivered,
+# a denied MCP tool call goes through, or the binding's approval flow raises.
+# The floors are exercised by the `frameworks-floor` job in
+# .github/workflows/ci.yml, which is blocking: a floor is a gate, not a claim.
+# Raise or lower one only together with a run of that job at the new pin.
 #
 # Install ONE framework per environment. They are mutually constraining (see
 # `all` below), and the test suite's per-framework tests are written to run
@@ -191,9 +237,6 @@ ignore = [
 # Examples guard optional-framework imports with `try: import X / except ImportError:
 # raise SystemExit(...)`; chaining the ImportError there adds noise, not signal.
 "examples/**" = ["B904"]
-# Notebooks commonly use semicolons between statements, mid-cell imports, and
-# unsorted imports inside magic-command cells — suppress rules that don't apply.
-"*.ipynb" = ["E402", "E702", "I001", "B905"]
 
 [tool.mypy]
 python_version = "3.10"
@@ -209,12 +252,11 @@ warn_no_return = true
 
 [[tool.mypy.overrides]]
 # `pkg.*` matches `pkg` and every submodule, so one entry per top-level package.
+# Only packages the code imports statically belong here: an SDK loaded through
+# importlib needs no entry, and mypy reports an entry nothing uses.
 module = [
     "langgraph.*",
-    "langchain.*",
-    "langchain_core.*",
     "agent_framework.*",
-    "pydantic_ai.*",
     "crewai.*",
     "agents.*",
     "claude_agent_sdk.*",
@@ -224,9 +266,10 @@ module = [
     # Optional LLM-provider SDKs (imported lazily by adapt_agent.optimization.providers)
     "anthropic.*",
     "openai.*",
-    "mistralai.*",
     "cohere.*",
     "boto3.*",
+    # Optional timeout-capable regex engine (adapt_agent.optimization.metrics)
+    "regex.*",
     "huggingface_hub.*",
     # PyYAML ships no type stubs in this project's pinned set
     "yaml.*",
@@ -238,7 +281,37 @@ testpaths = ["tests"]
 python_files = "test_*.py"
 python_classes = "Test*"
 python_functions = "test_*"
-addopts = "-v --cov=adapt_agent --cov-report=term-missing"
+addopts = "-v --strict-markers --strict-config --cov=adapt_agent --cov-report=term-missing"
+# A warning is a failure. The suite is otherwise quiet, so a new one -- an
+# unclosed file, a coroutine never awaited, a deprecated call of ours -- is a
+# defect someone just introduced, and a wall of ignored warnings is how those
+# get missed. Later entries win.
+#
+# Deprecations are the exception that needs care: one raised *inside* an
+# installed framework about its own internals is not ours to fix and must not
+# fail the weekly `frameworks` job. One attributed to this package (the
+# framework deprecating something we call) is ours, and stays an error.
+filterwarnings = [
+    "error",
+    "default::DeprecationWarning",
+    "default::PendingDeprecationWarning",
+    "error::DeprecationWarning:adapt_agent",
+    "error::PendingDeprecationWarning:adapt_agent",
+    # Google ADK announces its own experimental features with a UserWarning on
+    # some releases; that is the framework's notice, not a fault in this code.
+    "default:\\[EXPERIMENTAL\\]:UserWarning",
+]
+markers = [
+    # Tests that assert on wall-clock time. They guard real properties (a
+    # detector that is linear, a scan that does not block the event loop) but
+    # are the ones to suspect first on a loaded machine: deselect with
+    # `-m "not timing"`.
+    "timing: asserts on elapsed wall-clock time; can be slow or flaky under load",
+    # Tests that take seconds rather than milliseconds (a simulation over many
+    # runs). They run by default, CI included: deselect locally with
+    # `-m "not slow"` for a quick loop.
+    "slow: takes several seconds; runs by default, deselect with -m 'not slow'",
+]
 
 [tool.coverage.run]
 branch = true

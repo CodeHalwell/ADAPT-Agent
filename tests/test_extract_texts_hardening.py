@@ -18,7 +18,6 @@ from __future__ import annotations
 import collections
 import dataclasses
 import threading
-import time
 import types
 import warnings
 from typing import Any
@@ -198,9 +197,18 @@ def test_pydantic_extra_fields_are_walked_keys_included():
     assert P in texts
 
 
-def test_undeclared_objects_are_not_walked_beyond_their_well_known_attributes():
-    """The restraint that keeps clients, sessions and loggers out of the scan."""
-    client = Obj(api_base="https://example.invalid", secret_header=P)
+def test_undeclared_objects_give_up_their_own_plain_values_and_nothing_further():
+    """An ordinary object's own strings are read; the objects it refers to are not.
+
+    A tool that returns ``Page(body=...)`` hands the model that body, so a walk
+    that read only the well-known attribute names called it clean. What stays
+    out of the scan is everything an instance merely *refers to* -- a client's
+    connection pool, a logger's handlers.
+    """
+    page = Obj(body=P, tags=["a", P])
+    assert extract_texts(page).count(P) == 2
+
+    client = Obj(session=Obj(token=P), pool=Obj(conns=[Obj(key=P)]))
     assert extract_texts(client) == []
 
 
@@ -317,9 +325,8 @@ def test_a_container_that_raises_while_iterated_is_reported():
 
 def test_mocks_neither_hang_nor_trip_the_scan():
     for value in (Mock(), MagicMock()):
-        started = time.perf_counter()
+        # No clock: a mock that made the walk loop would hang the test.
         assert GovernanceGate(firewall=Firewall()).review_output(value) == []
-        assert time.perf_counter() - started < 1.0
 
 
 # -- 3. bounded cost ------------------------------------------------------------

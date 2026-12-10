@@ -59,13 +59,25 @@ All adapters extend `GovernedAdapter`, which applies the same six steps on every
 4. **Traced execution** — the framework agent runs, optionally traced by an
    `AgentObserver`.
 5. **Post-middleware** — the pipeline may rewrite the result.
-6. **Output screening** — the firewall scans every string in the result.
+6. **Output screening** — the firewall scans what the run *produced*: the
+   final answer plus the messages and tool traffic this run added. Where a
+   framework's result also carries the caller's own input back (a LangGraph
+   state, an OpenAI Agents or Pydantic AI result with its history), that echo
+   is not screened as output — it was screened as input, and an output rule
+   ("never print an API key") must not fail a run for a question that mentions
+   one. A result in a shape the adapter does not recognise is screened whole.
 
 A request refused at step 1 or 2 never starts a run, so it opens no trace; it is
 reported to the observer with `record_refusal` instead (`observer.get_refusals()`
 lists it with its `stage` and threats). A request refused at step 6 closes its
 trace as an error. Either way, `get_state()` keeps describing the last request
-that was actually served.
+that was actually served — the caller's *own*: with concurrent `aexecute` calls
+(or threads) on one governed agent, each sees the state of the run it made, not
+whichever finished last.
+
+A failed run closes its trace with the exception's type name as the result
+(`"TimeoutError"`), not its message: a framework's error text can quote the
+prompt. ADAPT-Agent's own errors are recorded in full.
 
 An adapter governs the run's **boundary**. By the time it screens the result
 every tool has run; to govern the tool calls themselves, add the framework's
@@ -88,6 +100,7 @@ adapter = PydanticAIAdapter(
     block_on_violation=True,      # default
     tool_policy=None,             # carried on adapter.gate, for a native binding
     max_payload_chars=4_000_000,  # per-payload screening budget; None disables it
+    run_timeout=None,             # seconds an awaited run may take; None = no limit
 )
 ```
 
@@ -96,7 +109,25 @@ individual tool call. It is carried on `adapter.gate`, so one adapter object can
 configure both the boundary and a native binding built from that gate
 (`governance_capability(gate=adapter.gate)`, `adapter.gate.check_tool_call(...)`).
 `CrewAIAdapter` is the exception: with `hooks=True` it runs CrewAI's tool hooks
-itself (below), and it does not take `max_payload_chars`.
+itself (below), under the same gate — `max_payload_chars` included.
+
+`run_timeout` cancels a run that is being awaited — every `aexecute`, and
+`execute` on an async framework — and raises `TimeoutError`. The error is
+raised once the run has actually stopped, not while it is still unwinding; a
+run that ignores cancellation for more than five seconds is abandoned and the
+error says so. A framework's own *blocking* run method cannot be interrupted
+from outside, so `execute` on a synchronous entry point is not timed, and
+neither is a synchronous tool already running in a worker thread when the
+timeout fires: it may still complete.
+
+Every adapter also takes the gate's own options and hands them to
+`adapter.gate`: `trusted_roles` (message roles whose text is yours, not
+screened as untrusted input), `max_scan_seconds` (a time budget for one scan;
+exceeding it is a block, not a pass) and, through the `defense` you pass, its
+`min_confidence`. The native binding factories (`governance_middleware`,
+`governance_capability`, `govern_tools`, ...) take the same options; a `gate=`
+you built yourself already carries them. Advisory findings — a detector's
+below-threshold hit — go to the `observer` as warnings and never block.
 
 ## Running: `execute(input, **run_kwargs)`
 
@@ -408,10 +439,38 @@ result = guarded.execute(payload)          # synchronous callers
 result = await guarded.aexecute(payload)   # any async application
 ```
 
-`execute` drives an async framework by running its coroutine to completion,
-which is impossible inside a running event loop — there it raises
-`AdapterError`. Since Pydantic AI, the Claude Agent SDK and Microsoft Agent
-Framework are async-native, `aexecute` is their normal path.
+`execute` drives an async framework by running its coroutine to completion on
+**one long-lived event loop per calling thread**, run by that thread itself —
+the same arrangement as the frameworks' own `run_sync` helpers. The loop lives
+as long as the thread, so a pooled async client (an `httpx.AsyncClient`, a
+provider SDK client, an MCP session) survives from one `execute` call to the
+next on the same thread; a fresh loop per call left such a client bound to a
+closed loop on the second call. What follows from that:
+
+- **Threads are independent.** A slow, hung or crashed run on one thread cannot
+  delay, time out or fail a run on another, and `KeyboardInterrupt` /
+  `SystemExit` raised inside a run reach the caller that made it and nobody
+  else.
+- **An async client belongs to one thread.** An agent holding a pooled async
+  client is bound to the loop of the thread that first used it. To serve one
+  agent from many threads, build one per thread, or call `aexecute` from a
+  single event loop — which is the better design for a server anyway.
+- **A governed agent may call another synchronously.** `execute` called from
+  code already running inside a governed run (a tool that runs a second
+  governed agent) runs on a helper thread with its own loop rather than
+  deadlocking.
+- **Inside any other running event loop `execute` raises `AdapterError`** —
+  use `aexecute`.
+- Loops are closed when their thread ends and at interpreter exit, and a
+  forked child starts with fresh ones.
+
+The caller's context variables are carried into the run, and `run_timeout`
+applies.
+Since Pydantic AI, the Claude Agent SDK and Microsoft Agent Framework are
+async-native, **`aexecute` is the preferred path** wherever you have a loop.
+
+`aexecute` runs its input and output scans in a worker thread, so a large
+payload does not stall the other requests on your loop.
 
 Prefer it over offloading `execute` to a worker thread. A thread serialises
 concurrent requests behind one blocking call and severs `contextvars`, which is

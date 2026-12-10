@@ -90,9 +90,11 @@ Each guide has a "what is and is not covered" section; the headline limits:
   `governance_run_hooks`); server-side tools (`WebSearchTool`,
   `FileSearchTool`, `CodeInterpreterTool`, `ImageGenerationTool`) have no
   client-side seam, and `ComputerTool` / `LocalShellTool` no per-call approval.
-- **Claude Agent SDK** -- not verified end to end (the CLI cannot run offline);
-  a block is always a model-visible refusal (no raise mode); a built-in tool whose
-  output schema constrains a flagged field may keep its original result.
+- **Claude Agent SDK** -- verified against the bundled CLI with a scripted model
+  (deny, replaced result, blocked prompt, ask, hook timeout), not against
+  sub-agents or the results of the CLI's web tools; a block is always a
+  model-visible refusal (no raise mode); a built-in tool whose output schema
+  constrains a flagged field may keep its original result.
 - **Google ADK** -- live (bidi) runs are not buffered and cannot pause for an
   approval; an `AgentTool` with `include_plugins=False` escapes the plugin;
   non-text content is not screened; ADK wraps a plugin's exception in
@@ -144,7 +146,9 @@ framework (and how to declare the knobs it can't), evaluation, the judge
 declarative YAML training config, multi-agent orchestration, and a
 pitfalls/FAQ section.
 
-New to the library? Start with the [Quick Start](../quickstart.md), then the
+New to the library? Start with the [Quick Start](../quickstart.md) for the optimisation
+loop and the [Governance Quick Start](../governance-quickstart.md) for the
+runtime controls, then the
 [Native Framework Hooks](../integrations.md), [Framework Adapters](../adapters.md)
 and [Optimization & Evaluation](../optimization.md) overviews, then your
 framework's guide above.

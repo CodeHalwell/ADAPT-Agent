@@ -251,7 +251,11 @@ def test_the_export_header_records_the_verdict(tmp_path):
     result = GridSearchOptimizer(harness()).optimize(agent, rows(8, expected="2"))
     path = tmp_path / "tuned.yaml"
     result.to_config(path)
-    assert "# significant=True p=0.003906 n_rows=8 repeats=1 basis=training." in path.read_text()
+    text = path.read_text()
+    assert (
+        "# significant=True verified=False p=0.003906 n_rows=8 repeats=1 basis=training "
+        "comparisons=1." in text
+    )
 
 
 # -- repeats and non-determinism detection ------------------------------------
@@ -295,7 +299,7 @@ def test_repeats_are_real_re_runs_interleaved_with_the_incumbent():
 def test_detection_re_runs_the_baseline_once_and_raises_repeats(caplog):
     calls, agent = _counting_noisy_agent({"x": 0.5})
     with caplog.at_level(logging.WARNING, logger="adapt_agent.optimization.optimizers"):
-        result = GridSearchOptimizer(harness()).optimize(agent, rows(10))
+        result = GridSearchOptimizer(harness(), allow_empty_search=True).optimize(agent, rows(10))
     assert result.nondeterministic is True
     assert result.repeats == DEFAULT_NONDETERMINISTIC_REPEATS
     assert calls["n"] == 2 * 10  # one knob value only: baseline + its re-run
@@ -304,7 +308,9 @@ def test_detection_re_runs_the_baseline_once_and_raises_repeats(caplog):
 
 def test_detection_can_be_switched_off():
     calls, agent = _counting_noisy_agent({"x": 0.5})
-    result = GridSearchOptimizer(harness(), detect_nondeterminism=False).optimize(agent, rows(10))
+    result = GridSearchOptimizer(
+        harness(), detect_nondeterminism=False, allow_empty_search=True
+    ).optimize(agent, rows(10))
     assert result.nondeterministic is False and calls["n"] == 10
 
 
@@ -344,10 +350,10 @@ def test_a_held_out_gain_is_applied_and_judged_on_the_held_out_rows():
 
 def test_a_large_golden_set_is_split_automatically():
     state, agent = _prompt_agent(right_on=set())
-    result = GridSearchOptimizer(harness()).optimize(agent, rows(40))
+    result = GridSearchOptimizer(harness()).optimize(agent, rows(200))
     assert result.significance_basis == "held_out_auto"
     assert result.validation_score == 1.0 and result.validation_baseline_score == 0.0
-    assert result.n_rows == 10
+    assert result.n_rows == 50
     assert state["a.prompt"] == "GOOD"
 
 

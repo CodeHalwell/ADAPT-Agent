@@ -18,15 +18,22 @@ include SECURITY.md
 # install, and without py.typed downstream type checkers ignore the package.
 include adapt_agent/py.typed
 recursive-include adapt_agent/skills *.md
-recursive-include adapt_agent/skills/*/scripts *
 
+# Docs, examples and tests, so a downstream packager building from source can
+# read the manual and run the suite. The suite checks the repository against
+# itself -- docs against mkdocs.yml, workflows against their action refs, the
+# security tests against scripts/mutation_check.py and the regression journal --
+# so everything those tests read ships too. CI runs the suite from an unpacked
+# sdist (the `sdist` job) so this list cannot quietly fall behind.
 recursive-include docs *.md
-recursive-include examples *.py *.md *.yaml *.yml *.json *.jsonl
-recursive-include tests *.py
+recursive-include examples *.py *.md *.yaml *.json *.jsonl
+recursive-include tests *.py *.json
+recursive-include scripts *.py
+recursive-include .github *.yml *.md CODEOWNERS
+include mkdocs.yml
+include .pre-commit-config.yaml
+include .jules/sentinel.md
 
-exclude .pre-commit-config.yaml
-prune .github
-prune .jules
 global-exclude __pycache__
 global-exclude *.py[cod]
 global-exclude *.so

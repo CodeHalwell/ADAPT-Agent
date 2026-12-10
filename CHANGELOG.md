@@ -7,6 +7,290 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-10
+
+**Upgrading from 0.6.0:** this release follows a full review of the library for
+real-world use. It makes optimisation results trustworthy (statistics, failure
+handling, budgets), closes the screening gaps the review found, and presents the
+project as an evaluation and optimisation framework with built-in guardrails.
+Several runs that used to finish with a misleading result now raise instead;
+read *Behaviour changes* first.
+
+### Behaviour changes to check before upgrading
+
+**Optimisation and evaluation**
+
+- **`apply()` is strict.** Unknown keys, read-only parameters and out-of-bounds
+  values raise `ConfigApplyError` before anything is written
+  (`strict=False` restores the old skipping). `Parameter.write` raises
+  `ParameterWriteError` when a setter raises or has no effect.
+- **An agent with nothing to tune raises `NoTunableParametersError`** before any
+  evaluation (`allow_empty_search=True` restores the old behaviour).
+- **The automatic hold-out starts at about 200 rows, not 38**
+  (`holdout_mde=0.1`: it is taken only when it could confirm a 10-point gain).
+  Below that the whole set is searched and the verdict is adjusted for the
+  number of candidates tried, so `result.p_value` is the adjusted value.
+  `result.verified` says whether the verdict came from held-out rows.
+  `verify="cv"` gives a cross-fitted held-out verdict on smaller sets.
+- **Budgets are checked before every row.** A pass a budget cuts short is
+  discarded, calls are held back for the final check, and a budget too small
+  for that check raises `BudgetExhaustedError`. A proposer's judge calls count
+  against `max_tokens` / `max_cost` too, so a run that used to finish may stop
+  on budget.
+- **The first candidate about to be accepted is measured once more** before it
+  is believed: one extra full pass per run.
+- **One `optimize()` at a time per optimiser instance** (`RuntimeError`
+  otherwise). A resumed run re-measures one stored evaluation and raises
+  `CheckpointMismatchError` if the checkpoint belongs to a different agent,
+  harness or `checkpoint_tag`.
+- **Closed-choice parameters enforce their candidates** in a strict `apply()`,
+  and `restore()` raises `ParameterWriteError` when a write fails. A training
+  config's dataset file extension is checked when the config is parsed.
+  Stratified splits use largest-remainder allocation, so split sizes differ.
+- **A metric that can never run stops the run** (`FatalEvaluationError`): a
+  missing judge SDK or a rejected key is no longer scored as 0 on every row.
+  `adapt evaluate` exits 4 when a metric raised on every row.
+- **Reference metrics do not apply to a row with no `expected`**
+  (`MetricNotApplicable`): the row is left out of that metric's mean and counted
+  in `n_not_applicable`, instead of scoring an empty answer 1.0. A primary
+  metric that applies to no row raises `FatalEvaluationError`.
+- **A training config with a judge and no metrics is scored by the judge
+  alone**; `exact_match` is no longer added.
+- **Only the final assistant turn is the agent's answer.** An empty final turn
+  or an error result extracts as `""`; the user's message or a tool result is
+  no longer scored in its place.
+- **The judge's verdict is read from a score-bearing JSON object, or a rating
+  line such as `Score: 8/10`, in its reply.** Several objects must agree, a
+  bare value between 0 and 1 on an integer scale is a grading error
+  (`ambiguous_scale`), words after the verdict on its line are an error, and
+  `passed` is always the score against the threshold.
+- **Every provider raises on a truncated, filtered or blank completion**
+  (Bedrock, Mistral, Cohere, Hugging Face and legacy Gemini used to return it).
+- **Training configs are checked when parsed:** unknown keys, wrong types,
+  out-of-range numbers, unknown metrics and judge providers are rejected
+  rather than coerced, a parameter's `attr` must exist, and dataset paths
+  resolve beside the config file first.
+- The reported confidence interval is `1 - 2α` (90% by default), matching the
+  one-sided test.
+- Default models: Cohere `command-a-03-2025`, Bedrock
+  `global.anthropic.claude-opus-5-5`, Gemini `gemini-3.8-flash` (output budget
+  32,768 tokens at the provider's own temperature). OpenRouter, Azure, Groq,
+  Together, Ollama and Hugging Face need an explicit `model=`. Groq, Together
+  and OpenRouter no longer fall back to `OPENAI_API_KEY`.
+- `adapt optimize` / `adapt train` exit 4 when the baseline measured nothing.
+
+**Governance and bindings**
+
+- **The gate reads more and refuses what it cannot read:** strings inside
+  JSON-encoded strings, an object's own attributes and its `str()` rendering;
+  an opaque object in a tool result is `unscannable`. New threat labels `scan_timeout`
+  (`GovernanceGate(max_scan_seconds=30.0)`), `encoded_content_unscanned`,
+  `tool:invalid_name` and `policy:error`. **Inputs that used to pass may block.**
+- A bool in a policy ordering comparison or arithmetic is an evaluation error
+  (`amount=True` no longer passes `amount > 500`).
+- Adapter output screening covers what the run produced, not the echoed input,
+  instructions or run context.
+- OpenAI Agents: handoffs are governed by `ToolPolicy`; `govern_stream` holds
+  unknown event types. Microsoft Agent Framework: `governance_middleware`
+  raises if it cannot install its layers. Unnamed tool calls and unreadable
+  hook input are refused.
+- **The injection detector blocks on high-confidence findings only by default**
+  (`AdversarialDefense(min_confidence="high")`); lower-confidence findings are
+  reported as `advisories`. `min_confidence="low"` restores the 0.6 behaviour.
+- `max_scan_seconds` is enforced inside a single string, and text that
+  expands more than fourfold under Unicode normalisation is refused even with
+  no length cap; `scan_timeout` can now come from the detector and the
+  firewall themselves. A `system:` marker laid out as data (a bullet list, a
+  config file, a row of pairs) is an advisory unless override wording follows.
+- `trusted_roles` exempts a trusted message's own words only, not tool results
+  nested in it or equal text elsewhere.
+- Tool names containing invisible or control characters are refused. A bool
+  compared with a number by `==`, `!=`, `in` or `not in` in a policy rule is an
+  evaluation error.
+- Pydantic AI: under an allow-list `ToolPolicy`, provider-hosted tools must be
+  named or they are withdrawn. OpenAI Agents: `govern_tools` installs governed
+  copies and leaves the caller's `handoffs` untouched, and sets `AgentHooks` on
+  each agent (keeping the app's own) so that tools, MCP servers and handoffs
+  added later are governed when the agent runs; tool-request items supplied by
+  the caller or a session are screened; the run-hook backstop skips only tools
+  governed under the same controls.
+- LangGraph `astream()` screens its input on the first iteration, not at the
+  call. Google ADK: with `buffer_stream=True` and no `stream_holdback`, the
+  streamed text is screened once when the response completes rather than on
+  every chunk; live (`run_live`) output is screened per event by
+  `governance_plugin()`, and `governance_callbacks()` warns in a live run.
+- Observer spans record an exception's type name, not its message, unless
+  `AgentObserver(record_error_messages=True)`.
+- `PatchManager` tracks applied patches per target and enforces
+  `version_requirement`.
+- Sync `execute` on an async framework uses one event loop per calling thread.
+  An agent holding a pooled async client is bound to the thread that first used
+  it: use one agent per thread, or `aexecute`. `run_timeout` raises once the
+  run has stopped; a run that ignores cancellation for 5 s is abandoned.
+
+**Packaging**
+
+- Licence metadata uses the PEP 639 form; building needs setuptools >= 77.
+
+### Added
+
+- **Run limits:** `max_agent_calls`, `max_seconds`, `max_tokens`, `max_cost` on
+  every optimiser; `EvaluationHarness(timeout=)` per agent call; the same keys
+  in a training config's `optimizer:` section and as `run_training` overrides;
+  `result.usage`, `result.agent_calls`, `result.budget_exhausted`.
+- **Progress and recovery:** `on_trial=` callback and `checkpoint_path=` (a
+  JSONL trial log that a rerun resumes from, for deterministic targets). An
+  interrupted run restores the agent and attaches `exc.partial_result`.
+- **Honest verdicts:** `verified`, `headline_improvement`, `inconclusive`,
+  `min_detectable_effect`, `n_comparisons` on the result;
+  `min_detectable_effect()` and `selection_adjusted_p_value()`.
+- **Tuned-config provenance:** exports carry a schema version, the library
+  version and a baseline fingerprint; `load_tuned_config(path, agent=)` checks
+  them. `GoldenDataset.split(stratify_by=)`, `.duplicates()`, `.overlap()`.
+- **Providers and judge:** `timeout=` on every provider, `RetryPolicy(deadline=)`,
+  `LLMJudge.check_ready()`, `JudgeVerdict.usage`; extras `anthropic`, `openai`,
+  `gemini`, `judges` and `regex`.
+- **CLI:** `adapt optimize` / `adapt train` gain `--max-agent-calls`,
+  `--max-seconds`, `--max-tokens`, `--timeout`, `--checkpoint`, `--output`,
+  `--fail-if-not-improved` and `--fail-if-not-verified` (exit 7);
+  `adapt train --check`; `adapt validate` accepts a training config;
+  `adapt evaluate --fail-on-missing` and `--row-regression-tolerance`.
+- **Detector:** `AdversarialDefense(min_confidence=)` with per-finding
+  confidence and `advisories`; markup-stripped, unescaped and de-hyphenated
+  views; Italian and Portuguese override phrases; wider look-alike folding.
+  `GovernanceGate(trusted_roles=)`, `PolicyEnforcer(strict_lookups=)`.
+- **Bindings:** `run_timeout=` on every adapter; Pydantic AI screening of
+  hosted-tool returns and non-text response parts.
+- **Verification on small sets:** `verify="cv"` / `cv_folds=` (cross-fitted
+  verification, `significance_basis="held_out_cv"`), `GoldenDataset.folds()`.
+- **Constraints and parallelism:** `constraints=` (latency, cost and metric
+  guardrails, relative to the baseline or absolute; `total_cost`,
+  `total_tokens`, `judge_cost` and `judge_tokens` cover the judge's spend);
+  `agent_factory=` / `candidate_workers=` for grid, random, coordinate-ascent
+  and evolutionary search, with the same trials as a serial run.
+- **Async entry point:** `aoptimize()` on every optimiser runs the same search
+  in a worker thread; cancelling it stops at the next row and restores the
+  agent. `optimizer.partial_result` holds an interrupted run's partial result.
+- **More on the result:** `restore_failed`, `baseline_rows`, `baseline_errors`,
+  `baseline_transient_errors`, `baseline_first_error`, `baseline_failed`;
+  `Trial.compared_score`, `Trial.constraint_violations`;
+  `EvaluationReport.n_not_applicable`; `min_detectable_effect_adjusted` (the
+  floor beside the candidates actually compared); `proposer_*` keys in
+  `result.usage` and `ProposalContext.metered()`. `checkpoint_tag=`,
+  `EvaluationHarness(max_hung_calls=8)` and `HungAgentError`.
+- **Judge:** `LLMJudge(samples=, cache=)`, `VerdictCache`, `calibrate_judge` and
+  `calibrate_judge_from_file`; `set_model_prices` / `usage_cost` (no bundled
+  price list) so `max_cost` covers judges; `RateLimiter` and
+  `requests_per_minute` / `tokens_per_minute` on every provider; native async
+  for Anthropic and the OpenAI family; `validate_training_config`;
+  `RunComparison.missing_metrics`.
+- **CLI:** `adapt calibrate`; `--verify`, `--cv-folds`, `--constraint`,
+  `--checkpoint-tag`, `--max-cost` (and `max_cost` in a training config),
+  `--judge-samples`, `--judge-rpm`, `--judge-tpm`; the
+  summary prints what the run spent per spender (agent, judge, proposers).
+- **Detector and gate:** a classifier seam
+  (`AdversarialDefense(classifier=, classifier_threshold=, classifier_timeout=)`,
+  failing closed) with `aanalyze_input` and the gate's `areview_input`,
+  `areview_output`, `acheck_tool_call`, `acheck_tool_result`;
+  `adapt_agent.adversarial.llm_classifier` to turn any prompt-to-reply callable
+  into a fail-closed classifier; rules for common override paraphrases; `revision` on
+  `Firewall`, `AdversarialDefense` and `PolicyEnforcer`;
+  `scripts/detector_benchmark.py` with a labelled corpus and a
+  precision/recall table in `docs/security.md`.
+- **Bindings:** `trusted_roles` and `max_scan_seconds` on every adapter and
+  binding factory; detector advisories reach the observer; Google ADK live
+  screening (`LIVE_SCREEN_WINDOW`); hermetic tests of the Claude Agent SDK
+  binding against the real `claude` CLI; a generated "What each binding governs"
+  table in `docs/integrations.md`.
+- **Project:** `docs/production.md`; a public-API snapshot test and deprecation
+  policy; CI jobs for `pip-audit`, CodeQL, macOS and Windows tests and a docs
+  workflow with optional Pages deploy; warnings are errors in the test suite.
+- A runnable `examples/train.example.yaml`; `docs/governance-quickstart.md`;
+  CI jobs for minimum dependencies, a strict docs build, a cross-platform wheel
+  smoke test and an sdist test run.
+
+### Changed
+
+- README, docs, quickstart, `adapt info` and the package metadata lead with
+  evaluation and optimisation; governance follows.
+- Model-input history is scanned once per item rather than on every model call,
+  and async bindings scan in worker threads.
+- `--save-config` is validated before the run, and a result that was not saved
+  says so.
+- GitHub Actions are pinned to commit SHAs.
+
+### Fixed
+
+- **A false "improved" on small datasets:** with every candidate equal to the
+  baseline, 30 rows and 10-50 candidates reported an improvement in 15-35% of
+  simulated runs; now at most 4% across the simulated cases. On 60 rows a real
+  0.60 to 0.80 gain among 5, 20 and 50 candidates is applied in 93%, 74% and
+  54% of runs. Figures and method are in `docs/optimization.md`.
+- Checkpoints: a crash and colliding scores when candidates hold live objects;
+  an interrupted pipeline losing the in-flight stage from `partial_result`;
+  state left on an optimiser after a failed start; snapshots aliasing the
+  agent's own lists and dicts; `aevaluate(timeout=)` relabelling the agent's
+  own `TimeoutError`.
+- Extractors returning `""` for valid Gemini, Pydantic AI and OpenAI Agents
+  answers; Gemini abnormal finish reasons graded as answers; `check_ready`
+  passing with no Anthropic or Bedrock credentials; `levenshtein_ratio`
+  under-reporting on long texts.
+- Detector disguises that combined (markup with hyphenation, encodings of
+  rewritten text); ordinary encoded volume (a Kubernetes Secret, a log of JWTs)
+  blocked as `encoded_content_unscanned`; JSON in strings that a code fence,
+  prefix or trailing character hid from the gate.
+- A detector classifier that never returns blocked interpreter exit after its
+  timeout; `AgentObserver.start_trace` logged while holding its lock; a
+  normalising firewall with no cap took about 10 s on 4M expanding characters
+  and allowed them.
+- Bindings: an intermittent deadlock in run-scoped state when a run was
+  garbage-collected while another was being registered; a deadlock on nested
+  sync `execute`; one run's `SystemExit`
+  cancelling the others; Pydantic AI `ToolReturn.content` and OpenAI
+  response-end stream events passing unscreened; LangGraph `stream` blocking on
+  echoed input.
+- An interrupted or failed run left the live agent on an arbitrary candidate.
+- One rejected parameter value disabled that parameter for the rest of the run
+  and attributed baseline scores to candidates that were never applied.
+- Three quadratic paths in the injection detector (one 100,000-character input
+  took over a minute; now under 0.1 s).
+- Tool results that were plain objects, or Agent Framework look-alikes, passed
+  the gate unscreened.
+- A refused OpenAI tool call aborted the next model call; a shared CrewAI hooks
+  object broke under concurrent runs; pooled async clients failed on the second
+  sync `execute`.
+- Row-supplied regex patterns that could backtrack without bound; unbounded
+  Levenshtein cost; the `as:` metric rename in configs; a float such as `5e-05`
+  reloading from a JSON config as a string.
+- A firewall event snippet quoting a secret matched only after normalisation;
+  an ended OpenTelemetry span left as the current span.
+- The README renders on PyPI (absolute links); the sdist's tests pass from the
+  sdist.
+
+### Removed
+
+- An unrelated notebook and a scratch file from the repository root.
+
+### Known limits
+
+- Injection detection is pattern-based: paraphrases, typos and unusual
+  encodings are missed, and the default still flags some benign text. Run it
+  report-only first and rely on `ToolPolicy`, policy rules and approvals for
+  enforcement. See `docs/security.md`.
+- On the labelled corpus the default detector flags 3.0% of benign texts and
+  catches 79.5% of attacks. It catches 7 of 10 paraphrases it has rules for and
+  none of 10 held-out ones written before those rules: novel wording is what
+  the classifier seam is for. Without the optional `regex` package a slow
+  user-supplied firewall pattern cannot be interrupted.
+- The Claude Agent SDK binding is verified against the real CLI with a
+  scripted model for deny, result replacement, blocked prompt, ask and hook
+  timeout; not for sub-agents or web-tool results. Google ADK live screening
+  is tested with a scripted connection, not a real live session; text already
+  delivered before a split match completes stays delivered.
+- `aoptimize()` does not make the search concurrent beyond `candidate_workers`.
+  `EvaluationHarness(cache=True)` is deprecated rather than implemented: the
+  harness cannot tell when the agent behind its callable was reconfigured.
+
 ## [0.6.0] - 2026-11-29
 
 **Upgrading from 0.5.1:** this release adds tool-call governance to every
@@ -2727,7 +3011,8 @@ package that actually installs and is usable end to end.
   optimization, adversarial defense, evaluation, observability, patches, and the
   `adapt-agent` CLI (`info` command).
 
-[Unreleased]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.4.0...v0.5.0

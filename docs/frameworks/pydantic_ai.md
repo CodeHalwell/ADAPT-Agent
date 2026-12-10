@@ -317,11 +317,34 @@ specialist's answer as a tool result.
 ### What is and is not covered
 
 - **Covered:** user prompt, message history, tool results (local, MCP,
-  delegated, externally supplied deferred results), tool arguments, tool names,
-  model text, structured output, streamed output (buffered), policy on `deps`.
+  delegated, externally supplied deferred results, and the extra `content` a
+  `ToolReturn` sends to the model as a user message), tool arguments, tool names,
+  model text and thinking, structured output, streamed output (buffered),
+  policy on `deps`.
+- **Provider-hosted ("native") tools** -- web search, code execution, a hosted
+  MCP server -- are called and answered inside the model request, so
+  `before_tool_execute` never fires for them. The capability governs what it
+  can: before every model request it applies the `ToolPolicy` and tool-scoped
+  rules to each hosted tool's name (`web_search`, `code_execution`,
+  `mcp_server:<id>`) and takes a refused one out of the request, so the model
+  is never offered it. A tool on the approval list is withdrawn too -- nothing
+  can pause a call the provider makes. For a tool that *is* offered, the
+  arguments are not screened, and what it *returns* is screened as a tool
+  result as soon as the response arrives (and again when replayed from
+  `message_history`), but the model has already read it, so a flagged return
+  ends the run with `SecurityBlockedError` whatever `on_tool_violation` says.
+  Under an allow-list policy, name the hosted tools you mean to allow:
+
+  ```python
+  governance_capability(tool_policy=ToolPolicy(allow=["fetch", "web_search"]))
+  ```
+
+  With no `ToolPolicy` every hosted tool on the agent is offered; leave a hosted
+  tool off an agent you would not let call it.
 - **Not screened:** system prompts and instructions (developer-authored; they
   are not input), and the arguments of a tool call as the model *proposed* them
   in the message history (they are screened when the call executes).
+  Binary file parts are not inspected.
 - **Durable execution** (Temporal/DBOS/Prefect wrappers) is untested: those
   integrations restrict capabilities added per run.
 

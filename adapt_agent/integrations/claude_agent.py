@@ -102,18 +102,20 @@ Output shapes (read from ``claude_agent_sdk.types``)
   sent to the model", for every tool kind) to the original response with each
   flagged string replaced by a refusal placeholder. The shape is preserved because
   the SDK's docs say a built-in tool's replacement that does not match its output
-  schema "is rejected and the original output is kept". That is the one residual
-  gap: this cannot be verified without a real CLI, and a built-in tool whose schema
-  constrains a flagged field would keep its original output. Deny the tool at
-  ``PreToolUse`` (``ToolPolicy``) where that is not acceptable.
+  schema "is rejected and the original output is kept". Against a live CLI
+  (``tests/test_real_claude_cli.py``) the replacement is what the model reads for
+  an MCP tool and for the built-in ``Read``. The residual gap: a built-in tool
+  whose schema constrains a flagged field would keep its original output. Deny
+  the tool at ``PreToolUse`` (``ToolPolicy``) where that is not acceptable.
 
 Failure behaviour
 -----------------
 The SDK counts a hook that raises, times out or returns garbage as *no decision*
 unless the matcher says ``on_failure="block"``. Governance matchers set it, set an
 explicit ``timeout``, and the callbacks additionally catch their own exceptions
-and return the block decision -- the CLI side is not verifiable from Python, so
-both are in place. (A CLI that cannot honour ``on_failure`` makes the SDK raise
+and return the block decision, so both are in place. (The CLI side is exercised
+by ``tests/test_real_claude_cli.py``: a hook that outlives its timeout has its
+tool call refused.) (A CLI that cannot honour ``on_failure`` makes the SDK raise
 ``CLIConnectionError`` at connect, which is loud, not silent.)
 
 Block modes
@@ -135,12 +137,18 @@ screens it before returning anything -- at the cost of delivering nothing early.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
-from adapt_agent.core.governance import GovernanceGate, ToolDecision, ToolPolicy
+from adapt_agent.core.governance import (
+    DEFAULT_MAX_SCAN_SECONDS,
+    GovernanceGate,
+    ToolDecision,
+    ToolPolicy,
+)
 from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.integrations._common import as_state, build_gate, optional_import, traced
 
@@ -210,7 +218,16 @@ async def _session_state(state: StateSource) -> dict[str, Any]:
     """Read the caller's session state: the keys a deployment's policy rules gate on."""
     if state is None:
         return {}
-    value = state() if callable(state) else state
+    if not callable(state):
+        value: Any = state
+    elif inspect.iscoroutinefunction(state):
+        value = state()
+    else:
+        # In a worker, like the scan that follows: the SDK reads the CLI's
+        # messages on this event loop, so a slow lookup run here would stall the
+        # whole client -- every other hook, and the delivery of the CLI's answer
+        # once the hook's own timeout has refused the call.
+        value = await asyncio.to_thread(state)
     if inspect.isawaitable(value):
         value = await value
     if not isinstance(value, Mapping):
@@ -317,6 +334,8 @@ def governance_hooks(
     defense: AdversarialDefense | None = None,
     policy_enforcer: PolicyEnforcer | None = None,
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     block_on_violation: bool = True,
     agent_id: str = "agent",
     events: tuple[str, ...] = DEFAULT_EVENTS,
@@ -352,7 +371,9 @@ def governance_hooks(
             prompt unscreened. ``None`` matches everything.
         state: Session state a policy rule may read (``state['trust_score']``): a
             mapping, or a zero-argument callable (sync or async) returning one,
-            called on every hook invocation.
+            called on every hook invocation. A sync callable runs in a worker
+            thread (it must be thread-safe); an ``async def`` one is awaited on
+            the SDK's event loop.
         observer: An :class:`~adapt_agent.observability.AgentObserver`; one span
             per governed event, named ``claude_agent.<event>.<tool>.<verdict>``.
         on_tool_violation: Only ``"refuse"`` exists; ``"raise"`` is refused with
@@ -398,6 +419,9 @@ def governance_hooks(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
+        observer=observer,
     )
 
     def prompt_hook(hook_input: dict[str, Any], session: dict[str, Any]) -> dict[str, Any]:
@@ -419,7 +443,7 @@ def governance_hooks(
         return {}
 
     def pre_tool_hook(hook_input: dict[str, Any], session: dict[str, Any]) -> dict[str, Any]:
-        tool_name = str(hook_input.get("tool_name") or "<unknown>")
+        tool_name = _tool_name(resolved, hook_input)
         policy = _policy_state("PreToolUse", hook_input, session, [])
         decision = resolved.check_tool_call(tool_name, hook_input.get("tool_input"), state=policy)
         label = _attribution(resolved, hook_input.get("agent_id"))
@@ -434,7 +458,7 @@ def governance_hooks(
         return _pre_tool_output(action, _refusal(decision, label, approvals=approvals))
 
     def post_tool_hook(hook_input: dict[str, Any], session: dict[str, Any]) -> dict[str, Any]:
-        tool_name = str(hook_input.get("tool_name") or "<unknown>")
+        tool_name = _tool_name(resolved, hook_input)
         policy = _policy_state("PostToolUse", hook_input, session, [])
         response = hook_input.get("tool_response")
         decision = resolved.check_tool_result(tool_name, response, state=policy)
@@ -496,9 +520,17 @@ def governance_hooks(
             hook_input: Any, tool_use_id: Any, context: Any
         ) -> dict[str, Any]:
             try:
-                data = hook_input if isinstance(hook_input, dict) else {}
+                if not isinstance(hook_input, dict):
+                    if event in AUDIT_EVENTS:
+                        return {}
+                    # Nothing to screen is not the same as nothing wrong: an
+                    # input this binding cannot read must not pass as clean.
+                    raise TypeError(
+                        f"{event} hook input is {type(hook_input).__name__}, not a dict"
+                    )
                 session = await _session_state(state)
-                return handler(data, session)
+                # Off the event loop: a scan of a large tool result is CPU work.
+                return await asyncio.to_thread(handler, hook_input, session)
             except Exception as exc:
                 # No verdict is a refusal. The matcher's on_failure="block" says the
                 # same to the CLI; this answers first, where the failure happened.
@@ -520,6 +552,21 @@ def governance_hooks(
         ]
         for event in chosen
     }
+
+
+def _tool_name(gate: GovernanceGate, hook_input: dict[str, Any]) -> str:
+    """The tool a hook is about; an unidentified one fails closed.
+
+    A tool policy judges names, so a call with no name cannot be judged -- and
+    ``"<unknown>"`` would slip through any deny-list. A report-only gate records
+    it under that placeholder instead of refusing.
+    """
+    name = hook_input.get("tool_name")
+    if isinstance(name, str) and name:
+        return name
+    if gate.block_on_violation:
+        raise ValueError("hook input names no tool")
+    return "<unknown>"
 
 
 def _verdict(decision: ToolDecision, action: str) -> str:
@@ -607,6 +654,8 @@ def governance_can_use_tool(
     defense: AdversarialDefense | None = None,
     policy_enforcer: PolicyEnforcer | None = None,
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     block_on_violation: bool = True,
     agent_id: str = "agent",
     state: StateSource = None,
@@ -658,6 +707,9 @@ def governance_can_use_tool(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
+        observer=observer,
     )
 
     def deny(message: str) -> Any:

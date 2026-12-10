@@ -19,11 +19,14 @@ Commands
     List the agent skills bundled with this installation.
 
 ``adapt-agent validate <config_file> [--json]``
-    Validate an ADAPT-Agent configuration file (see :func:`validate_config`).
+    Validate a guardrail configuration file (see :func:`validate_config`). A
+    training config (YAML, or JSON with a ``target`` section) is recognised and
+    checked the way ``train --check`` checks it.
 
 ``adapt-agent monitor --agent-id <id> [--config <file>] [--json]``
-    Initialise the observability/security stack for an agent and print a
-    readiness status snapshot.
+    Validate a guardrail config and print how many controls it would load for
+    an agent. A one-shot readiness snapshot: it does not stay running or watch
+    anything.
 
 ``adapt-agent evaluate <target> --data <file> [--metric NAME ...] [--judge PROVIDER]``
     Evaluate an agent against a golden dataset and print the scores. ``<target>``
@@ -42,9 +45,23 @@ Commands
 
 ``adapt-agent optimize <target> --data <file> [--optimizer S] [--judge PROVIDER] ...``
     Optimize an agent against a golden dataset (prompts, few-shot, models,
-    hyperparameters, routing, tools) and apply the best configuration. Register
-    multi-agent components with ``--component NAME=module:attr`` (repeatable) and
-    the system entrypoint as the ``<target>`` (or ``--runner``).
+    hyperparameters, routing, tools). The winning configuration only outlives
+    the command when it is written with ``--save-config``; ``--output`` writes
+    the whole result, and ``--fail-if-not-improved`` exits 7 when no confirmed
+    improvement was found. Register multi-agent components with
+    ``--component NAME=module:attr`` (repeatable) and the system entrypoint as
+    the ``<target>`` (or ``--runner``).
+
+``adapt-agent train <config_file> [--check] [--save-config PATH]``
+    The same optimization, described by a YAML/JSON training config instead of
+    flags. ``--check`` parses and validates the config without importing the
+    target or running anything.
+
+``adapt-agent calibrate <labels_file> --judge PROVIDER [--min-kappa K] ...``
+    Grade human-labelled outputs with an LLM judge and report how often the two
+    agree (accuracy, Cohen's kappa, confusion counts). ``--min-kappa`` and
+    ``--min-accuracy`` exit 3 when the judge falls short; exit 4 when no row
+    could be graded.
 
 Configuration file schema (JSON)
 --------------------------------
@@ -112,6 +129,14 @@ EXIT_ERRORS = 4
 EXIT_INCOMPLETE = 5
 #: The run regressed against ``--baseline`` (``--fail-on-regression``).
 EXIT_REGRESSION = 6
+#: ``optimize`` / ``train`` found no confirmed improvement (``--fail-if-not-improved``).
+EXIT_NOT_IMPROVED = 7
+
+#: One line under the name in ``--help`` and ``info``.
+_TAGLINE = "evaluate and optimise LLM agents against golden datasets, with built-in guardrails"
+
+#: File extensions ``--save-config`` can write (and ``load_tuned_config`` reads).
+_TUNED_CONFIG_EXTENSIONS = (".json", ".yaml", ".yml")
 
 #: Console-script names this CLI is published under (see ``[project.scripts]``).
 #: Used only to echo the invoked name back in ``--help`` output.
@@ -196,7 +221,22 @@ def _add_gating_arguments(sub: Any) -> None:
         type=float,
         default=0.0,
         metavar="DELTA",
-        help="Score drop tolerated before --fail-on-regression fires (default 0).",
+        help="Score drop tolerated before --fail-on-regression fires (default 0). For an "
+        "LLM-judged metric give the run-to-run spread you measured, or every run regresses.",
+    )
+    gate.add_argument(
+        "--row-regression-tolerance",
+        type=float,
+        default=None,
+        metavar="DELTA",
+        help="The same for a single row's score (default: --regression-tolerance). One "
+        "judged row is noisier than the mean, so this is usually set higher.",
+    )
+    gate.add_argument(
+        "--fail-on-missing",
+        action="store_true",
+        help="With --baseline: exit 6 if rows in the baseline are absent from this run. "
+        "Dropping the rows an agent fails raises its score; this catches that.",
     )
     out = sub.add_argument_group("result export")
     out.add_argument("--output", metavar="PATH", help="Write full per-row results as JSON to PATH.")
@@ -205,6 +245,106 @@ def _add_gating_arguments(sub: Any) -> None:
         metavar="PATH",
         help="Write JUnit XML to PATH: one testcase per row x metric; a case fails below its "
         "--fail-under threshold (default: the harness failure threshold, 1.0).",
+    )
+
+
+def _add_optimize_result_arguments(sub: Any) -> None:
+    """Flags shared by ``optimize`` and ``train`` for keeping and gating a result."""
+    sub.add_argument(
+        "--output",
+        metavar="PATH",
+        help="Write the full result (scores, significance, best config, every trial) as "
+        "JSON to PATH.",
+    )
+    sub.add_argument(
+        "--fail-if-not-improved",
+        action="store_true",
+        help="Exit 7 unless the run found an improvement that passed its significance "
+        "check (for CI: 'did tuning actually help?').",
+    )
+    sub.add_argument(
+        "--fail-if-not-verified",
+        action="store_true",
+        help="Stricter: exit 7 unless the gain was confirmed on held-out rows the search "
+        "never saw (needs --val-data / a val_path, or a dataset big enough to split).",
+    )
+    limits = sub.add_argument_group(
+        "run limits",
+        "Stop a search by what it spends. The best configuration found so far is kept.",
+    )
+    limits.add_argument(
+        "--max-agent-calls",
+        type=int,
+        metavar="N",
+        help="Stop the search after N calls to the agent, retries included.",
+    )
+    limits.add_argument(
+        "--max-seconds",
+        type=float,
+        metavar="SECONDS",
+        help="Stop the search after this much wall-clock time.",
+    )
+    limits.add_argument(
+        "--max-tokens",
+        type=int,
+        metavar="N",
+        help="Stop the search after N reported tokens: the agent's, the scoring judge's and "
+        "the proposers' (prompt rewrites, critiques). An agent or judge that reports no "
+        "usage is not limited by this.",
+    )
+    limits.add_argument(
+        "--max-cost",
+        type=float,
+        metavar="AMOUNT",
+        help="Stop the search after this much spend, in the currency of the prices given to "
+        "adapt_agent.optimization.set_model_prices (agent, scoring judge and proposers). "
+        "Usage with no price attached is not limited by this.",
+    )
+    limits.add_argument(
+        "--timeout",
+        type=float,
+        metavar="SECONDS",
+        help="Give up on one call to the agent after this long; the row counts as an error.",
+    )
+    limits.add_argument(
+        "--checkpoint",
+        metavar="PATH",
+        help="Append every measured configuration to this JSON Lines file. Re-running the "
+        "same command after a crash reads them back instead of paying for them again.",
+    )
+    limits.add_argument(
+        "--checkpoint-tag",
+        metavar="LABEL",
+        help="A label for the checkpoint (for example the agent's version). A file written "
+        "under another label is refused rather than resumed.",
+    )
+    verdict = sub.add_argument_group(
+        "verdict", "How the result is confirmed, and what a candidate must not make worse."
+    )
+    verdict.add_argument(
+        "--verify",
+        choices=("holdout", "cv"),
+        help="holdout (default): confirm on held-out rows when there are any. cv: "
+        "cross-validate, for a dataset too small to give up a hold-out; costs "
+        "--cv-folds + 1 searches.",
+    )
+    verdict.add_argument(
+        "--cv-folds",
+        type=int,
+        metavar="K",
+        help="Folds for --verify cv (default 5; needs at least two rows per fold).",
+    )
+    verdict.add_argument(
+        "--constraint",
+        action="append",
+        default=[],
+        metavar="MEASURE<=LIMIT",
+        help="A guardrail a candidate must keep to be accepted (repeatable). MEASURE is "
+        "latency, latency_p95, cost or tokens (the agent's own spend), judge_cost or "
+        "judge_tokens (the scoring judge's), total_cost or total_tokens (both together), "
+        "a metric name or a usage key. LIMIT is relative to the baseline: "
+        "'latency_p95<=1.2' allows 20%% slower. Append ':absolute' for a plain bound: "
+        "'safety>=0.95:absolute'.",
     )
 
 
@@ -219,18 +359,16 @@ def _prog_name() -> str:
     return invoked if invoked in _PROG_NAMES else "adapt-agent"
 
 
-def main(args: list[str] | None = None) -> int:
-    """Main entry point for the CLI.
+def build_parser() -> argparse.ArgumentParser:
+    """The command-line parser: every command and every flag it accepts.
 
-    Args:
-        args: Optional command-line arguments (defaults to ``sys.argv``).
-
-    Returns:
-        Process exit code (0 on success, non-zero on error).
+    Separate from :func:`main` so the interface can be inspected without
+    running a command -- by the docs, and by the test that records the public
+    surface so a removed or renamed flag shows up in review.
     """
     parser = argparse.ArgumentParser(
         prog=_prog_name(),
-        description="ADAPT-Agent: Adversarial Defense & Policy Training for LLM Agents",
+        description=f"ADAPT-Agent: {_TAGLINE}.",
     )
     parser.add_argument(
         "--version",
@@ -242,30 +380,48 @@ def main(args: list[str] | None = None) -> int:
 
     subparsers.add_parser("info", help="Display information about ADAPT-Agent")
 
-    validate_parser = subparsers.add_parser("validate", help="Validate a configuration file")
-    validate_parser.add_argument("config_file", help="Path to a JSON configuration file")
+    validate_parser = subparsers.add_parser(
+        "validate",
+        help="Validate a guardrail config (JSON); a training config is checked as "
+        "'train --check' does",
+    )
+    validate_parser.add_argument(
+        "config_file", help="Path to a guardrail config (JSON) or a training config (YAML/JSON)"
+    )
     validate_parser.add_argument(
         "--json", action="store_true", help="Emit machine-readable JSON output"
     )
 
     train_parser = subparsers.add_parser(
-        "train", help="Run a full optimization pass from a YAML/JSON training config"
+        "train",
+        help="Optimize an agent as described by a YAML/JSON training config "
+        "('optimize', driven by a file instead of flags)",
     )
     train_parser.add_argument("config_file", help="Path to a YAML or JSON training config")
     train_parser.add_argument(
         "--json", action="store_true", help="Emit machine-readable JSON output"
     )
     train_parser.add_argument(
-        "--save-config",
-        help="Write the winning configuration to this file (.json flat, .yaml/.yml nested). "
-        "Values that cannot round-trip (live tools, callables) are listed, not written.",
+        "--check",
+        action="store_true",
+        help="Parse and validate the config, then stop: nothing is imported or run, and no "
+        "model is called. Exits 1 with the problem if the config is invalid.",
     )
+    train_parser.add_argument(
+        "--save-config",
+        metavar="FILE",
+        help="Write the winning configuration to this file (.json flat, .yaml/.yml nested). "
+        "Without it the result is only printed. Values that cannot round-trip (live tools, "
+        "callables) are listed, not written.",
+    )
+    _add_optimize_result_arguments(train_parser)
 
     install_parser = subparsers.add_parser(
         "install", help="Install a bundled agent skill into a skills directory"
     )
     install_parser.add_argument(
         "what",
+        metavar="{skill,skills}",
         choices=["skill", "skills"],
         help="What to install (currently: agent skills)",
     )
@@ -316,10 +472,60 @@ def main(args: list[str] | None = None) -> int:
         "--json", action="store_true", help="Emit machine-readable JSON output"
     )
 
-    monitor_parser = subparsers.add_parser("monitor", help="Initialise monitoring for an agent")
+    monitor_parser = subparsers.add_parser(
+        "monitor",
+        help="Print a one-shot readiness snapshot of the controls a guardrail config loads "
+        "(does not stay running)",
+    )
     monitor_parser.add_argument("--agent-id", required=True, help="Agent identifier")
     monitor_parser.add_argument("--config", help="Optional path to a JSON configuration file")
     monitor_parser.add_argument(
+        "--json", action="store_true", help="Emit machine-readable JSON output"
+    )
+
+    calibrate_parser = subparsers.add_parser(
+        "calibrate", help="Check an LLM judge against human-labelled outputs"
+    )
+    calibrate_parser.add_argument(
+        "labels_file",
+        help="Labelled rows (.jsonl, .json or .csv): input, output, optional expected and "
+        "criteria, and label (pass/fail) and/or human_score in [0, 1].",
+    )
+    calibrate_parser.add_argument(
+        "--judge", required=True, help="LLM-judge provider (e.g. claude, openai, gemini)."
+    )
+    calibrate_parser.add_argument("--judge-model", help="Model id for the judge provider.")
+    _add_judge_tuning_arguments(calibrate_parser)
+    calibrate_parser.add_argument(
+        "--threshold",
+        type=float,
+        help="Pass mark applied to the judge's score and to a human_score "
+        "(default: the judge's own pass threshold).",
+    )
+    calibrate_parser.add_argument(
+        "--criteria", help="Task criteria for rows that do not carry their own."
+    )
+    calibrate_parser.add_argument(
+        "--min-kappa",
+        type=float,
+        metavar="K",
+        help="Exit 3 when Cohen's kappa is below K, or cannot be computed.",
+    )
+    calibrate_parser.add_argument(
+        "--min-accuracy",
+        type=float,
+        metavar="A",
+        help="Exit 3 when the judge agrees with the labels on less than this share of rows.",
+    )
+    calibrate_parser.add_argument(
+        "--show",
+        type=int,
+        default=5,
+        metavar="N",
+        help="Disagreements to print (default 5; --output and --json carry all of them).",
+    )
+    calibrate_parser.add_argument("--output", metavar="PATH", help="Write the report as JSON.")
+    calibrate_parser.add_argument(
         "--json", action="store_true", help="Emit machine-readable JSON output"
     )
 
@@ -358,6 +564,7 @@ def main(args: list[str] | None = None) -> int:
         )
         sub.add_argument("--judge", help="LLM-judge provider (e.g. claude, openai, gemini).")
         sub.add_argument("--judge-model", help="Model id for the judge provider.")
+        _add_judge_tuning_arguments(sub)
         sub.add_argument("--primary", help="Name of the primary (headline) metric.")
         sub.add_argument(
             "--extract-output",
@@ -382,8 +589,20 @@ def main(args: list[str] | None = None) -> int:
                 choices=sorted(_OPTIMIZER_CHOICES),
                 help="Search strategy (default: 'default' pipeline).",
             )
-            sub.add_argument("--max-evals", type=int, default=60, help="Evaluation budget.")
-            sub.add_argument("--seed", type=int, default=0, help="RNG seed for reproducibility.")
+            sub.add_argument(
+                "--max-evals",
+                type=int,
+                default=60,
+                metavar="N",
+                help="Evaluation budget: candidate configurations tried (default: 60).",
+            )
+            sub.add_argument(
+                "--seed",
+                type=int,
+                default=0,
+                metavar="N",
+                help="RNG seed for reproducibility (default: 0).",
+            )
             sub.add_argument(
                 "--alpha",
                 type=float,
@@ -405,13 +624,42 @@ def main(args: list[str] | None = None) -> int:
             sub.add_argument("--val-data", help="Optional held-out dataset for validation.")
             sub.add_argument(
                 "--save-config",
+                metavar="FILE",
                 help="Write the winning configuration to this file (.json flat, .yaml/.yml "
-                "nested). Values that cannot round-trip (live tools, callables) are listed, "
-                "not written.",
+                "nested). Without it the result is only printed. Values that cannot "
+                "round-trip (live tools, callables) are listed, not written.",
             )
+            _add_optimize_result_arguments(sub)
             sub.add_argument("--verbose", action="store_true", help="Log each trial.")
 
-    parsed_args = parser.parse_args(args)
+    return parser
+
+
+def _subcommands(parser: argparse.ArgumentParser) -> dict[str, argparse.ArgumentParser]:
+    """``{command name: its parser}`` for a parser built by :func:`build_parser`."""
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return dict(action.choices)
+    return {}
+
+
+def main(args: list[str] | None = None) -> int:
+    """Main entry point for the CLI.
+
+    Args:
+        args: Optional command-line arguments (defaults to ``sys.argv``).
+
+    Returns:
+        Process exit code (0 on success, non-zero on error).
+    """
+    parser = build_parser()
+    parsed_args, unknown = parser.parse_known_args(args)
+    if unknown:
+        # argparse reports a leftover flag from the top-level parser, whose
+        # usage line lists only the commands. Report it from the command that
+        # was actually typed, so the usage shown is the one that helps.
+        owner = _subcommands(parser).get(parsed_args.command or "", parser)
+        owner.error(f"unrecognized arguments: {' '.join(unknown)}")
 
     if not parsed_args.command:
         parser.print_help()
@@ -435,28 +683,37 @@ def main(args: list[str] | None = None) -> int:
         return _cmd_optimize(parsed_args)
     if parsed_args.command == "train":
         return _cmd_train(parsed_args)
+    if parsed_args.command == "calibrate":
+        return _cmd_calibrate(parsed_args)
 
     return 0
 
 
 def _cmd_info() -> int:
     """Display information about ADAPT-Agent."""
+    prog = _prog_name()
     print(f"ADAPT-Agent v{__version__}")
-    print("Adversarial Defense & Policy Training for LLM Agents")
-    print()
-    print("A comprehensive library for LLM agent optimization and security.")
+    print(f"{_TAGLINE[0].upper()}{_TAGLINE[1:]}.")
     print()
     print("Features:")
-    print("  - Trust management and policy enforcement")
-    print("  - Security firewall and taint tracking")
-    print("  - Adversarial defense (prompt injection / jailbreak detection)")
-    print("  - Adapters: LangGraph, Microsoft Agent Framework, Google ADK,")
+    print("  - Evals against a golden dataset: text/number/JSON checks, tool-call")
+    print("    trajectories, multi-turn conversations and LLM-as-judge")
+    print("  - Optimization of prompts, few-shot examples, models, hyperparameters,")
+    print("    routing and tools, accepted only on a paired significance test")
+    print("  - CI gating: score thresholds, baselines, JUnit and JSON reports")
+    print("  - Works with LangGraph, Microsoft Agent Framework, Google ADK,")
     print("    Pydantic AI, CrewAI, OpenAI Agents SDK, Claude Agent SDK")
-    print("  - Performance optimization, evaluation and observability")
-    print("  - Golden-dataset evals: text/number checks and LLM-as-judge")
+    print("  - Guardrails: firewall, policy rules, tool-call governance,")
+    print("    heuristic prompt-injection detection, observability")
     print("  - A bundled agent skill so coding agents can drive all of the above")
     print()
-    print(f"Install the agent skill with: {_prog_name()} install skill")
+    print("Get started:")
+    print(f"  {prog} evaluate module:agent --data golden.jsonl --metric exact_match")
+    print(f"  {prog} optimize module:agent --data golden.jsonl --metric exact_match \\")
+    print("        --save-config tuned.yaml")
+    print()
+    print("(The name stands for Adversarial Defense & Policy Training for LLM Agents.)")
+    print(f"Install the agent skill with: {prog} install skill")
     print("For more information, visit: https://github.com/CodeHalwell/ADAPT-Agent")
     return 0
 
@@ -599,8 +856,160 @@ def _condition_names(condition: str) -> set[str]:
     return {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
 
 
+def _is_training_config(config_file: str) -> bool:
+    """Whether ``config_file`` looks like an ``adapt train`` config, not a guardrail one.
+
+    The two share nothing but being "a config": a guardrail config is JSON with
+    ``policy_rules`` / ``firewall`` / ``adversarial``; a training config is YAML
+    (or JSON) with a ``target`` and a ``dataset``. Telling them apart here means
+    ``validate train.yaml`` checks the file instead of failing on "Invalid
+    JSON", which said nothing about what was actually wrong.
+    """
+    lower = config_file.lower()
+    if lower.endswith((".yaml", ".yml")):
+        return True
+    try:
+        with open(config_file, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return False
+    guardrail_keys = {"policy_rules", "firewall", "adversarial"}
+    return (
+        isinstance(data, dict)
+        and bool({"target", "dataset"} & set(data))
+        and not guardrail_keys & set(data)
+    )
+
+
+def _check_training_config(config_file: str) -> tuple[Any, list[str]]:
+    """Parse and validate a training config without importing or running anything.
+
+    Returns ``(config, errors)``; ``config`` is ``None`` when it did not parse.
+    Beyond what the parser checks, a dataset file that does not exist is
+    reported here -- it is the commonest reason a run that "validated" then
+    fails at its first step.
+    """
+    import dataclasses
+    from pathlib import Path
+
+    from adapt_agent.optimization import config as training
+    from adapt_agent.optimization.config import load_training_config
+
+    try:
+        config = load_training_config(config_file)
+    except Exception as exc:  # noqa: BLE001 - every parse failure is a validation result
+        return None, [str(exc)]
+
+    errors: list[str] = []
+    config_dir = Path(config_file).resolve().parent
+    for label, raw in (
+        ("dataset.path", getattr(config.dataset, "path", None)),
+        ("dataset.val_path", getattr(config.dataset, "val_path", None)),
+    ):
+        if not raw:
+            continue
+        candidate = Path(str(raw))
+        if not candidate.exists() and not (config_dir / candidate).exists():
+            errors.append(f"{label}: no such file {str(raw)!r}")
+            continue
+        # Load it: a file that exists but does not parse, or has no rows, fails
+        # the run at its first step just the same.
+        try:
+            rows = training.build_dataset(dataclasses.replace(config.dataset, path=str(raw)))
+        except Exception as exc:  # noqa: BLE001 - reported, not raised
+            errors.append(f"{label}: {exc}")
+            continue
+        if not rows:
+            errors.append(f"{label}: {str(raw)!r} has no rows")
+            continue
+        # Cross-validation needs two rows a fold; the run would stop on this
+        # at its first step (a separate validation set takes precedence).
+        folds = (config.optimizer.cv_folds or 5) if config.optimizer.verify == "cv" else 0
+        if label == "dataset.path" and folds and not config.dataset.val_path:
+            if len(rows) < 2 * folds:
+                errors.append(
+                    f"optimizer.verify: cv with cv_folds={folds} needs at least "
+                    f"{2 * folds} rows; {str(raw)!r} has {len(rows)}"
+                )
+    # The metrics and the primary metric are resolved when the harness is
+    # built. A stand-in takes the judge's place: building the real one needs
+    # its SDK and usually a key, which a validation step should not.
+    try:
+        training.build_harness(config, _JudgeStandIn() if config.judge is not None else None)
+    except Exception as exc:  # noqa: BLE001 - reported, not raised
+        errors.append(str(exc))
+    return config, errors
+
+
+class _JudgeStandIn:
+    """Supplies the judge's metric by name so a harness can be built without a model."""
+
+    def as_metric(self, name: str = "judge", **_: Any) -> Any:
+        from adapt_agent.optimization.metrics import Metric
+
+        return Metric(name, lambda output, expected: 0.0)
+
+
+def _training_config_summary(config: Any) -> dict[str, Any]:
+    """The parts of a training config worth reading back before spending money on it."""
+    optimizer = config.optimizer
+    judge = config.judge
+    return {
+        "entrypoint": getattr(config.target, "entrypoint", None),
+        "components": sorted(getattr(config.target, "components", None) or {}),
+        "dataset": getattr(config.dataset, "path", None),
+        "val_dataset": getattr(config.dataset, "val_path", None),
+        "metrics": [m if isinstance(m, str) else dict(m) for m in config.metrics],
+        "primary_metric": config.primary_metric,
+        "judge": (
+            {"provider": getattr(judge, "provider", None), "model": getattr(judge, "model", None)}
+            if judge is not None
+            else None
+        ),
+        "optimizer": getattr(optimizer, "type", None),
+        "max_evals": getattr(optimizer, "max_evals", None),
+        "parameters": [getattr(p, "name", None) for p in config.parameters],
+    }
+
+
+def _report_training_check(config_file: str, as_json: bool) -> int:
+    """Shared body of ``train --check`` and ``validate <training config>``."""
+    config, errors = _check_training_config(config_file)
+    summary = _training_config_summary(config) if config is not None else None
+    if as_json:
+        payload: dict[str, Any] = {"valid": not errors, "kind": "training", "errors": errors}
+        if summary is not None:
+            payload["summary"] = summary
+        print(json.dumps(payload, indent=2, default=str))
+        return 1 if errors else 0
+    if errors:
+        print(f"Training config is INVALID ({len(errors)} error(s)):")
+        for error in errors:
+            print(f"  - {error}")
+        return 1
+    assert summary is not None
+    print("Training config is valid. Nothing was imported or run.")
+    print(f"  entrypoint : {summary['entrypoint']}")
+    if summary["components"]:
+        print(f"  components : {', '.join(summary['components'])}")
+    print(f"  dataset    : {summary['dataset']}")
+    if summary["val_dataset"]:
+        print(f"  validation : {summary['val_dataset']}")
+    metric_names = [m if isinstance(m, str) else str(m.get("name")) for m in summary["metrics"]]
+    print(f"  metrics    : {', '.join(metric_names)}")
+    if summary["judge"]:
+        model = summary["judge"]["model"] or "provider default"
+        print(f"  judge      : {summary['judge']['provider']} ({model})")
+    print(f"  optimizer  : {summary['optimizer']} (max_evals={summary['max_evals']})")
+    if summary["parameters"]:
+        print(f"  parameters : {', '.join(str(n) for n in summary['parameters'])}")
+    return 0
+
+
 def _cmd_validate(config_file: str, as_json: bool = False) -> int:
-    """Validate agent configuration."""
+    """Validate a guardrail config, or a training config when that is what the file is."""
+    if os.path.exists(config_file) and _is_training_config(config_file):
+        return _report_training_check(config_file, as_json)
     try:
         config = load_config(config_file)
     except (OSError, ValueError) as exc:
@@ -905,13 +1314,68 @@ def _output_extractor(args: Any) -> Any:
     return extract_output_text
 
 
-def _build_judge(provider: str | None, model: str | None) -> Any:
+def _add_judge_tuning_arguments(sub: Any) -> None:
+    """The judge options shared by ``evaluate``, ``optimize`` and ``calibrate``."""
+    sub.add_argument(
+        "--judge-samples",
+        type=int,
+        metavar="N",
+        help="Grade each output N times and use the mean (default 1). N judge calls per row.",
+    )
+    sub.add_argument(
+        "--judge-rpm",
+        type=float,
+        metavar="N",
+        help="Keep the judge under N requests a minute by waiting before each call.",
+    )
+    sub.add_argument(
+        "--judge-tpm",
+        type=float,
+        metavar="N",
+        help="Keep the judge under N tokens (input + output) a minute.",
+    )
+
+
+def _judge_options(args: Any) -> dict[str, Any]:
+    """The judge tuning flags as ``get_judge`` keyword arguments.
+
+    Raises:
+        ValueError: A flag is out of range, or is given without ``--judge``:
+            a rate limit that silently applied to nothing would be worse than
+            an error.
+    """
+    samples = getattr(args, "judge_samples", None)
+    rpm = getattr(args, "judge_rpm", None)
+    tpm = getattr(args, "judge_tpm", None)
+    options: dict[str, Any] = {}
+    if samples is not None:
+        if samples < 1:
+            raise ValueError("--judge-samples must be at least 1")
+        options["samples"] = samples
+    for flag, key, value in (
+        ("--judge-rpm", "requests_per_minute", rpm),
+        ("--judge-tpm", "tokens_per_minute", tpm),
+    ):
+        if value is None:
+            continue
+        if not value > 0:
+            raise ValueError(f"{flag} must be greater than 0")
+        options[key] = value
+    if options and not getattr(args, "judge", None):
+        raise ValueError(
+            "--judge-samples, --judge-rpm and --judge-tpm configure the judge: "
+            "add --judge PROVIDER"
+        )
+    return options
+
+
+def _build_judge(provider: str | None, model: str | None, **options: Any) -> Any:
     """Construct an LLM judge for a provider name, or ``None`` when unset."""
     if not provider:
         return None
     from adapt_agent.optimization.judges import get_judge
 
-    return get_judge(provider, model=model)
+    return get_judge(provider, model=model, **options)
 
 
 def _build_metrics(names: list[str], judge: Any, primary: str | None) -> tuple[list[Any], str]:
@@ -956,6 +1420,18 @@ def _build_target(args: Any) -> Any:
         # that drives the whole system; the components supply the tunable knobs.
         runner = resolve_runner(explicit_runner if explicit_runner is not None else target_obj)
         return OptimizableAgent.from_components(components, runner=runner, name=args.target)
+    if isinstance(target_obj, OptimizableAgent):
+        # Already built: its runner and search space are fixed, so a --runner
+        # here would be dropped. Say so rather than tune something else.
+        if explicit_runner is not None:
+            raise ValueError(
+                f"--runner cannot be combined with {args.target!r}: it is already an "
+                "OptimizableAgent, which carries its own runner. Drop --runner, or build "
+                "the OptimizableAgent with the runner you want."
+            )
+        return target_obj
+    if explicit_runner is None:
+        return wrap(target_obj, name=args.target)
     return wrap(target_obj, runner=explicit_runner, name=args.target)
 
 
@@ -970,6 +1446,7 @@ def _build_optimizer(
     alpha: float | None = None,
     repeats: int | None = None,
     holdout_fraction: float | None = None,
+    limits: dict[str, Any] | None = None,
 ) -> Any:
     """Instantiate the requested optimizer strategy."""
     acceptance: dict[str, Any] = {
@@ -981,6 +1458,7 @@ def _build_optimizer(
         )
         if value is not None
     }
+    acceptance.update(limits or {})
     from adapt_agent.optimization import (
         BootstrapFewShotOptimizer,
         CoordinateAscentOptimizer,
@@ -1006,14 +1484,137 @@ def _build_optimizer(
     )
 
 
+def _cmd_calibrate(args: Any) -> int:
+    """Grade human-labelled rows with a judge and report the agreement."""
+    try:
+        for flag, value in (("--min-kappa", args.min_kappa), ("--threshold", args.threshold)):
+            low = -1.0 if flag == "--min-kappa" else 0.0
+            if value is not None and not low <= value <= 1.0:
+                raise ValueError(f"{flag} must be between {low:g} and 1, got {value!r}")
+        if args.min_accuracy is not None and not 0.0 <= args.min_accuracy <= 1.0:
+            raise ValueError(f"--min-accuracy must be between 0 and 1, got {args.min_accuracy!r}")
+        if args.show < 0:
+            raise ValueError("--show must be 0 or more")
+        options = _judge_options(args)
+        if args.output:
+            _check_writable_path(args.output, "--output", (".json",))
+        from adapt_agent.optimization.calibration import calibrate_judge, load_labelled_rows
+
+        # Read the labels before building the judge: a bad file should not
+        # need a provider SDK or a key to be reported.
+        rows = load_labelled_rows(args.labels_file)
+        if not rows:
+            raise ValueError(f"{args.labels_file!r} has no rows; nothing to calibrate")
+        judge = _build_judge(args.judge, args.judge_model, **options)
+        report = calibrate_judge(judge, rows, threshold=args.threshold, criteria=args.criteria)
+    except Exception as exc:
+        return _fail(exc, args.json)
+
+    failures: list[tuple[int, str]] = []
+    if report.n == 0:
+        failures.append(
+            (
+                EXIT_ERRORS,
+                f"the judge could not grade any of the {report.n_errors} row(s): "
+                "nothing was measured",
+            )
+        )
+    else:
+        if args.min_kappa is not None:
+            if report.cohen_kappa is None:
+                failures.append(
+                    (
+                        EXIT_THRESHOLD,
+                        "Cohen's kappa cannot be computed: the judge and the labels each gave "
+                        "one answer to every row. Label both passes and fails (--min-kappa)",
+                    )
+                )
+            elif report.cohen_kappa < args.min_kappa:
+                failures.append(
+                    (
+                        EXIT_THRESHOLD,
+                        f"Cohen's kappa = {report.cohen_kappa:.3f} < {args.min_kappa:.3f} "
+                        "(--min-kappa)",
+                    )
+                )
+        if args.min_accuracy is not None and (report.accuracy or 0.0) < args.min_accuracy:
+            failures.append(
+                (
+                    EXIT_THRESHOLD,
+                    f"accuracy = {report.accuracy or 0.0:.3f} < {args.min_accuracy:.3f} "
+                    "(--min-accuracy)",
+                )
+            )
+    exit_code = failures[0][0] if failures else EXIT_OK
+    payload = report.to_dict()
+    payload["gates"] = {
+        "passed": not failures,
+        "exit_code": exit_code,
+        "failures": [message for _, message in failures],
+    }
+    if args.output:
+        try:
+            with open(args.output, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=2, default=str)
+        except OSError as exc:
+            return _fail(exc, args.json)
+    if args.json:
+        print(json.dumps(payload, indent=2, default=str))
+        return exit_code
+
+    print(report)
+    shown = report.disagreements[: args.show]
+    if shown:
+        print(f"  disagreements ({len(shown)} of {len(report.disagreements)}):")
+        for row in shown:
+            text = " ".join(str(row.get("output", "")).split())
+            if len(text) > 80:
+                text = text[:77] + "..."
+            print(
+                f"    row {row['index']}: human {row['human']}, judge {row['judge']} "
+                f"({row['judge_score']:.2f}): {text}"
+            )
+    if args.output:
+        print(f"  report written to: {args.output}")
+    for code, message in failures:
+        print(f"  GATE FAILED (exit {code}): {message}")
+    return exit_code
+
+
+def _error_advice(exc: BaseException) -> tuple[int, str]:
+    """The exit code and next step for an error that has a known remedy."""
+    names = {cls.__name__ for cls in type(exc).__mro__}
+    if "CheckpointMismatchError" in names:
+        return (
+            EXIT_COULD_NOT_RUN,
+            "The --checkpoint file was written by a different run (other rows, metrics, "
+            "parameters or --checkpoint-tag). Nothing was evaluated. Delete the file or "
+            "pass another path.",
+        )
+    if "HungAgentError" in names:
+        return (
+            EXIT_ERRORS,
+            "The agent kept overrunning --timeout and the abandoned calls are still running, "
+            "so the run was stopped. Find what the agent is waiting on (a model call "
+            "without a timeout is the usual cause) or raise --timeout.",
+        )
+    return EXIT_COULD_NOT_RUN, ""
+
+
 def _fail(exc: Exception, as_json: bool) -> int:
-    """Print an error (text or JSON) and return exit code 1."""
+    """Print an error (text or JSON) and return its exit code (1 unless it has its own)."""
     message = f"{type(exc).__name__}: {exc}"
+    code, advice = _error_advice(exc)
     if as_json:
-        print(json.dumps({"status": "error", "error": message}, indent=2))
+        payload = {"status": "error", "error": message}
+        if advice:
+            payload["advice"] = advice
+        print(json.dumps(payload, indent=2))
     else:
         print(f"ERROR: {message}")
-    return 1
+        if advice:
+            print(f"  {advice}")
+    return code
 
 
 def _parse_fail_under(specs: list[str], metric_names: list[str]) -> dict[str, float]:
@@ -1069,6 +1670,17 @@ def _evaluate_gates(
     total = report.n_evaluated
     if total and report.n_agent_errors == total:
         failed.append((EXIT_ERRORS, f"every row errored ({total}/{total}); nothing was measured"))
+    elif total and (dead := _metrics_failed_on_every_row(report)):
+        # A metric that raised on every row measured nothing: its 0.0 is the
+        # harness's error default, not a score. The usual cause is a judge that
+        # cannot run at all (no SDK, no key), which must not read as a pass.
+        failed.append(
+            (
+                EXIT_ERRORS,
+                f"metric(s) {dead} failed on every row ({total}/{total}); nothing was "
+                "measured -- see the '! row' lines for the cause",
+            )
+        )
     elif args.fail_on_error and (report.n_agent_errors or report.n_metric_errors):
         failed.append(
             (
@@ -1091,7 +1703,11 @@ def _evaluate_gates(
         value = report.aggregate.get(metric, 0.0)
         if value < cutoff:
             failed.append((EXIT_THRESHOLD, f"{metric} = {value:.4f} < {cutoff:.4f} (--fail-under)"))
-    if comparison is not None and args.fail_on_regression and comparison.has_regression:
+    if (
+        comparison is not None
+        and args.fail_on_regression
+        and (comparison.regressed_metrics or comparison.regressed_rows)
+    ):
         failed.append(
             (
                 EXIT_REGRESSION,
@@ -1099,8 +1715,37 @@ def _evaluate_gates(
                 f"{len(comparison.regressed_rows)} row score(s) dropped (--fail-on-regression)",
             )
         )
+    if (
+        comparison is not None
+        and getattr(args, "fail_on_missing", False)
+        and (comparison.missing_rows or getattr(comparison, "missing_metrics", None))
+    ):
+        absent = []
+        if comparison.missing_rows:
+            absent.append(f"{len(comparison.missing_rows)} baseline row(s)")
+        missing_metrics = list(getattr(comparison, "missing_metrics", None) or [])
+        if missing_metrics:
+            absent.append(f"baseline metric(s) {missing_metrics}")
+        failed.append(
+            (
+                EXIT_REGRESSION,
+                f"{' and '.join(absent)} are missing from this run (--fail-on-missing)",
+            )
+        )
     order = [EXIT_ERRORS, EXIT_INCOMPLETE, EXIT_THRESHOLD, EXIT_REGRESSION]
     return sorted(failed, key=lambda item: order.index(item[0]))
+
+
+def _metrics_failed_on_every_row(report: Any) -> list[str]:
+    """Metrics that raised on every evaluated row (so their aggregate is not a score)."""
+    rows = [r for r in report.results if not getattr(r, "transient", False)]
+    if not rows:
+        return []
+    counts: dict[str, int] = {}
+    for row in rows:
+        for name in getattr(row, "metric_errors", None) or {}:
+            counts[name] = counts.get(name, 0) + 1
+    return sorted(name for name, count in counts.items() if count == len(rows))
 
 
 def _cmd_evaluate(args: Any) -> int:
@@ -1110,13 +1755,17 @@ def _cmd_evaluate(args: Any) -> int:
     try:
         if args.fail_on_regression and not args.baseline:
             raise ValueError("--fail-on-regression needs --baseline RESULTS.json")
+        if args.fail_on_missing and not args.baseline:
+            raise ValueError("--fail-on-missing needs --baseline RESULTS.json")
+        if args.row_regression_tolerance is not None and not args.baseline:
+            raise ValueError("--row-regression-tolerance needs --baseline RESULTS.json")
         if args.concurrency < 1:
             raise ValueError("--concurrency must be at least 1")
         target = _build_target(args)
         dataset = _load_dataset(args.data)
         if not dataset:
             raise ValueError(f"dataset {args.data!r} has no rows; nothing to evaluate")
-        judge = _build_judge(args.judge, args.judge_model)
+        judge = _build_judge(args.judge, args.judge_model, **_judge_options(args))
         metrics, primary = _build_metrics(args.metric, judge, args.primary)
         thresholds = _parse_fail_under(args.fail_under, [m.name for m in metrics])
         baseline = reporting.load_results(args.baseline) if args.baseline else None
@@ -1125,7 +1774,13 @@ def _cmd_evaluate(args: Any) -> int:
         )
         report = harness.evaluate(target, dataset, concurrency=args.concurrency)
         comparison = (
-            reporting.compare_runs(report, baseline, tolerance=args.regression_tolerance)
+            reporting.compare_runs(
+                report,
+                baseline,
+                tolerance=args.regression_tolerance,
+                row_tolerance=args.row_regression_tolerance,
+                fail_on_missing=args.fail_on_missing,
+            )
             if baseline is not None
             else None
         )
@@ -1159,7 +1814,7 @@ def _cmd_evaluate(args: Any) -> int:
     print(f"Evaluated '{args.target}' over {report.n_evaluated} example(s):")
     print(
         f"  rows: {done['rows_total']} total, {done['rows_scored']} scored "
-        f"({done['rows_errored']} errored, scored 0), "
+        f"(of which {done['rows_errored']} errored and count as 0), "
         f"{done['rows_dropped_transient']} dropped as transient, "
         f"{done['rows_metric_errors']} with a metric error"
     )
@@ -1169,6 +1824,11 @@ def _cmd_evaluate(args: Any) -> int:
     )
     for metric_name, value in sorted(report.aggregate.items()):
         print(f"    - {metric_name}: {value:.4f}  {_score_note(report, metric_name)}")
+    for metric_name, count in sorted((getattr(report, "n_not_applicable", None) or {}).items()):
+        print(
+            f"    {metric_name} did not apply to {count} row(s); they are outside its "
+            "average, not zeros in it"
+        )
     print(
         f"  errors: {report.n_errors}   avg latency: {report.avg_latency:.4f}s   "
         f"p50: {report.latency_p50:.4f}s   p95: {report.latency_p95:.4f}s"
@@ -1196,6 +1856,9 @@ def _cmd_evaluate(args: Any) -> int:
             f"{len(comparison.improved_rows)}, new: {len(comparison.new_rows)}, missing: "
             f"{len(comparison.missing_rows)}"
         )
+        missing_metrics = list(getattr(comparison, "missing_metrics", None) or [])
+        if missing_metrics:
+            print(f"    metrics the baseline scored and this run did not: {missing_metrics}")
         for warning in comparison.warnings:
             print(f"    note: {warning}")
     if args.output:
@@ -1205,7 +1868,13 @@ def _cmd_evaluate(args: Any) -> int:
     if failed:
         for code, message in failed:
             print(f"  GATE FAILED (exit {code}): {message}")
-    elif thresholds or args.fail_on_error or args.fail_on_incomplete or args.fail_on_regression:
+    elif (
+        thresholds
+        or args.fail_on_error
+        or args.fail_on_incomplete
+        or args.fail_on_regression
+        or args.fail_on_missing
+    ):
         print("  gates: all passed")
     return exit_code
 
@@ -1242,12 +1911,35 @@ def _save_tuned_config(result: Any, path: str) -> list[str]:
         else:
             flat[name] = value
     document: dict[str, Any] = dict(flat)
-    document["_provenance"] = {
+    provenance: dict[str, Any] = {
         "baseline_score": result.baseline_score,
         "best_score": result.best_score,
         "n_evals": result.n_evals,
-        "unexportable": skipped,
     }
+    # Whether the gain was confirmed belongs next to the gain: a reviewer
+    # reading this file should not have to find the console output to learn
+    # that "best 0.9" was three rows and not significant.
+    for key in (
+        "improved",
+        "significant",
+        "p_value",
+        "delta",
+        "ci_low",
+        "ci_high",
+        "n_rows",
+        "alpha",
+        "significance_basis",
+        "validation_score",
+        "validation_baseline_score",
+    ):
+        value = getattr(result, key, None)
+        if value is not None and _round_trips(value):
+            provenance[key] = value
+    provenance["adapt_agent_version"] = __version__
+    provenance["unexportable"] = skipped
+    document["_provenance"] = provenance
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(document, handle, indent=2)
         handle.write("\n")
@@ -1284,21 +1976,355 @@ def _describe_value(value: Any) -> str:
     return f"<{type(value).__name__}>"
 
 
+def _check_writable_path(path: str, flag: str, extensions: tuple[str, ...] | None = None) -> None:
+    """Fail *before* a run if its result could not be written afterwards.
+
+    An optimization can take hours and cost real money; discovering only at the
+    end that ``--save-config`` named a directory that does not exist, or an
+    extension nothing can read back, throws that away. The parent directory is
+    created here so the check and the later write agree.
+
+    Raises:
+        ValueError: On an unsupported extension, a path that is a directory, or
+            a parent directory that cannot be created or written to.
+    """
+    if extensions is not None and not path.lower().endswith(extensions):
+        raise ValueError(
+            f"{flag} {path!r}: unsupported extension (use one of {', '.join(extensions)})"
+        )
+    if os.path.isdir(path):
+        raise ValueError(f"{flag} {path!r} is a directory, not a file")
+    if os.path.exists(path) and not os.access(path, os.W_OK):
+        # The directory being writable is not enough: an existing read-only
+        # file there fails at the very end, when the result is written.
+        raise ValueError(f"{flag} {path!r} exists and is not writable")
+    parent = os.path.dirname(os.path.abspath(path))
+    try:
+        os.makedirs(parent, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(f"{flag} {path!r}: cannot create directory {parent!r}: {exc}") from exc
+    if not os.access(parent, os.W_OK):
+        raise ValueError(f"{flag} {path!r}: directory {parent!r} is not writable")
+
+
+_LIMIT_FLAGS = (
+    ("max_agent_calls", "--max-agent-calls"),
+    ("max_seconds", "--max-seconds"),
+    ("max_tokens", "--max-tokens"),
+    ("max_cost", "--max-cost"),
+    ("timeout", "--timeout"),
+)
+
+
+def _run_limits(args: Any) -> tuple[dict[str, Any], float | None]:
+    """The optimizer's run-limit keywords and the harness's per-call timeout.
+
+    Checked here so a bad value is a usage error before anything is imported
+    or called, with the flag's own name in the message.
+    """
+    for attr, flag in _LIMIT_FLAGS:
+        value = getattr(args, attr, None)
+        if value is not None and not value > 0:
+            raise ValueError(f"{flag} must be greater than 0, got {value}")
+    limits: dict[str, Any] = {
+        key: getattr(args, key)
+        for key in ("max_agent_calls", "max_seconds", "max_tokens", "max_cost")
+        if getattr(args, key, None) is not None
+    }
+    checkpoint = getattr(args, "checkpoint", None)
+    if checkpoint:
+        limits["checkpoint_path"] = checkpoint
+    tag = getattr(args, "checkpoint_tag", None)
+    if tag is not None:
+        if not tag.strip():
+            raise ValueError("--checkpoint-tag must not be empty")
+        limits["checkpoint_tag"] = tag
+    verify = getattr(args, "verify", None)
+    if verify:
+        limits["verify"] = verify
+    folds = getattr(args, "cv_folds", None)
+    if folds is not None:
+        if folds < 2:
+            raise ValueError(f"--cv-folds must be at least 2, got {folds}")
+        limits["cv_folds"] = folds
+    constraints = _parse_constraint_flags(getattr(args, "constraint", None) or [])
+    if constraints:
+        limits["constraints"] = constraints
+    return limits, getattr(args, "timeout", None)
+
+
+def _parse_constraint_flags(specs: list[str]) -> dict[str, Any]:
+    """``--constraint MEASURE<=LIMIT[:absolute]`` values as the optimizer's mapping."""
+    from adapt_agent.optimization.config import parse_constraint_specs
+
+    raw: dict[str, Any] = {}
+    for spec in specs:
+        for op in ("<=", ">="):
+            name, found, rest = spec.partition(op)
+            if found:
+                break
+        else:
+            raise ValueError(
+                f"--constraint {spec!r} must be MEASURE<=LIMIT or MEASURE>=LIMIT "
+                "(quote it: the shell reads < and > as redirections)"
+            )
+        name = name.strip()
+        limit, _, mode = rest.partition(":")
+        if not name:
+            raise ValueError(f"--constraint {spec!r} names no measure")
+        if name in raw:
+            raise ValueError(f"--constraint names {name!r} twice")
+        raw[name] = f"{op} {limit.strip()} {mode.strip()}".strip()
+    try:
+        return parse_constraint_specs(raw) or {}
+    except Exception as exc:
+        raise ValueError(str(exc).replace("optimizer.constraints.", "--constraint ")) from None
+
+
+def _baseline_unmeasured(result: Any) -> str:
+    """Why the baseline measured nothing, or ``""`` when it measured something.
+
+    A baseline in which every call to the agent failed scores 0.0 like any
+    other, and a search over an agent that cannot run would report "no
+    improvement" and exit 0. ``evaluate`` refuses that; so do ``optimize`` and
+    ``train``, from what the result records about its baseline.
+    """
+    if result is None or not getattr(result, "baseline_failed", False):
+        return ""
+    total = getattr(result, "baseline_rows", 0)
+    errors = getattr(result, "baseline_errors", 0)
+    cause = getattr(result, "baseline_first_error", "")
+    detail = f" First error: {cause}" if cause else ""
+    if errors >= total:
+        return (
+            f"every call to the agent failed on the baseline ({total}/{total} rows), so "
+            f"nothing was measured and there is nothing to optimise.{detail}"
+        )
+    if not errors:
+        return (
+            f"every baseline row was dropped as a transient failure ({total}/{total}); "
+            f"no score exists to optimise against.{detail}"
+        )
+    return (
+        f"no baseline row could be scored ({errors} failed, {total - errors} dropped as "
+        f"transient, of {total}); no score exists to optimise against.{detail}"
+    )
+
+
+#: Exit status for a run stopped by Ctrl-C (the shell convention, 128 + SIGINT).
+EXIT_INTERRUPTED = 130
+
+
+def _report_interrupted(args: Any, exc: BaseException) -> int:
+    """A run that stopped part-way: say what it found and what state the agent is in."""
+    interrupted = isinstance(exc, KeyboardInterrupt)
+    advised_code, advice = _error_advice(exc)
+    code = EXIT_INTERRUPTED if interrupted else advised_code
+    partial = getattr(exc, "partial_result", None)
+    unmeasured = "" if interrupted else _baseline_unmeasured(partial)
+    if unmeasured:
+        # The run stopped because its baseline measured nothing: the same
+        # outcome, and the same exit code, as a baseline that scored all zeros.
+        return _finish_optimization(args, partial, "", unmeasured=unmeasured)
+    message = "interrupted (Ctrl-C)" if interrupted else f"{type(exc).__name__}: {exc}"
+    if partial is None:
+        if interrupted:
+            if args.json:
+                print(json.dumps({"status": "interrupted", "error": message}, indent=2))
+            else:
+                print("Interrupted before the search started. Nothing was changed.")
+            return code
+        return _fail(exc, args.json)  # type: ignore[arg-type]
+
+    payload = partial.to_dict()
+    payload["status"] = "interrupted" if interrupted else "error"
+    payload["error"] = message
+    if advice:
+        payload["advice"] = advice
+    restore_failed = bool(getattr(partial, "restore_failed", False))
+    payload["agent_restored"] = not restore_failed
+    output = getattr(args, "output", None)
+    if output:
+        try:
+            with open(output, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=2, default=str)
+                handle.write("\n")
+        except OSError:
+            output = None
+    if args.json:
+        print(json.dumps(payload, indent=2, default=str))
+        return code
+
+    found = getattr(partial, "rejected_config", None) or {}
+    print(f"{'Interrupted' if interrupted else 'Stopped by an error'}: {message}")
+    if advice:
+        print(f"  {advice}")
+    if restore_failed:
+        print(_RESTORE_FAILED)
+    else:
+        print("  The agent was restored to the configuration it started with.")
+    print(f"  trials completed : {len(getattr(partial, 'history', None) or [])}")
+    print(f"  baseline         : {partial.baseline_score:.4f}")
+    for line in _spend_lines(partial):
+        print(line)
+    if found:
+        print(f"  best found so far: {partial.best_score:.4f} (not verified, not applied)")
+        for key, value in found.items():
+            preview = repr(value)
+            print(f"    - {key} = {preview if len(preview) <= 80 else preview[:77] + '...'}")
+    else:
+        print("  nothing better than the baseline had been found.")
+    if getattr(args, "save_config", None):
+        print("  --save-config was not written: an unfinished search has no verdict.")
+    if output:
+        print(f"  partial result written to: {output}")
+    checkpoint = getattr(args, "checkpoint", None)
+    if checkpoint:
+        print(f"  Re-run the same command to resume from {checkpoint}.")
+    else:
+        print("  Pass --checkpoint PATH to make a run resumable.")
+    return code
+
+
+def _check_result_paths(args: Any) -> None:
+    """Validate every path an ``optimize`` / ``train`` run will write at the end."""
+    save_path = getattr(args, "save_config", None)
+    if save_path:
+        _check_writable_path(save_path, "--save-config", _TUNED_CONFIG_EXTENSIONS)
+    output = getattr(args, "output", None)
+    if output:
+        _check_writable_path(output, "--output")
+    checkpoint = getattr(args, "checkpoint", None)
+    if checkpoint:
+        _check_writable_path(checkpoint, "--checkpoint")
+
+
+def _finish_optimization(args: Any, result: Any, title: str, unmeasured: str = "") -> int:
+    """Save, export, print and gate an optimization result (``optimize`` and ``train``)."""
+    if unmeasured:
+        # Nothing was measured, so there is no result to save, print or gate.
+        payload = result.to_dict()
+        payload["status"] = "error"
+        payload["error"] = unmeasured
+        payload["gates"] = {"passed": False, "exit_code": EXIT_ERRORS, "failures": [unmeasured]}
+        output = getattr(args, "output", None)
+        if output:
+            try:
+                with open(output, "w", encoding="utf-8") as handle:
+                    json.dump(payload, handle, indent=2, default=str)
+                    handle.write("\n")
+            except OSError as exc:
+                return _fail(exc, args.json)
+        if args.json:
+            print(json.dumps(payload, indent=2, default=str))
+        else:
+            print(f"ERROR: {unmeasured}")
+            if getattr(args, "save_config", None):
+                print("  --save-config was not written.")
+        return EXIT_ERRORS
+    save_path = getattr(args, "save_config", None)
+    output = getattr(args, "output", None)
+    # `improved` is the library's verdict: a significant gain that the final
+    # check did not reject. `best_score > baseline_score` is not it, and neither
+    # is `significant` alone (a held-out check can still reject the winner).
+    # `verified` is stricter: the gain was confirmed on rows the search never saw.
+    gate_failures: list[str] = []
+    if getattr(args, "fail_if_not_improved", False) and not getattr(result, "improved", False):
+        gate_failures.append("no confirmed improvement (--fail-if-not-improved)")
+    if getattr(args, "fail_if_not_verified", False) and not getattr(result, "verified", False):
+        gate_failures.append("the gain was not confirmed on held-out rows (--fail-if-not-verified)")
+    gate_failed = bool(gate_failures)
+    exit_code = EXIT_NOT_IMPROVED if gate_failed else EXIT_OK
+    skipped: list[str] = []
+    try:
+        if save_path:
+            skipped = _save_tuned_config(result, save_path)
+        payload = result.to_dict()
+        payload["recommendations"] = list(getattr(result, "recommendations", None) or [])
+        if save_path:
+            payload["saved_config"] = {"path": save_path, "not_saved": skipped}
+        payload["gates"] = {
+            "passed": not gate_failed,
+            "exit_code": exit_code,
+            "failures": gate_failures,
+        }
+        if output:
+            with open(output, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=2, default=str)
+                handle.write("\n")
+    except OSError as exc:
+        return _fail(exc, args.json)
+
+    if args.json:
+        print(json.dumps(payload, indent=2, default=str))
+        return exit_code
+
+    print(title)
+    print(f"  baseline   : {result.baseline_score:.4f}")
+    print(f"  best       : {result.best_score:.4f}  (improvement {result.improvement:+.4f})")
+    if result.validation_score is not None:
+        print(f"  validation : {result.validation_score:.4f}")
+    print(f"  significant: {_significance_line(result)}")
+    for line in _evidence_lines(result):
+        print(line)
+    print(f"  evaluations: {result.n_evals}")
+    for line in _spend_lines(result):
+        print(line)
+    if result.best_config:
+        print("  best config:")
+        for key, value in result.best_config.items():
+            preview = repr(value)
+            if len(preview) > 80:
+                preview = preview[:77] + "..."
+            print(f"    - {key} = {preview}")
+    else:
+        print("  no improving configuration found (agent left unchanged).")
+    recommendations = list(getattr(result, "recommendations", None) or [])
+    if recommendations:
+        print("  recommendations (advisory):")
+        for tip in recommendations:
+            print(f"    - {tip}")
+    if save_path:
+        print(f"  saved best config to: {save_path}")
+        _print_skipped(skipped)
+    elif result.best_config:
+        # "Applied in place" means nothing once this process exits.
+        print(
+            "  NOT SAVED: this configuration exists only in this run. Re-run with "
+            "--save-config tuned.yaml (or .json) to keep it, then load it with "
+            "adapt_agent.optimization.load_tuned_config."
+        )
+    if output:
+        print(f"  full result written to: {output}")
+    for failure in gate_failures:
+        print(f"  GATE FAILED (exit {EXIT_NOT_IMPROVED}): {failure}")
+    return exit_code
+
+
 def _cmd_optimize(args: Any) -> int:
     """Optimize an agent against a golden dataset."""
     from adapt_agent.optimization import EvaluationHarness
 
     try:
+        # Values first, paths second: checking a path creates its directory,
+        # and a run refused for `--max-evals 0` should leave nothing behind.
+        if args.concurrency < 1:
+            raise ValueError("--concurrency must be at least 1")
+        if args.max_evals < 1:
+            raise ValueError("--max-evals must be at least 1")
+        limits, timeout = _run_limits(args)
+        _check_result_paths(args)
         target = _build_target(args)
         dataset = _load_dataset(args.data)
         val_dataset = _load_dataset(args.val_data) if args.val_data else None
-        judge = _build_judge(args.judge, args.judge_model)
+        judge = _build_judge(args.judge, args.judge_model, **_judge_options(args))
         metrics, primary = _build_metrics(args.metric, judge, args.primary)
         harness = EvaluationHarness(
             metrics,
             primary_metric=primary,
             output_extractor=_output_extractor(args),
             concurrency=max(1, args.concurrency),
+            timeout=timeout,
         )
         optimizer = _build_optimizer(
             args.optimizer,
@@ -1310,44 +2336,21 @@ def _cmd_optimize(args: Any) -> int:
             alpha=args.alpha,
             repeats=args.repeats,
             holdout_fraction=args.holdout_fraction,
+            limits=limits,
         )
-        result = optimizer.optimize(target, dataset, val_dataset=val_dataset)
     except Exception as exc:
         return _fail(exc, args.json)
+    try:
+        result = optimizer.optimize(target, dataset, val_dataset=val_dataset)
+    except (KeyboardInterrupt, Exception) as exc:
+        return _report_interrupted(args, exc)
 
-    skipped: list[str] = []
-    if args.save_config:
-        try:
-            skipped = _save_tuned_config(result, args.save_config)
-        except OSError as exc:
-            return _fail(exc, args.json)
-
-    if args.json:
-        payload = result.to_dict()
-        if args.save_config:
-            payload["saved_config"] = {"path": args.save_config, "not_saved": skipped}
-        print(json.dumps(payload, indent=2, default=str))
-    else:
-        print(f"Optimized '{args.target}' with strategy '{args.optimizer}':")
-        print(f"  baseline   : {result.baseline_score:.4f}")
-        print(f"  best       : {result.best_score:.4f}  (improvement {result.improvement:+.4f})")
-        if result.validation_score is not None:
-            print(f"  validation : {result.validation_score:.4f}")
-        print(f"  significant: {_significance_line(result)}")
-        print(f"  evaluations: {result.n_evals}")
-        if result.best_config:
-            print("  best config:")
-            for key, value in result.best_config.items():
-                preview = repr(value)
-                if len(preview) > 80:
-                    preview = preview[:77] + "..."
-                print(f"    - {key} = {preview}")
-        else:
-            print("  no improving configuration found (agent left unchanged).")
-        if args.save_config:
-            print(f"  saved best config to: {args.save_config}")
-            _print_skipped(skipped)
-    return 0
+    return _finish_optimization(
+        args,
+        result,
+        f"Optimized '{args.target}' with strategy '{args.optimizer}':",
+        unmeasured=_baseline_unmeasured(result),
+    )
 
 
 def _significance_line(result: Any) -> str:
@@ -1374,6 +2377,139 @@ def _significance_line(result: Any) -> str:
     return f"{verdict} ({', '.join(details)})" if details else verdict
 
 
+def _evidence_lines(result: Any) -> list[str]:
+    """What the verdict rests on: where it was measured and what it could have shown."""
+    lines: list[str] = []
+    basis = getattr(result, "significance_basis", None)
+    where = {
+        "held_out": "held-out rows",
+        "held_out_auto": "held-out rows (automatic split)",
+        "held_out_cv": (
+            f"held-out rows ({getattr(result, 'cv_folds', 0) or 'k'}-fold cross-validation)"
+        ),
+        "training": "training rows",
+    }.get(str(basis), "")
+    if getattr(result, "verified", False):
+        lines.append(f"  verified   : yes, confirmed on {where or 'held-out rows'}")
+    elif getattr(result, "significant", False):
+        lines.append(
+            "  verified   : no -- measured on the rows the search selected on; pass "
+            "--val-data (or val_path) for a check on unseen rows"
+        )
+    else:
+        lines.append("  verified   : no")
+    headline = getattr(result, "headline_improvement", None)
+    if headline is not None:
+        suffix = f" on {where}" if where else ""
+        note = (
+            "flattered by the selection; a held-out check gives the figure to quote"
+            if str(basis) == "training"
+            else "the gain to quote"
+        )
+        lines.append(f"  headline   : {headline:+.4f}{suffix} ({note})")
+    if getattr(result, "inconclusive", False):
+        lines.append(
+            "  inconclusive: the final check saw a gain it could not confirm; "
+            "more rows would settle it"
+        )
+    lines.extend(_detectable_lines(result))
+    exhausted = getattr(result, "budget_exhausted", "")
+    if exhausted:
+        lines.append(f"  stopped by : {exhausted} (the search ended early; the verdict still ran)")
+    if getattr(result, "restore_failed", False):
+        lines.append(_RESTORE_FAILED)
+    return lines
+
+
+def _detectable_lines(result: Any) -> list[str]:
+    """The smallest gain the final check could have confirmed.
+
+    ``min_detectable_effect`` is the floor for one candidate chosen in advance.
+    A winner picked as the best of several needs more, and
+    ``min_detectable_effect_adjusted`` is the floor for that; it is shown
+    beside the plain figure only when the two differ, since on a held-out
+    basis or with one candidate they are the same number.
+    """
+    mde = getattr(result, "min_detectable_effect", None)
+    if mde is None:
+        return []
+    line = f"  detectable : {mde:+.4f} is the smallest gain this check could have confirmed"
+    adjusted = getattr(result, "min_detectable_effect_adjusted", None)
+    compared = getattr(result, "n_comparisons", 1) or 1
+    if adjusted is None:
+        if compared <= 1:
+            return [line]
+        return [
+            line + " for one candidate chosen in advance;",
+            f"               no gain could have been confirmed for the best of {compared} "
+            "candidates on these rows",
+        ]
+    if abs(adjusted - mde) <= 1e-9:
+        return [line]
+    return [
+        line + " for one candidate chosen in advance;",
+        f"               {adjusted:+.4f} for the best of {compared} candidates "
+        "(min_detectable_effect_adjusted)",
+    ]
+
+
+#: ``usage`` key prefixes, in the order the spenders are printed.
+_SPENDERS = (("proposer_", "proposers"), ("judge_", "judge"), ("", "agent"))
+
+
+def _spend_lines(result: Any) -> list[str]:
+    """What the run spent, one line per spender: the agent, the judge, the proposers.
+
+    ``result.usage`` is flat, with the scoring judge's keys under ``judge_``
+    and the proposers' under ``proposer_``. Printed as they come the three
+    read as one bill; grouped, each can be compared with its own limit.
+    Nothing is printed for a spender that reported nothing.
+    """
+    usage = getattr(result, "usage", None)
+    calls = getattr(result, "agent_calls", 0)
+    grouped: dict[str, dict[str, float]] = {label: {} for _, label in _SPENDERS}
+    for key, value in (usage.items() if isinstance(usage, dict) else ()):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        prefix, label = next(pair for pair in _SPENDERS if str(key).startswith(pair[0]))
+        grouped[label][str(key)[len(prefix) :]] = float(value)
+    lines: list[str] = []
+    for label in ("agent", "judge", "proposers"):
+        parts = _spend_parts(grouped[label])
+        if label == "agent" and isinstance(calls, int) and not isinstance(calls, bool) and calls:
+            parts.insert(0, f"{calls:,} call{'' if calls == 1 else 's'}")
+        if parts:
+            lines.append(f"    {label:<9}: {', '.join(parts)}")
+    return ["  spent      :", *lines] if lines else []
+
+
+def _spend_parts(numbers: dict[str, float]) -> list[str]:
+    """One spender's usage as readable parts: calls, tokens, cost, then anything else."""
+    rest = dict(numbers)
+    parts: list[str] = []
+    calls = rest.pop("calls", None)
+    if calls:
+        parts.append(f"{calls:,.0f} call{'' if calls == 1 else 's'}")
+    tokens_in = rest.pop("input_tokens", None)
+    tokens_out = rest.pop("output_tokens", None)
+    total = rest.pop("total_tokens", None)
+    if tokens_in is not None or tokens_out is not None:
+        parts.append(f"{tokens_in or 0:,.0f} tokens in, {tokens_out or 0:,.0f} out")
+    elif total is not None:
+        parts.append(f"{total:,.0f} tokens")
+    cost = rest.pop("cost_usd", None)
+    if cost is not None:
+        parts.append(f"${cost:,.4f}")
+    parts.extend(f"{name}={value:g}" for name, value in sorted(rest.items()))
+    return parts
+
+
+_RESTORE_FAILED = (
+    "  WARNING    : the agent could NOT be put back as it was (restore_failed). It may be "
+    "running a\n               candidate that was never accepted: rebuild it before using it."
+)
+
+
 def _print_skipped(skipped: list[str]) -> None:
     if skipped:
         print(
@@ -1394,55 +2530,38 @@ def _cmd_train(args: Any) -> int:
     if cwd not in sys.path:
         sys.path.append(cwd)
 
+    if getattr(args, "check", False):
+        return _report_training_check(args.config_file, args.json)
+
     try:
+        limits, timeout = _run_limits(args)
+        _check_result_paths(args)
+        # A config names its target as `module:attribute`, and the module usually
+        # sits beside the config. Make that directory importable too (appended,
+        # like the working directory, so an installed package still wins), so
+        # `adapt train path/to/train.yaml` works from anywhere -- as its dataset
+        # paths already do.
+        config_dir = os.path.dirname(os.path.abspath(args.config_file))
+        if config_dir not in sys.path:
+            sys.path.append(config_dir)
         config = load_training_config(args.config_file)
-        result = run_training(config)
     except Exception as exc:
         return _fail(exc, args.json)
+    try:
+        result = run_training(config, timeout=timeout, **limits)
+    except (KeyboardInterrupt, Exception) as exc:
+        return _report_interrupted(args, exc)
 
-    skipped: list[str] = []
-    save_path = getattr(args, "save_config", None)
-    if save_path:
-        try:
-            skipped = _save_tuned_config(result, save_path)
-        except OSError as exc:
-            return _fail(exc, args.json)
-
-    if args.json:
-        payload = result.to_dict()
-        payload["recommendations"] = list(result.recommendations)
-        if save_path:
-            payload["saved_config"] = {"path": save_path, "not_saved": skipped}
-        print(json.dumps(payload, indent=2, default=str))
-    else:
-        print(f"Trained from '{args.config_file}':")
-        print(f"  baseline   : {result.baseline_score:.4f}")
-        print(f"  best       : {result.best_score:.4f}  (improvement {result.improvement:+.4f})")
-        if result.validation_score is not None:
-            print(f"  validation : {result.validation_score:.4f}")
-        print(f"  significant: {_significance_line(result)}")
-        print(f"  evaluations: {result.n_evals}")
-        if result.best_config:
-            print("  best config:")
-            for key, value in result.best_config.items():
-                preview = repr(value)
-                if len(preview) > 80:
-                    preview = preview[:77] + "..."
-                print(f"    - {key} = {preview}")
-        else:
-            print("  no improving configuration found (agent left unchanged).")
-        if result.recommendations:
-            print("  judge recommendations (advisory):")
-            for tip in result.recommendations:
-                print(f"    - {tip}")
-        if save_path:
-            print(f"  saved best config to: {save_path}")
-            _print_skipped(skipped)
-    return 0
+    return _finish_optimization(
+        args,
+        result,
+        f"Trained from '{args.config_file}':",
+        unmeasured=_baseline_unmeasured(result),
+    )
 
 
 if __name__ == "__main__":
     sys.exit(main())
 
 
-__all__ = ["main", "load_config", "validate_config"]
+__all__ = ["main", "build_parser", "load_config", "validate_config"]

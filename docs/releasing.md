@@ -24,15 +24,48 @@ workflow's identity to PyPI directly, so there is no API token stored in this
 repository and nothing to rotate. That does require a one-time setup on PyPI —
 see below.
 
-The workflow installs uv with `astral-sh/setup-uv`, pinned to a full version
-(`@v10.4.0`). That pin is deliberate: setup-uv stopped publishing floating major
-tags after v7, so `@v8`, `@v9` and `@v10` do not resolve and a workflow using one
-fails at *Prepare all required actions*, before any step runs. Bump it to another
-full `vX.Y.Z` tag, never to a bare major.
+Every action in the workflows is pinned to a **full commit SHA**, with the
+release it corresponds to in a trailing comment:
+
+```yaml
+- uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+```
+
+A tag can be moved to different code after you reviewed it; a commit cannot,
+and the publish job holds the OIDC permission that uploads to PyPI. The comment
+is checked, not trusted: `scripts/check_action_refs.py` (run in CI's lint job,
+and so on the release path) asks each action's repository what that tag points
+at and fails if it is not the pinned commit. Dependabot updates the SHA and the
+comment together. When bumping by hand, take the SHA from
+`git ls-remote --tags https://github.com/<owner>/<repo> <tag>`.
+
+For `setup-uv` the comment must be a full `vX.Y.Z`: it stopped publishing
+floating major tags after v7, so there is no `v8`, `v9` or `v10` to point at.
 
 The action installs the latest uv release by default, which is what attestation
 upload needs; pinning an older uv via its `version:` input would still publish,
 but without PEP 740 provenance.
+
+**Provenance.** `uv publish` with Trusted Publishing uploads a
+[PEP 740](https://peps.python.org/pep-0740/) attestation for each file, signed
+with the workflow's OIDC identity, so PyPI shows which repository, workflow and
+commit built a release. There is deliberately no separate
+`actions/attest-build-provenance` step: it would record the same fact a second
+time in a different place. Check a release's files on PyPI for the
+"provenance" badge after the first publish; if it is missing, the publish ran
+with a uv too old to attest.
+
+**What gates a release.** The release reuses `ci.yml`, so everything that
+guards `main` guards a release: lint and type checks, the test matrix on
+Python 3.10–3.14, the suite against each real framework at its latest release,
+the mutation check, the docs build, the minimum-dependency run, a wheel
+installed and exercised on Linux, macOS and Windows, and the suite run from the
+unpacked sdist. Note that the framework jobs install *latest* releases: a
+breaking release of a framework can therefore hold up a release of this library
+until the binding is fixed or that framework's extra is capped. That is
+intended -- shipping a binding known to be broken against the current framework
+is worse -- but it is the first place to look when a release run fails on code
+that has not changed.
 
 ## One-time setup
 
@@ -78,6 +111,30 @@ The publish target itself is already configured — `pyproject.toml` declares
 TestPyPI under `[[tool.uv.index]]`, which is what `uv publish --index testpypi`
 resolves. It is marked `explicit = true`, so it never participates in
 dependency resolution.
+
+### 4. (Optional) Publish the documentation site
+
+The manual under `docs/` can be published to GitHub Pages. It is off until you
+turn it on, and a release does not depend on it:
+
+1. **Settings → Pages → Build and deployment → Source**: choose
+   **GitHub Actions**. No branch needs choosing; nothing is committed to the
+   repository.
+2. GitHub creates a `github-pages` environment the first time. Under
+   **Settings → Environments → github-pages → Deployment branches and tags**,
+   allow `main` (the default rule does). Add `v*` tags as well if you ever
+   release by pushing a tag by hand, since that run deploys from the tag.
+
+From then on the last job of the release workflow (`docs`) builds the site with
+`mkdocs build --strict` and deploys it, after the package has reached PyPI, so
+the published manual always describes a version that can be installed.
+Pre-releases and TestPyPI rehearsals do not deploy. For a docs-only correction
+between releases, use **Actions → Docs → Run workflow** on `main`.
+
+Until step 1 is done the job builds the site, prints a notice saying that Pages
+is not enabled, and finishes green. Once the site is live, point the
+`Documentation` URL in `pyproject.toml` at it; that link is deliberately left on
+the repository until there is a site to link to.
 
 ## Cutting a release
 
@@ -132,6 +189,7 @@ after deletion — so the pipeline front-loads everything that could go wrong:
 | `build` | A clean `uv venv` installs the wheel, runs `adapt --version`, and runs `adapt install skill` end to end. |
 | `publish-pypi` | `uv publish --trusted-publishing always` in the `pypi` environment. PEP 740 attestations are generated and uploaded by default, and `--check-url` makes a re-run skip files already on the index. |
 | `github-release` | Creates the tag (when it does not already exist) and the GitHub Release, with generated notes and the exact artifacts that went to PyPI. |
+| `docs` | After a real (non-pre-release) publish: builds the manual with `mkdocs build --strict` and deploys it to GitHub Pages if Pages is enabled; otherwise skips with a notice. A failure here cannot affect what was published. |
 
 The skill and console-script assertions exist because those are *packaging
 data*, not code: if a `package-data` glob stopped matching, the tests would

@@ -35,6 +35,10 @@ from adapt_agent.optimization.evaluation import EvaluationReport, ExampleResult
 #: Version of the results-document layout written by :func:`results_document`.
 RESULTS_SCHEMA_VERSION = 1
 
+#: Score differences no larger than this are float noise (a mean recomputed
+#: from re-serialised scores), never a regression or an improvement.
+FLOAT_NOISE = 1e-9
+
 #: Longest rendering of one value (input / expected / output) in an export.
 DEFAULT_MAX_FIELD_CHARS = 4_000
 #: Size ceiling for a JUnit document; detail is dropped past it, never rows.
@@ -77,6 +81,18 @@ def _row_key(row: Mapping[str, Any]) -> str:
     return f"id:{row_id}" if row_id not in (None, "") else f"index:{row.get('index')}"
 
 
+def _index_rows(rows: Any) -> tuple[dict[str, list[Mapping[str, Any]]], set[str]]:
+    """Rows by key, in order of appearance, plus the keys that repeat."""
+    indexed: dict[str, list[Mapping[str, Any]]] = {}
+    duplicates: set[str] = set()
+    for row in rows:
+        key = _row_key(row)
+        if key in indexed:
+            duplicates.add(key)
+        indexed.setdefault(key, []).append(row)
+    return indexed, duplicates
+
+
 def _row_record(result: ExampleResult, limit: int) -> dict[str, Any]:
     record: dict[str, Any] = {
         "index": result.index,
@@ -89,6 +105,7 @@ def _row_record(result: ExampleResult, limit: int) -> dict[str, Any]:
         "error_type": result.error_type,
         "transient": result.transient,
         "transient_metrics": list(result.transient_metrics),
+        "not_applicable": list(getattr(result, "not_applicable", ()) or ()),
         "metric_errors": dict(result.metric_errors),
         "latency": result.latency,
         "attempts": result.attempts,
@@ -130,6 +147,7 @@ def results_document(
             "n_metric_errors": report.n_metric_errors,
             "n_agent_errors": report.n_agent_errors,
             "transient_by_metric": dict(report.transient_by_metric),
+            "n_not_applicable": dict(getattr(report, "n_not_applicable", {}) or {}),
         }
     )
     return {
@@ -201,7 +219,8 @@ def to_junit(
     report's ``failure_threshold`` -- and carries the expected and actual
     values in the failure body. A row the agent raised on is an ``<error>``;
     a row dropped as a transient infrastructure fault is ``<skipped>`` (it
-    was not measured). Stored rows only (``max_results`` bounds them).
+    was not measured), and so is a metric that does not apply to a row (a
+    reference metric on a row with no ``expected``). Stored rows only (``max_results`` bounds them).
 
     Once the document approaches ``max_bytes``, failure bodies are reduced to
     their one-line message; cases are never dropped, so the pass/fail counts
@@ -235,6 +254,10 @@ def to_junit(
                 ET.SubElement(
                     case, "skipped", message="dropped as a transient infrastructure fault"
                 )
+                continue
+            if metric in (getattr(result, "not_applicable", ()) or ()):
+                counts["skipped"] += 1
+                ET.SubElement(case, "skipped", message="not applicable to this row (no reference)")
                 continue
             if result.error is not None and not result.transient:
                 counts["errors"] += 1
@@ -293,7 +316,15 @@ class RunComparison:
     more than ``tolerance``; ``new_rows`` / ``missing_rows`` are row keys
     present in only one run. ``warnings`` flags anything that makes the
     comparison less than like-for-like (a partial run on either side, a
-    different primary metric, rows matched by position).
+    different primary metric, rows matched by position, baseline rows that
+    are gone, ids that repeat).
+
+    ``tolerance`` applies to metric aggregates and ``row_tolerance`` to single
+    rows. Differences no larger than :data:`FLOAT_NOISE` never count, whatever
+    the tolerances, so re-serialised floats cannot fail a gate. With
+    ``fail_on_missing`` set, baseline rows absent from the current run count
+    as a regression: deleting the rows an agent fails is otherwise the
+    cheapest way to raise its score.
     """
 
     metrics: dict[str, dict[str, float]] = field(default_factory=dict)
@@ -303,15 +334,27 @@ class RunComparison:
     missing_rows: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     tolerance: float = 0.0
+    row_tolerance: float = 0.0
+    duplicate_rows: list[str] = field(default_factory=list)
+    fail_on_missing: bool = False
+    #: Metrics the baseline scored and the current run does not.
+    missing_metrics: list[str] = field(default_factory=list)
 
     @property
     def regressed_metrics(self) -> list[str]:
         """Metrics whose aggregate dropped by more than ``tolerance``."""
-        return sorted(m for m, d in self.metrics.items() if d["delta"] < -self.tolerance)
+        slack = max(self.tolerance, FLOAT_NOISE)
+        return sorted(m for m, d in self.metrics.items() if d["delta"] < -slack)
 
     @property
     def has_regression(self) -> bool:
-        """A metric's aggregate dropped, or a row's score did."""
+        """A metric's aggregate dropped, or a row's score did.
+
+        Also true when ``fail_on_missing`` is set and baseline rows -- or a
+        whole metric the baseline scored -- are absent from the current run.
+        """
+        if self.fail_on_missing and (self.missing_rows or self.missing_metrics):
+            return True
         return bool(self.regressed_metrics or self.regressed_rows)
 
     def to_dict(self) -> dict[str, Any]:
@@ -322,8 +365,12 @@ class RunComparison:
             "improved_rows": list(self.improved_rows),
             "new_rows": list(self.new_rows),
             "missing_rows": list(self.missing_rows),
+            "missing_metrics": list(self.missing_metrics),
+            "duplicate_rows": list(self.duplicate_rows),
             "warnings": list(self.warnings),
             "tolerance": self.tolerance,
+            "row_tolerance": self.row_tolerance,
+            "fail_on_missing": self.fail_on_missing,
             "has_regression": self.has_regression,
         }
 
@@ -341,6 +388,8 @@ def compare_runs(
     baseline: EvaluationReport | Mapping[str, Any],
     *,
     tolerance: float = 0.0,
+    row_tolerance: float | None = None,
+    fail_on_missing: bool = False,
 ) -> RunComparison:
     """Compare ``current`` with ``baseline``: aggregate deltas and moved rows.
 
@@ -349,10 +398,34 @@ def compare_runs(
     runs carry one (stable across reordering), otherwise by position -- which
     is flagged in ``warnings``, because inserting a row then shifts every match.
     A row excluded as transient on either side is not compared for the metric
-    it lost.
+    it lost, and neither is a metric that was not applicable to the row on
+    either side (its stored score is a placeholder, not a measurement).
+
+    Args:
+        tolerance: How far a metric's aggregate may drop before it counts as a
+            regression. The default ``0.0`` is right for deterministic metrics;
+            an LLM-judged metric moves between identical runs, so give it the
+            run-to-run spread you measured (``0.02``-``0.05`` is typical) or
+            every run "regresses".
+        row_tolerance: The same for a single row's score. Defaults to
+            ``tolerance``; set it higher than ``tolerance`` for judged metrics,
+            where one row is far noisier than the mean.
+        fail_on_missing: Treat baseline rows, and whole metrics the baseline
+            scored, that are absent from the current run as a regression (they
+            are always reported in ``missing_rows`` / ``missing_metrics`` and
+            ``warnings``).
     """
+    for label, value in (("tolerance", tolerance), ("row_tolerance", row_tolerance)):
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{label} must be a number, got {value!r}")
+        if not (math.isfinite(value) and value >= 0):
+            raise ValueError(f"{label} must be finite and >= 0, got {value!r}")
+    row_tol = tolerance if row_tolerance is None else row_tolerance
     cur, base = _as_document(current), _as_document(baseline)
-    out = RunComparison(tolerance=tolerance)
+    out = RunComparison(tolerance=tolerance, row_tolerance=row_tol, fail_on_missing=fail_on_missing)
+    row_slack = max(row_tol, FLOAT_NOISE)
     cur_agg = cur["summary"].get("aggregate", {})
     base_agg = base["summary"].get("aggregate", {})
     for metric in sorted(set(cur_agg) & set(base_agg)):
@@ -361,6 +434,12 @@ def compare_runs(
     only = sorted(set(cur_agg) ^ set(base_agg))
     if only:
         out.warnings.append(f"metrics present in only one run were not compared: {only}")
+    out.missing_metrics = sorted(set(base_agg) - set(cur_agg))
+    if out.missing_metrics:
+        out.warnings.append(
+            f"the current run does not score {out.missing_metrics}, which the baseline did; "
+            "removing a metric an agent fails hides the failure"
+        )
     if cur["summary"].get("primary_metric") != base["summary"].get("primary_metric"):
         out.warnings.append("the two runs have different primary metrics")
     for label, doc in (("current", cur), ("baseline", base)):
@@ -370,8 +449,16 @@ def compare_runs(
                 "cover a subset of the dataset"
             )
 
-    cur_rows = {_row_key(r): r for r in cur["rows"]}
-    base_rows = {_row_key(r): r for r in base["rows"]}
+    cur_rows, cur_dupes = _index_rows(cur["rows"])
+    base_rows, base_dupes = _index_rows(base["rows"])
+    out.duplicate_rows = sorted(cur_dupes | base_dupes)
+    if out.duplicate_rows:
+        out.warnings.append(
+            f"{len(out.duplicate_rows)} row id(s) appear more than once in a run "
+            f"({', '.join(out.duplicate_rows[:5])}{', ...' if len(out.duplicate_rows) > 5 else ''}); "
+            "repeats are compared in order of appearance, which is only like-for-like "
+            "if both runs repeat them the same way. Make dataset ids unique."
+        )
     if any(k.startswith("index:") for k in (*cur_rows, *base_rows)):
         out.warnings.append(
             "rows without an 'id' were matched by position; give dataset rows an 'id' "
@@ -379,22 +466,39 @@ def compare_runs(
         )
     out.new_rows = sorted(set(cur_rows) - set(base_rows))
     out.missing_rows = sorted(set(base_rows) - set(cur_rows))
+    if out.missing_rows:
+        out.warnings.append(
+            f"{len(out.missing_rows)} baseline row(s) are missing from the current run; "
+            "the aggregates are not over the same rows, and dropping rows an agent fails "
+            "raises its score"
+        )
     for key in sorted(set(cur_rows) & set(base_rows)):
-        c_row, b_row = cur_rows[key], base_rows[key]
-        skip = set(c_row.get("transient_metrics") or ()) | set(b_row.get("transient_metrics") or ())
-        for metric in sorted(set(c_row.get("scores", {})) & set(b_row.get("scores", {}))):
-            if metric in skip:
-                continue
-            b, c = float(b_row["scores"][metric]), float(c_row["scores"][metric])
-            entry = {"key": key, "metric": metric, "baseline": b, "current": c}
-            if c < b - tolerance:
-                out.regressed_rows.append(entry)
-            elif c > b + tolerance:
-                out.improved_rows.append(entry)
+        base_group = base_rows[key]
+        # Every row is compared, repeats included: the k-th row with an id
+        # against the baseline's k-th (or its last, if the baseline has fewer).
+        # Comparing only the first let a repeated id carry a regression unseen.
+        for position, c_row in enumerate(cur_rows[key]):
+            b_row = base_group[min(position, len(base_group) - 1)]
+            skip = {
+                metric
+                for row in (c_row, b_row)
+                for field in ("transient_metrics", "not_applicable")
+                for metric in row.get(field) or ()
+            }
+            for metric in sorted(set(c_row.get("scores", {})) & set(b_row.get("scores", {}))):
+                if metric in skip:
+                    continue
+                b, c = float(b_row["scores"][metric]), float(c_row["scores"][metric])
+                entry = {"key": key, "metric": metric, "baseline": b, "current": c}
+                if c < b - row_slack:
+                    out.regressed_rows.append(entry)
+                elif c > b + row_slack:
+                    out.improved_rows.append(entry)
     return out
 
 
 __all__ = [
+    "FLOAT_NOISE",
     "RESULTS_SCHEMA_VERSION",
     "RunComparison",
     "compare_runs",

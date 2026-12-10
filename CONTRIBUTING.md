@@ -66,13 +66,41 @@ breaks the library is noticed without a commit), and as the gate of a release:
 
 | Job | What it runs |
 | --- | --- |
-| `lint` | `ruff check .`, `black --check .`, `mypy adapt_agent`, and `scripts/check_action_refs.py` (every workflow action ref resolves). |
+| `lint` | `ruff check .`, `black --check .`, `mypy adapt_agent`, and `scripts/check_action_refs.py` (every workflow action is pinned to a commit that really is the release its comment names). |
 | `test` | `pip install -e ".[dev]"` -- **no framework, no pydantic** -- and the whole suite with `--cov-fail-under=85`, on Python 3.10, 3.11, 3.12, 3.13 and 3.14. |
+| `test-os` | The whole suite (minus `timing` tests) on macOS and Windows, Python 3.12. Non-blocking (`continue-on-error`) until it has been seen green on those runners. |
+| `audit` | `pip-audit` over the runtime dependencies (what `pip install adapt-agent` pulls in). |
 | `frameworks` | One job per framework extra (`langgraph`, `pydantic-ai`, `crewai`, `openai-agents`, `claude-agent`, `google-adk`, `microsoft-agent-framework`), each `.[dev,<extra>]` at its latest release on Python 3.12, running the whole suite so the `test_real_*` files execute. |
-| `frameworks-floor` | The same, with each framework pinned to the minimum its extra declares. It is `continue-on-error` (non-blocking) until it has been seen green; if you change a floor in `pyproject.toml`, this job is what validates it. |
+| `frameworks-floor` | The same, with each framework pinned to the minimum its extra declares. It is blocking: if you change a floor in `pyproject.toml`, this job is what validates it, and a red one means the declared floor is no longer true. |
 | `mutation` | `scripts/mutation_check.py` (below). |
 | `held-out` | The base branch's tests against your change (below). |
-| `build` | Builds the sdist and wheel, installs the wheel and smoke-tests the import. |
+| `min-deps` | The suite on Python 3.10 with the core dependencies pinned to the floors `pyproject.toml` declares (`typing-extensions==4.5.0`, `pyyaml==6.0`). |
+| `docs` | `mkdocs build --strict`: a broken link or a page missing from the nav fails. |
+| `build` | Builds the sdist and wheel and runs `twine check --strict` on them. |
+| `wheel-smoke` | Installs the built wheel into a clean environment on Linux, macOS and Windows and runs the CLI for real: `evaluate`, `train --check`, `train --save-config`, `install skill`. |
+| `sdist` | Unpacks the built sdist with no checkout around it and runs the whole suite from it, so a file the tests read cannot be missing from the sdist. |
+
+Two more workflows sit beside it. `docs.yml` builds the site for a pull
+request that touches the docs (the built site is attached to the run) and
+publishes it to GitHub Pages after a release, if Pages is enabled.
+`codeql.yml` runs GitHub's static analysis on pushes, pull requests and weekly.
+
+**Warnings are errors.** `pyproject.toml` sets `filterwarnings = error`, so a
+test run that emits a warning fails: an unclosed file, a coroutine that was
+never awaited, a deprecated call of ours. Fix the cause. If a warning really
+does come from a third-party package and cannot be avoided, add the narrowest
+possible entry (message and category) to `filterwarnings` with a comment saying
+why, or wrap the one call in `pytest.warns`. Markers are checked too
+(`--strict-markers`): a typo in `@pytest.mark.timing` is an error, not a
+silently unmarked test.
+
+A `timing` marker is registered for tests that assert on wall-clock time, so
+they can be left out on a loaded machine with `pytest -m "not timing"`. Mark
+any new test that compares an elapsed time against a bound.
+
+`black` and `ruff` are pinned to one minor line in the `dev` extra, the same
+line `.pre-commit-config.yaml` uses, so CI and the hook cannot disagree. Bump
+both together.
 
 ### Pre-commit hooks
 
@@ -150,6 +178,39 @@ description which existing tests you changed and why. To run it locally:
 git worktree add /tmp/base origin/main
 python scripts/heldout_check.py --base /tmp/base
 ```
+
+### The public API record
+
+`tests/api_surface.json` lists everything users can import or type: the names
+exported by `adapt_agent`, `adapt_agent.optimization`, `adapt_agent.evaluation`
+and `adapt_agent.exceptions`, the parameters of each exported callable, and the
+CLI's commands, flags and exit codes. `tests/test_public_api.py` fails when the
+code and the file disagree, so a change to the surface is always a line in the
+diff. When you change it on purpose:
+
+```bash
+python tests/test_public_api.py            # show what changed
+python tests/test_public_api.py --update   # record it; commit the file
+```
+
+### Deprecation policy
+
+The project is pre-1.0, and the policy is deliberately modest:
+
+- **Patch releases** (`0.7.x`) do not remove or rename anything in the public
+  API record, and do not change what an existing call does except to fix a bug.
+- **Minor releases** (`0.x.0`) may. Where it is practical the old name or
+  parameter keeps working for at least one minor release and emits a
+  `DeprecationWarning` that names its replacement; it is then removed in a
+  later minor release. The changelog lists every removal under **Removed** and
+  every behaviour change under **Changed**.
+- A change that cannot keep the old behaviour (a security fix, a result that
+  was wrong) ships without a deprecation period, and the changelog says so.
+- Names that start with an underscore, and anything not in the record, are
+  internal and can change in any release.
+- CLI exit codes and `--json` field names are part of the API: scripts depend
+  on them. New fields may appear; existing ones are not renamed or removed
+  without the same notice.
 
 ## Linting, formatting, and type checking
 

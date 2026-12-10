@@ -68,10 +68,15 @@ def test_stale_mutants_detects_a_refactored_guard(tmp_path):
         target = tmp_path / mutant.path
         target.parent.mkdir(parents=True, exist_ok=True)
         if not target.exists():
-            target.write_text((REPO_ROOT / mutant.path).read_text(encoding="utf-8"))
+            target.write_text(
+                (REPO_ROOT / mutant.path).read_text(encoding="utf-8"), encoding="utf-8"
+            )
     victim = module.MUTANTS[0]
     path = tmp_path / victim.path
-    path.write_text(path.read_text(encoding="utf-8").replace(victim.old, "refactored away"))
+    path.write_text(
+        path.read_text(encoding="utf-8").replace(victim.old, "refactored away"),
+        encoding="utf-8",
+    )
 
     problems = module.stale_mutants(tmp_path)
     assert any(p.startswith(f"{victim.id}:") for p in problems)

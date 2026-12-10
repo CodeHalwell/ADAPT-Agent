@@ -76,13 +76,26 @@ writes to the state.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
-from adapt_agent.core.governance import BLOCK, GovernanceGate, ToolDecision
+from adapt_agent.core.governance import (
+    BLOCK,
+    DEFAULT_MAX_SCAN_SECONDS,
+    GovernanceGate,
+    ToolDecision,
+)
 from adapt_agent.exceptions import SecurityBlockedError
-from adapt_agent.integrations._common import as_state, build_gate, optional_import, traced
+from adapt_agent.integrations._common import (
+    RunScreens,
+    as_state,
+    build_gate,
+    optional_import,
+    review_history,
+    traced,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from adapt_agent.adversarial import AdversarialDefense
@@ -123,7 +136,7 @@ def _as_mapping(value: Any) -> dict[str, Any] | None:
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return {f.name: getattr(value, f.name, None) for f in dataclasses.fields(value)}
     dump = getattr(value, "model_dump", None)
-    if callable(dump) and hasattr(value, "model_fields"):
+    if callable(dump) and hasattr(type(value), "model_fields"):
         try:
             dumped = dump()
         except Exception:
@@ -257,10 +270,12 @@ class _ToolGovernor:
         name = request.tool_call["name"]
         with traced(self.observer, self.gate.agent_id, f"langgraph.tool:{name}"):
             state = self._state(request)
-            outcome = self._before(request, state)
+            # Screens run in a worker thread (they are CPU work); the copied
+            # context keeps LangGraph's `interrupt()` working from inside one.
+            outcome = await asyncio.to_thread(self._before, request, state)
             if not _is_request(outcome):
                 return outcome
-            return self._after(outcome, await handler(outcome), state)
+            return await asyncio.to_thread(self._after, outcome, await handler(outcome), state)
 
     # -- stages ------------------------------------------------------------------
 
@@ -458,6 +473,16 @@ def _tool_message(request: Any, content: str, *, status: str) -> Any:
 # -- model-call governance -------------------------------------------------------
 
 
+def _run_handle(request: Any) -> Any:
+    """What tells one invocation of the graph from another, or ``None``.
+
+    LangGraph builds a new ``Runtime`` for every node it runs, so the runtime
+    itself identifies a model call, not a run. Its ``stream_writer`` is created
+    once per invocation and handed to every node of it (subgraphs included).
+    """
+    return getattr(getattr(request, "runtime", None), "stream_writer", None)
+
+
 class _ModelGovernor:
     """The ``wrap_model_call`` logic: screen input, run, screen output."""
 
@@ -468,6 +493,10 @@ class _ModelGovernor:
         self.screen_output = screen_output
         self.screen_stream = screen_stream
         self.observer = observer
+        # Messages already screened clean in the same run. The request carries
+        # the whole history on every model call; rescanning it is quadratic.
+        # A run is one invocation of the graph -- see `_run_handle`.
+        self.runs = RunScreens()
 
     def wrap(self, request: Any, handler: Callable[[Any], Any]) -> Any:
         with traced(self.observer, self.controls.agent_id, "langgraph.model_call"):
@@ -475,15 +504,22 @@ class _ModelGovernor:
             return self._after(handler(request))
 
     async def awrap(self, request: Any, handler: Callable[[Any], Awaitable[Any]]) -> Any:
+        # The scans run in a worker thread: they are CPU work, and on the event
+        # loop one long history would stall every other run sharing it.
         with traced(self.observer, self.controls.agent_id, "langgraph.model_call"):
-            request = self._before(request)
-            return self._after(await handler(request))
+            request = await asyncio.to_thread(self._before, request)
+            return await asyncio.to_thread(self._after, await handler(request))
 
     def _before(self, request: Any) -> Any:
         # `request.messages` is exactly what this call sends, after every
         # earlier middleware's edits -- not the state as it was at node entry.
         state = policy_state(request.messages, request.state, request.runtime)
-        threats = self.controls.review_input(_screenable(request.messages), state=state)
+        screened = _screenable(request.messages)
+        if isinstance(screened, list):
+            seen = self.runs.for_run(_run_handle(request))
+            threats = review_history(self.controls, screened, seen, state=state)
+        else:
+            threats = self.controls.review_input(screened, state=state)
         _record_threats(self.observer, self.controls.agent_id, "input", threats)
         if self.screen_stream:
             request = request.override(model=_without_token_stream(request.model))
@@ -550,6 +586,8 @@ def governance_middleware(
     block_on_violation: bool = True,
     agent_id: str = "agent",
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     on_tool_violation: str = "raise",
     screen_output: bool = True,
     screen_stream: bool = False,
@@ -633,6 +671,9 @@ def governance_middleware(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
+        observer=observer,
     )
     tools = _ToolGovernor(
         resolved,
@@ -686,6 +727,8 @@ def governance_tool_wrapper(
     block_on_violation: bool = True,
     agent_id: str = "agent",
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     on_tool_violation: str = "raise",
     approvals: bool = True,
     approval_args: bool = True,
@@ -722,6 +765,9 @@ def governance_tool_wrapper(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
+        observer=observer,
     )
     governor = _ToolGovernor(
         resolved,
@@ -749,6 +795,8 @@ def governance_callback_handler(
     block_on_violation: bool = True,
     agent_id: str = "agent",
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     screen_output: bool = True,
     observer: Any = None,
 ) -> Any:
@@ -788,6 +836,9 @@ def governance_callback_handler(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
+        observer=observer,
     )
     tool_names: dict[Any, str] = {}
 
@@ -853,6 +904,8 @@ def governance_hooks(
     agent_id: str = "agent",
     screen_output: bool = True,
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
 ) -> dict[str, Callable[[Any], dict[str, Any]]]:
     """``pre_model_hook`` / ``post_model_hook`` nodes for ``create_react_agent``.
 
@@ -888,6 +941,8 @@ def governance_hooks(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
     )
 
     hooks: dict[str, Callable[[Any], dict[str, Any]]] = {

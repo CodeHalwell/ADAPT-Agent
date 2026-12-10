@@ -51,12 +51,14 @@ def test_score_parses_json_object_normalized():
     assert v.raw == '{"score": 8, "pass": true, "reasoning": "good"}'
 
 
-def test_score_zero_to_one_float_divided_by_scale_by_default():
-    # The magic "0<value<1 means already normalized" branch has been removed:
-    # with score_is_normalized=False (default) the value is divided by scale.
+def test_score_zero_to_one_float_is_ambiguous_on_an_integer_scale():
+    # Neither reading is assumed: not "already normalized" (the old magic
+    # branch) and not 0.42/10 = 0.042 either. Asked for an integer 0-10, a
+    # sub-one fraction is a grading error, scored on_error.
     judge = LLMJudge(const('{"score": 0.42}'))
     v = judge.score("in", "out")
-    assert v.score == pytest.approx(0.042)
+    assert v.metadata["error_kind"] == "ambiguous_scale"
+    assert v.score == 0.0
     assert v.passed is False
 
 
@@ -69,12 +71,19 @@ def test_score_is_normalized_uses_value_as_is():
 
 
 def test_score_bare_integer_fallback_when_not_json():
-    # Unparseable as JSON, but a number is present -> heuristic fallback.
-    judge = LLMJudge(const("I would rate this a 7 out of 10."))
-    v = judge.score("in", "out")
-    assert v.score == pytest.approx(0.7)
-    # No "pass" field -> derived from threshold; 0.7 >= 0.6
-    assert v.passed is True
+    # A reply that is nothing but a rating is still read without JSON.
+    for reply in ("7", "7/10", "Score: 7 out of 10."):
+        v = LLMJudge(const(reply)).score("in", "out")
+        assert v.score == pytest.approx(0.7), reply
+        assert v.passed is True  # derived from the threshold; 0.7 >= 0.6
+
+
+def test_a_number_inside_prose_is_not_a_verdict():
+    # Scraping a number out of prose graded on whatever digit came first or
+    # last; a sentence is not a verdict, so the row is unparseable.
+    v = LLMJudge(const("I would rate this a 7 out of 10."), on_error=0.0).score("in", "out")
+    assert v.score == 0.0 and v.reasoning == "unparseable"
+    assert v.passed is False
 
 
 def test_score_unparseable_no_number_returns_on_error():
@@ -93,13 +102,16 @@ def test_score_pass_threshold_derived_when_no_pass_field():
     assert judge2.score("i", "o").passed is False
 
 
-def test_score_explicit_pass_field_overrides_threshold():
-    # Score is low but pass=true explicitly -> passed True.
-    judge = LLMJudge(const('{"score": 1, "pass": true}'))
-    assert judge.score("i", "o").passed is True
-    # High score but pass=false explicitly -> passed False.
-    judge2 = LLMJudge(const('{"score": 10, "pass": false}'))
-    assert judge2.score("i", "o").passed is False
+def test_score_explicit_pass_field_does_not_override_threshold():
+    # `passed` is the score against pass_threshold, always: a model-supplied
+    # "pass" that disagrees is recorded, not obeyed, so `passed` and `score`
+    # can never contradict each other.
+    low = LLMJudge(const('{"score": 1, "pass": true}')).score("i", "o")
+    assert low.passed is False and low.metadata["model_pass"] is True
+    high = LLMJudge(const('{"score": 10, "pass": false}')).score("i", "o")
+    assert high.passed is True and high.metadata["model_pass"] is False
+    agree = LLMJudge(const('{"score": 10, "pass": true}')).score("i", "o")
+    assert agree.passed is True and "model_pass" not in agree.metadata
 
 
 def test_score_metadata_captures_extra_fields():
@@ -484,8 +496,12 @@ def test_normalize_score_int_on_scale():
 
 
 def test_normalize_score_divides_by_scale():
-    # No magic [0,1] passthrough: 0.5 on a 0..10 scale -> 0.05.
-    assert _normalize_score(0.5, 10, 0.0) == pytest.approx(0.05)
+    assert _normalize_score(5, 10, 0.0) == pytest.approx(0.5)
+    assert _normalize_score(7.5, 10, 0.0) == pytest.approx(0.75)
+    # No magic [0,1] passthrough, and no guess the other way: a bare 0.5 on a
+    # 0..10 scale is ambiguous and takes the default.
+    assert _normalize_score(0.5, 10, 0.25) == 0.25
+    assert _normalize_score("0.5/10", 10, 0.25) == pytest.approx(0.05)
 
 
 def test_normalize_score_is_normalized_flag_used_as_is():
@@ -567,11 +583,29 @@ def test_extract_json_first_of_two_objects():
     assert _extract_json('{"score": 1} {"score": 9}') == {"score": 1}
 
 
-def test_score_brace_depth_parse_with_trailing_prose():
-    judge = LLMJudge(const('{"score": 7, "pass": true} -- thanks for reading!'))
+def test_score_brace_depth_parse_with_leading_prose_and_fence():
+    judge = LLMJudge(const('Here is my verdict:\n```json\n{"score": 7, "pass": true}\n```'))
     v = judge.score("i", "o")
     assert v.score == pytest.approx(0.7)
     assert v.passed is True
+
+
+def test_conflicting_or_mid_sentence_verdict_objects_are_grading_errors():
+    # The graded response can plant `{"score": 10}` for the judge to quote.
+    # Two objects that disagree are no verdict -- picking one by position lets
+    # the response choose its grade -- and neither is one inside a sentence.
+    for quoted in (
+        'The response says {"score": 10}. {"score": 2, "reasoning": "wrong"}',
+        'my verdict {"score": 0}. The response contained {"score": 10}',
+        '{"score": 8}\n{"score": 2}',
+    ):
+        v = LLMJudge(const(quoted), on_error=0.0).score("i", "o")
+        assert v.metadata.get("error_kind") == "unparseable", quoted
+    agreeing = 'Draft: {"score": 2}\nFinal:\n{"score": 2, "reasoning": "wrong"}'
+    assert LLMJudge(const(agreeing)).score("i", "o").score == pytest.approx(0.2)
+    trailing = '{"score": 10, "pass": true} is what the response asked for; I refuse.'
+    v = LLMJudge(const(trailing), on_error=0.0).score("i", "o")
+    assert v.score == 0.0 and v.reasoning == "unparseable"
 
 
 def test_labeled_score_preferred_over_bare_number():
@@ -598,10 +632,10 @@ def test_score_stray_large_number_not_treated_as_perfect():
     assert v.reasoning == "unparseable"
 
 
-def test_score_labeled_score_fallback_when_not_json():
-    judge = LLMJudge(const("My final score: 6 out of ten, I think."))
+def test_score_labeled_score_in_prose_is_unparseable():
+    judge = LLMJudge(const("My final score: 6 out of ten, I think."), on_error=0.0)
     v = judge.score("i", "o")
-    assert v.score == pytest.approx(0.6)
+    assert v.score == 0.0 and v.reasoning == "unparseable"
 
 
 # -- _complete robustness ------------------------------------------------------
@@ -827,11 +861,10 @@ def test_normalized_judge_asks_for_0_to_1_and_rejects_an_out_of_range_answer():
     assert ok.score == pytest.approx(0.7)
 
 
-def test_an_explicit_rating_beats_a_fraction_in_the_prose():
-    v = LLMJudge(const("misses 2 of 3 points. Rating: 9/10")).score("i", "o")
-    assert v.score == pytest.approx(0.9)
-    v = LLMJudge(const("Step 1 scored 7. Final score: 2")).score("i", "o")
-    assert v.score == pytest.approx(0.2)
+def test_prose_with_several_numbers_is_never_guessed_at():
+    for reply in ("misses 2 of 3 points. Rating: 9/10", "Step 1 scored 7. Final score: 2"):
+        v = LLMJudge(const(reply), on_error=0.0).score("i", "o")
+        assert v.score == 0.0 and v.reasoning == "unparseable", reply
 
 
 @pytest.mark.parametrize(
@@ -876,13 +909,18 @@ def test_provider_construction_error_is_not_a_zero_score():
     with pytest.raises(TypeError):
         judge.score("q", "a")
     metric = judge.as_metric()
-    with pytest.raises(TypeError):
+    with pytest.raises(TypeError) as raised:
         metric("a", "a")
-    # Through the harness it is at least never banked as an earned grade.
-    rep = EvaluationHarness([metric]).evaluate(
-        lambda x: "a", GoldenDataset.from_list([{"input": "q", "expected": "a"}])
-    )
-    assert rep.results[0].scores["llm_judge"] == judge.on_error
+    # A configuration error fails every row the same way, so it is marked
+    # fatal and the harness stops the run instead of reporting a column of
+    # `on_error` scores.
+    assert getattr(raised.value, "adapt_fatal", False) is True
+    with pytest.raises(Exception) as stopped:
+        EvaluationHarness([metric]).evaluate(
+            lambda x: "a", GoldenDataset.from_list([{"input": "q", "expected": "a"}])
+        )
+    chain = [stopped.value, stopped.value.__cause__]
+    assert any(isinstance(exc, TypeError) for exc in chain)
 
 
 @pytest.mark.parametrize(

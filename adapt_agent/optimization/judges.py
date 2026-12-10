@@ -19,7 +19,7 @@ Example::
     judge.score("What is 2+2?", "4", "4").score          # -> ~1.0
 
     # Use a different vendor for grading vs. the agent under optimization:
-    grader = GeminiJudge(model="gemini-3.5-flash")
+    grader = GeminiJudge(model="gemini-3.8-flash")
 
 Each judge's default model comes from the one table of defaults in
 :mod:`adapt_agent.optimization.providers` (``DEFAULT_MODELS``), so the two

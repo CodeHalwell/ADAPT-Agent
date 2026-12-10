@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from adapt_agent.exceptions import ConfigApplyError, ParameterWriteError
+
 logger = logging.getLogger(__name__)
 
 
@@ -38,6 +40,26 @@ class ParameterKind(str, Enum):
     ROUTING = "routing"  # orchestrator routing / handoff / topology knobs
     TOOL = "tool"  # framework tools / functions allow-lists and selection
     SKILL = "skill"  # named skills / plugins (e.g. Semantic-Kernel skills)
+
+
+def _detach(value: Any) -> Any:
+    """A copy of ``value`` that shares no list, dict or set with the original.
+
+    Only the built-in containers are rebuilt (recursively); everything inside
+    them -- strings, numbers, tools, clients -- is the same object, so nothing
+    that cannot be copied is touched and identity-based comparisons of live
+    objects still hold.
+    """
+    kind = type(value)
+    if kind is list:
+        return [_detach(v) for v in value]
+    if kind is tuple:
+        return tuple(_detach(v) for v in value)
+    if kind is dict:
+        return {k: _detach(v) for k, v in value.items()}
+    if kind is set:
+        return set(value)
+    return value
 
 
 @dataclass
@@ -82,10 +104,12 @@ class Parameter:
     component: str | None = None
     mutable: bool = True
     metadata: dict[str, Any] = field(default_factory=dict)
-    #: Set to ``True`` by :meth:`write` when the bound ``setter`` raises. Once a
-    #: write has failed the parameter is considered non-optimizable so the
-    #: optimizer stops trying to change a knob it cannot actually write. Not part
-    #: of the public constructor contract.
+    #: ``True`` while the most recent :meth:`write` failed; cleared by the next
+    #: successful one. Informational only: a failed write raises
+    #: :class:`~adapt_agent.exceptions.ParameterWriteError`, and no longer
+    #: retires the parameter (a setter rejecting *one* value -- a validated
+    #: field refusing ``temperature=3.0`` -- says nothing about the others).
+    #: Not part of the public constructor contract.
     _write_failed: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -103,11 +127,11 @@ class Parameter:
     def optimizable(self) -> bool:
         """``True`` if an optimizer is allowed to change this parameter.
 
-        A knob whose :meth:`write` has already failed (``_write_failed``) is no
-        longer optimizable: the binding is effectively read-only at runtime even
-        if a ``setter`` was supplied, so the optimizer must not keep retrying it.
+        A write that fails does **not** change this: the value that was
+        refused is recorded as a failed candidate and the others are still
+        tried (see :meth:`write`).
         """
-        return self.mutable and self.setter is not None and not self._write_failed
+        return self.mutable and self.setter is not None
 
     def read(self) -> Any:
         """Return the live value (via ``getter``) or the cached ``value``."""
@@ -123,29 +147,89 @@ class Parameter:
     def write(self, new_value: Any) -> None:
         """Write ``new_value`` onto the live component and update the cache.
 
-        A setter that *raises* (e.g. a frozen/read-only framework attribute that
-        only fails at write time) must never abort an optimization run. In that
-        case the exception is caught and logged, ``_write_failed`` is set so the
-        parameter becomes non-:attr:`optimizable`, and ``self.value`` is left
-        unchanged. Only the genuine "no setter" case still raises.
-
         Raises:
             ValueError: If the parameter has no setter (it is read-only).
+            ParameterWriteError: If the setter raised, or ran without effect --
+                the live value still reads as what it was before, and that is
+                not ``new_value``. Either way the value was **not** applied,
+                and saying nothing would let whatever is measured next be
+                attributed to a configuration the agent never had. ``value``
+                is left unchanged. The parameter stays optimizable: one
+                refused value is a failed candidate, not a dead knob.
         """
         if self.setter is None:
             raise ValueError(f"Parameter {self.name!r} is read-only (no setter)")
+        before = _MISSING
+        if self.getter is not None:
+            try:
+                before = self.getter()
+            except Exception:
+                before = _MISSING
         try:
-            self.setter(new_value)
-        except Exception:
-            # The bound attribute cannot actually be written (e.g. frozen). Mark
-            # the parameter non-optimizable and keep going rather than crashing
-            # the whole optimization run.
-            logger.warning(
-                "Parameter %r setter failed; marking non-optimizable", self.name, exc_info=True
-            )
+            # A copy, so the agent never holds the caller's object: an agent
+            # that appends to its few-shot list would otherwise be editing the
+            # candidate in the search space (and the recorded best_config).
+            self.setter(_detach(new_value))
+        except Exception as exc:
             self._write_failed = True
-            return
+            raise ParameterWriteError(
+                f"Parameter {self.name!r}: the setter rejected {_short(new_value)} "
+                f"({type(exc).__name__}: {exc})",
+                parameter=self.name,
+            ) from exc
+        if before is not _MISSING and self.getter is not None:
+            try:
+                after = self.getter()
+            except Exception:
+                after = _MISSING
+            if (
+                after is not _MISSING
+                and not _same(after, new_value)
+                and _same(after, before)
+                and not _same(before, new_value)
+            ):
+                # The setter returned normally and nothing changed. (A getter
+                # that reads back some *third* value is a setter normalising
+                # its input, which is fine.)
+                self._write_failed = True
+                raise ParameterWriteError(
+                    f"Parameter {self.name!r}: writing {_short(new_value)} had no effect "
+                    f"(it still reads {_short(after)}); the setter and getter are not bound "
+                    "to the same live value",
+                    parameter=self.name,
+                )
+        self._write_failed = False
         self.value = new_value
+
+    def violation(self, value: Any) -> str | None:
+        """Why ``value`` is not allowed for this parameter, or ``None``.
+
+        Numeric ``bounds`` are a constraint. ``candidates`` are a constraint
+        only for a **closed choice**: a model, hyperparameter or routing knob
+        that declares candidates and no bounds. There the list is the set of
+        values that exist (deployments, enum members), and a value outside it
+        is a typo or a stale file. For prompts, few-shot blocks, tools and
+        skills the candidates are a *search space*: proposers legitimately
+        write values outside them (an LLM-rewritten prompt, a tool subset).
+        The value the parameter currently holds is always allowed.
+        """
+        if self.bounds is not None:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            low, high = self.bounds
+            if value != value or value < low or value > high:  # NaN, or out of range
+                return f"{value!r} is outside bounds [{low!r}, {high!r}]"
+            return None
+        if self.candidates and self.kind in _CLOSED_CHOICE_KINDS:
+            if any(_same(value, option) for option in self.candidates):
+                return None
+            try:
+                if _same(value, self.read()):
+                    return None
+            except Exception:
+                pass
+            return f"{_short(value)} is not one of the declared candidates {self.candidates!r}"
+        return None
 
     def enumerate_candidates(self, *, numeric_points: int = 5) -> list[Any]:
         """Return the discrete search space for this parameter.
@@ -204,6 +288,13 @@ class Parameter:
             ):
                 return int(round(raw))
         return round(raw, 6)
+
+
+#: Kinds whose ``candidates`` (without ``bounds``) are the complete set of
+#: legal values rather than suggestions for a proposer to build on.
+_CLOSED_CHOICE_KINDS = frozenset(
+    {ParameterKind.MODEL, ParameterKind.HYPERPARAM, ParameterKind.ROUTING}
+)
 
 
 class SearchSpace:
@@ -275,31 +366,127 @@ class SearchSpace:
         return [p for p in self._params.values() if p.optimizable]
 
     def snapshot(self) -> dict[str, Any]:
-        """Capture the current live value of every parameter."""
-        return {name: param.read() for name, param in self._params.items()}
+        """Capture the current live value of every parameter.
 
-    def apply(self, config: dict[str, Any]) -> None:
-        """Write a (partial) configuration onto the live components.
-
-        Unknown keys are ignored so a configuration produced for one search
-        space can be applied to a compatible subset without error. Read-only
-        parameters in ``config`` are silently skipped.
+        Lists, dicts and sets are copied. A getter may hand back the agent's
+        own container, and a setter may write into it in place; a snapshot
+        that aliased it would silently become whatever was written next, and
+        "restore" would then restore the candidate.
         """
+        return {name: _detach(param.read()) for name, param in self._params.items()}
+
+    def check(self, config: dict[str, Any]) -> ConfigApplyError | None:
+        """Validate ``config`` against this space without writing anything.
+
+        Returns the :class:`~adapt_agent.exceptions.ConfigApplyError` a strict
+        :meth:`apply` would raise, or ``None`` when the config applies cleanly.
+        """
+        unknown = [name for name in config if name not in self._params]
+        read_only = [
+            name for name in config if name in self._params and not self._params[name].optimizable
+        ]
+        out_of_bounds: dict[str, Any] = {}
+        details: list[str] = []
         for name, value in config.items():
             param = self._params.get(name)
-            if param is not None and param.optimizable:
+            if param is None or not param.optimizable:
+                continue
+            problem = param.violation(value)
+            if problem is not None:
+                out_of_bounds[name] = value
+                details.append(f"{name}: {problem}")
+        if not (unknown or read_only or out_of_bounds):
+            return None
+        parts: list[str] = []
+        if unknown:
+            known = ", ".join(sorted(self._params)) or "(none)"
+            parts.append(f"unknown parameter(s) {sorted(unknown)!r} (this agent has: {known})")
+        if read_only:
+            parts.append(f"read-only parameter(s) {sorted(read_only)!r}")
+        parts.extend(details)
+        return ConfigApplyError(
+            "Cannot apply configuration: " + "; ".join(parts) + ". Nothing was written.",
+            unknown=unknown,
+            read_only=read_only,
+            out_of_bounds=out_of_bounds,
+        )
+
+    def apply(self, config: dict[str, Any], *, strict: bool = True) -> None:
+        """Write a (partial) configuration onto the live components.
+
+        Args:
+            config: ``{parameter name: value}``.
+            strict: ``True`` (default) validates the whole config first and
+                raises :class:`~adapt_agent.exceptions.ConfigApplyError` --
+                writing nothing -- when a key names no parameter, names a
+                read-only one, or carries a value outside the parameter's
+                ``bounds``. A tuned file whose knob was renamed by a framework
+                upgrade then fails at load time instead of silently running the
+                untuned agent. ``False`` restores the lenient behaviour: such
+                keys are skipped and bounds are not checked (for applying one
+                config to a deliberately smaller agent).
+
+        Raises:
+            ConfigApplyError: See ``strict``.
+            ParameterWriteError: If a setter raised or had no effect. The
+                parameters already written by this call are rolled back first,
+                so a failed apply leaves the agent as it found it.
+        """
+        if strict:
+            problem = self.check(config)
+            if problem is not None:
+                raise problem
+        written: list[tuple[Parameter, Any]] = []
+        for name, value in config.items():
+            param = self._params.get(name)
+            if param is None or not param.optimizable:
+                continue
+            previous = _detach(param.read())
+            try:
                 param.write(value)
+            except ParameterWriteError:
+                for done, old in reversed(written):
+                    try:
+                        done.write(old)
+                    except Exception:  # best effort; the original error is the story
+                        logger.warning(
+                            "Could not roll back %r after a failed apply", done.name, exc_info=True
+                        )
+                raise
+            written.append((param, previous))
 
     def restore(self, snapshot: dict[str, Any]) -> None:
-        """Restore values captured by :meth:`snapshot` (best-effort)."""
+        """Restore values captured by :meth:`snapshot`.
+
+        Every parameter is attempted, so one failure does not strand the rest.
+
+        Raises:
+            ParameterWriteError: If, after trying them all, some parameter's
+                live value is still not its snapshot value. A restore that
+                fails silently leaves the caller's agent in a candidate state
+                it believes it has left.
+        """
+        failed: list[str] = []
         for name, value in snapshot.items():
             param = self._params.get(name)
-            if param is not None and param.setter is not None:
-                try:
-                    param.write(value)
-                except Exception:
-                    # Restoration must never raise mid-cleanup.
-                    param.value = value
+            if param is None or param.setter is None:
+                continue
+            try:
+                param.write(value)
+            except Exception as exc:
+                if _same(param.read(), value):
+                    # Nothing to restore: the live value is already right (a
+                    # frozen attribute that was never changed, say).
+                    param._write_failed = False
+                    continue
+                logger.error("Could not restore parameter %r: %s", name, exc)
+                failed.append(name)
+        if failed:
+            raise ParameterWriteError(
+                f"Could not restore parameter(s) {failed!r} to their snapshot values; the live "
+                "agent is NOT in the state the snapshot describes",
+                parameter=", ".join(failed),
+            )
 
     def grid(self, *, numeric_points: int = 5, max_configs: int = 256) -> list[dict[str, Any]]:
         """Enumerate the Cartesian product of all optimizable candidate sets.
@@ -322,6 +509,27 @@ class SearchSpace:
     def sample_config(self, rng: random.Random) -> dict[str, Any]:
         """Draw a random whole-space configuration of optimizable parameters."""
         return {param.name: param.sample(rng) for param in self.optimizable()}
+
+
+_MISSING: Any = object()
+
+
+def _same(a: Any, b: Any) -> bool:
+    """Equality that never raises (live objects may compare badly)."""
+    if a is b:
+        return True
+    try:
+        return bool(a == b)
+    except Exception:
+        return False
+
+
+def _short(value: Any, limit: int = 60) -> str:
+    try:
+        text = repr(value)
+    except Exception:
+        text = f"<{type(value).__name__}>"
+    return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
 __all__ = ["ParameterKind", "Parameter", "SearchSpace"]

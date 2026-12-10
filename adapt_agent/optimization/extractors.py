@@ -43,6 +43,8 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from adapt_agent.optimization.pricing import usage_cost
+
 #: Decides whether an unwrapper applies to a value.
 ExtractorPredicate = Callable[[Any], bool]
 
@@ -136,16 +138,263 @@ def _unwrap_crewai_output(value: Any) -> Any:
     return getattr(value, "raw", None)
 
 
+def _is_openai_agents_item(value: Any) -> bool:
+    """OpenAI Agents SDK run item: wraps a Responses item as ``raw_item``."""
+    return (
+        not isinstance(value, Mapping)
+        and hasattr(value, "agent")
+        and getattr(value, "raw_item", None) is not None
+    )
+
+
+def _unwrap_openai_agents_item(value: Any) -> Any:
+    return value.raw_item
+
+
+def _is_crewai_task_output(value: Any) -> bool:
+    """CrewAI ``TaskOutput``: one task's raw text plus the task it answers."""
+    return (
+        isinstance(getattr(value, "raw", None), str)
+        and hasattr(value, "description")
+        and hasattr(value, "agent")
+    )
+
+
+def _is_model_response(value: Any) -> bool:
+    """Pydantic AI ``ModelResponse``: ``kind == "response"`` plus ``parts``."""
+    return getattr(value, "kind", None) == "response" and isinstance(
+        getattr(value, "parts", None), Sequence
+    )
+
+
+def _unwrap_model_response(value: Any) -> Any:
+    """Join the text parts; tool calls and thinking parts are not the answer."""
+    texts = [
+        part.content
+        for part in value.parts
+        if getattr(part, "part_kind", None) == "text" and isinstance(part.content, str)
+    ]
+    if texts:
+        return "".join(texts)
+    # A structured run answers through its output tool (``final_result`` by
+    # default): the arguments of that call *are* the answer.
+    for part in value.parts:
+        if getattr(part, "part_kind", None) != "tool-call":
+            continue
+        if not str(getattr(part, "tool_name", "")).startswith("final_result"):
+            continue
+        args = getattr(part, "args", None)
+        if isinstance(args, str) and args.strip():
+            return args
+        if isinstance(args, Mapping):
+            try:
+                return json.dumps(dict(args), default=str)
+            except (TypeError, ValueError):
+                return None
+    return ""
+
+
 def _is_claude_result_message(value: Any) -> bool:
-    """Claude Agent SDK ``ResultMessage``: final ``result`` text + ``subtype``."""
+    """Claude Agent SDK ``ResultMessage``: final ``result`` text + ``subtype``.
+
+    An *error* result (``is_error`` set, or an ``error_*`` subtype such as
+    ``error_max_turns``) matches too, even though it carries no ``result``
+    text: it is the run's terminal message, and it says there is no answer.
+    """
     if not hasattr(value, "subtype"):
         return False
     result = getattr(value, "result", None)
-    return isinstance(result, str)
+    return isinstance(result, str) or _is_error_result(value)
+
+
+def _is_error_result(value: Any) -> bool:
+    """A terminal run-result message reporting that the run failed.
+
+    Shape-based (Claude Agent SDK ``ResultMessage``): a ``subtype`` *and* a
+    ``result`` slot, with ``is_error`` true or an ``error*`` subtype. A stream
+    that ends in one has no final answer -- text an earlier turn produced on
+    the way to the failure is not it.
+    """
+    if not (hasattr(value, "subtype") and hasattr(value, "result")):
+        return False
+    if getattr(value, "is_error", False) is True:
+        return True
+    subtype = getattr(value, "subtype", None)
+    return isinstance(subtype, str) and subtype.lower().startswith("error")
 
 
 def _unwrap_claude_result_message(value: Any) -> Any:
+    if _is_error_result(value):
+        return ""
     return getattr(value, "result", None)
+
+
+# -- message roles ---------------------------------------------------------------
+
+#: Item ``type`` values that are tool traffic or reasoning, never the answer
+#: (OpenAI Responses input/output items). Specific enough to need no
+#: ``content`` beside them.
+_TOOL_ITEM_TYPES = frozenset(
+    {
+        "function_call_output",
+        "computer_call_output",
+        "reasoning",
+        "tool_result",
+    }
+)
+
+#: Item ``type`` values that are the *assistant* calling a tool: a turn of the
+#: agent's that carries no answer. A run whose last assistant item is one of
+#: these stopped on a tool call.
+_TOOL_CALL_ITEM_TYPES = frozenset({"function_call", "computer_call"})
+
+_ASSISTANT_ROLES = frozenset({"assistant", "ai", "model", "aimessage", "assistantmessage"})
+_OTHER_ROLES = frozenset(
+    {
+        "user",
+        "human",
+        "system",
+        "developer",
+        "tool",
+        "function",
+        "tool_result",
+        "humanmessage",
+        "usermessage",
+        "systemmessage",
+        "toolmessage",
+        "functionmessage",
+    }
+)
+
+
+def _role_token(raw: Any) -> str | None:
+    """Normalise a role-ish value (string or enum) to a known role token."""
+    raw = getattr(raw, "value", raw)
+    if not isinstance(raw, str):
+        return None
+    token = raw.strip().lower()
+    if token.endswith("chunk"):  # LangChain streaming: "AIMessageChunk"
+        token = token[: -len("chunk")]
+    if token in _ASSISTANT_ROLES:
+        return "assistant"
+    if token in _OTHER_ROLES:
+        return "other"
+    return None
+
+
+def _message_role(item: Any) -> str | None:
+    """Classify a stream element as ``"assistant"``, ``"other"`` or unknown.
+
+    ``"other"`` covers every speaker whose text is *not* the agent's answer:
+    the user's prompt, a system prompt, a tool call or a tool result. ``None``
+    means the element is not recognisably a conversation turn (a plain record,
+    a content block, a framework result object), so role filtering does not
+    apply to it.
+
+    A ``role`` or ``type`` field alone does not make something a message: a
+    record such as ``{"name": "Ann", "role": "developer"}`` or ``{"type":
+    "tool", "name": "hammer"}`` is data. The element must also carry
+    ``content`` or ``parts``. Recognised: OpenAI / Anthropic / Gemini dicts
+    and SDK objects, Microsoft Agent Framework's enum-like role, a LangChain
+    ``type`` (``human`` / ``ai`` / ``tool`` / ...), OpenAI Responses items
+    (``function_call``, ``function_call_output``, ``reasoning``), a Google
+    ADK event's ``author`` and ``content.role``, Pydantic AI's ``kind``, and
+    -- for the Claude Agent SDK, whose message classes carry neither -- the
+    class name (``UserMessage`` / ``AssistantMessage`` / ``SystemMessage``).
+    """
+    if item is None or isinstance(item, (str, bytes, int, float, bool)):
+        return None
+    if isinstance(item, Mapping):
+        if item.get("type") in _TOOL_ITEM_TYPES:
+            return "other"
+        if item.get("type") in _TOOL_CALL_ITEM_TYPES and "call_id" in item:
+            return "assistant"
+        if not ("content" in item or "parts" in item):
+            return None
+        for key in ("role", "type"):
+            role = _role_token(item.get(key))
+            if role is not None:
+                return role
+        return None
+    try:
+        raw_item = getattr(item, "raw_item", None)
+        if raw_item is not None and hasattr(item, "agent"):
+            # OpenAI Agents SDK run item (MessageOutputItem, ToolCallItem, ...):
+            # the role is the wrapped Responses item's.
+            return _message_role(raw_item)
+        if getattr(item, "type", None) in _TOOL_ITEM_TYPES:
+            return "other"
+        if getattr(item, "type", None) in _TOOL_CALL_ITEM_TYPES and hasattr(item, "call_id"):
+            return "assistant"
+        kind = getattr(item, "kind", None)  # Pydantic AI ModelRequest / ModelResponse
+        if kind in ("request", "response") and hasattr(item, "parts"):
+            return "assistant" if kind == "response" else "other"
+        class_name = type(item).__name__.lower()
+        # Only ``*Message`` class names: a record class that happens to be
+        # called ``Model`` or ``Tool`` is not a conversation turn.
+        by_class = _role_token(class_name) if class_name.endswith("message") else None
+        content = getattr(item, "content", None)
+        if content is None and not hasattr(item, "parts"):
+            # No content at all: a Claude ``SystemMessage`` is still a turn
+            # (by class), anything else is not a message.
+            return by_class if not hasattr(item, "content") else (by_class or _role_of_attrs(item))
+        if hasattr(content, "parts"):  # Google ADK event wrapping a GenAI Content
+            role = _role_token(getattr(content, "role", None))
+            if role is not None:
+                return role
+            if _role_token(getattr(item, "author", None)) == "other":
+                return "other"
+            return by_class
+        return _role_of_attrs(item) or by_class
+    except Exception:
+        return None
+
+
+def _role_of_attrs(item: Any) -> str | None:
+    for name in ("role", "type"):
+        role = _role_token(getattr(item, name, None))
+        if role is not None:
+            return role
+    return None
+
+
+def _turn_is_empty(item: Any) -> bool:
+    """Whether an assistant turn is *recognisably* empty, not merely unreadable.
+
+    True for ``content`` that is ``None``, blank, or a list of parts with no
+    text (a turn that only called a tool). False for a shape this module does
+    not know how to read -- that falls back to scanning the stream as before
+    rather than declaring the answer empty.
+    """
+    raw_item = None if isinstance(item, Mapping) else getattr(item, "raw_item", None)
+    if raw_item is not None and hasattr(item, "agent"):
+        return _turn_is_empty(raw_item)
+    item_type = item.get("type") if isinstance(item, Mapping) else getattr(item, "type", None)
+    if item_type in _TOOL_CALL_ITEM_TYPES:
+        return True
+    if not isinstance(item, Mapping) and _is_model_response(item):
+        # Pydantic AI: a response whose only part is the output-tool call is
+        # a structured answer, not an empty turn.
+        return bool(_unwrap_model_response(item) == "")
+    if isinstance(item, Mapping):
+        if "content" not in item and "parts" not in item:
+            return False
+        content: Any = item.get("content", item.get("parts"))
+    else:
+        if not (hasattr(item, "content") or hasattr(item, "parts")):
+            return False
+        content = getattr(item, "content", None)
+        if content is None and hasattr(item, "parts"):
+            content = getattr(item, "parts", None)
+    if hasattr(content, "parts"):
+        content = getattr(content, "parts", None)
+    if content is None:
+        return True
+    if isinstance(content, str):
+        return not content.strip()
+    if isinstance(content, Sequence) and not isinstance(content, bytes):
+        return not _parts_text(content)
+    return False
 
 
 def _is_maf_response(value: Any) -> bool:
@@ -163,10 +412,17 @@ def _is_maf_response(value: Any) -> bool:
 
 
 def _unwrap_maf_response(value: Any) -> Any:
+    messages = getattr(value, "messages", None)
+    # ``text`` concatenates every message. A response normally holds only the
+    # agent's own, but if a user or tool message is in there the message list
+    # is read instead, so the role rules apply and the prompt is not scored.
+    if isinstance(messages, Sequence) and not isinstance(messages, (str, bytes)):
+        if any(_message_role(message) == "other" for message in messages):
+            return messages
     text = getattr(value, "text", None)
     if isinstance(text, str) and text.strip():
         return text
-    return getattr(value, "messages", None)
+    return messages
 
 
 def _is_chat_message(value: Any) -> bool:
@@ -177,7 +433,10 @@ def _is_chat_message(value: Any) -> bool:
     """
     if not hasattr(value, "content"):
         return False
-    return hasattr(value, "role") or hasattr(value, "type")
+    if hasattr(value, "role") or hasattr(value, "type"):
+        return True
+    # Claude Agent SDK messages carry neither: ``AssistantMessage(content=[...])``.
+    return type(value).__name__.lower().endswith("message")
 
 
 def _unwrap_chat_message(value: Any) -> Any:
@@ -242,6 +501,47 @@ def _unwrap_object_attrs(value: Any) -> Any:
     return None
 
 
+#: Content-part ``type`` values that never carry the answer, even when the
+#: part has a ``text`` field of its own.
+_NON_ANSWER_PART_TYPES = frozenset(
+    {
+        "thinking",
+        "redacted_thinking",
+        "reasoning",
+        "tool_use",
+        "server_tool_use",
+        "tool_result",
+        "function_call",
+        "function_call_output",
+    }
+)
+
+
+def _is_message_mapping(value: Any) -> bool:
+    """A chat message as a plain dict: a speaker plus ``content`` or ``parts``.
+
+    ``{"role": "assistant", "content": [...]}`` (OpenAI / Anthropic),
+    ``{"role": "model", "parts": [...]}`` (Gemini), ``{"type": "ai", "content":
+    ...}`` (a dumped LangChain message).
+    """
+    if not isinstance(value, Mapping):
+        return False
+    if not ("role" in value or "type" in value):
+        return False
+    return "content" in value or "parts" in value
+
+
+def _unwrap_message_mapping(value: Any) -> Any:
+    content = value.get("content", value.get("parts"))
+    if isinstance(content, str):
+        return content
+    if isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
+        return _parts_text(content)
+    if isinstance(content, Mapping) and isinstance(content.get("parts"), Sequence):
+        return _parts_text(content["parts"])
+    return None
+
+
 def _parts_text(parts: Sequence[Any]) -> str | None:
     """Join the text carried by content parts (dicts, part objects, or strings).
 
@@ -253,8 +553,16 @@ def _parts_text(parts: Sequence[Any]) -> str | None:
         if isinstance(part, str):
             text: Any = part
         elif isinstance(part, Mapping):
+            if part.get("type") in _NON_ANSWER_PART_TYPES or part.get("thought") is True:
+                continue
             text = part.get("text")
         else:
+            # A Gemini thought part carries ``text`` too (``thought=True``);
+            # it is the model's reasoning, not its answer.
+            if getattr(part, "type", None) in _NON_ANSWER_PART_TYPES:
+                continue
+            if getattr(part, "thought", None) is True:
+                continue
             text = getattr(part, "text", None)
         if isinstance(text, str) and text:
             texts.append(text)
@@ -268,10 +576,14 @@ def _parts_text(parts: Sequence[Any]) -> str | None:
 _BUILTIN_EXTRACTORS: list[tuple[str, ExtractorPredicate, ExtractorFn]] = [
     ("pydantic_ai_result", _is_pydantic_ai_result, _unwrap_pydantic_ai_result),
     ("openai_agents_result", _is_openai_agents_result, _unwrap_openai_agents_result),
+    ("openai_agents_item", _is_openai_agents_item, _unwrap_openai_agents_item),
     ("crewai_output", _is_crewai_output, _unwrap_crewai_output),
+    ("crewai_task_output", _is_crewai_task_output, _unwrap_crewai_output),
+    ("pydantic_ai_model_response", _is_model_response, _unwrap_model_response),
     ("claude_result_message", _is_claude_result_message, _unwrap_claude_result_message),
     ("microsoft_agent_framework_response", _is_maf_response, _unwrap_maf_response),
     ("chat_message", _is_chat_message, _unwrap_chat_message),
+    ("chat_message_mapping", _is_message_mapping, _unwrap_message_mapping),
     ("google_adk_event", _is_adk_event, _unwrap_adk_event),
     ("content_parts", _is_content_parts, _unwrap_content_parts),
     ("mapping_keys", _is_mapping, _unwrap_mapping),
@@ -479,6 +791,25 @@ def _unwrap_stream(value: Sequence[Any], depth: int) -> Any:
     for item in reversed(value):
         if item is None or isinstance(item, (str, bytes, int, float, bool)):
             continue
+        if _is_error_result(item):
+            # The run failed: there is no payload, and what an earlier turn
+            # said on the way to the failure is not one.
+            return ""
+        role = _message_role(item)
+        if role == "other":
+            # The user's prompt or a tool result is never the agent's answer.
+            continue
+        if role == "assistant":
+            # The final assistant turn *is* the answer, even when it is empty.
+            # When it cannot be peeled here (a plain ``{"role", "content"}``
+            # dict), the stream goes back whole and text extraction -- which
+            # applies the same role rules -- reads the answer out of it.
+            if _turn_is_empty(item):
+                return ""  # the run stopped on a tool call, or said nothing
+            unwrapped = _unwrap_envelope(item, depth - 1)
+            if unwrapped is item or unwrapped is None or unwrapped == "":
+                return value
+            return unwrapped
         if _is_declared_model(item) and not _is_recognised_wrapper(item):
             # A list of declared *records* is the answer, not a stream with the
             # answer in its last element. Converting one and returning it would
@@ -636,10 +967,36 @@ def _extract_sequence(value: Sequence[Any], depth: int) -> Any:
     """Scan a message/event stream from the end for the final extractable text."""
     if not value:
         return ""
+    conversation = False
+    unreadable = False
     for item in reversed(value):
+        if _is_error_result(item):
+            # The run ended in an error result (e.g. Claude ``error_max_turns``):
+            # there is no answer, and interim text from an earlier turn must
+            # not be scored as one.
+            return ""
+        role = _message_role(item)
+        if role == "other":
+            # A user prompt, system prompt or tool result is never the answer.
+            # Scoring it would let an agent that said nothing "answer" with
+            # the question, or with whatever a tool returned.
+            conversation = True
+            continue
         extracted = _extract(item, depth - 1)
         if isinstance(extracted, str) and extracted.strip():
             return extracted
+        if role == "assistant" and _turn_is_empty(item):
+            # The *final* assistant turn is the answer. If it is empty (the
+            # run stopped on a tool call, or the model returned nothing), the
+            # output is empty -- an earlier turn's text is not the answer.
+            # A turn this module simply cannot read is different: the scan
+            # carries on, as it always did.
+            return ""
+        if role == "assistant":
+            unreadable = True
+    if conversation and not unreadable:
+        # A conversation with no assistant turn at all: the agent said nothing.
+        return ""
     # No element yielded text: hand the sequence back unchanged so structured
     # outputs (e.g. a list of records scored by a custom metric) survive.
     return value
@@ -1102,12 +1459,34 @@ def extract_usage(value: Any) -> dict[str, float] | None:
     used alone so per-message usage is not double counted.
 
     Keys, when present: ``input_tokens``, ``output_tokens``, ``total_tokens``,
-    ``cost_usd``.
+    ``cost_usd``. A framework that reports tokens but no cost gets a
+    ``cost_usd`` when a price is registered for the run's model -- or a
+    ``"*"`` default -- with
+    :func:`adapt_agent.optimization.pricing.set_model_prices`, so cost budgets
+    work for it too.
     """
     try:
-        return _extract_usage(value, 3)
+        usage = _extract_usage(value, 3)
+        if (
+            usage
+            and "cost_usd" not in usage
+            and ("input_tokens" in usage or "output_tokens" in usage)
+        ):
+            cost = usage_cost(_run_model(value), usage)
+            if cost is not None:
+                usage["cost_usd"] = cost
+        return usage
     except Exception:  # usage is advisory; never let it fail a row
         return None
+
+
+def _run_model(value: Any) -> str | None:
+    """The model a run result names (``model`` / ``model_name``), if any."""
+    for name in ("model", "model_name"):
+        raw = _get(value, name)
+        if isinstance(raw, str) and raw.strip():
+            return raw
+    return None
 
 
 def _extract_usage(value: Any, depth: int) -> dict[str, float] | None:

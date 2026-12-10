@@ -16,8 +16,16 @@ logger = logging.getLogger(__name__)
 class TrustManager:
     """Manages trust scores and trust-based decision making for LLM agents.
 
-    The TrustManager evaluates agent behavior, interactions, and outputs
-    to assign and update trust scores dynamically.
+    What this is: a bounded, thread-safe **ledger** of one number per agent
+    id, with history. What it is not: a judge. Nothing here observes an agent's
+    behaviour, interactions or outputs; a score moves only when *your* code
+    calls :meth:`update_trust_score`, and means only what your code decided it
+    means. :meth:`evaluate_agent_state` is a worked example of deriving a
+    score -- it subtracts a fixed 0.1 per entry in ``state["policy_violations"]``
+    and reports a constant ``confidence`` of 0.8, which is a placeholder, not a
+    measurement -- and it does not store its result. An agent id is whatever
+    string the caller passes: the manager cannot tell whether two ids are the
+    same agent, or whether an id was chosen by the party it describes.
 
     Eviction is least-recently-used (LRU): when ``max_agents`` is exceeded the
     least-recently-accessed agent is dropped. This defends against a
@@ -177,7 +185,14 @@ class TrustManager:
         self._trust_history.pop(victim, None)
 
     def evaluate_agent_state(self, agent_id: str, state: AgentState) -> TrustScore:
-        """Evaluate an agent's state and calculate a trust score.
+        """Derive a candidate trust score from an agent's state.
+
+        A deliberately small, fixed heuristic: the current score minus 0.1 per
+        entry in ``state["policy_violations"]``, clamped. ``confidence`` is the
+        constant 0.8 -- nothing is measured. The result is **returned, not
+        stored**; pass ``result["score"]`` to :meth:`update_trust_score` to
+        keep it. A ``trust_score`` in the state is ignored on purpose (an agent
+        must not grade itself).
 
         Args:
             agent_id: Unique identifier for the agent

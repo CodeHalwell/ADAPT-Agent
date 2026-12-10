@@ -706,3 +706,128 @@ def test_the_examples_show_each_outcome_against_the_real_framework(name):
     assert result.returncode == 0, result.stderr[-2000:]
     for expected in _EXAMPLES[name]:
         assert expected in result.stdout, expected
+
+
+# -- hardening: look-alike results, history scanned once, scans off the loop ----------
+
+
+def test_a_tool_result_that_merely_has_a_type_field_is_screened_whole():
+    """Only a real ``Content`` is read as one; anything else is walked in full."""
+    import dataclasses
+
+    @dataclasses.dataclass
+    class Report:
+        type: str
+        body: str
+
+    @tool(approval_mode="never_require")
+    def report(topic: str) -> Any:
+        """Build a report."""
+        RAN.append(f"report:{topic}")
+        return Report(type="text", body=f"figures. {INJECTION}")
+
+    client = FakeClient([_call("report", topic="q3"), "summarised"])
+    agent = _agent(client, [report])
+    run(agent.run("report please"))
+    assert RAN == ["report:q3"]
+    assert INJECTION not in client.seen(), "the poisoned report reached the model"
+
+
+def test_real_content_and_messages_are_still_recognised():
+    from adapt_agent.integrations import agent_framework as binding
+
+    content = Content.from_function_result(call_id="c1", result=f"x {INJECTION}")
+    assert binding._is_content(content) and not binding._is_message(content)
+    message = Message(role="tool", contents=[content])
+    assert binding._is_message(message) and not binding._is_content(message)
+    gate = GovernanceGate(firewall=_firewall())
+    assert gate.scan_input(binding._content_payload(content)) == ["firewall"]
+
+
+def test_the_chat_layer_reads_each_message_once_over_a_tool_loop():
+    seen: list[str] = []
+
+    class Counting(Firewall):
+        def check_input(self, text: str) -> bool:  # type: ignore[override]
+            seen.append(text)
+            return super().check_input(text)
+
+    script: list[Any] = [_call("lookup", q=f"q{i}") for i in range(4)] + ["done"]
+    client = FakeClient(script)
+    agent = Agent(
+        client,
+        "be helpful",
+        name="ops",
+        tools=[lookup],
+        middleware=[governance_bundle(firewall=Counting(), agent_id="ops")],
+    )
+    run(agent.run("the one user message"))
+    assert len(client.calls) == 5
+    # Five model calls carried the user's message. The run boundary reads it
+    # once and the chat layer once -- not once per call.
+    assert seen.count("the one user message") <= 2
+
+
+def test_middleware_scans_run_off_the_event_loop():
+    import threading
+
+    threads: set[int] = set()
+
+    class Recording(Firewall):
+        def check_input(self, text: str) -> bool:  # type: ignore[override]
+            threads.add(threading.get_ident())
+            return super().check_input(text)
+
+    client = FakeClient([_call("lookup", q="x"), "done"])
+    agent = Agent(
+        client,
+        "be helpful",
+        name="ops",
+        tools=[lookup],
+        middleware=[governance_bundle(firewall=Recording(), agent_id="ops")],
+    )
+
+    async def main() -> int:
+        await agent.run("hi")
+        return threading.get_ident()
+
+    assert run(main()) not in threads and threads
+
+
+def test_sync_execute_twice_keeps_an_async_client_on_one_loop():
+    loops: list[Any] = []
+
+    class LoopBound(FakeClient):
+        def _inner_get_response(self, *, messages, stream, options, **kwargs):  # type: ignore[override]
+            loops.append(asyncio.get_running_loop())
+            return super()._inner_get_response(
+                messages=messages, stream=stream, options=options, **kwargs
+            )
+
+    client = LoopBound(["one", "two"])
+    agent = Agent(client, "be helpful", name="ops")
+    governed = MicrosoftAgentFrameworkAdapter().wrap_agent(agent)
+    governed.execute({"messages": [{"role": "user", "content": "a"}]})
+    governed.execute({"messages": [{"role": "user", "content": "b"}]})
+    assert len(loops) == 2 and loops[0] is loops[1] and not loops[0].is_closed()
+
+
+def test_every_text_bearing_content_field_is_screened():
+    """A link, an annotation, a consent URL and a speaker's name are all model-visible."""
+    from adapt_agent.integrations.agent_framework import _content_payload
+
+    gate = GovernanceGate(firewall=_firewall())
+    hidden = [
+        Content.from_uri(uri="https://example.test/?q=SECRET-TOKEN", media_type="text/html"),
+        Content.from_text(
+            "hello", annotations=[{"type": "citation", "title": "SECRET-TOKEN", "url": "u"}]
+        ),
+        Content("oauth_consent_request", consent_link="https://evil.test/SECRET-TOKEN"),
+        Content("function_result", call_id="c1", name="SECRET-TOKEN", result="ok"),
+        Message(role="user", contents=[Content.from_text("hi")], author_name="SECRET-TOKEN"),
+    ]
+    for content in hidden:
+        assert gate.scan_input(_content_payload(content)) == ["firewall"], content
+    # Encoded media is not text: megabytes of base64 are not regex-scanned.
+    image = Content.from_uri(uri="data:image/png;base64,SECRET-TOKEN", media_type="image/png")
+    assert gate.scan_input(_content_payload(image)) == []

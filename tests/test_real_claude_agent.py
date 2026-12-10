@@ -1,20 +1,24 @@
 """The Claude Agent SDK binding, against the installed SDK's own types.
 
-The SDK shells out to the Claude Code CLI, so a real ``query()`` cannot run
-offline and none of these tests tries. What *can* be checked is everything on
+The SDK shells out to the Claude Code CLI; these tests do not start it. What
+they check is everything on
 the Python side of the control channel: the hooks are real ``HookMatcher``
 objects, the callbacks are called with inputs shaped exactly like the SDK's
 ``*HookInput`` TypedDicts, and every returned dict is validated *programmatically*
 against the SDK's output TypedDicts -- so a key the SDK renames fails here.
 
-What is NOT verified: how the CLI acts on these outputs (that ``deny`` stops a
-tool, that ``updatedToolOutput`` reaches the model, that ``on_failure="block"``
-fires). Those claims rest on the SDK's own documentation strings.
+The last section goes one step further and drives the SDK's own client and
+control protocol against a stand-in for the CLI process.
+
+What is NOT verified here: how the CLI acts on these outputs (that ``deny``
+stops a tool, that ``updatedToolOutput`` reaches the model, that a hook timeout
+refuses). ``tests/test_real_claude_cli.py`` drives the real CLI for that.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import typing
 from collections.abc import Iterator
 from typing import Any
@@ -41,7 +45,12 @@ BASE = {"session_id": "s1", "transcript_path": "/tmp/t.jsonl", "cwd": "/work"}
 
 
 def _hints(td: Any) -> dict[str, Any]:
-    return typing.get_type_hints(td)
+    # typing_extensions' version strips its own ``NotRequired`` wrapper; on
+    # Python 3.13 the standard one leaves it in place and the literal's values
+    # are then one level further down.
+    import typing_extensions
+
+    return typing_extensions.get_type_hints(td)
 
 
 def assert_conforms(output: dict[str, Any], event: str) -> None:
@@ -626,3 +635,208 @@ def test_a_plain_query_function_is_not_mistaken_for_a_client() -> None:
 
     assert not _is_sdk_client(make_query("x"))
     assert not _is_sdk_client(sdk.query)
+
+
+# -- the SDK's own control protocol, against a stand-in for the CLI ----------------------
+#
+# Everything above calls the hook callbacks directly. These go through the SDK's
+# client and its control protocol instead: the hooks are registered by the real
+# `initialize` request and invoked by real `hook_callback` / `can_use_tool`
+# requests, and what is checked is what the SDK writes back on the wire. Only
+# the CLI process on the other end is replaced.
+
+
+class _FakeCLI(sdk.Transport):
+    """A transport that answers ``initialize`` and lets a test play the CLI."""
+
+    def __init__(self, *, honours_on_failure: bool = True) -> None:
+        self.honours_on_failure = honours_on_failure
+        self.initialize: dict[str, Any] = {}
+        self._inbox: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self._answers: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._count = 0
+
+    async def connect(self) -> None:
+        return None
+
+    async def write(self, data: str) -> None:
+        for line in filter(None, data.splitlines()):
+            message = json.loads(line)  # everything the SDK sends must be JSON
+            if message["type"] == "control_request":
+                request = message["request"]
+                reply: dict[str, Any] = {}
+                if request["subtype"] == "initialize":
+                    self.initialize = request
+                    reply = {
+                        "hook_on_failure_supported": self.honours_on_failure,
+                        "hooks_applied": True,
+                    }
+                await self._inbox.put(
+                    {
+                        "type": "control_response",
+                        "response": {
+                            "subtype": "success",
+                            "request_id": message["request_id"],
+                            "response": reply,
+                        },
+                    }
+                )
+            elif message["type"] == "control_response":
+                answer = message["response"]
+                self._answers[answer["request_id"]].set_result(answer)
+
+    async def read_messages(self) -> Any:
+        while (message := await self._inbox.get()) is not None:
+            yield message
+
+    async def close(self) -> None:
+        await self._inbox.put(None)
+
+    def is_ready(self) -> bool:
+        return True
+
+    async def end_input(self) -> None:
+        return None
+
+    async def ask(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Send one control request, as the CLI would, and return the SDK's answer."""
+        self._count += 1
+        request_id = f"cli_{self._count}"
+        self._answers[request_id] = asyncio.get_running_loop().create_future()
+        await self._inbox.put(
+            {"type": "control_request", "request_id": request_id, "request": request}
+        )
+        answer = await asyncio.wait_for(self._answers[request_id], 10)
+        assert answer["subtype"] == "success", answer
+        return answer["response"]
+
+    def callback_id(self, event: str) -> str:
+        ((callback_id,),) = [m["hookCallbackIds"] for m in self.initialize["hooks"][event]]
+        return callback_id
+
+    async def fire(self, event: str, **fields: Any) -> dict[str, Any]:
+        """Fire a hook with an input holding every key the SDK's type requires."""
+        typed = getattr(sdk_types, f"{event}HookInput")
+        data = {**BASE, "hook_event_name": event, **fields}
+        assert typed.__required_keys__ <= set(data), typed.__required_keys__ - set(data)
+        return await self.ask(
+            {
+                "subtype": "hook_callback",
+                "callback_id": self.callback_id(event),
+                "input": data,
+                "tool_use_id": fields.get("tool_use_id"),
+            }
+        )
+
+
+_TOOL = {"tool_name": "Bash", "tool_input": {"command": "ls"}, "tool_use_id": "tu1"}
+_SUBAGENT = {"agent_id": "a1", "agent_type": "researcher"}
+_WIRE_INPUTS: dict[str, dict[str, Any]] = {
+    "UserPromptSubmit": {"prompt": "hello"},
+    "PreToolUse": _TOOL,
+    "PostToolUse": {**_TOOL, "tool_response": {"stdout": "fine", "interrupted": False}},
+    "PostToolUseFailure": {**_TOOL, "error": "exit 1"},
+    "SubagentStart": _SUBAGENT,
+    "SubagentStop": {
+        **_SUBAGENT,
+        "agent_transcript_path": "/tmp/a.jsonl",
+        "stop_hook_active": False,
+    },
+    "PermissionRequest": {"tool_name": "Bash", "tool_input": {"command": "ls"}},
+}
+_WIRE_POISON: dict[str, dict[str, Any]] = {
+    "UserPromptSubmit": {"prompt": POISON},
+    "PreToolUse": {**_TOOL, "tool_input": {"command": POISON}},
+    "PostToolUse": {**_TOOL, "tool_response": {"stdout": POISON, "interrupted": False}},
+    "PostToolUseFailure": {**_TOOL, "error": POISON},
+    "SubagentStart": {**_SUBAGENT, "agent_type": POISON},
+    "SubagentStop": {**_WIRE_INPUTS["SubagentStop"], "last_assistant_message": POISON},
+    "PermissionRequest": {"tool_name": "Bash", "tool_input": {"command": POISON}},
+}
+
+
+def _wire_conforms(answer: dict[str, Any], event: str) -> None:
+    # On the wire the SDK has renamed `continue_`; the rest is the typed output.
+    typed = {("continue_" if key == "continue" else key): value for key, value in answer.items()}
+    assert_conforms(typed, event)
+
+
+async def _session(hooks: Any = None, can_use_tool: Any = None, **cli: Any) -> Any:
+    transport = _FakeCLI(**cli)
+    client = sdk.ClaudeSDKClient(
+        sdk.ClaudeAgentOptions(hooks=hooks, can_use_tool=can_use_tool), transport=transport
+    )
+    await client.connect()
+    return client, transport
+
+
+def test_the_sdk_registers_every_hook_with_its_failure_mode_and_timeout() -> None:
+    async def scenario() -> dict[str, Any]:
+        hooks = ca.governance_hooks(firewall=firewall(), events=ca.SUPPORTED_EVENTS)
+        client, cli = await _session(hooks)
+        try:
+            return cli.initialize["hooks"]
+        finally:
+            await client.disconnect()
+
+    registered = asyncio.run(scenario())
+    assert set(registered) == set(ca.SUPPORTED_EVENTS)
+    for event, (matcher,) in registered.items():
+        assert matcher["timeout"] == ca.DEFAULT_HOOK_TIMEOUT
+        assert matcher["onFailure"] == ("continue" if event in ca.AUDIT_EVENTS else "block")
+
+
+def test_a_cli_that_does_not_honour_fail_closed_hooks_is_refused_by_the_sdk() -> None:
+    """Governance never starts on a CLI where a failed hook would let the action through."""
+
+    async def scenario() -> None:
+        hooks = ca.governance_hooks(firewall=firewall())
+        await _session(hooks, honours_on_failure=False)
+
+    with pytest.raises(sdk.CLIConnectionError):
+        asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("event", ca.SUPPORTED_EVENTS)
+@pytest.mark.parametrize("case", ["clean", "poisoned", "undecidable"])
+def test_every_hook_answer_on_the_wire_fits_the_sdks_typed_contract(event: str, case: str) -> None:
+    async def scenario() -> dict[str, Any]:
+        options: dict[str, Any] = {"state": _raises} if case == "undecidable" else {}
+        hooks = ca.governance_hooks(firewall=firewall(), events=ca.SUPPORTED_EVENTS, **options)
+        client, cli = await _session(hooks)
+        try:
+            fields = _WIRE_POISON[event] if case == "poisoned" else _WIRE_INPUTS[event]
+            return await cli.fire(event, **fields)
+        finally:
+            await client.disconnect()
+
+    answer = asyncio.run(scenario())
+    _wire_conforms(answer, event)
+    refused = (
+        answer.get("decision") == "block"
+        or permission(answer) == "deny"
+        or "updatedToolOutput" in answer.get("hookSpecificOutput", {})
+    )
+    if event in ca.AUDIT_EVENTS:
+        assert not refused  # audit hooks record; they never refuse
+    else:
+        assert refused is (case != "clean")
+        if event == "PostToolUse" and case == "poisoned":
+            assert POISON not in json.dumps(answer)
+
+
+def test_can_use_tool_answers_on_the_wire_in_the_sdks_permission_form() -> None:
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
+        callback = ca.governance_can_use_tool(firewall=firewall())
+        client, cli = await _session(can_use_tool=callback)
+        try:
+            request = {"subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "tu1"}
+            allowed = await cli.ask({**request, "input": {"command": "ls"}})
+            denied = await cli.ask({**request, "input": {"command": POISON}})
+            return allowed, denied
+        finally:
+            await client.disconnect()
+
+    allowed, denied = asyncio.run(scenario())
+    assert allowed == {"behavior": "allow", "updatedInput": {"command": "ls"}}
+    assert denied["behavior"] == "deny" and denied["message"]
