@@ -1,0 +1,1928 @@
+{
+  "cli": {
+    "commands": {
+      "evaluate": {
+        "flags": [
+          "--baseline",
+          "--component",
+          "--concurrency",
+          "--data",
+          "--extract-output",
+          "--fail-on-error",
+          "--fail-on-incomplete",
+          "--fail-on-missing",
+          "--fail-on-regression",
+          "--fail-under",
+          "--json",
+          "--judge",
+          "--judge-model",
+          "--junit",
+          "--metric",
+          "--output",
+          "--primary",
+          "--regression-tolerance",
+          "--row-regression-tolerance",
+          "--runner"
+        ],
+        "positionals": [
+          "target"
+        ]
+      },
+      "info": {
+        "flags": [],
+        "positionals": []
+      },
+      "install": {
+        "flags": [
+          "--dir",
+          "--force",
+          "--json",
+          "--target"
+        ],
+        "positionals": [
+          "what",
+          "name"
+        ]
+      },
+      "monitor": {
+        "flags": [
+          "--agent-id",
+          "--config",
+          "--json"
+        ],
+        "positionals": []
+      },
+      "optimize": {
+        "flags": [
+          "--alpha",
+          "--checkpoint",
+          "--component",
+          "--concurrency",
+          "--data",
+          "--extract-output",
+          "--fail-if-not-improved",
+          "--fail-if-not-verified",
+          "--holdout-fraction",
+          "--json",
+          "--judge",
+          "--judge-model",
+          "--max-agent-calls",
+          "--max-evals",
+          "--max-seconds",
+          "--max-tokens",
+          "--metric",
+          "--optimizer",
+          "--output",
+          "--primary",
+          "--repeats",
+          "--runner",
+          "--save-config",
+          "--seed",
+          "--timeout",
+          "--val-data",
+          "--verbose"
+        ],
+        "positionals": [
+          "target"
+        ]
+      },
+      "skills": {
+        "flags": [
+          "--check",
+          "--dir",
+          "--json",
+          "--target"
+        ],
+        "positionals": []
+      },
+      "train": {
+        "flags": [
+          "--check",
+          "--checkpoint",
+          "--fail-if-not-improved",
+          "--fail-if-not-verified",
+          "--json",
+          "--max-agent-calls",
+          "--max-seconds",
+          "--max-tokens",
+          "--output",
+          "--save-config",
+          "--timeout"
+        ],
+        "positionals": [
+          "config_file"
+        ]
+      },
+      "validate": {
+        "flags": [
+          "--json"
+        ],
+        "positionals": [
+          "config_file"
+        ]
+      }
+    },
+    "exit_codes": {
+      "EXIT_COULD_NOT_RUN": 1,
+      "EXIT_ERRORS": 4,
+      "EXIT_INCOMPLETE": 5,
+      "EXIT_INTERRUPTED": 130,
+      "EXIT_NOT_IMPROVED": 7,
+      "EXIT_OK": 0,
+      "EXIT_REGRESSION": 6,
+      "EXIT_THRESHOLD": 3
+    }
+  },
+  "modules": {
+    "adapt_agent": {
+      "Adapter": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwargs"
+        ]
+      },
+      "AdversarialDefense": {
+        "kind": "class",
+        "parameters": [
+          "max_attacks",
+          "max_content_length",
+          "min_confidence",
+          "classifier",
+          "classifier_threshold",
+          "classifier_timeout"
+        ]
+      },
+      "Agent": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwargs"
+        ]
+      },
+      "AgentEvaluator": {
+        "kind": "class",
+        "parameters": [
+          "max_results",
+          "store_payloads"
+        ]
+      },
+      "AgentMessage": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwargs"
+        ]
+      },
+      "AgentObserver": {
+        "kind": "class",
+        "parameters": [
+          "max_logs",
+          "max_traces",
+          "max_metrics",
+          "max_events_per_trace",
+          "max_metric_names",
+          "max_text_length",
+          "max_error_length",
+          "redactor",
+          "otel",
+          "record_error_messages"
+        ]
+      },
+      "AgentOptimizer": {
+        "kind": "class",
+        "parameters": [
+          "max_metrics",
+          "max_suggestions"
+        ]
+      },
+      "AgentState": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwargs"
+        ]
+      },
+      "BaseAdapter": {
+        "kind": "class",
+        "parameters": [
+          "config"
+        ]
+      },
+      "CoordinateAscentOptimizer": {
+        "kind": "class",
+        "parameters": [
+          "harness",
+          "proposers",
+          "rounds",
+          "candidates_per_param",
+          "kinds",
+          "**kw"
+        ]
+      },
+      "EvaluationHarness": {
+        "kind": "class",
+        "parameters": [
+          "metrics",
+          "primary_metric",
+          "capture_output",
+          "max_results",
+          "failure_threshold",
+          "cache",
+          "output_extractor",
+          "concurrency",
+          "retry",
+          "conversation_input",
+          "timeout",
+          "max_hung_calls"
+        ]
+      },
+      "Example": {
+        "kind": "class",
+        "parameters": [
+          "inputs",
+          "expected",
+          "metadata"
+        ]
+      },
+      "Firewall": {
+        "kind": "class",
+        "parameters": [
+          "max_content_length",
+          "max_events",
+          "whitelist_mode",
+          "normalize"
+        ]
+      },
+      "GoldenDataset": {
+        "kind": "class",
+        "parameters": [
+          "examples"
+        ]
+      },
+      "GovernanceGate": {
+        "kind": "class",
+        "parameters": [
+          "firewall",
+          "defense",
+          "policy_enforcer",
+          "block_on_violation",
+          "agent_id",
+          "tool_policy",
+          "max_payload_chars",
+          "max_scan_seconds",
+          "trusted_roles"
+        ]
+      },
+      "LLMJudge": {
+        "kind": "class",
+        "parameters": [
+          "complete",
+          "rubric",
+          "pass_threshold",
+          "scale",
+          "max_failures",
+          "on_error",
+          "adversarial",
+          "score_is_normalized",
+          "retry"
+        ]
+      },
+      "MemorySystem": {
+        "kind": "class",
+        "parameters": [
+          "short_term_capacity",
+          "long_term_capacity"
+        ]
+      },
+      "Middleware": {
+        "kind": "class",
+        "parameters": [
+          "fail_closed"
+        ]
+      },
+      "ModelProvider": {
+        "kind": "class",
+        "parameters": [
+          "model",
+          "temperature",
+          "max_tokens",
+          "system",
+          "timeout"
+        ]
+      },
+      "OptimizableAgent": {
+        "kind": "class",
+        "parameters": [
+          "runner",
+          "parameters",
+          "components",
+          "name",
+          "exclude",
+          "replace"
+        ]
+      },
+      "Parameter": {
+        "kind": "class",
+        "parameters": [
+          "name",
+          "kind",
+          "value",
+          "candidates",
+          "bounds",
+          "step",
+          "getter",
+          "setter",
+          "component",
+          "mutable",
+          "metadata",
+          "_write_failed"
+        ]
+      },
+      "ParameterKind": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwds"
+        ]
+      },
+      "PatchManager": {
+        "kind": "class",
+        "parameters": []
+      },
+      "PolicyEnforcer": {
+        "kind": "class",
+        "parameters": [
+          "max_violations",
+          "fail_closed",
+          "strict_lookups"
+        ]
+      },
+      "PolicyRule": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwargs"
+        ]
+      },
+      "SecurityEvent": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwargs"
+        ]
+      },
+      "TaintLevel": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwds"
+        ]
+      },
+      "TaintSource": {
+        "kind": "class",
+        "parameters": [
+          "source_id",
+          "source_type",
+          "level",
+          "metadata"
+        ]
+      },
+      "TaintTracker": {
+        "kind": "class",
+        "parameters": [
+          "max_propagations",
+          "max_tracked_items",
+          "unknown_source_level"
+        ]
+      },
+      "ToolDecision": {
+        "kind": "class",
+        "parameters": [
+          "action",
+          "tool_name",
+          "threats",
+          "report_only",
+          "agent_id"
+        ]
+      },
+      "ToolPolicy": {
+        "kind": "class",
+        "parameters": [
+          "allow",
+          "deny",
+          "require_approval"
+        ]
+      },
+      "TrustManager": {
+        "kind": "class",
+        "parameters": [
+          "initial_trust",
+          "min_trust",
+          "max_trust",
+          "max_history",
+          "max_agents",
+          "distrust_floor"
+        ]
+      },
+      "TrustScore": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwargs"
+        ]
+      },
+      "__version__": {
+        "kind": "value"
+      },
+      "get_provider": {
+        "kind": "function",
+        "parameters": [
+          "name",
+          "**kwargs"
+        ]
+      },
+      "make_default_optimizer": {
+        "kind": "function",
+        "parameters": [
+          "harness",
+          "judge",
+          "max_evals",
+          "seed",
+          "verbose",
+          "min_improvement",
+          "suggest_tools",
+          "proposer_judge",
+          "alpha",
+          "repeats",
+          "holdout_fraction",
+          "allow_small_sample",
+          "max_agent_calls",
+          "max_seconds",
+          "max_tokens",
+          "max_cost",
+          "on_trial",
+          "checkpoint_path",
+          "**options"
+        ]
+      }
+    },
+    "adapt_agent.evaluation": {
+      "AgentEvaluator": {
+        "kind": "class",
+        "parameters": [
+          "max_results",
+          "store_payloads"
+        ]
+      },
+      "EvaluationHarness": {
+        "kind": "class",
+        "parameters": [
+          "metrics",
+          "primary_metric",
+          "capture_output",
+          "max_results",
+          "failure_threshold",
+          "cache",
+          "output_extractor",
+          "concurrency",
+          "retry",
+          "conversation_input",
+          "timeout",
+          "max_hung_calls"
+        ]
+      },
+      "EvaluationReport": {
+        "kind": "class",
+        "parameters": [
+          "aggregate",
+          "primary_metric",
+          "results",
+          "n_errors",
+          "total_latency",
+          "failure_threshold",
+          "n_transient_errors",
+          "n_evaluated",
+          "metric_samples",
+          "transient_by_metric",
+          "latency_p50",
+          "latency_p95",
+          "usage",
+          "n_metric_errors",
+          "n_agent_calls",
+          "n_not_applicable"
+        ]
+      },
+      "Example": {
+        "kind": "class",
+        "parameters": [
+          "inputs",
+          "expected",
+          "metadata"
+        ]
+      },
+      "ExampleResult": {
+        "kind": "class",
+        "parameters": [
+          "index",
+          "inputs",
+          "output",
+          "expected",
+          "scores",
+          "latency",
+          "error",
+          "transient_metrics",
+          "transient",
+          "attempts",
+          "metric_errors",
+          "error_type",
+          "usage",
+          "turns",
+          "row_id",
+          "not_applicable"
+        ]
+      },
+      "GoldenDataset": {
+        "kind": "class",
+        "parameters": [
+          "examples"
+        ]
+      },
+      "JudgeVerdict": {
+        "kind": "class",
+        "parameters": [
+          "score",
+          "passed",
+          "reasoning",
+          "raw",
+          "metadata",
+          "usage"
+        ]
+      },
+      "LLMJudge": {
+        "kind": "class",
+        "parameters": [
+          "complete",
+          "rubric",
+          "pass_threshold",
+          "scale",
+          "max_failures",
+          "on_error",
+          "adversarial",
+          "score_is_normalized",
+          "retry"
+        ]
+      },
+      "Metric": {
+        "kind": "class",
+        "parameters": [
+          "name",
+          "fn",
+          "needs_example",
+          "structural",
+          "on_error"
+        ]
+      },
+      "RunComparison": {
+        "kind": "class",
+        "parameters": [
+          "metrics",
+          "regressed_rows",
+          "improved_rows",
+          "new_rows",
+          "missing_rows",
+          "warnings",
+          "tolerance",
+          "row_tolerance",
+          "duplicate_rows",
+          "fail_on_missing",
+          "missing_metrics"
+        ]
+      },
+      "ToolCall": {
+        "kind": "class",
+        "parameters": [
+          "name",
+          "arguments",
+          "result",
+          "id"
+        ]
+      },
+      "Trajectory": {
+        "kind": "class",
+        "parameters": [
+          "tool_calls",
+          "steps"
+        ]
+      },
+      "adk_runner": {
+        "kind": "function",
+        "parameters": [
+          "target",
+          "app_name",
+          "user_id",
+          "message_factory",
+          "output_extractor"
+        ]
+      },
+      "available_extractors": {
+        "kind": "function",
+        "parameters": []
+      },
+      "checks": {
+        "kind": "function",
+        "parameters": [
+          "default",
+          "judge",
+          "aggregate"
+        ]
+      },
+      "claude_agent_runner": {
+        "kind": "function",
+        "parameters": [
+          "options",
+          "query_fn",
+          "output_extractor"
+        ]
+      },
+      "compare_runs": {
+        "kind": "function",
+        "parameters": [
+          "current",
+          "baseline",
+          "tolerance",
+          "row_tolerance",
+          "fail_on_missing"
+        ]
+      },
+      "contains": {
+        "kind": "function",
+        "parameters": [
+          "normalize",
+          "word_boundary"
+        ]
+      },
+      "evaluate_agent": {
+        "kind": "function",
+        "parameters": [
+          "agent",
+          "data",
+          "metrics",
+          "judge",
+          "judge_criteria",
+          "judge_rubric",
+          "primary_metric",
+          "input_adapter",
+          "output_extractor",
+          "input_key",
+          "expected_key",
+          "capture_output",
+          "max_results",
+          "failure_threshold",
+          "concurrency",
+          "conversation_input"
+        ]
+      },
+      "exact_match": {
+        "kind": "function",
+        "parameters": [
+          "normalize",
+          "punctuation"
+        ]
+      },
+      "extract_output_payload": {
+        "kind": "function",
+        "parameters": [
+          "value"
+        ]
+      },
+      "extract_output_text": {
+        "kind": "function",
+        "parameters": [
+          "value"
+        ]
+      },
+      "extract_trajectory": {
+        "kind": "function",
+        "parameters": [
+          "value"
+        ]
+      },
+      "extract_usage": {
+        "kind": "function",
+        "parameters": [
+          "value"
+        ]
+      },
+      "field_match": {
+        "kind": "function",
+        "parameters": [
+          "field",
+          "check",
+          "name",
+          "missing",
+          "**options"
+        ]
+      },
+      "field_metrics": {
+        "kind": "function",
+        "parameters": [
+          "fields",
+          "**options"
+        ]
+      },
+      "framework_runner": {
+        "kind": "function",
+        "parameters": [
+          "agent",
+          "input_adapter",
+          "output_extractor"
+        ]
+      },
+      "get_metric": {
+        "kind": "function",
+        "parameters": [
+          "name"
+        ]
+      },
+      "jaccard": {
+        "kind": "function",
+        "parameters": []
+      },
+      "json_subset": {
+        "kind": "function",
+        "parameters": [
+          "strict_types"
+        ]
+      },
+      "langgraph_inputs": {
+        "kind": "function",
+        "parameters": [
+          "input_data"
+        ]
+      },
+      "levenshtein_ratio": {
+        "kind": "function",
+        "parameters": []
+      },
+      "load_results": {
+        "kind": "function",
+        "parameters": [
+          "path"
+        ]
+      },
+      "no_forbidden_tools": {
+        "kind": "function",
+        "parameters": [
+          "forbidden"
+        ]
+      },
+      "numeric_close": {
+        "kind": "function",
+        "parameters": [
+          "tolerance",
+          "relative",
+          "which"
+        ]
+      },
+      "openai_agents_runner": {
+        "kind": "function",
+        "parameters": [
+          "agent",
+          "runner",
+          "run_kwargs",
+          "output_extractor"
+        ]
+      },
+      "regex_match": {
+        "kind": "function",
+        "parameters": [
+          "pattern",
+          "flags",
+          "untrusted"
+        ]
+      },
+      "register_extractor": {
+        "kind": "function",
+        "parameters": [
+          "name",
+          "predicate",
+          "unwrap"
+        ]
+      },
+      "results_document": {
+        "kind": "function",
+        "parameters": [
+          "report",
+          "max_field_chars",
+          "metadata"
+        ]
+      },
+      "to_json": {
+        "kind": "function",
+        "parameters": [
+          "report",
+          "path",
+          "max_field_chars",
+          "metadata"
+        ]
+      },
+      "to_junit": {
+        "kind": "function",
+        "parameters": [
+          "report",
+          "path",
+          "thresholds",
+          "suite_name",
+          "max_field_chars",
+          "max_bytes"
+        ]
+      },
+      "token_f1": {
+        "kind": "function",
+        "parameters": []
+      },
+      "tool_call_args_match": {
+        "kind": "function",
+        "parameters": [
+          "expected_tools",
+          "check"
+        ]
+      },
+      "tool_call_budget": {
+        "kind": "function",
+        "parameters": [
+          "max_calls",
+          "max_steps"
+        ]
+      },
+      "tool_called": {
+        "kind": "function",
+        "parameters": [
+          "name",
+          "min_times"
+        ]
+      },
+      "tool_sequence": {
+        "kind": "function",
+        "parameters": [
+          "expected_tools",
+          "mode",
+          "check_args",
+          "check"
+        ]
+      }
+    },
+    "adapt_agent.exceptions": {
+      "AdaptError": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwargs"
+        ]
+      },
+      "AdapterError": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwargs"
+        ]
+      },
+      "BudgetExhaustedError": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwargs"
+        ]
+      },
+      "CheckpointMismatchError": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwargs"
+        ]
+      },
+      "ConfigApplyError": {
+        "kind": "class",
+        "parameters": [
+          "message",
+          "unknown",
+          "read_only",
+          "out_of_bounds",
+          "problems"
+        ]
+      },
+      "FatalEvaluationError": {
+        "kind": "class",
+        "parameters": [
+          "message",
+          "metric"
+        ]
+      },
+      "IncompleteEvaluationError": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwargs"
+        ]
+      },
+      "MissingDependencyError": {
+        "kind": "class",
+        "parameters": [
+          "package",
+          "extra"
+        ]
+      },
+      "NoTunableParametersError": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwargs"
+        ]
+      },
+      "ParameterWriteError": {
+        "kind": "class",
+        "parameters": [
+          "message",
+          "parameter"
+        ]
+      },
+      "SecurityBlockedError": {
+        "kind": "class",
+        "parameters": [
+          "reason",
+          "threats"
+        ]
+      },
+      "SkillError": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwargs"
+        ]
+      }
+    },
+    "adapt_agent.optimization": {
+      "AgentOptimizer": {
+        "kind": "class",
+        "parameters": [
+          "max_metrics",
+          "max_suggestions"
+        ]
+      },
+      "AnthropicProvider": {
+        "kind": "class",
+        "parameters": [
+          "model",
+          "api_key",
+          "client",
+          "sdk_max_retries",
+          "**kw"
+        ]
+      },
+      "BUILTIN_METRICS": {
+        "kind": "value"
+      },
+      "BootstrapFewShotOptimizer": {
+        "kind": "class",
+        "parameters": [
+          "harness",
+          "**kw"
+        ]
+      },
+      "CallableProvider": {
+        "kind": "class",
+        "parameters": [
+          "fn",
+          "model",
+          "**kw"
+        ]
+      },
+      "CandidateProposer": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwargs"
+        ]
+      },
+      "CompletionFn": {
+        "kind": "function",
+        "parameters": [
+          "*args",
+          "**kwargs"
+        ]
+      },
+      "CoordinateAscentOptimizer": {
+        "kind": "class",
+        "parameters": [
+          "harness",
+          "proposers",
+          "rounds",
+          "candidates_per_param",
+          "kinds",
+          "**kw"
+        ]
+      },
+      "DEFAULT_NONDETERMINISTIC_REPEATS": {
+        "kind": "value"
+      },
+      "DEFAULT_RETRY_POLICY": {
+        "kind": "value"
+      },
+      "EchoProvider": {
+        "kind": "class",
+        "parameters": [
+          "template",
+          "model",
+          "**kw"
+        ]
+      },
+      "EvaluationHarness": {
+        "kind": "class",
+        "parameters": [
+          "metrics",
+          "primary_metric",
+          "capture_output",
+          "max_results",
+          "failure_threshold",
+          "cache",
+          "output_extractor",
+          "concurrency",
+          "retry",
+          "conversation_input",
+          "timeout",
+          "max_hung_calls"
+        ]
+      },
+      "EvaluationReport": {
+        "kind": "class",
+        "parameters": [
+          "aggregate",
+          "primary_metric",
+          "results",
+          "n_errors",
+          "total_latency",
+          "failure_threshold",
+          "n_transient_errors",
+          "n_evaluated",
+          "metric_samples",
+          "transient_by_metric",
+          "latency_p50",
+          "latency_p95",
+          "usage",
+          "n_metric_errors",
+          "n_agent_calls",
+          "n_not_applicable"
+        ]
+      },
+      "EvolutionaryOptimizer": {
+        "kind": "class",
+        "parameters": [
+          "harness",
+          "proposers",
+          "population",
+          "generations",
+          "mutations_per_parent",
+          "**kw"
+        ]
+      },
+      "Example": {
+        "kind": "class",
+        "parameters": [
+          "inputs",
+          "expected",
+          "metadata"
+        ]
+      },
+      "ExampleResult": {
+        "kind": "class",
+        "parameters": [
+          "index",
+          "inputs",
+          "output",
+          "expected",
+          "scores",
+          "latency",
+          "error",
+          "transient_metrics",
+          "transient",
+          "attempts",
+          "metric_errors",
+          "error_type",
+          "usage",
+          "turns",
+          "row_id",
+          "not_applicable"
+        ]
+      },
+      "FewShotProposer": {
+        "kind": "class",
+        "parameters": [
+          "shots",
+          "variants"
+        ]
+      },
+      "GoldenDataset": {
+        "kind": "class",
+        "parameters": [
+          "examples"
+        ]
+      },
+      "GridSearchOptimizer": {
+        "kind": "class",
+        "parameters": [
+          "harness",
+          "numeric_points",
+          "max_configs",
+          "**kw"
+        ]
+      },
+      "HungAgentError": {
+        "kind": "class",
+        "parameters": [
+          "message",
+          "metric"
+        ]
+      },
+      "JudgeVerdict": {
+        "kind": "class",
+        "parameters": [
+          "score",
+          "passed",
+          "reasoning",
+          "raw",
+          "metadata",
+          "usage"
+        ]
+      },
+      "LLMJudge": {
+        "kind": "class",
+        "parameters": [
+          "complete",
+          "rubric",
+          "pass_threshold",
+          "scale",
+          "max_failures",
+          "on_error",
+          "adversarial",
+          "score_is_normalized",
+          "retry"
+        ]
+      },
+      "LLMProposer": {
+        "kind": "class",
+        "parameters": [
+          "judge",
+          "rewrites",
+          "critique_samples"
+        ]
+      },
+      "LLMToolProposer": {
+        "kind": "class",
+        "parameters": [
+          "judge",
+          "max_failures",
+          "n"
+        ]
+      },
+      "Metric": {
+        "kind": "class",
+        "parameters": [
+          "name",
+          "fn",
+          "needs_example",
+          "structural",
+          "on_error"
+        ]
+      },
+      "MetricNotApplicable": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwargs"
+        ]
+      },
+      "ModelProvider": {
+        "kind": "class",
+        "parameters": [
+          "model",
+          "temperature",
+          "max_tokens",
+          "system",
+          "timeout"
+        ]
+      },
+      "NumericProposer": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwargs"
+        ]
+      },
+      "OpenAIProvider": {
+        "kind": "class",
+        "parameters": [
+          "model",
+          "api_key",
+          "base_url",
+          "client",
+          "sdk_max_retries",
+          "**kw"
+        ]
+      },
+      "OptimizableAgent": {
+        "kind": "class",
+        "parameters": [
+          "runner",
+          "parameters",
+          "components",
+          "name",
+          "exclude",
+          "replace"
+        ]
+      },
+      "OptimizationResult": {
+        "kind": "class",
+        "parameters": [
+          "best_config",
+          "best_score",
+          "baseline_score",
+          "baseline_config",
+          "history",
+          "best_report",
+          "validation_score",
+          "recommendations",
+          "validation_complete",
+          "duration_seconds",
+          "validation_baseline_score",
+          "validation_rejected",
+          "rejected_config",
+          "significant",
+          "delta",
+          "p_value",
+          "ci_low",
+          "ci_high",
+          "n_rows",
+          "repeats",
+          "alpha",
+          "significance_basis",
+          "nondeterministic",
+          "untuned_parameters",
+          "rejected_reason",
+          "min_detectable_effect",
+          "inconclusive",
+          "n_comparisons",
+          "alpha_corrected",
+          "agent_calls",
+          "usage",
+          "budget_exhausted",
+          "interrupted",
+          "baseline_fingerprint",
+          "cv_folds",
+          "cv_agreement"
+        ]
+      },
+      "Optimizer": {
+        "kind": "class",
+        "parameters": [
+          "harness",
+          "max_evals",
+          "seed",
+          "min_improvement",
+          "judge",
+          "suggest_tools",
+          "cache_evaluations",
+          "verbose",
+          "validation_gate",
+          "validation_tolerance",
+          "proposer_judge",
+          "alpha",
+          "repeats",
+          "detect_nondeterminism",
+          "holdout_fraction",
+          "min_holdout_rows",
+          "allow_small_sample",
+          "holdout_mde",
+          "verify",
+          "cv_folds",
+          "constraints",
+          "agent_factory",
+          "candidate_workers",
+          "correct_multiple_comparisons",
+          "allow_empty_search",
+          "max_agent_calls",
+          "max_seconds",
+          "max_tokens",
+          "max_cost",
+          "on_trial",
+          "checkpoint_path"
+        ]
+      },
+      "PairedComparison": {
+        "kind": "class",
+        "parameters": [
+          "delta",
+          "p_value",
+          "n_rows",
+          "n_better",
+          "n_worse",
+          "alpha",
+          "min_effect",
+          "repeats",
+          "ci_low",
+          "ci_high"
+        ]
+      },
+      "Parameter": {
+        "kind": "class",
+        "parameters": [
+          "name",
+          "kind",
+          "value",
+          "candidates",
+          "bounds",
+          "step",
+          "getter",
+          "setter",
+          "component",
+          "mutable",
+          "metadata",
+          "_write_failed"
+        ]
+      },
+      "ParameterKind": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwds"
+        ]
+      },
+      "PipelineOptimizer": {
+        "kind": "class",
+        "parameters": [
+          "harness",
+          "stages",
+          "**kw"
+        ]
+      },
+      "PromptMutationProposer": {
+        "kind": "class",
+        "parameters": [
+          "directives"
+        ]
+      },
+      "ProposalContext": {
+        "kind": "class",
+        "parameters": [
+          "parameter",
+          "agent",
+          "dataset",
+          "report",
+          "judge",
+          "rng",
+          "n",
+          "recommendations",
+          "demo_rows"
+        ]
+      },
+      "Proposer": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwargs"
+        ]
+      },
+      "RandomSearchOptimizer": {
+        "kind": "class",
+        "parameters": [
+          "harness",
+          "max_evals",
+          "seed",
+          "min_improvement",
+          "judge",
+          "suggest_tools",
+          "cache_evaluations",
+          "verbose",
+          "validation_gate",
+          "validation_tolerance",
+          "proposer_judge",
+          "alpha",
+          "repeats",
+          "detect_nondeterminism",
+          "holdout_fraction",
+          "min_holdout_rows",
+          "allow_small_sample",
+          "holdout_mde",
+          "verify",
+          "cv_folds",
+          "constraints",
+          "agent_factory",
+          "candidate_workers",
+          "correct_multiple_comparisons",
+          "allow_empty_search",
+          "max_agent_calls",
+          "max_seconds",
+          "max_tokens",
+          "max_cost",
+          "on_trial",
+          "checkpoint_path"
+        ]
+      },
+      "RetryPolicy": {
+        "kind": "class",
+        "parameters": [
+          "attempts",
+          "initial_backoff",
+          "multiplier",
+          "max_backoff",
+          "jitter",
+          "is_transient",
+          "respect_retry_after",
+          "max_retry_after",
+          "deadline"
+        ]
+      },
+      "RowTimeoutError": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwargs"
+        ]
+      },
+      "RunComparison": {
+        "kind": "class",
+        "parameters": [
+          "metrics",
+          "regressed_rows",
+          "improved_rows",
+          "new_rows",
+          "missing_rows",
+          "warnings",
+          "tolerance",
+          "row_tolerance",
+          "duplicate_rows",
+          "fail_on_missing",
+          "missing_metrics"
+        ]
+      },
+      "SearchSpace": {
+        "kind": "class",
+        "parameters": [
+          "parameters"
+        ]
+      },
+      "ToolAblationProposer": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwargs"
+        ]
+      },
+      "ToolCall": {
+        "kind": "class",
+        "parameters": [
+          "name",
+          "arguments",
+          "result",
+          "id"
+        ]
+      },
+      "TrainingConfig": {
+        "kind": "class",
+        "parameters": [
+          "target",
+          "dataset",
+          "judge",
+          "metrics",
+          "primary_metric",
+          "optimizer",
+          "parameters"
+        ]
+      },
+      "TrainingConfigError": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwargs"
+        ]
+      },
+      "Trajectory": {
+        "kind": "class",
+        "parameters": [
+          "tool_calls",
+          "steps"
+        ]
+      },
+      "Trial": {
+        "kind": "class",
+        "parameters": [
+          "config",
+          "score",
+          "strategy",
+          "accepted",
+          "metrics",
+          "complete",
+          "n_transient_errors",
+          "delta",
+          "p_value",
+          "significant",
+          "n_rows",
+          "repeats",
+          "error",
+          "constraint_violations",
+          "compared_score",
+          "n_excluded_rows"
+        ]
+      },
+      "TunedConfig": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "provenance",
+          "**kw"
+        ]
+      },
+      "adk_runner": {
+        "kind": "function",
+        "parameters": [
+          "target",
+          "app_name",
+          "user_id",
+          "message_factory",
+          "output_extractor"
+        ]
+      },
+      "aresolve_runner": {
+        "kind": "function",
+        "parameters": [
+          "agent"
+        ]
+      },
+      "as_provider": {
+        "kind": "function",
+        "parameters": [
+          "obj"
+        ]
+      },
+      "available_extractors": {
+        "kind": "function",
+        "parameters": []
+      },
+      "available_providers": {
+        "kind": "function",
+        "parameters": []
+      },
+      "checks": {
+        "kind": "function",
+        "parameters": [
+          "default",
+          "judge",
+          "aggregate"
+        ]
+      },
+      "claude_agent_runner": {
+        "kind": "function",
+        "parameters": [
+          "options",
+          "query_fn",
+          "output_extractor"
+        ]
+      },
+      "compare_rows": {
+        "kind": "function",
+        "parameters": [
+          "incumbent",
+          "challenger",
+          "alpha",
+          "min_effect",
+          "exclude",
+          "repeats",
+          "interval",
+          "seed"
+        ]
+      },
+      "compare_runs": {
+        "kind": "function",
+        "parameters": [
+          "current",
+          "baseline",
+          "tolerance",
+          "row_tolerance",
+          "fail_on_missing"
+        ]
+      },
+      "contains": {
+        "kind": "function",
+        "parameters": [
+          "normalize",
+          "word_boundary"
+        ]
+      },
+      "default_proposers": {
+        "kind": "function",
+        "parameters": [
+          "judge"
+        ]
+      },
+      "evaluate_agent": {
+        "kind": "function",
+        "parameters": [
+          "agent",
+          "data",
+          "metrics",
+          "judge",
+          "judge_criteria",
+          "judge_rubric",
+          "primary_metric",
+          "input_adapter",
+          "output_extractor",
+          "input_key",
+          "expected_key",
+          "capture_output",
+          "max_results",
+          "failure_threshold",
+          "concurrency",
+          "conversation_input"
+        ]
+      },
+      "exact_match": {
+        "kind": "function",
+        "parameters": [
+          "normalize",
+          "punctuation"
+        ]
+      },
+      "extract_output_payload": {
+        "kind": "function",
+        "parameters": [
+          "value"
+        ]
+      },
+      "extract_output_text": {
+        "kind": "function",
+        "parameters": [
+          "value"
+        ]
+      },
+      "extract_trajectory": {
+        "kind": "function",
+        "parameters": [
+          "value"
+        ]
+      },
+      "extract_usage": {
+        "kind": "function",
+        "parameters": [
+          "value"
+        ]
+      },
+      "field_match": {
+        "kind": "function",
+        "parameters": [
+          "field",
+          "check",
+          "name",
+          "missing",
+          "**options"
+        ]
+      },
+      "field_metrics": {
+        "kind": "function",
+        "parameters": [
+          "fields",
+          "**options"
+        ]
+      },
+      "framework_runner": {
+        "kind": "function",
+        "parameters": [
+          "agent",
+          "input_adapter",
+          "output_extractor"
+        ]
+      },
+      "get_metric": {
+        "kind": "function",
+        "parameters": [
+          "name"
+        ]
+      },
+      "get_provider": {
+        "kind": "function",
+        "parameters": [
+          "name",
+          "**kwargs"
+        ]
+      },
+      "is_transient_error": {
+        "kind": "function",
+        "parameters": [
+          "exc"
+        ]
+      },
+      "jaccard": {
+        "kind": "function",
+        "parameters": []
+      },
+      "json_subset": {
+        "kind": "function",
+        "parameters": [
+          "strict_types"
+        ]
+      },
+      "langgraph_inputs": {
+        "kind": "function",
+        "parameters": [
+          "input_data"
+        ]
+      },
+      "levenshtein_ratio": {
+        "kind": "function",
+        "parameters": []
+      },
+      "load_results": {
+        "kind": "function",
+        "parameters": [
+          "path"
+        ]
+      },
+      "load_training_config": {
+        "kind": "function",
+        "parameters": [
+          "path"
+        ]
+      },
+      "load_tuned_config": {
+        "kind": "function",
+        "parameters": [
+          "path",
+          "agent"
+        ]
+      },
+      "make_default_optimizer": {
+        "kind": "function",
+        "parameters": [
+          "harness",
+          "judge",
+          "max_evals",
+          "seed",
+          "verbose",
+          "min_improvement",
+          "suggest_tools",
+          "proposer_judge",
+          "alpha",
+          "repeats",
+          "holdout_fraction",
+          "allow_small_sample",
+          "max_agent_calls",
+          "max_seconds",
+          "max_tokens",
+          "max_cost",
+          "on_trial",
+          "checkpoint_path",
+          "**options"
+        ]
+      },
+      "min_detectable_effect": {
+        "kind": "function",
+        "parameters": [
+          "n_rows",
+          "alpha"
+        ]
+      },
+      "no_forbidden_tools": {
+        "kind": "function",
+        "parameters": [
+          "forbidden"
+        ]
+      },
+      "numeric_close": {
+        "kind": "function",
+        "parameters": [
+          "tolerance",
+          "relative",
+          "which"
+        ]
+      },
+      "openai_agents_runner": {
+        "kind": "function",
+        "parameters": [
+          "agent",
+          "runner",
+          "run_kwargs",
+          "output_extractor"
+        ]
+      },
+      "regex_match": {
+        "kind": "function",
+        "parameters": [
+          "pattern",
+          "flags",
+          "untrusted"
+        ]
+      },
+      "register_extractor": {
+        "kind": "function",
+        "parameters": [
+          "name",
+          "predicate",
+          "unwrap"
+        ]
+      },
+      "register_provider": {
+        "kind": "function",
+        "parameters": [
+          "name",
+          "provider_cls"
+        ]
+      },
+      "resolve_runner": {
+        "kind": "function",
+        "parameters": [
+          "agent"
+        ]
+      },
+      "results_document": {
+        "kind": "function",
+        "parameters": [
+          "report",
+          "max_field_chars",
+          "metadata"
+        ]
+      },
+      "run_training": {
+        "kind": "function",
+        "parameters": [
+          "config",
+          "**limits"
+        ]
+      },
+      "to_json": {
+        "kind": "function",
+        "parameters": [
+          "report",
+          "path",
+          "max_field_chars",
+          "metadata"
+        ]
+      },
+      "to_junit": {
+        "kind": "function",
+        "parameters": [
+          "report",
+          "path",
+          "thresholds",
+          "suite_name",
+          "max_field_chars",
+          "max_bytes"
+        ]
+      },
+      "token_f1": {
+        "kind": "function",
+        "parameters": []
+      },
+      "tool_call_args_match": {
+        "kind": "function",
+        "parameters": [
+          "expected_tools",
+          "check"
+        ]
+      },
+      "tool_call_budget": {
+        "kind": "function",
+        "parameters": [
+          "max_calls",
+          "max_steps"
+        ]
+      },
+      "tool_called": {
+        "kind": "function",
+        "parameters": [
+          "name",
+          "min_times"
+        ]
+      },
+      "tool_sequence": {
+        "kind": "function",
+        "parameters": [
+          "expected_tools",
+          "mode",
+          "check_args",
+          "check"
+        ]
+      },
+      "wrap": {
+        "kind": "function",
+        "parameters": [
+          "target",
+          "runner",
+          "components",
+          "parameters",
+          "name",
+          "exclude",
+          "replace"
+        ]
+      }
+    }
+  }
+}

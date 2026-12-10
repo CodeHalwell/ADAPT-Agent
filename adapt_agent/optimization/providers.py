@@ -881,7 +881,7 @@ class AnthropicProvider(ModelProvider):
 
     def complete(self, prompt: str, **overrides: Any) -> str:
         create, kwargs = self._request(prompt, overrides)
-        return self._finish(self._call_remembering(create, kwargs))
+        return self._finish(self._send(create, kwargs))
 
     def complete_json(self, prompt: str, schema: dict[str, Any], **overrides: Any) -> str:
         create, kwargs = self._request(prompt, overrides)
@@ -890,7 +890,31 @@ class AnthropicProvider(ModelProvider):
                 "the installed anthropic SDK's messages.create has no output_config"
             )
         kwargs["output_config"] = {"format": {"type": "json_schema", "schema": schema}}
-        return self._finish(self._call_remembering(create, kwargs))
+        return self._finish(self._send(create, kwargs))
+
+    def _send(self, create: Any, kwargs: dict[str, Any]) -> Any:
+        """Call ``messages.create``, streaming when the SDK insists on it.
+
+        The SDK refuses a non-streaming request whose ``max_tokens`` could run
+        past ten minutes (``ValueError: Streaming is required ...``) before
+        anything is sent. A large ``max_tokens`` is a legitimate setting, so
+        the same request goes through ``messages.stream`` and the final
+        message is assembled from it.
+        """
+        try:
+            return self._call_remembering(create, kwargs)
+        except ValueError as exc:
+            if "streaming is required" not in str(exc).lower():
+                raise
+            stream = getattr(self._get_client().messages, "stream", None)
+            if stream is None:
+                raise
+
+            def _streamed(**call_kwargs: Any) -> Any:
+                with stream(**call_kwargs) as events:
+                    return events.get_final_message()
+
+            return self._call_remembering(_streamed, kwargs)
 
     def _finish(self, message: Any) -> str:
         """Check the stop reason, record usage, and return the text."""
@@ -1492,6 +1516,12 @@ class MistralProvider(ModelProvider):
 
     def _get_client(self) -> Any:
         if self._client is None:
+            if not self._api_key:
+                # The SDK builds a client without a key and fails on the first
+                # request; say so before a run starts.
+                raise ValueError(
+                    "The 'mistral' provider needs an API key: set MISTRAL_API_KEY or pass api_key=."
+                )
             # mistralai 2.x moved the client to ``mistralai.client``; 1.x has
             # it at the top level.
             try:
