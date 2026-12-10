@@ -77,7 +77,7 @@ import json
 import warnings
 import weakref
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from adapt_agent.core.governance import (
@@ -115,7 +115,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 _MARKER = "__adapt_agent_governance__"
 #: On a marked callback: the :func:`_controls_key` of the gate behind it.
 _CONTROLS = "__adapt_agent_controls__"
-#: On a marked tool guardrail: the agents it was attached for (a weak set).
+#: On a marked tool guardrail: the agents it was attached for (:class:`_Owners`).
 _OWNERS = "__adapt_agent_owners__"
 
 #: Name given to the guardrail objects, as the SDK reports them in results.
@@ -176,6 +176,11 @@ _PASS_EVENT_TYPES = frozenset(
         "response.audio.done",
         "response.function_call_arguments.delta",
         "response.function_call_arguments.done",
+        "response.custom_tool_call_input.delta",
+        "response.custom_tool_call_input.done",
+        "response.shell_call_command.added",
+        "response.shell_call_command.delta",
+        "response.shell_call_command.done",
         "response.mcp_call_arguments.delta",
         "response.mcp_call_arguments.done",
         "response.code_interpreter_call.in_progress",
@@ -232,6 +237,23 @@ _TOOL_REQUEST_ITEM_TYPES = frozenset(
 )
 #: Raw stream events that close one model response.
 _RESPONSE_END_TYPES = frozenset({"response.completed", "response.failed", "response.incomplete"})
+#: Run-item events that carry no model-authored text of their own: tool calls
+#: (judged at the tool seam), tool outputs (screened there as results) and
+#: handoff / approval bookkeeping. Any other run item -- a message, a reasoning
+#: item, a kind a later SDK adds -- is model output.
+_PASS_RUN_ITEM_NAMES = frozenset(
+    {
+        "handoff_requested",
+        "handoff_occured",
+        "tool_called",
+        "tool_search_called",
+        "tool_search_output_created",
+        "tool_output",
+        "mcp_approval_requested",
+        "mcp_approval_response",
+        "mcp_list_tools",
+    }
+)
 
 
 # -- shared helpers -------------------------------------------------------------
@@ -806,12 +828,49 @@ def _tool_gate(
     )
 
 
-def _owners(guardrail: Any) -> Any:
-    """The agents whose governance attached ``guardrail`` (a weak set on its function)."""
+class _Owners:
+    """A set of agents, by identity, that does not keep them alive.
+
+    Not a ``WeakSet``: an SDK ``Agent`` is a dataclass, which compares by value
+    and so cannot be hashed.
+    """
+
+    def __init__(self) -> None:
+        self._refs: dict[int, Any] = {}
+
+    def add(self, agent: Any) -> None:
+        try:
+            self._refs[id(agent)] = weakref.ref(agent)
+        except TypeError:  # cannot be weakly referenced: hold it
+            self._refs[id(agent)] = lambda: agent
+
+    def discard(self, agent: Any) -> None:
+        ref = self._refs.get(id(agent))
+        if ref is not None and ref() is agent:
+            del self._refs[id(agent)]
+
+    def update(self, agents: Iterable[Any]) -> None:
+        for agent in agents:
+            self.add(agent)
+
+    def __iter__(self) -> Iterator[Any]:
+        for key, ref in list(self._refs.items()):
+            agent = ref()
+            if agent is None:
+                self._refs.pop(key, None)
+            else:
+                yield agent
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
+
+
+def _owners(guardrail: Any) -> _Owners:
+    """The agents whose governance attached ``guardrail`` (kept on its function)."""
     fn = getattr(guardrail, "guardrail_function", guardrail)
-    owners = getattr(fn, _OWNERS, None)
+    owners: _Owners | None = getattr(fn, _OWNERS, None)
     if owners is None:
-        owners = weakref.WeakSet()
+        owners = _Owners()
         setattr(fn, _OWNERS, owners)
     return owners
 
@@ -830,6 +889,7 @@ def _merge(
     and the stricter prevails for both agents.
     """
     kept: list[Any] = []
+    relying: list[Any] = [] if owner is None else [owner]
     for guardrail in existing or []:
         if _is_ours(guardrail) and not _is_ours(guardrail, controls):
             others = _owners(guardrail)
@@ -838,11 +898,12 @@ def _merge(
             if not len(others):
                 continue
         elif _is_ours(guardrail):
+            # Same controls: replaced, and whoever relied on it now relies on ours.
+            relying.extend(_owners(guardrail))
             continue
         kept.append(guardrail)
-    if owner is not None:
-        for guardrail in ours:
-            _owners(guardrail).add(owner)
+    for guardrail in ours:
+        _owners(guardrail).update(relying)
     return kept + ours
 
 
@@ -1147,10 +1208,11 @@ def govern_tools(
     def adopt(obj: Any, owner: Any) -> None:
         # Seen already in this call (a tool two of these agents share): it
         # carries this call's guardrails; record that `owner` relies on them.
+        # And `owner` no longer relies on what an earlier call attached for it.
         for attr in ("tool_input_guardrails", "tool_output_guardrails"):
-            for guardrail in getattr(obj, attr, None) or []:
-                if any(guardrail is ours for ours in guardrails[attr]):
-                    _owners(guardrail).add(owner)
+            current = getattr(obj, attr, None)
+            if current and any(g is ours for g in current for ours in guardrails[attr]):
+                setattr(obj, attr, _merge(current, guardrails[attr], governor.controls, owner))
 
     def visit(obj: Any, owner: Any = None) -> None:
         if obj is None:
@@ -1285,9 +1347,7 @@ class _HookGovernance:
             if _item_type(item) not in _TOOL_REQUEST_ITEM_TYPES:
                 continue
             call_id = _item_call_id(item)
-            if call_id is not None and (
-                self.govern_tool_calls or _judged_at_its_seam(agent, item)
-            ):
+            if call_id is not None and (self.govern_tool_calls or _judged_at_its_seam(agent, item)):
                 judged.add(call_id)
 
     def model_input(self, context: Any, input_items: Any) -> None:
@@ -1921,6 +1981,31 @@ def _event_text(event: Any, kind: str) -> list[Any]:
     return found
 
 
+def _response_output(event: Any) -> list[Any]:
+    """The output items of a response-end event that are the model's own text.
+
+    Only ``response.output``: the response object also echoes the request (the
+    instructions, the tool definitions), which is not output. Requests to run a
+    client-side tool are left to the tool seam, as their events are.
+    """
+    response = getattr(getattr(event, "data", None), "response", None)
+    output = getattr(response, "output", None)
+    if not isinstance(output, (list, tuple)):
+        return []
+    return [item for item in output if _item_type(item) not in _PASS_ITEM_TYPES]
+
+
+def _run_item_text(event: Any) -> list[Any]:
+    """What a run-item event says, if it is model output (see ``_PASS_RUN_ITEM_NAMES``)."""
+    if getattr(event, "type", None) != "run_item_stream_event":
+        return []
+    if getattr(event, "name", None) in _PASS_RUN_ITEM_NAMES:
+        return []
+    item = getattr(event, "item", None)
+    raw = getattr(item, "raw_item", item)
+    return [] if raw is None else [raw]
+
+
 class _HeldResponse:
     """The text events of one model response, held until it has been screened.
 
@@ -1965,10 +2050,13 @@ class GovernedStream:
     Iterate it exactly like ``result.stream_events()``. Each model response's
     text-bearing raw events (``response.output_text.delta`` and friends, and the
     message / reasoning output items) are held until that response completes,
-    then screened with ``gate.scan_output``; clean, they are released in order,
+    then screened with ``gate.scan_output`` together with the output the
+    completion event itself carries; clean, they are released in order,
     followed by the completion event. Flagged, the run is cancelled, nothing of
     that response is delivered, and :class:`SecurityBlockedError` is raised to
-    the consumer.
+    the consumer. A message or reasoning run item with no screened completion
+    event behind it (a model that streams no raw events) is screened on its own
+    before it is delivered.
 
     What passes through as it arrives is an allow-list: run lifecycle events,
     tool-call progress, a function call's argument fragments, and the SDK's own
@@ -2032,27 +2120,43 @@ class GovernedStream:
     async def stream_events(self) -> AsyncIterator[Any]:
         """The governed event stream."""
         held = _HeldResponse()
+        # Whether the run items now arriving belong to a response whose end
+        # event -- which repeats the whole output -- has been screened.
+        covered = False
         try:
             async for event in self.result.stream_events():
                 kind = _raw_type(event)
                 if kind in _RESPONSE_END_TYPES:
-                    if held:
-                        await self._screen(held.screenable())
-                        for released in held.events:
-                            yield released
-                        held = _HeldResponse()
+                    # The end event carries the complete output itself, and is
+                    # all there is from a provider that streams nothing else:
+                    # it is screened whether or not any text event was held.
+                    await self._screen(held.screenable() + _response_output(event))
+                    for released in held.events:
+                        yield released
+                    held = _HeldResponse()
+                    covered = True
                     yield event
                     continue
-                if kind is not None and _is_text_event(event, kind):
-                    held.add(event, kind)
+                if kind is not None:
+                    covered = False  # the next response has begun
+                    if _is_text_event(event, kind):
+                        held.add(event, kind)
+                        continue
+                    yield event
                     continue
-                if held and kind is None:
+                if held:
                     # A run item for a response whose end event never came: the
                     # response is over, so screen what it said before moving on.
                     await self._screen(held.screenable())
                     for released in held.events:
                         yield released
                     held = _HeldResponse()
+                if not covered:
+                    # No screened end event stands behind this item (a model
+                    # that does not stream raw events at all): judge it here.
+                    texts = _run_item_text(event)
+                    if texts:
+                        await self._screen(texts)
                 yield event
             if held:
                 await self._screen(held.screenable())

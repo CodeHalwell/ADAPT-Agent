@@ -140,7 +140,7 @@ def test_a_blocked_run_is_an_error_span_with_threats_and_events(otel):
     )
     span = _by_name(exporter)["invoke_agent billing"]
     assert span.status.status_code is StatusCode.ERROR
-    assert span.status.description == "Output blocked"
+    assert span.status.description == "SecurityBlockedError: firewall, policy:no_pii"
     assert span.attributes[sc.ERROR_TYPE] == "SecurityBlockedError"
     assert span.attributes[sc.ADAPT_DECISION] == "block"
     assert tuple(span.attributes[sc.ADAPT_THREATS]) == ("firewall", "policy:no_pii")

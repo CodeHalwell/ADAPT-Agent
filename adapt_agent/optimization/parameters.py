@@ -42,6 +42,26 @@ class ParameterKind(str, Enum):
     SKILL = "skill"  # named skills / plugins (e.g. Semantic-Kernel skills)
 
 
+def _detach(value: Any) -> Any:
+    """A copy of ``value`` that shares no list, dict or set with the original.
+
+    Only the built-in containers are rebuilt (recursively); everything inside
+    them -- strings, numbers, tools, clients -- is the same object, so nothing
+    that cannot be copied is touched and identity-based comparisons of live
+    objects still hold.
+    """
+    kind = type(value)
+    if kind is list:
+        return [_detach(v) for v in value]
+    if kind is tuple:
+        return tuple(_detach(v) for v in value)
+    if kind is dict:
+        return {k: _detach(v) for k, v in value.items()}
+    if kind is set:
+        return set(value)
+    return value
+
+
 @dataclass
 class Parameter:
     """A single tunable knob bound to a live agent component.
@@ -146,7 +166,10 @@ class Parameter:
             except Exception:
                 before = _MISSING
         try:
-            self.setter(new_value)
+            # A copy, so the agent never holds the caller's object: an agent
+            # that appends to its few-shot list would otherwise be editing the
+            # candidate in the search space (and the recorded best_config).
+            self.setter(_detach(new_value))
         except Exception as exc:
             self._write_failed = True
             raise ParameterWriteError(
@@ -343,8 +366,14 @@ class SearchSpace:
         return [p for p in self._params.values() if p.optimizable]
 
     def snapshot(self) -> dict[str, Any]:
-        """Capture the current live value of every parameter."""
-        return {name: param.read() for name, param in self._params.items()}
+        """Capture the current live value of every parameter.
+
+        Lists, dicts and sets are copied. A getter may hand back the agent's
+        own container, and a setter may write into it in place; a snapshot
+        that aliased it would silently become whatever was written next, and
+        "restore" would then restore the candidate.
+        """
+        return {name: _detach(param.read()) for name, param in self._params.items()}
 
     def check(self, config: dict[str, Any]) -> ConfigApplyError | None:
         """Validate ``config`` against this space without writing anything.
@@ -412,7 +441,7 @@ class SearchSpace:
             param = self._params.get(name)
             if param is None or not param.optimizable:
                 continue
-            previous = param.read()
+            previous = _detach(param.read())
             try:
                 param.write(value)
             except ParameterWriteError:

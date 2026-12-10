@@ -312,9 +312,21 @@ def test_backtracking_row_patterns_are_refused(pattern):
         check_untrusted_pattern(pattern)
 
 
-@pytest.mark.parametrize("pattern", [r"\d+", r"\d+\.\d+", r"\s*\d+", r"(ab){2}", r"^yes|no$"])
-def test_ordinary_row_patterns_still_work(pattern):
-    check_untrusted_pattern(pattern)
+@pytest.mark.parametrize(
+    "pattern,matching,other",
+    [
+        (r"\d+", "order 42", "no digits"),
+        (r"\d+\.\d+", "pi is 3.14", "pi is 3"),
+        (r"\s*\d+", "  7", "seven"),
+        (r"(ab){2}", "xababx", "xabx"),
+        (r"^yes|no$", "yes, fine", "maybe"),
+    ],
+)
+def test_ordinary_row_patterns_still_work(pattern, matching, other):
+    assert check_untrusted_pattern(pattern) is None
+    metric = regex_match()
+    assert metric(matching, pattern) == 1.0
+    assert metric(other, pattern) == 0.0
 
 
 def test_row_supplied_pattern_is_screened_and_input_is_bounded():

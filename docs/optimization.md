@@ -285,10 +285,15 @@ the same row) and asks whether they are bigger than chance would produce:
   the search compared: each row's sign is flipped for all candidates together
   (a max-statistic sign-flip test, which keeps the correlation between
   near-identical candidates instead of paying for each one as Bonferroni
-  would). Candidates that are clearly worse than the baseline are left out of
-  that family, so one terrible candidate cannot hide a real gain.
-  `result.p_value` is the adjusted value and `result.n_comparisons` the number
-  of candidates. `correct_multiple_comparisons=False` restores the unadjusted
+  would). Each candidate's gain is measured in units of its own noise —
+  `sum(d) / sqrt(sum(d²))` over its per-row deltas — so a rival that merely
+  flips many rows in both directions does not drown out a winner that fixes a
+  dozen and breaks none. Candidates that are clearly worse than the baseline
+  are left out of that family, so one terrible candidate cannot hide a real
+  gain. `result.p_value` is the adjusted value and `result.n_comparisons` the
+  number of candidates. When the adjustment changes the p-value the interval
+  (`ci_low`, `ci_high`) is not reported: it describes one candidate chosen in
+  advance, and would contradict the verdict. `correct_multiple_comparisons=False` restores the unadjusted
   test. A non-deterministic target needs no adjustment: its final comparison
   is measured afresh, after the selection.
 * **Small samples are reported as what they are.** With `n` rows the strongest
@@ -313,10 +318,10 @@ header):
 | `n_rows`, `repeats`, `alpha` | What the verdict was measured on. |
 | `significance_basis` | `"held_out"`, `"held_out_auto"` (automatic split) or `"training"`. |
 | `verified` | `True` only for a significant gain on **held-out** rows. A training-basis gain is adjusted for a lucky pick, but not for a candidate fitted to those very rows. |
-| `headline_improvement` | The gain to quote: the held-out `delta` when there was a held-out check, else `improvement`. `improvement`, `baseline_score` and `best_score` are always measured on the training rows and are biased upwards by the selection (`train_improvement` etc. are aliases that say so). |
-| `min_detectable_effect` | The smallest mean gain the final check could have confirmed on its rows. A check with `0.5` here was never going to confirm a ten-point gain. |
+| `headline_improvement` | The gain to quote: the held-out `delta` when there was a held-out check, else `improvement`; `0.0` when the run applied nothing. `improvement`, `baseline_score` and `best_score` are always measured on the training rows and are biased upwards by the selection (`train_improvement` etc. are aliases that say so). |
+| `min_detectable_effect` | The smallest mean gain the final check could have confirmed on its rows. A check with `0.5` here was never going to confirm a ten-point gain. It is a floor for a single candidate: on the training basis the selection adjustment asks for more, the more candidates were tried. |
 | `inconclusive` | The final check saw a positive gain it could not confirm. Different from *no* gain: see the validation gate. |
-| `n_comparisons`, `alpha_corrected` | Candidates the winner was chosen from, and the level the verdict used. |
+| `n_comparisons`, `alpha_corrected` | Candidates the winner was chosen from, and the level the verdict used. Where the level had to be divided (trials with no per-row results) the division is folded into `p_value`, so `p_value <= alpha` is always the test. |
 | `nondeterministic` | Rows changed between two runs of the same configuration. |
 | `untuned_parameters` | Knobs no trial ever varied (see below). |
 | `rejected_reason` | Why `rejected_config` was discarded. |
@@ -354,6 +359,24 @@ breaks nothing); the figure is how often it was applied:
 | 40 | training | 276 / 300 (92%) |
 | 60, 80, 120 | training | 300 / 300 |
 | 200 | held-out (automatic, 50 rows) | 297 / 300 (99%) |
+
+*One candidate is really better, among many that are not* (60 golden rows,
+grid search; the good candidate keeps every baseline success and fixes half
+the failures, the rest are no-effect prompts that flip rows at random; 400
+runs per row). "Search ended on it" is how often the greedy search finished
+holding the good candidate at all, which caps what any verdict can confirm:
+
+| Candidates | Search ended on it | Applied (adjusted verdict) | Applied in 0.7.0 (raw-sum statistic) |
+| --- | --- | --- | --- |
+| 5 | 90% | 372 / 400 (93%) | 42% |
+| 20 | 76% | 296 / 400 (74%) | 13% |
+| 50 | 64% | 214 / 400 (54%) | 4% |
+
+The remaining gap at fifty candidates is mostly the search, not the test: with
+that many no-effect rivals one of them is often accepted first on a lucky
+pass, and the real improvement then has to beat *it*. Fewer, better
+candidates, more rows, or `verify="cv"` (below) all help more than a looser
+test would.
 
 Twenty rows are not enough to confirm a twenty-point gain reliably, with any
 method; the result's `min_detectable_effect` tells you what your set could
@@ -583,6 +606,12 @@ moves on. The parameter stays in the search: a setter that rejects
 `SearchSpace.restore` / `OptimizableAgent.restore` when a value could not be
 put back — an agent silently left holding a candidate is the worse outcome.
 
+Values that are lists, dicts or sets are copied on the way in and on the way
+out: a snapshot never aliases the agent's own container (so a setter that
+writes in place cannot change what "restore" restores), and the agent never
+holds the object sitting in `candidates` or `best_config` (so an agent that
+appends to its few-shot list cannot edit the search space).
+
 `apply()` is strict. A key that names no parameter, a read-only parameter, or
 a value outside the parameter's `bounds` raises `ConfigApplyError` (a
 `ValueError`) before anything is written, and a write that fails part-way is
@@ -613,6 +642,17 @@ try:
 except KeyboardInterrupt as exc:
     result = exc.partial_result      # agent is untouched; trials are kept
 ```
+
+In a `PipelineOptimizer` the partial result covers every stage, including the
+trials and best-so-far of the one that was interrupted. If the agent could not
+be put back — a setter raised during the restore — the partial result says so
+(`restore_failed=True`) instead of claiming it was; check the agent against
+`baseline_config` before using it. `agent_calls` counts the calls that were in
+flight when the run stopped.
+
+An optimizer instance runs one optimisation at a time. Its budget, cache and
+trial log live on the instance, so a second `optimize()` on the same instance
+while one is running raises `RuntimeError`; use one optimizer per thread.
 
 In a `PipelineOptimizer` a stage that raises is skipped with a note in
 `recommendations`, and the stages after it still run. Two failures stop the
@@ -652,11 +692,20 @@ check itself is not interrupted, so a run can finish slightly past
 the average one. `max_agent_calls` is not exceeded by a serial run; with
 row or candidate concurrency the calls already in flight still land.
 
+What the budgets do **not** count: calls a proposer makes to its own judge
+(critiquing failures, rewriting a prompt). Those are one or two model calls
+per parameter per round, not per row; their tokens are not in `usage` either.
+Bound them with `max_evals` and `rounds`. Retries count as calls, so a row
+that retries three times spends three.
+
 `max_tokens` and `max_cost` can only count what the agent's result or the
 judge's provider reports; an agent that reports no usage is not limited by
 them. A budget that runs out before the baseline is measured raises
 `BudgetExhaustedError` — immediately when `max_agent_calls` is smaller than
-one pass over the training rows, otherwise at the row where it ran out.
+one pass over the training rows, otherwise at the row where it ran out. That
+includes a budget smaller than the final check alone: with `repeats=5` on 100
+rows the check is 1,000 calls, and `max_agent_calls=250` is refused rather
+than spent on a search whose result could never be verified.
 
 A hung call is bounded separately, per row: `EvaluationHarness(timeout=30)`.
 
@@ -773,11 +822,21 @@ and only for a deterministic target whose parameter values are plain data;
 anything else is measured again. The file is also a plain log of the run: one
 JSON object per line, readable while the run is in progress.
 
-Each run writes a header carrying a fingerprint of the metrics, the dataset
-and the search space. Pointing a run at a file written for a different one
-raises `CheckpointMismatchError` (a `ValueError`) before anything is evaluated
-— two runs interleaved in one file is a log nobody can read, and it usually
-means the wrong path. Delete the file, or use another path, to start clean. A
+Each run writes a header carrying a fingerprint of the dataset, the search
+space, the agent's name and the harness (metric names and the code of the
+metric functions, the primary metric, the output extractor), plus your own
+`checkpoint_tag="..."` if you pass one — bump it when you change something the
+fingerprint cannot see, such as the model behind an endpoint. Pointing a run
+at a file written for a different one raises `CheckpointMismatchError` (a
+`ValueError`) before anything is evaluated — two runs interleaved in one file
+is a log nobody can read, and it usually means the wrong path.
+
+No fingerprint can see inside the agent, so a resumed run also checks: the
+first stored evaluation it would have read back is measured again instead, and
+if the scores differ the run stops with `CheckpointMismatchError` rather than
+replaying scores that belong to another version of the agent. That costs one
+dataset pass per resumed run. A configuration holding live objects (a tool
+list) is never stored under a persistent key and is always measured. Delete the file, or use another path, to start clean. A
 final line cut short by a crash is skipped and the file carries on from the
 line before.
 
@@ -808,7 +867,15 @@ the agent after that many seconds. The row is recorded as a failure
 hangs again. The timeout covers the agent call, not the metrics: give a judge
 its request timeout on its provider.
 
-An async agent's call is cancelled. A **synchronous** call cannot be: Python
+An async agent's call is cancelled — provided it yields to the event loop.
+`aevaluate()` cannot interrupt an agent that blocks the loop (a synchronous
+agent, or a blocking client inside an `async def`); it warns once
+(`RuntimeWarning`) when a call overruns the timeout that way. Use `evaluate()`
+for such agents. A `TimeoutError` the agent raises itself — a provider's read
+timeout, a 504 — is the agent's error and is classified and retried as such;
+only the harness's own deadline becomes `RowTimeoutError`.
+
+A **synchronous** call cannot be cancelled: Python
 has no way to stop a running thread, so the call is *abandoned* on a helper
 thread and may go on holding a connection, and spending tokens, until it
 returns by itself. Two things follow. Give the agent's own client a timeout as
@@ -817,6 +884,14 @@ caps the damage: once `max_hung_calls` abandoned calls (default 8) are still
 running at the same moment, the evaluation stops with `HungAgentError` (a
 `FatalEvaluationError`) instead of stacking up a thread per row against an
 endpoint that has stopped answering. Calls that finish late stop counting.
+
+An abandoned call is still running *inside your agent*. During an optimisation
+the next candidate has been written to that same agent by the time it wakes
+up, so it may finish under a different configuration and, if the agent keeps
+state (a conversation memory, a cache), write to it late. Its result is
+discarded, but its side effects are yours: an agent used with `timeout=` must
+tolerate a call outliving the row that made it, and the reliable fix is the
+client-side timeout above.
 
 **A metric that does not apply to a row.** A metric may raise
 `MetricNotApplicable` — the reference metrics do on a row with no `expected`.
@@ -856,7 +931,9 @@ is what `adapt train --max-seconds 600` does.
 **Dataset checks.** `GoldenDataset.duplicates()` lists rows that appear more
 than once, `train.overlap(holdout)` the hold-out rows whose input is also in
 `train` (a hold-out that is not unseen), and `split(..., stratify_by="category")`
-keeps each group on both sides of a split.
+shares the hold-out between the groups in proportion (the hold-out is the
+size a plain split would give it; a group too small to earn a whole row may
+get none).
 
 See `examples/06_optimize_with_golden_dataset.py` for a complete, offline,
 runnable walkthrough.

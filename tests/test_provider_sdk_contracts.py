@@ -655,3 +655,128 @@ def test_huggingface_request_binds_and_response_fields_exist() -> None:
         provider.complete("hi")
     fields = {f.name for f in dataclasses.fields(hub.ChatCompletionOutputComplete)}
     assert {"finish_reason", "message"} <= fields
+
+
+# -- second pass: streaming fallback, finish reasons, credentials ---------------
+
+
+def _sse(events: list[dict[str, Any]]) -> bytes:
+    lines = [f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events]
+    return "".join(lines).encode()
+
+
+def test_anthropic_large_max_tokens_falls_back_to_the_real_streaming_api() -> None:
+    """The real SDK refuses a long non-streaming request; the provider streams it."""
+    sdk = pytest.importorskip("anthropic")
+    http = _http_module(sdk)
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: Any) -> Any:
+        sent = json.loads(request.content)
+        seen.append(sent)
+        message = {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": sent["model"],
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": 11, "output_tokens": 1},
+        }
+        events = [
+            {"type": "message_start", "message": message},
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": ""},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "long "},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "answer"},
+            },
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                "usage": {"output_tokens": 9},
+            },
+            {"type": "message_stop"},
+        ]
+        return http.Response(
+            200, content=_sse(events), headers={"content-type": "text/event-stream"}
+        )
+
+    client = sdk.Anthropic(
+        api_key="test",
+        max_retries=0,
+        http_client=http.Client(transport=http.MockTransport(handler)),
+    )
+    with pytest.raises(ValueError, match="(?i)streaming is required"):
+        client.messages.create(
+            model=ANTHROPIC_DEFAULT_MODEL,
+            max_tokens=64000,
+            messages=[{"role": "user", "content": "q"}],
+        )
+    assert seen == []  # refused before anything was sent
+    provider = AnthropicProvider(client=client, max_tokens=64000)
+    assert provider.complete("q") == "long answer"
+    assert seen[-1]["stream"] is True and seen[-1]["max_tokens"] == 64000
+    assert provider.last_usage.output_tokens == 9
+
+
+def test_gemini_finish_reason_allow_list_against_the_real_enum() -> None:
+    """Every ``FinishReason`` the SDK defines, bar ``STOP``, is an error."""
+    pytest.importorskip("google.genai")
+    from google.genai import types
+
+    from adapt_agent.optimization.providers import ProviderResponseError
+
+    for reason in types.FinishReason:
+        response = types.GenerateContentResponse(
+            candidates=[
+                types.Candidate(
+                    content=types.Content(role="model", parts=[types.Part(text="partial")]),
+                    finish_reason=reason,
+                )
+            ]
+        )
+        provider = GeminiProvider(client=_gemini_fake(types, response))
+        if reason.name == "STOP":
+            assert provider.complete("q") == "partial"
+        else:
+            with pytest.raises(ProviderResponseError):
+                provider.complete("q")
+
+
+def test_gemini_default_model_is_named_by_the_installed_sdk() -> None:
+    genai = pytest.importorskip("google.genai")
+    import pathlib
+
+    root = pathlib.Path(genai.__file__).parent
+    assert any(
+        GEMINI_DEFAULT_MODEL in path.read_text(encoding="utf-8", errors="ignore")
+        for path in root.rglob("*.py")
+    )
+
+
+def test_gateway_provider_does_not_hand_the_openai_key_to_the_real_sdk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With ``api_key=None`` the real SDK would read ``OPENAI_API_KEY``."""
+    sdk = pytest.importorskip("openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-secret")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    assert sdk.OpenAI(base_url="https://api.groq.com/openai/v1").api_key == "sk-openai-secret"
+    with pytest.raises(ValueError, match="GROQ_API_KEY"):
+        GroqProvider("some-model")._get_client()
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-groq")
+    client = GroqProvider("some-model")._get_client()
+    assert client.api_key == "gsk-groq"
+    assert str(client.base_url).startswith("https://api.groq.com/")

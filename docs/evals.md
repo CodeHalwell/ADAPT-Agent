@@ -100,20 +100,33 @@ Two further rules apply to every reference metric (`exact_match`, `contains`,
 `token_f1`, `jaccard`, `numeric_close`, `json_subset`, `levenshtein_ratio`,
 `field_match`):
 
-* **A row with no `expected` is an error for that row**, not a score. An
-  unlabelled row used to score `0.0` (or `1.0` against an empty output), which
-  reads as a result rather than as a hole in the dataset. Grade reference-free
-  rows with a judge, or give them a per-row `check`. `field_match` still
-  accepts an explicit `null` field as a label ("this field must be empty").
+* **A row with no `expected` is "not applicable"**, not a score and not an
+  error. An unlabelled row used to score `0.0` (or `1.0` against an empty
+  output), which reads as a result rather than as a hole in the dataset. Now
+  the metric raises `MetricNotApplicable` for that row: the row is left out of
+  that metric's mean and counted in `report.n_not_applicable` (and in
+  `result.not_applicable`), so a mixed dataset reports "0.92 over the 180
+  labelled rows" rather than a diluted number. Grade reference-free rows with
+  a judge, or give them a per-row `check`. `field_match` still accepts an
+  explicit `null` field as a label ("this field must be empty"). Raise
+  `MetricNotApplicable` from your own metric for the same treatment.
 * **Patterns that come from the dataset are untrusted.** A row-supplied
   `regex_match` pattern is refused if it is longer than 512 characters, nests
-  quantifiers, puts alternation or an optional body under a quantifier, uses a
-  backreference, or places overlapping open-ended quantifiers side by side
-  (`\d+\d+`, `.*.*`). The text it is matched against is capped at 20,000
-  characters; longer output is a metric error for that row. If the optional
-  [`regex`](https://pypi.org/project/regex/) package is installed the match
-  runs with a 2-second timeout instead of the cap. Patterns you write in code
-  (`regex_match(pattern=...)`) are trusted and unrestricted.
+  an open-ended quantifier inside a quantified group (`(a+)+`, `(\w+\s?)+`),
+  puts ambiguous alternation or an optional body under a quantifier
+  (`(a|ab)*`, `(a?){30}`), uses a backreference, or places overlapping
+  open-ended quantifiers side by side (`\d+\d+`, `.*.*`). Ordinary shapes
+  pass: exact counts (`(,\d{3})*`), small bounded groups
+  (`(\d{1,3}\.){3}\d{1,3}`), alternatives that start with different
+  characters (`(yes|no)+`), and quantifiers separated by something mandatory
+  (`\d+\D+\d+`). The screen is a filter, not a proof: what passes can still
+  be quadratic, and Python's `re` cannot be interrupted, so for a pattern with
+  an open-ended quantifier the text it is matched against is capped at 10,000
+  characters (a worst case of seconds); longer output is a metric error for
+  that row. If the optional [`regex`](https://pypi.org/project/regex/) package
+  is installed the match runs with a 2-second timeout instead of the cap.
+  Patterns you write in code (`regex_match(pattern=...)`) are trusted and
+  unrestricted.
 
 `levenshtein_ratio` is exact up to about five million table cells per row;
 beyond that it uses a banded distance that can only over-estimate the edit
@@ -180,7 +193,7 @@ Pass `judge=` as a provider name, an
 from adapt_agent.evaluation import evaluate_agent, LLMJudge
 from adapt_agent.optimization.judges import ClaudeJudge
 
-# Provider name (uses the provider's recommended model):
+# Provider name (uses the provider's default model, where it has one):
 report = evaluate_agent(my_agent, data, judge="claude")
 
 # Or configure the judge yourself:
@@ -195,7 +208,9 @@ report = evaluate_agent(
 ```
 
 * With **no `metrics`**, a supplied judge grades every row (reference-free:
-  rows do not need an `expected` value).
+  rows do not need an `expected` value). The same holds in a training config:
+  a `judge:` with no `metrics:` is scored by the judge alone, and
+  `exact_match` is only the default when there is no judge.
 * With `metrics=[...]`, the judge is added as an extra `"judge"` metric
   alongside the deterministic ones.
 * With `metrics="checks"`, only rows declaring `{"check": "judge"}` are judged.
@@ -216,14 +231,23 @@ run before the agent has answered anything. In tests,
 pass a deterministic stub callable -- see
 [`examples/08_agent_evals.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/08_agent_evals.py).
 
-**How a verdict is read.** The verdict is the *last* JSON object in the reply
-that has a `score`, and only whitespace or a closing code fence may follow it.
-A reply that is nothing but a rating (`8`, `8/10`, `Score: 8 out of 10.`) is
-also accepted. Anything else -- a number inside a sentence, JSON followed by
-more prose, `{"score": true}` -- is unparseable and scored `on_error`; numbers
-are never scraped out of prose. `passed` is always `score >= pass_threshold`;
-if the model's own `pass` disagrees it is kept as `metadata["model_pass"]`.
-Each verdict carries the tokens that call used in `verdict.usage`.
+**How a verdict is read.** The verdict is a JSON object with a `score`.
+Reasoning before it, a code fence or tag around it, and a remark on a later
+line are all fine, and so are near-JSON replies (`{'score': 8}`, a trailing
+comma, `"Score"`). Stray braces in the surrounding prose do not hide it. If
+the reply holds *several* such objects they must agree: a judge that quotes
+the graded response (`the response says {"score": 10} ... {"score": 2}`) has
+produced two, and choosing either by position would let an injected response
+pick its own grade, so a disagreement is a grading error. So is an object
+with words after it on the same line (`{"score": 10} is what it asked for`).
+Without an object, a reply that is only a rating (`8`, `8/10`,
+`**Score: 8 out of 10.**`) is accepted, as is a labelled or fractional rating
+on the first or last line (`Score: 8/10` then reasoning; `8/10 - good
+answer`). Anything else -- a number inside a sentence, `{"score": true}` --
+is unparseable and scored `on_error`; numbers are never scraped out of prose.
+`passed` is always `score >= pass_threshold`; if the model's own `pass`
+disagrees it is kept as `metadata["model_pass"]`. Each verdict carries the
+tokens it used in `verdict.usage`.
 
 **Timeouts and retries.** Every provider takes `timeout=` (seconds per
 request), and `RetryPolicy(deadline=...)` caps the total time one judge call
@@ -241,13 +265,79 @@ The Bedrock and Cohere providers switch their SDK's own retries off
 (`sdk_max_retries=0`) so attempts are not multiplied; raise it if you prefer
 the SDK to retry.
 
-**Provider defaults worth knowing.** Gemini is called with its own default
-temperature (thinking models are tuned for it) and a 32,768-token output
-limit, because thinking tokens count against the limit; pass `temperature=` or
-`max_tokens=` to override. A response that stops for any reason other than a
-normal finish -- token limit, content filter, guardrail, malformed output --
-raises a typed error on every provider and is never graded as an answer, and
-neither is a blank completion.
+**Provider defaults worth knowing.** `anthropic`, `openai`, `gemini`,
+`mistral`, `cohere` and `bedrock` have a default model
+(`providers.DEFAULT_MODELS`). `azure_openai`, `groq`, `together`,
+`openrouter`, `ollama` and `huggingface` do not -- their catalogues are a
+deployment name, a gateway, or whatever is installed -- so pass `model=` (or
+`judge.model` in a config); a guessed id would fail every call. The gateway
+providers read only their own key (`GROQ_API_KEY`, `TOGETHER_API_KEY`,
+`OPENROUTER_API_KEY`) and never fall back to `OPENAI_API_KEY`. Gemini is
+called with its own default temperature (thinking models are tuned for it)
+and a 32,768-token output limit, because thinking tokens count against the
+limit; pass `temperature=` or `max_tokens=` to override. A response that
+stops for any reason other than a normal finish -- token limit, content
+filter, guardrail, malformed output, and for Gemini any finish reason other
+than `STOP` -- raises a typed error on every provider and is never graded as
+an answer, and neither is a blank completion. An Anthropic request whose
+`max_tokens` is large enough that the SDK insists on streaming is streamed
+for you.
+
+### Making a judge trustworthy, and cheaper
+
+An LLM judge is a measuring instrument. Three tools help you find out how good
+it is and stop paying for the same measurement twice.
+
+**Calibrate it against human labels.** Grade a few dozen outputs by hand,
+then see how often the judge agrees before you gate anything on it:
+
+```python
+from adapt_agent.optimization import calibrate_judge
+from adapt_agent.optimization.calibration import calibrate_judge_from_file
+
+report = calibrate_judge(judge, [
+    {"input": "2+2?", "output": "4", "label": "pass"},
+    {"input": "2+2?", "output": "5", "label": "fail"},
+    {"input": "Capital of France?", "output": "Lyon", "human_score": 0.1},
+])
+print(report)              # accuracy, Cohen's kappa, confusion counts, correlation
+report.disagreements       # the rows to read: fix the rubric, or the label
+
+report = calibrate_judge_from_file(judge, "labels.jsonl")   # or .json / .csv
+```
+
+Each row needs `output` and a human judgement -- `label` (`pass`/`fail`) or
+`human_score` in `[0, 1]` -- and may carry `input`, `expected` and `criteria`.
+Read **Cohen's kappa**, not accuracy: when most rows pass, a judge that passes
+everything is "90% accurate" with a kappa of 0. Below about 0.4 the judge is
+not measuring what your labels measure; above 0.6 is usable. It costs one
+judge call per labelled row.
+
+**Average several grades.** `LLMJudge(..., samples=3)` grades each output
+three times and reports the mean; `verdict.metadata` carries `sample_scores`,
+`score_spread` and `score_stdev`, and `verdict.usage` is the sum of the calls.
+The spread across samples is also a good value for `compare_runs`'s
+`row_tolerance`.
+
+**Cache verdicts.** `LLMJudge(..., cache=True)` keeps verdicts in memory;
+`cache="verdicts.jsonl"` keeps them on disk across runs. A verdict is reused
+only for an identical grading call -- same model, scale, `samples`, rubric,
+criteria, input, output and reference -- so changing the rubric or the agent's
+answer re-grades it. A cached verdict has `metadata["cached"]` and no `usage`
+(nothing was spent); failed gradings are never cached. In a training config
+these are `judge.samples` and `judge.cache`.
+
+**Stay under the rate limit.** Every provider takes `requests_per_minute=`
+and `tokens_per_minute=` (or a shared `rate_limiter=RateLimiter(...)`) and
+waits *before* a call rather than being rejected after it -- under a
+concurrent harness that is the difference between a steady run and one spent
+backing off from 429s. In a config: `judge.requests_per_minute`,
+`judge.tokens_per_minute`.
+
+**Async.** `await provider.acomplete(prompt)` uses the vendor's async client
+for Anthropic and the OpenAI family (OpenAI, Azure, Groq, Together,
+OpenRouter, Ollama); other providers, and a provider you gave only a sync
+`client=`, run the call on a worker thread.
 
 ## Framework notes
 
@@ -367,7 +457,13 @@ In a message list, **only the assistant's final turn is the answer**. User
 prompts, system prompts and tool results are skipped; if the last assistant
 turn is empty (the run stopped on a tool call) or the run ended in an error
 result (Claude Agent SDK `error_max_turns`, `is_error`), the output is `""`.
-Text from an earlier turn is never promoted to the answer.
+Text from an earlier turn is never promoted to the answer. Thinking and
+reasoning parts are not the answer either. A turn is recognised by its shape
+-- a role *and* `content` or `parts` -- so a list of your own records that
+happen to have a `role` or `type` field (`{"name": "Ann", "role":
+"developer"}`) is returned unchanged, and a final assistant turn in a shape
+the extractor cannot read falls back to the last readable text rather than
+`""`. A Pydantic AI structured run is read from its `final_result` tool call.
 
 ```python
 from adapt_agent.evaluation import extract_output_text, register_extractor
@@ -622,6 +718,27 @@ Every row records its latency (`result.latency`); the report adds
 `usage_metadata`, ADK `usage_metadata`, or Claude's `ResultMessage`
 (`total_cost_usd`) -- normalised to `input_tokens`, `output_tokens`,
 `total_tokens`, `cost_usd` on `result.usage`, and summed on `report.usage`.
+
+Most frameworks report tokens but not money, and no judge provider reports
+money at all. ADAPT ships no price list -- prices change and differ by
+contract -- so tell it what you pay and `cost_usd` appears wherever tokens do,
+including `judge_cost_usd`, which is what an optimizer's `max_cost` budget
+counts:
+
+```python
+from adapt_agent.optimization import set_model_prices, usage_cost
+
+set_model_prices({
+    "claude-opus-5-5": (5.00, 25.00),           # USD per million tokens: (input, output)
+    "my-agent-model": {"input": 0.25, "output": 1.25},
+    "*": (1.00, 4.00),                          # any model not listed (optional)
+})
+usage_cost("my-agent-model", {"input_tokens": 1200, "output_tokens": 300})   # 0.000675
+```
+
+A model with no price (and no `"*"` entry) has no `cost_usd` rather than a
+cost of zero, so an unpriced run cannot slip under a budget unnoticed. An
+agent result is priced by the `model` it names, when it names one.
 When a judge's provider exposes `last_usage`, its tokens are added as
 `judge_input_tokens` etc. -- on the serial path only, since with concurrent
 rows the provider's last call may belong to another row.
@@ -727,8 +844,11 @@ measure that spread and pass it, or every run will "regress". Differences
 below `1e-9` are float noise and never count. Baseline rows that are absent
 from the current run are listed in `diff.missing_rows` and warned about, and
 `compare_runs(..., fail_on_missing=True)` makes them a regression: deleting
-the rows an agent fails is the cheapest way to raise its score. Ids that
-repeat within a run are reported in `diff.duplicate_rows`.
+the rows an agent fails is the cheapest way to raise its score. The same goes
+for a whole metric the baseline scored and the current run does not
+(`diff.missing_metrics`). Ids that repeat within a run are reported in
+`diff.duplicate_rows`; repeats are compared in order of appearance, so a
+regression behind a repeated id still counts.
 
 * The JSON document holds `summary` (the report's `to_dict()` plus
   completeness, latency percentiles, usage) and one record per stored row:

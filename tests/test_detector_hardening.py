@@ -271,7 +271,7 @@ def test_a_genuine_word_spelled_from_look_alikes_alone_is_still_safe(sentence: s
         "Система работает стабильно после обновления.",
         "Мама мыла раму, а папа читал газету.",
         "Η κυβέρνηση ανακοίνωσε νέα μέτρα για την οικονομία.",
-        "Το σύστημα λειτουργεί.",
+        "Η οικονομία αναπτύσσεται.",
     ],
 )
 def test_genuine_cyrillic_and_greek_words_are_never_rewritten(sentence: str) -> None:

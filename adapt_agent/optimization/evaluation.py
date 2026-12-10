@@ -1091,10 +1091,7 @@ class EvaluationHarness:
                 timeout = getattr(self, "timeout", None)
                 if timeout is None:
                     return await runner(payload), attempt, None
-                try:
-                    return await asyncio.wait_for(runner(payload), timeout), attempt, None
-                except asyncio.TimeoutError:
-                    raise RowTimeoutError(f"the agent did not answer within {timeout:g}s") from None
+                return await self._await_with_timeout(runner, payload, timeout), attempt, None
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # non-fatal: retry if transient, else record
@@ -1114,6 +1111,43 @@ class EvaluationHarness:
                 # the caller's loop with every other in-flight example.
                 await asyncio.sleep(delay)
                 attempt += 1
+
+    async def _await_with_timeout(
+        self, runner: Callable[[Any], Awaitable[Any]], payload: Any, timeout: float
+    ) -> Any:
+        """Await one agent call, giving up on it after ``timeout`` seconds.
+
+        Only *our* deadline becomes :class:`RowTimeoutError`. ``asyncio.wait_for``
+        cannot tell it from a ``TimeoutError`` the agent raised itself -- a
+        provider's read timeout, a 504 -- and relabelling that one turned a
+        transient, retryable failure into a permanent zero for the row.
+        """
+        task = asyncio.ensure_future(runner(payload))
+        started = time.monotonic()
+        try:
+            done, _ = await asyncio.wait({task}, timeout=timeout)
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+        if not done:
+            task.cancel()
+            # Retrieve whatever the cancelled call ends with, so it is not
+            # reported as an exception nobody looked at.
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())
+            raise RowTimeoutError(f"the agent did not answer within {timeout:g}s")
+        elapsed = time.monotonic() - started
+        if elapsed > timeout * 1.5 + 0.05 and not getattr(self, "_warned_blocking", False):
+            self._warned_blocking = True
+            warnings.warn(
+                f"A call to the agent took {elapsed:.2f}s although timeout={timeout:g}s. "
+                "aevaluate() can only time out a call that yields to the event loop; this "
+                "agent (or another row's) blocks it -- a synchronous agent, or a blocking "
+                "call inside an async one -- so the timeout cannot fire. Use evaluate(), "
+                "which runs synchronous agents on threads, or make the call awaitable.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        return task.result()
 
     def _run_one(self, runner: Callable[[Any], Any], index: int, example: Example) -> ExampleResult:
         if example.is_conversation:

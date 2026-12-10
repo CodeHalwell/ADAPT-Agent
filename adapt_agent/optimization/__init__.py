@@ -34,6 +34,7 @@ Quick start::
     print(result)   # baseline vs best, with the best config applied in place
 """
 
+from adapt_agent.optimization.calibration import JudgeCalibration, calibrate_judge
 from adapt_agent.optimization.config import (
     TrainingConfig,
     TrainingConfigError,
@@ -61,7 +62,7 @@ from adapt_agent.optimization.extractors import (
     extract_usage,
     register_extractor,
 )
-from adapt_agent.optimization.judge import CompletionFn, JudgeVerdict, LLMJudge
+from adapt_agent.optimization.judge import CompletionFn, JudgeVerdict, LLMJudge, VerdictCache
 from adapt_agent.optimization.metrics import (
     BUILTIN_METRICS,
     Metric,
@@ -96,6 +97,7 @@ from adapt_agent.optimization.optimizers import (
 )
 from adapt_agent.optimization.parameters import Parameter, ParameterKind, SearchSpace
 from adapt_agent.optimization.performance import AgentOptimizer
+from adapt_agent.optimization.pricing import set_model_prices, usage_cost
 from adapt_agent.optimization.proposers import (
     CandidateProposer,
     FewShotProposer,
@@ -114,6 +116,7 @@ from adapt_agent.optimization.providers import (
     EchoProvider,
     ModelProvider,
     OpenAIProvider,
+    RateLimiter,
     as_provider,
     available_providers,
     get_provider,
@@ -154,6 +157,12 @@ from adapt_agent.optimization.trajectory import (
 )
 
 __all__ = [
+    "JudgeCalibration",
+    "RateLimiter",
+    "VerdictCache",
+    "calibrate_judge",
+    "set_model_prices",
+    "usage_cost",
     "DEFAULT_NONDETERMINISTIC_REPEATS",
     "PairedComparison",
     "compare_rows",

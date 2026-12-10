@@ -299,9 +299,12 @@ class GoldenDataset:
             shuffle: Shuffle before splitting (recommended for ordered data).
             stratify_by: Keep each group's share the same on both sides. A
                 metadata key (``"category"``) or a callable
-                ``Example -> hashable``. Each group is split by ``train`` on
-                its own, so a rare category is not left out of the hold-out by
-                the luck of the shuffle. ``None`` (default) is a plain split.
+                ``Example -> hashable``. The hold-out is the size a plain
+                split would give it, shared between the groups in proportion
+                (largest remainder), so a common category is not over- or
+                under-represented by the luck of the shuffle. A group too
+                small to earn a whole row may still get none.
+                ``None`` (default) is a plain split.
         """
         if not 0.0 <= train <= 1.0:
             raise ValueError("train fraction must be between 0 and 1")
@@ -313,10 +316,26 @@ class GoldenDataset:
         groups: dict[str, list[Example]] = {}
         for example in source:
             groups.setdefault(_stable(key(example)), []).append(example)
+        # Largest-remainder apportionment: the hold-out has the same size a
+        # plain split would give it, and each group's share of it is as close
+        # to proportional as whole rows allow. Rounding each group on its own
+        # does neither -- a hundred categories of two rows at train=0.75 all
+        # round to "keep both", and the hold-out comes out empty.
+        total_held = len(source) - int(round(len(source) * train))
+        ideal = {name: len(members) * (1.0 - train) for name, members in groups.items()}
+        take = {name: min(len(groups[name]), int(share + 1e-9)) for name, share in ideal.items()}
+        spare = total_held - sum(take.values())
+        by_remainder = sorted(groups, key=lambda name: ideal[name] - take[name], reverse=True)
+        for name in by_remainder:  # stable: ties go to the group met first in the shuffle
+            if spare <= 0:
+                break
+            if take[name] < len(groups[name]):
+                take[name] += 1
+                spare -= 1
         kept: list[Example] = []
         held: list[Example] = []
-        for members in groups.values():
-            cut = int(round(len(members) * train))
+        for name, members in groups.items():
+            cut = len(members) - take[name]
             kept.extend(members[:cut])
             held.extend(members[cut:])
         return GoldenDataset(kept), GoldenDataset(held)

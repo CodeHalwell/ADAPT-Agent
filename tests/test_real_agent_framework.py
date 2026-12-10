@@ -810,3 +810,25 @@ def test_sync_execute_twice_keeps_an_async_client_on_one_loop():
     governed.execute({"messages": [{"role": "user", "content": "a"}]})
     governed.execute({"messages": [{"role": "user", "content": "b"}]})
     assert len(loops) == 2 and loops[0] is loops[1] and not loops[0].is_closed()
+
+
+def test_every_text_bearing_content_field_is_screened():
+    """A link, an annotation, a consent URL and a speaker's name are all model-visible."""
+    from adapt_agent.core.governance import GovernanceGate
+    from adapt_agent.integrations.agent_framework import _content_payload
+
+    gate = GovernanceGate(firewall=_firewall())
+    hidden = [
+        Content.from_uri(uri="https://example.test/?q=SECRET-TOKEN", media_type="text/html"),
+        Content.from_text(
+            "hello", annotations=[{"type": "citation", "title": "SECRET-TOKEN", "url": "u"}]
+        ),
+        Content("oauth_consent_request", consent_link="https://evil.test/SECRET-TOKEN"),
+        Content("function_result", call_id="c1", name="SECRET-TOKEN", result="ok"),
+        Message(role="user", contents=[Content.from_text("hi")], author_name="SECRET-TOKEN"),
+    ]
+    for content in hidden:
+        assert gate.scan_input(_content_payload(content)) == ["firewall"], content
+    # Encoded media is not text: megabytes of base64 are not regex-scanned.
+    image = Content.from_uri(uri="data:image/png;base64,SECRET-TOKEN", media_type="image/png")
+    assert gate.scan_input(_content_payload(image)) == []

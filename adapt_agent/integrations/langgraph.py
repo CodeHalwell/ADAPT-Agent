@@ -136,7 +136,7 @@ def _as_mapping(value: Any) -> dict[str, Any] | None:
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return {f.name: getattr(value, f.name, None) for f in dataclasses.fields(value)}
     dump = getattr(value, "model_dump", None)
-    if callable(dump) and hasattr(value, "model_fields"):
+    if callable(dump) and hasattr(type(value), "model_fields"):
         try:
             dumped = dump()
         except Exception:

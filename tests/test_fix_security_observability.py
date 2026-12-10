@@ -65,9 +65,38 @@ def _current_is_live() -> bool:
 def test_describe_error_keeps_library_messages_and_drops_foreign_ones():
     assert describe_error(KeyError("sk-live-0123456789abcdef")) == "KeyError"
     assert describe_error(RuntimeError("prompt was: my SSN is 078-05-1120")) == "RuntimeError"
-    blocked = SecurityBlockedError("Input blocked", threats=["firewall"])
-    assert describe_error(blocked).startswith("Input blocked")
-    assert len(describe_error(SecurityBlockedError("x" * 500), limit=50)) == 50
+    blocked = SecurityBlockedError("Input blocked", threats=["firewall", "policy:no_pii"])
+    assert describe_error(blocked) == "SecurityBlockedError: firewall, policy:no_pii"
+    assert describe_error(SecurityBlockedError("no threats given")) == "SecurityBlockedError"
+    many = SecurityBlockedError("x", threats=[f"policy:rule_{n}" for n in range(60)])
+    assert len(describe_error(many, limit=50)) == 50
+
+
+def test_describe_error_does_not_export_what_the_model_or_a_provider_wrote():
+    """The library's own errors quote content too: a tool name, a provider's reply."""
+    from adapt_agent.core.governance import GovernanceGate, ToolPolicy
+    from adapt_agent.exceptions import (
+        FatalEvaluationError,
+        IncompleteEvaluationError,
+        MissingDependencyError,
+    )
+
+    name = "read; the customer's SSN is 123-45-6789"
+    gate = GovernanceGate(tool_policy=ToolPolicy(allow=["read_file"]))
+    with pytest.raises(SecurityBlockedError) as refused:
+        gate.review_tool_call(name, {})
+    described = describe_error(refused.value)
+    assert described == "SecurityBlockedError: tool:not_allowed"
+    assert "123-45-6789" in str(refused.value)  # which is why the message is not used
+
+    fatal = FatalEvaluationError("judge failed (BadRequestError: prompt was 'patient John Doe')")
+    assert describe_error(fatal) == "FatalEvaluationError"
+    assert describe_error(IncompleteEvaluationError("row 3: Bearer sk-live-abc")) == (
+        "IncompleteEvaluationError"
+    )
+    odd = SecurityBlockedError("x", threats=["firewall", "free text with spaces", 7, "firewall"])
+    assert describe_error(odd) == "SecurityBlockedError: firewall, other"
+    assert "pip install" in describe_error(MissingDependencyError("opentelemetry-api", "otel"))
 
 
 def test_a_foreign_exceptions_message_is_not_stored_or_exported_by_default():
@@ -95,7 +124,7 @@ def test_a_blocked_run_still_says_why():
         "t", status="blocked", error=SecurityBlockedError("Input blocked", threats=["firewall"])
     )
     trace = observer.get_traces()[0]
-    assert trace["result"].startswith("Input blocked")
+    assert trace["result"] == "SecurityBlockedError: firewall"
     assert trace["threats"] == ["firewall"]
 
 
@@ -118,6 +147,153 @@ def test_traces_ended_out_of_order_are_all_unwound():
     observer.end_trace("outer")
     observer.end_trace("inner")
     assert not otel_trace.get_current_span().get_span_context().is_valid
+
+
+def _framework_span_parent(tracer, collector) -> object:
+    """Open a span the way a framework does -- not through the bridge -- and return its parent."""
+    with tracer.start_as_current_span("framework"):
+        pass
+    return collector.ended[-1].parent
+
+
+def test_a_span_opened_inside_a_trace_is_its_child():
+    observer, collector, tracer = _observer()
+    observer.start_trace("t", "agent", "op")
+    parent = _framework_span_parent(tracer, collector)
+    observer.end_trace("t")
+    assert parent is not None
+    assert parent.span_id == collector.ended[-1].context.span_id
+
+
+def test_an_ended_trace_left_current_elsewhere_is_never_a_parent():
+    """Ended in another thread, and the starting context never calls the bridge again.
+
+    The span cannot be taken off a context the bridge is not running in. It
+    used to stay there, and every span the framework opened afterwards became
+    a child of a trace that had finished.
+    """
+    observer, collector, tracer = _observer()
+    observer.start_trace("a", "agent", "op")
+    worker = threading.Thread(target=observer.end_trace, args=("a",))
+    worker.start()
+    worker.join()
+    assert _framework_span_parent(tracer, collector) is None
+    assert not otel_trace.get_current_span().get_span_context().is_valid
+    assert not otel_trace.get_current_span().is_recording()
+
+
+def test_a_nested_trace_ended_elsewhere_hands_its_children_to_the_enclosing_trace():
+    observer, collector, tracer = _observer()
+    observer.start_trace("outer", "agent", "op")
+    outer_id = otel_trace.get_current_span().get_span_context().span_id
+    observer.start_trace("inner", "agent", "op")
+    worker = threading.Thread(target=observer.end_trace, args=("inner",))
+    worker.start()
+    worker.join()
+    parent = _framework_span_parent(tracer, collector)
+    assert parent is not None and parent.span_id == outer_id
+    observer.end_trace("outer")
+    assert not otel_trace.get_current_span().get_span_context().is_valid
+
+
+def test_a_trace_ended_inside_a_context_copy_logs_nothing_and_leaves_nothing(caplog):
+    """``copy_context().run`` and loop callbacks: same thread, another context."""
+    import contextvars
+
+    observer, collector, tracer = _observer()
+    with caplog.at_level("ERROR"):
+        observer.start_trace("a", "agent", "op")
+        contextvars.copy_context().run(observer.end_trace, "a")
+        assert _framework_span_parent(tracer, collector) is None
+        observer.start_trace("b", "agent", "op")
+        observer.end_trace("b")
+    assert "detach" not in caplog.text.lower()
+    assert collector.ended[-1].parent is None
+    assert not otel_trace.get_current_span().get_span_context().is_valid
+
+
+def test_interleaved_asyncio_tasks_each_keep_their_own_trace():
+    import asyncio
+
+    observer, collector, tracer = _observer()
+    mine: dict[str, int] = {}
+    after: dict[str, bool] = {}
+
+    async def run(name: str, pause: float) -> None:
+        observer.start_trace(name, "agent", "op")
+        mine[name] = otel_trace.get_current_span().get_span_context().span_id
+        await asyncio.sleep(pause)
+        assert otel_trace.get_current_span().get_span_context().span_id == mine[name]
+        with tracer.start_as_current_span(f"{name}.child"):
+            await asyncio.sleep(pause)
+        observer.end_trace(name)
+        after[name] = otel_trace.get_current_span().get_span_context().is_valid
+
+    async def main() -> None:
+        await asyncio.gather(*(run(f"t{n}", 0.01 * (3 - n)) for n in range(3)))
+
+    asyncio.run(main())
+    assert after == {"t0": False, "t1": False, "t2": False}
+    assert len(set(mine.values())) == 3
+    children = {span.name: span.parent.span_id for span in collector.ended if span.parent}
+    assert children == {f"{name}.child": span_id for name, span_id in mine.items()}
+    assert sum(span.parent is None for span in collector.ended) == 3
+
+
+def test_a_trace_started_in_one_task_and_ended_in_another():
+    import asyncio
+
+    observer, collector, tracer = _observer()
+
+    async def main() -> None:
+        observer.start_trace("a", "agent", "op")
+        await asyncio.create_task(asyncio.to_thread(observer.end_trace, "a"))
+        assert _framework_span_parent(tracer, collector) is None
+        observer.start_trace("b", "agent", "op")
+        observer.end_trace("b")
+        assert collector.ended[-1].parent is None
+
+    asyncio.run(main())
+
+
+def test_other_context_values_survive_a_trace_that_ends_out_of_place():
+    from opentelemetry import baggage
+    from opentelemetry import context as otel_context
+
+    observer, _, _ = _observer()
+    observer.start_trace("a", "agent", "op")
+    otel_context.attach(baggage.set_baggage("tenant", "acme"))
+    observer.end_trace("a")
+    assert baggage.get_baggage("tenant") == "acme"
+    assert not otel_trace.get_current_span().get_span_context().is_valid
+
+
+def test_nested_traces_on_a_no_op_provider_restore_the_context_exactly():
+    """With only the API installed every span is the same ``INVALID_SPAN`` object."""
+    from opentelemetry import context as otel_context
+
+    bridge = OTelBridge(tracer_provider=otel_trace.NoOpTracerProvider())
+    base = otel_context.get_current()
+    outer = bridge.start("outer", {})
+    inner = bridge.start("inner", {})
+    bridge.end(inner, {})
+    bridge.end(outer, {})
+    assert otel_context.get_current() is base
+    for _ in range(3):
+        bridge.end(bridge.start("again", {}), {})
+    assert otel_context.get_current() is base
+
+
+def test_the_current_span_still_reads_as_the_sdk_span_while_the_trace_runs():
+    observer, _, _ = _observer()
+    observer.start_trace("t", "agent", "op")
+    current = otel_trace.get_current_span()
+    assert isinstance(current, otel_trace.Span)
+    assert current.is_recording()
+    current.set_attribute("framework.key", "v")
+    current.add_event("framework.event")
+    assert current.name  # an SDK-only attribute, read through
+    observer.end_trace("t")
 
 
 def test_a_trace_ended_in_another_thread_is_unwound_at_the_next_bridge_call():

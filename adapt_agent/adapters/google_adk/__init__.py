@@ -49,7 +49,7 @@ from __future__ import annotations
 
 import inspect
 import uuid
-from collections.abc import AsyncIterable, AsyncIterator, Iterator
+from collections.abc import AsyncIterable, AsyncIterator, Iterator, Mapping
 from typing import Any
 
 from adapt_agent.adapters._governed import GovernedAdapter, Runner, _extract_prompt
@@ -194,20 +194,20 @@ class GoogleADKAdapter(GovernedAdapter):
             return _RunnerCall(self._runner_for_app(agent)).__call__
         return super()._resolve_runner(agent)
 
+    def _run_content(self, run_kwargs: Mapping[str, Any]) -> list[Any]:
+        # Given explicitly, `new_message` *replaces* the prompt the payload
+        # would have supplied, so it is what the model reads. It is screened as
+        # input, or an override would walk past every control the payload went
+        # through.
+        new_message = run_kwargs.get("new_message")
+        return [] if new_message is None else [new_message]
+
     def _call_runner(self, runner: Runner, payload: dict[str, Any], **run_kwargs: Any) -> Any:
         """Call ``runner`` and make a plugin-raised block surface as itself.
 
         ``new_message`` is the one run argument that is content rather than
-        configuration: given explicitly it *replaces* the prompt the payload
-        would have supplied, so it is what the model reads. It is screened as
-        input here, or an override would walk past every control the payload
-        went through.
+        configuration (see :meth:`_run_content`).
         """
-        new_message = run_kwargs.get("new_message")
-        if new_message is not None:
-            threats = self._screen_input(new_message)
-            if threats and self.block_on_violation:
-                raise SecurityBlockedError("Input blocked by security controls", threats)
         with reraise_security_blocks():
             raw = runner(self._prepare_input(payload), **run_kwargs)
         return _unwrapping(raw)

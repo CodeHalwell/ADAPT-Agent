@@ -23,6 +23,7 @@ import hashlib
 import logging
 import re
 import threading
+import unicodedata
 from collections import deque
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -563,6 +564,15 @@ class Firewall:
         # and, when normalizing, its normalized form -- either one blocks.
         forms = [content]
         if self.normalize:
+            # Compatibility forms expand under normalization (one U+FDFA is
+            # eighteen characters), so a string under the cap as written can
+            # be many times the work. The cap is on what the patterns read.
+            if (
+                self.max_content_length is not None
+                and not content.isascii()
+                and len(unicodedata.normalize("NFKC", content)) > self.max_content_length
+            ):
+                return False, "length", None
             normalized = normalize_for_matching(content)
             if normalized != content:
                 forms.append(normalized)

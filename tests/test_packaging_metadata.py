@@ -249,3 +249,79 @@ def test_every_provider_extra_installs_on_the_oldest_supported_python(pyproject)
     assert not unmarked, f"gemini needs a per-Python floor, got {unmarked}"
     markers = sorted(r.split(";", 1)[1].strip() for r in gemini)
     assert markers == ["python_version < '3.11'", "python_version >= '3.11'"]
+
+
+# --- test configuration and workflow structure --------------------------------
+
+
+def _workflow(name: str) -> dict:
+    import yaml
+
+    return yaml.safe_load((ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8"))
+
+
+def _triggers(workflow: dict) -> dict:
+    # YAML 1.1 reads the bare key `on` as the boolean True.
+    return workflow.get("on") or workflow[True]
+
+
+def test_warnings_are_errors_and_unknown_markers_are_refused(pyproject: dict) -> None:
+    options = pyproject["tool"]["pytest"]["ini_options"]
+    assert "--strict-markers" in options["addopts"]
+    assert "--strict-config" in options["addopts"]
+    filters = options["filterwarnings"]
+    assert filters[0] == "error", "the first filter must turn every warning into an error"
+    # A deprecation raised from this package must never be downgraded.
+    assert "error::DeprecationWarning:adapt_agent" in filters
+    # Every exception to "error" names a category or a message: no blanket ignore.
+    for entry in filters[1:]:
+        assert entry not in ("ignore", "default", "always"), entry
+
+
+def test_the_minimum_framework_versions_job_gates_the_build() -> None:
+    jobs = _workflow("ci.yml")["jobs"]
+    assert "continue-on-error" not in jobs["frameworks-floor"]
+    assert "continue-on-error" not in jobs["frameworks"]
+
+
+def test_ci_audits_dependencies_and_runs_on_other_operating_systems() -> None:
+    jobs = _workflow("ci.yml")["jobs"]
+    audit = " ".join(step.get("run", "") for step in jobs["audit"]["steps"])
+    assert "pip-audit" in audit and "--strict" in audit
+    systems = jobs["test-os"]["strategy"]["matrix"]["os"]
+    assert any("windows" in s for s in systems) and any("macos" in s for s in systems)
+
+
+def test_the_docs_workflow_never_deploys_from_a_pull_request() -> None:
+    workflow = _workflow("docs.yml")
+    assert {"pull_request", "workflow_call", "workflow_dispatch"} <= set(_triggers(workflow))
+    assert workflow["permissions"] == {"contents": "read"}
+    deploy = workflow["jobs"]["deploy"]
+    assert "pull_request" in deploy["if"] and "needs.build.outputs.pages" in deploy["if"]
+    assert deploy["permissions"] == {"pages": "write", "id-token": "write"}
+    # Only the build job may hold the upload step, and only once Pages is known to be on.
+    uploads = [
+        step
+        for step in workflow["jobs"]["build"]["steps"]
+        if "upload-pages-artifact" in step.get("uses", "")
+    ]
+    assert len(uploads) == 1 and "steps.pages.outputs.enabled" in uploads[0]["if"]
+
+
+def test_a_release_publishes_the_docs_only_after_pypi() -> None:
+    docs = _workflow("release.yml")["jobs"]["docs"]
+    assert docs["uses"] == "./.github/workflows/docs.yml"
+    assert "publish-pypi" in docs["needs"]
+    assert "prerelease" in docs["if"]
+    # Nothing that publishes the package may wait for the docs.
+    for name, job in _workflow("release.yml")["jobs"].items():
+        needs = job.get("needs", [])
+        needs = [needs] if isinstance(needs, str) else needs
+        assert "docs" not in needs, f"{name} must not depend on the docs job"
+
+
+def test_code_scanning_has_only_the_permissions_it_needs() -> None:
+    workflow = _workflow("codeql.yml")
+    assert workflow["permissions"] == {"contents": "read"}
+    (job,) = workflow["jobs"].values()
+    assert job["permissions"]["security-events"] == "write"

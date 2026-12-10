@@ -219,16 +219,47 @@ EXECUTED_PAGES = ("README.md", "docs/quickstart.md", "docs/production.md")
 CLI_CHECKED_PAGES = (*EXECUTED_PAGES, "docs/index.md", "docs/cli.md")
 
 
+# A block that cannot run offline (it needs a model key and the reader's own
+# agent) is marked with this comment on the line before its fence.  It is not
+# executed; its imports are, and it is counted, so the marker cannot spread.
+_LIVE_MARKER = "<!-- docs-test: needs-live-model -->"
+LIVE_ONLY_BLOCKS = {"README.md": 1, "docs/quickstart.md": 0, "docs/production.md": 0}
+
+
+def _split_live_blocks(text: str) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+    lines = text.splitlines()
+    offline, live = [], []
+    for line, body in _python_blocks(text):
+        # `line` is the fence's own 1-based line; the marker sits directly above.
+        before = lines[line - 2].strip() if line >= 2 else ""
+        (live if before == _LIVE_MARKER else offline).append((line, body))
+    return offline, live
+
+
+def _imports_only(body: str) -> str:
+    import ast
+
+    tree = ast.parse(body)
+    kept = [node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))]
+    return "\n".join(ast.unparse(node) for node in kept)
+
+
 @pytest.mark.parametrize("page", EXECUTED_PAGES)
 def test_the_python_on_this_page_runs(page: str, tmp_path: Path) -> None:
     import os
     import subprocess
 
-    blocks = _python_blocks((ROOT / page).read_text(encoding="utf-8"))
-    assert blocks, f"{page} has no Python to run"
+    offline, live = _split_live_blocks((ROOT / page).read_text(encoding="utf-8"))
+    assert offline, f"{page} has no Python to run"
+    assert len(live) == LIVE_ONLY_BLOCKS[page], (
+        f"{page} marks {len(live)} block(s) as needing a live model; "
+        f"{LIVE_ONLY_BLOCKS[page]} are allowed. Make the new block run offline."
+    )
+    parts = [(line, body) for line, body in offline]
+    parts += [(line, _imports_only(body)) for line, body in live]
     script = tmp_path / "page.py"
     script.write_text(
-        "\n\n".join(f"# --- {page}, line {line}\n{body}" for line, body in blocks),
+        "\n\n".join(f"# --- {page}, line {line}\n{body}" for line, body in sorted(parts)),
         encoding="utf-8",
     )
     env = dict(os.environ)
@@ -243,6 +274,34 @@ def test_the_python_on_this_page_runs(page: str, tmp_path: Path) -> None:
         timeout=180,
     )
     assert done.returncode == 0, f"{page} does not run as written:\n{done.stderr[-3000:]}"
+
+
+def test_the_readme_block_that_needs_a_model_matches_the_api() -> None:
+    """Not executed, so the calls it makes are checked against the signatures."""
+    import inspect
+
+    from adapt_agent.optimization import (
+        EvaluationHarness,
+        LLMJudge,
+        OptimizableAgent,
+        make_default_optimizer,
+    )
+
+    _, live = _split_live_blocks((ROOT / "README.md").read_text(encoding="utf-8"))
+    ((_, body),) = live
+    for call in (
+        "LLMJudge(",
+        "judge.as_metric(",
+        "OptimizableAgent.from_agent(",
+        "target.describe()",
+        "make_default_optimizer(",
+        ".optimize(target, data)",
+    ):
+        assert call in body, f"the README block no longer contains {call!r}; update this test"
+    assert {"judge", "max_evals"} <= set(inspect.signature(make_default_optimizer).parameters)
+    assert "primary_metric" in inspect.signature(EvaluationHarness).parameters
+    assert callable(OptimizableAgent.from_agent) and callable(OptimizableAgent.describe)
+    assert callable(LLMJudge.as_metric)
 
 
 def _shell_commands(text: str) -> list[tuple[int, list[str]]]:

@@ -112,6 +112,30 @@ TestPyPI under `[[tool.uv.index]]`, which is what `uv publish --index testpypi`
 resolves. It is marked `explicit = true`, so it never participates in
 dependency resolution.
 
+### 4. (Optional) Publish the documentation site
+
+The manual under `docs/` can be published to GitHub Pages. It is off until you
+turn it on, and a release does not depend on it:
+
+1. **Settings → Pages → Build and deployment → Source**: choose
+   **GitHub Actions**. No branch needs choosing; nothing is committed to the
+   repository.
+2. GitHub creates a `github-pages` environment the first time. Under
+   **Settings → Environments → github-pages → Deployment branches and tags**,
+   allow `main` (the default rule does). Add `v*` tags as well if you ever
+   release by pushing a tag by hand, since that run deploys from the tag.
+
+From then on the last job of the release workflow (`docs`) builds the site with
+`mkdocs build --strict` and deploys it, after the package has reached PyPI, so
+the published manual always describes a version that can be installed.
+Pre-releases and TestPyPI rehearsals do not deploy. For a docs-only correction
+between releases, use **Actions → Docs → Run workflow** on `main`.
+
+Until step 1 is done the job builds the site, prints a notice saying that Pages
+is not enabled, and finishes green. Once the site is live, point the
+`Documentation` URL in `pyproject.toml` at it; that link is deliberately left on
+the repository until there is a site to link to.
+
 ## Cutting a release
 
 1. **Update the version.** Edit `__version__` in `adapt_agent/__init__.py`.
@@ -165,6 +189,7 @@ after deletion — so the pipeline front-loads everything that could go wrong:
 | `build` | A clean `uv venv` installs the wheel, runs `adapt --version`, and runs `adapt install skill` end to end. |
 | `publish-pypi` | `uv publish --trusted-publishing always` in the `pypi` environment. PEP 740 attestations are generated and uploaded by default, and `--check-url` makes a re-run skip files already on the index. |
 | `github-release` | Creates the tag (when it does not already exist) and the GitHub Release, with generated notes and the exact artifacts that went to PyPI. |
+| `docs` | After a real (non-pre-release) publish: builds the manual with `mkdocs build --strict` and deploys it to GitHub Pages if Pages is enabled; otherwise skips with a notice. A failure here cannot affect what was published. |
 
 The skill and console-script assertions exist because those are *packaging
 data*, not code: if a `package-data` glob stopped matching, the tests would

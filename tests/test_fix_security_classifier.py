@@ -302,7 +302,7 @@ def test_a_slow_classifier_cannot_spend_more_than_the_gates_scan_budget():
         return False
 
     gate = GovernanceGate(defense=AdversarialDefense(classifier=slow), max_scan_seconds=0.12)
-    decision = gate.check_tool_result("fetch", [f"page {n}" for n in range(40)])
+    decision = gate.check_tool_result("fetch", [f"page {n} " * 60 for n in range(40)])
     assert decision.blocked
     assert "scan_timeout" in decision.threats
     assert calls < 10
@@ -406,9 +406,9 @@ def test_the_firewall_revision_moves_on_every_rule_change_and_not_on_a_check():
 def test_the_policy_revision_moves_when_a_rule_is_added_replaced_or_removed():
     policy = PolicyEnforcer()
     seen = [policy.revision]
-    policy.add_rule("r", "a rule", "state[\"turns\"] > 3")
+    policy.add_rule("r", "a rule", 'state["turns"] > 3')
     seen.append(policy.revision)
-    policy.add_rule("r", "replaced", "state[\"turns\"] > 5")
+    policy.add_rule("r", "replaced", 'state["turns"] > 5')
     seen.append(policy.revision)
     assert policy.remove_rule("r")
     seen.append(policy.revision)

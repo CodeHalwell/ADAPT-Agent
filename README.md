@@ -91,6 +91,7 @@ Three things to know before you trust a number from this:
 
 For a framework agent the optimizer finds the knobs for you: `OptimizableAgent.from_agent(agent)` introspects a Pydantic AI `Agent`, a CrewAI `Crew`, an OpenAI Agents SDK `Agent` and so on for its instructions, model, sampling settings and tools.
 
+<!-- docs-test: needs-live-model -->
 ```python
 from adapt_agent.optimization import (
     EvaluationHarness, LLMJudge, OptimizableAgent, make_default_optimizer,

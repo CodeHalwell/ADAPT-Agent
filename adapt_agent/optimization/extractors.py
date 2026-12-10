@@ -43,6 +43,8 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from adapt_agent.optimization.pricing import usage_cost
+
 #: Decides whether an unwrapper applies to a value.
 ExtractorPredicate = Callable[[Any], bool]
 
@@ -335,9 +337,7 @@ def _message_role(item: Any) -> str | None:
         if content is None and not hasattr(item, "parts"):
             # No content at all: a Claude ``SystemMessage`` is still a turn
             # (by class), anything else is not a message.
-            return by_class if not hasattr(item, "content") else (
-                by_class or _role_of_attrs(item)
-            )
+            return by_class if not hasattr(item, "content") else (by_class or _role_of_attrs(item))
         if hasattr(content, "parts"):  # Google ADK event wrapping a GenAI Content
             role = _role_token(getattr(content, "role", None))
             if role is not None:
@@ -372,6 +372,10 @@ def _turn_is_empty(item: Any) -> bool:
     item_type = item.get("type") if isinstance(item, Mapping) else getattr(item, "type", None)
     if item_type in _TOOL_CALL_ITEM_TYPES:
         return True
+    if not isinstance(item, Mapping) and _is_model_response(item):
+        # Pydantic AI: a response whose only part is the output-tool call is
+        # a structured answer, not an empty turn.
+        return bool(_unwrap_model_response(item) == "")
     if isinstance(item, Mapping):
         if "content" not in item and "parts" not in item:
             return False
@@ -391,6 +395,7 @@ def _turn_is_empty(item: Any) -> bool:
     if isinstance(content, Sequence) and not isinstance(content, bytes):
         return not _parts_text(content)
     return False
+
 
 def _is_maf_response(value: Any) -> bool:
     """Microsoft Agent Framework ``AgentResponse`` / ``ChatResponse``.
@@ -1454,12 +1459,34 @@ def extract_usage(value: Any) -> dict[str, float] | None:
     used alone so per-message usage is not double counted.
 
     Keys, when present: ``input_tokens``, ``output_tokens``, ``total_tokens``,
-    ``cost_usd``.
+    ``cost_usd``. A framework that reports tokens but no cost gets a
+    ``cost_usd`` when a price is registered for the run's model -- or a
+    ``"*"`` default -- with
+    :func:`adapt_agent.optimization.pricing.set_model_prices`, so cost budgets
+    work for it too.
     """
     try:
-        return _extract_usage(value, 3)
+        usage = _extract_usage(value, 3)
+        if (
+            usage
+            and "cost_usd" not in usage
+            and ("input_tokens" in usage or "output_tokens" in usage)
+        ):
+            cost = usage_cost(_run_model(value), usage)
+            if cost is not None:
+                usage["cost_usd"] = cost
+        return usage
     except Exception:  # usage is advisory; never let it fail a row
         return None
+
+
+def _run_model(value: Any) -> str | None:
+    """The model a run result names (``model`` / ``model_name``), if any."""
+    for name in ("model", "model_name"):
+        raw = _get(value, name)
+        if isinstance(raw, str) and raw.strip():
+            return raw
+    return None
 
 
 def _extract_usage(value: Any, depth: int) -> dict[str, float] | None:

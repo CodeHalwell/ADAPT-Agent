@@ -3066,6 +3066,9 @@ def _readings(text: str, normalized: str | None = None) -> tuple[list[_View], li
     return views, bases
 
 
+_MAX_UNESCAPE_PASSES = 8
+
+
 def _unescape(match: re.Match[str]) -> str:
     code = match.group(1) or match.group(2) or match.group(3)
     if code is not None:
@@ -3088,6 +3091,15 @@ def _unescaped_view(text: str) -> str | None:
     decoded = _BACKSLASH_ESCAPE_RE.sub(_unescape, text)
     if decoded == text:
         return None
+    # JSON inside a JSON string doubles its backslashes at every level, so
+    # each pass halves them: a few passes reach the text however deep it is.
+    for _ in range(_MAX_UNESCAPE_PASSES - 1):
+        if "\\" not in decoded:
+            break
+        again = _BACKSLASH_ESCAPE_RE.sub(_unescape, decoded)
+        if again == decoded:
+            break
+        decoded = again
     # "\ud83d\ude00" is one character; lone surrogates are dropped.
     return decoded.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
@@ -3747,11 +3759,25 @@ class AdversarialDefense:
 
     def _too_long(self, input_text: str) -> dict[str, Any] | None:
         # SECURITY: DoS protection by limiting input length.
-        if self.max_content_length is None or len(input_text) <= self.max_content_length:
+        if self.max_content_length is None:
             return None
-        indicator = (
-            f"Input length {len(input_text)} exceeds maximum allowed {self.max_content_length}"
-        )
+        if len(input_text) > self.max_content_length:
+            indicator = (
+                f"Input length {len(input_text)} exceeds maximum allowed {self.max_content_length}"
+            )
+        elif input_text.isascii():
+            return None
+        else:
+            # The rules read the *normalized* text, and compatibility forms
+            # expand: one U+FDFA is eighteen characters. A string under the
+            # cap as written could be eighteen times the work.
+            expanded = len(unicodedata.normalize("NFKC", input_text))
+            if expanded <= self.max_content_length:
+                return None
+            indicator = (
+                f"Input length {expanded} once normalized exceeds maximum allowed "
+                f"{self.max_content_length}"
+            )
         self._record_attack("content_too_long", input_text, indicator)
         return {
             # SECURITY: Sanitize returned input snippet to prevent log poisoning

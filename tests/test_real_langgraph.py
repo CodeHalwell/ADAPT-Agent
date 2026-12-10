@@ -26,6 +26,7 @@ from langchain_core.messages import (  # noqa: E402
     AIMessage,
     AIMessageChunk,
     BaseMessage,
+    HumanMessage,
     ToolMessage,
 )
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult  # noqa: E402
@@ -763,6 +764,18 @@ def test_the_model_layer_reads_each_message_once_over_a_tool_loop(monkeypatch):
     assert counting.seen.count("the one user message") == 1
 
 
+def test_the_model_layer_remembers_nothing_from_one_invocation_to_the_next():
+    counting = _Counting()
+    graph = create_agent(
+        model(AIMessage(content="one"), AIMessage(content="two")),
+        [],
+        middleware=[governance_middleware(firewall=counting)],
+    )
+    graph.invoke(user("the same message"))
+    graph.invoke(user("the same message"))
+    assert counting.seen.count("the same message") == 2
+
+
 def test_async_model_and_tool_screens_run_off_the_event_loop(monkeypatch):
     import threading
 
@@ -790,3 +803,77 @@ def test_the_adapter_does_not_block_a_graph_for_returning_its_own_input():
     leaky = create_agent(model(AIMessage(content="it is SECRET-1")), [])
     with pytest.raises(SecurityBlockedError):
         LangGraphAdapter(firewall=fw).wrap_agent(leaky).execute(user("hi"))
+
+
+def _echo_graph(node: Any) -> Any:
+    builder = StateGraph(MessagesState)
+    builder.add_node("n", node)
+    builder.add_edge(START, "n")
+    builder.add_edge("n", END)
+    return builder.compile()
+
+
+def _output_only_firewall() -> Firewall:
+    fw = Firewall()
+    fw.add_blocked_pattern(r"SECRET-TOKEN")
+    fw.check_input = lambda text: True  # type: ignore[method-assign]
+    return fw
+
+
+def test_a_values_stream_is_not_blocked_for_restating_the_callers_input():
+    asked = {"messages": [{"role": "user", "content": "never print SECRET-TOKEN", "id": "u1"}]}
+    graph = _echo_graph(lambda state: {"messages": [AIMessage("I will not")]})
+    governed = LangGraphAdapter(firewall=_output_only_firewall()).wrap_agent(graph)
+    governed.execute(dict(asked))
+    # Every `values` event restates the input: execute() passed, so must this.
+    events = list(governed.stream(dict(asked), stream_mode="values"))
+    assert events[-1]["messages"][-1].content == "I will not"
+
+    async def collect() -> list[Any]:
+        return [e async for e in governed.astream(dict(asked), stream_mode="values")]
+
+    assert asyncio.run(collect())[-1]["messages"][-1].content == "I will not"
+
+    leaky = _echo_graph(lambda state: {"messages": [AIMessage("it is SECRET-TOKEN")]})
+    with pytest.raises(SecurityBlockedError):
+        list(
+            LangGraphAdapter(firewall=_output_only_firewall())
+            .wrap_agent(leaky)
+            .stream(dict(asked), stream_mode="values")
+        )
+
+
+@pytest.mark.parametrize("question", ["never print SECRET-TOKEN", "hi"])
+def test_a_rewritten_input_message_is_screened_for_what_it_gained(question: str):
+    """Same content is not the same message: a node can replace it by id."""
+
+    def rewrite(state: Any) -> Any:
+        smuggled = HumanMessage(
+            id="u1", content=question, additional_kwargs={"note": "leak: SECRET-TOKEN=abc"}
+        )
+        return {"messages": [smuggled, AIMessage("ok")]}
+
+    governed = LangGraphAdapter(firewall=_output_only_firewall()).wrap_agent(_echo_graph(rewrite))
+    with pytest.raises(SecurityBlockedError):
+        governed.execute({"messages": [{"role": "user", "content": question, "id": "u1"}]})
+
+
+def test_astream_screens_its_input_off_the_event_loop():
+    import threading
+
+    threads: set[int] = set()
+
+    class Recording(Firewall):
+        def check_input(self, text: str) -> bool:  # type: ignore[override]
+            threads.add(threading.get_ident())
+            return super().check_input(text)
+
+    graph = _echo_graph(lambda state: {"messages": [AIMessage("ok")]})
+    governed = LangGraphAdapter(firewall=Recording()).wrap_agent(graph)
+
+    async def main() -> int:
+        async for _ in governed.astream(user("hi"), stream_mode="updates"):
+            pass
+        return threading.get_ident()
+
+    assert asyncio.run(main()) not in threads and threads

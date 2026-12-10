@@ -807,6 +807,22 @@ class GovernedAdapter(BaseAdapter):
         """Run firewall + adversarial defense over a payload, returning threats."""
         return self.gate.scan_input(payload)
 
+    def _run_content(self, run_kwargs: Mapping[str, Any]) -> list[Any]:
+        """Run keyword arguments that are *content* -- what the model will read.
+
+        Run kwargs are configuration and are not screened, with the exceptions
+        an adapter names here (a Pydantic AI ``message_history``). They are
+        screened as input before the framework is called: inline by
+        ``execute``, in a worker thread by ``aexecute``.
+        """
+        return []
+
+    def _screen_run_content(self, run_kwargs: Mapping[str, Any]) -> None:
+        for content in self._run_content(run_kwargs):
+            threats = self._screen_input(content)
+            if threats and self.block_on_violation:
+                raise SecurityBlockedError("Input blocked by security controls", threats)
+
     def _screen_output(self, payload: Any) -> list[str]:
         """Run firewall over an output payload, returning threats."""
         return self.gate.scan_output(payload)
@@ -886,6 +902,7 @@ class _GovernedAgent:
         """
         trace_id, payload = self._before(input_data)
         try:
+            self._adapter._screen_run_content(run_kwargs)
             raw = self._adapter._call_runner(self._runner, payload, **run_kwargs)
             result = _resolve_result(raw, self._adapter.run_timeout)
         except BaseException as exc:  # close the span on KeyboardInterrupt too
@@ -920,6 +937,9 @@ class _GovernedAgent:
         """
         trace_id, payload = await self._abefore(input_data)
         try:
+            if self._adapter._run_content(run_kwargs):
+                # A scan, like the others: off the loop.
+                await asyncio.to_thread(self._adapter._screen_run_content, run_kwargs)
             timeout = self._adapter.run_timeout
             if timeout is None:
                 result = await self._arun(payload, run_kwargs)

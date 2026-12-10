@@ -42,10 +42,10 @@ Example
 >>> guarded.execute({"messages": [{"role": "user", "content": "hi"}]}, deps=Deps())  # doctest: +SKIP
 """
 
+from collections.abc import Mapping
 from typing import Any
 
 from adapt_agent.adapters._governed import GovernedAdapter, Runner, _extract_prompt
-from adapt_agent.exceptions import SecurityBlockedError
 
 #: Payload keys :func:`~adapt_agent.core.governance.extract_prompt` reads a prompt from.
 _PROMPT_KEYS = ("prompt", "input", "query", "text")
@@ -78,23 +78,24 @@ class PydanticAIAdapter(GovernedAdapter):
         the agent's own system prompt and instructions and the user's prompt.
         Screened whole, an output rule fired on the application's own
         configuration. What the run produced is the output plus, from the new
-        messages, every model response and every tool return or retry sent
-        back to the model; the system-prompt, instruction and user-prompt parts
-        are the caller's input and are left to the input screen.
+        messages, every model response and everything sent back to the model
+        after one -- tool returns, retries, and the user-prompt part that
+        carries a tool's ``ToolReturn(content=...)``. The system-prompt,
+        instruction and user-prompt parts of the opening request are the
+        caller's input and are left to the input screen.
         """
         return _produced(result)
 
-    def _call_runner(self, runner: Runner, payload: dict[str, Any], **run_kwargs: Any) -> Any:
-        history = run_kwargs.get("message_history")
+    def _run_content(self, run_kwargs: Mapping[str, Any]) -> list[Any]:
         # Content, not configuration: both are what the model reads next. A
         # history is the conversation so far; deferred tool results are tool
         # output supplied from outside the run, and approvals that may carry
         # replacement arguments.
-        for content in (history, run_kwargs.get("deferred_tool_results")):
-            if content:
-                threats = self._screen_input(content)
-                if threats and self.block_on_violation:
-                    raise SecurityBlockedError("Input blocked by security controls", threats)
+        found = (run_kwargs.get("message_history"), run_kwargs.get("deferred_tool_results"))
+        return [content for content in found if content]
+
+    def _call_runner(self, runner: Runner, payload: dict[str, Any], **run_kwargs: Any) -> Any:
+        history = run_kwargs.get("message_history")
         if history and not _has_prompt(payload):
             return runner(None, **run_kwargs)
         return runner(self._prepare_input(payload), **run_kwargs)
@@ -120,13 +121,20 @@ def _produced(result: Any) -> Any:
     except Exception:
         return result  # unreadable: screen the whole result rather than part of it
     generated: list[Any] = []
+    answered = False
     for message in messages:
         parts = getattr(message, "parts", None)
         if getattr(message, "kind", None) != "request" or not isinstance(parts, (list, tuple)):
             generated.append(message)  # a model response, or a shape we do not know
+            answered = True
             continue
+        # Only the requests *before the first model response* restate the
+        # caller's input. A user-prompt part after it was written by the run:
+        # it is how a tool's `ToolReturn(content=...)` reaches the model.
         generated.extend(
-            part for part in parts if getattr(part, "part_kind", None) not in _INPUT_PART_KINDS
+            part
+            for part in parts
+            if answered or getattr(part, "part_kind", None) not in _INPUT_PART_KINDS
         )
     return {"output": result.output, "new_messages": generated}
 

@@ -186,13 +186,25 @@ _CONTENT_KINDS = frozenset(
     }
 )
 
-#: The ``Content`` fields that can carry text the model reads. Binary payloads
-#: (``uri`` -- a ``data:`` URI for an image or audio clip -- and ``screenshot``)
-#: are deliberately absent: they are not text, and decoding megabytes of base64
-#: to regex-scan it only trips the payload budget. ``raw_representation`` is the
-#: provider's own copy of the same content.
+#: The ``Content`` fields that can carry text the model reads -- every field
+#: that is not an opaque id, a number, a flag or a binary payload. Binary
+#: payloads (a ``data:`` ``uri`` for an image or audio clip, and
+#: ``screenshot``) are deliberately absent: they are not text, and decoding
+#: megabytes of base64 to regex-scan it only trips the payload budget. A
+#: ``uri`` that is a link rather than data *is* text and is read (see
+#: :func:`_content_payload`). ``raw_representation`` is the provider's own copy
+#: of the same content.
 _CONTENT_TEXT_FIELDS = (
     "text",
+    "name",
+    "annotations",
+    "consent_link",
+    "pending_safety_checks",
+    "acknowledged_safety_checks",
+    "user_input_request",
+    "tool_name",
+    "server_name",
+    "error_code",
     "result",
     "arguments",
     "function_call",
@@ -219,10 +231,8 @@ _CONTENT_FIELDS = frozenset(
         "protected_data",
         "uri",
         "media_type",
-        "error_code",
         "usage_details",
         "call_id",
-        "name",
         "informational_only",
         "file_id",
         "vector_store_id",
@@ -231,19 +241,12 @@ _CONTENT_FIELDS = frozenset(
         "max_output_length",
         "status",
         "screenshot",
-        "pending_safety_checks",
-        "acknowledged_safety_checks",
         "exit_code",
         "timed_out",
-        "tool_name",
-        "server_name",
         "hosted",
         "id",
-        "user_input_request",
         "approved",
-        "consent_link",
         "merge_mode",
-        "annotations",
         "raw_representation",
     )
 )
@@ -331,13 +334,20 @@ def _content_payload(value: Any, depth: int = 0) -> list[Any]:
             out.extend(_content_payload(item, depth + 1))
         return out
     if _is_message(value):
-        return _content_payload(list(value.contents), depth + 1)
+        out = _content_payload(list(value.contents), depth + 1)
+        author = getattr(value, "author_name", None)
+        if isinstance(author, str) and author:
+            out.append(author)  # sent to the model as the speaker's name
+        return out
     if _is_content(value):
         out = []
         for attr in _CONTENT_TEXT_FIELDS:
             inner = getattr(value, attr, None)
             if inner is not None:
                 out.extend(_content_payload(inner, depth + 1))
+        uri = getattr(value, "uri", None)
+        if isinstance(uri, str) and uri and not uri[:5].lower() == "data:":
+            out.append(uri)  # a link the model is given, not an encoded payload
         return out
     return [with_rendering(value)]
 
@@ -381,7 +391,11 @@ def _output_payload(result: Any, depth: int = 0) -> list[Any]:
             out.append(value)
         return out
     if _is_message(result):
-        return _output_payload(list(result.contents), depth + 1)
+        out = _output_payload(list(result.contents), depth + 1)
+        author = getattr(result, "author_name", None)
+        if isinstance(author, str) and author:
+            out.append(author)
+        return out
     if _is_content(result):
         if result.type in _TOOL_REQUEST_KINDS:
             return []

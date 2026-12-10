@@ -36,10 +36,14 @@ harder to notice than one that raised.
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import logging
 import math
+import os
 import re
+import statistics
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -264,6 +268,93 @@ class _Failure:
     partial: str = ""
 
 
+class VerdictCache:
+    """Verdicts the judge has already produced, in memory or on disk.
+
+    Re-running an evaluation re-grades every unchanged row; with an optimizer
+    in the loop that is most of the bill. A cache returns the stored verdict
+    for an identical grading call instead.
+
+    Args:
+        path: A file to keep the cache in (JSON Lines, appended to as verdicts
+            arrive, safe to delete). ``None`` keeps it in memory for the life
+            of the object.
+
+    Thread-safe. ``hits`` and ``misses`` count lookups.
+    """
+
+    def __init__(self, path: str | os.PathLike[str] | None = None):
+        self.path = None if path is None else os.fspath(path)
+        self._lock = threading.Lock()
+        self._entries: dict[str, dict[str, Any]] = {}
+        self.hits = 0
+        self.misses = 0
+        if self.path is not None and os.path.exists(self.path):
+            with open(self.path, encoding="utf-8") as handle:
+                for line in handle:
+                    try:
+                        record = json.loads(line)
+                        self._entries[record["key"]] = record["verdict"]
+                    except (ValueError, KeyError, TypeError):
+                        continue  # a torn or foreign line costs one re-grade
+
+    @staticmethod
+    def key(*parts: Any) -> str:
+        """A stable digest of everything that decides a verdict."""
+        blob = json.dumps(parts, sort_keys=True, default=str, ensure_ascii=False)
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+    def get(self, key: str) -> JudgeVerdict | None:
+        with self._lock:
+            stored = self._entries.get(key)
+            if stored is None:
+                self.misses += 1
+                return None
+            self.hits += 1
+        return JudgeVerdict(
+            score=float(stored["score"]),
+            passed=bool(stored["passed"]),
+            reasoning=str(stored.get("reasoning", "")),
+            raw=str(stored.get("raw", "")),
+            metadata=dict(stored.get("metadata") or {}),
+        )
+
+    def put(self, key: str, verdict: JudgeVerdict) -> None:
+        stored = {
+            "score": verdict.score,
+            "passed": verdict.passed,
+            "reasoning": verdict.reasoning,
+            "raw": verdict.raw,
+            "metadata": {k: v for k, v in verdict.metadata.items() if k != "cached"},
+        }
+        try:
+            line = json.dumps({"key": key, "verdict": stored}, default=str)
+        except (TypeError, ValueError):
+            return
+        with self._lock:
+            self._entries[key] = json.loads(line)["verdict"]
+            if self.path is not None:
+                with open(self.path, "a", encoding="utf-8") as handle:
+                    handle.write(line + "\n")
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+
+def _sum_usage(usages: list[Any]) -> Any:
+    """The total of several calls' usage (``TokenUsage``), or ``None`` if unreported."""
+    total: Any = None
+    for usage in usages:
+        if usage is None:
+            continue
+        if total is None:
+            total = usage
+        elif hasattr(total, "plus"):
+            total = total.plus(usage)
+    return total
+
+
 class LLMJudge:
     """Model-graded evaluation backed by a pluggable completion function.
 
@@ -299,6 +390,18 @@ class LLMJudge:
             provider call (``None``: the default policy). Transient errors are
             retried; through :meth:`as_metric` one that outlives its retries is
             re-raised so the harness drops the row rather than scoring it.
+        samples: Grade each output this many times and report the mean
+            (self-consistency). An LLM grade moves between identical calls;
+            averaging a few narrows that, and the verdict's metadata carries
+            ``sample_scores``, ``score_spread`` and ``score_stdev`` so you can
+            see how much it moved. Costs ``samples`` calls per row, and the
+            verdict's ``usage`` is the sum of them. Default ``1``.
+        cache: Reuse verdicts instead of paying for them again: ``True`` for
+            an in-memory cache, a path for one kept on disk across runs, or a
+            :class:`VerdictCache`. A verdict is keyed on the judge's model,
+            scale, ``samples``, the full grading prompt (rubric, criteria,
+            stance) and the input, output and reference -- change any of them
+            and it is graded afresh. Error verdicts are never cached.
     """
 
     def __init__(
@@ -313,7 +416,20 @@ class LLMJudge:
         adversarial: bool = False,
         score_is_normalized: bool = False,
         retry: RetryPolicy | None = None,
+        samples: int = 1,
+        cache: VerdictCache | str | os.PathLike[str] | bool | None = None,
     ):
+        if isinstance(samples, bool) or not isinstance(samples, int) or samples < 1:
+            raise ValueError(f"samples must be a whole number >= 1, got {samples!r}")
+        self.samples = samples
+        if cache is True:
+            cache = VerdictCache()
+        elif cache is False:
+            cache = None
+        elif cache is not None and not isinstance(cache, VerdictCache):
+            cache = VerdictCache(cache)
+        #: Verdicts already paid for, keyed on everything that decides one.
+        self.cache: VerdictCache | None = cache
         # Coerce providers / names / callables to a single completion callable.
         from adapt_agent.optimization.providers import as_provider
 
@@ -387,6 +503,70 @@ class LLMJudge:
             reference_block=_reference_block(expected),
             criteria_block=_criteria_block(criteria),
         )
+        key: str | None = None
+        if self.cache is not None:
+            key = self.cache.key(self._fingerprint(), system, user)
+            hit = self.cache.get(key)
+            if hit is not None:
+                # No call was made, so no tokens were spent: usage stays None.
+                # ``passed`` is re-derived, since the threshold is not part of
+                # what was graded.
+                hit.passed = hit.score >= self.pass_threshold
+                hit.metadata["cached"] = True
+                return hit
+        verdict = self._score_samples(system, user, propagate_transient)
+        if key is not None and self.cache is not None and not verdict.metadata.get("error"):
+            self.cache.put(key, verdict)
+        return verdict
+
+    def _fingerprint(self) -> list[Any]:
+        """What, besides the prompts, decides a verdict: the model and the scale."""
+        return [
+            getattr(self.complete, "name", type(self.complete).__name__),
+            getattr(self.complete, "model", None),
+            self.scale,
+            self.score_is_normalized,
+            self.samples,
+        ]
+
+    def _score_samples(self, system: str, user: str, propagate_transient: bool) -> JudgeVerdict:
+        """Grade ``samples`` times and combine; one sample is just a grade."""
+        if self.samples <= 1:
+            return self._score_once(system, user, propagate_transient)
+        verdicts = [
+            self._score_once(system, user, propagate_transient) for _ in range(self.samples)
+        ]
+        usage = _sum_usage([v.usage for v in verdicts])
+        graded = [v for v in verdicts if not v.metadata.get("error")]
+        if not graded:
+            failed = verdicts[0]
+            failed.usage = usage
+            failed.metadata["samples"] = self.samples
+            return failed
+        scores = [v.score for v in graded]
+        mean = sum(scores) / len(scores)
+        nearest = min(graded, key=lambda v: abs(v.score - mean))
+        metadata = dict(nearest.metadata)
+        metadata.update(
+            {
+                "samples": self.samples,
+                "sample_scores": scores,
+                "score_spread": max(scores) - min(scores),
+                "score_stdev": statistics.pstdev(scores),
+            }
+        )
+        if len(graded) < len(verdicts):
+            metadata["failed_samples"] = len(verdicts) - len(graded)
+        return JudgeVerdict(
+            score=mean,
+            passed=mean >= self.pass_threshold,
+            reasoning=nearest.reasoning,
+            raw=nearest.raw,
+            metadata=metadata,
+            usage=usage,
+        )
+
+    def _score_once(self, system: str, user: str, propagate_transient: bool) -> JudgeVerdict:
         self._reset_call_usage()
         raw, failure = self._complete_detailed(
             user, system=system, propagate_transient=propagate_transient, schema=_SCORE_SCHEMA
@@ -1153,9 +1333,7 @@ def _with_score_key(obj: Any) -> dict[str, Any] | None:
         return obj
     for key in obj:
         if isinstance(key, str) and key.strip().lower() == "score":
-            return {
-                (k.strip().lower() if isinstance(k, str) else k): v for k, v in obj.items()
-            }
+            return {(k.strip().lower() if isinstance(k, str) else k): v for k, v in obj.items()}
     return None
 
 
@@ -1308,9 +1486,7 @@ def _labeled_or_bare_score(text: str, scale: int) -> float | None:
     return value if 0.0 <= value <= scale else None
 
 
-_RATING = (
-    rf"(?:(?:final\s+|overall\s+)?(?:score|rating|grade)\s*(?:[:=]|\bis\b)?\s*)"
-)
+_RATING = r"(?:(?:final\s+|overall\s+)?(?:score|rating|grade)\s*(?:[:=]|\bis\b)?\s*)"
 _FRACTION = r"(?:\s*(?:/|\bout of\b)\s*(\d+(?:\.\d+)?))"
 
 #: A reply that is nothing but a rating: ``8``, ``8/10``, ``Score: 8 out of 10.``
@@ -1551,4 +1727,4 @@ def _render_failures(failures: list[dict[str, Any]]) -> str:
     return "".join(blocks).strip("\n") if blocks else "(no specific failures captured)"
 
 
-__all__ = ["CompletionFn", "JudgeError", "JudgeVerdict", "LLMJudge"]
+__all__ = ["CompletionFn", "JudgeError", "JudgeVerdict", "LLMJudge", "VerdictCache"]

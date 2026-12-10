@@ -7,12 +7,53 @@ import re
 import threading
 import weakref
 from importlib import metadata
-from typing import Any
+from typing import Any, NamedTuple
 
 logger = logging.getLogger(__name__)
 
 _CLAUSE_RE = re.compile(r"^(~=|==|!=|>=|<=|>|<)?\s*(\d+(?:\.\d+)*)(\.\*)?$")
-_RELEASE_RE = re.compile(r"^[vV]?(\d+(?:\.\d+)*)")
+#: A PEP 440 version, as packaging tools write and normalise it: an optional
+#: epoch, the release, then pre-, post- and dev-release markers and a local
+#: label (which never affects ordering against a requirement).
+_VERSION_RE = re.compile(
+    r"""^[vV]?
+    (?:(?P<epoch>\d+)!)?
+    (?P<release>\d+(?:\.\d+)*)
+    (?:[-_.]?(?P<pre>alpha|beta|preview|pre|rc|a|b|c)[-_.]?(?P<pre_n>\d*))?
+    (?:-(?P<post_bare>\d+)|[-_.]?(?P<post>post|rev|r)[-_.]?(?P<post_n>\d*))?
+    (?:[-_.]?(?P<dev>dev)[-_.]?(?P<dev_n>\d*))?
+    (?:\+[a-z0-9]+(?:[-_.][a-z0-9]+)*)?$""",
+    re.VERBOSE | re.IGNORECASE,
+)
+_PRE_LETTERS = {"alpha": "a", "beta": "b", "preview": "rc", "pre": "rc", "c": "rc"}
+
+
+class _Version(NamedTuple):
+    """A version as PEP 440 orders it. Compare :attr:`key`, not the tuple."""
+
+    epoch: int
+    release: tuple[int, ...]
+    pre: tuple[str, int] | None
+    post: int | None
+    dev: int | None
+
+    def key(self, width: int) -> tuple[Any, ...]:
+        """Sort key, with the release padded to ``width`` segments.
+
+        A dev release sorts before every pre-release of the same release, a
+        pre-release before the release, a post-release after it.
+        """
+        release = self.release + (0,) * (width - len(self.release))
+        if self.pre is not None:
+            pre: tuple[int, str, int] = (1, *self.pre)
+        elif self.post is None and self.dev is not None:
+            pre = (0, "", 0)
+        else:
+            pre = (2, "", 0)
+        post = (0, 0) if self.post is None else (1, self.post)
+        dev = (1, 0) if self.dev is None else (0, self.dev)
+        return self.epoch, release, pre, post, dev
+
 
 _Clause = tuple[str, tuple[int, ...], bool]
 
@@ -22,8 +63,11 @@ def _parse_requirement(requirement: str) -> list[_Clause]:
 
     The supported subset of PEP 440: comma-separated clauses, each an optional
     operator (``==`` when omitted; ``== != >= <= > < ~=``) and a dotted numeric
-    release, with a trailing ``.*`` allowed on ``==`` and ``!=``. Markers,
-    epochs and pre/post-release ordering are not supported.
+    release, with a trailing ``.*`` allowed on ``==`` and ``!=``. The
+    requirement names plain releases only -- no epoch, pre-release, local
+    label or environment marker -- but the *version* it is checked against may
+    be any PEP 440 version and is ordered as PEP 440 orders it (see
+    :func:`_satisfies`).
     """
     clauses: list[_Clause] = []
     for raw in requirement.split(","):
@@ -44,21 +88,44 @@ def _parse_requirement(requirement: str) -> list[_Clause]:
     return clauses
 
 
-def _release(version: str) -> tuple[int, ...] | None:
-    """The numeric release of a version string (``"1.4.2rc1"`` -> ``(1, 4, 2)``)."""
-    match = _RELEASE_RE.match(version.strip())
+def _release(version: str) -> _Version | None:
+    """``version`` parsed as PEP 440, or ``None`` if it is not one."""
+    match = _VERSION_RE.match(version.strip())
     if match is None:
         return None
-    return tuple(int(part) for part in match.group(1).split("."))
+    pre = None
+    if match["pre"] is not None:
+        letter = match["pre"].lower()
+        pre = (_PRE_LETTERS.get(letter, letter), int(match["pre_n"] or 0))
+    post = None
+    if match["post_bare"] is not None:
+        post = int(match["post_bare"])
+    elif match["post"] is not None:
+        post = int(match["post_n"] or 0)
+    return _Version(
+        int(match["epoch"] or 0),
+        tuple(int(part) for part in match["release"].split(".")),
+        pre,
+        post,
+        None if match["dev"] is None else int(match["dev_n"] or 0),
+    )
 
 
-def _satisfies(version: tuple[int, ...], clauses: list[_Clause]) -> bool:
+def _satisfies(version: _Version, clauses: list[_Clause]) -> bool:
+    """Whether ``version`` meets every clause, ordered as PEP 440 orders versions.
+
+    ``2.0rc1`` is before ``2.0`` (so it does not meet ``>=2.0``), ``1.4.post1``
+    is after ``1.4`` (so it is not ``==1.4`` or ``<=1.4``), and a version with
+    an epoch is after every version without one. As in PEP 440, ``>1.4`` does
+    not admit ``1.4.post1`` and ``<2`` does not admit ``2.0rc1``.
+    """
     for op, wanted, wildcard in clauses:
-        width = max(len(version), len(wanted))
-        have = version + (0,) * (width - len(version))
-        want = wanted + (0,) * (width - len(wanted))
+        width = max(len(version.release), len(wanted))
+        have = version.key(width)
+        want = _Version(0, wanted, None, None, None).key(width)
+        same_release = version.epoch == 0 and have[1] == want[1]
         if wildcard:
-            prefix = have[: len(wanted)] == wanted
+            prefix = version.epoch == 0 and have[1][: len(wanted)] == wanted
             ok = prefix if op == "==" else not prefix
         elif op == "==":
             ok = have == want
@@ -69,11 +136,11 @@ def _satisfies(version: tuple[int, ...], clauses: list[_Clause]) -> bool:
         elif op == "<=":
             ok = have <= want
         elif op == ">":
-            ok = have > want
+            ok = have > want and not (same_release and version.post is not None)
         elif op == "<":
-            ok = have < want
+            ok = have < want and not same_release
         else:  # "~=": at least this release, within the same series
-            ok = have >= want and have[: len(wanted) - 1] == wanted[:-1]
+            ok = have >= want and version.epoch == 0 and have[1][: len(wanted) - 1] == wanted[:-1]
         if not ok:
             return False
     return True
@@ -148,7 +215,7 @@ class PatchManager:
         if version is None:
             try:
                 version = metadata.version(framework)
-            except metadata.PackageNotFoundError:
+            except (metadata.PackageNotFoundError, ValueError):  # ValueError: an empty name
                 logger.error(
                     "Not applying patch %s: it requires %s %s but no distribution of that "
                     "name is installed; pass version= to apply_patch",
@@ -160,7 +227,7 @@ class PatchManager:
         release = _release(str(version))
         if release is None:
             logger.error(
-                "Not applying patch %s: cannot read a release number from version %r",
+                "Not applying patch %s: %r is not a PEP 440 version",
                 patch_id,
                 version,
             )

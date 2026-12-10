@@ -246,7 +246,9 @@ def test_adk_event_streams():
     assert extract_output_text([question, answer]) == "Paris"
     assert extract_output_text([answer, events.Event(author="agent")]) == "Paris"
     # ``content.role`` is optional on an agent's event.
-    assert extract_output_text([question, event("agent", None, types.Part(text="Paris"))]) == "Paris"
+    assert (
+        extract_output_text([question, event("agent", None, types.Part(text="Paris"))]) == "Paris"
+    )
 
 
 def test_adk_thought_parts_and_tool_endings():

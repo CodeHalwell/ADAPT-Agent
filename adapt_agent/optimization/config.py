@@ -148,6 +148,12 @@ JUDGE_KEYS = frozenset(
         "timeout",
         # retry budget: total seconds one judge call may spend across retries
         "retry_deadline",
+        # reliability and cost: grade N times and average; reuse verdicts kept
+        # in a file; stay under the provider's rate limit
+        "samples",
+        "cache",
+        "requests_per_minute",
+        "tokens_per_minute",
         # accepted for backwards compatibility and ignored with a warning: the
         # judge sends its own system prompt (the rubric) on every call
         "system",
@@ -560,11 +566,27 @@ def parse_training_config(raw: dict[str, Any]) -> TrainingConfig:
             if extra.get(key) is not None:
                 extra[key] = _number("judge", extra, key, float, None)
                 _require(extra[key] > 0, f"judge.{key}", "a positive number of seconds", extra[key])
+        if extra.get("samples") is not None:
+            extra["samples"] = _number("judge", extra, "samples", int, None)
+            _require(
+                extra["samples"] >= 1, "judge.samples", "a whole number >= 1", extra["samples"]
+            )
+        for key in ("requests_per_minute", "tokens_per_minute"):
+            if extra.get(key) is not None:
+                extra[key] = _number("judge", extra, key, float, None)
+                _require(extra[key] > 0, f"judge.{key}", "greater than 0", extra[key])
+        cache = extra.get("cache")
+        if cache is not None and not isinstance(cache, (bool, str)):
+            raise TrainingConfigError(
+                f"judge.cache must be true (in memory) or a file path, got {cache!r}"
+            )
         if extra.get("on_error") is not None:
             # The score recorded for a failed grading call. `on_error: skip`
             # used to reach the judge as a string and fail on the first row.
             extra["on_error"] = _number("judge", extra, "on_error", float, None)
-            _require(0.0 <= extra["on_error"] <= 1.0, "judge.on_error", "in [0, 1]", extra["on_error"])
+            _require(
+                0.0 <= extra["on_error"] <= 1.0, "judge.on_error", "in [0, 1]", extra["on_error"]
+            )
         if extra.get("rubric") is not None and not isinstance(extra["rubric"], str):
             raise TrainingConfigError(f"judge.rubric must be a string, got {extra['rubric']!r}")
         scale = _number("judge", judge_raw, "scale", int, 10)
@@ -1035,7 +1057,7 @@ def build_judge(spec: JudgeSpec | None) -> Any:
         kw["retry"] = dataclasses.replace(DEFAULT_RETRY_POLICY, deadline=float(deadline))
     # Sampling/transport options belong to the provider, the rest to the judge.
     provider_options: dict[str, Any] = {}
-    for key in ("temperature", "max_tokens", "timeout"):
+    for key in ("temperature", "max_tokens", "timeout", "requests_per_minute", "tokens_per_minute"):
         if key in extra:
             provider_options[key] = extra.pop(key)
     kw.update(extra)

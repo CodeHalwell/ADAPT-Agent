@@ -13,7 +13,9 @@ hot path of every request.
 
 from __future__ import annotations
 
+import functools
 import re
+import sys
 import unicodedata
 
 #: Control characters a reader never sees, removed from the copy that is
@@ -196,10 +198,12 @@ _HOMOGLYPHS.update(
 )
 _HOMOGLYPH_CHARS = "".join(chr(code) for code in _HOMOGLYPHS)
 _ONLY_HOMOGLYPHS_RE = re.compile(f"[{_HOMOGLYPH_CHARS}]+")
-#: Shortest word folded for being spelled from look-alikes alone. One- and
-#: two-letter words ("\u0430", "\u03a4\u03bf") are everyday Russian and Greek and spell no
-#: keyword worth matching.
-_MIN_WHOLE_WORD_FOLD = 3
+#: Shortest word folded for being spelled from look-alikes alone. Two letters:
+#: the phrases a rule matches are full of them ("pay *no* attention", "note
+#: *to AI*", "act *as*"), and at three every one of those was a way round the
+#: rule. A single letter ("\u0430", Russian for "and") is left alone: it is
+#: among the commonest words in the language and spells nothing by itself.
+_MIN_WHOLE_WORD_FOLD = 2
 _HOMOGLYPH_RE = re.compile(f"[{_HOMOGLYPH_CHARS}]")
 #: A word: letters only, so a digit or an underscore ends it and the
 #: mixed-script test is per word as read. Deliberately *not* one pattern for
@@ -236,6 +240,17 @@ def _fold_word(match: re.Match[str]) -> str:
     return word.translate(_HOMOGLYPHS)
 
 
+@functools.lru_cache(maxsize=1)
+def _invisible_table() -> dict[int, None]:
+    """Every invisible code point, as a :meth:`str.translate` deletion table.
+
+    Built once, on the first text that is not ASCII: asking
+    :func:`_is_invisible` per character made text in any other script eight
+    times slower to scan than English, and a ligature-heavy input slower still.
+    """
+    return {code: None for code in range(0x80, sys.maxunicode + 1) if _is_invisible(chr(code))}
+
+
 def fold_for_matching(text: str) -> str:
     """``text`` as a reader sees it, for pattern matching. Case and spacing kept.
 
@@ -260,7 +275,7 @@ def fold_for_matching(text: str) -> str:
     if text.isascii():
         return text
     decomposed = unicodedata.normalize("NFKD", text)
-    visible = "".join(char for char in decomposed if char.isascii() or not _is_invisible(char))
+    visible = decomposed.translate(_invisible_table())
     composed = unicodedata.normalize("NFKC", visible)
     if _HOMOGLYPH_RE.search(composed) is None:
         return composed

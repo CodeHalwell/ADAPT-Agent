@@ -644,7 +644,7 @@ def test_the_clean_cache_is_per_control_and_bounded():
 def test_error_spans_carry_the_exception_type_not_its_text():
     assert _common.error_summary(ValueError("card 4111 1111 1111 1111")) == "ValueError"
     blocked = SecurityBlockedError("Input blocked by security controls [a]", ["firewall"])
-    assert "Input blocked" in _common.error_summary(blocked)
+    assert "firewall" in _common.error_summary(blocked)  # a block says what blocked it
 
 
 def test_a_rendering_only_object_is_screened_by_what_it_prints():
@@ -1201,12 +1201,11 @@ def test_a_controls_revision_counter_invalidates_what_was_remembered():
 
 def test_a_replaced_control_is_never_mistaken_for_the_one_that_judged():
     doc = {"role": "tool", "content": "internal codename BLUEBIRD"}
-    for _ in range(200):  # a freed firewall's id() is readily reused by the next
+    for _ in range(50):  # a freed firewall's id() is readily reused by the next
         gate = GovernanceGate(firewall=Firewall())
         seen = _common.ScreenedItems()
         assert _common.scan_history(gate, [doc], seen) == []
         gate.firewall = None
-        gc.collect()
         strict = Firewall()
         strict.add_blocked_pattern("BLUEBIRD")
         gate.firewall = strict

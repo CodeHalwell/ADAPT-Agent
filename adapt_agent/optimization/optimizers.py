@@ -145,10 +145,18 @@ class Trial:
     n_excluded_rows: int = 0
 
     def to_dict(self) -> dict[str, Any]:
-        """A JSON-friendly record (live objects in ``config`` become their ``repr``)."""
-        data = dataclasses.asdict(self)
-        data["config"] = _jsonable(self.config)
-        return data
+        """A JSON-friendly record (live objects in ``config`` become a description).
+
+        Built field by field: ``dataclasses.asdict`` deep-copies every value,
+        and a candidate holding a live object -- a tool with a client, a lock
+        -- cannot be copied at all.
+        """
+        data: dict[str, Any] = {
+            f.name: getattr(self, f.name) for f in dataclasses.fields(self) if f.name != "config"
+        }
+        data["metrics"] = dict(self.metrics)
+        data["constraint_violations"] = list(self.constraint_violations)
+        return {"config": _jsonable(self.config), **data}
 
 
 #: Version of the exported-config layout (the ``_provenance`` block).
@@ -297,6 +305,10 @@ class OptimizationResult:
     #: run (``exc.partial_result``): the exception's class name. ``""`` for a
     #: run that finished.
     interrupted: str = ""
+    #: ``True`` on a partial result when the agent could not be put back to
+    #: :attr:`baseline_config` after the interruption (a setter raised). The
+    #: live agent may then still hold a candidate configuration.
+    restore_failed: bool = False
     #: ``{parameter: short hash}`` of the untuned agent's exportable values.
     #: Exported with the config so a later ``apply`` can tell that the agent
     #: it is applied to is not the one that was tuned.
@@ -329,6 +341,8 @@ class OptimizationResult:
         on held-out rows, :attr:`delta` is the unbiased figure and is returned
         here; otherwise this is :attr:`improvement`.
         """
+        if self.validation_rejected or (self.significant is False and not self.best_config):
+            return 0.0  # nothing was applied; `delta` describes the discarded candidate
         if self.significance_basis.startswith("held_out") and self.delta is not None:
             return self.delta
         return self.improvement
@@ -619,6 +633,7 @@ class OptimizationResult:
             "n_comparisons": self.n_comparisons,
             "alpha_corrected": self.alpha_corrected,
             "agent_calls": self.agent_calls,
+            "restore_failed": self.restore_failed,
             "cv_folds": self.cv_folds,
             "cv_agreement": self.cv_agreement,
             "usage": dict(self.usage),
@@ -709,6 +724,8 @@ class _Budget:
     max_cost: float | None = None
     started_at: float = 0.0
     agent_calls: int = 0
+    #: Rows started but not yet finished (each has made at least one call).
+    in_flight: int = 0
     usage: dict[str, float] = field(default_factory=dict)
     reason: str = ""
     #: Candidates measured in parallel account from several threads.
@@ -763,7 +780,15 @@ class _Budget:
         per_call = (lambda total: held * total / self.agent_calls) if self.agent_calls else None
         kept = f", {held} call(s) kept for the final check" if held else ""
         if self.max_agent_calls is not None and self.agent_calls + held >= self.max_agent_calls:
-            self.reason = f"max_agent_calls={self.max_agent_calls} ({self.agent_calls} made{kept})"
+            if held >= self.max_agent_calls:
+                self.reason = (
+                    f"max_agent_calls={self.max_agent_calls} is smaller than the {held} "
+                    f"call(s) the final check alone needs ({self.agent_calls} made)"
+                )
+            else:
+                self.reason = (
+                    f"max_agent_calls={self.max_agent_calls} ({self.agent_calls} made{kept})"
+                )
         elif self.max_seconds is not None and (
             elapsed + (per_call(elapsed) if per_call else 0.0) >= self.max_seconds
         ):
@@ -803,11 +828,14 @@ class _PassGuard:
                     f"Run budget reached part-way through a dataset pass: {reason}. The partial "
                     "pass was discarded."
                 )
+        with self.budget.lock:
+            self.budget.in_flight += 1
 
     def after_row(self, result: ExampleResult) -> None:
         with self._lock:
             self.rows += 1
         with self.budget.lock:
+            self.budget.in_flight = max(0, self.budget.in_flight - 1)
             self.budget.account_row(result)
 
 
@@ -898,9 +926,11 @@ class Optimizer:
             table is applied: a run that reports no cost never reaches it.
         on_trial: ``callable(trial)`` invoked after every recorded
             :class:`Trial` (errored ones included). For progress bars and
-            external logging. An exception raised here stops the run the same
-            way ``Ctrl-C`` does: the agent is restored and the exception
-            carries ``partial_result``.
+            external logging. An ``Exception`` raised here is logged and the
+            run carries on -- a progress display must not cost an hour of
+            evaluation. A ``BaseException`` (``KeyboardInterrupt``,
+            ``SystemExit``) stops the run the way ``Ctrl-C`` does: the agent
+            is restored and the exception carries ``partial_result``.
         checkpoint_path: A JSON Lines file. Every completed evaluation and
             every trial is appended to it as it happens, so an interrupted run
             leaves a record. Re-running the same optimisation with the same
@@ -1070,6 +1100,7 @@ class Optimizer:
         max_cost: float | None = None,
         on_trial: Callable[[Trial], Any] | None = None,
         checkpoint_path: str | Path | None = None,
+        checkpoint_tag: str | None = None,
     ):
         _check_budget("max_evals", max_evals)
         if max_agent_calls is not None:
@@ -1139,6 +1170,10 @@ class Optimizer:
         self.max_cost = max_cost
         self.on_trial = on_trial
         self.checkpoint_path = Path(checkpoint_path) if checkpoint_path is not None else None
+        self.checkpoint_tag = checkpoint_tag
+        # One optimisation at a time per instance: the run's budget, cache and
+        # trial log live on it.
+        self._run_lock = threading.Lock()
         # Run-level spend and the on-disk trial log: owned per ``optimize``
         # call, or injected by a PipelineOptimizer so its stages share them.
         self._budget: _Budget | None = None
@@ -1197,6 +1232,53 @@ class Optimizer:
     ) -> OptimizationResult:
         """Optimize ``agent`` against ``dataset`` and return the result.
 
+        See :meth:`_run_optimize` for the behaviour. One optimisation runs on
+        an optimizer instance at a time: the run's budget, cache and trial log
+        live on the instance, so a second, concurrent call would read and
+        write the first one's. It raises ``RuntimeError`` instead; build one
+        optimizer per thread.
+        """
+        lock = getattr(self, "_run_lock", None)
+        reentrant = getattr(self, "_nested", False) or getattr(self, "_cv_inner", False)
+        if lock is None or reentrant:
+            return self._run_optimize(
+                agent,
+                dataset,
+                val_dataset=val_dataset,
+                runner=runner,
+                components=components,
+                parameters=parameters,
+            )
+        if not lock.acquire(blocking=False):
+            raise RuntimeError(
+                f"{type(self).__name__}.optimize() is already running on this instance. An "
+                "optimizer holds its run's budget, cache and trial log, so it cannot run two "
+                "optimisations at once; create one optimizer per thread."
+            )
+        try:
+            return self._run_optimize(
+                agent,
+                dataset,
+                val_dataset=val_dataset,
+                runner=runner,
+                components=components,
+                parameters=parameters,
+            )
+        finally:
+            lock.release()
+
+    def _run_optimize(
+        self,
+        agent: Any,
+        dataset: GoldenDataset,
+        *,
+        val_dataset: GoldenDataset | None = None,
+        runner: Any = None,
+        components: dict[str, Any] | None = None,
+        parameters: list[Parameter] | None = None,
+    ) -> OptimizationResult:
+        """Optimize ``agent`` against ``dataset`` and return the result.
+
         The best configuration is applied to the live agent before returning --
         unless the final verdict discards it: no gain on the held-out set
         (``val_dataset``, or an automatic split of ``dataset``; see
@@ -1238,7 +1320,13 @@ class Optimizer:
             self._eval_cache = {}
             self._cache_pins = {}
         self._run_started_at = time.perf_counter()
-        owns_run = self._begin_run(train, target) if not nested else False
+        try:
+            owns_run = self._begin_run(train, target) if not nested else False
+        except BaseException:
+            if owns_cache:
+                self._eval_cache = None
+                self._cache_pins = {}
+            raise
         baseline_snapshot: dict[str, Any] | None = None
         state: _SearchState | None = None
         baseline_score = 0.0
@@ -1373,12 +1461,18 @@ class Optimizer:
             max_cost=getattr(self, "max_cost", None),
             started_at=self._run_started_at,
         )
-        path = getattr(self, "checkpoint_path", None)
-        self._checkpoint = (
-            _Checkpoint(path, self.strategy_name, self._run_fingerprint(train, target))
-            if path is not None
-            else None
-        )
+        try:
+            path = getattr(self, "checkpoint_path", None)
+            self._checkpoint = (
+                _Checkpoint(path, self.strategy_name, self._run_fingerprint(train, target))
+                if path is not None
+                else None
+            )
+        except BaseException:
+            # The run never started: leave no budget (with its clock already
+            # running) or half-opened state for the next call to inherit.
+            self._end_run()
+            raise
         self._trial_rows = []
         return True
 
@@ -1395,7 +1489,17 @@ class Optimizer:
         if metrics:
             names = ",".join(str(getattr(m, "name", m)) for m in metrics)
             mark["metrics"] = f"{names}|{getattr(self.harness, 'primary_metric', '')}"
+        tag = getattr(self, "checkpoint_tag", None)
+        if tag is not None:
+            mark["checkpoint_tag"] = str(tag)
+        try:
+            mark["harness"] = _harness_signature(self.harness)
+        except Exception:
+            pass
         if target is not None:
+            name = getattr(target, "name", None)
+            if isinstance(name, str) and name:
+                mark["agent"] = name
             try:
                 space = [
                     [p.name, str(getattr(p.kind, "value", p.kind)), bool(p.optimizable)]
@@ -1463,9 +1567,15 @@ class Optimizer:
             alpha_used = self.alpha / n_comparisons
             sentence = (
                 f" The search compared {n_comparisons} candidate configurations on these rows, "
-                f"so the test ran at alpha={self.alpha:g}/{n_comparisons}={alpha_used:.2g}."
+                f"so the test ran at alpha={self.alpha:g}/{n_comparisons}={alpha_used:.2g} "
+                f"(reported as a Bonferroni-adjusted p-value; unadjusted "
+                f"p={comparison.p_value:.4g})."
             )
-            return dataclasses.replace(comparison, alpha=alpha_used), alpha_used, sentence
+            return (
+                self._selected(comparison, min(1.0, comparison.p_value * n_comparisons)),
+                alpha_used,
+                sentence,
+            )
         untracked = min(untracked, n_comparisons)
         alpha_used = self.alpha / (1 + untracked)
         adjusted = max(
@@ -1483,10 +1593,26 @@ class Optimizer:
                 f"alpha={self.alpha:g}/{1 + untracked}={alpha_used:.2g}."
             )
         return (
-            dataclasses.replace(comparison, p_value=adjusted, alpha=alpha_used),
+            self._selected(comparison, min(1.0, adjusted * (1 + untracked))),
             alpha_used,
             sentence,
         )
+
+    @staticmethod
+    def _selected(comparison: PairedComparison, p_value: float) -> PairedComparison:
+        """``comparison`` with a selection-adjusted p-value.
+
+        The level stays ``alpha`` -- the adjustment goes into the p-value --
+        so ``decidable`` still means "this many rows could show significance"
+        (dividing the level instead made a comparison *un*decidable, and so
+        acceptable on its point estimate, the more candidates had been tried).
+        The interval is dropped when the adjustment changed the p-value: it
+        was computed for one pre-chosen candidate, and next to an adjusted
+        p-value it would contradict the verdict by excluding zero.
+        """
+        if p_value > comparison.p_value + 1e-12:
+            return dataclasses.replace(comparison, p_value=p_value, ci_low=None, ci_high=None)
+        return dataclasses.replace(comparison, p_value=p_value)
 
     def _run_notes(self) -> list[str]:
         """Run-level remarks for the result: a skipped hold-out, a spent budget."""
@@ -1728,7 +1854,13 @@ class Optimizer:
             self._cache_pins = {}
         started = time.perf_counter()
         self._run_started_at = started
-        owns_run = self._begin_run(dataset, target)
+        try:
+            owns_run = self._begin_run(dataset, target)
+        except BaseException:
+            if owns_cache:
+                self._eval_cache = None
+                self._cache_pins = {}
+            raise
         baseline_snapshot: dict[str, Any] | None = None
         baseline_score = 0.0
         trials: list[Trial] = []
@@ -1993,9 +2125,11 @@ class Optimizer:
         """
         if baseline_snapshot is None:
             return
+        restore_failed = False
         try:
             target.restore(baseline_snapshot)
         except Exception:  # the original exception is the one to surface
+            restore_failed = True
             logger.error(
                 "[%s] could not restore the agent after %s; it may hold a candidate "
                 "configuration",
@@ -2003,8 +2137,12 @@ class Optimizer:
                 type(exc).__name__,
                 exc_info=True,
             )
-        if getattr(exc, "partial_result", None) is not None:
-            return  # a nested stage already attached a more complete one
+        earlier = getattr(exc, "partial_result", None)
+        if earlier is not None:
+            # A nested stage already attached a more complete one.
+            if restore_failed and isinstance(earlier, OptimizationResult):
+                earlier.restore_failed = True
+            return
         try:
             history = list(state.history) if state is not None else []
             found = dict(state.best_config) if state is not None else {}
@@ -2016,9 +2154,17 @@ class Optimizer:
                 baseline_config=dict(baseline_snapshot),
                 history=history,
                 recommendations=[
-                    f"Interrupted by {type(exc).__name__}: the agent was restored to the "
-                    "configuration it started with. rejected_config holds the best "
-                    "configuration found so far; it has NOT been through the final check."
+                    (
+                        f"Interrupted by {type(exc).__name__}: the agent could NOT be restored "
+                        "to the configuration it started with (restore_failed=True) and may "
+                        "still hold a candidate; check it against baseline_config before "
+                        "using it. "
+                        if restore_failed
+                        else f"Interrupted by {type(exc).__name__}: the agent was restored to "
+                        "the configuration it started with. "
+                    )
+                    + "rejected_config holds the best configuration found so far; it has NOT "
+                    "been through the final check."
                 ],
                 duration_seconds=time.perf_counter() - self._run_started_at,
                 rejected_config=found,
@@ -2026,10 +2172,13 @@ class Optimizer:
                 alpha=getattr(self, "alpha", None),
                 nondeterministic=bool(getattr(self, "_nondeterministic", False)),
                 rejected_reason=f"interrupted ({type(exc).__name__})",
-                agent_calls=budget.agent_calls if budget is not None else 0,
+                # Rows that had started but not finished when the run was
+                # interrupted made their call too.
+                agent_calls=(budget.agent_calls + budget.in_flight) if budget is not None else 0,
                 usage=dict(budget.usage) if budget is not None else {},
                 budget_exhausted=budget.reason if budget is not None else "",
                 interrupted=type(exc).__name__,
+                restore_failed=restore_failed,
                 baseline_fingerprint=_fingerprint(baseline_snapshot),
             )
             exc.partial_result = partial  # type: ignore[attr-defined]
@@ -2940,7 +3089,15 @@ class Optimizer:
             # have measured this exact state against these exact rows.
             checkpoint = getattr(self, "_checkpoint", None)
             if checkpoint is not None:
-                report = checkpoint.lookup(self._persistent_key(target, dataset))
+                persistent = self._persistent_key(target, dataset)
+                report = checkpoint.lookup(persistent)
+                if report is not None and not checkpoint.verified:
+                    # Trust, but check once: the file's fingerprint cannot see
+                    # a change to the agent's own code. The first evaluation
+                    # this run would read back is measured afresh instead and
+                    # compared with the stored one in `_store_report`.
+                    checkpoint.pending = (persistent, report)
+                    return None
                 if report is not None:
                     cache[key] = report
                     logger.info(
@@ -2960,7 +3117,7 @@ class Optimizer:
         """
         try:
             state = target.snapshot()
-            if not all(_is_exportable(v) or isinstance(v, tuple) for v in state.values()):
+            if not all(_is_plain_data(v) for v in state.values()):
                 return None
             rendered = json.dumps(
                 {name: _jsonable(state[name]) for name in sorted(state)}, sort_keys=True
@@ -2999,7 +3156,9 @@ class Optimizer:
             cache[key] = report
         checkpoint = getattr(self, "_checkpoint", None)
         if checkpoint is not None and not self._fresh_measurements():
-            checkpoint.write_evaluation(self._persistent_key(target, dataset), report)
+            persistent = self._persistent_key(target, dataset)
+            checkpoint.verify(persistent, report)
+            checkpoint.write_evaluation(persistent, report)
 
     def _evaluate_baseline(
         self, target: OptimizableAgent, dataset: GoldenDataset
@@ -3809,7 +3968,7 @@ class PipelineOptimizer(Optimizer):
             names.extend(n for n in found if n not in names)
         return names
 
-    def optimize(
+    def _run_optimize(
         self,
         agent: Any,
         dataset: GoldenDataset,
@@ -3853,7 +4012,13 @@ class PipelineOptimizer(Optimizer):
         # -- bootstrap, then prompts, then models, then tools -- reads as one
         # continuous, unexplained pause between each stage's own output.
         self._run_started_at = time.perf_counter()
-        owns_run = self._begin_run(train, target)
+        try:
+            owns_run = self._begin_run(train, target)
+        except BaseException:
+            if owns_cache:
+                self._eval_cache = None
+                self._cache_pins = {}
+            raise
         baseline_snapshot: dict[str, Any] | None = None
         pipeline_state: _SearchState | None = None
         baseline_score = 0.0
@@ -4066,13 +4231,27 @@ class PipelineOptimizer(Optimizer):
                 logger.info("[%s] %r", self.strategy_name, result)
             return result
         except BaseException as exc:
-            # A nested stage attaches its own partial result (its trials only);
-            # the pipeline's covers every stage, so it replaces that one.
-            if getattr(exc, "partial_result", None) is not None:
+            # A nested stage attaches its own partial result (its trials only).
+            # The pipeline's covers every stage, so it replaces that one -- but
+            # takes the interrupted stage's trials and best-so-far with it:
+            # they are in neither the combined history nor the cumulative best
+            # yet, and with a one-stage pipeline they are the whole run.
+            stage_partial = getattr(exc, "partial_result", None)
+            if stage_partial is not None:
                 try:
                     exc.partial_result = None  # type: ignore[attr-defined]
                 except Exception:
                     pass
+                if pipeline_state is not None:
+                    known = {id(trial) for trial in pipeline_state.history}
+                    pipeline_state.history = [
+                        *pipeline_state.history,
+                        *(t for t in stage_partial.history if id(t) not in known),
+                    ]
+                    pipeline_state.best_config = {
+                        **pipeline_state.best_config,
+                        **stage_partial.rejected_config,
+                    }
             self._abandon(target, baseline_snapshot, pipeline_state, baseline_score, exc)
             raise
         finally:
@@ -4220,6 +4399,22 @@ def _same(a: Any, b: Any) -> bool:
         return a is b
 
 
+def _is_plain_data(value: Any) -> bool:
+    """Whether ``value`` is plain data all the way down (tuples included).
+
+    Only such a value means the same thing in another process. A container
+    holding a live object renders by class name, so two different tools would
+    share one rendering -- and one cached score.
+    """
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return True
+    if isinstance(value, (list, tuple)):
+        return all(_is_plain_data(v) for v in value)
+    if isinstance(value, dict):
+        return all(isinstance(k, str) and _is_plain_data(v) for k, v in value.items())
+    return False
+
+
 def _jsonable(value: Any) -> Any:
     """``value`` as plain JSON data; anything else becomes its description."""
     if value is None or isinstance(value, (str, bool, int, float)):
@@ -4250,10 +4445,28 @@ def fingerprint_value(value: Any) -> str | None:
     if not (_is_exportable(value) or isinstance(value, tuple)):
         return None
     try:
-        text = json.dumps(_jsonable(value), sort_keys=True, ensure_ascii=False)
+        text = json.dumps(_canonical(_jsonable(value)), sort_keys=True, ensure_ascii=False)
     except (TypeError, ValueError):
         return None
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+
+
+def _canonical(value: Any) -> Any:
+    """``value`` with whole numbers written one way, for hashing.
+
+    ``0`` and ``0.0`` are the same temperature. JSON writes them differently,
+    so a config tuned at ``temperature=0`` reported drift against an agent
+    holding ``0.0``. Booleans are left alone: ``True`` is not ``1`` here.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float) and value.is_integer() and abs(value) < 2**53:
+        return int(value)
+    if isinstance(value, list):
+        return [_canonical(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _canonical(v) for k, v in value.items()}
+    return value
 
 
 class TunedConfig(dict[str, Any]):
@@ -4523,6 +4736,11 @@ class _Checkpoint:
         self.path = Path(path)
         self._evaluations: dict[str, dict[str, Any]] = {}
         self.resumable = 0
+        #: Whether a stored evaluation has been re-measured and found to
+        #: reproduce in this run (nothing to verify in a fresh file).
+        self.verified = False
+        #: The stored evaluation being re-measured: ``(key, report)``.
+        self.pending: tuple[str | None, EvaluationReport] | None = None
         fingerprint = dict(fingerprint or {})
         if self.path.exists():
             text = self.path.read_text(encoding="utf-8")
@@ -4585,6 +4803,39 @@ class _Checkpoint:
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False, default=repr) + "\n")
 
+    def verify(self, key: str | None, fresh: EvaluationReport) -> None:
+        """Compare a fresh measurement with the stored one it stands in for.
+
+        A checkpoint is only worth resuming if what it recorded is still true.
+        Its fingerprint covers the dataset, the metrics and the search space,
+        but nothing can fingerprint the agent's own code or the model behind
+        it -- so one stored evaluation is measured again, and if the scores
+        differ nothing else in the file is believed either.
+        """
+        pending = self.pending
+        if pending is None or pending[0] != key:
+            return
+        self.pending = None
+        stored = pending[1]
+        if not fresh.is_complete:
+            return  # nothing to compare yet; the next resumed evaluation is checked
+        old, new = row_scores(stored), row_scores(fresh)
+        same = (
+            old is not None and new is not None and not rows_differ(old, new)
+            if old is not None or new is not None
+            else abs(stored.score - fresh.score) <= 1e-9
+        )
+        if not same:
+            raise CheckpointMismatchError(
+                f"{self.path} does not describe this agent any more: a configuration it "
+                f"recorded at {stored.score:.4f} now scores {fresh.score:.4f} on the same rows. "
+                "The agent, its model or the harness has changed since the file was written "
+                "(or the agent is not deterministic), so none of its evaluations can be "
+                "reused. Delete it or pass another checkpoint_path; checkpoint_tag= lets you "
+                "version a checkpoint explicitly."
+            )
+        self.verified = True
+
     def write_trial(self, trial: Trial) -> None:
         self._append({"type": "trial", **trial.to_dict()})
 
@@ -4604,6 +4855,41 @@ class _Checkpoint:
         except Exception:  # an unreadable record is a miss, never a crash
             logger.debug("unreadable checkpoint record", exc_info=True)
             return None
+
+
+def _callable_signature(fn: Any) -> str:
+    """A description of a callable that changes when its code does."""
+    if fn is None:
+        return "none"
+    if isinstance(fn, str):
+        return fn
+    target = getattr(fn, "__func__", fn)
+    name = (
+        f"{getattr(target, '__module__', '')}.{getattr(target, '__qualname__', type(fn).__name__)}"
+    )
+    code = getattr(target, "__code__", None)
+    if code is not None:
+        digest = hashlib.sha256(code.co_code + repr(code.co_consts).encode()).hexdigest()[:8]
+        return f"{name}#{digest}"
+    return name
+
+
+def _harness_signature(harness: Any) -> str:
+    """What about a harness changes the scores it produces, as a short hash.
+
+    Metric names and their functions' code, the primary metric, the output
+    extractor and how conversations are fed. Not the concurrency or the
+    timeout, which change how long a pass takes rather than what it measures.
+    """
+    parts: list[str] = [str(getattr(harness, "primary_metric", ""))]
+    for metric in getattr(harness, "metrics", None) or []:
+        fn = getattr(metric, "fn", None)
+        parts.append(f"{getattr(metric, 'name', metric)}={_callable_signature(fn)}")
+    parts.append(f"extractor={_callable_signature(getattr(harness, 'output_extractor', None))}")
+    parts.append(
+        f"conversation={_callable_signature(getattr(harness, 'conversation_input', None))}"
+    )
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:12]
 
 
 def _report_to_data(report: EvaluationReport) -> dict[str, Any]:

@@ -116,19 +116,53 @@ def describe_error(exc: BaseException, limit: int = 200) -> str:
     request prints its ``Authorization`` header. A span status leaves the
     process with the span, so that text would leave with it.
 
-    Only the library's own errors (:class:`~adapt_agent.exceptions.AdaptError`),
-    whose messages are written to be content-free, are described by their
-    message (capped at ``limit``); anything else is reduced to its class name,
-    which is what an operator needs to tell a timeout from a crash. The result
-    is not escaped -- the observer escapes whatever it stores.
+    So nearly everything is reduced to its class name, which is what an
+    operator needs to tell a timeout from a crash. Two exceptions, both built
+    from fixed text and the operator's own configuration:
+
+    * :class:`~adapt_agent.exceptions.SecurityBlockedError` is described by its
+      threat *labels* -- ``SecurityBlockedError: firewall, tool:denied`` -- not
+      its message, which for a refused tool call quotes the tool name the
+      model chose. A ``tool:...:<name>`` label is cut before the name for the
+      same reason.
+    * :class:`~adapt_agent.exceptions.MissingDependencyError` keeps its message
+      (which package to install).
+
+    The library's other errors are not exempt: several wrap a provider's or a
+    metric's exception and repeat its text. The result is capped at ``limit``
+    and not escaped -- the observer escapes whatever it stores.
     """
-    from adapt_agent.exceptions import AdaptError
+    from adapt_agent.exceptions import MissingDependencyError, SecurityBlockedError
 
     name = type(exc).__name__
-    if isinstance(exc, AdaptError):
+    if isinstance(exc, SecurityBlockedError):
+        labels = _distinct_labels(getattr(exc, "threats", None))
+        text = f"{name}: {', '.join(labels)}" if labels else name
+        return text[: max(limit, 0)]
+    if isinstance(exc, MissingDependencyError):
         text = str(exc)
         return text[: max(limit, 0)] if text else name
     return name
+
+
+#: What a threat label may look like to be exported: an identifier, with the
+#: separators the gate and the policy engine use.
+_SAFE_LABEL_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+
+
+def _distinct_labels(threats: Any) -> list[str]:
+    """Threat labels fit to leave the process, each once, in order."""
+    labels: dict[str, None] = {}
+    if not isinstance(threats, (list, tuple)):
+        return []
+    for threat in threats:
+        if not isinstance(threat, str):
+            continue
+        if threat.startswith("tool:"):
+            # "tool:denied:<name>": the name is whatever the model wrote.
+            threat = ":".join(threat.split(":", 2)[:2])
+        labels.setdefault(threat if _SAFE_LABEL_RE.fullmatch(threat) else "other", None)
+    return list(labels)
 
 
 def _now() -> str:
