@@ -363,3 +363,18 @@ jobs:
             flags+=(--prerelease)
           fi
           gh release create "$TAG" dist/* "${flags[@]}"
+
+  # 6. Publish the manual for the version that is now installable. Called from
+  #    here, not triggered by the tag: a tag created with the default token
+  #    starts no workflow. Pre-releases are skipped so the site describes the
+  #    latest stable version. docs.yml skips cleanly when GitHub Pages is not
+  #    enabled, so this never fails a release on a repository without a site.
+  docs:
+    name: Publish docs
+    needs: [version, publish-pypi]
+    if: github.event_name == 'push' && needs.version.outputs.release == 'true' && needs.version.outputs.prerelease == 'false'
+    uses: ./.github/workflows/docs.yml
+    permissions:
+      contents: read
+      pages: write
+      id-token: write

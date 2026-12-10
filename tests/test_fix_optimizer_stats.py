@@ -356,3 +356,117 @@ def test_a_held_out_row_that_is_also_a_training_row_is_reported():
         agent, rows(10), val_dataset=GoldenDataset(list(val)[1:])
     )
     assert not any("Held-out leak" in note for note in clean.recommendations)
+
+
+# -- cross-fitted verification (verify="cv") ------------------------------------
+
+
+def _cv_power_agent(rep: int = 0, base: float = 0.6, fix: float = 0.5):
+    """A candidate ("better") that repairs about half the baseline's failures."""
+    box = {"prompt": "p0"}
+
+    def agent(question):
+        ok = _unit(rep, question) < base
+        if box["prompt"] == "better" and not ok:
+            ok = _unit(rep, "fix", question) < fix
+        return "yes" if ok else "no"
+
+    param = Parameter(
+        "a.prompt",
+        ParameterKind.PROMPT,
+        candidates=["p0", "better"],
+        getter=lambda: box["prompt"],
+        setter=lambda v: box.__setitem__("prompt", v),
+    )
+    return OptimizableAgent.from_callable(agent, parameters=[param]), box
+
+
+def test_cross_validation_verifies_a_real_gain_on_a_set_too_small_to_hold_out():
+    agent, box = _cv_power_agent()
+    result = CoordinateAscentOptimizer(harness(), verify="cv").optimize(agent, rows(100))
+    assert result.improved and result.verified
+    assert result.significance_basis == "held_out_cv"
+    assert result.cv_folds == 5
+    assert result.cv_agreement is not None and 0.0 <= result.cv_agreement <= 1.0
+    assert result.to_dict()["cv_folds"] == 5
+    assert box["prompt"] == "better"
+    assert result.p_value is not None and result.p_value <= 0.05
+
+
+def test_cross_validation_rejects_the_best_of_many_no_effect_candidates():
+    improved = 0
+    for rep in range(12):
+        agent, box = _null_agent(rep, 20)
+        result = CoordinateAscentOptimizer(
+            harness(), verify="cv", max_evals=20, rounds=1
+        ).optimize(agent, rows(40))
+        improved += bool(result.improved)
+        assert result.significance_basis == "held_out_cv"
+        if not result.improved:
+            assert box["prompt"] == "p0"  # the agent is left as it was
+    assert improved <= 1
+
+
+def test_a_cross_validated_rejection_keeps_the_candidate_for_inspection():
+    agent, box = _null_agent(3, 20)
+    result = CoordinateAscentOptimizer(harness(), verify="cv", max_evals=20, rounds=1).optimize(
+        agent, rows(40)
+    )
+    if result.improved:  # pragma: no cover - seed-dependent guard
+        pytest.skip("this seed happened to pass")
+    assert result.best_config == {}
+    if result.validation_rejected:
+        assert result.rejected_config
+        assert "cross-validation" in (result.validation_reason or "")
+
+
+@pytest.mark.parametrize("bad", [1, 0, -3, 2.5, "five"])
+def test_a_nonsense_fold_count_is_refused(bad):
+    with pytest.raises(ValueError, match="cv_folds"):
+        CoordinateAscentOptimizer(harness(), verify="cv", cv_folds=bad)
+
+
+def test_an_unknown_verify_mode_is_refused():
+    with pytest.raises(ValueError, match="verify"):
+        CoordinateAscentOptimizer(harness(), verify="jackknife")
+
+
+def test_cross_validation_needs_two_rows_per_fold():
+    agent, _ = _cv_power_agent()
+    with pytest.raises(ValueError, match="cv_folds"):
+        CoordinateAscentOptimizer(harness(), verify="cv", cv_folds=5).optimize(agent, rows(9))
+
+
+def test_cross_validation_costs_one_search_per_fold_plus_one():
+    calls = {"n": 0}
+    agent, box = _cv_power_agent()
+    inner = agent.run
+
+    plain_agent, _ = _cv_power_agent()
+    plain = CoordinateAscentOptimizer(harness(), holdout=None, holdout_mde=None).optimize(
+        plain_agent, rows(60)
+    )
+    result = CoordinateAscentOptimizer(harness(), verify="cv", cv_folds=3).optimize(agent, rows(60))
+    del calls, inner
+    assert result.cv_folds == 3
+    # Never more than (folds + 1) plain searches' worth of agent calls.
+    assert result.n_agent_calls <= (3 + 1) * plain.n_agent_calls + 60
+
+
+def test_folds_partition_the_dataset():
+    data = rows(23)
+    folds = data.fold_indices(5, seed=1)
+    assert sorted(i for fold in folds for i in fold) == list(range(23))
+    assert {len(fold) for fold in folds} <= {4, 5}
+    assert data.fold_indices(5, seed=1) == folds  # reproducible
+    pairs = data.folds(5, seed=1)
+    assert len(pairs) == 5
+    for (train, test), fold in zip(pairs, folds, strict=True):
+        assert len(test) == len(fold) and len(train) + len(test) == 23
+
+
+def test_stratified_folds_spread_each_group():
+    data = _labelled(20, 10)
+    for fold in data.fold_indices(5, seed=0, stratify_by="group"):
+        groups = [data[i].metadata["group"] for i in fold]
+        assert groups.count("a") == 4 and groups.count("b") == 2

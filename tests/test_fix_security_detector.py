@@ -15,9 +15,9 @@ import pytest
 
 import adapt_agent.adversarial as adv
 from adapt_agent.adversarial import AdversarialDefense
+from adapt_agent.security._text import fold_for_matching
 from scripts import detector_benchmark
 from tests import detector_corpus
-from adapt_agent.security._text import fold_for_matching
 
 # --------------------------------------------------------------------------- #
 # 1. Scaling

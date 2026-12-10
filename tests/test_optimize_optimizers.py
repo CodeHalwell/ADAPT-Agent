@@ -460,6 +460,20 @@ def test_bootstrap_few_shot_does_not_reward_a_block_for_its_own_rows():
     assert res.improved is False
     assert state["few_shot"] == ""
     assert all(not t.accepted for t in res.history) and res.history
+    # `score` is still the mean over every row (the copied rows inflate it);
+    # `compared_score` is what the block scored on the rows it was judged on.
+    for trial in res.history:
+        assert trial.score > 0.0
+        assert trial.compared_score == 0.0
+        assert trial.n_excluded_rows == 3
+        assert trial.to_dict()["compared_score"] == 0.0
+
+
+def test_a_trial_with_no_excluded_rows_has_no_compared_score():
+    state, agent = build_toy(prompt="BAD", gate="prompt", prompt_candidates=["BAD", GOOD_PROMPT])
+    res = GridSearchOptimizer(harness()).optimize(agent, dataset())
+    assert res.history
+    assert all(t.compared_score is None and t.n_excluded_rows == 0 for t in res.history)
 
 
 # -- EvolutionaryOptimizer ----------------------------------------------------

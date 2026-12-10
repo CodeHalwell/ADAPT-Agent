@@ -302,6 +302,8 @@ which belong to `evaluate`. Plus:
 | `--max-tokens N` | Stop the search after `N` reported tokens (agent and judge). An agent that reports no usage is not limited by it. |
 | `--timeout SECONDS` | Give up on one call to the agent after this long; that row counts as an error. |
 | `--checkpoint PATH` | Append every measured configuration and trial to a JSON Lines file. Run the same command again after a crash and those measurements are read back rather than paid for again. Delete the file to start clean. |
+| `--concurrency N` | Rows evaluated at once per trial. |
+| `--verbose` | Log each trial. |
 
 The limits are checked between passes over the dataset, so a run can overshoot
 by one pass. When one is reached the search stops, the final verdict still runs
@@ -326,14 +328,14 @@ applied*. `--save-config` is not written, because an unfinished search has no
 verdict; `--output` receives the partial result with `"status": "interrupted"`.
 The exit code is `130` for `Ctrl-C` and `1` for an error. With `--checkpoint`,
 running the same command again resumes.
-| `--concurrency N` | Rows evaluated at once per trial. |
-| `--verbose` | Log each trial. |
 
 Exit codes: `0` ran (whether or not anything improved); `1` could not run --
 including a target with **nothing to tune** (no tunable parameter was found or
-declared), a judge that cannot grade, or an unwritable `--save-config` /
-`--output` path; `2` usage error; `7` no confirmed improvement with
-`--fail-if-not-improved`.
+declared), a judge that cannot grade, an unwritable `--save-config` /
+`--output` / `--checkpoint` path, or an error part-way through the search;
+`2` usage error; `4` every call to the agent failed on the baseline, so
+nothing was measured (as for `evaluate`); `7` `--fail-if-not-improved` or
+`--fail-if-not-verified` not met; `130` interrupted with `Ctrl-C`.
 
 A candidate replaces the incumbent only on a paired statistical test over the
 per-row deltas, and every run prints the verdict next to the numbers:
@@ -394,12 +396,21 @@ adapt-agent train train.yaml --output result.json --fail-if-not-improved
 `examples/train.example.yaml` is a complete config that runs offline:
 `cd examples && adapt train train.example.yaml`.
 
-`--check` parses the config, applies every validation the run would (unknown
-keys, option types and ranges, the judge section), confirms the dataset files
-exist (a relative path is looked for beside the config, then in the working
-directory), and prints what the run would do -- without importing the target or
-calling a model. It exits `1` listing the problems otherwise. Run it before a
-paid run; `adapt validate train.yaml` does the same.
+`--check` applies every check that can be made without importing your code or
+calling a model, and prints what the run would do:
+
+- the config parses, with unknown keys, option types and ranges and the judge
+  section validated;
+- the dataset files exist (a relative path is looked for beside the config,
+  then in the working directory), load, and have rows;
+- the metrics resolve and `primary_metric` names one of them.
+
+It exits `1` listing the problems otherwise. What it cannot check is anything
+that needs the target or the judge: that the entrypoint imports, that a
+parameter's component and attribute exist on it, that the judge's SDK is
+installed and its key is set. Those surface when the run starts, before any
+row is evaluated. Run `--check` before a paid run; `adapt validate train.yaml`
+does the same.
 
 ```text
 Training config is valid. Nothing was imported or run.
@@ -418,8 +429,10 @@ An unknown key anywhere in the config is an error, so a typo such as
 and the run limits (`--max-agent-calls`, `--max-seconds`, `--max-tokens`,
 `--timeout`, `--checkpoint`) behave exactly as they do for
 [`optimize`](#adapt-agent-optimize), including the up-front path check and the
-exit codes. The run limits are command-line only: the config file has no keys
-for them. The config's
+exit codes. The run limits can also live in the config, under `optimizer:`,
+as `max_agent_calls`, `max_seconds`, `max_tokens`, `timeout` and
+`checkpoint_path`; a flag on the command line overrides the config's value.
+The config's
 `judge:` section accepts only `provider`, `model`, `adversarial`, `scale`,
 `pass_threshold`, `score_is_normalized`, `criteria`, `metric_name`, `rubric`,
 `max_failures`, `on_error`, `temperature`, `max_tokens`, `timeout` (seconds

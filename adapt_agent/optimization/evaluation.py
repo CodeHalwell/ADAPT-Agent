@@ -1296,7 +1296,9 @@ class EvaluationHarness:
             if depth <= 0:
                 return
             fn = getattr(obj, "fn", None)
-            for holder in (obj, fn):
+            # A callable object wrapped into a Metric keeps its own attributes.
+            _walk(fn, depth - 1)
+            for holder in (obj, fn, getattr(fn, "__call__", None)):
                 for cell in getattr(holder, "__closure__", None) or ():
                     try:
                         inner = cell.cell_contents

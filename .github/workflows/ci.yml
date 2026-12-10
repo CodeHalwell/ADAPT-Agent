@@ -73,12 +73,78 @@ jobs:
           pip install -e ".[dev]"
       - name: Run tests
         run: pytest --cov=adapt_agent --cov-report=xml --cov-report=term-missing --cov-fail-under=85
+      # The headline figure where a reviewer looks first, without opening logs.
+      - name: Coverage summary
+        if: always() && matrix.python-version == '3.11'
+        run: |
+          {
+            echo "### Coverage (Python ${{ matrix.python-version }})"
+            echo
+            python -m coverage report --format=markdown --skip-covered --sort=cover | head -n 60
+            echo
+            echo "Total: $(python -m coverage report --format=total)%"
+          } >> "$GITHUB_STEP_SUMMARY" || true
       - name: Upload coverage artifact
         if: matrix.python-version == '3.11'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-xml
           path: coverage.xml
+
+  # The whole suite, not just a smoke test, on the other two operating systems
+  # the "OS Independent" classifier claims: path separators, file locking and
+  # text encodings differ, and `wheel-smoke` only runs a handful of commands.
+  # One Python version is enough to find those. Tests that assert on wall-clock
+  # time are left out: hosted macOS and Windows runners are too uneven for them
+  # to mean anything, and Linux already runs them.
+  #
+  # NON-BLOCKING for now: this job has not yet been seen green on these
+  # runners. Once it has, remove `continue-on-error` so it binds -- the same
+  # path `frameworks-floor` took.
+  test-os:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Run tests
+        run: pytest -q -o addopts="" -m "not timing"
+
+  # Known vulnerabilities in what `pip install adapt-agent` pulls in. Only the
+  # runtime dependencies are audited: an advisory against a lint tool is not a
+  # reason to block a change to this library. Needs no secret -- it reads the
+  # public PyPI advisory database.
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Resolve the runtime dependencies
+        run: |
+          python -m venv .audit-env
+          .audit-env/bin/python -m pip install --upgrade pip
+          .audit-env/bin/python -m pip install .
+          .audit-env/bin/python -m pip freeze --exclude adapt-agent --exclude pip > runtime-requirements.txt
+          cat runtime-requirements.txt
+      - name: Audit them
+        run: |
+          python -m pip install --upgrade pip pip-audit
+          pip-audit --strict --requirement runtime-requirements.txt
 
   # Every other job installs only `.[dev]`, so framework tests there run against
   # stubs. This job installs the real framework -- one per environment, because

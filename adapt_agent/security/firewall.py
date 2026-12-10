@@ -412,6 +412,20 @@ class Firewall:
         self.max_events = max_events
         self.whitelist_mode = whitelist_mode
         self.normalize = normalize
+        #: Bumped on every change that can alter a verdict (a pattern, filter
+        #: or setting). A cache of verdicts keyed on it is never stale.
+        self.revision = 0
+
+    #: Settings whose change alters a verdict; assigning one bumps ``revision``.
+    _VERDICT_SETTINGS = frozenset({"max_content_length", "whitelist_mode", "normalize"})
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in self._VERDICT_SETTINGS and "revision" in self.__dict__:
+            with self._lock:
+                object.__setattr__(self, name, value)
+                object.__setattr__(self, "revision", self.revision + 1)
+            return
+        object.__setattr__(self, name, value)
 
     def add_blocked_pattern(self, pattern: str, flags: int = 0) -> None:
         """Add a regex pattern to block.
@@ -426,8 +440,10 @@ class Firewall:
         """
         self._reject_catastrophic(pattern, flags)
         compiled = _compile(pattern, flags)
-        self._blocked.append(compiled)
-        self._blocked_patterns.append(compiled.compiled)
+        with self._lock:
+            self._blocked.append(compiled)
+            self._blocked_patterns.append(compiled.compiled)
+            self.revision += 1
 
     def add_allowed_pattern(self, pattern: str, flags: int = 0) -> None:
         """Add a regex pattern to explicitly allow.
@@ -442,8 +458,10 @@ class Firewall:
         """
         self._reject_catastrophic(pattern, flags)
         compiled = _compile(pattern, flags)
-        self._allowed.append(compiled)
-        self._allowed_patterns.append(compiled.compiled)
+        with self._lock:
+            self._allowed.append(compiled)
+            self._allowed_patterns.append(compiled.compiled)
+            self.revision += 1
 
     @staticmethod
     def _reject_catastrophic(pattern: str, flags: int = 0) -> None:
@@ -461,7 +479,9 @@ class Firewall:
         Args:
             filter_func: Function that returns True if content should be blocked
         """
-        self._custom_filters.append(filter_func)
+        with self._lock:
+            self._custom_filters.append(filter_func)
+            self.revision += 1
 
     @staticmethod
     def _truncate_escaped(text: str, max_length: int) -> str:

@@ -300,6 +300,20 @@ class PolicyEnforcer:
         # iteration nor stall a check; only the counter update needs the lock
         # (``x += 1`` on a dict item is not atomic).
         self._lock = threading.Lock()
+        #: Bumped on every change that can alter a verdict (a rule added,
+        #: replaced or removed, or a setting). A cache of verdicts keyed on it is never stale.
+        self.revision = 0
+
+    #: Settings whose change alters a verdict; assigning one bumps ``revision``.
+    _VERDICT_SETTINGS = frozenset({"fail_closed", "strict_lookups"})
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in self._VERDICT_SETTINGS and "revision" in self.__dict__:
+            with self._lock:
+                object.__setattr__(self, name, value)
+                object.__setattr__(self, "revision", self.revision + 1)
+            return
+        object.__setattr__(self, name, value)
 
     def add_rule(
         self,
@@ -369,6 +383,7 @@ class PolicyEnforcer:
             # A re-registered rule is a new rule: old counts would describe the
             # condition it replaced.
             self._rule_stats[name] = {"violation": 0, "pass": 0, "error": 0, "unresolved": 0}
+            self.revision += 1
 
     def remove_rule(self, name: str) -> bool:
         """Remove a policy rule.
@@ -383,6 +398,7 @@ class PolicyEnforcer:
             if name in self._rules:
                 del self._rules[name]
                 self._rule_stats.pop(name, None)
+                self.revision += 1
                 return True
             return False
 

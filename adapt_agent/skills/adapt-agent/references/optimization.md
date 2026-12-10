@@ -351,7 +351,9 @@ before the run starts (extension, parent directory), so a typo costs nothing.
 | `--timeout S` | give up on one agent call after `S` seconds (the row is an error) |
 | `--checkpoint PATH` | JSON Lines log of every measurement; re-running the same command resumes |
 
-The run limits are flags only: the training config has no keys for them.
+The same limits can be set in a training config under `optimizer:` as
+`max_agent_calls`, `max_seconds`, `max_tokens`, `timeout` and `checkpoint_path`;
+a flag overrides the config's value.
 
 The summary prints, under `significant:`, `verified` (yes only for a held-out
 gain), `headline` (the gain to quote), `inconclusive` (a held-out gain that could
@@ -361,8 +363,9 @@ restored, the best configuration found so far is printed as *not verified, not
 applied*, `--save-config` is not written, and `--output` gets the partial result.
 
 Exit codes: `0` ran, `1` could not run (bad target, dataset or judge, nothing
-tunable) or failed mid-run, `2` usage, `7` a `--fail-if-not-*` gate not met,
-`130` interrupted.
+tunable) or failed mid-run, `2` usage, `4` every agent call failed on the
+baseline (nothing was measured), `7` a `--fail-if-not-*` gate not met, `130`
+interrupted.
 
 ## Practical notes
 

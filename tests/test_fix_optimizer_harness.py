@@ -356,3 +356,198 @@ def test_a_row_guard_stops_an_async_pass_too():
 
     with pytest.raises(RuntimeError, match="enough"):
         asyncio.run(run())
+
+
+# -- judge usage through a dispatching metric ------------------------------------
+
+
+class _AsMetricJudge:
+    """Shaped like LLMJudge: a provider on ``complete`` and an ``as_metric``."""
+
+    def __init__(self, provider):
+        self.complete = provider
+
+    def as_metric(self, name="judge"):
+        def grade(output, expected):
+            self.complete(str(output))
+            return 1.0
+
+        metric = Metric(name=name, fn=grade)
+        metric.judge = self
+        return metric
+
+
+def _judge_rows(n):
+    return GoldenDataset(
+        [
+            Example(inputs="x" * (i + 1), expected="", metadata={"check": "judge"})
+            for i in range(n)
+        ]
+    )
+
+
+@pytest.mark.parametrize("concurrency", [1, 4])
+def test_judge_usage_is_attributed_through_the_checks_dispatcher(concurrency):
+    from adapt_agent.optimization.metrics import checks
+
+    provider = _CountingProvider()
+    metric = checks(judge=_AsMetricJudge(provider))
+    assert getattr(metric, "judge", None) is None  # nothing advertised on the wrapper
+    report = EvaluationHarness(metric, concurrency=concurrency).evaluate(
+        lambda q: q, _judge_rows(8)
+    )
+    assert report.usage["judge_input_tokens"] == sum(range(1, 9))
+    assert report.usage["judge_output_tokens"] == 8
+
+
+def test_judge_usage_is_attributed_from_a_declared_judges_list():
+    provider = _CountingProvider()
+    judge = _AsMetricJudge(provider)
+
+    class Dispatcher:
+        name = "dispatch"
+        judges = [judge]
+
+        def __call__(self, output, expected, example=None):
+            provider(str(output))
+            return 1.0
+
+    report = EvaluationHarness(Dispatcher()).evaluate(lambda q: q, _judge_rows(3))
+    assert report.usage["judge_input_tokens"] == 1 + 2 + 3
+
+
+def test_a_dispatched_row_that_makes_no_judge_call_is_billed_nothing():
+    from adapt_agent.optimization.metrics import checks
+
+    provider = _CountingProvider()
+    metric = checks(judge=_AsMetricJudge(provider))
+    data = GoldenDataset(
+        [
+            Example(inputs="aaaa", expected="", metadata={"check": "judge"}),
+            Example(inputs="b", expected="b"),  # falls back to exact_match
+        ]
+    )
+    report = EvaluationHarness(metric).evaluate(lambda q: q, data)
+    assert report.results[0].usage == {"judge_input_tokens": 4.0, "judge_output_tokens": 1.0}
+    assert not report.results[1].usage
+    assert report.usage["judge_input_tokens"] == 4
+
+
+# -- metrics that are not applicable to a row ------------------------------------
+
+
+class MetricNotApplicable(Exception):
+    """Stands in for the metrics module's class; the harness matches by name."""
+
+
+def _reference_metric(name="ref"):
+    def score(output, expected):
+        if expected is None:
+            raise MetricNotApplicable("row has no expected value")
+        return 1.0 if output == expected else 0.0
+
+    return Metric(name=name, fn=score)
+
+
+def _mixed_rows():
+    return GoldenDataset(
+        [
+            Example(inputs="a", expected="a"),
+            Example(inputs="b", expected="x"),
+            Example(inputs="c", expected=None),
+            Example(inputs="d", expected=None),
+        ]
+    )
+
+
+def test_a_not_applicable_row_leaves_the_metrics_denominator():
+    report = EvaluationHarness(_reference_metric()).evaluate(lambda q: q, _mixed_rows())
+    assert report.score == pytest.approx(0.5)  # 1 of the 2 rows it applied to
+    assert report.metric_samples == {"ref": 2}
+    assert report.n_not_applicable == {"ref": 2}
+    assert report.to_dict()["n_not_applicable"] == {"ref": 2}
+    assert report.n_metric_errors == 0 and report.n_errors == 0
+    assert report.is_complete
+    assert [r.not_applicable for r in report.results] == [(), (), ("ref",), ("ref",)]
+    assert all(not r.metric_errors for r in report.results)
+    # Not a failure to hand a proposer, and not "below" anything.
+    assert [r.index for r in report.failures()] == [1]
+    assert [r.index for r in report.below("ref", 0.5)] == [1]
+
+
+def test_not_applicable_is_per_metric_and_the_same_under_concurrency():
+    always = Metric(name="always", fn=lambda output, expected: 1.0)
+    harness = EvaluationHarness([always, _reference_metric()], concurrency=3)
+    report = harness.evaluate(lambda q: q, _mixed_rows())
+    assert report.aggregate == {"always": 1.0, "ref": pytest.approx(0.5)}
+    assert report.metric_samples == {"always": 4, "ref": 2}
+    assert report.n_not_applicable == {"ref": 2}
+
+
+def test_not_applicable_rows_pair_with_nothing():
+    from adapt_agent.optimization.significance import row_scores
+
+    report = EvaluationHarness(_reference_metric()).evaluate(lambda q: q, _mixed_rows())
+    assert row_scores(report) == [1.0, 0.0, None, None]
+
+
+def test_a_primary_metric_that_applies_to_no_row_is_an_error():
+    data = GoldenDataset([Example(inputs=str(i), expected=None) for i in range(3)])
+    with pytest.raises(FatalEvaluationError, match="not applicable to any of the 3"):
+        EvaluationHarness(_reference_metric()).evaluate(lambda q: q, data)
+
+
+def test_a_secondary_metric_that_applies_to_no_row_warns():
+    always = Metric(name="always", fn=lambda output, expected: 1.0)
+    data = GoldenDataset([Example(inputs=str(i), expected=None) for i in range(3)])
+    with pytest.warns(UserWarning, match="'ref' was not applicable to any"):
+        report = EvaluationHarness([always, _reference_metric()]).evaluate(lambda q: q, data)
+    assert report.score == 1.0
+    assert report.n_not_applicable == {"ref": 3}
+    assert "ref" not in report.metric_samples
+
+
+def test_a_conversation_is_not_applicable_only_when_no_turn_applies():
+    data = GoldenDataset(
+        [
+            Example(
+                inputs="",
+                metadata={
+                    "turns": [
+                        {"input": "a", "expected": "a"},
+                        {"input": "b"},  # no reference on this turn
+                    ]
+                },
+            ),
+            Example(inputs="", metadata={"turns": [{"input": "c"}, {"input": "d"}]}),
+        ]
+    )
+    harness = EvaluationHarness(_reference_metric(), conversation_input="text")
+    report = harness.evaluate(lambda q: q, data)
+    assert report.results[0].not_applicable == ()
+    assert report.results[0].scores["ref"] == 1.0  # the mean over the one turn that applied
+    assert report.results[1].not_applicable == ("ref",)
+    assert report.n_not_applicable == {"ref": 1}
+
+
+def test_an_optimizer_ignores_rows_the_primary_does_not_apply_to():
+    box = {"suffix": ""}
+    target = OptimizableAgent.from_callable(
+        lambda q: q + box["suffix"],
+        parameters=[
+            Parameter(
+                name="suffix",
+                kind=ParameterKind.HYPERPARAM,
+                getter=lambda: box["suffix"],
+                setter=lambda v: box.__setitem__("suffix", v),
+                candidates=["", "!"],
+            )
+        ],
+    )
+    examples = [Example(inputs=f"q{i}", expected=f"q{i}!") for i in range(40)]
+    examples += [Example(inputs=f"n{i}", expected=None) for i in range(10)]
+    harness = EvaluationHarness(_reference_metric())
+    result = GridSearchOptimizer(harness).optimize(target, GoldenDataset(examples))
+    assert result.best_config == {"suffix": "!"}
+    assert result.baseline_score == 0.0 and result.best_score == 1.0
+    assert result.improved

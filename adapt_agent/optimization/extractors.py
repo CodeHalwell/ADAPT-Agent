@@ -159,7 +159,24 @@ def _unwrap_model_response(value: Any) -> Any:
         for part in value.parts
         if getattr(part, "part_kind", None) == "text" and isinstance(part.content, str)
     ]
-    return "".join(texts)
+    if texts:
+        return "".join(texts)
+    # A structured run answers through its output tool (``final_result`` by
+    # default): the arguments of that call *are* the answer.
+    for part in value.parts:
+        if getattr(part, "part_kind", None) != "tool-call":
+            continue
+        if not str(getattr(part, "tool_name", "")).startswith("final_result"):
+            continue
+        args = getattr(part, "args", None)
+        if isinstance(args, str) and args.strip():
+            return args
+        if isinstance(args, Mapping):
+            try:
+                return json.dumps(dict(args), default=str)
+            except (TypeError, ValueError):
+                return None
+    return ""
 
 
 def _is_claude_result_message(value: Any) -> bool:

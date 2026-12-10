@@ -134,6 +134,15 @@ class Trial:
     #: baseline 80"``). A trial that breaks one is never accepted, whatever it
     #: scored.
     constraint_violations: list[str] = field(default_factory=list)
+    #: The trial's mean over the rows it was actually *compared* on, when that
+    #: differs from :attr:`score`: a few-shot block is never judged on the rows
+    #: its demonstrations were copied from, so those rows are left out here.
+    #: ``None`` when no rows were excluded. :attr:`score` stays the mean over
+    #: every row, so it remains comparable across trials; this is the figure
+    #: the accept/reject decision (:attr:`delta`) and population ranking used.
+    compared_score: float | None = None
+    #: How many rows were left out of the comparison (see :attr:`compared_score`).
+    n_excluded_rows: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """A JSON-friendly record (live objects in ``config`` become their ``repr``)."""
@@ -2713,14 +2722,24 @@ class Optimizer:
             return self._record_unwritable(target, state, config, exc), float("-inf")
         repeats = self._repeats()
         comparison = self._compare(incumbent, challenger, exclude=exclude, repeats=repeats)
-        accepted = self._record(
-            state, config, reports[-1], comparison=comparison, rows=challenger, reports=reports
-        )
         rank = _mean_score(reports)
+        compared: float | None = None
         if challenger is not None:
             kept = [v for i, v in enumerate(challenger) if v is not None and i not in exclude]
             if kept:
                 rank = sum(kept) / len(kept)
+                if exclude:
+                    compared = rank
+        accepted = self._record(
+            state,
+            config,
+            reports[-1],
+            comparison=comparison,
+            rows=challenger,
+            reports=reports,
+            compared_score=compared,
+            n_excluded_rows=len(exclude) if compared is not None else 0,
+        )
         return accepted, rank
 
     def _measure_trial(
@@ -3072,6 +3091,8 @@ class Optimizer:
         comparison: PairedComparison | None = None,
         rows: list[float | None] | None = None,
         reports: Sequence[EvaluationReport] | None = None,
+        compared_score: float | None = None,
+        n_excluded_rows: int = 0,
     ) -> bool:
         """Record a trial and update the best-so-far. Returns True if accepted.
 
@@ -3120,6 +3141,8 @@ class Optimizer:
             n_rows=comparison.n_rows if comparison is not None else 0,
             repeats=len(measured),
             constraint_violations=violations,
+            compared_score=compared_score,
+            n_excluded_rows=n_excluded_rows,
         )
         if violations:
             logger.info(

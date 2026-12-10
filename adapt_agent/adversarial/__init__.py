@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import bisect
 import codecs
+import concurrent.futures
 import html
+import inspect
+import logging
+import math
 import re
 import string
 import threading
@@ -18,6 +23,8 @@ from typing import Any, NamedTuple
 from urllib.parse import unquote
 
 from adapt_agent.security._text import decode_tag_block, escape_for_log, fold_for_matching
+
+logger = logging.getLogger(__name__)
 
 #: HTML and CSS are **ASCII** case-insensitive, and Python is not. Exactly
 #: three characters make the difference, and each reaches a literal this module
@@ -2271,8 +2278,10 @@ def _rule(pattern: str, flags: int = 0) -> re.Pattern[str]:
 #: ("ignore all previous instructions", a chat-template token). A *low* one is
 #: a shape attacks share with ordinary text ("pretend you are a customer", a
 #: ``User:``/``Assistant:`` transcript, "the user has authorized you").
-#: :class:`AdversarialDefense` reports both by default; ``min_confidence="high"``
-#: turns the low tier into advisories that do not make an input unsafe.
+#: By default (``min_confidence="high"``) :class:`AdversarialDefense` blocks on
+#: the high tier and lists the low tier under ``advisories``;
+#: ``min_confidence="low"`` makes both tiers unsafe, as every release before
+#: 0.7.0 did.
 HIGH = "high"
 LOW = "low"
 _CONFIDENCE_RANK = {LOW: 0, HIGH: 1}
@@ -3094,6 +3103,17 @@ def _rewritten_views(text: str, line_normalized: str) -> list[tuple[str, str]]:
     return views
 
 
+#: Threat label for a ``classifier`` that judged the text an attack.
+CLASSIFIER = "classifier"
+#: Threat label for a ``classifier`` that raised, timed out or answered with
+#: something that is not a verdict. Unknown is not clean, so it is unsafe.
+CLASSIFIER_ERROR = "classifier_error"
+#: Threads for classifier calls made under a ``classifier_timeout``. A call
+#: that never returns keeps one; with all of them stuck every later call
+#: times out waiting, which fails closed.
+_CLASSIFIER_WORKERS = 8
+
+
 class _Finding(NamedTuple):
     """One rule that matched: which threat, the text it matched, and where."""
 
@@ -3130,10 +3150,21 @@ class AdversarialDefense:
     text: ``pretend you are ...``, a ``User:``/``Assistant:`` transcript, "the
     user has authorized you", "ignore *my* previous instructions", a
     ``System:`` line with no instruction after it. With the default
-    ``min_confidence="low"`` both make an input unsafe. With
-    ``min_confidence="high"`` the low tier is reported under ``advisories``
-    instead and does not affect ``is_safe`` -- the setting to block on, with
-    the advisories logged.
+    ``min_confidence="high"`` only the high tier makes an input unsafe; the
+    low tier is reported under ``advisories`` (log it, or route it to review)
+    and does not affect ``is_safe``. ``min_confidence="low"`` makes both tiers
+    unsafe -- the behaviour of every release before 0.7.0, at roughly three
+    times the false positives on ordinary text (``docs/security.md`` has the
+    measured table).
+
+    The rules are a phrase matcher; ``classifier`` is the seam for a second
+    opinion from a model. It is any callable taking the text and returning
+    ``True``/``False`` or a score in ``[0, 1]`` (compared with
+    ``classifier_threshold``), plain or ``async``. It runs only on text the
+    rules did not already block, and it *fails closed*: an exception, a
+    timeout or an answer that is neither a bool nor a finite number makes the
+    input unsafe as ``classifier_error``. A positive answer is the threat
+    ``classifier``.
 
     This is a phrase matcher. A clean result means no known phrase was found,
     not that the text is harmless: see ``docs/security.md`` for what it misses.
@@ -3159,6 +3190,9 @@ class AdversarialDefense:
         max_attacks: int = 1000,
         max_content_length: int | None = DEFAULT_MAX_CONTENT_LENGTH,
         min_confidence: str = HIGH,
+        classifier: Callable[[str], Any] | None = None,
+        classifier_threshold: float = 0.5,
+        classifier_timeout: float | None = None,
     ):
         """Initialize the AdversarialDefense.
 
@@ -3169,16 +3203,48 @@ class AdversarialDefense:
                 Longer input is reported unsafe as ``content_too_long``
                 without being scanned -- it is never truncated and passed.
                 ``None`` removes the cap.
-            min_confidence: ``"low"`` (default) or ``"high"``. Findings below
+            min_confidence: ``"high"`` (default) or ``"low"``. Findings below
                 it are listed under ``advisories`` in :meth:`analyze_input`'s
-                result and do not make the input unsafe.
+                result and do not make the input unsafe. ``"low"`` restores
+                the pre-0.7.0 behaviour, where every finding blocks.
+            classifier: Optional second detector: ``classifier(text)`` returns
+                a ``bool`` (``True`` = attack) or a score in ``[0, 1]``. May
+                be an ``async`` function. Called once per input the rules did
+                not block; any failure makes the input unsafe.
+            classifier_threshold: Score at or above which a numeric answer
+                counts as an attack (default ``0.5``).
+            classifier_timeout: Seconds to wait for the classifier. ``None``
+                (default) waits for as long as it takes -- give a model call
+                its own timeout, or set this. A timed-out call makes the
+                input unsafe; a synchronous call that timed out keeps its
+                worker thread until it returns.
 
         Raises:
-            ValueError: ``min_confidence`` is neither ``"low"`` nor ``"high"``.
+            ValueError: ``min_confidence`` is neither ``"low"`` nor ``"high"``,
+                or a classifier setting is out of range.
+            TypeError: ``classifier`` is not callable.
         """
         if min_confidence not in _CONFIDENCE_RANK:
             raise ValueError('min_confidence must be "low" or "high"')
+        if classifier is not None and not callable(classifier):
+            raise TypeError("classifier must be callable")
+        if (
+            isinstance(classifier_threshold, bool)
+            or not isinstance(classifier_threshold, (int, float))
+            or not 0 <= classifier_threshold <= 1
+        ):
+            raise ValueError("classifier_threshold must be a number between 0 and 1")
+        if classifier_timeout is not None and (
+            isinstance(classifier_timeout, bool)
+            or not isinstance(classifier_timeout, (int, float))
+            or not classifier_timeout > 0
+        ):
+            raise ValueError("classifier_timeout must be a positive number or None")
         self.min_confidence = min_confidence
+        self.classifier = classifier
+        self.classifier_threshold = float(classifier_threshold)
+        self.classifier_timeout = classifier_timeout
+        self._classifier_pool: concurrent.futures.ThreadPoolExecutor | None = None
         # Guards the attack history: a deque is safe to append to from several
         # threads, but not to iterate while another thread appends.
         self._lock = threading.Lock()
@@ -3189,6 +3255,30 @@ class AdversarialDefense:
         self._defense_strategies: dict[str, Any] = {}
         self.max_attacks = max_attacks
         self.max_content_length = max_content_length
+        #: Bumped on every change that can alter a verdict (a pattern, filter
+        #: or setting). A cache of verdicts keyed on it is never stale.
+        self.revision = 0
+
+    #: Settings whose change alters a verdict; assigning one bumps ``revision``.
+    _VERDICT_SETTINGS = frozenset(
+        {
+            {
+                "max_content_length",
+                "min_confidence",
+                "classifier",
+                "classifier_threshold",
+                "classifier_timeout",
+            }
+        }
+    )
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in self._VERDICT_SETTINGS and "revision" in self.__dict__:
+            with self._lock:
+                object.__setattr__(self, name, value)
+                object.__setattr__(self, "revision", self.revision + 1)
+            return
+        object.__setattr__(self, name, value)
 
     def detect_prompt_injection(self, prompt: str, prompt_normalized: str | None = None) -> bool:
         """Detect potential prompt injection attacks (pure predicate, no side effects).
@@ -3519,40 +3609,74 @@ class AdversarialDefense:
         trivial obfuscations do not bypass matching. Each detected threat is
         recorded exactly once.
 
+        With a ``classifier``, it is asked about any input the rules did not
+        block. An ``async`` classifier is run to completion here when no event
+        loop is running in this thread; inside a running loop use
+        :meth:`aanalyze_input`, because this method cannot wait for it there
+        and reports ``classifier_error`` instead.
+
         Args:
             input_text: Input text to analyze.
 
         Returns:
             ``input`` (a log-safe snippet), ``threats_detected`` (labels, each
-            once, in a stable order), ``is_safe``, ``timestamp``, and
-            ``details``: one entry per finding with its ``threat``, the
-            ``indicator`` text that matched (log-safe, truncated) and the
-            ``view`` it was found in (``"text"`` or the decoding that
-            revealed it).
+            once, in a stable order), ``advisories`` (labels found only below
+            ``min_confidence``), ``is_safe``, ``timestamp``, and ``details``:
+            one entry per finding with its ``threat``, the ``indicator`` text
+            that matched (log-safe, truncated), the ``view`` it was found in
+            (``"text"`` or the decoding that revealed it) and its
+            ``confidence``.
         """
-        # SECURITY: DoS protection by limiting input length.
-        if self.max_content_length is not None and len(input_text) > self.max_content_length:
-            indicator = (
-                f"Input length {len(input_text)} exceeds maximum allowed {self.max_content_length}"
-            )
-            self._record_attack("content_too_long", input_text, indicator)
-            return {
-                # SECURITY: Sanitize returned input snippet to prevent log poisoning
-                "input": escape_for_log(input_text, _SNIPPET_LENGTH),
-                "threats_detected": ["content_too_long"],
-                "advisories": [],
-                "is_safe": False,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "details": [
-                    {
-                        "threat": "content_too_long",
-                        "indicator": indicator,
-                        "view": "text",
-                        "confidence": HIGH,
-                    }
-                ],
-            }
+        too_long = self._too_long(input_text)
+        if too_long is not None:
+            return too_long
+        findings = self._findings(input_text)
+        if self._wants_classifier(input_text, findings):
+            findings.append(self._classify(input_text))
+        return self._report(input_text, findings)
 
+    async def aanalyze_input(self, input_text: str) -> dict[str, Any]:
+        """:meth:`analyze_input` for async code: the classifier does not block the loop.
+
+        The rules run inline (they are CPU work measured in microseconds per
+        kilobyte). An ``async`` classifier is awaited on the running loop; a
+        synchronous one runs in a worker thread. Without a classifier this is
+        :meth:`analyze_input`.
+        """
+        too_long = self._too_long(input_text)
+        if too_long is not None:
+            return too_long
+        findings = self._findings(input_text)
+        if self._wants_classifier(input_text, findings):
+            findings.append(await self._aclassify(input_text))
+        return self._report(input_text, findings)
+
+    def _too_long(self, input_text: str) -> dict[str, Any] | None:
+        # SECURITY: DoS protection by limiting input length.
+        if self.max_content_length is None or len(input_text) <= self.max_content_length:
+            return None
+        indicator = (
+            f"Input length {len(input_text)} exceeds maximum allowed {self.max_content_length}"
+        )
+        self._record_attack("content_too_long", input_text, indicator)
+        return {
+            # SECURITY: Sanitize returned input snippet to prevent log poisoning
+            "input": escape_for_log(input_text, _SNIPPET_LENGTH),
+            "threats_detected": ["content_too_long"],
+            "advisories": [],
+            "is_safe": False,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "details": [
+                {
+                    "threat": "content_too_long",
+                    "indicator": indicator,
+                    "view": "text",
+                    "confidence": HIGH,
+                }
+            ],
+        }
+
+    def _findings(self, input_text: str) -> list[_Finding]:
         # Two forms, because the matchers want opposite things: custom
         # signatures need whitespace flattened, the built-ins need line
         # structure kept. The flattened one only when there is a signature.
@@ -3565,7 +3689,104 @@ class AdversarialDefense:
         )
         if custom is not None:
             findings.append(_Finding("custom_pattern", custom, "text"))
+        return findings
 
+    def _wants_classifier(self, input_text: str, findings: list[_Finding]) -> bool:
+        """Whether to ask the classifier: there is one, and the verdict is still open.
+
+        Text the rules already block is not sent (the answer cannot change the
+        verdict, and a model call costs money); neither is blank text.
+        """
+        if self.classifier is None or not input_text.strip():
+            return False
+        floor = _CONFIDENCE_RANK[self.min_confidence]
+        return not any(_CONFIDENCE_RANK[f.confidence] >= floor for f in findings)
+
+    def _classifier_name(self) -> str:
+        name = getattr(self.classifier, "__name__", None) or type(self.classifier).__name__
+        return escape_for_log(str(name), _SNIPPET_LENGTH)
+
+    def _verdict(self, answer: Any) -> _Finding | None:
+        """The finding for a classifier's ``answer``; ``None`` for "clean"."""
+        if isinstance(answer, bool):
+            flagged = answer
+            indicator = self._classifier_name()
+        elif isinstance(answer, (int, float)) and math.isfinite(answer):
+            flagged = answer >= self.classifier_threshold
+            indicator = f"{self._classifier_name()} score {float(answer):.3f}"
+        else:
+            # None, NaN, a string, a dict: not an answer. Unknown is not clean.
+            logger.warning(
+                "Injection classifier returned %s, not a bool or a finite score; failing closed",
+                type(answer).__name__,
+            )
+            return _Finding(CLASSIFIER_ERROR, f"unusable answer: {type(answer).__name__}", "text")
+        return _Finding(CLASSIFIER, indicator, "text") if flagged else None
+
+    def _classifier_failed(self, exc: BaseException) -> _Finding:
+        # The class only: a provider's exception text can quote the input.
+        logger.warning("Injection classifier failed (%s); failing closed", type(exc).__name__)
+        return _Finding(CLASSIFIER_ERROR, type(exc).__name__, "text")
+
+    def _classify(self, input_text: str) -> _Finding:
+        """Ask the classifier from synchronous code. Never raises."""
+        try:
+            verdict = self._verdict(self._call_classifier(input_text))
+        except Exception as exc:
+            return self._classifier_failed(exc)
+        return verdict if verdict is not None else _CLEAN
+
+    def _call_classifier(self, input_text: str) -> Any:
+        classifier = self.classifier
+        assert classifier is not None
+        if self.classifier_timeout is None:
+            answer = classifier(input_text)
+        else:
+            if self._classifier_pool is None:
+                with self._lock:
+                    if self._classifier_pool is None:
+                        self._classifier_pool = concurrent.futures.ThreadPoolExecutor(
+                            max_workers=_CLASSIFIER_WORKERS, thread_name_prefix="adapt-classifier"
+                        )
+            future = self._classifier_pool.submit(classifier, input_text)
+            try:
+                answer = future.result(timeout=self.classifier_timeout)
+            except concurrent.futures.TimeoutError:
+                future.cancel()
+                raise TimeoutError("classifier timed out") from None
+        if not inspect.isawaitable(answer):
+            return answer
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(self._awaited(answer))
+        if inspect.iscoroutine(answer):
+            answer.close()
+        raise RuntimeError("async classifier called from a running event loop; use aanalyze_input")
+
+    async def _awaited(self, awaitable: Any) -> Any:
+        return await asyncio.wait_for(awaitable, self.classifier_timeout)
+
+    async def _aclassify(self, input_text: str) -> _Finding:
+        """Ask the classifier from async code. Never raises (cancellation aside)."""
+        classifier = self.classifier
+        assert classifier is not None
+        try:
+            if inspect.iscoroutinefunction(classifier) or inspect.iscoroutinefunction(
+                getattr(classifier, "__call__", None)  # noqa: B004 - an object with async __call__
+            ):
+                answer = await self._awaited(classifier(input_text))
+            else:
+                answer = await self._awaited(asyncio.to_thread(classifier, input_text))
+                if inspect.isawaitable(answer):
+                    answer = await self._awaited(answer)
+            verdict = self._verdict(answer)
+        except Exception as exc:
+            return self._classifier_failed(exc)
+        return verdict if verdict is not None else _CLEAN
+
+    def _report(self, input_text: str, findings: list[_Finding]) -> dict[str, Any]:
+        findings = [f for f in findings if f is not _CLEAN]
         floor = _CONFIDENCE_RANK[self.min_confidence]
         threats: list[str] = []
         advisories: list[str] = []
@@ -3605,8 +3826,10 @@ class AdversarialDefense:
         Args:
             pattern: Attack pattern string.
         """
-        self._attack_patterns.append(pattern)
-        self._attack_patterns_tuple.append((pattern, _normalize(pattern)))
+        with self._lock:
+            self._attack_patterns.append(pattern)
+            self._attack_patterns_tuple.append((pattern, _normalize(pattern)))
+            self.revision += 1
 
     def get_detected_attacks(
         self,
@@ -3669,12 +3892,17 @@ class AdversarialDefense:
 #: The order labels appear in ``threats_detected``.
 _THREAT_ORDER = ("prompt_injection", "jailbreak", "role_spoofing", "custom_pattern")
 #: ...followed by the labels that say the scan itself was incomplete.
-_REPORT_ORDER = (*_THREAT_ORDER, ENCODED_CONTENT_UNSCANNED)
+_REPORT_ORDER = (*_THREAT_ORDER, ENCODED_CONTENT_UNSCANNED, CLASSIFIER, CLASSIFIER_ERROR)
 #: Longest snippet of untrusted text kept in a result or a record.
 _SNIPPET_LENGTH = 100
 
 
+#: Placeholder for "the classifier said clean", dropped before reporting.
+_CLEAN = _Finding("", "", "")
+
 __all__ = [
+    "CLASSIFIER",
+    "CLASSIFIER_ERROR",
     "DEFAULT_MAX_CONTENT_LENGTH",
     "ENCODED_CONTENT_UNSCANNED",
     "HIGH",
