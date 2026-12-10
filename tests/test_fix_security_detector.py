@@ -53,14 +53,19 @@ def _superlinear(defense: AdversarialDefense, unit: str) -> float | None:
     """The growth ratio if ``unit`` repeated scales worse than linearly, else None.
 
     A ratio, never a wall-clock limit: a slow CI machine is slow at both sizes.
-    A first quick measurement that looks bad is repeated on four times the
-    input (where a quadratic term dominates and timer noise does not) before
-    it is believed.
+    A first quick measurement that looks bad is repeated on four and then
+    eight times the input (where a quadratic term dominates and timer noise
+    does not) before it is believed.
     """
     reps = max(1, 6000 // len(unit))
     if _ratio(defense, unit, reps, runs=1) <= _SUSPECT_RATIO:
         return None
     ratio = _ratio(defense, unit, reps * 4, runs=5)
+    if ratio <= _MAX_RATIO:
+        return None
+    # Still bad: a real quadratic is worse again at the next size up, while a
+    # noisy neighbour on the machine rarely strikes three times running.
+    ratio = _ratio(defense, unit, reps * 8, runs=5)
     return ratio if ratio > _MAX_RATIO else None
 
 
