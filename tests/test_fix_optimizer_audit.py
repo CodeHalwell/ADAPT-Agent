@@ -692,3 +692,60 @@ def test_integer_and_float_zero_are_not_reported_as_drift(tmp_path):
     assert config.check_baseline(build({"a.prompt": "p0", "a.temperature": 0.7})) == [
         "a.temperature"
     ]
+
+
+# -- 9. the cost budget counts what the judge spends ------------------------------
+
+
+class _PricedProvider:
+    """A judge provider that reports per-thread usage with a cost."""
+
+    def __init__(self, cost_per_call):
+        self._local = threading.local()
+        self.cost_per_call = cost_per_call
+        self.calls = 0
+
+    def _reset_thread_usage(self):
+        self._local.usage = None
+
+    def _thread_usage(self):
+        return getattr(self._local, "usage", None)
+
+    def __call__(self, text):
+        self.calls += 1
+        self._local.usage = {"input_tokens": 10, "output_tokens": 1, "cost_usd": self.cost_per_call}
+        return "1"
+
+
+def _judged_harness(provider):
+    from adapt_agent.optimization.metrics import Metric
+
+    class Judge:
+        complete = provider
+
+    def grade(output, expected):
+        provider(str(output))
+        return 1.0 if output == expected else 0.0
+
+    metric = Metric(name="judge", fn=grade)
+    metric.judge = Judge()
+    return EvaluationHarness(metric)
+
+
+def test_judge_cost_is_reported_and_counts_towards_max_cost():
+    provider = _PricedProvider(cost_per_call=0.01)
+    report = _judged_harness(provider).evaluate(lambda q: "yes", rows(5))
+    assert report.usage["judge_cost_usd"] == pytest.approx(0.05)
+
+    # The agent reports no cost at all; only the judge spends. Ten rows cost
+    # 0.10 a pass, so a 0.35 budget allows the baseline, its re-run and at most
+    # one candidate -- not the whole grid.
+    provider = _PricedProvider(cost_per_call=0.01)
+    _state, calls, agent = prompt_agent(("p0", "p1", "p2", "p3", "p4", "good"))
+    result = GridSearchOptimizer(_judged_harness(provider), max_evals=10, max_cost=0.35).optimize(
+        agent, rows(10)
+    )
+    assert result.budget_exhausted.startswith("max_cost=0.35")
+    assert result.usage["judge_cost_usd"] <= 0.35 + 1e-9
+    assert provider.calls <= 35 and calls["n"] <= 35
+    assert len(result.history) < 6

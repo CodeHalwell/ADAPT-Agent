@@ -18,8 +18,8 @@ the implementation or the oracle is wrong; both are short enough to decide.
 from __future__ import annotations
 
 import ast
-import operator
 import asyncio
+import operator
 import re
 from typing import Any
 

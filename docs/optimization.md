@@ -698,8 +698,11 @@ per parameter per round, not per row; their tokens are not in `usage` either.
 Bound them with `max_evals` and `rounds`. Retries count as calls, so a row
 that retries three times spends three.
 
-`max_tokens` and `max_cost` can only count what the agent's result or the
-judge's provider reports; an agent that reports no usage is not limited by
+`max_tokens` and `max_cost` count the judge's spend as well as the agent's
+(`judge_cost_usd`, `judge_input_tokens` and `judge_output_tokens` in `usage`). A `constraints` entry on
+`cost` or `tokens`, by contrast, looks at the agent's alone: the judge costs
+the same whichever candidate it is grading. Both can only count what the
+agent's result or the judge's provider reports; an agent that reports no usage is not limited by
 them. A budget that runs out before the baseline is measured raises
 `BudgetExhaustedError` — immediately when `max_agent_calls` is smaller than
 one pass over the training rows, otherwise at the row where it ran out. That
