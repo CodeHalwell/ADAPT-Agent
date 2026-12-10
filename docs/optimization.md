@@ -659,6 +659,14 @@ be put back — a setter raised during the restore — the partial result says s
 `baseline_config` before using it. `agent_calls` counts the calls that were in
 flight when the run stopped.
 
+Every result, partial or finished, also says what the baseline pass ran into:
+`baseline_rows`, `baseline_errors` (rows where the agent raised),
+`baseline_transient_errors` (rows dropped as provider failures) and
+`baseline_first_error`. `result.baseline_failed` is true when every baseline
+row errored — the agent is broken or its credentials are, nothing was
+measured, and "no improvement found" would be the wrong thing to read into
+the run.
+
 An optimizer instance runs one optimisation at a time. Its budget, cache and
 trial log live on the instance, so a second `optimize()` on the same instance
 while one is running raises `RuntimeError`; use one optimizer per thread.

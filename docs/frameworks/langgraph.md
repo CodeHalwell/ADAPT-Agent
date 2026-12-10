@@ -290,8 +290,12 @@ thread's **checkpointed** state plus the `Command`'s `update` -- not against the
 not applied to a `Command`.
 
 **Streaming.** `guarded.stream(...)` / `guarded.astream(...)` take the same
-arguments as the graph's. The input is screened before the graph starts; every
-item is screened with the output controls **before it is yielded**. In
+arguments as the graph's. The input is screened before the graph starts (for
+`astream`, on the first iteration, in a worker thread; nothing runs if the
+stream is never iterated); every item is screened with the output controls
+**before it is yielded**. A `values` event restates the whole state, the
+caller's own input included: only what the graph added is judged as output --
+a message it passed through unchanged is not, one it rewrote is. In
 `stream_mode="messages"` the token chunks of one message are held until the
 message is complete and released together, so a pattern split across tokens is
 still caught -- at the cost of token-by-token delivery. Other modes are screened

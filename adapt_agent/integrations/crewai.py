@@ -431,7 +431,7 @@ class CrewAIGovernance:
                 "of these hooks is open."
             )
         try:
-            stack.close()
+            orphan.close()
         except (ValueError, RuntimeError, LookupError):
             # CrewAI's scope is itself bound to the context that opened it and
             # cannot be reset from here; it ends with that context.

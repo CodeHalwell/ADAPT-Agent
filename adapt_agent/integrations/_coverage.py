@@ -109,8 +109,7 @@ COVERAGE: Final[dict[str, tuple[str, dict[str, Cell]]]] = {
             ),
             "tool_call": (
                 "partial",
-                "function and MCP tools fully; `ComputerTool` and `LocalShellTool` by "
-                "name only",
+                "function and MCP tools fully; `ComputerTool` and `LocalShellTool` by " "name only",
             ),
             "tool_result": (
                 "partial",
@@ -183,8 +182,7 @@ COVERAGE: Final[dict[str, tuple[str, dict[str, Cell]]]] = {
             ),
             "other_agents": (
                 "partial",
-                "every agent in the `App`; an `AgentTool` with `include_plugins=False` "
-                "is not",
+                "every agent in the `App`; an `AgentTool` with `include_plugins=False` " "is not",
             ),
         },
     ),

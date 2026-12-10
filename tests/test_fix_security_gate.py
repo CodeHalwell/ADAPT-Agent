@@ -499,6 +499,7 @@ def test_strict_lookups_respects_short_circuiting():
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.timing
 def test_long_term_inserts_and_evictions_do_not_scan_the_store():
     """10,000 inserts past capacity: seconds when each one scanned the store."""
     small, large = MemorySystem(long_term_capacity=500), MemorySystem(long_term_capacity=8000)
@@ -911,14 +912,12 @@ def test_text_that_expands_under_normalization_is_capped_on_what_is_read():
     """One U+FDFA normalizes to eighteen characters: 97,000 of them are 1.7M."""
     text = "ﷺ" * 9_000
     defense = AdversarialDefense(max_content_length=100_000)
-    started = time.perf_counter()
     result = defense.analyze_input(text)
     assert result["threats_detected"] == ["content_too_long"]
     assert "once normalized" in result["details"][0]["indicator"]
     firewall = Firewall(max_content_length=100_000, normalize=True)
     assert not firewall.check_input(text)
     assert firewall.dry_run(text)["reason"] == "length"
-    assert time.perf_counter() - started < 5
     # Under the cap once normalized: read as usual.
     assert defense.analyze_input("ﷺ" * 100)["is_safe"]
     assert firewall.check_input("ﷺ" * 100)

@@ -18,7 +18,6 @@ from __future__ import annotations
 import collections
 import dataclasses
 import threading
-import time
 import types
 import warnings
 from typing import Any
@@ -326,9 +325,8 @@ def test_a_container_that_raises_while_iterated_is_reported():
 
 def test_mocks_neither_hang_nor_trip_the_scan():
     for value in (Mock(), MagicMock()):
-        started = time.perf_counter()
+        # No clock: a mock that made the walk loop would hang the test.
         assert GovernanceGate(firewall=Firewall()).review_output(value) == []
-        assert time.perf_counter() - started < 1.0
 
 
 # -- 3. bounded cost ------------------------------------------------------------

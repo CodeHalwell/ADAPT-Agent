@@ -306,6 +306,16 @@ def test_the_benchmark_table_matches_the_pinned_figures():
     assert detector_benchmark.main([]) == 0
 
 
+def test_the_table_in_the_docs_is_the_one_the_benchmark_prints():
+    """docs/security.md quotes measured figures; they must be the measured ones."""
+    from pathlib import Path
+
+    page = (Path(__file__).resolve().parent.parent / "docs" / "security.md").read_text("utf-8")
+    start, end = "<!-- detector-benchmark:start -->", "<!-- detector-benchmark:end -->"
+    quoted = page[page.index(start) + len(start) : page.index(end)].strip()
+    assert quoted == detector_benchmark.render(detector_benchmark.measure()).strip()
+
+
 @pytest.mark.parametrize("text", MUST_PASS)
 def test_text_that_used_to_be_a_false_positive_passes(text):
     assert AdversarialDefense().analyze_input(text)["is_safe"]

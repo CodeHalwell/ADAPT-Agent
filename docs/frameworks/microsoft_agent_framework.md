@@ -363,7 +363,10 @@ Not covered, by design or by limitation:
 - **Provider-hosted tools** run outside MAF's function loop (§3.6).
 - **Binary content** (`data` / `uri` media, screenshots) is not inspected; the
   text of every other content kind is, including hosted-tool and
-  code-interpreter results on their way back to the model.
+  code-interpreter results on their way back to the model. Text-bearing
+  metadata is screened as well: a message's `author_name`, and a content's
+  `name`, `annotations`, tool and server names, error code, consent link,
+  safety checks, user-input request and any `uri` that is not a `data:` URI.
 - **Unbuffered streams** can deliver the text before a match (§3.5).
 - **An ask needs an `AgentSession`**; without one it is refused (§3.4).
 - **Function middleware placed after the bundle** can change arguments after

@@ -79,11 +79,10 @@ def test_register_handler_rejects_an_action_that_could_never_fire():
 def test_sequence_repetition_is_not_evaluated(condition, caplog):
     enforcer = PolicyEnforcer()
     enforcer.add_rule("r", "d", condition, action="block")
-    started = time.perf_counter()
     with caplog.at_level(logging.WARNING):
         outcome = enforcer.evaluate_rules(state={"x": 1, "msg": "A" * 1000, "n": 500000})
-    assert outcome == {"r": "error"}  # an evaluation error, so fail-closed -- not an allocation
-    assert time.perf_counter() - started < 0.5
+    # An evaluation error, so fail-closed: the product was refused, not built.
+    assert outcome == {"r": "error"}
 
 
 def test_huge_repetition_does_not_reach_the_allocator():

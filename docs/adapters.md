@@ -112,9 +112,22 @@ configure both the boundary and a native binding built from that gate
 itself (below), under the same gate — `max_payload_chars` included.
 
 `run_timeout` cancels a run that is being awaited — every `aexecute`, and
-`execute` on an async framework — and raises `TimeoutError`. A framework's own
-*blocking* run method cannot be interrupted from outside, so `execute` on a
-synchronous entry point is not timed.
+`execute` on an async framework — and raises `TimeoutError`. The error is
+raised once the run has actually stopped, not while it is still unwinding; a
+run that ignores cancellation for more than five seconds is abandoned and the
+error says so. A framework's own *blocking* run method cannot be interrupted
+from outside, so `execute` on a synchronous entry point is not timed, and
+neither is a synchronous tool already running in a worker thread when the
+timeout fires: it may still complete.
+
+Every adapter also takes the gate's own options and hands them to
+`adapter.gate`: `trusted_roles` (message roles whose text is yours, not
+screened as untrusted input), `max_scan_seconds` (a time budget for one scan;
+exceeding it is a block, not a pass) and, through the `defense` you pass, its
+`min_confidence`. The native binding factories (`governance_middleware`,
+`governance_capability`, `govern_tools`, ...) take the same options; a `gate=`
+you built yourself already carries them. Advisory findings — a detector's
+below-threshold hit — go to the `observer` as warnings and never block.
 
 ## Running: `execute(input, **run_kwargs)`
 
@@ -427,13 +440,32 @@ result = await guarded.aexecute(payload)   # any async application
 ```
 
 `execute` drives an async framework by running its coroutine to completion on
-**one long-lived background event loop**, shared by every governed agent in the
-process. That is what lets a pooled async client (an `httpx.AsyncClient`, a
-provider SDK client, an MCP session) survive from one `execute` call to the
-next; a fresh loop per call left such a client bound to a closed loop on the
-second call. The caller's context variables are carried into the run, calls
-from several threads run concurrently on that loop, and `run_timeout` applies.
-Inside a running event loop `execute` raises `AdapterError` — use `aexecute`.
+**one long-lived event loop per calling thread**, run by that thread itself —
+the same arrangement as the frameworks' own `run_sync` helpers. The loop lives
+as long as the thread, so a pooled async client (an `httpx.AsyncClient`, a
+provider SDK client, an MCP session) survives from one `execute` call to the
+next on the same thread; a fresh loop per call left such a client bound to a
+closed loop on the second call. What follows from that:
+
+- **Threads are independent.** A slow, hung or crashed run on one thread cannot
+  delay, time out or fail a run on another, and `KeyboardInterrupt` /
+  `SystemExit` raised inside a run reach the caller that made it and nobody
+  else.
+- **An async client belongs to one thread.** An agent holding a pooled async
+  client is bound to the loop of the thread that first used it. To serve one
+  agent from many threads, build one per thread, or call `aexecute` from a
+  single event loop — which is the better design for a server anyway.
+- **A governed agent may call another synchronously.** `execute` called from
+  code already running inside a governed run (a tool that runs a second
+  governed agent) runs on a helper thread with its own loop rather than
+  deadlocking.
+- **Inside any other running event loop `execute` raises `AdapterError`** —
+  use `aexecute`.
+- Loops are closed when their thread ends and at interpreter exit, and a
+  forked child starts with fresh ones.
+
+The caller's context variables are carried into the run, and `run_timeout`
+applies.
 Since Pydantic AI, the Claude Agent SDK and Microsoft Agent Framework are
 async-native, **`aexecute` is the preferred path** wherever you have a loop.
 

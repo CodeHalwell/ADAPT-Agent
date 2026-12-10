@@ -468,7 +468,7 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
             the tool-scoped rules are applied to its name here. An ``ask`` has
             nothing to pause, and is a refusal.
             """
-            parameters = getattr(request_context, "model_request_parameters", None)
+            parameters: Any = getattr(request_context, "model_request_parameters", None)
             field = next(
                 (
                     name

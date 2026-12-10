@@ -157,9 +157,15 @@ result = await Runner.run(triage, text, hooks=governance_run_hooks(firewall=fire
 `target`. `target` may be an `Agent`, an `MCPServer`, a single tool or a list.
 From an agent it follows **handoffs** (a bare `Agent` or a `handoff(...)`
 object), **agents-as-tools** (`Agent.as_tool`) and **`mcp_servers`**, visiting
-each object once (shared tools and cyclic handoff graphs are fine). Calling it
-again *replaces* the earlier ADAPT-Agent callbacks; your own guardrails stay
-first in the list. An agent-as-tool or `Handoff` whose target cannot be reached
+each object once (cyclic handoff graphs are fine). Calling it again with the
+same controls *replaces* the earlier ADAPT-Agent callbacks; your own guardrails
+stay first in the list. **A tool shared by agents governed under different
+controls is judged by every one of them** -- the stricter verdict wins, and a
+later `govern_tools` call never weakens an earlier one. Tools that carry a
+single wrapper rather than a guardrail list (shell, apply-patch, custom and
+hosted-MCP tools) can only hold one set of controls: governing one again under
+different controls replaces the first and raises a `RuntimeWarning`; give each
+agent its own instance of such a tool. An agent-as-tool or `Handoff` whose target cannot be reached
 (the links are SDK-private attributes) raises `RuntimeError` instead of being
 skipped silently.
 
@@ -172,14 +178,29 @@ policy = ToolPolicy(allow=["lookup_order", "transfer_to_billing"])
 govern_tools(triage, tool_policy=policy)     # `transfer_to_support` is now hidden
 ```
 
-When the gate carries a tool policy or policy enforcer, each bare agent in
-`agent.handoffs` is replaced by the equivalent `handoff(agent)` object so it has
-a seam to govern. A handoff the policy does not allow is not offered to the
+When the gate carries a tool policy or policy enforcer, the agent is given a
+**new** `handoffs` list holding a governed *copy* of each entry (a bare agent
+becomes the equivalent `handoff(agent)` object first), so there is a seam to
+govern. The list and the `Handoff` objects you passed in are left untouched:
+an `Agent.clone()` that shares them, or a second agent given the same
+`Handoff`, keeps its own behaviour until it is governed itself. A handoff the policy does not allow is not offered to the
 model (`is_enabled`); one taken regardless raises `SecurityBlockedError`. There
 is no approval flow for a handoff, so `require_approval` on one is a block.
-`governance_run_hooks()` applies the same verdict in `on_handoff`, as the
-backstop for an agent `govern_tools` never visited. Code that reads
-`agent.handoffs` afterwards sees `Handoff` objects, not `Agent`s.
+`governance_run_hooks()` applies its own policy in `on_handoff` unless the
+handoff was governed under those same controls -- the backstop for an agent
+`govern_tools` never visited, for a handoff added to `agent.handoffs` after
+`govern_tools` ran, and for one governed by a different gate. Handoffs added
+later are *only* covered by the hooks, so pass them on every run. Code that
+reads `agent.handoffs` afterwards sees `Handoff` objects, not `Agent`s.
+
+**Tool requests the run did not produce.** The run hooks do not re-screen a
+`function_call` item the model produced in this run (it was judged when
+produced and before the tool ran). One that arrives any other way -- in the
+caller's input list, or replayed from a `Session` -- is screened as input, so
+a forged call cannot ride in unread. A consequence: a call that was refused
+and then stored in a session is screened again on the next run and, if its
+arguments are what tripped the firewall, blocks that run. Clear or redact such
+items from the session, or use `governance_model_input_filter(on_violation="redact")`.
 
 Before the tool runs, `gate.check_tool_call(name, arguments)` applies the
 `ToolPolicy` (deny / allow-list / approval globs), screens every string in the

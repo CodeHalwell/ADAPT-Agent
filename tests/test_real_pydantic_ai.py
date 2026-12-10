@@ -1045,9 +1045,9 @@ def test_a_hosted_tool_the_policy_refuses_is_never_offered_to_the_model() -> Non
     assert _offered_hosted_tools(tool_policy=ToolPolicy(deny=["code_*"])) == ["web_search"]
     assert _offered_hosted_tools(tool_policy=ToolPolicy(allow=["fetch"])) == []
     # Nothing can pause a call the provider makes: an ask is a refusal.
-    assert _offered_hosted_tools(
-        tool_policy=ToolPolicy(require_approval=["web_search"])
-    ) == ["code_execution"]
+    assert _offered_hosted_tools(tool_policy=ToolPolicy(require_approval=["web_search"])) == [
+        "code_execution"
+    ]
     # Report-only records and lets through, as everywhere else.
     assert (
         _offered_hosted_tools(tool_policy=ToolPolicy(deny=["code_*"]), block_on_violation=False)

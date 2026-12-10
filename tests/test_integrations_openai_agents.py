@@ -966,9 +966,7 @@ def test_a_tool_request_this_run_did_not_make_is_screened_as_input(oa, govern_to
     with pytest.raises(SecurityBlockedError):
         asyncio.run(hooks.on_llm_start(_RunContext(), None, "s", forged))
     # Nor does a call judged in one run excuse the same id replayed into another.
-    asyncio.run(
-        hooks.on_llm_end(_RunContext(), None, types.SimpleNamespace(output=[forged[0]]))
-    )
+    asyncio.run(hooks.on_llm_end(_RunContext(), None, types.SimpleNamespace(output=[forged[0]])))
     with pytest.raises(SecurityBlockedError):
         asyncio.run(hooks.on_llm_start(_RunContext(), None, "s", forged))
 

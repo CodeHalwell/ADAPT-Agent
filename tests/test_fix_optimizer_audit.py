@@ -799,3 +799,79 @@ def test_judge_cost_is_reported_and_counts_towards_max_cost():
     assert result.usage["judge_cost_usd"] <= 0.35 + 1e-9
     assert provider.calls <= 35 and calls["n"] <= 35
     assert len(result.history) < 6
+
+
+# -- 10. what the baseline pass ran into is on the result ---------------------------
+
+
+def test_a_baseline_where_every_call_failed_is_reported_on_the_result():
+    def broken(prompt, question):
+        raise ValueError("no API key")
+
+    _state, _calls, agent = prompt_agent(answer=broken)
+    result = GridSearchOptimizer(harness(), max_evals=4).optimize(agent, rows(6))
+    assert (result.baseline_rows, result.baseline_errors) == (6, 6)
+    assert result.baseline_transient_errors == 0
+    assert "no API key" in result.baseline_first_error
+    assert result.baseline_failed is True
+    assert result.to_dict()["baseline_failed"] is True
+    assert result.to_dict()["baseline_errors"] == 6
+
+
+def test_a_partly_failing_and_a_clean_baseline_are_told_apart():
+    def flaky(prompt, question):
+        if question == "q1" and prompt == "p0":
+            raise ValueError("bad row")
+        return "yes" if prompt == "good" else "no"
+
+    _state, _calls, agent = prompt_agent(answer=flaky)
+    result = GridSearchOptimizer(harness(), max_evals=4).optimize(agent, rows(6))
+    assert (result.baseline_rows, result.baseline_errors) == (6, 1)
+    assert "bad row" in result.baseline_first_error and result.baseline_failed is False
+    # Later candidates' errors are not the baseline's.
+    _state, _calls, agent = prompt_agent(
+        answer=lambda prompt, question: 1 / 0 if prompt == "p2" else "no"
+    )
+    clean = GridSearchOptimizer(harness(), max_evals=4).optimize(agent, rows(6))
+    assert (clean.baseline_rows, clean.baseline_errors, clean.baseline_first_error) == (6, 0, "")
+    assert clean.baseline_failed is False
+
+
+def test_a_pipeline_and_an_interrupted_run_report_the_baseline_too():
+    def broken(prompt, question):
+        raise ValueError("no API key")
+
+    _state, _calls, agent = prompt_agent(answer=broken)
+    pipeline = PipelineOptimizer(harness(), [GridSearchOptimizer(harness(), max_evals=4)])
+    result = pipeline.optimize(agent, rows(6))
+    assert result.baseline_failed and result.baseline_errors == 6
+
+    def hook(state, question, calls):
+        if state["a.prompt"] == "p3":
+            raise KeyboardInterrupt
+        if state["a.prompt"] == "p0" and question in {"q0", "q2"}:
+            raise ValueError("bad row")
+
+    _state, _calls, agent = prompt_agent(hook=hook)
+    with pytest.raises(KeyboardInterrupt) as info:
+        GridSearchOptimizer(harness(), max_evals=6).optimize(agent, rows(6))
+    partial = info.value.partial_result
+    assert (partial.baseline_rows, partial.baseline_errors) == (6, 2)
+
+
+def test_a_baseline_lost_to_transient_failures_is_reported_on_the_error():
+    from adapt_agent.exceptions import IncompleteEvaluationError
+
+    class RateLimitError(Exception):
+        status_code = 429
+
+    def throttled(prompt, question):
+        raise RateLimitError("slow down")
+
+    _state, _calls, agent = prompt_agent(answer=throttled)
+    quick = harness(retry=RetryPolicy(attempts=1, initial_backoff=0.0))
+    with pytest.raises(IncompleteEvaluationError) as info:
+        GridSearchOptimizer(quick, max_evals=4).optimize(agent, rows(4))
+    partial = info.value.partial_result
+    assert partial.baseline_transient_errors == partial.baseline_rows == 4
+    assert partial.baseline_errors == 0 and partial.baseline_failed is True

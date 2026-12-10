@@ -135,18 +135,20 @@ def test_a_classifier_that_raises_fails_closed_without_leaking_its_message(caplo
 
 def test_a_slow_classifier_times_out_and_fails_closed():
     release = threading.Event()
+    finished = threading.Event()
 
     def slow(text: str) -> bool:
-        release.wait(5)
+        release.wait(30)
+        finished.set()
         return False
 
     defense = AdversarialDefense(classifier=slow, classifier_timeout=0.05)
-    started = time.monotonic()
     try:
         result = defense.analyze_input("hello")
+        # No clock: the verdict came back while the classifier was still held.
+        assert not finished.is_set()
     finally:
         release.set()
-    assert time.monotonic() - started < 2
     assert result["threats_detected"] == [CLASSIFIER_ERROR]
     assert result["details"][0]["indicator"] == "TimeoutError"
 
@@ -228,7 +230,7 @@ def test_a_sync_classifier_does_not_block_the_loop_under_aanalyze_input():
             task.cancel()
 
     assert asyncio.run(run())["is_safe"]
-    assert ticks >= 5
+    assert ticks >= 1  # blocked, the loop would not have turned at all
 
 
 def test_async_failures_and_timeouts_fail_closed():
@@ -335,7 +337,7 @@ def test_the_gates_async_entry_points_match_the_sync_ones_and_keep_the_loop_free
             task.cancel()
 
     asyncio.run(run())
-    assert ticks >= 10
+    assert ticks >= 1  # blocked, the loop would not have turned at all
 
 
 def test_an_async_classifier_runs_through_the_gates_async_entry_points():

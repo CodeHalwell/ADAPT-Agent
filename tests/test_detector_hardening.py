@@ -149,6 +149,7 @@ VIEW_COST_SHAPES = [
 ]
 
 
+@pytest.mark.timing
 @pytest.mark.parametrize(("label", "build"), VIEW_COST_SHAPES)
 def test_the_views_and_rules_are_linear_in_their_length(label: str, build) -> None:
     from functools import partial

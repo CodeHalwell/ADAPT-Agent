@@ -386,6 +386,7 @@ def test_astream_screens_and_input_is_screened_before_the_graph_starts():
 
     with pytest.raises(SecurityBlockedError):
         asyncio.run(collect())
+
     async def first(stream: Any) -> Any:
         return await stream.__anext__()
 

@@ -737,7 +737,11 @@ _WIRE_INPUTS: dict[str, dict[str, Any]] = {
     "PostToolUse": {**_TOOL, "tool_response": {"stdout": "fine", "interrupted": False}},
     "PostToolUseFailure": {**_TOOL, "error": "exit 1"},
     "SubagentStart": _SUBAGENT,
-    "SubagentStop": {**_SUBAGENT, "agent_transcript_path": "/tmp/a.jsonl", "stop_hook_active": False},
+    "SubagentStop": {
+        **_SUBAGENT,
+        "agent_transcript_path": "/tmp/a.jsonl",
+        "stop_hook_active": False,
+    },
     "PermissionRequest": {"tool_name": "Bash", "tool_input": {"command": "ls"}},
 }
 _WIRE_POISON: dict[str, dict[str, Any]] = {

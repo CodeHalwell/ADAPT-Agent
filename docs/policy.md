@@ -228,6 +228,18 @@ not a missing key: `state['tier'] == None` still works. `and`/`or`
 short-circuit as in Python, so `tool['name'] == 'refund' and
 tool['arguments']['amount'] > 500` never looks at `amount` for another tool.
 
+It stays opt-in, for `block` and `require_approval` rules too. One enforcer is
+usually checked against several shapes of state — a rule about `tier` meets
+states that carry none, and the shipped guardrail-verification example relies
+on exactly that reading as "does not apply" — so a strict default would turn
+rules that are working as written into blocks on upgrade. Turn it on for a
+new deployment, and use `vacuous_rules()` to find the rules it would affect
+in an existing one.
+
+`PolicyEnforcer.revision` is an integer that increases whenever a rule is
+added or removed or `fail_closed` / `strict_lookups` is assigned; include it
+in the key of anything that caches a policy verdict.
+
 ### Booleans are not numbers
 
 In Python `True > 500` is a well-formed `False`, so a state carrying

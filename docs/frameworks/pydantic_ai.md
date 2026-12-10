@@ -317,7 +317,8 @@ specialist's answer as a tool result.
 ### What is and is not covered
 
 - **Covered:** user prompt, message history, tool results (local, MCP,
-  delegated, externally supplied deferred results), tool arguments, tool names,
+  delegated, externally supplied deferred results, and the extra `content` a
+  `ToolReturn` sends to the model as a user message), tool arguments, tool names,
   model text and thinking, structured output, streamed output (buffered),
   policy on `deps`.
 - **Provider-hosted ("native") tools** -- web search, code execution, a hosted

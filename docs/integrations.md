@@ -189,26 +189,37 @@ refused too — never judged as `"unknown"` or passed as clean.
 
 ### What is screened, and how often
 
-**Model input is read once.** A model-call hook is handed the whole
-conversation on every call. Each binding remembers which items it has already
-screened clean (by a digest of their text and the controls that judged them),
-so a long run costs one scan per item, not one per item per call. A flagged
-item is never remembered, so a block cannot be cached away. Two consequences:
-`max_payload_chars` bounds the text *read on one call* — the new items — and a
-pattern added to a live `Firewall` applies to everything not yet seen; build a
-new binding to re-judge old history. Policy rules are evaluated on every call
-regardless.
+**Model input is read once per run.** A model-call hook is handed the whole
+conversation on every call. Each binding remembers, for the run in progress,
+which items it has already screened clean (by a digest of their text, their
+role's trust, and the controls that judged them), so a long run costs one scan
+per item, not one per item per call. A flagged item is never remembered, so a
+block cannot be cached away, and a scan that was cancelled or failed is
+repeated. The memory is dropped when the run ends, and whenever a control
+changes: a pattern added to a live `Firewall`, a changed threshold, a replaced
+`defense` or a different `trusted_roles` all cause everything to be judged
+again on the next call. `max_payload_chars` therefore bounds the text *read on
+one call* — the new items. Policy rules are evaluated on every call regardless.
 
 **The model's own tool requests are output, not input.** A `function_call`
-item in the history was screened when the model produced it and again before
-the tool ran; it is not screened a third time as model input, which is what
-lets a run continue after a `"refuse"`.
+item the model produced *in this run* was screened when it was produced and
+again before the tool ran; it is not screened a third time as model input,
+which is what lets a run continue after a `"refuse"`. A tool request the
+binding did not see produced — one in the caller's input, or replayed from a
+session — is input like any other and is screened.
 
 **Scans run off the event loop.** In the async bindings (OpenAI Agents,
 Pydantic AI, Microsoft Agent Framework, Google ADK, Claude, LangGraph's async
 path) and in `aexecute`, screening runs in a worker thread with the caller's
 context variables, so one large payload does not stall every other request on
 the loop. CrewAI's hooks are synchronous and run where CrewAI calls them.
+Two things follow. **Your own callables run in that worker thread**: a policy
+rule, a custom firewall filter, a `state=` callable or an observer must be
+thread-safe and must not assume it is on the event loop (no `asyncio.get_running_loop()`,
+no loop-bound client). And **a cancelled scan is never a pass**: if the task is
+cancelled while a scan is running, the cancellation propagates and the model
+or tool call it was guarding does not start; the abandoned scan finishes in
+its thread and its verdict is discarded.
 
 **Text only.** Binary content — images, audio, files, a screenshot — is not
 inspected by any binding. Their text metadata (a file name, a URI, a caption)
@@ -455,12 +466,16 @@ skip a nested agent it cannot reach (the links are SDK-private attributes).
 **Handoffs are tool calls to the model** (`transfer_to_<agent>`), so a
 `ToolPolicy` judges them by that name: an allow-list that omits a handoff, or a
 `deny=["transfer_to_*"]`, withdraws it. With a tool policy (or policy enforcer)
-on the gate, `govern_tools` replaces each bare agent in `agent.handoffs` with
-the equivalent `agents.handoff(agent)` object and governs it: a handoff the
-policy does not allow is not offered to the model at all (`is_enabled`), and
-one taken anyway raises `SecurityBlockedError`. `governance_run_hooks()` applies
-the same verdict in `on_handoff` for a handoff `govern_tools` never reached,
-aborting the run. Handoffs have no approval flow, so `require_approval` on a
+on the gate, `govern_tools` gives the agent a new `handoffs` list of governed
+copies (a bare agent becomes the equivalent `agents.handoff(agent)` first); the
+list and `Handoff` objects you passed are not modified, so a clone or another
+agent sharing them is unaffected. A handoff the policy does not allow is not
+offered to the model at all (`is_enabled`), and one taken anyway raises
+`SecurityBlockedError`. `governance_run_hooks()` applies its own policy in
+`on_handoff` to any handoff not governed under the same controls — one
+`govern_tools` never reached, one added afterwards, one governed by another
+gate — aborting the run. A tool shared by agents governed under different
+controls is judged by each of them. Handoffs have no approval flow, so `require_approval` on a
 handoff is a block. `"refuse"` (default) is the SDK's
 `reject_content`; `"raise"` aborts with `ToolInputGuardrailTripwireTriggered` /
 `ToolOutputGuardrailTripwireTriggered`. An ask installs a gate-driven
@@ -473,7 +488,9 @@ tool's hooks reaches you wrapped in `agents.UserError`;
 `find_security_block(exc)` returns ours. `govern_stream(Runner.run_streamed(...), ...)`
 holds each response's events until screened — everything except the event
 types known to carry no model text, so a new SDK event type is held, not
-leaked.
+leaked. The response's completion event and the run items built from it are
+screened even when nothing was held, so a provider that sends the whole answer
+in one final event is covered too.
 `governance_model_input_filter(on_violation="redact")` withholds flagged items
 from model input instead of aborting.
 

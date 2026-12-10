@@ -309,6 +309,16 @@ class OptimizationResult:
     #: :attr:`baseline_config` after the interruption (a setter raised). The
     #: live agent may then still hold a candidate configuration.
     restore_failed: bool = False
+    #: What the baseline pass (the untuned agent on the search rows) ran into.
+    #: ``baseline_rows`` rows were run; on ``baseline_errors`` of them the
+    #: agent raised (scored 0), and ``baseline_transient_errors`` more were
+    #: dropped as transient provider failures. ``baseline_first_error`` is the
+    #: first error message, ``""`` when there was none. All zero / empty when
+    #: the run stopped before its baseline. See :attr:`baseline_failed`.
+    baseline_rows: int = 0
+    baseline_errors: int = 0
+    baseline_transient_errors: int = 0
+    baseline_first_error: str = ""
     #: ``{parameter: short hash}`` of the untuned agent's exportable values.
     #: Exported with the config so a later ``apply`` can tell that the agent
     #: it is applied to is not the one that was tuned.
@@ -331,6 +341,20 @@ class OptimizationResult:
         held-out check rules that out.
         """
         return bool(self.significant) and self.significance_basis.startswith("held_out")
+
+    @property
+    def baseline_failed(self) -> bool:
+        """Whether the baseline measured nothing: every one of its rows errored.
+
+        Either the agent raised on each row (:attr:`baseline_errors` equals
+        :attr:`baseline_rows` -- usually a broken agent or a bad key; see
+        :attr:`baseline_first_error`) or every row was lost one way or the
+        other. There is then no score to improve on.
+        """
+        return (
+            self.baseline_rows > 0
+            and self.baseline_errors + self.baseline_transient_errors >= self.baseline_rows
+        )
 
     @property
     def headline_improvement(self) -> float:
@@ -634,6 +658,11 @@ class OptimizationResult:
             "alpha_corrected": self.alpha_corrected,
             "agent_calls": self.agent_calls,
             "restore_failed": self.restore_failed,
+            "baseline_rows": self.baseline_rows,
+            "baseline_errors": self.baseline_errors,
+            "baseline_transient_errors": self.baseline_transient_errors,
+            "baseline_first_error": self.baseline_first_error,
+            "baseline_failed": self.baseline_failed,
             "cv_folds": self.cv_folds,
             "cv_agreement": self.cv_agreement,
             "usage": dict(self.usage),
@@ -1174,6 +1203,9 @@ class Optimizer:
         # One optimisation at a time per instance: the run's budget, cache and
         # trial log live on it.
         self._run_lock = threading.Lock()
+        # (rows, agent errors, transient errors, first error) of this run's
+        # baseline pass, for the result.
+        self._baseline_stats: tuple[int, int, int, str] | None = None
         # Run-level spend and the on-disk trial log: owned per ``optimize``
         # call, or injected by a PipelineOptimizer so its stages share them.
         self._budget: _Budget | None = None
@@ -1255,17 +1287,44 @@ class Optimizer:
                 "optimizer holds its run's budget, cache and trial log, so it cannot run two "
                 "optimisations at once; create one optimizer per thread."
             )
+        self._baseline_stats = None
         try:
-            return self._run_optimize(
-                agent,
-                dataset,
-                val_dataset=val_dataset,
-                runner=runner,
-                components=components,
-                parameters=parameters,
+            return self._stamp_baseline(
+                self._run_optimize(
+                    agent,
+                    dataset,
+                    val_dataset=val_dataset,
+                    runner=runner,
+                    components=components,
+                    parameters=parameters,
+                )
             )
+        except BaseException as exc:
+            self._stamp_baseline(getattr(exc, "partial_result", None))
+            raise
         finally:
             lock.release()
+
+    def _stamp_baseline(self, result: Any) -> Any:
+        """Put what the baseline pass ran into on ``result`` (if it is one)."""
+        stats = getattr(self, "_baseline_stats", None)
+        if stats is not None and isinstance(result, OptimizationResult):
+            (
+                result.baseline_rows,
+                result.baseline_errors,
+                result.baseline_transient_errors,
+                result.baseline_first_error,
+            ) = stats
+        return result
+
+    def _note_baseline(self, report: EvaluationReport) -> None:
+        cause = next((str(r.error) for r in report.results if r.error), "")
+        self._baseline_stats = (
+            report.n_evaluated,
+            report.n_agent_errors,
+            report.n_transient_errors,
+            cause,
+        )
 
     def _run_optimize(
         self,
@@ -3185,10 +3244,17 @@ class Optimizer:
         full-dataset pass. Only complete reports are ever cached, so the
         re-run-on-incomplete path below always operates on fresh evaluations.
         """
+        # The run's first baseline is the untuned agent; later ones (a
+        # pipeline stage's, a fold's) start from something already measured.
+        first = getattr(self, "_baseline_stats", None) is None
         cached = self._cached_report(target, dataset)
         if cached is not None:
+            if first:
+                self._note_baseline(cached)
             return cached
         report = self._evaluate_pass(target, dataset)
+        if first:
+            self._note_baseline(report)
         if report.is_complete:
             self._store_report(target, dataset, report)
             return report
@@ -3201,6 +3267,8 @@ class Optimizer:
             report.n_transient_errors,
         )
         retried = self._evaluate_pass(target, dataset)
+        if first:
+            self._note_baseline(retried)
         if not retried.is_complete:
             raise IncompleteEvaluationError(
                 f"{self.strategy_name}: the baseline evaluation still could not score "
