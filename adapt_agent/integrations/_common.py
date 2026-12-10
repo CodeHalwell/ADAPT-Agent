@@ -16,6 +16,7 @@ from adapt_agent.core.governance import (
     DEFAULT_MAX_SCAN_SECONDS,
     GovernanceGate,
     ToolPolicy,
+    _role_of,
     walk_texts,
 )
 from adapt_agent.exceptions import SecurityBlockedError
@@ -409,17 +410,19 @@ class ScreenedItems:
 
     def _same_controls(self, gate: GovernanceGate) -> None:
         """Empty the memory unless ``gate`` judges exactly as it did last time."""
-        controls = _control_identities(gate)
-        config = controls_fingerprint(gate)
         with self._lock:
-            same = (
-                len(controls) == len(self._controls)
-                and all(a is b for a, b in zip(controls, self._controls))
-                and config == self._config
-            )
-            if not same:
+            if not self._judges_as_before(gate):
                 self._clean.clear()
-                self._controls, self._config = controls, config
+                self._controls = _control_identities(gate)
+                self._config = controls_fingerprint(gate)
+
+    def _judges_as_before(self, gate: GovernanceGate) -> bool:
+        controls = _control_identities(gate)
+        return (
+            len(controls) == len(self._controls)
+            and all(a is b for a, b in zip(controls, self._controls))
+            and controls_fingerprint(gate) == self._config
+        )
 
     def fresh(self, items: Iterable[Any], gate: GovernanceGate) -> tuple[list[Any], list[bytes]]:
         """The items not known to be clean, and the digests to mark if they pass."""
@@ -446,10 +449,8 @@ class ScreenedItems:
         Pass the gate that judged them: a pattern added while the scan was
         running must not have its verdicts filed under the new configuration.
         """
-        if gate is not None:
-            self._same_controls(gate)
         with self._lock:
-            if gate is not None and controls_fingerprint(gate) != self._config:
+            if gate is not None and not self._judges_as_before(gate):
                 return
             for digest in digests:
                 self._clean[digest] = None

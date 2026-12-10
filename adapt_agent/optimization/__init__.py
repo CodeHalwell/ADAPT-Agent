@@ -65,6 +65,7 @@ from adapt_agent.optimization.judge import CompletionFn, JudgeVerdict, LLMJudge
 from adapt_agent.optimization.metrics import (
     BUILTIN_METRICS,
     Metric,
+    MetricNotApplicable,
     checks,
     contains,
     exact_match,
@@ -182,6 +183,7 @@ __all__ = [
     "register_provider",
     # metrics
     "Metric",
+    "MetricNotApplicable",
     "exact_match",
     "contains",
     "regex_match",

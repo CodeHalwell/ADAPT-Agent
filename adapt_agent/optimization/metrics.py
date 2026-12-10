@@ -669,18 +669,32 @@ def _compile_row_pattern(source: str, flags: int) -> Callable[[str], bool]:
     return _bounded
 
 
+class MetricNotApplicable(ValueError):
+    """A metric has nothing to measure on this row.
+
+    Raised by the reference metrics for a row with no ``expected`` value. It is
+    not a failure of the agent or of the metric: the evaluation harness leaves
+    such a row out of that metric's mean and reports how many rows were left
+    out, instead of counting it as a metric error. Raise it from a custom
+    metric for the same effect.
+
+    A subclass of :class:`ValueError`, so code that caught the ``ValueError``
+    these metrics used to raise keeps working.
+    """
+
+
 def _require_reference(name: str, expected: Any) -> None:
-    """Refuse to score a row that has no reference.
+    """Decline to score a row that has no reference.
 
     ``expected is None`` means the row is unlabelled. Comparing an output to
     "nothing" is not a measurement: an empty answer on an unlabelled row used
-    to come back as a perfect ``exact_match``. Like ``regex_match`` with no
-    pattern, it is an error for that row. Give the row an ``expected`` value
+    to come back as a perfect ``exact_match``. The metric does not apply to
+    that row (:class:`MetricNotApplicable`). Give the row an ``expected`` value
     (``""`` if an empty answer really is the right one), or score mixed
     datasets with ``checks`` so each row names the check that applies to it.
     """
     if expected is None:
-        raise ValueError(
+        raise MetricNotApplicable(
             f"{name} has no reference for this row: expected is None. Label the row, "
             "or use the 'checks' metric so each row declares how it is scored."
         )
@@ -1511,6 +1525,7 @@ __all__ = [
     "metric_factory",
     "register_metric",
     "NonFiniteScoreError",
+    "MetricNotApplicable",
     "check_untrusted_pattern",
     "MAX_ROW_PATTERN_LENGTH",
     "MAX_ROW_PATTERN_INPUT",

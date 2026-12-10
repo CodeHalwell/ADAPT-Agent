@@ -1163,7 +1163,7 @@ def _with_score_key(obj: Any) -> dict[str, Any] | None:
 #: punctuation, a closing fence or tag. Words on the same line mean the object
 #: is part of a sentence (``{"score": 10} is what the response asked for``),
 #: not the judge's verdict. Anything on *later* lines is a remark.
-_VERDICT_TAIL_RE = re.compile(r"[ \t`.;,!)\]\"']*(?:</[\w:-]+>)?[ \t`.;,!)\]\"']*(?:\r?\n|\Z)")
+_VERDICT_TAIL_RE = re.compile(r"[ \t`.;,!)\]}\"']*(?:</[\w:-]+>)?[ \t`.;,!)\]}\"']*(?:\r?\n|\Z)")
 
 
 def _verdict_objects(text: str) -> list[tuple[dict[str, Any], int]]:
