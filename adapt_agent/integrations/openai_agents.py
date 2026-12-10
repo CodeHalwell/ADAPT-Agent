@@ -88,6 +88,7 @@ from adapt_agent.core.governance import (
 )
 from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.integrations._common import (
+    RunScoped,
     RunScreens,
     as_state,
     build_gate,
@@ -207,10 +208,12 @@ _PASS_ITEM_TYPES = frozenset(
         "tool_search_call",
     }
 )
-#: Input items that are the model's own request to run a tool. The call's
-#: arguments are judged at the tool seam, which can refuse the one call and let
-#: the run go on; screened again as model *input* on the next step, a refused
-#: call aborted the run it had just been allowed to continue.
+#: Input items that are the model's own request to run a tool. A call the model
+#: made *in this run* is judged at the tool seam, which can refuse the one call
+#: and let the run go on; screened again as model *input* on the next step, a
+#: refused call aborted the run it had just been allowed to continue. Only
+#: those are left out: an item of this type that the caller or a session put in
+#: the input was judged by nobody, and is screened like any other input.
 _TOOL_REQUEST_ITEM_TYPES = frozenset(
     {
         "function_call",
@@ -1125,6 +1128,22 @@ class _HookGovernance:
         # screened clean on an earlier call of the same run is not read again.
         # The run is the SDK's `RunContextWrapper`, one per `Runner.run`.
         self.runs = RunScreens()
+        # The ids of the tool calls the model made in a run and that a tool
+        # seam of this module judges: the only tool requests `model_input`
+        # may leave unread.
+        self.judged: RunScoped[set[str]] = RunScoped(set)
+
+    def model_response(self, context: Any, agent: Any, response: Any) -> None:
+        """Note which tool calls of this model response a tool seam will judge."""
+        judged = self.judged.for_run(context)
+        for item in getattr(response, "output", None) or []:
+            if _item_type(item) not in _TOOL_REQUEST_ITEM_TYPES:
+                continue
+            call_id = _item_call_id(item)
+            if call_id is not None and (
+                self.govern_tool_calls or _judged_at_its_seam(agent, item)
+            ):
+                judged.add(call_id)
 
     def model_input(self, context: Any, input_items: Any) -> None:
         # Policy state: the items about to reach the model as `messages`, plus
@@ -1134,7 +1153,7 @@ class _HookGovernance:
         with traced(self.observer, resolved.agent_id, _OP_MODEL_INPUT):
             review_history(
                 resolved,
-                _screenable_items(input_items),
+                _screenable_items(input_items, self.judged.for_run(context)),
                 self.runs.for_run(context),
                 state=as_state(input_items, **context_state(context)),
             )
@@ -1219,16 +1238,62 @@ def _item_type(item: Any) -> Any:
     return item.get("type") if isinstance(item, Mapping) else getattr(item, "type", None)
 
 
-def _screenable_items(input_items: Any) -> list[Any]:
-    """The input items to screen as model input: all but the model's tool requests.
+def _item_field(item: Any, name: str) -> Any:
+    return item.get(name) if isinstance(item, Mapping) else getattr(item, name, None)
 
-    See :data:`_TOOL_REQUEST_ITEM_TYPES`. Everything else stays -- messages,
-    tool *outputs* (the indirect-injection carrier), reasoning, hosted-tool
-    items that carry their own results.
+
+def _item_call_id(item: Any) -> str | None:
+    """The id that ties a tool request to its output: ``call_id``, else ``id``."""
+    for name in ("call_id", "id"):
+        value = _item_field(item, name)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _judged_at_its_seam(agent: Any, item: Any) -> bool:
+    """Whether the tool (or handoff) ``item`` calls is governed at its own seam.
+
+    Resolved by name against the tools and handoffs the agent declares. A tool
+    that cannot be found there (an MCP server's, listed at run time) is not
+    known to be governed, so its request is screened as input.
+    """
+    name = _item_field(item, "name")
+    if not isinstance(name, str):
+        # Shell, apply_patch, computer: one tool of the kind per agent.
+        kind = str(_item_type(item)).removesuffix("_call")
+        return any(
+            _is_governed_tool(tool, result=False)
+            for tool in getattr(agent, "tools", None) or []
+            if kind in _tool_name(tool)
+        )
+    for tool in getattr(agent, "tools", None) or []:
+        if _tool_name(tool) == name:
+            return _is_governed_tool(tool, result=False)
+    for entry in getattr(agent, "handoffs", None) or []:
+        if getattr(entry, "tool_name", None) == name:
+            return _is_ours(getattr(entry, "on_invoke_handoff", None))
+    return False
+
+
+def _screenable_items(input_items: Any, judged: Any = frozenset()) -> list[Any]:
+    """The input items to screen as model input: all but tool requests already judged.
+
+    ``judged`` holds the call ids of the tool requests the model made in this
+    run and a tool seam decides (see :data:`_TOOL_REQUEST_ITEM_TYPES`).
+    Everything else is screened -- messages, tool *outputs* (the
+    indirect-injection carrier), reasoning, hosted-tool items that carry their
+    own results, and any tool request this run did not produce: one supplied in
+    the caller's input or replayed from a session is text an attacker may have
+    written, not a call anything judged.
     """
     if isinstance(input_items, (str, bytes)) or not isinstance(input_items, (list, tuple)):
         return [input_items]
-    return [item for item in input_items if _item_type(item) not in _TOOL_REQUEST_ITEM_TYPES]
+    return [
+        item
+        for item in input_items
+        if _item_type(item) not in _TOOL_REQUEST_ITEM_TYPES or _item_call_id(item) not in judged
+    ]
 
 
 def _handoff_tool_name(from_agent: Any, to_agent: Any) -> tuple[str, bool]:
@@ -1360,6 +1425,11 @@ def governance_agent_hooks(
             if inner is not None:
                 await inner.on_llm_start(context, agent, system_prompt, input_items)
 
+        async def on_llm_end(self, context: Any, agent: Any, response: Any) -> None:
+            governance.model_response(context, agent, response)
+            if inner is not None and hasattr(inner, "on_llm_end"):
+                await inner.on_llm_end(context, agent, response)
+
         async def on_end(self, context: Any, agent: Any, output: Any) -> None:
             # The other half of the seam. Guardrails give a handoff target
             # neither input *nor* output screening; covering only the input made
@@ -1391,7 +1461,7 @@ def governance_agent_hooks(
             hooks,
             base,
             inner,
-            {"on_llm_start", "on_end", "on_tool_start", "on_tool_end", "on_handoff"},
+            {"on_llm_start", "on_llm_end", "on_end", "on_tool_start", "on_tool_end", "on_handoff"},
         )
     return hooks
 
@@ -1486,6 +1556,11 @@ def governance_run_hooks(
             if inner is not None:
                 await inner.on_llm_start(context, agent, system_prompt, input_items)
 
+        async def on_llm_end(self, context: Any, agent: Any, response: Any) -> None:
+            governance.model_response(context, agent, response)
+            if inner is not None:
+                await inner.on_llm_end(context, agent, response)
+
         async def on_agent_end(self, context: Any, agent: Any, output: Any) -> None:
             await asyncio.to_thread(governance.model_output, output)
             if inner is not None:
@@ -1512,7 +1587,14 @@ def governance_run_hooks(
             hooks,
             base,
             inner,
-            {"on_llm_start", "on_agent_end", "on_tool_start", "on_tool_end", "on_handoff"},
+            {
+                "on_llm_start",
+                "on_llm_end",
+                "on_agent_end",
+                "on_tool_start",
+                "on_tool_end",
+                "on_handoff",
+            },
         )
     return hooks
 

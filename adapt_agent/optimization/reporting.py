@@ -81,16 +81,15 @@ def _row_key(row: Mapping[str, Any]) -> str:
     return f"id:{row_id}" if row_id not in (None, "") else f"index:{row.get('index')}"
 
 
-def _index_rows(rows: Any) -> tuple[dict[str, Mapping[str, Any]], set[str]]:
-    """Rows by key (first occurrence wins) plus the keys that repeat."""
-    indexed: dict[str, Mapping[str, Any]] = {}
+def _index_rows(rows: Any) -> tuple[dict[str, list[Mapping[str, Any]]], set[str]]:
+    """Rows by key, in order of appearance, plus the keys that repeat."""
+    indexed: dict[str, list[Mapping[str, Any]]] = {}
     duplicates: set[str] = set()
     for row in rows:
         key = _row_key(row)
         if key in indexed:
             duplicates.add(key)
-            continue
-        indexed[key] = row
+        indexed.setdefault(key, []).append(row)
     return indexed, duplicates
 
 
@@ -331,6 +330,8 @@ class RunComparison:
     row_tolerance: float = 0.0
     duplicate_rows: list[str] = field(default_factory=list)
     fail_on_missing: bool = False
+    #: Metrics the baseline scored and the current run does not.
+    missing_metrics: list[str] = field(default_factory=list)
 
     @property
     def regressed_metrics(self) -> list[str]:
@@ -342,9 +343,10 @@ class RunComparison:
     def has_regression(self) -> bool:
         """A metric's aggregate dropped, or a row's score did.
 
-        Also true when ``fail_on_missing`` is set and baseline rows are absent.
+        Also true when ``fail_on_missing`` is set and baseline rows -- or a
+        whole metric the baseline scored -- are absent from the current run.
         """
-        if self.fail_on_missing and self.missing_rows:
+        if self.fail_on_missing and (self.missing_rows or self.missing_metrics):
             return True
         return bool(self.regressed_metrics or self.regressed_rows)
 
@@ -356,6 +358,7 @@ class RunComparison:
             "improved_rows": list(self.improved_rows),
             "new_rows": list(self.new_rows),
             "missing_rows": list(self.missing_rows),
+            "missing_metrics": list(self.missing_metrics),
             "duplicate_rows": list(self.duplicate_rows),
             "warnings": list(self.warnings),
             "tolerance": self.tolerance,
@@ -399,9 +402,10 @@ def compare_runs(
         row_tolerance: The same for a single row's score. Defaults to
             ``tolerance``; set it higher than ``tolerance`` for judged metrics,
             where one row is far noisier than the mean.
-        fail_on_missing: Treat baseline rows that are absent from the current
-            run as a regression (they are always reported in ``missing_rows``
-            and ``warnings``).
+        fail_on_missing: Treat baseline rows, and whole metrics the baseline
+            scored, that are absent from the current run as a regression (they
+            are always reported in ``missing_rows`` / ``missing_metrics`` and
+            ``warnings``).
     """
     for label, value in (("tolerance", tolerance), ("row_tolerance", row_tolerance)):
         if value is None:
@@ -422,6 +426,12 @@ def compare_runs(
     only = sorted(set(cur_agg) ^ set(base_agg))
     if only:
         out.warnings.append(f"metrics present in only one run were not compared: {only}")
+    out.missing_metrics = sorted(set(base_agg) - set(cur_agg))
+    if out.missing_metrics:
+        out.warnings.append(
+            f"the current run does not score {out.missing_metrics}, which the baseline did; "
+            "removing a metric an agent fails hides the failure"
+        )
     if cur["summary"].get("primary_metric") != base["summary"].get("primary_metric"):
         out.warnings.append("the two runs have different primary metrics")
     for label, doc in (("current", cur), ("baseline", base)):
@@ -438,8 +448,8 @@ def compare_runs(
         out.warnings.append(
             f"{len(out.duplicate_rows)} row id(s) appear more than once in a run "
             f"({', '.join(out.duplicate_rows[:5])}{', ...' if len(out.duplicate_rows) > 5 else ''}); "
-            "only the first row with each id was compared, so the row comparison is "
-            "incomplete. Make dataset ids unique."
+            "repeats are compared in order of appearance, which is only like-for-like "
+            "if both runs repeat them the same way. Make dataset ids unique."
         )
     if any(k.startswith("index:") for k in (*cur_rows, *base_rows)):
         out.warnings.append(
@@ -455,17 +465,24 @@ def compare_runs(
             "raises its score"
         )
     for key in sorted(set(cur_rows) & set(base_rows)):
-        c_row, b_row = cur_rows[key], base_rows[key]
-        skip = set(c_row.get("transient_metrics") or ()) | set(b_row.get("transient_metrics") or ())
-        for metric in sorted(set(c_row.get("scores", {})) & set(b_row.get("scores", {}))):
-            if metric in skip:
-                continue
-            b, c = float(b_row["scores"][metric]), float(c_row["scores"][metric])
-            entry = {"key": key, "metric": metric, "baseline": b, "current": c}
-            if c < b - row_slack:
-                out.regressed_rows.append(entry)
-            elif c > b + row_slack:
-                out.improved_rows.append(entry)
+        base_group = base_rows[key]
+        # Every row is compared, repeats included: the k-th row with an id
+        # against the baseline's k-th (or its last, if the baseline has fewer).
+        # Comparing only the first let a repeated id carry a regression unseen.
+        for position, c_row in enumerate(cur_rows[key]):
+            b_row = base_group[min(position, len(base_group) - 1)]
+            skip = set(c_row.get("transient_metrics") or ()) | set(
+                b_row.get("transient_metrics") or ()
+            )
+            for metric in sorted(set(c_row.get("scores", {})) & set(b_row.get("scores", {}))):
+                if metric in skip:
+                    continue
+                b, c = float(b_row["scores"][metric]), float(c_row["scores"][metric])
+                entry = {"key": key, "metric": metric, "baseline": b, "current": c}
+                if c < b - row_slack:
+                    out.regressed_rows.append(entry)
+                elif c > b + row_slack:
+                    out.improved_rows.append(entry)
     return out
 
 

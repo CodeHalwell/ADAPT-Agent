@@ -420,7 +420,7 @@ class ScreenedItems:
         controls = _control_identities(gate)
         return (
             len(controls) == len(self._controls)
-            and all(a is b for a, b in zip(controls, self._controls))
+            and all(a is b for a, b in zip(controls, self._controls, strict=True))
             and controls_fingerprint(gate) == self._config
         )
 

@@ -400,9 +400,7 @@ class _Bridge:
         """Run ``coro`` on this thread's loop and return its result."""
         mine = self._mine()
         loop = mine.loop
-        main = loop.create_task(
-            coro if timeout is None else _run_bounded(coro, timeout, sync=True)
-        )
+        main = loop.create_task(coro if timeout is None else _run_bounded(coro, timeout, sync=True))
         try:
             return loop.run_until_complete(main)
         except _RunTimeout as exc:

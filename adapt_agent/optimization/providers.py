@@ -83,8 +83,10 @@ OPENAI_DEFAULT_MODEL = "gpt-5.6-luna"
 #: Azure OpenAI takes a *deployment* name the operator chose, so there is no
 #: default: pass ``model=`` or set ``AZURE_OPENAI_DEPLOYMENT``.
 AZURE_OPENAI_DEFAULT_DEPLOYMENT: str | None = None
-#: Google: Google ADK's ``LlmAgent.DEFAULT_MODEL`` (google-adk 2.16).
-GEMINI_DEFAULT_MODEL = "gemini-3.5-flash"
+#: Google: the current Flash model. ``gemini-3.5-flash`` (the previous default
+#: here) is deprecated and silently re-routed to another model by the API, so
+#: a run "on 3.5" was no longer a run on 3.5.
+GEMINI_DEFAULT_MODEL = "gemini-3.8-flash"
 #: Mistral: the rolling alias the mistralai SDK's own examples use (3.11).
 MISTRAL_DEFAULT_MODEL = "mistral-large-latest"
 #: Cohere: Command A, the model the cohere SDK's own v2 chat reference uses.
@@ -96,8 +98,9 @@ GROQ_DEFAULT_MODEL: str | None = None
 #: No default. Together retired the previous default
 #: (``meta-llama/Llama-3.3-70B-Instruct-Turbo``) from serverless. Pass ``model=``.
 TOGETHER_DEFAULT_MODEL: str | None = None
-#: OpenRouter: listed on OpenRouter's model catalogue when last checked.
-OPENROUTER_DEFAULT_MODEL = "openai/gpt-4o-mini"
+#: No default: OpenRouter is a gateway to other vendors' models, so there is
+#: no model that is "OpenRouter's". Pass ``model=`` (``vendor/model``).
+OPENROUTER_DEFAULT_MODEL: str | None = None
 #: No default: an Ollama server serves whatever was pulled onto it. Pass ``model=``.
 OLLAMA_DEFAULT_MODEL: str | None = None
 #: Bedrock (``bedrock-runtime`` Converse): Claude Opus 5.5 through the global
@@ -117,14 +120,13 @@ DEFAULT_MODELS: dict[str, str] = {
     "gemini": GEMINI_DEFAULT_MODEL,
     "mistral": MISTRAL_DEFAULT_MODEL,
     "cohere": COHERE_DEFAULT_MODEL,
-    "openrouter": OPENROUTER_DEFAULT_MODEL,
     "bedrock": BEDROCK_DEFAULT_MODEL,
 }
 
 #: Providers with no default model: constructing one without ``model=`` raises
 #: ``ValueError`` rather than sending a guessed id that fails on every call.
 MODEL_REQUIRED_PROVIDERS: frozenset[str] = frozenset(
-    {"azure_openai", "groq", "together", "ollama", "huggingface"}
+    {"azure_openai", "groq", "together", "openrouter", "ollama", "huggingface"}
 )
 
 
@@ -637,12 +639,17 @@ class ModelProvider(ABC):
         truncated: tuple[str, ...],
         refused: tuple[str, ...] = (),
         failed: tuple[str, ...] = (),
+        finished: tuple[str, ...] | None = None,
     ) -> str:
         """Return ``text``, or raise the typed error its finish reason calls for.
 
         Shared by the providers whose response is ``(text, finish reason)``.
-        The comparison is case-insensitive; an unknown or missing reason is
-        treated as finished, and blank text is always :class:`EmptyResponseError`.
+        The comparison is case-insensitive and blank text is always
+        :class:`EmptyResponseError`. A missing reason is treated as finished.
+        An *unrecognised* one is too, unless ``finished`` lists the reasons
+        that mean a normal stop -- then anything else is a
+        :class:`ProviderResponseError`, for vendors that keep adding ways for
+        a generation to end badly.
         """
         body: str = text if isinstance(text, str) else ""
         reason = finish.lower() if isinstance(finish, str) else None
@@ -661,7 +668,8 @@ class ModelProvider(ABC):
                 stop_reason=finish,
                 partial_text=body,
             )
-        if reason is not None and reason in failed:
+        unexpected = finished is not None and reason is not None and reason not in finished
+        if reason is not None and (reason in failed or unexpected):
             raise self._response_error(
                 ProviderResponseError,
                 f"did not produce a usable completion (finish reason {finish})",
@@ -994,6 +1002,14 @@ class OpenAIProvider(ModelProvider):
                 raise ImportError(
                     "OpenAIProvider requires the 'openai' package: pip install openai"
                 ) from exc
+            if not self._api_key and self.api_key_env != "OPENAI_API_KEY":
+                # Given api_key=None the openai SDK falls back to
+                # OPENAI_API_KEY -- which would send the user's OpenAI key to
+                # another company's endpoint. Refuse instead.
+                raise ValueError(
+                    f"The {self.name!r} provider needs an API key: set {self.api_key_env} "
+                    "or pass api_key=. (OPENAI_API_KEY is not used for this provider.)"
+                )
             kwargs: dict[str, Any] = {"api_key": self._api_key, **self._client_kwargs()}
             if self._base_url:
                 kwargs["base_url"] = self._base_url
@@ -1184,8 +1200,9 @@ class OpenRouterProvider(_OpenAICompatibleProvider):
     api_key_env = "OPENROUTER_API_KEY"
     default_base_url = "https://openrouter.ai/api/v1"
 
-    def __init__(self, model: str = OPENROUTER_DEFAULT_MODEL, **kw: Any):
-        super().__init__(model, **kw)
+    def __init__(self, model: str | None = OPENROUTER_DEFAULT_MODEL, **kw: Any):
+        hint = "pass an OpenRouter model id (vendor/model) as model="
+        super().__init__(_require_model(self.name, model, hint), **kw)
 
 
 class OllamaProvider(_OpenAICompatibleProvider):
@@ -1374,6 +1391,7 @@ class GeminiProvider(ModelProvider):
             finish,
             truncated=("max_tokens", "2"),
             refused=tuple(r.lower() for r in _GEMINI_BLOCKED) + ("3", "4"),
+            finished=("stop", "1"),
         )
 
     def complete_json(self, prompt: str, schema: dict[str, Any], **overrides: Any) -> str:
@@ -1426,6 +1444,17 @@ class GeminiProvider(ModelProvider):
                 TruncatedResponseError,
                 "stopped at its token limit (finish_reason=MAX_TOKENS) before finishing; "
                 "raise max_tokens",
+                stop_reason=finish,
+                partial_text=text,
+            )
+        if finish is not None and finish != "STOP":
+            # Allow-list, not block-list: Gemini keeps adding finish reasons
+            # (MALFORMED_FUNCTION_CALL, UNEXPECTED_TOOL_CALL, MALFORMED_RESPONSE,
+            # OTHER, ...) and each new one used to pass as a normal answer,
+            # partial text and all.
+            raise self._response_error(
+                ProviderResponseError,
+                f"did not finish normally (finish_reason={finish})",
                 stop_reason=finish,
                 partial_text=text,
             )

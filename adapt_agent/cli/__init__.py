@@ -310,14 +310,12 @@ def _prog_name() -> str:
     return invoked if invoked in _PROG_NAMES else "adapt-agent"
 
 
-def main(args: list[str] | None = None) -> int:
-    """Main entry point for the CLI.
+def build_parser() -> argparse.ArgumentParser:
+    """The command-line parser: every command and every flag it accepts.
 
-    Args:
-        args: Optional command-line arguments (defaults to ``sys.argv``).
-
-    Returns:
-        Process exit code (0 on success, non-zero on error).
+    Separate from :func:`main` so the interface can be inspected without
+    running a command -- by the docs, and by the test that records the public
+    surface so a removed or renamed flag shows up in review.
     """
     parser = argparse.ArgumentParser(
         prog=_prog_name(),
@@ -538,12 +536,33 @@ def main(args: list[str] | None = None) -> int:
             _add_optimize_result_arguments(sub)
             sub.add_argument("--verbose", action="store_true", help="Log each trial.")
 
+    return parser
+
+
+def _subcommands(parser: argparse.ArgumentParser) -> dict[str, argparse.ArgumentParser]:
+    """``{command name: its parser}`` for a parser built by :func:`build_parser`."""
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return dict(action.choices)
+    return {}
+
+
+def main(args: list[str] | None = None) -> int:
+    """Main entry point for the CLI.
+
+    Args:
+        args: Optional command-line arguments (defaults to ``sys.argv``).
+
+    Returns:
+        Process exit code (0 on success, non-zero on error).
+    """
+    parser = build_parser()
     parsed_args, unknown = parser.parse_known_args(args)
     if unknown:
         # argparse reports a leftover flag from the top-level parser, whose
         # usage line lists only the commands. Report it from the command that
         # was actually typed, so the usage shown is the one that helps.
-        owner = subparsers.choices.get(parsed_args.command or "", parser)
+        owner = _subcommands(parser).get(parsed_args.command or "", parser)
         owner.error(f"unrecognized arguments: {' '.join(unknown)}")
 
     if not parsed_args.command:
@@ -2136,4 +2155,4 @@ if __name__ == "__main__":
     sys.exit(main())
 
 
-__all__ = ["main", "load_config", "validate_config"]
+__all__ = ["main", "build_parser", "load_config", "validate_config"]

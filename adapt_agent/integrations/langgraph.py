@@ -473,6 +473,16 @@ def _tool_message(request: Any, content: str, *, status: str) -> Any:
 # -- model-call governance -------------------------------------------------------
 
 
+def _run_handle(request: Any) -> Any:
+    """What tells one invocation of the graph from another, or ``None``.
+
+    LangGraph builds a new ``Runtime`` for every node it runs, so the runtime
+    itself identifies a model call, not a run. Its ``stream_writer`` is created
+    once per invocation and handed to every node of it (subgraphs included).
+    """
+    return getattr(getattr(request, "runtime", None), "stream_writer", None)
+
+
 class _ModelGovernor:
     """The ``wrap_model_call`` logic: screen input, run, screen output."""
 
@@ -485,7 +495,7 @@ class _ModelGovernor:
         self.observer = observer
         # Messages already screened clean in the same run. The request carries
         # the whole history on every model call; rescanning it is quadratic.
-        # The run is LangGraph's `Runtime`, one per invocation of the graph.
+        # A run is one invocation of the graph -- see `_run_handle`.
         self.runs = RunScreens()
 
     def wrap(self, request: Any, handler: Callable[[Any], Any]) -> Any:
@@ -506,7 +516,7 @@ class _ModelGovernor:
         state = policy_state(request.messages, request.state, request.runtime)
         screened = _screenable(request.messages)
         if isinstance(screened, list):
-            seen = self.runs.for_run(getattr(request, "runtime", None))
+            seen = self.runs.for_run(_run_handle(request))
             threats = review_history(self.controls, screened, seen, state=state)
         else:
             threats = self.controls.review_input(screened, state=state)

@@ -228,7 +228,7 @@ def test_together_judge_scores_offline():
 
 
 def test_openrouter_judge_scores_offline():
-    judge = OpenRouterJudge(client=FakeOpenAIClient(SCORE_JSON))
+    judge = OpenRouterJudge(model="vendor/some-model", client=FakeOpenAIClient(SCORE_JSON))
     assert judge.score("i", "o").score == pytest.approx(0.8)
     assert isinstance(judge.provider, OpenRouterProvider)
 
@@ -258,12 +258,12 @@ def test_azure_judge_scores_offline():
         (ClaudeJudge, "claude-opus-5-5"),
         (OpenAIJudge, "gpt-5.6-luna"),
         (AzureOpenAIJudge, None),
-        (GeminiJudge, "gemini-3.5-flash"),
+        (GeminiJudge, "gemini-3.8-flash"),
         (MistralJudge, "mistral-large-latest"),
         (CohereJudge, "command-a-03-2025"),
         (GroqJudge, None),
         (TogetherJudge, None),
-        (OpenRouterJudge, "openai/gpt-4o-mini"),
+        (OpenRouterJudge, None),
         (OllamaJudge, None),
         (BedrockJudge, "global.anthropic.claude-opus-5-5"),
         (HuggingFaceJudge, None),
@@ -310,7 +310,9 @@ def test_get_judge_routing(name, cls):
     assert isinstance(judge, cls)
 
 
-@pytest.mark.parametrize("name", ["azure_openai", "groq", "together", "ollama", "huggingface"])
+@pytest.mark.parametrize(
+    "name", ["azure_openai", "groq", "together", "openrouter", "ollama", "huggingface"]
+)
 def test_providers_without_a_verifiable_default_require_a_model(name, monkeypatch):
     # A guessed model id fails every call with a 404; asking is better.
     monkeypatch.delenv("AZURE_OPENAI_DEPLOYMENT", raising=False)

@@ -509,7 +509,7 @@ def test_together_config():
 
 
 def test_openrouter_config():
-    p = OpenRouterProvider(client=FakeOpenAIClient())
+    p = OpenRouterProvider("openai/gpt-4o-mini", client=FakeOpenAIClient())
     assert p.api_key_env == "OPENROUTER_API_KEY"
     assert p.default_base_url == "https://openrouter.ai/api/v1"
     assert p._base_url == "https://openrouter.ai/api/v1"
@@ -571,7 +571,7 @@ def test_gemini_provider_with_injected_client():
     client = FakeGeminiClient("hello gemini")
     p = GeminiProvider(client=client)
     assert p.complete("prompt") == "hello gemini"
-    assert client.models.last["model"] == "gemini-3.5-flash"
+    assert client.models.last["model"] == "gemini-3.8-flash"
     assert client.models.last["contents"] == "prompt"
     # Gemini's own default temperature is used unless one is asked for:
     # Google advises against lowering it on current models.

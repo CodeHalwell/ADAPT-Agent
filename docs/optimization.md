@@ -394,9 +394,9 @@ Measured the same way as the tables above (300 runs per row, five folds):
 
 | Golden rows | Candidates | Reported an improvement when none exists |
 | --- | --- | --- |
-| 40 | 10 | 4 / 300 (1.3%) |
-| 40 | 50 | 11 / 300 (3.7%) |
-| 100 | 50 | 14 / 300 (4.7%) |
+| 40 | 10 | 3 / 300 (1.0%) |
+| 40 | 50 | 10 / 300 (3.3%) |
+| 100 | 50 | 13 / 300 (4.3%) |
 
 | Golden rows | Real gain (0.60 → 0.80) applied and verified |
 | --- | --- |
