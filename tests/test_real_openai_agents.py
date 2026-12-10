@@ -53,6 +53,26 @@ def _offline_sdk(monkeypatch):
     # or not. Tools are built inside each test, after this takes effect.
     monkeypatch.setenv("PYDANTIC_DISABLE_PLUGINS", "__all__")
     yield
+    _close_sdk_default_loop()
+
+
+def _close_sdk_default_loop() -> None:
+    """Close the loop ``Runner.run_sync`` leaves installed on this thread.
+
+    The SDK creates a default event loop for its sync entry point and never
+    closes it. Left to the garbage collector it surfaces as an "unclosed event
+    loop" ResourceWarning inside whichever later test happens to be running,
+    which the suite's warnings-as-errors turns into a failure there.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            loop = asyncio.get_event_loop_policy().get_event_loop()
+        except RuntimeError:
+            return
+    if not loop.is_running() and not loop.is_closed():
+        loop.close()
+    asyncio.set_event_loop(None)
 
 
 def _firewall() -> Firewall:

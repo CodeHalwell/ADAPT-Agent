@@ -772,8 +772,10 @@ def _check_training_config(config_file: str) -> tuple[Any, list[str]]:
     reported here -- it is the commonest reason a run that "validated" then
     fails at its first step.
     """
+    import dataclasses
     from pathlib import Path
 
+    from adapt_agent.optimization import config as training
     from adapt_agent.optimization.config import load_training_config
 
     try:
@@ -792,7 +794,33 @@ def _check_training_config(config_file: str) -> tuple[Any, list[str]]:
         candidate = Path(str(raw))
         if not candidate.exists() and not (config_dir / candidate).exists():
             errors.append(f"{label}: no such file {str(raw)!r}")
+            continue
+        # Load it: a file that exists but does not parse, or has no rows, fails
+        # the run at its first step just the same.
+        try:
+            rows = training.build_dataset(dataclasses.replace(config.dataset, path=str(raw)))
+        except Exception as exc:  # noqa: BLE001 - reported, not raised
+            errors.append(f"{label}: {exc}")
+            continue
+        if not rows:
+            errors.append(f"{label}: {str(raw)!r} has no rows")
+    # The metrics and the primary metric are resolved when the harness is
+    # built. A stand-in takes the judge's place: building the real one needs
+    # its SDK and usually a key, which a validation step should not.
+    try:
+        training.build_harness(config, _JudgeStandIn() if config.judge is not None else None)
+    except Exception as exc:  # noqa: BLE001 - reported, not raised
+        errors.append(str(exc))
     return config, errors
+
+
+class _JudgeStandIn:
+    """Supplies the judge's metric by name so a harness can be built without a model."""
+
+    def as_metric(self, name: str = "judge", **_: Any) -> Any:
+        from adapt_agent.optimization.metrics import Metric
+
+        return Metric(name, lambda output, expected: 0.0)
 
 
 def _training_config_summary(config: Any) -> dict[str, Any]:
@@ -1648,6 +1676,10 @@ def _check_writable_path(path: str, flag: str, extensions: tuple[str, ...] | Non
         )
     if os.path.isdir(path):
         raise ValueError(f"{flag} {path!r} is a directory, not a file")
+    if os.path.exists(path) and not os.access(path, os.W_OK):
+        # The directory being writable is not enough: an existing read-only
+        # file there fails at the very end, when the result is written.
+        raise ValueError(f"{flag} {path!r} exists and is not writable")
     parent = os.path.dirname(os.path.abspath(path))
     try:
         os.makedirs(parent, exist_ok=True)
@@ -1682,9 +1714,77 @@ def _run_limits(args: Any) -> tuple[dict[str, Any], float | None]:
     }
     checkpoint = getattr(args, "checkpoint", None)
     if checkpoint:
-        _check_writable_path(checkpoint, "--checkpoint")
         limits["checkpoint_path"] = checkpoint
     return limits, getattr(args, "timeout", None)
+
+
+class _FirstEvaluation:
+    """Records the first evaluation an optimization run makes: its baseline.
+
+    An ``OptimizationResult`` carries scores, not the rows behind them, so a
+    baseline in which every call to the agent failed looks like any other 0.0
+    -- and a search over an agent that cannot run reports "no improvement" and
+    exits 0. ``evaluate`` already refuses that; this lets ``optimize`` and
+    ``train`` do the same, for the harness either of them builds.
+    """
+
+    def __init__(self) -> None:
+        self.report: Any = None
+        self._original: Any = None
+
+    def __enter__(self) -> "_FirstEvaluation":
+        from adapt_agent.optimization.evaluation import EvaluationHarness
+
+        original = self._original = EvaluationHarness.evaluate
+        recorder = self
+
+        def evaluate(harness: Any, *args: Any, **kwargs: Any) -> Any:
+            report = original(harness, *args, **kwargs)
+            if recorder.report is None:
+                recorder.report = report
+            return report
+
+        EvaluationHarness.evaluate = evaluate  # type: ignore[method-assign,assignment]
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        from adapt_agent.optimization.evaluation import EvaluationHarness
+
+        EvaluationHarness.evaluate = self._original  # type: ignore[method-assign]
+
+    def nothing_measured(self) -> str:
+        """Why the baseline measured nothing, or ``""`` when it measured something."""
+        report = self.report
+        total = getattr(report, "n_evaluated", 0) if report is not None else 0
+        if not total:
+            return ""
+        if getattr(report, "n_agent_errors", 0) == total:
+            cause = next(
+                (str(r.error) for r in report.results if getattr(r, "error", None)),
+                "",
+            )
+            detail = f" First error: {cause}" if cause else ""
+            return (
+                f"every call to the agent failed on the baseline ({total}/{total} rows), so "
+                f"nothing was measured and there is nothing to optimise.{detail}"
+            )
+        if getattr(report, "n_transient_errors", 0) == total:
+            return (
+                f"every baseline row was dropped as a transient failure ({total}/{total}); "
+                "no score exists to optimise against."
+            )
+        return ""
+
+
+def _checkpoint_has_measurements(args: Any) -> bool:
+    """Whether a resumed run may read its baseline back instead of measuring it."""
+    checkpoint = getattr(args, "checkpoint", None)
+    if not checkpoint:
+        return False
+    try:
+        return os.path.getsize(str(checkpoint)) > 0
+    except OSError:
+        return False
 
 
 #: Exit status for a run stopped by Ctrl-C (the shell convention, 128 + SIGINT).
@@ -1754,10 +1854,34 @@ def _check_result_paths(args: Any) -> None:
     output = getattr(args, "output", None)
     if output:
         _check_writable_path(output, "--output")
+    checkpoint = getattr(args, "checkpoint", None)
+    if checkpoint:
+        _check_writable_path(checkpoint, "--checkpoint")
 
 
-def _finish_optimization(args: Any, result: Any, title: str) -> int:
+def _finish_optimization(args: Any, result: Any, title: str, unmeasured: str = "") -> int:
     """Save, export, print and gate an optimization result (``optimize`` and ``train``)."""
+    if unmeasured:
+        # Nothing was measured, so there is no result to save, print or gate.
+        payload = result.to_dict()
+        payload["status"] = "error"
+        payload["error"] = unmeasured
+        payload["gates"] = {"passed": False, "exit_code": EXIT_ERRORS, "failures": [unmeasured]}
+        output = getattr(args, "output", None)
+        if output:
+            try:
+                with open(output, "w", encoding="utf-8") as handle:
+                    json.dump(payload, handle, indent=2, default=str)
+                    handle.write("\n")
+            except OSError as exc:
+                return _fail(exc, args.json)
+        if args.json:
+            print(json.dumps(payload, indent=2, default=str))
+        else:
+            print(f"ERROR: {unmeasured}")
+            if getattr(args, "save_config", None):
+                print("  --save-config was not written.")
+        return EXIT_ERRORS
     save_path = getattr(args, "save_config", None)
     output = getattr(args, "output", None)
     # `improved` is the library's verdict: a significant gain that the final
@@ -1840,12 +1964,14 @@ def _cmd_optimize(args: Any) -> int:
     from adapt_agent.optimization import EvaluationHarness
 
     try:
-        _check_result_paths(args)
+        # Values first, paths second: checking a path creates its directory,
+        # and a run refused for `--max-evals 0` should leave nothing behind.
         if args.concurrency < 1:
             raise ValueError("--concurrency must be at least 1")
         if args.max_evals < 1:
             raise ValueError("--max-evals must be at least 1")
         limits, timeout = _run_limits(args)
+        _check_result_paths(args)
         target = _build_target(args)
         dataset = _load_dataset(args.data)
         val_dataset = _load_dataset(args.val_data) if args.val_data else None
@@ -1872,13 +1998,18 @@ def _cmd_optimize(args: Any) -> int:
         )
     except Exception as exc:
         return _fail(exc, args.json)
-    try:
-        result = optimizer.optimize(target, dataset, val_dataset=val_dataset)
-    except (KeyboardInterrupt, Exception) as exc:
-        return _report_interrupted(args, exc)
+    resumed = _checkpoint_has_measurements(args)
+    with _FirstEvaluation() as first:
+        try:
+            result = optimizer.optimize(target, dataset, val_dataset=val_dataset)
+        except (KeyboardInterrupt, Exception) as exc:
+            return _report_interrupted(args, exc)
 
     return _finish_optimization(
-        args, result, f"Optimized '{args.target}' with strategy '{args.optimizer}':"
+        args,
+        result,
+        f"Optimized '{args.target}' with strategy '{args.optimizer}':",
+        unmeasured="" if resumed else first.nothing_measured(),
     )
 
 
@@ -1973,6 +2104,7 @@ def _cmd_train(args: Any) -> int:
         return _report_training_check(args.config_file, args.json)
 
     try:
+        limits, timeout = _run_limits(args)
         _check_result_paths(args)
         # A config names its target as `module:attribute`, and the module usually
         # sits beside the config. Make that directory importable too (appended,
@@ -1982,16 +2114,22 @@ def _cmd_train(args: Any) -> int:
         config_dir = os.path.dirname(os.path.abspath(args.config_file))
         if config_dir not in sys.path:
             sys.path.append(config_dir)
-        limits, timeout = _run_limits(args)
         config = load_training_config(args.config_file)
     except Exception as exc:
         return _fail(exc, args.json)
-    try:
-        result = run_training(config, timeout=timeout, **limits)
-    except (KeyboardInterrupt, Exception) as exc:
-        return _report_interrupted(args, exc)
+    resumed = _checkpoint_has_measurements(args)
+    with _FirstEvaluation() as first:
+        try:
+            result = run_training(config, timeout=timeout, **limits)
+        except (KeyboardInterrupt, Exception) as exc:
+            return _report_interrupted(args, exc)
 
-    return _finish_optimization(args, result, f"Trained from '{args.config_file}':")
+    return _finish_optimization(
+        args,
+        result,
+        f"Trained from '{args.config_file}':",
+        unmeasured="" if resumed else first.nothing_measured(),
+    )
 
 
 if __name__ == "__main__":

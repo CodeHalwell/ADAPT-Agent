@@ -710,3 +710,143 @@ def test_a_runner_with_an_optimizable_agent_target_is_an_error_not_a_dropped_fla
     args = _optimize(module, data, "--runner", f"{module}:flat")
     assert main(args) == cli.EXIT_COULD_NOT_RUN
     assert "--runner cannot be combined" in capsys.readouterr().out
+
+
+# -- audit follow-ups: an agent that cannot run, and checks that cost nothing --
+
+_BROKEN = """
+STATE = {"prompt": "a"}
+
+
+def run(q):
+    raise RuntimeError("the model endpoint is not configured")
+
+
+def build():
+    from adapt_agent.optimization import OptimizableAgent, Parameter, ParameterKind
+
+    p = Parameter(
+        "agent.prompt",
+        ParameterKind.PROMPT,
+        candidates=["a", "b"],
+        getter=lambda: STATE["prompt"],
+        setter=lambda v: STATE.__setitem__("prompt", v),
+        component="agent",
+    )
+    return OptimizableAgent.from_callable(run, parameters=[p], name="agent")
+
+
+agent = build()
+"""
+
+
+@pytest.fixture()
+def broken(env, monkeypatch):
+    _, data, tmp_path = env
+    (tmp_path / "broken_app.py").write_text(_BROKEN, encoding="utf-8")
+    monkeypatch.delitem(sys.modules, "broken_app", raising=False)
+    yield data, tmp_path
+    sys.modules.pop("broken_app", None)
+
+
+def test_optimizing_an_agent_that_fails_every_call_is_an_error_not_a_result(broken, capsys):
+    """It used to print 'no improving configuration found' and exit 0."""
+    data, tmp_path = broken
+    saved = tmp_path / "tuned.yaml"
+    args = _optimize("broken_app", data, "--save-config", str(saved))
+    assert main(args) == cli.EXIT_ERRORS
+    out = capsys.readouterr().out
+    assert "every call to the agent failed on the baseline (12/12 rows)" in out
+    assert "the model endpoint is not configured" in out
+    assert not saved.exists()
+
+    assert main([*_optimize("broken_app", data), "--json"]) == cli.EXIT_ERRORS
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "error" and payload["gates"]["exit_code"] == cli.EXIT_ERRORS
+
+
+def test_training_an_agent_that_fails_every_call_is_an_error_too(broken, capsys):
+    data, tmp_path = broken
+    config = pathlib.Path(_write_config(tmp_path, "broken_app", data))
+    config.write_text(config.read_text(encoding="utf-8").replace(":run", ":agent"), "utf-8")
+    assert main(["train", str(config)]) == cli.EXIT_ERRORS
+    assert "every call to the agent failed on the baseline" in capsys.readouterr().out
+
+
+def test_the_evaluation_recorder_puts_the_harness_back(broken):
+    from adapt_agent.optimization.evaluation import EvaluationHarness
+
+    data, _ = broken
+    before = EvaluationHarness.evaluate
+    main(_optimize("broken_app", data))
+    assert EvaluationHarness.evaluate is before
+
+
+@pytest.mark.parametrize(
+    "bad", [["--max-evals", "0"], ["--concurrency", "0"], ["--max-seconds", "0"]]
+)
+def test_a_refused_flag_leaves_no_directory_behind(bad, env, capsys):
+    """Path checks create the parent directory, so they must come after the cheap checks."""
+    module, data, tmp_path = env
+    target = tmp_path / "made" / "by" / "accident" / "tuned.yaml"
+    args = _optimize(module, data, *bad, "--save-config", str(target))
+    assert main(args) == cli.EXIT_COULD_NOT_RUN
+    assert not (tmp_path / "made").exists()
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or getattr(__import__("os"), "geteuid", lambda: 1)() == 0,
+    reason="needs a user for whom a read-only file is not writable",
+)
+@pytest.mark.parametrize("flag", ["--save-config", "--output", "--checkpoint"])
+def test_an_existing_read_only_target_is_refused_before_the_run(flag, env, capsys):
+    module, data, tmp_path = env
+    target = tmp_path / ("locked.json" if flag != "--checkpoint" else "locked.jsonl")
+    target.write_text("{}", encoding="utf-8")
+    target.chmod(0o444)
+    assert main(_optimize(module, data, flag, str(target))) == cli.EXIT_COULD_NOT_RUN
+    assert "exists and is not writable" in capsys.readouterr().out
+    assert _calls(tmp_path, module) == 0
+
+
+def test_the_read_only_check_itself(tmp_path, monkeypatch):
+    """The same check, independent of who runs the suite."""
+    target = tmp_path / "locked.json"
+    target.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(cli.os, "access", lambda path, mode: str(path) != str(target))
+    with pytest.raises(ValueError, match="exists and is not writable"):
+        cli._check_writable_path(str(target), "--output")
+
+
+def test_check_loads_the_dataset_rather_than_only_finding_it(env, capsys):
+    module, _, tmp_path = env
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("", encoding="utf-8")
+    config = _write_config(tmp_path, module, str(empty))
+    assert main(["train", config, "--check"]) == cli.EXIT_COULD_NOT_RUN
+    assert "has no rows" in capsys.readouterr().out
+
+    broken_rows = tmp_path / "broken.jsonl"
+    broken_rows.write_text('{"input": "q", "expected": "a"}\n{not json\n', encoding="utf-8")
+    config = _write_config(tmp_path, module, str(broken_rows), name="t2.yaml")
+    assert main(["train", config, "--check"]) == cli.EXIT_COULD_NOT_RUN
+    assert "dataset.path:" in capsys.readouterr().out
+
+
+def test_check_resolves_the_metrics_as_the_run_would(env, capsys):
+    module, data, tmp_path = env
+    config = pathlib.Path(_write_config(tmp_path, module, data))
+    text = config.read_text(encoding="utf-8")
+    config.write_text(text + "primary_metric: token_f1\n", encoding="utf-8")
+    assert main(["train", str(config), "--check"]) == cli.EXIT_COULD_NOT_RUN
+    assert "token_f1" in capsys.readouterr().out
+    assert module not in sys.modules
+
+
+def test_check_accepts_a_judge_metric_without_building_the_judge(env, capsys):
+    """The judge's metric is the default primary; validating must not need its SDK or a key."""
+    module, data, tmp_path = env
+    config = pathlib.Path(_write_config(tmp_path, module, data))
+    text = config.read_text(encoding="utf-8")
+    config.write_text(text + "judge:\n  provider: anthropic\n", encoding="utf-8")
+    assert main(["train", str(config), "--check"]) == cli.EXIT_OK, capsys.readouterr().out

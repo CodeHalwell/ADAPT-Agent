@@ -199,6 +199,20 @@ def _unwrap_claude_result_message(value: Any) -> Any:
 
 # -- message roles ---------------------------------------------------------------
 
+#: Item ``type`` values that are tool traffic or reasoning, never the answer
+#: (OpenAI Responses input/output items). Specific enough to need no
+#: ``content`` beside them.
+_TOOL_ITEM_TYPES = frozenset(
+    {
+        "function_call",
+        "function_call_output",
+        "computer_call",
+        "computer_call_output",
+        "reasoning",
+        "tool_result",
+    }
+)
+
 _ASSISTANT_ROLES = frozenset({"assistant", "ai", "model", "aimessage", "assistantmessage"})
 _OTHER_ROLES = frozenset(
     {
@@ -237,47 +251,98 @@ def _message_role(item: Any) -> str | None:
     """Classify a stream element as ``"assistant"``, ``"other"`` or unknown.
 
     ``"other"`` covers every speaker whose text is *not* the agent's answer:
-    the user's prompt, a system prompt, a tool result. ``None`` means the
-    element carries no recognisable role (a plain record, a content block, a
-    framework result object), so role filtering does not apply to it.
+    the user's prompt, a system prompt, a tool call or a tool result. ``None``
+    means the element is not recognisably a conversation turn (a plain record,
+    a content block, a framework result object), so role filtering does not
+    apply to it.
 
-    Recognised: a ``role`` (OpenAI/Anthropic dicts and SDK objects, Microsoft
-    Agent Framework's enum-like role), a LangChain ``type`` (``human`` /
-    ``ai`` / ``tool`` / ...), a Google ADK event's ``author`` and
-    ``content.role``, and -- for the Claude Agent SDK, whose message classes
-    carry neither -- the class name (``UserMessage`` / ``AssistantMessage`` /
-    ``SystemMessage``).
+    A ``role`` or ``type`` field alone does not make something a message: a
+    record such as ``{"name": "Ann", "role": "developer"}`` or ``{"type":
+    "tool", "name": "hammer"}`` is data. The element must also carry
+    ``content`` or ``parts``. Recognised: OpenAI / Anthropic / Gemini dicts
+    and SDK objects, Microsoft Agent Framework's enum-like role, a LangChain
+    ``type`` (``human`` / ``ai`` / ``tool`` / ...), OpenAI Responses items
+    (``function_call``, ``function_call_output``, ``reasoning``), a Google
+    ADK event's ``author`` and ``content.role``, Pydantic AI's ``kind``, and
+    -- for the Claude Agent SDK, whose message classes carry neither -- the
+    class name (``UserMessage`` / ``AssistantMessage`` / ``SystemMessage``).
     """
     if item is None or isinstance(item, (str, bytes, int, float, bool)):
         return None
     if isinstance(item, Mapping):
+        if item.get("type") in _TOOL_ITEM_TYPES:
+            return "other"
+        if not ("content" in item or "parts" in item):
+            return None
         for key in ("role", "type"):
             role = _role_token(item.get(key))
             if role is not None:
                 return role
         return None
     try:
-        for name in ("role", "type"):
-            role = _role_token(getattr(item, name, None))
-            if role is not None:
-                return role
+        if getattr(item, "type", None) in _TOOL_ITEM_TYPES:
+            return "other"
         kind = getattr(item, "kind", None)  # Pydantic AI ModelRequest / ModelResponse
         if kind in ("request", "response") and hasattr(item, "parts"):
             return "assistant" if kind == "response" else "other"
+        class_name = type(item).__name__.lower()
+        # Only ``*Message`` class names: a record class that happens to be
+        # called ``Model`` or ``Tool`` is not a conversation turn.
+        by_class = _role_token(class_name) if class_name.endswith("message") else None
         content = getattr(item, "content", None)
-        if content is not None and hasattr(content, "parts"):
+        if content is None and not hasattr(item, "parts"):
+            # No content at all: a Claude ``SystemMessage`` is still a turn
+            # (by class), anything else is not a message.
+            return by_class if not hasattr(item, "content") else (
+                by_class or _role_of_attrs(item)
+            )
+        if hasattr(content, "parts"):  # Google ADK event wrapping a GenAI Content
             role = _role_token(getattr(content, "role", None))
             if role is not None:
                 return role
             if _role_token(getattr(item, "author", None)) == "other":
                 return "other"
+            return by_class
+        return _role_of_attrs(item) or by_class
     except Exception:
         return None
-    class_name = type(item).__name__.lower()
-    # Only ``*Message`` class names: a record class that happens to be called
-    # ``Model`` or ``Tool`` is not a conversation turn.
-    return _role_token(class_name) if class_name.endswith("message") else None
 
+
+def _role_of_attrs(item: Any) -> str | None:
+    for name in ("role", "type"):
+        role = _role_token(getattr(item, name, None))
+        if role is not None:
+            return role
+    return None
+
+
+def _turn_is_empty(item: Any) -> bool:
+    """Whether an assistant turn is *recognisably* empty, not merely unreadable.
+
+    True for ``content`` that is ``None``, blank, or a list of parts with no
+    text (a turn that only called a tool). False for a shape this module does
+    not know how to read -- that falls back to scanning the stream as before
+    rather than declaring the answer empty.
+    """
+    if isinstance(item, Mapping):
+        if "content" not in item and "parts" not in item:
+            return False
+        content: Any = item.get("content", item.get("parts"))
+    else:
+        if not (hasattr(item, "content") or hasattr(item, "parts")):
+            return False
+        content = getattr(item, "content", None)
+        if content is None and hasattr(item, "parts"):
+            content = getattr(item, "parts", None)
+    if hasattr(content, "parts"):
+        content = getattr(content, "parts", None)
+    if content is None:
+        return True
+    if isinstance(content, str):
+        return not content.strip()
+    if isinstance(content, Sequence) and not isinstance(content, bytes):
+        return not _parts_text(content)
+    return False
 
 def _is_maf_response(value: Any) -> bool:
     """Microsoft Agent Framework ``AgentResponse`` / ``ChatResponse``.
@@ -383,6 +448,47 @@ def _unwrap_object_attrs(value: Any) -> Any:
     return None
 
 
+#: Content-part ``type`` values that never carry the answer, even when the
+#: part has a ``text`` field of its own.
+_NON_ANSWER_PART_TYPES = frozenset(
+    {
+        "thinking",
+        "redacted_thinking",
+        "reasoning",
+        "tool_use",
+        "server_tool_use",
+        "tool_result",
+        "function_call",
+        "function_call_output",
+    }
+)
+
+
+def _is_message_mapping(value: Any) -> bool:
+    """A chat message as a plain dict: a speaker plus ``content`` or ``parts``.
+
+    ``{"role": "assistant", "content": [...]}`` (OpenAI / Anthropic),
+    ``{"role": "model", "parts": [...]}`` (Gemini), ``{"type": "ai", "content":
+    ...}`` (a dumped LangChain message).
+    """
+    if not isinstance(value, Mapping):
+        return False
+    if not ("role" in value or "type" in value):
+        return False
+    return "content" in value or "parts" in value
+
+
+def _unwrap_message_mapping(value: Any) -> Any:
+    content = value.get("content", value.get("parts"))
+    if isinstance(content, str):
+        return content
+    if isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
+        return _parts_text(content)
+    if isinstance(content, Mapping) and isinstance(content.get("parts"), Sequence):
+        return _parts_text(content["parts"])
+    return None
+
+
 def _parts_text(parts: Sequence[Any]) -> str | None:
     """Join the text carried by content parts (dicts, part objects, or strings).
 
@@ -394,8 +500,16 @@ def _parts_text(parts: Sequence[Any]) -> str | None:
         if isinstance(part, str):
             text: Any = part
         elif isinstance(part, Mapping):
+            if part.get("type") in _NON_ANSWER_PART_TYPES or part.get("thought") is True:
+                continue
             text = part.get("text")
         else:
+            # A Gemini thought part carries ``text`` too (``thought=True``);
+            # it is the model's reasoning, not its answer.
+            if getattr(part, "type", None) in _NON_ANSWER_PART_TYPES:
+                continue
+            if getattr(part, "thought", None) is True:
+                continue
             text = getattr(part, "text", None)
         if isinstance(text, str) and text:
             texts.append(text)
@@ -415,6 +529,7 @@ _BUILTIN_EXTRACTORS: list[tuple[str, ExtractorPredicate, ExtractorFn]] = [
     ("claude_result_message", _is_claude_result_message, _unwrap_claude_result_message),
     ("microsoft_agent_framework_response", _is_maf_response, _unwrap_maf_response),
     ("chat_message", _is_chat_message, _unwrap_chat_message),
+    ("chat_message_mapping", _is_message_mapping, _unwrap_message_mapping),
     ("google_adk_event", _is_adk_event, _unwrap_adk_event),
     ("content_parts", _is_content_parts, _unwrap_content_parts),
     ("mapping_keys", _is_mapping, _unwrap_mapping),
@@ -797,6 +912,7 @@ def _extract_sequence(value: Sequence[Any], depth: int) -> Any:
     if not value:
         return ""
     conversation = False
+    unreadable = False
     for item in reversed(value):
         if _is_error_result(item):
             # The run ended in an error result (e.g. Claude ``error_max_turns``):
@@ -811,14 +927,18 @@ def _extract_sequence(value: Sequence[Any], depth: int) -> Any:
             conversation = True
             continue
         extracted = _extract(item, depth - 1)
-        if role == "assistant":
+        if isinstance(extracted, str) and extracted.strip():
+            return extracted
+        if role == "assistant" and _turn_is_empty(item):
             # The *final* assistant turn is the answer. If it is empty (the
             # run stopped on a tool call, or the model returned nothing), the
             # output is empty -- an earlier turn's text is not the answer.
-            return extracted if isinstance(extracted, str) else ""
-        if isinstance(extracted, str) and extracted.strip():
-            return extracted
-    if conversation:
+            # A turn this module simply cannot read is different: the scan
+            # carries on, as it always did.
+            return ""
+        if role == "assistant":
+            unreadable = True
+    if conversation and not unreadable:
         # A conversation with no assistant turn at all: the agent said nothing.
         return ""
     # No element yielded text: hand the sequence back unchanged so structured

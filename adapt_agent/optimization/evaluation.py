@@ -415,6 +415,11 @@ class ExampleResult:
     #: The dataset row's ``id`` (from its metadata), when it has one. Used to
     #: match rows across runs in a baseline comparison.
     row_id: str | None = None
+    #: Metrics that declared themselves *not applicable* to this row (raised
+    #: ``MetricNotApplicable`` -- e.g. a reference metric on a row with no
+    #: ``expected``). The row is left out of those metrics' means; it is not a
+    #: metric error and not a failure of the agent.
+    not_applicable: tuple[str, ...] = ()
 
     @property
     def primary_ok(self) -> bool:
@@ -490,6 +495,11 @@ class EvaluationReport:
     #: call budget (``Optimizer(max_agent_calls=...)``) counts. ``0`` on a
     #: hand-built report.
     n_agent_calls: int = 0
+    #: Rows each metric declared itself not applicable to (see
+    #: :attr:`ExampleResult.not_applicable`), metric name -> count. Such rows
+    #: are outside that metric's denominator; metrics that applied everywhere
+    #: are absent.
+    n_not_applicable: dict[str, int] = field(default_factory=dict)
 
     @property
     def n_agent_errors(self) -> int:
@@ -602,7 +612,7 @@ class EvaluationReport:
         cutoff = self.failure_threshold if threshold is None else threshold
         out: list[ExampleResult] = []
         for r in self.results:
-            if name in r.transient_metrics:
+            if name in r.transient_metrics or name in r.not_applicable:
                 continue
             agent_failed = r.error is not None and not r.transient
             if agent_failed or r.scores.get(name, 0.0) < cutoff:
@@ -622,7 +632,9 @@ class EvaluationReport:
         return [
             r
             for r in self.results
-            if metric not in r.transient_metrics and r.scores.get(metric, 0.0) < threshold
+            if metric not in r.transient_metrics
+            and metric not in r.not_applicable
+            and r.scores.get(metric, 0.0) < threshold
         ]
 
     def to_dict(self) -> dict[str, Any]:
@@ -637,6 +649,7 @@ class EvaluationReport:
             "is_complete": self.is_complete,
             "partial_metrics": self.partial_metrics,
             "metric_samples": dict(self.metric_samples),
+            "n_not_applicable": dict(self.n_not_applicable),
             "avg_latency": self.avg_latency,
             "n_agent_calls": self.n_agent_calls,
             "usage": dict(self.usage),
@@ -783,7 +796,8 @@ class EvaluationHarness:
         self.concurrency = max(1, concurrency)
         self.retry = DEFAULT_RETRY_POLICY if retry is None else retry
         self._attribute_judge_usage = True
-        self._last_judge_usage: dict[int, Any] = {}
+        self._last_judge_usage: dict[Any, Any] = {}
+        self._metric_provider_cache: dict[int, list[Any]] = {}
 
     def _reset_judge_usage(self, concurrency: int) -> None:
         # Judge usage is attributed per row only when rows are scored one at a
@@ -1157,6 +1171,7 @@ class EvaluationHarness:
         """Apply the output extractor and every metric. Shared by both paths."""
         scored = self._score_output(index, example, output)
         transient_metrics = scored["transient_metrics"]
+        not_applicable = tuple(scored.get("not_applicable") or ())
         # Only the *primary* makes the whole row unusable: it is the number the
         # optimizer compares, so a gap there means the row cannot be ranked. A
         # throttled secondary loses its own sample and nothing else -- marking
@@ -1174,6 +1189,7 @@ class EvaluationHarness:
             error="transient metric failure" if transient else None,
             transient=transient,
             transient_metrics=tuple(transient_metrics),
+            not_applicable=not_applicable,
             attempts=attempts,
             metric_errors=scored["metric_errors"],
             usage=scored["usage"],
@@ -1197,13 +1213,22 @@ class EvaluationHarness:
 
         scores: dict[str, float] = {}
         transient_metrics: list[str] = []
+        not_applicable: list[str] = []
         metric_errors: dict[str, str] = {}
         with scoring_raw_output(raw):
             for metric in self.metrics:
                 self._begin_metric_usage(metric)
-                score, metric_transient, error = self._score_with_metric(
-                    metric, output, example, index
-                )
+                try:
+                    score, metric_transient, error = self._score_with_metric(
+                        metric, output, example, index
+                    )
+                except Exception as exc:
+                    if not _is_not_applicable(exc):
+                        raise
+                    # The metric has nothing to say about this row. Its slot
+                    # holds a placeholder zero that no aggregate reads.
+                    score, metric_transient, error = 0.0, False, None
+                    not_applicable.append(metric.name)
                 scores[metric.name] = score
                 if metric_transient:
                     transient_metrics.append(metric.name)
@@ -1218,57 +1243,116 @@ class EvaluationHarness:
             "output": output,
             "scores": scores,
             "transient_metrics": transient_metrics,
+            "not_applicable": not_applicable,
             "metric_errors": metric_errors,
             "usage": usage,
         }
 
     @staticmethod
-    def _metric_provider(metric: Metric) -> Any:
-        judge = getattr(metric, "judge", None)
-        return getattr(judge, "complete", None) if judge is not None else None
+    def _metric_providers(metric: Metric) -> list[Any]:
+        """Every provider ``metric`` may call while scoring a row.
+
+        A judge metric carries its judge as ``metric.judge``. A metric that
+        *dispatches* to judges (``checks`` routes rows to one) may list them as
+        ``metric.judges``; failing that, the judges its function closes over
+        are found by walking the closure, so usage is attributed whether or not
+        the dispatcher advertises them.
+        """
+        found: list[Any] = []
+        seen: set[int] = set()
+
+        def _add_judge(judge: Any) -> None:
+            provider = getattr(judge, "complete", None)
+            if provider is not None and id(provider) not in seen:
+                seen.add(id(provider))
+                found.append(provider)
+
+        def _walk(obj: Any, depth: int) -> None:
+            if obj is None or id(obj) in seen:
+                return
+            seen.add(id(obj))
+            judge = getattr(obj, "judge", None)
+            if judge is not None:
+                _add_judge(judge)
+            try:
+                listed = list(getattr(obj, "judges", None) or ())
+            except TypeError:
+                listed = []
+            for judge in listed:
+                _add_judge(judge)
+            if callable(getattr(obj, "complete", None)) and hasattr(obj, "as_metric"):
+                _add_judge(obj)
+            if depth <= 0:
+                return
+            fn = getattr(obj, "fn", None)
+            for holder in (obj, fn):
+                for cell in getattr(holder, "__closure__", None) or ():
+                    try:
+                        inner = cell.cell_contents
+                    except ValueError:  # an empty cell
+                        continue
+                    if isinstance(inner, (list, tuple)):
+                        for item in inner:
+                            _walk(item, depth - 1)
+                    elif isinstance(inner, dict):
+                        for item in inner.values():
+                            _walk(item, depth - 1)
+                    else:
+                        _walk(inner, depth - 1)
+
+        _walk(metric, 3)
+        return found
 
     def _begin_metric_usage(self, metric: Metric) -> None:
         """Zero this thread's provider usage before a metric call, where supported."""
-        reset = getattr(self._metric_provider(metric), "_reset_thread_usage", None)
-        if callable(reset):
-            try:
-                reset()
-            except Exception:  # noqa: BLE001 -- usage is telemetry, never fatal
-                pass
+        for provider in self._providers_of(metric):
+            reset = getattr(provider, "_reset_thread_usage", None)
+            if callable(reset):
+                try:
+                    reset()
+                except Exception:  # noqa: BLE001 -- usage is telemetry, never fatal
+                    pass
+
+    def _providers_of(self, metric: Metric) -> list[Any]:
+        cached = self._metric_provider_cache.get(id(metric))
+        if cached is None:
+            cached = self._metric_providers(metric)
+            self._metric_provider_cache[id(metric)] = cached
+        return cached
 
     def _judge_usage(self, metric: Metric) -> dict[str, float] | None:
-        """The judge's token usage for the call this metric just made, if any.
+        """The judges' token usage for the call this metric just made, if any.
 
-        A provider that keeps *per-thread* usage (``_thread_usage``; the
-        built-in providers do) is read on every path: each row is scored on one
-        thread, so the reading is that row's own whatever the concurrency.
-        Otherwise only ``last_usage`` exists -- the provider's *latest* call,
-        which under concurrency may belong to another row -- so it is read on
-        the serial path alone, and compared by identity with the previous
-        reading so a metric that made no call is not billed for the last one.
+        Summed over every provider the metric can reach (see
+        :meth:`_metric_providers`). A provider that keeps *per-thread* usage
+        (``_thread_usage``; the built-in providers do) is read on every path:
+        each row is scored on one thread, so the reading is that row's own
+        whatever the concurrency. Otherwise only ``last_usage`` exists -- the
+        provider's *latest* call, which under concurrency may belong to another
+        row -- so it is read on the serial path alone, and compared by identity
+        with the previous reading so a metric that made no call is not billed
+        for the last one.
         """
-        provider = self._metric_provider(metric)
-        read = getattr(provider, "_thread_usage", None)
-        if callable(read):
-            from adapt_agent.optimization.extractors import _usage_numbers as _numbers
-
-            try:
-                found = _numbers(read())
-            except Exception:  # noqa: BLE001 -- usage is telemetry, never fatal
-                found = {}
-            return found if any(v > 0 for v in found.values()) else None
-        if not self._attribute_judge_usage:
-            return None
-        last = getattr(provider, "last_usage", None) if provider is not None else None
-        if last is None:
-            return None
-        key = id(metric)
-        if self._last_judge_usage.get(key) is last:
-            return None
-        self._last_judge_usage[key] = last
         from adapt_agent.optimization.extractors import _usage_numbers
 
-        return _usage_numbers(last) or None
+        total: dict[str, float] = {}
+        for provider in self._providers_of(metric):
+            found: dict[str, float] = {}
+            read = getattr(provider, "_thread_usage", None)
+            if callable(read):
+                try:
+                    found = _usage_numbers(read()) or {}
+                except Exception:  # noqa: BLE001 -- usage is telemetry, never fatal
+                    found = {}
+            elif self._attribute_judge_usage:
+                last = getattr(provider, "last_usage", None)
+                key = (id(metric), id(provider))
+                if last is not None and self._last_judge_usage.get(key) is not last:
+                    self._last_judge_usage[key] = last
+                    found = _usage_numbers(last) or {}
+            for name, value in found.items():
+                total[name] = total.get(name, 0.0) + value
+        return total if any(v > 0 for v in total.values()) else None
 
     # -- multi-turn rows -------------------------------------------------------
 
@@ -1421,6 +1505,7 @@ class EvaluationHarness:
             error="transient metric failure" if transient else None,
             transient=transient,
             transient_metrics=tuple(transient_metrics),
+            not_applicable=tuple(not_applicable),
             attempts=attempts,
             metric_errors=metric_errors,
             usage=usage or None,

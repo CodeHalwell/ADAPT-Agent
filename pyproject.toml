@@ -98,8 +98,11 @@ anthropic = [
 openai = [
     "openai>=3.0",
 ]
+# google-genai 3.x needs Python 3.11; this package supports 3.10, where the 2.x
+# line is the newest that installs. Both floors pass the contract tests.
 gemini = [
-    "google-genai>=3.0",
+    "google-genai>=3.0; python_version >= '3.11'",
+    "google-genai>=2.0; python_version < '3.11'",
 ]
 judges = [
     "adapt-agent[anthropic,openai,gemini]",

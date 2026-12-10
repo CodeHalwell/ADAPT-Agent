@@ -151,9 +151,11 @@ def test_judge_provider_extras_exist_and_are_bounded(pyproject) -> None:
     extras = _extras(pyproject)
     expected = {"anthropic": "anthropic", "openai": "openai", "gemini": "google-genai"}
     for extra, package in expected.items():
-        (req,) = extras[extra]
-        assert _req_name(req) == package
-        assert ">=" in req, f"{extra}: {req!r} has no lower bound"
+        reqs = extras[extra]
+        assert reqs, extra
+        for req in reqs:
+            assert _req_name(req) == package
+            assert ">=" in req, f"{extra}: {req!r} has no lower bound"
     (umbrella,) = extras["judges"]
     inner = re.search(r"\[([^\]]+)\]", umbrella)
     assert inner is not None
@@ -173,7 +175,7 @@ def test_provider_import_errors_name_a_package_an_extra_installs(pyproject) -> N
     source = (ROOT / "adapt_agent" / "optimization" / "providers.py").read_text(encoding="utf-8")
     extras = _extras(pyproject)
     for extra in ("anthropic", "openai"):
-        (req,) = extras[extra]
+        req = extras[extra][0]
         assert f"import {_req_name(req)}" in source
 
 
@@ -232,3 +234,18 @@ def test_the_pypi_readme_has_no_relative_links_or_images() -> None:
         if not re.match(r"(?:https?:|mailto:|#)", target)
     ]
     assert not relative, f"README.md has links PyPI cannot resolve: {relative}"
+
+
+def test_every_provider_extra_installs_on_the_oldest_supported_python(pyproject) -> None:
+    """`google-genai>=3.0` needs Python 3.11 while this package declares 3.10.
+
+    An extra that cannot be installed on a supported interpreter is a broken
+    promise, so a floor above the oldest Python must carry a marker and have a
+    sibling requirement that covers the rest.
+    """
+    assert pyproject["project"]["requires-python"] == ">=3.10"
+    gemini = _extras(pyproject)["gemini"]
+    unmarked = [r for r in gemini if ";" not in r]
+    assert not unmarked, f"gemini needs a per-Python floor, got {unmarked}"
+    markers = sorted(r.split(";", 1)[1].strip() for r in gemini)
+    assert markers == ["python_version < '3.11'", "python_version >= '3.11'"]
