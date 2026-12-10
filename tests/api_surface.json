@@ -379,10 +379,7 @@
       },
       "ParameterKind": {
         "kind": "class",
-        "parameters": [
-          "*args",
-          "**kwds"
-        ]
+        "parameters": null
       },
       "PatchManager": {
         "kind": "class",
@@ -412,10 +409,7 @@
       },
       "TaintLevel": {
         "kind": "class",
-        "parameters": [
-          "*args",
-          "**kwds"
-        ]
+        "parameters": null
       },
       "TaintSource": {
         "kind": "class",
@@ -1047,11 +1041,7 @@
         ]
       },
       "CompletionFn": {
-        "kind": "function",
-        "parameters": [
-          "*args",
-          "**kwargs"
-        ]
+        "kind": "value"
       },
       "CoordinateAscentOptimizer": {
         "kind": "class",
@@ -1424,10 +1414,7 @@
       },
       "ParameterKind": {
         "kind": "class",
-        "parameters": [
-          "*args",
-          "**kwds"
-        ]
+        "parameters": null
       },
       "PipelineOptimizer": {
         "kind": "class",

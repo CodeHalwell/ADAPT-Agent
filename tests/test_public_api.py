@@ -22,10 +22,12 @@ so the diff of ``api_surface.json`` shows exactly what moved.
 
 from __future__ import annotations
 
+import enum
 import importlib
 import inspect
 import json
 import sys
+import typing
 from pathlib import Path
 from typing import Any
 
@@ -71,7 +73,15 @@ def _exports(module_name: str) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for name in sorted(names):
         value = getattr(module, name)
-        if inspect.isclass(value):
+        if typing.get_origin(value) is not None:
+            # A typing alias (``Callable[..., str]``): a class on some Python
+            # versions and a plain callable on others, so record it as a value.
+            out[name] = {"kind": "value"}
+        elif inspect.isclass(value) and issubclass(value, enum.Enum):
+            # An enum's constructor signature is the interpreter's, and its
+            # spelling changes between Python versions.
+            out[name] = {"kind": "class", "parameters": None}
+        elif inspect.isclass(value):
             out[name] = {"kind": "class", "parameters": _parameters(value)}
         elif callable(value):
             out[name] = {"kind": "function", "parameters": _parameters(value)}
