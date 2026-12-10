@@ -76,7 +76,9 @@ def test_no_budget_is_in_force_by_default():
     check_deadline()  # nothing to exceed
 
 
-def test_a_budget_is_in_force_only_inside_its_block():
+def test_a_budget_is_in_force_only_inside_its_block(clock: FakeClock):
+    # The fake clock, because a coarse real one (Windows) can return the same
+    # tick twice, and ``(t + 60) - t`` then rounds to a hair over 60.
     with scan_deadline(60) as deadline:
         assert deadline is not None and active_deadline() is deadline
         remaining = remaining_seconds()
