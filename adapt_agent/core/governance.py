@@ -21,6 +21,7 @@ framework at once, and the two can never drift apart.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import fnmatch
 import inspect
@@ -1240,6 +1241,44 @@ class GovernanceGate:
         if decision.blocked:
             raise SecurityBlockedError(decision.reason, list(decision.threats))
         return decision
+
+    # -- async callers ---------------------------------------------------------
+    #
+    # The scanners are synchronous CPU work, cheap enough to run inline. That
+    # stops being true once the defense carries a ``classifier`` that calls a
+    # model: these run the same review in a worker thread so the event loop
+    # keeps turning while it waits. Same arguments, same results, same
+    # exceptions as the method each one names.
+
+    async def areview_input(
+        self, payload: Any, *, state: Mapping[str, Any] | None = None
+    ) -> list[str]:
+        """:meth:`review_input` off the event loop."""
+        return await asyncio.to_thread(self.review_input, payload, state=state)
+
+    async def areview_output(self, payload: Any) -> list[str]:
+        """:meth:`review_output` off the event loop."""
+        return await asyncio.to_thread(self.review_output, payload)
+
+    async def acheck_tool_call(
+        self,
+        tool_name: str,
+        arguments: Any = None,
+        *,
+        state: Mapping[str, Any] | None = None,
+    ) -> ToolDecision:
+        """:meth:`check_tool_call` off the event loop."""
+        return await asyncio.to_thread(self.check_tool_call, tool_name, arguments, state=state)
+
+    async def acheck_tool_result(
+        self,
+        tool_name: str,
+        result: Any,
+        *,
+        state: Mapping[str, Any] | None = None,
+    ) -> ToolDecision:
+        """:meth:`check_tool_result` off the event loop."""
+        return await asyncio.to_thread(self.check_tool_result, tool_name, result, state=state)
 
     def _decision(self, action: str, tool_name: str, threats: list[str]) -> ToolDecision:
         distinct = tuple(_distinct(threats))

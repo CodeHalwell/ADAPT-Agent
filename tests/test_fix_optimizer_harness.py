@@ -379,10 +379,7 @@ class _AsMetricJudge:
 
 def _judge_rows(n):
     return GoldenDataset(
-        [
-            Example(inputs="x" * (i + 1), expected="", metadata={"check": "judge"})
-            for i in range(n)
-        ]
+        [Example(inputs="x" * (i + 1), expected="", metadata={"check": "judge"}) for i in range(n)]
     )
 
 

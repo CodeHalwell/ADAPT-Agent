@@ -49,10 +49,10 @@ middleware -- written once (as generators that hand each payload to be scanned
 back to their driver). ``execute`` scans inline; ``aexecute`` runs each scan in
 a worker thread, so a large payload does not stall the event loop.
 
-Synchronous ``execute`` on an async-only framework runs the coroutine on one
-long-lived background event loop shared by the whole process, not on a fresh
-loop per call: an async HTTP client is bound to the loop it first ran on, and a
-loop closed after each call breaks every pooled connection the agent holds.
+Synchronous ``execute`` on an async-only framework runs the coroutine on a
+long-lived event loop that belongs to the calling thread, not on a fresh loop
+per call: an async HTTP client is bound to the loop it first ran on, and a loop
+closed after each call breaks every pooled connection the agent holds.
 """
 
 import asyncio
@@ -61,6 +61,8 @@ import concurrent.futures
 import contextvars
 import inspect
 import os
+import queue
+import selectors
 import threading
 import uuid
 import weakref
@@ -94,9 +96,9 @@ Runner = Callable[..., Any]
 def _resolve_result(value: Any, timeout: float | None = None) -> Any:
     """Materialise a sync/async framework result into a concrete value.
 
-    * Coroutines are run to completion, on one long-lived background event loop
-      shared by every sync call in the process (see :class:`_BridgeLoop`), and
-      cancelled with :class:`TimeoutError` after ``timeout`` seconds if given.
+    * Coroutines are run to completion on the calling thread's own long-lived
+      event loop (see :class:`_Bridge`), and cancelled with
+      :class:`TimeoutError` after ``timeout`` seconds if given.
     * Async generators / async iterators are drained into a list -- unless the
       object is also a sync iterable, which is then iterated instead.
     * Sync generators are materialised into a list.
@@ -161,150 +163,306 @@ async def _drain_async_gen(gen: Any) -> list[Any]:
     return [item async for item in gen]
 
 
-class _BridgeLoop:
-    """One long-lived event loop, on its own thread, for every sync-over-async run.
+#: Seconds a cancelled run is given to unwind before it is abandoned.
+CANCEL_GRACE_SECONDS = 5.0
+
+
+class _RunTimeout(TimeoutError):
+    """A run passed its ``run_timeout``. ``stuck`` is true if it ignored cancellation."""
+
+    def __init__(self, message: str, *, stuck: bool = False) -> None:
+        super().__init__(message)
+        self.stuck = stuck
+
+
+def _timeout_error(timeout: float, *, stuck: bool, sync: bool) -> _RunTimeout:
+    if not stuck:
+        return _RunTimeout(
+            f"The agent run did not finish within {timeout} seconds and was cancelled. "
+            "A synchronous tool that was already running in a worker thread cannot be "
+            "interrupted and may still complete."
+        )
+    fate = (
+        "its event loop was closed, so it cannot make further progress"
+        if sync
+        else "it is still pending on this event loop"
+    )
+    return _RunTimeout(
+        f"The agent run did not finish within {timeout} seconds, and did not stop "
+        f"within {CANCEL_GRACE_SECONDS:g} seconds of being cancelled; {fate}.",
+        stuck=True,
+    )
+
+
+async def _settle_cancelled(task: "asyncio.Future[Any]") -> bool:
+    """Cancel ``task`` and wait, for a bounded time, until it has unwound."""
+    task.cancel()
+    await asyncio.wait({task}, timeout=CANCEL_GRACE_SECONDS)
+    if not task.done():
+        return False
+    if not task.cancelled():
+        task.exception()  # retrieved: a failure while unwinding is not ours to report
+    return True
+
+
+async def _run_bounded(coro: Any, timeout: float, *, sync: bool = False) -> Any:
+    """Await ``coro`` for at most ``timeout`` seconds, then cancel it.
+
+    Unlike ``asyncio.wait_for`` the wait for the cancellation to land is itself
+    bounded: a run that swallows ``CancelledError`` cannot hold its caller for
+    ever, and the caller is not told "cancelled" while the run is still going.
+    """
+    task = asyncio.ensure_future(coro)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+    except BaseException:
+        # The caller was cancelled: the run must not outlive it un-awaited.
+        await _settle_cancelled(task)
+        raise
+    if done:
+        return task.result()
+    stopped = await _settle_cancelled(task)
+    raise _timeout_error(timeout, stuck=not stopped, sync=sync)
+
+
+def _discard_inherited(loop: asyncio.AbstractEventLoop) -> None:
+    """Close a loop inherited through ``fork`` without touching the parent's.
+
+    The child shares the parent's epoll instance: a normal ``close`` would
+    unregister the loop's wake-up pipe from it and deafen the parent's loop to
+    ``call_soon_threadsafe`` (which is how a worker thread's result arrives).
+    The selector is swapped for an empty one first, so closing releases only the
+    child's own descriptors.
+    """
+    try:
+        if loop.is_closed() or loop.is_running():
+            return
+        inherited = getattr(loop, "_selector", None)
+        if inherited is None:  # not a selector loop: leave it be, never close it
+            _INHERITED.append(loop)
+            return
+        loop._selector = selectors.SelectSelector()  # type: ignore[attr-defined]
+        loop.close()
+        inherited.close()
+    except Exception:  # pragma: no cover - best effort in a forked child
+        _INHERITED.append(loop)
+
+
+#: Inherited loops that could not be closed safely; kept alive so that garbage
+#: collection never closes them either.
+_INHERITED: list[Any] = []
+
+
+def _dispose(loop: asyncio.AbstractEventLoop, pid: int) -> None:
+    """Cancel whatever is left on ``loop`` and close it. Never raises."""
+    try:
+        if loop.is_closed():
+            return
+        if pid != os.getpid():
+            _discard_inherited(loop)
+            return
+        if loop.is_running():
+            return
+        try:
+            pending = asyncio.all_tasks(loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                loop.run_until_complete(asyncio.wait(pending, timeout=CANCEL_GRACE_SECONDS))
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        except BaseException:  # noqa: BLE001 - e.g. another loop running on this thread
+            pass
+        loop.close()
+    except BaseException:  # noqa: BLE001 - called from finalizers and atexit
+        pass
+
+
+class _NestedRunner:
+    """A long-lived helper thread for a sync run started from inside a run.
+
+    A synchronous tool that the framework calls *inline* (on the event loop)
+    and that itself calls ``execute`` cannot be served by the loop it is
+    standing on. Its coroutine runs on this thread instead -- which, like any
+    thread, keeps one loop for its lifetime, so a nested agent's pooled client
+    survives from call to call exactly as a top-level one does.
+    """
+
+    def __init__(self) -> None:
+        self._jobs: queue.SimpleQueue[Any] = queue.SimpleQueue()
+        self._thread = threading.Thread(
+            target=self._serve, name="adapt-agent-nested-run", daemon=True
+        )
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                return
+            context, coro, timeout, done = job
+            try:
+                done.set_result(context.run(_BRIDGE.run, coro, timeout))
+            except BaseException as exc:  # noqa: BLE001 - delivered to the one caller
+                done.set_exception(exc)
+
+    def run(self, coro: Any, timeout: float | None) -> Any:
+        done: concurrent.futures.Future[Any] = concurrent.futures.Future()
+        self._jobs.put((contextvars.copy_context(), coro, timeout, done))
+        while True:
+            try:
+                return done.result(0.5)
+            except concurrent.futures.TimeoutError:
+                # Never wait for ever on a thread that is gone.
+                if not self._thread.is_alive() and not done.done():
+                    coro.close()
+                    raise AdapterError(
+                        "The helper thread running a nested agent stopped before "
+                        "the run finished."
+                    ) from None
+
+    def stop(self) -> None:
+        self._jobs.put(None)
+
+
+class _ThreadLoop:
+    """The event loop one thread drives its sync-over-async runs on."""
+
+    def __init__(self) -> None:
+        self.loop = asyncio.new_event_loop()
+        self.pid = os.getpid()
+        self.nested: _NestedRunner | None = None
+
+    def usable(self) -> bool:
+        return self.pid == os.getpid() and not self.loop.is_closed()
+
+    def close(self) -> None:
+        nested, self.nested = self.nested, None
+        if nested is not None and self.pid == os.getpid():
+            nested.stop()
+        _dispose(self.loop, self.pid)
+
+    def __del__(self) -> None:  # the owning thread ended, or the loop was replaced
+        self.close()
+
+
+class _Bridge:
+    """Runs a coroutine to completion for a synchronous caller.
 
     ``execute`` on an async-only framework has to run a coroutine to completion.
     Doing that with ``asyncio.run`` opens -- and closes -- a fresh loop per call,
     and an async HTTP client is bound to the loop it first ran in: the agent's
     pooled connections then belong to a closed loop, and every second call fails
-    with ``RuntimeError: Event loop is closed``. One loop that outlives the calls
+    with ``RuntimeError: Event loop is closed``. A loop that outlives the calls
     is what a pooled client needs.
 
-    Each coroutine runs as its own task, so sync callers on several threads run
-    concurrently rather than queueing, and in a copy of the *caller's*
-    ``contextvars`` context, so an active OpenTelemetry span still reaches the
-    framework (as it did when the coroutine ran on the calling thread).
+    Each calling thread gets **its own** long-lived loop and drives it itself:
 
-    The loop is created on first use, recreated in a forked child (the thread
-    does not survive ``fork``), and stopped at interpreter exit.
+    * runs on different threads share nothing, so one agent's blocking tool
+      cannot stall another agent, and a pool of worker threads cannot starve
+      the runs its own tools start (a sync tool that calls ``execute`` on a
+      sub-agent runs it on the tool's thread, not on a shared loop);
+    * ``SystemExit`` or ``KeyboardInterrupt`` raised by a run reaches the caller
+      of that run and nobody else;
+    * the coroutine runs in a copy of the caller's ``contextvars`` context, so
+      an active OpenTelemetry span still reaches the framework;
+    * there is no cross-thread wait that a dead loop could leave hanging.
+
+    A loop is closed when its thread ends and at interpreter exit, and replaced
+    in a forked child (a loop inherited through ``fork`` shares the parent's
+    selector and is never used again).
     """
 
     def __init__(self) -> None:
+        self._local = threading.local()
+        self._all: weakref.WeakSet[_ThreadLoop] = weakref.WeakSet()
         self._lock = threading.Lock()
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._thread: threading.Thread | None = None
-        self._pid: int | None = None
-        self._registered = False
+        atexit.register(self.shutdown)
+        if hasattr(os, "register_at_fork"):
+            os.register_at_fork(after_in_child=self._after_fork)
 
-    def _ensure(self) -> asyncio.AbstractEventLoop:
-        with self._lock:
-            alive = (
-                self._loop is not None
-                and self._thread is not None
-                and self._thread.is_alive()
-                and not self._loop.is_closed()
-                and self._pid == os.getpid()
-            )
-            if not alive:
-                loop = asyncio.new_event_loop()
-                thread = threading.Thread(
-                    target=self._serve, args=(loop,), name="adapt-agent-bridge-loop", daemon=True
-                )
-                thread.start()
-                self._loop, self._thread, self._pid = loop, thread, os.getpid()
-                if not self._registered:
-                    atexit.register(self.shutdown)
-                    self._registered = True
-            return cast(asyncio.AbstractEventLoop, self._loop)
+    def _mine(self) -> _ThreadLoop:
+        mine: _ThreadLoop | None = getattr(self._local, "loop", None)
+        if mine is None or not mine.usable():
+            if mine is not None:
+                mine.close()
+            mine = _ThreadLoop()
+            self._local.loop = mine
+            with self._lock:
+                self._all.add(mine)
+        return mine
 
-    @staticmethod
-    def _serve(loop: asyncio.AbstractEventLoop) -> None:
-        asyncio.set_event_loop(loop)
-        try:
-            loop.run_forever()
-        finally:
-            try:
-                pending = asyncio.all_tasks(loop)
-                for task in pending:
-                    task.cancel()
-                if pending:
-                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-                loop.run_until_complete(loop.shutdown_asyncgens())
-            except Exception:  # pragma: no cover - best-effort teardown
-                pass
-            finally:
-                loop.close()
-
-    def is_bridge_thread(self) -> bool:
-        return self._thread is not None and threading.current_thread() is self._thread
+    def owns(self, loop: asyncio.AbstractEventLoop) -> bool:
+        """Is ``loop`` this thread's bridge loop (i.e. are we inside our own run)?"""
+        mine: _ThreadLoop | None = getattr(self._local, "loop", None)
+        return mine is not None and mine.loop is loop
 
     def run(self, coro: Any, timeout: float | None = None) -> Any:
-        """Run ``coro`` on the bridge loop and block for its result."""
-        loop = self._ensure()
-        done: concurrent.futures.Future[Any] = concurrent.futures.Future()
-        tasks: list[asyncio.Task[Any]] = []
-
-        def finish(task: asyncio.Task[Any]) -> None:
-            if done.done():
-                return
-            if task.cancelled():
-                done.set_exception(asyncio.CancelledError())
-                return
-            exc = task.exception()
-            if exc is not None:
-                done.set_exception(exc)
-            else:
-                done.set_result(task.result())
-
-        def start() -> None:
-            # Runs inside the caller's (copied) context, which the task inherits.
-            try:
-                task = loop.create_task(coro)
-            except BaseException as exc:  # pragma: no cover - loop shutting down
-                coro.close()
-                done.set_exception(exc)
-                return
-            tasks.append(task)
-            task.add_done_callback(finish)
-
+        """Run ``coro`` on this thread's loop and return its result."""
+        mine = self._mine()
+        loop = mine.loop
+        main = loop.create_task(
+            coro if timeout is None else _run_bounded(coro, timeout, sync=True)
+        )
         try:
-            loop.call_soon_threadsafe(start, context=contextvars.copy_context())
-        except RuntimeError:  # pragma: no cover - loop closed during shutdown
-            coro.close()
+            return loop.run_until_complete(main)
+        except _RunTimeout as exc:
+            if exc.stuck:
+                self._retire(mine)
             raise
-        try:
-            return done.result(timeout)
-        except concurrent.futures.TimeoutError:
-            self._cancel(loop, tasks)
-            raise TimeoutError(
-                f"The agent run did not finish within {timeout} seconds and was cancelled."
-            ) from None
         except BaseException:
-            # KeyboardInterrupt on the waiting thread: stop the run too, or it
-            # keeps calling the model for an answer nobody is waiting for.
-            if not done.done():
-                self._cancel(loop, tasks)
+            # KeyboardInterrupt on this thread, or SystemExit raised by the run:
+            # stop the run too, or it keeps calling the model for an answer
+            # nobody is waiting for -- then let the exception reach this caller.
+            if not main.done() and not self._unwind(loop, main):
+                self._retire(mine)
             raise
 
     @staticmethod
-    def _cancel(loop: asyncio.AbstractEventLoop, tasks: list[Any]) -> None:
-        def cancel() -> None:
-            for task in tasks:
-                task.cancel()
-
+    def _unwind(loop: asyncio.AbstractEventLoop, main: "asyncio.Task[Any]") -> bool:
+        """Cancel ``main`` and drive the loop, for a bounded time, until it ends."""
+        main.cancel()
+        stop = loop.call_later(2 * CANCEL_GRACE_SECONDS, loop.stop)
         try:
-            loop.call_soon_threadsafe(cancel)
-        except RuntimeError:  # pragma: no cover - loop already closed
+            loop.run_until_complete(main)
+        except BaseException:  # noqa: BLE001 - the original exception is what matters
             pass
+        finally:
+            stop.cancel()
+        return main.done()
+
+    def _retire(self, mine: _ThreadLoop) -> None:
+        """Close a loop holding a run that will not stop, so it cannot go on."""
+        if getattr(self._local, "loop", None) is mine:
+            del self._local.loop
+        mine.close()
+
+    def run_nested(self, coro: Any, timeout: float | None = None) -> Any:
+        """Run ``coro`` for a sync caller that is standing on this thread's loop."""
+        mine = self._mine()
+        if mine.nested is None:
+            mine.nested = _NestedRunner()
+        return mine.nested.run(coro, timeout)
 
     def shutdown(self) -> None:
-        """Stop the loop and its thread. Safe to call more than once."""
+        """Close every idle loop. Safe to call more than once."""
         with self._lock:
-            loop, thread = self._loop, self._thread
-            self._loop = self._thread = None
-        if loop is None or thread is None or self._pid != os.getpid():
-            return
-        if not loop.is_closed():
-            try:
-                loop.call_soon_threadsafe(loop.stop)
-            except RuntimeError:  # pragma: no cover
-                return
-        thread.join(timeout=5)
+            loops = list(self._all)
+        for mine in loops:
+            mine.close()
+
+    def _after_fork(self) -> None:
+        # Only the forking thread exists in the child; every loop is the
+        # parent's. Drop them without disturbing the selector they share.
+        self._lock = threading.Lock()
+        loops, self._all = list(self._all), weakref.WeakSet()
+        for mine in loops:
+            mine.nested = None
+            _discard_inherited(mine.loop)
+        self._local = threading.local()
 
 
-#: The process-wide loop sync ``execute`` drives async frameworks on.
-_BRIDGE = _BridgeLoop()
+#: Runs sync ``execute`` calls on async frameworks, one loop per calling thread.
+_BRIDGE = _Bridge()
 
 
 def _run_coro(coro: Any, source: Any = None, timeout: float | None = None) -> Any:
@@ -312,21 +470,26 @@ def _run_coro(coro: Any, source: Any = None, timeout: float | None = None) -> An
         running = asyncio.get_running_loop()
     except RuntimeError:
         running = None
-    if running is not None:
-        coro.close()
-        # Close the framework's own coroutine/async generator too. It was created
-        # by calling the run method and is now never awaited; without this Python
-        # emits a spurious "coroutine was never awaited" RuntimeWarning that
-        # points at the framework rather than at the real problem below.
-        _close_unawaited(source)
-        raise AdapterError(
-            "Cannot synchronously run an async agent from inside a running event "
-            "loop. Use `await agent.aexecute(...)` (the async twin of execute, "
-            "with identical governance), or call the framework's native async API "
-            "directly. Offloading execute() to a worker thread also works but "
-            "drops contextvars set after the hop, so prefer aexecute()."
-        )
-    return _BRIDGE.run(coro, timeout)
+    if running is None:
+        return _BRIDGE.run(coro, timeout)
+    if _BRIDGE.owns(running):
+        # A sync tool the framework called inline, inside a run this thread is
+        # driving, started another sync run. The loop underneath is busy with
+        # the outer run, so the inner one goes to this thread's helper.
+        return _BRIDGE.run_nested(coro, timeout)
+    coro.close()
+    # Close the framework's own coroutine/async generator too. It was created
+    # by calling the run method and is now never awaited; without this Python
+    # emits a spurious "coroutine was never awaited" RuntimeWarning that
+    # points at the framework rather than at the real problem below.
+    _close_unawaited(source)
+    raise AdapterError(
+        "Cannot synchronously run an async agent from inside a running event "
+        "loop. Use `await agent.aexecute(...)` (the async twin of execute, "
+        "with identical governance), or call the framework's native async API "
+        "directly. Offloading execute() to a worker thread also works but "
+        "drops contextvars set after the hop, so prefer aexecute()."
+    )
 
 
 def _close_unawaited(value: Any) -> None:
@@ -709,9 +872,11 @@ class _GovernedAgent:
         completion, which is impossible from inside a running event loop. In an
         async application use :meth:`aexecute` instead -- it applies exactly the
         same governance, and is the preferred entry point for any async-native
-        framework. From synchronous code the coroutine runs on one background
-        event loop shared by every such call in the process, so an agent's
-        pooled async client keeps working from one call to the next.
+        framework. From synchronous code the coroutine runs on an event loop
+        that the calling thread keeps for its lifetime, so an agent's pooled
+        async client keeps working from one call to the next *on that thread*.
+        A sync tool that calls ``execute`` on another governed agent is served
+        too, whether the framework runs it in a worker thread or inline.
 
         Raises:
             SecurityBlockedError: If a control blocks the input/output (and
@@ -761,13 +926,7 @@ class _GovernedAgent:
             if timeout is None:
                 result = await self._arun(payload, run_kwargs)
             else:
-                try:
-                    result = await asyncio.wait_for(self._arun(payload, run_kwargs), timeout)
-                except asyncio.TimeoutError:
-                    raise TimeoutError(
-                        f"The agent run did not finish within {timeout} seconds "
-                        "and was cancelled."
-                    ) from None
+                result = await _run_bounded(self._arun(payload, run_kwargs), timeout)
         except BaseException as exc:
             # BaseException, not Exception: `asyncio.CancelledError` derives from
             # BaseException, so a cancelled request would otherwise leave the

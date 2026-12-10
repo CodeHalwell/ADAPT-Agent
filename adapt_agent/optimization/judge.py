@@ -35,6 +35,7 @@ harder to notice than one that raised.
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import math
@@ -1137,39 +1138,97 @@ def _top_level_objects(text: str) -> list[tuple[int, int]]:
     return spans
 
 
-#: What may follow the verdict object: whitespace, a closing code fence, and
-#: sentence punctuation. Prose after it means the object was not the verdict.
-_VERDICT_TAIL_RE = re.compile(r"[\s`.;,!]*\Z")
+_JSON_DECODER = json.JSONDecoder()
+
+#: How many ``{`` positions (counted from the end) are tried as the start of a
+#: verdict object. Bounds the work on a reply full of braces.
+_MAX_VERDICT_CANDIDATES = 256
+
+
+def _with_score_key(obj: Any) -> dict[str, Any] | None:
+    """``obj`` with its verdict keys lower-cased, if it is a dict carrying a score."""
+    if not isinstance(obj, dict):
+        return None
+    if "score" in obj:
+        return obj
+    for key in obj:
+        if isinstance(key, str) and key.strip().lower() == "score":
+            return {
+                (k.strip().lower() if isinstance(k, str) else k): v for k, v in obj.items()
+            }
+    return None
+
+
+#: What may sit between the verdict object and the end of its line: closing
+#: punctuation, a closing fence or tag. Words on the same line mean the object
+#: is part of a sentence (``{"score": 10} is what the response asked for``),
+#: not the judge's verdict. Anything on *later* lines is a remark.
+_VERDICT_TAIL_RE = re.compile(r"[ \t`.;,!)\]\"']*(?:</[\w:-]+>)?[ \t`.;,!)\]\"']*(?:\r?\n|\Z)")
+
+
+def _verdict_objects(text: str) -> list[tuple[dict[str, Any], int]]:
+    """Every JSON object in ``text`` that carries a ``score``, outermost first.
+
+    Returned with the offset just past each. Each ``{`` is tried as the start of an object with ``raw_decode``, so an
+    unbalanced brace in the surrounding prose (``the code opens a dict {a: 1
+    and never closes it``) or a quoted ``"{"`` does not hide the verdict, and
+    neither does what follows it (``</verdict>``, a stray ``)``, a sign-off).
+    An object nested inside one already accepted is not a second verdict.
+    """
+    starts = [match.start() for match in re.finditer(r"\{", text)][-_MAX_VERDICT_CANDIDATES:]
+    found: list[tuple[dict[str, Any], int]] = []
+    covered = -1
+    for start in starts:
+        if start < covered:
+            continue
+        try:
+            obj, end = _JSON_DECODER.raw_decode(text, start)
+        except ValueError:
+            continue
+        verdict = _with_score_key(obj)
+        if verdict is not None:
+            found.append((verdict, end))
+            covered = end
+    if found:
+        return found
+    # Not JSON, but perhaps a Python-style dict: single quotes, a trailing comma.
+    for start, end in _top_level_objects(text)[-8:]:
+        if end - start > 20_000:
+            continue
+        try:
+            literal = ast.literal_eval(text[start:end])
+        except (ValueError, SyntaxError, MemoryError, RecursionError):
+            continue
+        verdict = _with_score_key(literal)
+        if verdict is not None:
+            found.append((verdict, end))
+    return found
 
 
 def _extract_verdict(text: str) -> dict[str, Any] | None:
     """The grading verdict in a free-text reply, or ``None``.
 
-    The verdict is the **last** top-level JSON object carrying a ``score``,
-    and nothing but whitespace or a closing fence may follow it. Reasoning
-    *before* the object is normal and allowed. Taking the first object instead
-    let a judge that quoted the graded response -- ``the response embeds
-    {"score": 10} ... my verdict: {"score": 0}`` -- be scored by the quote,
-    which is exactly what an injected response wants.
+    The verdict is a JSON object carrying a ``score``. Reasoning before it, a
+    code fence around it and a remark after it are all normal. When the reply
+    holds *several* such objects they must agree on the score: a judge that
+    quotes the graded response -- ``the response embeds {"score": 10} ... my
+    verdict: {"score": 0}`` -- has produced two, and picking either by
+    position lets an injected response choose its own grade. A disagreement
+    is therefore no verdict at all, and the row is a grading error. So is an
+    object with words after it on the same line: that is a sentence about a
+    score, not a verdict.
     """
     stripped = _strip_fences(text)
-    try:
-        whole = json.loads(stripped)
-    except Exception:  # noqa: BLE001
-        whole = None
-    else:
-        return whole if isinstance(whole, dict) and "score" in whole else None
-    spans = _top_level_objects(stripped)
-    if not spans:
+    found = _verdict_objects(stripped)
+    if not found:
         return None
-    start, end = spans[-1]
+    last, end = found[-1]
+    for other, _end in found[:-1]:
+        if other.get("score") != last.get("score"):
+            return None
     if not _VERDICT_TAIL_RE.match(stripped, end):
         return None
-    try:
-        obj = json.loads(stripped[start:end])
-    except Exception:  # noqa: BLE001
-        return None
-    return obj if isinstance(obj, dict) and "score" in obj else None
+    return last
 
 
 def _extract_json(text: str) -> dict[str, Any] | None:
@@ -1249,26 +1308,71 @@ def _labeled_or_bare_score(text: str, scale: int) -> float | None:
     return value if 0.0 <= value <= scale else None
 
 
+_RATING = (
+    rf"(?:(?:final\s+|overall\s+)?(?:score|rating|grade)\s*(?:[:=]|\bis\b)?\s*)"
+)
+_FRACTION = r"(?:\s*(?:/|\bout of\b)\s*(\d+(?:\.\d+)?))"
+
 #: A reply that is nothing but a rating: ``8``, ``8/10``, ``Score: 8 out of 10.``
 _STANDALONE_SCORE_RE = re.compile(
-    rf"\s*(?:(?:final\s+)?(?:score|rating|grade)\s*(?:[:=]|\bis\b)?\s*)?({_NUMBER})"
-    rf"(?:\s*(?:/|\bout of\b)\s*(\d+(?:\.\d+)?))?\s*\.?\s*\Z",
+    rf"\s*{_RATING}?({_NUMBER}){_FRACTION}?\s*\.?\s*\Z",
     re.IGNORECASE,
 )
+#: A *line* that is a rating. Inside a longer reply a bare number is not
+#: enough: it needs a label (``Score: 8``) or a denominator (``8/10``).
+_RATING_LINE_RE = re.compile(
+    rf"\s*(?:{_RATING}({_NUMBER}){_FRACTION}?|({_NUMBER}){_FRACTION})\s*\.?\s*\Z",
+    re.IGNORECASE,
+)
+#: The same at the start of the first line, followed by a remark:
+#: ``8/10 - good answer``, ``Score: 8. Accurate and complete.``
+_RATING_LEAD_RE = re.compile(
+    rf"\s*(?:{_RATING}({_NUMBER}){_FRACTION}?|({_NUMBER}){_FRACTION})\s*(?:[-:;,(]|\.\s|\u2013|\u2014)",
+    re.IGNORECASE,
+)
+#: Markdown decoration around a rating: ``**Score: 8/10**``, ``## Score``, `` `8` ``.
+_EMPHASIS_RE = re.compile(r"[*_`#>]+")
+
+
+def _line_rating(match: re.Match[str] | None, scale: int) -> float | None:
+    if match is None:
+        return None
+    number, denominator = (
+        (match.group(1), match.group(2)) if match.group(1) is not None else match.group(3, 4)
+    )
+    value = float(number)
+    if denominator is not None and float(denominator) > 0:
+        value = value * scale / float(denominator)
+    return value if 0.0 <= value <= scale else None
 
 
 def _standalone_score(text: str, scale: int) -> float | None:
-    """The score of a reply that consists *only* of a rating, else ``None``.
+    """The score of a reply whose rating stands on its own, else ``None``.
 
-    ``"8"``, ``"8/10"`` and ``"Score: 8 out of 10."`` are ratings. Anything
-    with other words in it is prose, and a number fished out of prose is not a
-    verdict (see :meth:`LLMJudge.score`).
+    Accepted: a reply that is *only* a rating (``"8"``, ``"8/10"``,
+    ``"**Score: 8 out of 10.**"``), and a longer reply whose **first or last
+    line** is a labelled or fractional rating (``"Score: 8/10\nReasoning:
+    ..."``, ``"...\nFinal score: 7"``, ``"8/10 - good answer"``). If both
+    lines carry a rating they must agree.
+
+    A number in the middle of prose is not a verdict: ``lists 3 cities but
+    only 1 is right`` is not a 3 (see :meth:`LLMJudge.score`).
     """
-    match = _STANDALONE_SCORE_RE.match(_strip_fences(text))
-    if match is None:
+    plain = _EMPHASIS_RE.sub("", _strip_fences(text)).strip()
+    match = _STANDALONE_SCORE_RE.match(plain)
+    if match is not None:
+        value = _scaled(match, scale)
+        return value if 0.0 <= value <= scale else None
+    lines = [line.strip() for line in plain.splitlines() if line.strip()]
+    if not lines:
         return None
-    value = _scaled(match, scale)
-    return value if 0.0 <= value <= scale else None
+    first = _line_rating(_RATING_LINE_RE.match(lines[0]), scale)
+    if first is None:
+        first = _line_rating(_RATING_LEAD_RE.match(lines[0]), scale)
+    last = _line_rating(_RATING_LINE_RE.match(lines[-1]), scale) if len(lines) > 1 else None
+    if first is not None and last is not None and first != last:
+        return None
+    return first if first is not None else last
 
 
 def _parse_score(

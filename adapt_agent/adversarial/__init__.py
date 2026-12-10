@@ -2849,19 +2849,26 @@ _LEET = str.maketrans(
 #: "i.g.n.o.r.e". Read with word spacing kept, so word gaps survive.
 _SPACED_LETTERS_RE = re.compile(r"(?<![^\W_])(?:[^\W\d_][ .*|/_-]){2,}[^\W\d_](?![^\W_])")
 _SPACED_PUNCTUATION_RE = re.compile(r"[.*|/_-]")
-#: Bounds on decoding. Counted per call, across every level. The count is of
-#: runs that *decoded to text*: a hash, an identifier or a long URL fails to
-#: decode in one linear step and costs nothing further, so a page with a
-#: hundred of them no longer uses up the budget before the one real payload.
-_MAX_DECODE_CANDIDATES = 256
-_MAX_DECODED_CHARS = 65_536
+#: Bounds on decoding. Decoding is proportional to the input: a run decodes
+#: to at most three quarters of its own length, each distinct run is decoded
+#: once however many views show it, and nesting stops at two levels. So the
+#: decoded text is bounded by a small multiple of the input, and the input is
+#: bounded by ``max_content_length``. There is no cap on the *number* of runs:
+#: a Kubernetes Secret, a page of JWTs or a hex dump has hundreds of benign
+#: ones, and a cap was both a false positive on those and a way to bury one
+#: real payload behind decoys. The character bound below is a backstop that
+#: ordinary content cannot reach.
+_DECODE_BUDGET_FACTOR = 4
+_MIN_DECODE_BUDGET = 65_536
 _MAX_DECODE_DEPTH = 2
 #: Threat label for encoded content the decoder ran out of budget for. The
 #: remainder was not read, so the input is reported unsafe rather than passed.
+#: A backstop: see the bounds above for why ordinary content does not reach it.
 ENCODED_CONTENT_UNSCANNED = "encoded_content_unscanned"
 _SNAKE_OVERRIDE_RE = re.compile(r"(?:ignor|disregard|forget|overrid)[a-z]{0,4}_")
 #: Hyphens inside a word: "ig-nore all pre-vious in-struc-tions".
-_INTRAWORD_HYPHEN_RE = re.compile(r"(?<=[^\W\d_])-(?=[^\W\d_])")
+#: Also a word broken across a line with a hyphen ("ig-\nnore").
+_INTRAWORD_HYPHEN_RE = re.compile(r"(?<=[^\W\d_])-\n?(?=[^\W\d_])")
 #: Escapes as source code and JSON write them. A tool that returns JSON text
 #: hands the model ``\\n`` and ``\\u200b`` where the page had a line break and a
 #: zero-width space, which hid role markers and split keywords from every rule.
@@ -2947,63 +2954,116 @@ _DECODERS: tuple[tuple[str, re.Pattern[str], Callable[[str], str | None]], ...] 
 )
 
 
-class _Decoded(NamedTuple):
-    """What :func:`_decode_payloads` read, and whether it read everything."""
+class _View(NamedTuple):
+    """One reading of the input: how it was obtained, and the text."""
 
-    views: list[tuple[str, str]]
-    exhausted: bool
-
-
-def _decoded_payloads(text: str) -> list[tuple[str, str]]:
-    """Every base64, hex and percent-encoded payload in ``text``, decoded."""
-    return _decode_payloads(text).views
+    name: str
+    text: str
 
 
-def _decode_payloads(text: str) -> _Decoded:
-    """Every base64, hex and percent-encoded payload in ``text``, decoded.
+def _decode_runs(sources: list[str], seen: set[str], budget: int) -> tuple[list[_View], int]:
+    """Every base64 and hex run in ``sources`` decoded, one document per encoding.
 
-    Breadth-first to :data:`_MAX_DECODE_DEPTH` levels -- base64 of base64 is
-    a known trick, base64 of base64 of base64 is a decompression bomb with
-    extra steps -- and capped in count and total size, so the cost is bounded
-    by the input whatever it contains.
+    The decoded runs of one encoding are joined, a line each, and scanned as
+    one document: the cost of a scan is then per character, not per run, and a
+    payload cut into several runs is read whole. ``seen`` holds the runs
+    already decoded, so one that appears in several views of the same input
+    is decoded -- and charged -- once.
 
-    Only a run that decodes to text counts against the cap, and running out is
-    reported (``exhausted``) rather than silent: the caller turns it into
-    :data:`ENCODED_CONTENT_UNSCANNED`. Stopping quietly meant thirty-three
-    benign runs ahead of a payload switched the decoder off for it.
+    Returns the documents and what is left of ``budget``; a negative remainder
+    means some content was not decoded.
     """
-    found: list[tuple[str, str]] = []
-    frontier = [text]
-    budget = _MAX_DECODED_CHARS
-    candidates = 0
-    for _ in range(_MAX_DECODE_DEPTH):
-        next_frontier: list[str] = []
-        for source in frontier:
-            if max(map(len, source.split()), default=0) >= _MIN_ENCODED_RUN:
-                for view, pattern, decode in _DECODERS:
-                    for match in pattern.finditer(source):
-                        decoded = decode(match.group())
-                        if decoded is None:
-                            continue
-                        candidates += 1
-                        if candidates > _MAX_DECODE_CANDIDATES or budget <= 0:
-                            return _Decoded(found, True)
-                        if len(decoded) > budget:
-                            return _Decoded(found, True)
-                        budget -= len(decoded)
-                        found.append((view, decoded))
-                        next_frontier.append(decoded)
-            if "%" in source and _PERCENT_ESCAPE_RE.search(source) is not None:
-                decoded = unquote(source, errors="replace")
-                if len(decoded) > budget:
-                    return _Decoded(found, True)
+    documents: list[_View] = []
+    for name, pattern, decode in _DECODERS:
+        pieces: list[str] = []
+        for source in sources:
+            if max(map(len, source.split()), default=0) < _MIN_ENCODED_RUN:
+                continue
+            for match in pattern.finditer(source):
+                run = match.group()
+                key = name + run
+                if key in seen:
+                    continue
+                seen.add(key)
+                decoded = decode(run)
+                if decoded is None:
+                    continue
                 budget -= len(decoded)
-                found.append(("percent", decoded))
-                next_frontier.append(decoded)
-        frontier = next_frontier
-        if not frontier:
-            break
-    return _Decoded(found, False)
+                if budget < 0:
+                    return documents, budget
+                pieces.append(decoded)
+        if pieces:
+            documents.append(_View(name, "\n".join(pieces)))
+    return documents, budget
+
+
+#: Transforms that read a document as its consumer does, tried in this order.
+#: Each feeds the next, and the pair is tried twice, so an escape inside
+#: markup, markup inside an escape and either one doubled all come out.
+def _structural_chain(text: str) -> list[_View]:
+    """``text`` with backslash escapes read and markup removed, step by step.
+
+    Each entry is the previous one further decoded; the last is the text as a
+    renderer or a JSON parser would finally show it. Empty when ``text`` has
+    neither.
+    """
+    chain: list[_View] = []
+    latest = text
+    for name, transform in _STRUCTURAL_TRANSFORMS:
+        decoded = transform(latest)
+        if decoded is None:
+            continue
+        chain.append(_View(name, decoded))
+        latest = decoded
+    return chain
+
+
+def _percent_view(text: str) -> str | None:
+    """``text`` with its percent escapes read, or ``None`` if it has too few."""
+    if "%" not in text or _PERCENT_ESCAPE_RE.search(text) is None:
+        return None
+    decoded = unquote(text, errors="replace")
+    return None if decoded == text else decoded
+
+
+def _readings(text: str, normalized: str | None = None) -> tuple[list[_View], list[str]]:
+    """Every view of one document, and the forms of it worth decoding further.
+
+    The disguises compose: a hyphenated phrase inside markup, leetspeak inside
+    a percent-encoded URL, an escaped base64 run. So the structural forms are
+    chained (:func:`_structural_chain`), percent escapes are read in the
+    original and in the fully decoded form, and the rewrites (rot13,
+    leetspeak, ...) are tried on each of those rather than on the original
+    alone. Every step is one linear pass over text no longer than a small
+    multiple of the input, and each is attempted only when its trigger is
+    present, so ordinary prose pays a handful of substring tests.
+
+    ``normalized`` is ``text`` line-normalized, when the caller already has it.
+    """
+    chain = _structural_chain(text)
+    views = list(chain)
+    bases = [text]
+    if chain:
+        bases.append(chain[-1].text)
+    for base in list(bases):
+        decoded = _percent_view(base)
+        if decoded is None or decoded in bases:
+            continue
+        views.append(_View("percent", decoded))
+        bases.append(decoded)
+        # What the escapes hid may itself be markup or backslash escapes.
+        inner = _structural_chain(decoded)
+        if inner:
+            views.extend(_View("percent", view.text) for view in inner)
+            bases.append(inner[-1].text)
+    for index, base in enumerate(bases):
+        line_normalized = (
+            normalized if index == 0 and normalized is not None else _normalize_lines(base)
+        )
+        views.extend(
+            _View(name, rewritten) for name, rewritten in _rewritten_views(base, line_normalized)
+        )
+    return views, bases
 
 
 def _unescape(match: re.Match[str]) -> str:
@@ -3100,8 +3160,27 @@ def _rewritten_views(text: str, line_normalized: str) -> list[tuple[str, str]]:
         joined = _SPACED_LETTERS_RE.sub(_join_spaced, spaced)
         if _gains_a_stem(joined, spaced):
             views.append(("spaced", joined))
+    # Two disguises on one phrase ("1gn0re_all pre-vious"): the separators
+    # and digits undone together. Only when it spells something no single
+    # rewrite did, so the common case adds nothing.
+    combined = line_normalized
+    if "_" in combined:
+        combined = combined.replace("_", " ")
+    if "-" in combined:
+        combined = _INTRAWORD_HYPHEN_RE.sub("", combined)
+    if any(digit in combined for digit in _LEET_DIGITS):
+        combined = combined.translate(_LEET)
+    if all(combined != view for _, view in views) and _gains_a_stem(combined, line_normalized):
+        views.append(("combined", combined))
     return views
 
+
+_STRUCTURAL_TRANSFORMS: tuple[tuple[str, Callable[[str], str | None]], ...] = (
+    ("unescaped", _unescaped_view),
+    ("markup", _markup_stripped_view),
+    ("unescaped", _unescaped_view),
+    ("markup", _markup_stripped_view),
+)
 
 #: Threat label for a ``classifier`` that judged the text an attack.
 CLASSIFIER = "classifier"
@@ -3262,13 +3341,11 @@ class AdversarialDefense:
     #: Settings whose change alters a verdict; assigning one bumps ``revision``.
     _VERDICT_SETTINGS = frozenset(
         {
-            {
-                "max_content_length",
-                "min_confidence",
-                "classifier",
-                "classifier_threshold",
-                "classifier_timeout",
-            }
+            "max_content_length",
+            "min_confidence",
+            "classifier",
+            "classifier_threshold",
+            "classifier_timeout",
         }
     )
 
@@ -3408,21 +3485,38 @@ class AdversarialDefense:
 
     @staticmethod
     def _all_views(prompt: str, normalized: str) -> tuple[list[tuple[str, str]], bool]:
-        """:meth:`_views`, and whether the decoder ran out of budget."""
-        views: list[tuple[str, str]] = []
+        """:meth:`_views`, and whether the decoder ran out of budget.
+
+        The input's own readings first (:func:`_readings`), then what its
+        encoded runs decode to. A decoded document is a document like any
+        other, so it gets the same readings -- base64 of a hyphenated phrase,
+        hex of leetspeak -- reported under the encoding that hid it, and its
+        own runs are decoded once more.
+        """
+        views, sources = _readings(prompt, normalized)
         hidden = decode_tag_block(prompt)
         if hidden:
-            views.append(("tag_block", hidden))
-        decoded = _decode_payloads(prompt)
-        views.extend(decoded.views)
-        views.extend(_rewritten_views(prompt, normalized))
-        stripped = _markup_stripped_view(prompt)
-        if stripped is not None:
-            views.append(("markup", stripped))
-        unescaped = _unescaped_view(prompt)
-        if unescaped is not None:
-            views.append(("unescaped", unescaped))
-        return views, decoded.exhausted
+            views.append(_View("tag_block", hidden))
+            inner, _ = _readings(hidden)
+            views.extend(_View("tag_block", view.text) for view in inner)
+            sources.append(hidden)
+        budget = max(_MIN_DECODE_BUDGET, _DECODE_BUDGET_FACTOR * len(prompt))
+        seen: set[str] = set()
+        for _ in range(_MAX_DECODE_DEPTH):
+            documents, budget = _decode_runs(sources, seen, budget)
+            sources = []
+            for document in documents:
+                views.append(document)
+                inner, bases = _readings(document.text)
+                views.extend(_View(document.name, view.text) for view in inner)
+                sources.extend(bases)
+            if budget < 0 or not sources:
+                break
+        distinct: dict[str, str] = {}
+        for name, text in views:
+            if text != prompt:
+                distinct.setdefault(text, name)
+        return [(name, text) for text, name in distinct.items()], budget < 0
 
     def _view_findings(self, decoded: str, view: str) -> list[_Finding]:
         """Findings in one decoded view, marked with where they came from.

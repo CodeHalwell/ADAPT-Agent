@@ -181,3 +181,35 @@ def test_unlabelled_commit_pins_need_no_network(script, monkeypatch, tmp_path, c
     _one_workflow(monkeypatch, script, tmp_path, "actions/checkout@" + "a" * 40)
     assert script.main() == 0
     assert "commit pin" in capsys.readouterr().out
+
+
+def test_an_action_in_a_subdirectory_of_its_repository_is_checked(
+    script, monkeypatch, tmp_path, capsys
+):
+    """`github/codeql-action/init@...` was invisible to the parser, so it was never verified."""
+    sha = "1" * 40
+    _one_workflow(monkeypatch, script, tmp_path, f"github/codeql-action/init@{sha} # v4.0.0")
+    asked = []
+
+    def remote(repo):
+        asked.append(repo)
+        return {"v4.0.0": {"2" * 40}}
+
+    monkeypatch.setattr(script, "remote_refs", remote)
+    assert script.main() == 1
+    assert asked == ["github/codeql-action"], "the repository is the first two path segments"
+    assert "is labelled v4.0.0 but that tag points at" in capsys.readouterr().out
+
+
+def test_every_uses_line_in_the_workflows_is_one_the_checker_understands(script):
+    """A `uses:` the pattern cannot parse is a ref nobody checks."""
+    for workflow in WORKFLOWS.glob("*.y*ml"):
+        text = workflow.read_text(encoding="utf-8")
+        for line in text.splitlines():
+            stripped = line.strip().removeprefix("- ")
+            if not stripped.startswith("uses:"):
+                continue
+            target = stripped.split(":", 1)[1].split("#", 1)[0].strip()
+            if target.startswith(("./", "docker://")):
+                continue  # local workflow or image: no remote ref to verify
+            assert script.USES.search(line), f"{workflow.name}: unparsed action ref {target!r}"

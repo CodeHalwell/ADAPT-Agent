@@ -181,8 +181,15 @@ jobs:
         run: |
           uv pip install --system -e ".[dev,${{ matrix.extra }}]"
           uv pip list --system
+      # Warnings are errors (pyproject.toml), with one relaxation here: a real
+      # SDK leaves sockets and event loops for the garbage collector, and the
+      # resulting ResourceWarning lands in whichever test happens to be running.
+      # That is the framework's housekeeping, not a defect in the test it hits.
       - name: Run tests against the real framework
-        run: pytest -q -o addopts=""
+        run: >-
+          pytest -q -o addopts=""
+          -W "default::ResourceWarning"
+          -W "default::pytest.PytestUnraisableExceptionWarning"
 
   # The same, but with each framework held at the minimum its extra declares,
   # so a floor in pyproject.toml is tested rather than merely asserted.
@@ -230,7 +237,10 @@ jobs:
           pip install -c floor-constraints.txt -e ".[dev,${{ matrix.extra }}]"
           pip list
       - name: Run tests against the floor version
-        run: pytest -q -o addopts=""
+        run: >-
+          pytest -q -o addopts=""
+          -W "default::ResourceWarning"
+          -W "default::pytest.PytestUnraisableExceptionWarning"
 
   # Coverage shows a line ran; this shows a test would notice if it were wrong.
   # Re-introduces security bugs one at a time -- including every historical

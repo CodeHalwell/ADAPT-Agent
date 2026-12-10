@@ -11,10 +11,13 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import dataclasses
+import gc
+import os
 import sys
 import threading
 import time
 import types
+import warnings
 from types import SimpleNamespace
 from typing import Any
 
@@ -27,9 +30,10 @@ from adapt_agent.adapters import (
     OpenAIAgentsAdapter,
     PydanticAIAdapter,
 )
+from adapt_agent.adapters import _governed as _governed_module
 from adapt_agent.core import PolicyEnforcer
 from adapt_agent.core.governance import GovernanceGate, ToolPolicy
-from adapt_agent.exceptions import SecurityBlockedError
+from adapt_agent.exceptions import AdapterError, SecurityBlockedError
 from adapt_agent.integrations import _common
 from adapt_agent.integrations import agent_framework as maf
 from adapt_agent.security import Firewall
@@ -84,7 +88,7 @@ def test_sync_execute_reuses_one_loop_so_a_pooled_async_client_survives():
     assert agent.execute(_payload("one"))["result"] == "echo:one"
     # A fresh loop per call broke here: the second call met a closed loop.
     assert agent.execute(_payload("two"))["result"] == "echo:two"
-    assert client.loop is not None and client.loop.is_running()
+    assert client.loop is not None and not client.loop.is_closed()
 
 
 def test_sync_execute_carries_the_callers_context_variables():
@@ -98,15 +102,16 @@ def test_sync_execute_carries_the_callers_context_variables():
     assert client.traces == ["request-7"]
 
 
-def test_sync_execute_is_safe_from_many_threads_at_once():
-    client = LoopBoundClient()
-    agent = MicrosoftAgentFrameworkAdapter().wrap_agent(client)
+def test_sync_execute_runs_each_thread_on_its_own_loop():
+    clients = [LoopBoundClient() for _ in range(16)]
+    agents = [MicrosoftAgentFrameworkAdapter().wrap_agent(client) for client in clients]
     results: list[str] = []
     errors: list[BaseException] = []
 
     def work(i: int) -> None:
         try:
-            results.append(agent.execute(_payload(f"p{i}"))["result"])
+            for _ in range(2):  # twice: the thread's loop outlives one call
+                results.append(agents[i].execute(_payload(f"p{i}"))["result"])
         except BaseException as exc:  # noqa: BLE001 - reported below
             errors.append(exc)
 
@@ -115,7 +120,8 @@ def test_sync_execute_is_safe_from_many_threads_at_once():
         thread.start()
     for thread in threads:
         thread.join(10)
-    assert not errors and sorted(results) == sorted(f"echo:p{i}" for i in range(16))
+    assert not errors and sorted(results) == sorted(f"echo:p{i}" for i in range(16) for _ in "ab")
+    assert len({id(client.loop) for client in clients}) == 16
 
 
 class Hangs:
@@ -136,10 +142,7 @@ def test_run_timeout_cancels_a_hung_run_on_both_entry_points():
     agent = MicrosoftAgentFrameworkAdapter(run_timeout=0.05).wrap_agent(hung)
     with pytest.raises(TimeoutError):
         agent.execute(_payload("hi"))
-    for _ in range(200):  # the cancellation lands on the bridge loop's thread
-        if hung.cancelled:
-            break
-        time.sleep(0.01)
+    # Not "soon": by the time the caller hears of the timeout, the run is over.
     assert hung.cancelled is True
 
     hung = Hangs()
@@ -147,6 +150,275 @@ def test_run_timeout_cancels_a_hung_run_on_both_entry_points():
     with pytest.raises(TimeoutError):
         asyncio.run(agent.aexecute(_payload("hi")))
     assert hung.cancelled is True
+
+
+class _Run:
+    """An agent whose ``run`` is whatever coroutine function the test supplies."""
+
+    def __init__(self, fn: Any) -> None:
+        self.run = fn
+
+
+def _governed(fn: Any, **options: Any) -> Any:
+    return MicrosoftAgentFrameworkAdapter(**options).wrap_agent(_Run(fn))
+
+
+def _in_thread(fn: Any, *args: Any) -> tuple[threading.Thread, dict[str, Any]]:
+    box: dict[str, Any] = {}
+
+    def work() -> None:
+        try:
+            box["value"] = fn(*args)
+        except BaseException as exc:  # noqa: BLE001 - the test inspects it
+            box["error"] = exc
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    return thread, box
+
+
+def test_a_timed_out_run_is_reported_only_once_it_has_actually_stopped():
+    log: list[str] = []
+
+    async def slow_to_stop(prompt: Any) -> str:
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.05)  # closing a stream, an MCP session...
+            log.append("unwound")
+            raise
+        return "never"
+
+    for run in (
+        lambda agent: agent.execute(_payload("hi")),
+        lambda agent: asyncio.run(agent.aexecute(_payload("hi"))),
+    ):
+        log.clear()
+        with pytest.raises(TimeoutError, match="was cancelled"):
+            run(_governed(slow_to_stop, run_timeout=0.05))
+        assert log == ["unwound"]
+
+
+def test_a_run_that_ignores_cancellation_cannot_hold_its_caller_or_carry_on(monkeypatch):
+    monkeypatch.setattr(_governed_module, "CANCEL_GRACE_SECONDS", 0.05)
+    progress: list[str] = []
+
+    async def stubborn(prompt: Any) -> str:
+        while True:
+            try:
+                await asyncio.sleep(0.01)
+                progress.append("tick")
+            except asyncio.CancelledError:
+                progress.append("ignored a cancel")
+
+    agent = _governed(stubborn, run_timeout=0.05)
+    with pytest.raises(TimeoutError, match="did not stop within"):
+        agent.execute(_payload("hi"))
+    # Its loop is closed: the run can make no further progress, on any later call.
+    seen = len(progress)
+
+    async def fine(prompt: Any) -> str:
+        await asyncio.sleep(0.05)
+        return "ok"
+
+    assert _governed(fine).execute(_payload("hi"))["result"] == "ok"
+    assert len(progress) == seen
+
+    progress.clear()
+
+    async def once_stubborn(prompt: Any) -> str:
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            pass
+        await asyncio.sleep(30)
+        return "never"
+
+    async def aexecute_is_bounded_too() -> None:
+        with pytest.raises(TimeoutError, match="still pending on this event loop"):
+            await _governed(once_stubborn, run_timeout=0.05).aexecute(_payload("hi"))
+
+    asyncio.run(aexecute_is_bounded_too())
+
+
+def test_one_agents_blocking_call_does_not_stall_another_thread():
+    release = threading.Event()
+    entered = threading.Event()
+
+    async def blocks_its_loop(prompt: Any) -> str:
+        entered.set()
+        release.wait(10)  # a sync SDK call inside an async tool
+        return "slow"
+
+    async def fast(prompt: Any) -> str:
+        await asyncio.sleep(0)
+        return "fast"
+
+    thread, box = _in_thread(_governed(blocks_its_loop).execute, _payload("a"))
+    assert entered.wait(5)
+    try:
+        # On one shared loop this waited for the other agent's blocking call.
+        other, other_box = _in_thread(_governed(fast, run_timeout=5).execute, _payload("b"))
+        other.join(5)
+        assert other_box.get("value", {}).get("result") == "fast"
+    finally:
+        release.set()
+    thread.join(5)
+    assert box["value"]["result"] == "slow"
+
+
+@pytest.mark.parametrize("fatal", [SystemExit(3), KeyboardInterrupt()])
+def test_a_fatal_exception_in_one_run_reaches_only_its_own_caller(fatal):
+    gate = threading.Event()
+
+    async def good(prompt: Any) -> str:
+        while not gate.is_set():
+            await asyncio.sleep(0.01)
+        return "ok"
+
+    async def bad(prompt: Any) -> str:
+        await asyncio.sleep(0.02)
+        raise fatal
+
+    siblings = [_in_thread(_governed(good).execute, _payload("x")) for _ in range(3)]
+    with pytest.raises(type(fatal)):
+        _governed(bad).execute(_payload("x"))
+    gate.set()
+    for thread, box in siblings:
+        thread.join(5)
+        assert box.get("value", {}).get("result") == "ok", box
+    # ...and the thread that saw it can still run agents.
+    assert _governed(good).execute(_payload("x"))["result"] == "ok"
+
+
+def test_an_interrupted_run_is_cancelled_not_left_running():
+    hung = Hangs()
+
+    def ctrl_c() -> None:
+        raise KeyboardInterrupt
+
+    async def interrupted(prompt: Any) -> str:
+        # Ctrl-C lands in the loop while the run is waiting on the model.
+        asyncio.get_running_loop().call_later(0.02, ctrl_c)
+        return await hung.run(prompt)
+
+    with pytest.raises(KeyboardInterrupt):
+        _governed(interrupted).execute(_payload("hi"))
+    assert hung.cancelled is True
+
+
+def test_sync_tools_that_run_sub_agents_cannot_starve_the_worker_pool():
+    import concurrent.futures
+
+    async def inner(prompt: Any) -> str:
+        await asyncio.to_thread(lambda: None)  # a hook's scan, a sync tool
+        return "inner"
+
+    inner_agent = _governed(inner)
+    both_running = threading.Barrier(2, timeout=5)
+
+    def tool() -> str:
+        both_running.wait()  # every worker of the pool is now inside a tool
+        return inner_agent.execute(_payload("x"))["result"]
+
+    async def outer(prompt: Any) -> list[str]:
+        loop = asyncio.get_running_loop()
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        loop.set_default_executor(pool)
+        return list(await asyncio.gather(asyncio.to_thread(tool), asyncio.to_thread(tool)))
+
+    # With one shared loop the two tools held both workers while their inner
+    # runs waited for a worker: a deadlock no timeout was configured to break.
+    thread, box = _in_thread(_governed(outer).execute, _payload("x"))
+    thread.join(10)
+    assert not thread.is_alive(), "the nested runs deadlocked"
+    assert box["value"]["result"] == ["inner", "inner"]
+
+
+def test_a_sync_run_started_inline_inside_a_run_is_served():
+    client = LoopBoundClient()
+    inner_agent = MicrosoftAgentFrameworkAdapter().wrap_agent(client)
+
+    async def outer(prompt: Any) -> str:
+        # A framework that calls a sync tool on the event loop itself.
+        return inner_agent.execute(_payload("nested"))["result"]
+
+    agent = _governed(outer)
+    token = TRACE.set("outer-request")
+    try:
+        assert agent.execute(_payload("x"))["result"] == "echo:nested"
+        # The helper keeps its loop too: the nested agent's client survives.
+        assert agent.execute(_payload("x"))["result"] == "echo:nested"
+    finally:
+        TRACE.reset(token)
+    assert client.traces == ["outer-request", "outer-request"]
+
+    async def fails(prompt: Any) -> str:
+        raise SystemExit(4)
+
+    async def outer_fatal(prompt: Any) -> str:
+        return _governed(fails).execute(_payload("nested"))["result"]
+
+    with pytest.raises(SystemExit):
+        _governed(outer_fatal).execute(_payload("x"))
+    assert agent.execute(_payload("x"))["result"] == "echo:nested"
+
+
+def test_execute_inside_someone_elses_running_loop_is_still_refused():
+    async def run(prompt: Any) -> str:
+        return "x"
+
+    async def main() -> None:
+        with pytest.raises(AdapterError, match="aexecute"):
+            _governed(run).execute(_payload("x"))
+
+    asyncio.run(main())
+
+
+def test_a_threads_loop_is_closed_when_the_thread_ends():
+    client = LoopBoundClient()
+    agent = MicrosoftAgentFrameworkAdapter().wrap_agent(client)
+    thread, box = _in_thread(agent.execute, _payload("x"))
+    thread.join(5)
+    assert box["value"]["result"] == "echo:x"
+    del box
+    for _ in range(50):
+        gc.collect()
+        if client.loop is not None and client.loop.is_closed():
+            break
+        time.sleep(0.01)
+    assert client.loop is not None and client.loop.is_closed()
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_a_forked_child_gets_its_own_loop_and_leaves_the_parents_working():
+    async def run(prompt: Any) -> str:
+        # A worker thread's result reaches the loop through its wake-up pipe:
+        # the part a careless close in the child would break for the parent.
+        return await asyncio.to_thread(lambda: f"pid:{os.getpid()}")
+
+    agent = _governed(run)
+    assert agent.execute(_payload("x"))["result"] == f"pid:{os.getpid()}"
+    read, write = os.pipe()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # "process is multi-threaded"
+        pid = os.fork()
+    if pid == 0:  # pragma: no cover - the child
+        status = 1
+        try:
+            os.close(read)
+            said = agent.execute(_payload("x"))["result"]
+            gc.collect()
+            os.write(write, said.encode())
+            status = 0
+        finally:
+            os._exit(status)
+    os.close(write)
+    _, status = os.waitpid(pid, 0)
+    said = os.read(read, 100).decode()
+    os.close(read)
+    assert status == 0 and said == f"pid:{pid}"
+    assert agent.execute(_payload("x"))["result"] == f"pid:{os.getpid()}"
 
 
 @pytest.mark.parametrize("bad", [0, -1, True, "5"])
@@ -518,7 +790,7 @@ def test_maf_agent_layer_scopes_the_chat_layers_memory_to_one_run():
             for _ in range(3):  # the tool loop: three model calls, one run
                 inner = SimpleNamespace(messages=history, result=None, stream=False)
 
-                async def model() -> None:
+                async def model(inner: Any = inner) -> None:
                     inner.result = SimpleNamespace(text="fine")
 
                 await chat_layer(inner, model)

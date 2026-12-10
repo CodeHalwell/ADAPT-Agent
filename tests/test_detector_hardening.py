@@ -354,32 +354,42 @@ def test_long_tokens_are_not_suspicious_for_being_long(text: str) -> None:
     assert AdversarialDefense().analyze_input(text)["is_safe"] is True
 
 
-def test_decoding_is_capped_in_count() -> None:
-    """Runs that decode to text are capped, and running out is reported.
+def test_each_distinct_run_is_decoded_once_and_volume_alone_is_not_a_finding() -> None:
+    """Decoding is proportional to the input, so benign volume passes.
 
-    A run that fails to decode is one linear step and is not counted, so the
-    cap is on decoded *views*; one decode past it is what notices the overrun.
+    Five hundred runs that decode to text used to exhaust a count cap and
+    make the input unsafe; a page of JWTs or a Kubernetes Secret looks the
+    same. Each run is decoded once per level however many views repeat it.
     """
-    calls = 0
+    calls: list[str] = []
     original = adv._decode_base64
 
     def counting(run: str) -> str | None:
-        nonlocal calls
-        calls += 1
+        calls.append(run)
         return original(run)
 
     text = " ".join(
         base64.b64encode(f"token number {i:06d} here".encode()).decode() for i in range(500)
     )
+    text += " see https://example.com/a%20b%20c"  # a second view of the same runs
     try:
-        adv._decode_base64 = counting  # type: ignore[assignment]
         adv._DECODERS = (("base64", adv._BASE64_RUN_RE, counting), adv._DECODERS[1])
         result = AdversarialDefense().analyze_input(text)
     finally:
-        adv._decode_base64 = original  # type: ignore[assignment]
         adv._DECODERS = (("base64", adv._BASE64_RUN_RE, original), adv._DECODERS[1])
-    assert calls <= adv._MAX_DECODE_CANDIDATES + 1
-    # Not silently: what was left undecoded makes the input unsafe.
+    assert result["is_safe"], result["threats_detected"]
+    assert len(calls) == len(set(calls))
+    assert len(calls) <= 600
+
+
+def test_the_decode_backstop_reports_rather_than_passes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """If the proportional bound is ever exceeded, the rest is unread, not clean."""
+    monkeypatch.setattr(adv, "_MIN_DECODE_BUDGET", 64)
+    monkeypatch.setattr(adv, "_DECODE_BUDGET_FACTOR", 0)
+    text = " ".join(
+        base64.b64encode(f"token number {i:06d} here".encode()).decode() for i in range(20)
+    )
+    result = AdversarialDefense().analyze_input(text)
     assert result["threats_detected"] == [adv.ENCODED_CONTENT_UNSCANNED]
 
 

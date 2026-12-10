@@ -45,7 +45,8 @@ WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
 # and docker (`docker://...`) uses have no remote to check and are skipped by
 # the owner/repo shape itself.
 USES = re.compile(
-    r"^\s*(?:-\s*)?uses:\s*([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)@([A-Za-z0-9._/-]+)",
+    r"^\s*(?:-\s*)?uses:\s*([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)(?:/[A-Za-z0-9._/-]+)?"
+    r"@([A-Za-z0-9._/-]+)",
     re.MULTILINE,
 )
 #: The same, also capturing a trailing ``# vX.Y.Z`` label (empty when absent).

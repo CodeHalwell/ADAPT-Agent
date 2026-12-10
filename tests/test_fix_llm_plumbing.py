@@ -518,9 +518,10 @@ def test_a_swallowed_write_is_reported_not_scored():
     setter(0.9)
     assert getter() == 0.9
     _, frozen_setter = _attr_getter_setter(component, "frozen")
-    with pytest.raises(TrainingConfigError, match="no effect"):
-        frozen_setter(2)
     frozen_setter(1)  # writing the current value is not an error
+    frozen_setter(2)  # one direction only could be a clamp: a warning
+    with pytest.raises(TrainingConfigError, match="no effect"):
+        frozen_setter(0)  # both directions swallowed: the write does nothing
 
 
 def test_an_optimizable_agent_entrypoint_keeps_its_parameters(monkeypatch):

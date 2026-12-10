@@ -443,6 +443,7 @@ def test_report_to_dict():
         "is_complete": True,
         "partial_metrics": [],
         "metric_samples": {"echo": 2},
+        "n_not_applicable": {},
         "avg_latency": report.avg_latency,
         "n_agent_calls": 2,
         "usage": {},

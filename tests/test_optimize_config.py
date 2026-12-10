@@ -57,7 +57,7 @@ def test_parse_requires_dataset_path():
 def test_parse_rejects_unknown_metric():
     with pytest.raises(TrainingConfigError):
         parse_training_config(
-            {"target": {"entrypoint": "m:a"}, "dataset": {"path": "x"}, "metrics": ["nope"]}
+            {"target": {"entrypoint": "m:a"}, "dataset": {"path": "x.jsonl"}, "metrics": ["nope"]}
         )
 
 
@@ -66,7 +66,7 @@ def test_parse_rejects_unknown_optimizer():
         parse_training_config(
             {
                 "target": {"entrypoint": "m:a"},
-                "dataset": {"path": "x"},
+                "dataset": {"path": "x.jsonl"},
                 "optimizer": {"type": "bogus"},
             }
         )
@@ -77,7 +77,7 @@ def test_parse_rejects_unknown_kind():
         parse_training_config(
             {
                 "target": {"entrypoint": "m:a"},
-                "dataset": {"path": "x"},
+                "dataset": {"path": "x.jsonl"},
                 "parameters": [{"name": "p", "kind": "not_a_kind", "component": "c", "attr": "x"}],
             }
         )
@@ -87,7 +87,7 @@ def test_judge_spec_parsed():
     cfg = parse_training_config(
         {
             "target": {"entrypoint": "m:a"},
-            "dataset": {"path": "x"},
+            "dataset": {"path": "x.jsonl"},
             "judge": {"provider": "anthropic", "model": "claude-opus-4-8", "adversarial": True},
         }
     )
@@ -165,7 +165,7 @@ def test_default_optimizer_honors_suggest_tools_false():
     cfg = parse_training_config(
         {
             "target": {"entrypoint": "builtins:str"},
-            "dataset": {"path": "x"},
+            "dataset": {"path": "x.jsonl"},
             "optimizer": {"type": "default", "suggest_tools": False},
         }
     )
@@ -300,7 +300,7 @@ def test_build_target_non_callable_entrypoint_is_friendly_error():
     cfg = parse_training_config(
         {
             "target": {"entrypoint": "math:pi"},  # a float, not callable
-            "dataset": {"path": "x"},
+            "dataset": {"path": "x.jsonl"},
         }
     )
     with pytest.raises(TrainingConfigError):
@@ -312,7 +312,7 @@ def test_invalid_seed_is_friendly_error():
         parse_training_config(
             {
                 "target": {"entrypoint": "builtins:str"},
-                "dataset": {"path": "x"},
+                "dataset": {"path": "x.jsonl"},
                 "optimizer": {"seed": [1, 2, 3]},  # not an int
             }
         )
@@ -327,7 +327,7 @@ def test_min_improvement_threaded_into_default_optimizer():
     cfg = parse_training_config(
         {
             "target": {"entrypoint": "builtins:str"},
-            "dataset": {"path": "x"},
+            "dataset": {"path": "x.jsonl"},
             "optimizer": {"type": "default", "max_evals": 20, "min_improvement": 0.05},
         }
     )

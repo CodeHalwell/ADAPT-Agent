@@ -20,8 +20,8 @@ import logging
 import math
 import re
 import threading
-import warnings
 import time
+import warnings
 from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -1298,7 +1298,7 @@ class EvaluationHarness:
             fn = getattr(obj, "fn", None)
             # A callable object wrapped into a Metric keeps its own attributes.
             _walk(fn, depth - 1)
-            for holder in (obj, fn, getattr(fn, "__call__", None)):
+            for holder in (obj, fn):
                 for cell in getattr(holder, "__closure__", None) or ():
                     try:
                         inner = cell.cell_contents
@@ -1533,7 +1533,10 @@ class EvaluationHarness:
             attempts=attempts,
             metric_errors=metric_errors,
             usage=usage or None,
-            turns=[{k: v for k, v in r.items() if k not in ("transient_metrics", "not_applicable")} for r in records],
+            turns=[
+                {k: v for k, v in r.items() if k not in ("transient_metrics", "not_applicable")}
+                for r in records
+            ],
             row_id=_row_id(example),
         )
 
@@ -1548,7 +1551,10 @@ class EvaluationHarness:
     ) -> ExampleResult:
         result = self._error_result(index, example, latency, exc, attempts=attempts)
         result.error = f"turn {len(records)}: {exc}"
-        result.turns = [{k: v for k, v in r.items() if k not in ("transient_metrics", "not_applicable")} for r in records]
+        result.turns = [
+            {k: v for k, v in r.items() if k not in ("transient_metrics", "not_applicable")}
+            for r in records
+        ]
         return result
 
     def _score_with_metric(

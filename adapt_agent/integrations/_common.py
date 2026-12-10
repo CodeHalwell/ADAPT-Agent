@@ -9,8 +9,8 @@ import threading
 import uuid
 import weakref
 from collections import OrderedDict
-from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
 
 from adapt_agent.core.governance import (
     DEFAULT_MAX_SCAN_SECONDS,
@@ -361,18 +361,21 @@ class ScreenedItems:
     A model-call hook is handed the *whole* conversation on every call, and the
     conversation only grows: screening all of it each time makes a run's total
     scanning cost quadratic in its length, and it is paid on the event loop. An
-    item's verdict depends only on its text and the controls, so an item that
-    was clean when it entered the conversation need not be read again.
+    item's verdict depends only on its text, its role (when the gate trusts
+    some roles) and the controls, so an item that was clean when it entered the
+    conversation need not be read again.
 
-    Items are remembered by a digest of their text (``blake2b``, 128 bits)
-    together with a fingerprint of everything that judged them -- see
-    :func:`controls_fingerprint` -- never by object identity: a framework is
-    free to rebuild its message objects between calls. A control changed in
-    place (a pattern added to a live firewall, a different ``min_confidence``
-    or ``trusted_roles``) changes the fingerprint, so everything is judged
-    again under the new configuration. Only *clean* items are remembered: a
-    flagged one is judged again every time, so a block cannot be cached away,
-    and an item the walker could not read in full is never remembered at all.
+    Items are remembered by a digest of their text (``blake2b``, 128 bits),
+    never by object identity: a framework is free to rebuild its message
+    objects between calls. The memory is valid for one set of controls in one
+    configuration -- see :func:`controls_fingerprint`. The controls are held
+    here (so another object can never be mistaken for them), and a control
+    replaced on the gate or changed in place -- a pattern added to a live
+    firewall, a different ``min_confidence`` or ``trusted_roles`` -- empties
+    the memory, so everything is judged again under the new configuration.
+    Only *clean* items are remembered: a flagged one is judged again every
+    time, so a block cannot be cached away, and an item the walker could not
+    read in full is never remembered at all.
 
     Bounded (least-recently-seen entries are dropped) and thread-safe. One
     instance belongs to one run -- see :class:`RunScreens` -- so a verdict is
@@ -383,30 +386,51 @@ class ScreenedItems:
         self._limit = max(0, int(limit))
         self._clean: OrderedDict[bytes, None] = OrderedDict()
         self._lock = threading.Lock()
+        self._controls: tuple[Any, ...] = ()
+        self._config: Any = None
 
     def __len__(self) -> int:
         return len(self._clean)
 
     @staticmethod
-    def _digest(item: Any, prefix: bytes) -> bytes | None:
+    def _digest(item: Any, trusted_roles: frozenset[str]) -> bytes | None:
         walk = walk_texts(item)
         if walk.incomplete:
             return None
         digest = hashlib.blake2b(digest_size=16)
-        digest.update(prefix)
+        # The detector skips a trusted role's text: the same words from another
+        # role are a different question, and get a different answer.
+        digest.update(b"T" if trusted_roles and _role_of(item) in trusted_roles else b"U")
         for text in walk.texts:
             raw = text.encode("utf-8", "surrogatepass")
             digest.update(len(raw).to_bytes(8, "little"))
             digest.update(raw)
         return digest.digest()
 
+    def _same_controls(self, gate: GovernanceGate) -> None:
+        """Empty the memory unless ``gate`` judges exactly as it did last time."""
+        controls = _control_identities(gate)
+        config = controls_fingerprint(gate)
+        with self._lock:
+            same = (
+                len(controls) == len(self._controls)
+                and all(a is b for a, b in zip(controls, self._controls))
+                and config == self._config
+            )
+            if not same:
+                self._clean.clear()
+                self._controls, self._config = controls, config
+
     def fresh(self, items: Iterable[Any], gate: GovernanceGate) -> tuple[list[Any], list[bytes]]:
         """The items not known to be clean, and the digests to mark if they pass."""
         pending: list[Any] = []
         digests: list[bytes] = []
-        prefix = repr(controls_fingerprint(gate)).encode() if self._limit else b""
+        if not self._limit:
+            return list(items), digests
+        self._same_controls(gate)
+        trusted = getattr(gate, "trusted_roles", None) or frozenset()
         for item in items:
-            digest = self._digest(item, prefix) if self._limit else None
+            digest = self._digest(item, trusted)
             if digest is not None:
                 with self._lock:
                     if digest in self._clean:
@@ -416,8 +440,17 @@ class ScreenedItems:
             pending.append(item)
         return pending, digests
 
-    def mark_clean(self, digests: Iterable[bytes]) -> None:
+    def mark_clean(self, digests: Iterable[bytes], gate: GovernanceGate | None = None) -> None:
+        """Remember ``digests`` as clean -- unless the controls changed meanwhile.
+
+        Pass the gate that judged them: a pattern added while the scan was
+        running must not have its verdicts filed under the new configuration.
+        """
+        if gate is not None:
+            self._same_controls(gate)
         with self._lock:
+            if gate is not None and controls_fingerprint(gate) != self._config:
+                return
             for digest in digests:
                 self._clean[digest] = None
                 self._clean.move_to_end(digest)
@@ -425,23 +458,31 @@ class ScreenedItems:
                 self._clean.popitem(last=False)
 
 
-#: Configuration a verdict depends on, read off a firewall or a detector when it
-#: offers no ``config_generation``. Scalars are compared by value; collections
-#: by length, which is exact for the append-only pattern and filter lists.
+#: Configuration a verdict depends on, read off a firewall or a detector as a
+#: backstop to its ``revision`` counter. Scalars are compared by value;
+#: collections by length, which is exact for the append-only pattern and filter
+#: lists.
 _CONFIG_SCALARS = ("max_content_length", "whitelist_mode", "normalize", "min_confidence")
 _CONFIG_SIZED = ("_blocked", "_allowed", "_custom_filters", "_attack_patterns_tuple")
+
+
+def _control_identity(control: Any) -> Any:
+    # A tapped detector shares its instance dictionary with the caller's: the
+    # dictionary, not the wrapper, is what identifies the control.
+    state = getattr(control, "__dict__", None)
+    return state if state is not None else control
+
+
+def _control_identities(gate: GovernanceGate) -> tuple[Any, ...]:
+    return (_control_identity(gate.firewall), _control_identity(gate.defense))
 
 
 def _control_fingerprint(control: Any) -> Any:
     if control is None:
         return None
-    # A tapped detector shares its instance dictionary with the caller's: the
-    # dictionary, not the wrapper, is what identifies the control.
-    state = getattr(control, "__dict__", None)
-    identity = id(state) if state is not None else id(control)
-    generation = getattr(control, "config_generation", None)
-    if generation is not None:
-        return (identity, generation() if callable(generation) else generation)
+    revision = getattr(control, "revision", 0)
+    if callable(revision):
+        revision = revision()
     scalars = tuple(repr(getattr(control, name, None)) for name in _CONFIG_SCALARS)
     sizes = []
     for name in _CONFIG_SIZED:
@@ -450,17 +491,19 @@ def _control_fingerprint(control: Any) -> Any:
             sizes.append(len(value) if value is not None else None)
         except TypeError:
             sizes.append(id(value))
-    return (identity, scalars, tuple(sizes))
+    return (revision, scalars, tuple(sizes))
 
 
 def controls_fingerprint(gate: GovernanceGate) -> tuple[Any, ...]:
-    """Everything about ``gate`` that can change the verdict on a clean item.
+    """The configuration of ``gate`` that can change the verdict on a clean item.
 
-    The identity of the firewall and the detector, their configuration, and the
-    gate's ``trusted_roles`` (which decides whether the detector reads a
-    message at all). A control that exposes ``config_generation`` -- a counter
-    it bumps on every change -- is trusted to say when it changed; otherwise
-    its documented settings and the sizes of its pattern lists are compared.
+    For the firewall and the detector: the ``revision`` counter each bumps on
+    every change that alters a verdict, plus -- as a backstop for a control
+    without one -- their documented settings and the sizes of their pattern
+    lists. And the gate's ``trusted_roles``, which decides whether the detector
+    reads a message at all. *Which* objects the controls are is tracked
+    separately, by holding them (:class:`ScreenedItems`): an ``id()`` can be
+    reused by a different object, a held reference cannot.
     """
     return (
         _control_fingerprint(gate.firewall),
@@ -469,60 +512,77 @@ def controls_fingerprint(gate: GovernanceGate) -> tuple[Any, ...]:
     )
 
 
-class RunScreens:
-    """One :class:`ScreenedItems` per run, so nothing is remembered across runs.
+_T = TypeVar("_T")
 
-    A binding object outlives the runs it governs; the clean-item memory must
-    not. Each run is identified by the handle its framework gives every hook
-    of that run:
 
-    * a hashable id (an ADK ``invocation_id``, a run id string) -- kept until
+class RunScoped(Generic[_T]):
+    """One ``factory()`` object per run, so no state is carried across runs.
+
+    A binding object outlives the runs it governs; what it remembers about a
+    run must not. Each run is identified by the handle its framework gives
+    every hook of that run:
+
+    * a plain id (an ADK ``invocation_id``, a run id string) -- kept until
       :meth:`end` or until ``max_runs`` newer runs have displaced it;
-    * any other object (an OpenAI Agents ``RunContextWrapper``) -- kept, by
-      weak reference, exactly as long as the framework keeps the object;
-    * ``None``, or an object that can be neither hashed nor weakly referenced
-      -- no run can be told from another, so nothing is remembered at all and
-      every call screens everything (correct, merely slower).
+    * an object that can be weakly referenced (an OpenAI Agents
+      ``RunContextWrapper``) -- kept exactly as long as the framework keeps the
+      object;
+    * any other object (a LangGraph ``Runtime``, which has ``__slots__``) --
+      held, and so told apart by identity, until ``max_runs`` newer runs have
+      displaced it;
+    * ``None`` -- no run can be told from another, so nothing is remembered:
+      every call gets a fresh ``throwaway()`` object.
     """
 
-    def __init__(self, max_runs: int = 256, limit: int = 8192) -> None:
+    def __init__(
+        self,
+        factory: Callable[[], _T],
+        throwaway: Callable[[], _T] | None = None,
+        max_runs: int = 256,
+    ) -> None:
+        self._factory = factory
+        self._throwaway = throwaway or factory
         self._max_runs = max(1, int(max_runs))
-        self._limit = limit
-        self._by_key: OrderedDict[Any, ScreenedItems] = OrderedDict()
-        self._by_object: dict[int, tuple[Any, ScreenedItems]] = {}
+        self._by_key: OrderedDict[Any, _T] = OrderedDict()
+        self._by_object: dict[int, tuple[Any, _T]] = {}
+        self._held: OrderedDict[int, tuple[Any, _T]] = OrderedDict()
         self._lock = threading.Lock()
 
     def __len__(self) -> int:
-        return len(self._by_key) + len(self._by_object)
+        return len(self._by_key) + len(self._by_object) + len(self._held)
 
-    def for_run(self, run: Any) -> ScreenedItems:
-        """The memory of ``run``; a throwaway one when the run has no identity."""
+    def for_run(self, run: Any) -> _T:
+        """The state of ``run``; a throwaway one when the run has no identity."""
         if run is None:
-            return ScreenedItems(limit=0)
+            return self._throwaway()
         if isinstance(run, (str, int, bytes)) or (
             isinstance(run, tuple) and isinstance(run, Hashable)
         ):
             with self._lock:
-                found = self._by_key.get(run)
-                if found is None:
-                    found = self._by_key[run] = ScreenedItems(self._limit)
-                    while len(self._by_key) > self._max_runs:
-                        self._by_key.popitem(last=False)
-                else:
+                if run in self._by_key:
                     self._by_key.move_to_end(run)
+                    return self._by_key[run]
+                found = self._by_key[run] = self._factory()
+                while len(self._by_key) > self._max_runs:
+                    self._by_key.popitem(last=False)
                 return found
         key = id(run)
         with self._lock:
             entry = self._by_object.get(key)
             if entry is not None and entry[0]() is run:
                 return entry[1]
+            held = self._held.get(key)
+            if held is not None and held[0] is run:
+                self._held.move_to_end(key)
+                return held[1]
+            state = self._factory()
             try:
-                ref = weakref.ref(run, self._forgetter(key))
+                self._by_object[key] = (weakref.ref(run, self._forgetter(key)), state)
             except TypeError:
-                return ScreenedItems(limit=0)
-            items = ScreenedItems(self._limit)
-            self._by_object[key] = (ref, items)
-            return items
+                self._held[key] = (run, state)
+                while len(self._held) > self._max_runs:
+                    self._held.popitem(last=False)
+            return state
 
     def _forgetter(self, key: int) -> Any:
         def forget(ref: Any) -> None:
@@ -534,7 +594,7 @@ class RunScreens:
         return forget
 
     def end(self, run: Any) -> None:
-        """Drop the memory of a finished run. A no-op for an unknown one."""
+        """Drop the state of a finished run. A no-op for an unknown one."""
         with self._lock:
             try:
                 self._by_key.pop(run, None)
@@ -543,6 +603,22 @@ class RunScreens:
             entry = self._by_object.get(id(run))
             if entry is not None and entry[0]() is run:
                 del self._by_object[id(run)]
+            held = self._held.get(id(run))
+            if held is not None and held[0] is run:
+                del self._held[id(run)]
+
+
+class RunScreens(RunScoped[ScreenedItems]):
+    """One :class:`ScreenedItems` per run, so no verdict is remembered across runs.
+
+    A run without an identity gets a memory that remembers nothing: every call
+    screens everything (correct, merely slower).
+    """
+
+    def __init__(self, max_runs: int = 256, limit: int = 8192) -> None:
+        super().__init__(
+            lambda: ScreenedItems(limit), lambda: ScreenedItems(limit=0), max_runs=max_runs
+        )
 
 
 def scan_history(
@@ -561,7 +637,7 @@ def scan_history(
         return []
     threats = gate.scan_input(pending)
     if not threats:
-        seen.mark_clean(digests)
+        seen.mark_clean(digests, gate)
     return threats
 
 
@@ -721,6 +797,7 @@ __all__ = [
     "controls_fingerprint",
     "gate_view",
     "review_history",
+    "RunScoped",
     "RunScreens",
     "scan_history",
     "ScreenedItems",

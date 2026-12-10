@@ -577,8 +577,6 @@ class OptimizationResult:
             "schema_version": CONFIG_SCHEMA_VERSION,
             "adapt_agent_version": __version__,
             "baseline_fingerprint": dict(self.baseline_fingerprint),
-            "cv_folds": self.cv_folds,
-            "cv_agreement": self.cv_agreement,
         }
 
     def _provenance(self) -> dict[str, Any]:
@@ -621,6 +619,8 @@ class OptimizationResult:
             "n_comparisons": self.n_comparisons,
             "alpha_corrected": self.alpha_corrected,
             "agent_calls": self.agent_calls,
+            "cv_folds": self.cv_folds,
+            "cv_agreement": self.cv_agreement,
             "usage": dict(self.usage),
             "budget_exhausted": self.budget_exhausted,
             "interrupted": self.interrupted,
@@ -908,16 +908,51 @@ class Optimizer:
             same dataset rows, same live parameter values) is read back
             instead of re-run. Only a deterministic target resumes this way --
             a repeated measurement must be a fresh draw -- and a configuration
-            holding live objects (tools) is always re-measured.
+            holding live objects (tools) is always re-measured. A file written
+            for different metrics, a different dataset or a different search
+            space raises :class:`~adapt_agent.exceptions.CheckpointMismatchError`
+            rather than being appended to.
+        verify: How the final verdict is reached. ``"holdout"`` (default): on
+            held-out rows when there are any (``val_dataset`` or the automatic
+            split), otherwise on the training rows with the selection
+            adjustment. ``"cv"``: by cross-fitting -- the whole search is run
+            on ``cv_folds - 1`` parts of the dataset and its winner scored on
+            the part it never saw, for every part; the pooled held-out deltas
+            are the verdict (``significance_basis="held_out_cv"``). For a set
+            too small to give up a hold-out. Costs ``cv_folds + 1`` searches.
+            An explicit ``val_dataset`` takes precedence and is used instead.
+        cv_folds: Folds for ``verify="cv"`` (default 5; the dataset needs at
+            least two rows per fold).
+        constraints: Guardrails a candidate must respect to be accepted,
+            ``{measure: (op, limit)}`` with ``op`` ``"<="`` or ``">="``.
+            ``measure`` is ``"latency"`` (mean seconds per row),
+            ``"latency_p95"``, ``"cost"``, ``"tokens"``, a metric's name, or a
+            key of the report's ``usage``. ``limit`` is **relative to the
+            baseline**: ``{"latency_p95": ("<=", 1.2)}`` allows at most 20%
+            slower than the untuned agent. A third element ``"absolute"``
+            makes it a plain bound: ``{"safety": (">=", 0.95, "absolute")}``.
+            A trial that breaks one is recorded with
+            :attr:`Trial.constraint_violations` and never accepted.
+        agent_factory: ``callable()`` returning a **fresh, independent** copy
+            of the agent being optimized. With it, the candidates of a sweep
+            are measured ``candidate_workers`` at a time, each on its own
+            copy; without it they are measured one after another on the live
+            agent. Used by grid search, successive halving and coordinate
+            ascent, on a deterministic target with evaluation caching on.
+            Results are identical to a serial run.
+        candidate_workers: How many copies ``agent_factory`` is asked for
+            (default 4).
 
     **Budgets.** ``max_evals`` counts trials, not spend. The four run budgets
-    above count what is actually spent and are checked between passes over the
-    dataset: a pass in flight finishes, so a run can overshoot by one pass.
-    When one runs out the search stops, the final check still runs on the best
-    configuration found (it is what makes the result trustworthy, and costs at
-    most ``2 * repeats`` passes), and the result names the budget in
+    above count what is actually spent and are checked **before every row**:
+    a pass that would cross a limit is abandoned and discarded, never scored
+    on the rows it happened to reach. When one runs out the search stops, the
+    final check still runs on the best configuration found (it is what makes
+    the result trustworthy; enough calls for it are held back from the search,
+    and it is the one thing allowed to finish past ``max_seconds``,
+    ``max_tokens`` or ``max_cost``), and the result names the budget in
     ``budget_exhausted``. A budget too small to measure the baseline raises
-    :class:`~adapt_agent.exceptions.BudgetExhaustedError` before anything runs.
+    :class:`~adapt_agent.exceptions.BudgetExhaustedError`.
 
     **Interruption.** If the run is interrupted -- ``Ctrl-C``, a provider
     outage, an exception from ``on_trial`` -- the agent is restored to the
@@ -1140,6 +1175,8 @@ class Optimizer:
         # Evaluation-report cache: owned per ``optimize`` call, or injected by
         # a PipelineOptimizer so its stages share hits. ``None`` = no cache.
         self._eval_cache: dict[str, EvaluationReport] | None = None
+        # Datasets the cache's keys refer to by id, kept alive with it.
+        self._cache_pins: dict[int, Any] = {}
         # Wall-clock start of the current ``optimize`` call, for verbose
         # per-trial elapsed-time logging and the result's duration_seconds.
         # Reset at the top of every call, since one optimizer instance is
@@ -1199,6 +1236,7 @@ class Optimizer:
         owns_cache = self.cache_evaluations and self._eval_cache is None
         if owns_cache:
             self._eval_cache = {}
+            self._cache_pins = {}
         self._run_started_at = time.perf_counter()
         owns_run = self._begin_run(train, target) if not nested else False
         baseline_snapshot: dict[str, Any] | None = None
@@ -1291,6 +1329,7 @@ class Optimizer:
         finally:
             if owns_cache:
                 self._eval_cache = None
+                self._cache_pins = {}
             if owns_run:
                 self._end_run()
 
@@ -1686,6 +1725,7 @@ class Optimizer:
         owns_cache = self.cache_evaluations and self._eval_cache is None
         if owns_cache:
             self._eval_cache = {}
+            self._cache_pins = {}
         started = time.perf_counter()
         self._run_started_at = started
         owns_run = self._begin_run(dataset, target)
@@ -1785,6 +1825,7 @@ class Optimizer:
         finally:
             if owns_cache:
                 self._eval_cache = None
+                self._cache_pins = {}
             if owns_run:
                 self._end_run()
 
@@ -2868,6 +2909,14 @@ class Optimizer:
             rendered = ",".join(f"{name}={state[name]!r}" for name in sorted(state))
         except Exception:
             return None
+        # The dataset is keyed by identity, so it must stay alive for as long
+        # as the cache does: a freed subset's id is handed to the next one
+        # built (fold parts, halving rungs), and its reports would then answer
+        # for rows they were never measured on.
+        pins = getattr(self, "_cache_pins", None)
+        if pins is None:
+            pins = self._cache_pins = {}
+        pins[id(dataset)] = dataset
         return f"{id(self.harness)}|{id(dataset)}|{rendered}"
 
     def _cached_report(
@@ -3706,6 +3755,7 @@ class EvolutionaryOptimizer(Optimizer):
 _STAGE_ATTRS = (
     "max_evals",
     "_eval_cache",
+    "_cache_pins",
     "cache_evaluations",
     "_nested",
     "_nondeterministic",
@@ -3793,6 +3843,7 @@ class PipelineOptimizer(Optimizer):
         owns_cache = self.cache_evaluations and self._eval_cache is None
         if owns_cache:
             self._eval_cache = {}
+            self._cache_pins = {}
         shared_cache = self._eval_cache
         # This method overrides Optimizer.optimize() entirely rather than
         # calling super(), so the base class's verbose start/trial/finish
@@ -3872,6 +3923,7 @@ class PipelineOptimizer(Optimizer):
                 allowance = min(stage.max_evals + carried, remaining)
                 stage.max_evals = allowance
                 stage._eval_cache = shared_cache
+                stage._cache_pins = self._cache_pins
                 # A pipeline-level opt-out must reach the stages: with the
                 # shared cache merely absent, a stage's own default flag would
                 # quietly build a private per-stage cache and repeated
@@ -4026,6 +4078,7 @@ class PipelineOptimizer(Optimizer):
         finally:
             if owns_cache:
                 self._eval_cache = None
+                self._cache_pins = {}
             if owns_run:
                 self._end_run()
 

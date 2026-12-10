@@ -276,7 +276,7 @@ MAX_ROW_PATTERN_LENGTH = 512
 #: single ``+`` is quadratic for an unanchored search, so the input is bounded
 #: instead: at this length the worst case the static screen admits is seconds,
 #: not hours.
-MAX_ROW_PATTERN_INPUT = 20_000
+MAX_ROW_PATTERN_INPUT = 10_000
 
 #: Seconds a row-supplied pattern may run when ``regex`` *is* installed.
 ROW_PATTERN_TIMEOUT = 2.0
@@ -326,7 +326,7 @@ def check_untrusted_pattern(pattern: str) -> None:
     except re.error as exc:
         raise ValueError(f"row-supplied regex does not compile: {exc}") from exc
     hint = "or pass the pattern in code via regex_match(pattern=...)"
-    if _has_nested_repeat(parsed, inside_repeat=False):
+    if _has_nested_repeat(parsed):
         raise ValueError(
             f"row-supplied regex {pattern!r} nests a quantifier or alternation inside a "
             "quantified group, which can backtrack catastrophically; rewrite it "
@@ -367,33 +367,72 @@ def _nullable(subpattern: Any) -> bool:
     return bool(low == 0)
 
 
-def _has_nested_repeat(subpattern: Any, *, inside_repeat: bool) -> bool:
+def _repeat_limit(high: Any) -> float:
+    return math.inf if high is _sre_constants.MAXREPEAT else float(high)
+
+
+def _literal_branches_are_disjoint(branches: Any) -> bool:
+    """Alternatives that are plain literal strings starting with different characters.
+
+    ``(yes|no)+`` is deterministic: the next character picks the branch, so
+    there is nothing to backtrack over. ``(a|ab)+`` is not.
+    """
+    firsts: set[str] = set()
+    for branch in branches:
+        items = list(branch)
+        if not items or any(op is not _sre_constants.LITERAL for op, _av in items):
+            return False
+        first = chr(items[0][1]).lower()
+        if first in firsts:
+            return False
+        firsts.add(first)
+    return True
+
+
+def _has_nested_repeat(subpattern: Any, *, outer: float = 0.0) -> bool:
+    """A quantifier (or ambiguous alternation) inside a quantified group.
+
+    ``outer`` is the largest repeat count of the enclosing quantifiers: ``0``
+    outside any, ``inf`` under an open one. Two things are *not* nesting:
+
+    * an exact count (``\\d{3}``) is a fixed sequence, whatever encloses it:
+      ``(,\\d{3})*`` has one way to match;
+    * a small bounded repeat inside a small bounded repeat
+      (``(\\d{1,3}\\.){3}``): each iteration has ``k`` possible lengths, so
+      there are at most ``k ** outer`` ways to match, and that is allowed up
+      to :data:`_LARGE_REPEAT`. ``(a{1,8}){1,8}`` -- 8**8 ways -- is not.
+    """
     repeat_ops = _repeat_ops()
     for op, av in subpattern:
         if op in repeat_ops:
-            _low, high, body = av
-            unbounded = high is _sre_constants.MAXREPEAT or high > 1
-            if unbounded and inside_repeat:
-                return True
-            if unbounded and _nullable(body):
+            low, high, body = av
+            limit = _repeat_limit(high)
+            if limit > 1 and _nullable(body):
                 # (a?){30}, (a*)+: every iteration may consume nothing, so the
                 # engine tries every way of distributing the text over them.
                 return True
-            if _has_nested_repeat(body, inside_repeat=inside_repeat or unbounded):
+            choices = limit - low + 1  # how many lengths this repeat can take
+            if choices > 1 and outer:
+                if outer == math.inf or choices == math.inf:
+                    return True
+                if outer * math.log(choices) > math.log(_LARGE_REPEAT):
+                    return True
+            inner_outer = max(outer, limit) if limit > 1 else outer
+            if _has_nested_repeat(body, outer=inner_outer):
                 return True
         elif op is _sre_constants.SUBPATTERN:
-            if _has_nested_repeat(av[-1], inside_repeat=inside_repeat):
+            if _has_nested_repeat(av[-1], outer=outer):
                 return True
         elif op is _sre_constants.BRANCH:
-            if inside_repeat:
+            if outer and not _literal_branches_are_disjoint(av[1]):
                 return True
-            if any(_has_nested_repeat(b, inside_repeat=False) for b in av[1]):
+            if any(_has_nested_repeat(b, outer=outer) for b in av[1]):
                 return True
         elif op in (_sre_constants.ASSERT, _sre_constants.ASSERT_NOT):
-            if _has_nested_repeat(av[1], inside_repeat=inside_repeat):
+            if _has_nested_repeat(av[1], outer=outer):
                 return True
         elif getattr(_sre_constants, "ATOMIC_GROUP", None) is op:
-            if _has_nested_repeat(av, inside_repeat=inside_repeat):
+            if _has_nested_repeat(av, outer=outer):
                 return True
     return False
 
@@ -501,13 +540,33 @@ def _single_char_matcher(body: Any) -> Callable[[str], bool] | None:
     return None
 
 
+def _first_char_matcher(body: Any) -> Callable[[str], bool] | None:
+    """A predicate for the mandatory first character of a multi-item body, else ``None``."""
+    items = list(body)
+    if not items:
+        return None
+    op, av = items[0]
+    if op is _sre_constants.SUBPATTERN:
+        return _first_char_matcher(av[-1])
+    if op is _sre_constants.LITERAL:
+        return _class_matcher([(op, av)])
+    if op is _sre_constants.ANY:
+        return _always
+    if op is _sre_constants.IN:
+        return _class_matcher(av)
+    return None
+
+
 def _always(_ch: str) -> bool:
     return True
 
 
 def _may_overlap(first: Any, second: Any) -> bool:
     """Whether two repeat bodies can match a common character (unsure -> ``True``)."""
-    a, b = _single_char_matcher(first), _single_char_matcher(second)
+    a = _single_char_matcher(first)
+    # The later repeat only competes with the earlier one for the character it
+    # *starts* with: \d+(,\d{3})* is unambiguous because "," is not a digit.
+    b = _single_char_matcher(second) or _first_char_matcher(second)
     if a is None or b is None:
         return True
     return any(a(ch) and b(ch) for ch in _OVERLAP_SAMPLE)
@@ -522,7 +581,13 @@ def _has_adjacent_overlapping_repeats(subpattern: Any) -> bool:
             body = av[2]
             if any(_may_overlap(prev, body) for prev in pending):
                 return True
-            pending.append(body)
+            if av[0] > 0:
+                # A mandatory repeat that shares no character with the ones
+                # before it separates them from what follows: in \d+\D+\d+
+                # the two \d+ can never compete for the same text.
+                pending = [body]
+            else:
+                pending.append(body)
         elif op in repeat_ops:
             # A small bounded repeat (x?, x{2,3}) between two open ones: it
             # separates them only if it must consume something.
@@ -538,6 +603,16 @@ def _has_adjacent_overlapping_repeats(subpattern: Any) -> bool:
             if low > 0:
                 pending = []
         if any(_has_adjacent_overlapping_repeats(child) for child in _children(op, av)):
+            return True
+    return False
+
+
+def _has_open_repeat(subpattern: Any) -> bool:
+    repeat_ops = _repeat_ops()
+    for op, av in subpattern:
+        if op in repeat_ops and _is_open_repeat(av[1]):
+            return True
+        if any(_has_open_repeat(child) for child in _children(op, av)):
             return True
     return False
 
@@ -578,9 +653,11 @@ def _compile_row_pattern(source: str, flags: int) -> Callable[[str], bool]:
 
             return _timed
     compiled = re.compile(source, flags)
+    # Without an open quantifier the search is linear, so nothing to bound.
+    bounded = _has_open_repeat(_sre_parse.parse(source))
 
     def _bounded(text: str) -> bool:
-        if len(text) > MAX_ROW_PATTERN_INPUT:
+        if bounded and len(text) > MAX_ROW_PATTERN_INPUT:
             raise ValueError(
                 f"output is {len(text)} characters, over the {MAX_ROW_PATTERN_INPUT}-"
                 "character limit for a row-supplied regex (Python's re has no timeout); "

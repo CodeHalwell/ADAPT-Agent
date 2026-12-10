@@ -359,6 +359,57 @@ Twenty rows are not enough to confirm a twenty-point gain reliably, with any
 method; the result's `min_detectable_effect` tells you what your set could
 confirm before you spend the run.
 
+#### Cross-validation for small sets
+
+Below about 200 rows there is no hold-out worth having, and the training
+verdict has to discount for every candidate tried. `verify="cv"` gets a
+held-out verdict from the same rows instead:
+
+```python
+optimizer = CoordinateAscentOptimizer(harness, judge=judge, verify="cv", cv_folds=5)
+result = optimizer.optimize(agent, data)
+result.significance_basis   # "held_out_cv"
+result.cv_agreement         # share of folds whose search found the applied configuration
+```
+
+The dataset is cut into `cv_folds` parts. The whole search is run on all but
+one part and its winner is scored, against the untuned agent, on the part it
+never saw; that is done for every part. Each row is therefore held out exactly
+once, and the paired test on the pooled held-out deltas is the verdict. The
+configuration applied is the one the same search finds on all the rows.
+
+What this verifies is the *procedure* — "tuning this agent this way produces a
+configuration that does better on unseen rows" — not the applied configuration
+row by row. `cv_agreement` tells you how far the folds agreed with it; a low
+figure with a significant verdict means several different configurations all
+help. A gain that is not confirmed is discarded exactly as the validation gate
+discards one (`validation_rejected`, `rejected_config`, `inconclusive`).
+
+It costs `cv_folds + 1` searches, so six times the agent calls at the default.
+It needs at least two rows per fold. If you pass a `val_dataset` that is used
+for the verdict instead, as usual. For a non-deterministic target each fold's
+held-out comparison is re-measured `repeats` times like any other.
+
+Measured the same way as the tables above (300 runs per row, five folds):
+
+| Golden rows | Candidates | Reported an improvement when none exists |
+| --- | --- | --- |
+| 40 | 10 | 4 / 300 (1.3%) |
+| 40 | 50 | 11 / 300 (3.7%) |
+| 100 | 50 | 14 / 300 (4.7%) |
+
+| Golden rows | Real gain (0.60 → 0.80) applied and verified |
+| --- | --- |
+| 40 | 176 / 300 (59%) |
+| 60 | 285 / 300 (95%) |
+| 100 | 300 / 300 |
+
+So it holds its error rate however many candidates are tried, at the price of
+some power on the smallest sets: at 40 rows the adjusted training verdict
+confirms the same gain more often (92%), because with only two candidates it
+has little to discount. Cross-validation earns its cost when the search tries
+many candidates — an LLM proposer, a wide grid — on a set of 60 to 200 rows.
+
 ### The validation gate
 
 A search is rewarded for whatever raises the score on the data it can see. That
@@ -401,6 +452,37 @@ Things to know:
 * `validation_tolerance` no longer has any effect and warns (`FutureWarning`)
   when passed: the gate requires a gain now, not a bounded loss.
 
+### Guardrails: constraints relative to the baseline
+
+A better score bought with three times the tokens is not always an
+improvement. `constraints` names what a candidate may not give up:
+
+```python
+optimizer = CoordinateAscentOptimizer(
+    harness,
+    judge=judge,
+    constraints={
+        "latency_p95": ("<=", 1.2),              # at most 20% slower than the untuned agent
+        "cost": ("<=", 1.0),                     # no more expensive
+        "safety": (">=", 0.95, "absolute"),      # a metric, as a plain bound
+    },
+)
+```
+
+A measure is `latency` (mean seconds per row), `latency_p95`, `cost`,
+`tokens`, the name of any metric on the harness, or a key of `report.usage`.
+The limit multiplies the baseline's value unless the third element is
+`"absolute"`. A candidate that scores a significant gain but breaks a
+constraint is recorded with `Trial.constraint_violations` and is not accepted;
+the search carries on from the incumbent. In a `PipelineOptimizer` the
+baseline is the agent as it arrived, not the previous stage's winner, so
+stages cannot ratchet a limit upward between them.
+
+A constraint on something the baseline run did not report (`tokens` on an
+agent whose results carry no usage, say) raises `ValueError` once the baseline
+is measured, rather than passing everything. Latency is wall-clock and noisy: leave headroom, and
+prefer `tokens` or `cost` where they say the same thing.
+
 ### Few-shot demonstrations are scored on other rows
 
 `FewShotProposer` builds demonstration blocks by copying dataset rows. A block
@@ -409,6 +491,12 @@ look answers up in its prompt "improved" from 0.0 to 0.3 that way while
 gaining nothing on held-out data. Each block's source rows are now recorded
 (`ProposalContext.demo_rows`) and left out of *both* sides of the comparison
 that decides on it, in every strategy and in the final verdict.
+
+`Trial.score` is still the mean over every row, so trials stay comparable with
+each other and with the baseline; for a few-shot trial it includes the copied
+rows and flatters the block. `Trial.compared_score` is the mean over the rows
+the decision was made on (`Trial.n_excluded_rows` were left out); it is `None`
+for a trial with nothing excluded.
 
 ### Who marks the homework
 
@@ -501,8 +589,14 @@ a value outside the parameter's `bounds` raises `ConfigApplyError` (a
 rolled back. So a tuned file whose knob was renamed by a framework upgrade
 fails when it is loaded, not by quietly running the untuned agent.
 `apply(config, strict=False)` skips such keys as earlier releases did.
-`candidates` are a search space, not a whitelist: a hand-picked value outside
-them is accepted.
+For a **closed choice** — a `model`, `hyperparam` or `routing` parameter that
+declares `candidates` and no `bounds` — the candidates are the whitelist: a
+value outside them raises `ConfigApplyError`, so a typo in a model name fails
+when the file is loaded instead of at the first request. The value the agent
+currently holds is always accepted, and so is anything for a prompt, few-shot
+or tool-description parameter, where `candidates` are only starting points for
+a proposer. Add the value to `candidates`, or pass `strict=False`, to apply
+something outside the list.
 
 ### Interruptions and failures
 
@@ -540,13 +634,29 @@ pipeline:
 | `max_tokens` | this many tokens were reported (agent and judge) |
 | `max_cost` | this much `cost_usd` was reported |
 
-They are checked between dataset passes, so a run can overshoot by one pass.
+They are checked before every row. A pass that would cross a limit is
+abandoned and thrown away — a configuration is never scored on the rows it
+happened to reach — so the search stops within one row of the limit (within
+`concurrency` rows when the harness runs rows in parallel, since rows already
+in flight finish).
+
 When one is reached the search stops, the final verdict still runs on the
-best configuration found, and `result.budget_exhausted` names the limit.
+best configuration found, and `result.budget_exhausted` names the limit. The
+verdict is what makes the result worth having, so the search is stopped early
+enough to leave room for it: `max_agent_calls` holds back the calls the final
+check needs (the reason reads `max_agent_calls=500 (430 made, 70 call(s) kept
+for the final check)`), and the time, tokens and cost limits are compared
+with what the search has spent plus what the check is projected to cost. The
+check itself is not interrupted, so a run can finish slightly past
+`max_seconds`, `max_tokens` or `max_cost` if its last pass costs more than
+the average one. `max_agent_calls` is not exceeded by a serial run; with
+row or candidate concurrency the calls already in flight still land.
+
 `max_tokens` and `max_cost` can only count what the agent's result or the
 judge's provider reports; an agent that reports no usage is not limited by
-them. A `max_agent_calls` smaller than one pass over the training rows raises
-`BudgetExhaustedError` before anything runs.
+them. A budget that runs out before the baseline is measured raises
+`BudgetExhaustedError` — immediately when `max_agent_calls` is smaller than
+one pass over the training rows, otherwise at the row where it ran out.
 
 A hung call is bounded separately, per row: `EvaluationHarness(timeout=30)`.
 
@@ -560,10 +670,47 @@ resampling and the automatic split use their own fixed seed (derived from
 non-deterministic target still produces different scores run to run — that is
 what `repeats` and the paired test are for.
 
-Candidates are evaluated one at a time (row-level concurrency comes from
-`EvaluationHarness(concurrency=...)`); the live agent is mutated in place per
-candidate, so evaluating several candidates at once would need isolated agent
-copies, which the optimizers do not make.
+Candidates are evaluated one at a time by default (row-level concurrency comes
+from `EvaluationHarness(concurrency=...)`): the live agent is mutated in place
+per candidate, so two candidates cannot be measured on it at once.
+
+### Evaluating candidates in parallel
+
+Give the optimizer a way to build independent copies of the agent and it will
+measure the candidates of a sweep side by side:
+
+```python
+def build_agent():
+    return make_my_agent()        # a fresh object each call, sharing nothing mutable
+
+optimizer = GridSearchOptimizer(
+    harness, agent_factory=build_agent, candidate_workers=4
+)
+result = optimizer.optimize(build_agent(), data)
+```
+
+Each worker copy has candidates written to it and is evaluated on its own
+thread; the reports go into the evaluation cache, and the search then reads
+them in its usual order. The trials, the accepted configuration and the
+verdict are therefore identical to a serial run — only the wall-clock time
+changes. Total concurrency is `candidate_workers × harness.concurrency`, so
+mind the provider's rate limit.
+
+Limits, all deliberate:
+
+* Grid search, successive halving and coordinate ascent use it. Random search
+  and the evolutionary strategy do not (each draw depends on the last), and
+  neither does anything on a non-deterministic target or with
+  `cache_evaluations=False`, where every measurement must be a fresh one.
+* The factory must return the same agent — a copy missing one of the
+  parameters is refused — and a truly separate one: if writing a candidate to
+  a copy changes the live agent, the run stops with a `ValueError` rather than
+  measure configurations that are bleeding into each other.
+* Budgets still hold: workers stop taking rows once a limit is reached.
+* There is no `aoptimize()`. The search loops and proposers are synchronous;
+  an async agent is driven through the harness as before. An async twin would
+  mean a second copy of every strategy, which is not worth the divergence
+  risk.
 
 ### Evaluation caching
 
@@ -623,9 +770,23 @@ optimizer = CoordinateAscentOptimizer(harness, judge=judge, checkpoint_path="run
 A stored measurement is reused only when the metrics, the dataset's rows
 (`GoldenDataset.fingerprint()`) and the agent's full configuration all match,
 and only for a deterministic target whose parameter values are plain data;
-anything else is measured again. Delete the file to start clean. The file is
-also a plain log of the run: one JSON object per line, readable while the run
-is in progress.
+anything else is measured again. The file is also a plain log of the run: one
+JSON object per line, readable while the run is in progress.
+
+Each run writes a header carrying a fingerprint of the metrics, the dataset
+and the search space. Pointing a run at a file written for a different one
+raises `CheckpointMismatchError` (a `ValueError`) before anything is evaluated
+— two runs interleaved in one file is a log nobody can read, and it usually
+means the wrong path. Delete the file, or use another path, to start clean. A
+final line cut short by a crash is skipped and the file carries on from the
+line before.
+
+A non-deterministic target is deliberately not resumed. Its verdict rests on
+each measurement being a fresh draw — reading back yesterday's lucky pass
+would be exactly the selection effect `repeats` exists to remove — and the
+sequence of proposals depends on those draws, so a resumed run would not
+follow the path of the one it claims to continue. Such a run still writes the
+file, as a log.
 
 ## Evaluation reports
 
@@ -644,10 +805,37 @@ report.usage            # summed token / cost usage, where reported
 **A hung row.** `EvaluationHarness(metrics, timeout=30)` gives up on a call to
 the agent after that many seconds. The row is recorded as a failure
 (`RowTimeoutError`) and is not retried — a hung call that is retried usually
-hangs again. For a synchronous agent the call is abandoned on a helper thread
-rather than killed, so it may still finish in the background; give the agent's
-own client a timeout as well. The timeout covers the agent call, not the
-metrics: give a judge its request timeout on its provider.
+hangs again. The timeout covers the agent call, not the metrics: give a judge
+its request timeout on its provider.
+
+An async agent's call is cancelled. A **synchronous** call cannot be: Python
+has no way to stop a running thread, so the call is *abandoned* on a helper
+thread and may go on holding a connection, and spending tokens, until it
+returns by itself. Two things follow. Give the agent's own client a timeout as
+well — that is the only thing that actually ends the request. And the harness
+caps the damage: once `max_hung_calls` abandoned calls (default 8) are still
+running at the same moment, the evaluation stops with `HungAgentError` (a
+`FatalEvaluationError`) instead of stacking up a thread per row against an
+endpoint that has stopped answering. Calls that finish late stop counting.
+
+**A metric that does not apply to a row.** A metric may raise
+`MetricNotApplicable` — the reference metrics do on a row with no `expected`.
+That row is left out of that metric's mean and out of paired comparisons on
+it; it is not an error and does not make the report incomplete.
+`report.n_not_applicable` counts such rows per metric (also in `to_dict()`),
+and `ExampleResult.not_applicable` names the metrics on each row. A primary
+metric that applied to *no* row raises `FatalEvaluationError`, since there is
+no score to report; a secondary one warns.
+
+**Judge usage.** Tokens a judge spends are added to the row's `usage` as
+`judge_input_tokens` / `judge_output_tokens`, including when the judge is
+reached through a dispatching metric such as `checks(judge=...)`. A custom
+dispatcher can list the judges it may call as a `judges` attribute.
+
+**`cache=`.** `EvaluationHarness(cache=True)` has never cached anything and
+now says so with a `DeprecationWarning`; the argument will be removed. The
+cache that saves agent calls is the optimizer's (`cache_evaluations`, below
+*Evaluation caching*), which knows what configuration a report belongs to.
 
 **A metric that cannot run is not a score of zero.** A metric that raises on
 one row scores that row as a failure and the run continues. But a metric that
