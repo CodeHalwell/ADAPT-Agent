@@ -26,6 +26,7 @@ verdict, rather than letting a perfect-looking sweep on four rows read as proof.
 
 from __future__ import annotations
 
+import bisect
 import math
 import random
 from collections.abc import Iterable, Sequence
@@ -454,6 +455,83 @@ def selection_adjusted_p_value(
     return (hits + 1) / (draws + 1)
 
 
+def selection_adjusted_min_detectable_effect(
+    family: Sequence[Sequence[float]],
+    n_rows: int,
+    alpha: float,
+    *,
+    seed: int | None = 0,
+) -> float | None:
+    """The smallest gain the *selection-adjusted* check could have confirmed.
+
+    :func:`min_detectable_effect` is the floor for one candidate chosen in
+    advance: ``k`` rows improve, none regress, ``0.5 ** k <= alpha``. A winner
+    picked as the best of several is tested against the largest studentised
+    gain across the whole family (:func:`selection_adjusted_p_value`), and
+    that asks for more. The most favourable winner -- ``k`` rows improved,
+    none broken -- has the statistic ``sqrt(k)``, and its adjusted p-value is
+    at least the share of sign assignments under which *some candidate in
+    ``family``* reaches ``sqrt(k)``. This returns ``k / n_rows`` for the
+    smallest ``k`` at which that share is at most ``alpha`` (and
+    ``0.5 ** k <= alpha`` too).
+
+    ``family`` holds the per-row deltas against the baseline of every
+    candidate the search compared, each of length ``n_rows``. Like the plain
+    figure this is a floor, not a power calculation: a gain below it could not
+    have been confirmed on these rows beside these candidates, whichever rows
+    it fell on; a gain equal to it is confirmed only some of the time. It is
+    never below :func:`min_detectable_effect`, and equals it for a family
+    that never changes a row. Candidates clearly worse than the baseline are
+    left out, as the test leaves them out.
+
+    Returns ``None`` when no gain on ``n_rows`` rows could have been confirmed
+    at all. Exact for up to 12 changed rows, a seeded Monte Carlo estimate
+    above (the same rule as the test).
+    """
+    needed = min_rows_for_significance(alpha)
+    if n_rows < needed:
+        return None
+    used: list[tuple[float, ...]] = []
+    seen: set[tuple[float, ...]] = set()
+    for candidate in family:
+        vector = tuple(candidate)
+        if len(vector) != n_rows or vector in seen:
+            continue
+        seen.add(vector)
+        norm = math.sqrt(sum(d * d for d in vector))
+        if norm <= _TIE or _clearly_worse(vector):
+            continue
+        used.append(tuple(d / norm for d in vector))
+    rows = [i for i in range(n_rows) if any(abs(v[i]) > _TIE for v in used)]
+    if not rows:
+        return needed / n_rows
+    columns = [[v[i] for i in rows] for v in used]
+
+    def largest(signs: Sequence[float]) -> float:
+        return max(sum(s * d for s, d in zip(signs, column, strict=True)) for column in columns)
+
+    exact = len(rows) <= _MAX_STAT_EXACT_ROWS
+    if exact:
+        maxima = [
+            largest([1.0 if pattern >> bit & 1 else -1.0 for bit in range(len(rows))])
+            for pattern in range(2 ** len(rows))
+        ]
+    else:
+        work = max(1, len(rows) * len(columns))
+        draws = max(_MAX_STAT_MIN_DRAWS, min(_MAX_STAT_MAX_DRAWS, _MAX_STAT_WORK // work))
+        rng = random.Random(seed)
+        maxima = [
+            largest([1.0 if rng.random() < 0.5 else -1.0 for _ in rows]) for _ in range(draws)
+        ]
+    maxima.sort()
+    for k in range(needed, n_rows + 1):
+        hits = len(maxima) - bisect.bisect_left(maxima, math.sqrt(k) - 1e-9)
+        share = hits / len(maxima) if exact else (hits + 1) / (len(maxima) + 1)
+        if share <= alpha:
+            return k / n_rows
+    return None
+
+
 def _clearly_worse(deltas: Sequence[float]) -> bool:
     """Whether a candidate's mean delta is far enough below zero to leave the family."""
     n = len(deltas)
@@ -526,6 +604,7 @@ __all__ = [
     "min_rows_for_significance",
     "row_scores",
     "rows_differ",
+    "selection_adjusted_min_detectable_effect",
     "selection_adjusted_p_value",
     "sign_flip_p_value",
 ]

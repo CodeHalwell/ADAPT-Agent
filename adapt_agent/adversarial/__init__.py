@@ -22,7 +22,14 @@ from datetime import datetime, timezone
 from typing import Any, NamedTuple
 from urllib.parse import unquote
 
-from adapt_agent.security._text import decode_tag_block, escape_for_log, fold_for_matching
+from adapt_agent.security._deadline import ScanDeadlineExceeded, check_deadline
+from adapt_agent.security._text import (
+    decode_tag_block,
+    escape_for_log,
+    expansion_limit,
+    fold_for_matching,
+    nfkc_length_exceeds,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -2054,6 +2061,10 @@ def _boundary_split(line: str, blocks: _StylesheetBlocks = _NO_STYLESHEET) -> li
     return pieces
 
 
+#: How many line segments are read between two looks at the scan deadline.
+_DEADLINE_EVERY = 256
+
+
 def _leading_role_marker(text: str, tokens: frozenset[str]) -> str | None:
     """Return the role marker heading some line of ``text``, or ``None``.
 
@@ -2091,7 +2102,9 @@ def _role_markers(text: str, tokens: frozenset[str]) -> list[tuple[str, str]]:
     """
     found: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
-    for segment in _content_segments(text, _stylesheet_blocks(text)):
+    for index, segment in enumerate(_content_segments(text, _stylesheet_blocks(text))):
+        if not index % _DEADLINE_EVERY:
+            check_deadline()
         # Undecorate *before* choosing the delimiter, then again on the head.
         # The two passes have different jobs and neither replaces the other.
         #
@@ -2987,6 +3000,7 @@ def _decode_runs(sources: list[str], seen: set[str], budget: int) -> tuple[list[
     for name, pattern, decode in _DECODERS:
         pieces: list[str] = []
         for source in sources:
+            check_deadline()
             if max(map(len, source.split()), default=0) < _MIN_ENCODED_RUN:
                 continue
             for match in pattern.finditer(source):
@@ -3020,6 +3034,7 @@ def _structural_chain(text: str) -> list[_View]:
     chain: list[_View] = []
     latest = text
     for name, transform in _STRUCTURAL_TRANSFORMS:
+        check_deadline()
         decoded = transform(latest)
         if decoded is None:
             continue
@@ -3056,6 +3071,7 @@ def _readings(text: str, normalized: str | None = None) -> tuple[list[_View], li
     if chain:
         bases.append(chain[-1].text)
     for base in list(bases):
+        check_deadline()
         decoded = _percent_view(base)
         if decoded is None or decoded in bases:
             continue
@@ -3067,6 +3083,7 @@ def _readings(text: str, normalized: str | None = None) -> tuple[list[_View], li
             views.extend(_View("percent", view.text) for view in inner)
             bases.append(inner[-1].text)
     for index, base in enumerate(bases):
+        check_deadline()
         line_normalized = (
             normalized if index == 0 and normalized is not None else _normalize_lines(base)
         )
@@ -3484,6 +3501,10 @@ class AdversarialDefense:
         findings.extend(self._rule_findings(normalized, "text"))
         views, exhausted = self._all_views(prompt, normalized)
         for view, decoded in views:
+            # Between views, and between the rules of one (below): each is a
+            # single linear pass, so a scan under a deadline overruns it by
+            # one pass over one string, not by the whole analysis.
+            check_deadline()
             findings.extend(self._view_findings(decoded, view))
         if exhausted:
             findings.append(
@@ -3581,6 +3602,7 @@ class AdversarialDefense:
                     continue
                 if weak is not None and rule.confidence == LOW:
                     continue
+                check_deadline()
                 match = rule.pattern.search(normalized)
                 if match is None:
                     continue

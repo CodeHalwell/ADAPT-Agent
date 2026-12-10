@@ -46,6 +46,8 @@ count and repeats recorded alongside it.
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import dataclasses
 import hashlib
 import json
@@ -92,6 +94,7 @@ from adapt_agent.optimization.significance import (
     min_detectable_effect,
     row_scores,
     rows_differ,
+    selection_adjusted_min_detectable_effect,
     selection_adjusted_p_value,
 )
 from adapt_agent.optimization.target import OptimizableAgent, wrap
@@ -331,6 +334,20 @@ class OptimizationResult:
     #: was applied. Low agreement with a significant pooled gain means the
     #: *search* reliably finds something better, but not the same thing twice.
     cv_agreement: float | None = None
+
+    # -- fields added after 0.7.0 --------------------------------------------
+    #: :attr:`min_detectable_effect` after the selection adjustment: the
+    #: smallest mean gain the final check could have confirmed for a winner
+    #: picked as the best of :attr:`n_comparisons` candidates on the rows that
+    #: picked it (see
+    #: :func:`~adapt_agent.optimization.significance.selection_adjusted_min_detectable_effect`).
+    #: Equal to :attr:`min_detectable_effect` when one configuration was
+    #: tested once (any held-out basis, a single candidate, a
+    #: non-deterministic target re-measured after the selection); larger on
+    #: the training basis, the more candidates were compared. ``None`` when
+    #: nothing was compared, or when no gain at all could have been confirmed
+    #: beside that many candidates.
+    min_detectable_effect_adjusted: float | None = None
 
     @property
     def verified(self) -> bool:
@@ -655,6 +672,7 @@ class OptimizationResult:
             "untuned_parameters": list(self.untuned_parameters),
             "rejected_reason": self.rejected_reason,
             "min_detectable_effect": self.min_detectable_effect,
+            "min_detectable_effect_adjusted": self.min_detectable_effect_adjusted,
             "inconclusive": self.inconclusive,
             "n_comparisons": self.n_comparisons,
             "alpha_corrected": self.alpha_corrected,
@@ -737,6 +755,11 @@ class _ValidationGate:
     alpha_used: float | None = None
     #: Smallest gain the check could have confirmed on its rows.
     mde: float | None = None
+    #: The same for a winner selected among ``n_comparisons`` candidates, when
+    #: the verdict was selection-adjusted (``mde_is_adjusted``); otherwise the
+    #: result reports ``mde`` for both.
+    mde_adjusted: float | None = None
+    mde_is_adjusted: bool = False
 
 
 @dataclass
@@ -766,6 +789,27 @@ class _Budget:
     reserve: Callable[[], int] | None = None
     #: False once the search is over: the final check is always allowed to run.
     armed: bool = True
+    #: Set by ``aoptimize()`` when its task is cancelled: the run stops at the
+    #: next row boundary (see :meth:`check_cancelled`).
+    cancel: threading.Event | None = None
+
+    def check_cancelled(self) -> None:
+        """Stop a run whose ``aoptimize()`` task was cancelled.
+
+        Raises ``asyncio.CancelledError`` on the thread running the search. It
+        is a ``BaseException``, so nothing that tolerates a flaky proposer or
+        a failed pipeline stage swallows it: the run unwinds, the agent is
+        restored and the exception carries ``partial_result``.
+        """
+        if self.cancel is not None and self.cancel.is_set():
+            raise asyncio.CancelledError("aoptimize() was cancelled")
+
+    def add_usage(self, prefix: str, numbers: dict[str, float]) -> None:
+        """Add ``numbers`` to the run's usage under ``prefix`` (thread-safe)."""
+        with self.lock:
+            for key, value in numbers.items():
+                name = f"{prefix}{key}"
+                self.usage[name] = self.usage.get(name, 0.0) + float(value)
 
     def account_row(self, result: ExampleResult) -> None:
         """Count one finished row (called between rows, by the row guard)."""
@@ -781,23 +825,48 @@ class _Budget:
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 self.usage[key] = self.usage.get(key, 0.0) + float(value)
 
-    def tokens(self) -> float:
-        split = sum(
-            v for k, v in self.usage.items() if k.endswith(("input_tokens", "output_tokens"))
-        )
-        if split:
-            return split
-        return sum(v for k, v in self.usage.items() if k.endswith("total_tokens"))
+    def tokens(self, *, evaluation_only: bool = False) -> float:
+        """Tokens reported so far: the agent's, the scoring judge's, the proposer's.
 
-    def cost(self) -> float:
-        return sum(v for k, v in self.usage.items() if k.endswith("cost_usd"))
+        Each source (the key's prefix: none, ``judge_``, ``proposer_``) is
+        counted by its input + output tokens when it reports them and by its
+        ``total_tokens`` otherwise -- separately, so an agent that reports only
+        a total is still counted beside a judge that reports the split.
+        ``evaluation_only`` leaves the proposer's out (see :meth:`exhausted`).
+        """
+        split: dict[str, float] = {}
+        whole: dict[str, float] = {}
+        for key, value in self.usage.items():
+            for suffix, into in (
+                ("input_tokens", split),
+                ("output_tokens", split),
+                ("total_tokens", whole),
+            ):
+                if key.endswith(suffix):
+                    prefix = key[: -len(suffix)]
+                    into[prefix] = into.get(prefix, 0.0) + value
+        total = 0.0
+        for prefix in {*split, *whole}:
+            if evaluation_only and prefix == _PROPOSER_PREFIX:
+                continue
+            total += split[prefix] if split.get(prefix) else whole.get(prefix, 0.0)
+        return total
+
+    def cost(self, *, evaluation_only: bool = False) -> float:
+        return sum(
+            v
+            for k, v in self.usage.items()
+            if k.endswith("cost_usd") and not (evaluation_only and k.startswith(_PROPOSER_PREFIX))
+        )
 
     def exhausted(self) -> str:
         """Which limit has been reached ("" while within all of them). Sticky.
 
         "Reached" includes what the final check is still going to need: its
         calls are known (:attr:`reserve`), and its time, tokens and cost are
-        projected from the run's own averages per call so far.
+        projected from the run's own averages per call so far. The proposer's
+        spend counts towards the limits but not towards that average: the
+        final check evaluates, it does not propose.
         """
         if self.reason:
             return self.reason
@@ -825,11 +894,13 @@ class _Budget:
         ):
             self.reason = f"max_seconds={self.max_seconds:g} ({elapsed:.1f}s elapsed{kept})"
         elif self.max_tokens is not None and (
-            self.tokens() + (per_call(self.tokens()) if per_call else 0.0) >= self.max_tokens
+            self.tokens() + (per_call(self.tokens(evaluation_only=True)) if per_call else 0.0)
+            >= self.max_tokens
         ):
             self.reason = f"max_tokens={self.max_tokens} ({self.tokens():.0f} used{kept})"
         elif self.max_cost is not None and (
-            self.cost() + (per_call(self.cost()) if per_call else 0.0) >= self.max_cost
+            self.cost() + (per_call(self.cost(evaluation_only=True)) if per_call else 0.0)
+            >= self.max_cost
         ):
             self.reason = f"max_cost={self.max_cost:g} ({self.cost():.4f} spent{kept})"
         return self.reason
@@ -852,6 +923,7 @@ class _PassGuard:
         self._lock = threading.Lock()
 
     def before_row(self) -> None:
+        self.budget.check_cancelled()
         if self.budget.armed:
             reason = self.budget.exhausted()
             if reason:
@@ -868,6 +940,88 @@ class _PassGuard:
         with self.budget.lock:
             self.budget.in_flight = max(0, self.budget.in_flight - 1)
             self.budget.account_row(result)
+
+
+#: Prefix of the ``usage`` keys that hold what proposers spent on their judge.
+_PROPOSER_PREFIX = "proposer_"
+
+#: Judge methods that reach the model. A call to one through a
+#: :class:`_MeteredJudge` is checked against the run budgets and counted.
+_METERED_CALLS = frozenset(
+    {"improve_prompt", "critique", "suggest_tools", "compare", "score", "red_team"}
+)
+
+#: The cancellation flag of the ``aoptimize()`` call running on this thread.
+_CANCEL: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
+    "adapt_optimize_cancel", default=None
+)
+
+
+class _MeteredJudge:
+    """A judge whose model calls are charged to a run budget.
+
+    Proposers reach their judge through this wrapper (see
+    ``ProposalContext.metered``). Everything is forwarded to the judge. Before
+    each call that reaches the model the run budgets are checked -- a spent
+    budget raises :class:`_BudgetStop` instead of making the call -- and after
+    it the tokens and cost the judge's provider reported are added to the
+    run's usage under ``proposer_*``, where ``max_tokens`` and ``max_cost``
+    count them. A provider that reports nothing is counted as calls only
+    (``proposer_calls``): like an agent that reports no usage, it cannot be
+    limited by tokens or cost.
+    """
+
+    def __init__(self, judge: Any, budget: _Budget, *, enforce: bool = True):
+        self._judge = judge
+        self._budget = budget
+        self._enforce = enforce
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._judge, name)
+        if name not in _METERED_CALLS or not callable(attr):
+            return attr
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            return self._charge(attr, args, kwargs)
+
+        return call
+
+    def _charge(self, fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        from adapt_agent.optimization.extractors import _usage_numbers
+
+        budget = self._budget
+        budget.check_cancelled()
+        if self._enforce and budget.armed:
+            reason = budget.exhausted()
+            if reason:
+                raise _BudgetStop(
+                    f"Run budget reached before a proposer's judge call: {reason}. The call "
+                    "was not made."
+                )
+        provider = getattr(self._judge, "complete", None)
+        reset = getattr(provider, "_reset_thread_usage", None)
+        read = getattr(provider, "_thread_usage", None)
+        before = getattr(provider, "last_usage", None)
+        if callable(reset):
+            try:
+                reset()
+            except Exception:  # usage is telemetry, never fatal
+                pass
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            spent: dict[str, float] = {}
+            try:
+                if callable(read):
+                    spent = dict(_usage_numbers(read()) or {})
+                else:
+                    last = getattr(provider, "last_usage", None)
+                    if last is not None and last is not before:
+                        spent = dict(_usage_numbers(last) or {})
+            except Exception:
+                spent = {}
+            spent["calls"] = 1.0
+            budget.add_usage(_PROPOSER_PREFIX, spent)
 
 
 #: Default ``repeats`` once a target is found to be non-deterministic: enough
@@ -1307,6 +1461,119 @@ class Optimizer:
         finally:
             lock.release()
 
+    async def aoptimize(
+        self,
+        agent: Any,
+        dataset: GoldenDataset,
+        *,
+        val_dataset: GoldenDataset | None = None,
+        runner: Any = None,
+        components: dict[str, Any] | None = None,
+        parameters: list[Parameter] | None = None,
+    ) -> OptimizationResult:
+        """:meth:`optimize`, awaitable: the same search, run in a worker thread.
+
+        This is an entry point for code that lives in an event loop, not a
+        faster search. The synchronous :meth:`optimize` runs unchanged on a
+        thread (``asyncio.to_thread``) so the loop stays free while it works;
+        the result, the trials and the verdict are those of :meth:`optimize`.
+        Nothing about the search becomes concurrent: candidates are still
+        measured one after another unless ``agent_factory`` /
+        ``candidate_workers`` say otherwise, and rows one after another
+        unless the harness has ``concurrency``.
+
+        **Async agents** are driven the way :meth:`optimize` drives them: each
+        call is run to completion on the worker thread's own event loop, not
+        on the caller's. An agent whose client is bound to the caller's loop
+        (a session opened there) must build its client inside the call, or be
+        optimized with one made for the worker.
+
+        **Cancellation.** Cancelling the awaiting task stops the run at the
+        next row boundary -- a call already made to the agent cannot be
+        interrupted, so the rows in flight finish first -- and the agent is
+        put back to the configuration it arrived with before
+        ``asyncio.CancelledError`` is raised here. The exception carries
+        ``partial_result`` exactly as an interrupted :meth:`optimize` does. If
+        the run happened to finish before it noticed, the configuration it
+        applied is undone as well and its result is the ``partial_result``
+        (``interrupted="CancelledError"``, the configuration in
+        ``rejected_config``): a cancelled call never leaves the agent tuned.
+
+        The one-run-per-instance rule holds here too: a second call on an
+        optimizer that is already running raises ``RuntimeError``.
+        """
+        target = wrap(agent, runner=runner, components=components, parameters=parameters)
+        cancel = threading.Event()
+
+        def work() -> tuple[OptimizationResult | None, BaseException | None]:
+            # ``to_thread`` runs this in a copy of the caller's context, so the
+            # flag is visible to this run and to no other.
+            _CANCEL.set(cancel)
+            try:
+                return self.optimize(target, dataset, val_dataset=val_dataset), None
+            except BaseException as exc:  # noqa: BLE001 -- re-raised on the caller's side
+                return None, exc
+
+        running = asyncio.ensure_future(asyncio.to_thread(work))
+        cancelled: asyncio.CancelledError | None = None
+        while True:
+            try:
+                result, failure = await asyncio.shield(running)
+                break
+            except asyncio.CancelledError as exc:
+                cancel.set()
+                if running.cancelled():
+                    raise  # the loop is shutting down; the thread stops at its next row
+                # Wait for the thread: it is still writing to the agent, and
+                # the caller must not get control back before it is restored.
+                cancelled = cancelled or exc
+        if cancelled is None:
+            if failure is not None:
+                raise failure
+            assert result is not None
+            return result
+        partial = getattr(failure, "partial_result", None)
+        if result is not None:
+            # The run finished before it reached a row boundary to stop at.
+            partial = self._undo_after_cancel(target, result)
+        try:
+            cancelled.partial_result = partial  # type: ignore[attr-defined]
+        except Exception:
+            pass
+        if failure is not None and not isinstance(failure, asyncio.CancelledError):
+            raise cancelled from failure
+        raise cancelled
+
+    def _undo_after_cancel(
+        self, target: OptimizableAgent, result: OptimizationResult
+    ) -> OptimizationResult:
+        """Take back what a run applied when its ``aoptimize()`` was cancelled."""
+        restore_failed = False
+        try:
+            target.restore(result.baseline_config)
+        except Exception:
+            restore_failed = True
+            logger.error(
+                "[%s] could not restore the agent after cancellation; it may hold the tuned "
+                "configuration",
+                self.strategy_name,
+                exc_info=True,
+            )
+        note = (
+            "Cancelled: the run had finished, but its aoptimize() call was cancelled, so the "
+            "configuration it applied was taken back"
+            + (" -- which FAILED (restore_failed=True)" if restore_failed else "")
+            + ". It is in rejected_config."
+        )
+        return dataclasses.replace(
+            result,
+            best_config={},
+            rejected_config=dict(result.best_config) or dict(result.rejected_config),
+            recommendations=[*result.recommendations, note],
+            interrupted="CancelledError",
+            restore_failed=restore_failed,
+        )
+
     def _stamp_baseline(self, result: _ResultT) -> _ResultT:
         """Put what the baseline pass ran into on ``result`` (if it is one)."""
         stats = getattr(self, "_baseline_stats", None)
@@ -1521,6 +1788,7 @@ class Optimizer:
             max_tokens=getattr(self, "max_tokens", None),
             max_cost=getattr(self, "max_cost", None),
             started_at=self._run_started_at,
+            cancel=_CANCEL.get(),
         )
         try:
             path = getattr(self, "checkpoint_path", None)
@@ -1604,24 +1872,8 @@ class Optimizer:
 
         Returns ``(comparison, alpha used, a sentence for the notes)``.
         """
-        kept = [
-            i
-            for i, (a, b) in enumerate(zip(incumbent, challenger, strict=True))
-            if i not in exclude and a is not None and b is not None
-        ]
+        kept, family, untracked = self._selection_family(incumbent, challenger, exclude)
         best = [challenger[i] - incumbent[i] for i in kept]  # type: ignore[operator]
-        family: list[list[float]] = []
-        untracked = 0
-        for rows in getattr(self, "_trial_rows", None) or []:
-            if rows is None or len(rows) != len(incumbent):
-                untracked += 1
-                continue
-            family.append(
-                [
-                    (value - base) if value is not None and base is not None else 0.0
-                    for value, base in ((rows[i], incumbent[i]) for i in kept)
-                ]
-            )
         if not family:
             # No candidate's rows are known (a custom strategy that records
             # trials its own way): fall back to dividing the level.
@@ -1659,6 +1911,54 @@ class Optimizer:
             sentence,
         )
 
+    def _selection_family(
+        self,
+        incumbent: Sequence[float | None],
+        challenger: Sequence[float | None],
+        exclude: frozenset[int],
+    ) -> tuple[list[int], list[list[float]], int]:
+        """``(rows compared, every tracked candidate's deltas on them, untracked trials)``."""
+        kept = [
+            i
+            for i, (a, b) in enumerate(zip(incumbent, challenger, strict=True))
+            if i not in exclude and a is not None and b is not None
+        ]
+        family: list[list[float]] = []
+        untracked = 0
+        for rows in getattr(self, "_trial_rows", None) or []:
+            if rows is None or len(rows) != len(incumbent):
+                untracked += 1
+                continue
+            family.append(
+                [
+                    (value - base) if value is not None and base is not None else 0.0
+                    for value, base in ((rows[i], incumbent[i]) for i in kept)
+                ]
+            )
+        return kept, family, untracked
+
+    def _selection_mde(
+        self,
+        comparison: PairedComparison,
+        incumbent: Sequence[float | None],
+        challenger: Sequence[float | None],
+        exclude: frozenset[int],
+        n_comparisons: int,
+    ) -> float | None:
+        """The smallest gain the selection-adjusted check could have confirmed.
+
+        The counterpart of :meth:`_selection_adjusted` for
+        ``min_detectable_effect``: the same family, the same level.
+        """
+        kept, family, untracked = self._selection_family(incumbent, challenger, exclude)
+        if not family:
+            # The verdict divided the level by the number of candidates.
+            return min_detectable_effect(comparison.n_rows, self.alpha / n_comparisons)
+        untracked = min(untracked, n_comparisons)
+        return selection_adjusted_min_detectable_effect(
+            family, len(kept), self.alpha / (1 + untracked), seed=self._stat_seed
+        )
+
     @staticmethod
     def _selected(comparison: PairedComparison, p_value: float) -> PairedComparison:
         """``comparison`` with a selection-adjusted p-value.
@@ -1693,10 +1993,17 @@ class Optimizer:
         return notes
 
     def _out_of_budget(self, state: _SearchState) -> bool:
-        """Whether the search must stop: trial budget or a run budget is spent."""
+        """Whether the search must stop: trial budget or a run budget is spent.
+
+        Also where a cancelled ``aoptimize()`` stops a search that is not
+        running rows (every candidate a cache hit, a harness that is not an
+        :class:`EvaluationHarness`): it raises ``asyncio.CancelledError``.
+        """
+        budget = getattr(self, "_budget", None)
+        if budget is not None:
+            budget.check_cancelled()
         if len(state.history) >= self.max_evals:
             return True
-        budget = getattr(self, "_budget", None)
         return bool(budget is not None and budget.exhausted())
 
     def _evaluate_pass(self, target: OptimizableAgent, dataset: GoldenDataset) -> EvaluationReport:
@@ -1844,8 +2151,10 @@ class Optimizer:
             if value is None:
                 raise ValueError(
                     f"constraint {name!r} cannot be checked: the baseline run reported no such "
-                    "measure. Use 'latency', 'latency_p95', 'cost', 'tokens', the name of one "
-                    "of the harness's metrics, or a key of EvaluationReport.usage."
+                    "measure. Use 'latency', 'latency_p95', 'cost', 'tokens' (the agent's own), "
+                    "'judge_cost', 'judge_tokens', 'total_cost', 'total_tokens' (agent plus "
+                    "judge), the name of one of the harness's metrics, or a key of "
+                    "EvaluationReport.usage."
                 )
             base[name] = value
         return base
@@ -2008,11 +2317,21 @@ class Optimizer:
                 started,
             )
         except BaseException as exc:
-            if getattr(exc, "partial_result", None) is not None:
+            # The search that was running (a fold's, or the last one on every
+            # row) attached its own partial result: its trials only. The run's
+            # covers every fold, so it replaces that one -- and takes the
+            # interrupted search's trials and best-so-far with it, which are
+            # not in ``trials`` yet (they are added when a search finishes).
+            inner_partial = getattr(exc, "partial_result", None)
+            if inner_partial is not None:
                 try:
                     exc.partial_result = None  # type: ignore[attr-defined]
                 except Exception:
                     pass
+                if isinstance(inner_partial, OptimizationResult):
+                    known = {id(trial) for trial in trials}
+                    trials.extend(t for t in inner_partial.history if id(t) not in known)
+                    partial.best_config = dict(inner_partial.rejected_config)
             self._abandon(target, baseline_snapshot, partial, baseline_score, exc)
             raise
         finally:
@@ -2147,6 +2466,10 @@ class Optimizer:
             rejected_reason=reason,
             inconclusive=inconclusive,
             min_detectable_effect=(
+                comparison.min_detectable_effect if comparison is not None else None
+            ),
+            # One pooled held-out comparison: nothing was selected on its rows.
+            min_detectable_effect_adjusted=(
                 comparison.min_detectable_effect if comparison is not None else None
             ),
             n_comparisons=1,
@@ -2290,6 +2613,9 @@ class Optimizer:
             untuned_parameters=list(untuned),
             rejected_reason=gate.reason,
             min_detectable_effect=gate.mde,
+            min_detectable_effect_adjusted=(
+                gate.mde_adjusted if gate.mde_is_adjusted else gate.mde
+            ),
             inconclusive=gate.inconclusive,
             n_comparisons=gate.n_comparisons,
             alpha_corrected=gate.alpha_used,
@@ -2759,6 +3085,8 @@ class Optimizer:
             interval=True,
         )
         correction = ""
+        adjusted = False
+        mde_adjusted: float | None = None
         if (
             comparison is not None
             and incumbent is not None
@@ -2773,7 +3101,23 @@ class Optimizer:
             comparison, alpha_used, correction = self._selection_adjusted(
                 comparison, incumbent, challenger, exclude, n_comparisons
             )
+            adjusted = True
+            mde_adjusted = self._selection_mde(
+                comparison, incumbent, challenger, exclude, n_comparisons
+            )
         mde = comparison.min_detectable_effect if comparison is not None else None
+        if adjusted and mde is not None and mde_adjusted != mde:
+            correction += (
+                (
+                    f" Beside {n_comparisons} candidates the smallest gain these rows could "
+                    f"have confirmed is {mde_adjusted:.2f}"
+                )
+                if mde_adjusted is not None
+                else (
+                    f" Beside {n_comparisons} candidates no gain on these rows could have "
+                    "been confirmed"
+                )
+            ) + f" (min_detectable_effect_adjusted; {mde:.2f} for a single candidate)."
         if comparison is not None and not self._passes(comparison):
             target.restore(baseline_snapshot)
             note = (
@@ -2794,6 +3138,8 @@ class Optimizer:
                 n_comparisons=n_comparisons,
                 alpha_used=alpha_used,
                 mde=mde,
+                mde_adjusted=mde_adjusted,
+                mde_is_adjusted=adjusted,
             )
         target.restore(baseline_snapshot)
         target.apply(state.best_config)
@@ -2810,6 +3156,8 @@ class Optimizer:
             n_comparisons=n_comparisons,
             alpha_used=alpha_used,
             mde=mde,
+            mde_adjusted=mde_adjusted,
+            mde_is_adjusted=adjusted,
         )
 
     @staticmethod
@@ -3486,7 +3834,23 @@ class Optimizer:
             rng=self._rng,
             n=n,
             recommendations=self._recommendations,
+            judge_meter=self._meter_judge,
         )
+
+    def _meter_judge(self, judge: Any, *, enforce: bool = True) -> Any:
+        """``judge`` wrapped so its model calls are budgeted and counted.
+
+        Proposers call their judge once or twice per parameter per round --
+        to critique failures, to rewrite a prompt. Those calls cost tokens
+        like any other, so they are checked against the run budgets before
+        they are made and their usage lands in the run's ``usage`` as
+        ``proposer_*``. With ``enforce=False`` the call is counted but never
+        refused (the advisory tool suggestions after the search).
+        """
+        budget = getattr(self, "_budget", None)
+        if judge is None or budget is None or isinstance(judge, _MeteredJudge):
+            return judge
+        return _MeteredJudge(judge, budget, enforce=enforce)
 
     # -- tool/skill suggestion -------------------------------------------------
 
@@ -3500,9 +3864,18 @@ class Optimizer:
         """
         if not self.judge or not self.suggest_tools:
             return []
-        suggest = getattr(self.judge, "suggest_tools", None)
-        if not callable(suggest):
+        if not callable(getattr(self.judge, "suggest_tools", None)):
             return []
+        budget = getattr(self, "_budget", None)
+        if budget is not None and budget.reason and not budget.reason.startswith("max_agent_calls"):
+            # Advisory, and it spends judge tokens: not worth going further
+            # past a time, token or cost limit that has already been reached.
+            return [
+                "Tool suggestions were skipped: the run had already reached "
+                f"{budget.reason.split(' (')[0]}."
+            ]
+        # Counted towards the run's usage like any other judge call.
+        suggest = self._meter_judge(self.judge, enforce=False).suggest_tools
 
         params = [
             p
@@ -3714,15 +4087,23 @@ class RandomSearchOptimizer(Optimizer):
         _bind_baseline(self, state.baseline_snapshot)
         if not target.search_space.optimizable():
             return
+        # Every draw comes from the seeded RNG and none depends on a score,
+        # so they are all made up front: the sequence is the one a draw-then-
+        # evaluate loop produces, and with ``agent_factory`` the distinct ones
+        # can be measured side by side before being read back in order.
         seen: set[str] = set()
+        draws: list[dict[str, Any]] = []
         for _ in range(self.max_evals):
-            if self._out_of_budget(state):
-                return
             config = target.search_space.sample_config(self._rng)
             key = repr(sorted(config.items()))
             if key in seen:
                 continue
             seen.add(key)
+            draws.append(config)
+        self._prefetch(target, state, draws, dataset)
+        for config in draws:
+            if self._out_of_budget(state):
+                return
             self._trial(target, state, config, dataset)
 
 
@@ -3801,8 +4182,13 @@ class CoordinateAscentOptimizer(Optimizer):
                 )
                 candidates: list[Any] = []
                 for proposer in supporting:
+                    # A proposer may call a model: checked like a trial is.
+                    if self._out_of_budget(state):
+                        return
                     try:
                         candidates.extend(proposer.propose(ctx))
+                    except _BudgetStop:
+                        raise  # a budget ran out inside the proposer: the search is over
                     except Exception as exc:  # a flaky proposer must not abort the run
                         logger.warning(
                             "Proposer %s failed for %s: %s", proposer.name, param.name, exc
@@ -3908,6 +4294,9 @@ class EvolutionaryOptimizer(Optimizer):
             offspring: list[dict[str, Any]] = []
             for parent, _ in survivors:
                 for _ in range(self.mutations_per_parent):
+                    # A mutation may call a model: checked like a trial is.
+                    if self._out_of_budget(state):
+                        break
                     child = self._mutate(target, dataset, state, parent)
                     if child is not None:
                         offspring.append(child)
@@ -3935,6 +4324,8 @@ class EvolutionaryOptimizer(Optimizer):
         ctx = self._proposal_context(target, param, dataset, state.best_report, 2)
         try:
             candidates = proposer.propose(ctx)
+        except _BudgetStop:
+            raise  # a budget ran out inside the proposer: the search is over
         except Exception:
             return None
         self._register_demo_rows(param, ctx)
@@ -3960,6 +4351,12 @@ class EvolutionaryOptimizer(Optimizer):
         """
         scored: list[tuple[dict[str, Any], float]] = []
         seen = set() if seen is None else seen
+        # The members of one generation do not depend on each other's scores,
+        # so with ``agent_factory`` they are measured side by side first; the
+        # loop below then reads each one back in its usual order.
+        self._prefetch(
+            target, state, [c for c in population if _config_key(c) not in seen], dataset
+        )
         for config in population:
             if self._out_of_budget(state):
                 break
@@ -4628,12 +5025,43 @@ def _measure(report: EvaluationReport, name: str) -> float | None:
             return None
         return float(latencies[min(len(latencies) - 1, math.ceil(0.95 * len(latencies)) - 1)])
     usage = report.usage or {}
+
+    def cost(prefix: str) -> float | None:
+        key = f"{prefix}cost_usd"
+        return float(usage[key]) if key in usage else None
+
+    def tokens(prefix: str) -> float | None:
+        if f"{prefix}input_tokens" in usage or f"{prefix}output_tokens" in usage:
+            return float(
+                usage.get(f"{prefix}input_tokens", 0.0) + usage.get(f"{prefix}output_tokens", 0.0)
+            )
+        key = f"{prefix}total_tokens"
+        return float(usage[key]) if key in usage else None
+
+    def both(of: Callable[[str], float | None]) -> float | None:
+        parts = [value for value in (of(""), of("judge_")) if value is not None]
+        return sum(parts) if parts else None
+
+    # ``cost`` / ``tokens`` are the agent's own: what the configuration will
+    # cost where it is deployed, with no judge beside it. ``judge_*`` is what
+    # grading it cost, ``total_*`` the two together (whichever were reported).
     if name == "cost":
-        return float(usage["cost_usd"]) if "cost_usd" in usage else None
+        return cost("")
     if name == "tokens":
-        if "input_tokens" in usage or "output_tokens" in usage:
-            return float(usage.get("input_tokens", 0.0) + usage.get("output_tokens", 0.0))
-        return float(usage["total_tokens"]) if "total_tokens" in usage else None
+        return tokens("")
+    if name == "judge_cost":
+        return cost("judge_")
+    if name == "judge_tokens":
+        return tokens("judge_")
+    if name == "total_cost":
+        return both(cost)
+    if name == "total_tokens":
+        # Also a usage key some agents report (their own total). That figure is
+        # the agent's part when present, so a run with no judge usage reads
+        # exactly what it always did.
+        own = float(usage["total_tokens"]) if "total_tokens" in usage else tokens("")
+        parts = [value for value in (own, tokens("judge_")) if value is not None]
+        return sum(parts) if parts else None
     if name in report.aggregate:
         return float(report.aggregate[name])
     if name in usage:

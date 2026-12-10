@@ -18,6 +18,8 @@ import re
 import sys
 import unicodedata
 
+from adapt_agent.security._deadline import check_deadline
+
 #: Control characters a reader never sees, removed from the copy that is
 #: matched. Only the ones that are *neither* whitespace nor a line boundary:
 #: ``\t``, ``\n``, ``\x0b``, ``\x0c``, ``\r``, ``\x1c``-``\x1f`` and ``\x85``
@@ -251,6 +253,60 @@ def _invisible_table() -> dict[int, None]:
     return {code: None for code in range(0x80, sys.maxunicode + 1) if _is_invisible(chr(code))}
 
 
+#: Longest piece :func:`fold_for_matching` folds in one go. A longer text is
+#: folded piece by piece, with the scan deadline read between pieces, so one
+#: multi-megabyte string in a script other than Latin is not a single
+#: uninterruptible second of normalization.
+_FOLD_CHUNK = 65_536
+#: Where a long text may be cut without changing what folding makes of it.
+#: Everything the fold does is local to a word or to a base character and its
+#: marks, and neither spans an ASCII space or line feed: both are starters no
+#: composition takes as its second character (checked over all of Unicode in
+#: ``tests/test_security_deadline.py``), and both end a word.
+_SAFE_CUTS = (" ", "\n")
+
+
+def _fold_pieces(text: str) -> list[str]:
+    """``text`` cut into pieces of about :data:`_FOLD_CHUNK`, each at a safe cut.
+
+    A piece ends just before the first space or line feed at or after the
+    chunk size, so the pieces fold independently and join to exactly what
+    folding the whole would give. Text with no such character past a cut --
+    megabytes of one unbroken token -- stays one piece.
+    """
+    pieces: list[str] = []
+    start = 0
+    size = len(text)
+    # Next occurrence of each cut character at or after the search position;
+    # -1 once there is none, so a text without one is searched once, not once
+    # per piece.
+    nearest = [0] * len(_SAFE_CUTS)
+    while size - start > _FOLD_CHUNK:
+        floor = start + _FOLD_CHUNK
+        cut = -1
+        for index, char in enumerate(_SAFE_CUTS):
+            if 0 <= nearest[index] < floor:
+                nearest[index] = text.find(char, floor)
+            if nearest[index] >= 0 and (cut < 0 or nearest[index] < cut):
+                cut = nearest[index]
+        if cut < 0:
+            break
+        pieces.append(text[start:cut])
+        start = cut
+    pieces.append(text[start:])
+    return pieces
+
+
+def _fold(text: str) -> str:
+    """:func:`fold_for_matching` for one piece that is not ASCII."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    visible = decomposed.translate(_invisible_table())
+    composed = unicodedata.normalize("NFKC", visible)
+    if _HOMOGLYPH_RE.search(composed) is None:
+        return composed
+    return _WORD_RE.sub(_fold_word, composed)
+
+
 def fold_for_matching(text: str) -> str:
     """``text`` as a reader sees it, for pattern matching. Case and spacing kept.
 
@@ -269,17 +325,75 @@ def fold_for_matching(text: str) -> str:
     and applies to both sides because a custom signature goes through here too.
 
     ASCII text skips everything but the control strip: it has nothing to fold,
-    and that keeps the cost of the common case to a single C-level scan.
+    and that keeps the cost of the common case to a single C-level scan. Text
+    longer than :data:`_FOLD_CHUNK` is folded in pieces cut where a cut cannot
+    change the result, and the scan deadline (if one is in force) is read
+    between them.
+
+    Raises:
+        ScanDeadlineExceeded: only inside a
+            :func:`~adapt_agent.security._deadline.scan_deadline` block whose
+            budget ran out.
     """
     text = _INVISIBLE_CONTROL_RE.sub("", text)
     if text.isascii():
         return text
-    decomposed = unicodedata.normalize("NFKD", text)
-    visible = decomposed.translate(_invisible_table())
-    composed = unicodedata.normalize("NFKC", visible)
-    if _HOMOGLYPH_RE.search(composed) is None:
-        return composed
-    return _WORD_RE.sub(_fold_word, composed)
+    if len(text) <= _FOLD_CHUNK:
+        return _fold(text)
+    folded: list[str] = []
+    for piece in _fold_pieces(text):
+        check_deadline()
+        folded.append(piece if piece.isascii() else _fold(piece))
+    return "".join(folded)
+
+
+#: A compatibility character can stand for many: U+FDFA is eighteen characters
+#: once normalized, so text under a length cap as written can be eighteen times
+#: the work for everything that reads the normalized form. Text with no cap is
+#: still refused when its normalized form is more than this many times its
+#: written length *and* longer than :data:`MIN_EXPANSION_GUARD` -- no ordinary
+#: document is built from ligatures alone (a page of squared Katakana, the
+#: densest real case, is a factor of about four and never that long).
+MAX_EXPANSION_FACTOR = 4
+MIN_EXPANSION_GUARD = 65_536
+#: How much of the text one probe of :func:`nfkc_length_exceeds` normalizes.
+_NFKC_PROBE = 8_192
+#: Characters by which normalizing two pieces separately can differ from
+#: normalizing them joined: a base character at the end of one composing with
+#: marks at the start of the next (at most three, for polytonic Greek).
+_NFKC_JOIN_SLACK = 8
+
+
+def nfkc_length_exceeds(text: str, limit: int) -> bool:
+    """Whether ``text`` is longer than ``limit`` characters once NFKC-normalized.
+
+    The exact answer, without normalizing all of a text that expands far past
+    the limit: the text is normalized a probe at a time and the count stops as
+    soon as it is over. A megabyte of U+FDFA costs one probe, not eighteen
+    megabytes of output. Only a total within a few characters of the limit --
+    where a composition across a probe boundary could decide it -- is settled
+    by normalizing the whole, and such a text is by then known not to expand
+    much.
+    """
+    if text.isascii():
+        return len(text) > limit
+    total = 0
+    slack = 0
+    for start in range(0, len(text), _NFKC_PROBE):
+        total += len(unicodedata.normalize("NFKC", text[start : start + _NFKC_PROBE]))
+        if total - slack > limit:
+            return True
+        slack += _NFKC_JOIN_SLACK
+    if total + slack <= limit:
+        return False
+    return len(unicodedata.normalize("NFKC", text)) > limit
+
+
+def expansion_limit(text: str, max_content_length: int | None) -> int:
+    """The longest normalized form ``text`` may have: the cap, or the expansion guard."""
+    if max_content_length is not None:
+        return max_content_length
+    return max(MIN_EXPANSION_GUARD, MAX_EXPANSION_FACTOR * len(text))
 
 
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -365,8 +479,12 @@ def escape_for_log(text: str, max_length: int) -> str:
 
 
 __all__ = [
+    "MAX_EXPANSION_FACTOR",
+    "MIN_EXPANSION_GUARD",
     "decode_tag_block",
     "escape_for_log",
+    "expansion_limit",
     "fold_for_matching",
+    "nfkc_length_exceeds",
     "normalize_for_matching",
 ]

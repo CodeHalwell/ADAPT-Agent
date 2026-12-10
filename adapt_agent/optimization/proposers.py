@@ -23,6 +23,7 @@ All proposers implement :meth:`Proposer.supports` and :meth:`Proposer.propose`.
 from __future__ import annotations
 
 import random
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -58,6 +59,13 @@ class ProposalContext:
             ``dataset`` row indices it was built from. The optimizer scores such
             a candidate only on the other rows -- a demonstration answers the
             very row it was copied from, so scoring it there measures the copy.
+        judge_meter: Set by the optimizer: ``callable(judge) -> judge`` that
+            wraps a judge so that every call made through it is checked
+            against the run's budgets first and has its tokens and cost
+            counted towards ``max_tokens`` / ``max_cost`` and reported in
+            ``OptimizationResult.usage`` (``proposer_*`` keys). A proposer
+            that calls a judge should go through :meth:`metered`; the built-in
+            ones do. ``None`` outside an optimizer run.
     """
 
     parameter: Parameter
@@ -69,6 +77,20 @@ class ProposalContext:
     n: int = 4
     recommendations: list[str] = field(default_factory=list)
     demo_rows: dict[Any, tuple[int, ...]] = field(default_factory=dict)
+    judge_meter: Callable[[Any], Any] | None = None
+
+    def metered(self, judge: Any) -> Any:
+        """``judge``, wrapped so the run's budgets see what it spends.
+
+        Returns ``judge`` itself when there is none or no optimizer is
+        metering this context. The wrapper forwards everything to the judge;
+        a call made once a run budget is spent raises
+        :class:`~adapt_agent.exceptions.BudgetExhaustedError` instead of
+        reaching the model, which ends the search (let it propagate).
+        """
+        if judge is None or self.judge_meter is None:
+            return judge
+        return self.judge_meter(judge)
 
 
 class Proposer:
@@ -270,7 +292,7 @@ class LLMProposer(Proposer):
         return parameter.kind is ParameterKind.PROMPT
 
     def propose(self, ctx: ProposalContext) -> list[Any]:
-        judge = self.judge or ctx.judge
+        judge = ctx.metered(self.judge or ctx.judge)
         current = ctx.parameter.read()
         if judge is None or not isinstance(current, str) or not current:
             return []
@@ -415,7 +437,7 @@ class LLMToolProposer(Proposer):
         return parameter.kind in (ParameterKind.TOOL, ParameterKind.SKILL)
 
     def propose(self, ctx: ProposalContext) -> list[Any]:
-        judge = self.judge or ctx.judge
+        judge = ctx.metered(self.judge or ctx.judge)
         if judge is None:
             return []
         component = ctx.parameter.component or ""

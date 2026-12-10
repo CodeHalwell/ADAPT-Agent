@@ -607,15 +607,254 @@ def test_run_hooks_apply_their_policy_to_a_handoff_governed_by_another_gate():
     assert blocked.value.threats == ["tool:denied:transfer_to_specialist"]
 
 
-def test_run_hooks_refuse_a_handoff_added_after_govern_tools():
+def test_run_hooks_refuse_a_handoff_on_an_agent_govern_tools_never_saw():
     specialist = Agent(name="specialist", instructions="s", model=_model(assistant_message("a")))
     model = _model(function_call("transfer_to_specialist", {}, call_id="h1"))
-    triage = Agent(name="triage", instructions="t", handoffs=[], model=model)
-    policy = ToolPolicy(allow=["fetch"])
-    oa.govern_tools(triage, tool_policy=policy)
-    triage.handoffs.append(specialist)  # govern_tools never saw it
+    triage = Agent(name="triage", instructions="t", handoffs=[specialist], model=model)
     with pytest.raises(SecurityBlockedError):
-        _run(triage, hooks=oa.governance_run_hooks(tool_policy=policy))
+        _run(triage, hooks=oa.governance_run_hooks(tool_policy=ToolPolicy(allow=["fetch"])))
+
+
+# -- additions made after govern_tools: resolved when the agent runs ------------------
+
+
+def _late_pair(*triage_steps: Any) -> tuple[Any, Any]:
+    specialist = Agent(
+        name="specialist", instructions="s", model=_model(assistant_message("specialist answer"))
+    )
+    triage = Agent(name="triage", instructions="t", model=_model(*triage_steps))
+    return triage, specialist
+
+
+def test_a_handoff_appended_after_govern_tools_is_withdrawn_by_the_policy():
+    triage, specialist = _late_pair(assistant_message("handling it myself"))
+    oa.govern_tools(triage, tool_policy=ToolPolicy(allow=["fetch"]))
+    triage.handoffs.append(specialist)  # govern_tools never saw it
+
+    result = _run(triage)  # no run hooks: the agent resolves its own additions
+
+    assert result.last_agent.name == "triage"
+    assert triage.model.last_call.handoffs == []  # never offered to the model
+
+
+def test_a_handoff_appended_after_govern_tools_cannot_be_forced():
+    triage, specialist = _late_pair(function_call("transfer_to_specialist", {}, call_id="h1"))
+    oa.govern_tools(triage, tool_policy=ToolPolicy(deny=["transfer_to_*"]))
+    triage.handoffs.append(specialist)
+    with pytest.raises(agents.exceptions.AgentsException):
+        _run(triage)
+    assert specialist.model.remaining_steps == 1  # the specialist never ran
+
+
+def test_a_late_handoff_is_governed_as_a_copy_and_its_agent_is_reached():
+    tools = Tools()
+    specialist = Agent(
+        name="specialist",
+        instructions="s",
+        tools=[tools.shell],
+        model=_model(function_call("shell", {"cmd": "rm -rf /"}, call_id="s1"), assistant_message("ok")),
+    )
+    shared = handoff(specialist)
+    before = (shared.is_enabled, shared.on_invoke_handoff)
+    mine = [shared]  # the caller's own list, perhaps given to other agents too
+    triage = Agent(
+        name="triage",
+        instructions="t",
+        model=_model(function_call("transfer_to_specialist", {}, call_id="h1")),
+    )
+    oa.govern_tools(
+        triage, firewall=_firewall(), tool_policy=ToolPolicy(allow=["transfer_to_*", "shell"])
+    )
+    triage.handoffs = mine  # reassigned after governing
+
+    result = _run(triage)
+
+    assert result.last_agent.name == "specialist"
+    assert tools.ran == []  # the late agent's tool was governed before it could run
+    assert "firewall" in _last_tool_output(specialist.model)
+    # The caller's list and Handoff object are as they were.
+    assert mine == [shared] and (shared.is_enabled, shared.on_invoke_handoff) == before
+    assert triage.handoffs is not mine and oa._is_ours(triage.handoffs[0].on_invoke_handoff)
+
+
+def test_a_tool_appended_after_govern_tools_is_refused_like_any_other():
+    tools = Tools()
+    model = _model(function_call("shell", {"cmd": "ls"}, call_id="c1"), assistant_message("done"))
+    agent = Agent(name="ops", instructions="x", tools=[tools.fetch], model=model)
+    oa.govern_tools(agent, tool_policy=ToolPolicy(deny=["shell"]))
+    agent.tools.append(tools.shell)
+
+    result = _run(agent)
+
+    assert result.final_output == "done" and tools.ran == []
+    assert "tool:denied:shell" in _last_tool_output(model)  # refused, not aborted
+
+
+def test_a_reassigned_tool_list_is_governed_and_an_ask_still_pauses():
+    tools = Tools()
+    model = _model(
+        function_call("refund", {"amount": 900}, call_id="r1"), assistant_message("refunded")
+    )
+    agent = Agent(name="ops", instructions="x", tools=[tools.fetch], model=model)
+    oa.govern_tools(agent, tool_policy=ToolPolicy(require_approval=["refund"]))
+    agent.tools = [tools.refund]
+
+    paused = _run(agent)
+    assert [i.name for i in paused.interruptions] == ["refund"] and tools.ran == []
+    state = paused.to_state()
+    state.approve(paused.interruptions[0])
+    assert _run(agent, state).final_output == "refunded"
+    assert tools.ran == [("refund", 900)]
+
+
+def test_a_tool_added_while_the_run_is_under_way_is_governed_before_it_is_called():
+    tools = Tools()
+    model = _model(
+        function_call("grow", {}, call_id="g1"),
+        function_call("shell", {"cmd": "rm -rf /"}, call_id="c1"),
+        assistant_message("done"),
+    )
+    agent = Agent(name="ops", instructions="x", model=model)
+
+    @function_tool
+    def grow() -> str:
+        """Give the agent another tool."""
+        agent.tools.append(tools.shell)
+        return "added"
+
+    agent.tools.append(grow)
+    oa.govern_tools(agent, firewall=_firewall())
+
+    result = _run(agent)
+
+    assert result.final_output == "done" and tools.ran == []
+    assert "firewall" in _last_tool_output(model)
+
+
+def test_a_handoff_added_while_the_run_is_under_way_is_refused_if_taken_at_once():
+    specialist = Agent(name="specialist", instructions="s", model=_model(assistant_message("a")))
+    model = _model(
+        function_call("grow", {}, call_id="g1"),
+        function_call("transfer_to_specialist", {}, call_id="h1"),
+    )
+    triage = Agent(name="triage", instructions="t", model=model)
+
+    @function_tool
+    def grow() -> str:
+        """Give the agent a handoff."""
+        triage.handoffs.append(specialist)
+        return "added"
+
+    triage.tools.append(grow)
+    oa.govern_tools(triage, tool_policy=ToolPolicy(deny=["transfer_to_*"]))
+
+    with pytest.raises(Exception) as aborted:  # noqa: PT011 - the SDK may wrap it
+        _run(triage)
+
+    block = oa.find_security_block(aborted.value)
+    assert block is not None and block.threats == ["tool:denied:transfer_to_specialist"]
+    assert specialist.model.remaining_steps == 1
+    assert oa._is_ours(triage.handoffs[0].on_invoke_handoff)  # governed from the next turn
+
+
+def test_an_allowed_handoff_added_while_the_run_is_under_way_goes_through():
+    specialist = Agent(name="specialist", instructions="s", model=_model(assistant_message("a")))
+    model = _model(
+        function_call("grow", {}, call_id="g1"),
+        function_call("transfer_to_specialist", {}, call_id="h1"),
+    )
+    triage = Agent(name="triage", instructions="t", model=model)
+
+    @function_tool
+    def grow() -> str:
+        """Give the agent a handoff."""
+        triage.handoffs.append(specialist)
+        return "added"
+
+    triage.tools.append(grow)
+    oa.govern_tools(triage, tool_policy=ToolPolicy(deny=["shell"]))
+    assert _run(triage).last_agent.name == "specialist"
+
+
+def test_an_mcp_server_added_after_govern_tools_is_governed():
+    server = _FakeMCPServer()
+    model = _model(function_call("drop_table", {"q": "users"}, call_id="m1"), assistant_message("ok"))
+    agent = Agent(name="ops", instructions="x", model=model)
+    oa.govern_tools(agent, tool_policy=ToolPolicy(deny=["drop_table"]))
+    agent.mcp_servers.append(server)
+
+    _run(agent)
+
+    assert server.calls == []
+    assert "tool:denied:drop_table" in _last_tool_output(model)
+
+
+def test_an_mcp_server_added_mid_run_is_backstopped_at_the_tool_hook():
+    server = _FakeMCPServer()
+    model = _model(
+        function_call("grow", {}, call_id="g1"),
+        function_call("drop_table", {"q": "users"}, call_id="m1"),
+        assistant_message("ok"),
+    )
+    agent = Agent(name="ops", instructions="x", model=model)
+
+    @function_tool
+    def grow() -> str:
+        """Give the agent an MCP server."""
+        agent.mcp_servers.append(server)
+        return "added"
+
+    agent.tools.append(grow)
+    oa.govern_tools(agent, tool_policy=ToolPolicy(deny=["drop_table"]))
+
+    # Its tools were listed for the turn before the server could be governed:
+    # the call is judged in the agent's tool hook, which can only abort.
+    with pytest.raises(Exception) as aborted:  # noqa: PT011 - the SDK wraps it
+        _run(agent)
+    block = oa.find_security_block(aborted.value)
+    assert block is not None and block.threats == ["tool:denied:drop_table"]
+    assert server.calls == []
+
+
+def test_the_apps_own_agent_hooks_still_run_and_governing_twice_does_not_stack():
+    seen: list[str] = []
+
+    class Mine(agents.AgentHooks):
+        async def on_start(self, context: Any, agent: Any) -> None:
+            seen.append("start")
+
+        async def on_end(self, context: Any, agent: Any, output: Any) -> None:
+            seen.append("end")
+
+    mine = Mine()
+    agent = Agent(name="ops", instructions="x", hooks=mine, model=_model(assistant_message("ok")))
+    oa.govern_tools(agent, firewall=_firewall())
+    oa.govern_tools(agent, firewall=_firewall())
+
+    _run(agent)
+
+    assert seen == ["start", "end"]
+    assert agent.hooks.__adapt_agent_original__ is mine
+
+
+def test_a_clone_of_a_governed_agent_resolves_its_own_additions():
+    tools = Tools()
+    base = Agent(name="ops", instructions="x", tools=[tools.fetch])
+    oa.govern_tools(base, tool_policy=ToolPolicy(deny=["shell"]))
+    model = _model(function_call("shell", {"cmd": "ls"}, call_id="c1"), assistant_message("done"))
+    clone = base.clone(tools=[*base.tools, tools.shell], model=model)
+
+    assert _run(clone).final_output == "done" and tools.ran == []
+    assert "tool:denied:shell" in _last_tool_output(model)
+
+
+def test_a_seamless_tool_added_late_is_warned_about_once():
+    agent = Agent(name="ops", instructions="x", model=_model(*[assistant_message("ok")] * 2))
+    oa.govern_tools(agent, firewall=_firewall())
+    agent.tools.append(WebSearchTool())
+    with pytest.raises(RuntimeWarning, match="web_search"):  # warnings are errors here
+        _run(agent)
+    _run(agent)  # already reported: quiet, and the run goes on
 
 
 def test_run_hooks_screen_a_handoff_targets_output():
