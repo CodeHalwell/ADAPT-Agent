@@ -877,3 +877,41 @@ def test_astream_screens_its_input_off_the_event_loop():
         return threading.get_ident()
 
     assert asyncio.run(main()) not in threads and threads
+
+
+# -- provider-hosted (server-side) tools: the coverage table's "No" ---------------------
+
+
+def test_a_provider_hosted_tool_call_reaches_no_tool_hook():
+    """Pins the coverage table: a server-side tool is not governed as a tool.
+
+    The provider runs it inside the model call and reports it as content
+    blocks, not as ``tool_calls`` -- so the ``ToolNode`` never runs, and a
+    ``ToolPolicy`` that denies the name has nothing to judge.
+    """
+    hosted = AIMessage(
+        content=[
+            {
+                "type": "server_tool_use",
+                "id": "srvtoolu_1",
+                "name": "web_search",
+                "input": {"query": "the weather"},
+            },
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": [{"type": "web_search_result", "title": "t", "url": "https://x"}],
+            },
+            {"type": "text", "text": "it is sunny"},
+        ]
+    )
+    observer = AgentObserver()
+    m = model(hosted)
+    g = agent(m, [fetch], tool_policy=ToolPolicy(deny=["web_search"]), observer=observer)
+
+    out = g.invoke(user("what is the weather?"))  # not refused, not aborted
+
+    assert out["messages"][-1].content == hosted.content
+    assert len(m.seen) == 1 and RAN == []
+    stages = [x["metadata"].get("stage") for x in observer.get_logs()]
+    assert "call" not in stages and "result" not in stages  # no tool decision was ever made

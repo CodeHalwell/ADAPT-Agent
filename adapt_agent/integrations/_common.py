@@ -547,7 +547,12 @@ class RunScoped(Generic[_T]):
         self._by_key: OrderedDict[Any, _T] = OrderedDict()
         self._by_object: dict[int, tuple[Any, _T]] = {}
         self._held: OrderedDict[int, tuple[Any, _T]] = OrderedDict()
-        self._lock = threading.Lock()
+        # Re-entrant, and it has to be. `_forgetter`'s callback runs whenever a
+        # run object is collected -- on whichever thread happens to allocate at
+        # that moment, which can be this one, inside `for_run`, with the lock
+        # already held (building the new run's state is an allocation). With a
+        # plain lock that thread waits for itself for ever.
+        self._lock = threading.RLock()
 
     def __len__(self) -> int:
         return len(self._by_key) + len(self._by_object) + len(self._held)
@@ -587,6 +592,8 @@ class RunScoped(Generic[_T]):
 
     def _forgetter(self, key: int) -> Any:
         def forget(ref: Any) -> None:
+            # May run re-entrantly under `for_run` (see `_lock`): it only ever
+            # removes the entry of the reference that died, never another's.
             with self._lock:
                 entry = self._by_object.get(key)
                 if entry is not None and entry[0] is ref:

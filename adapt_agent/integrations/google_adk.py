@@ -115,21 +115,61 @@ Under ``RunConfig(streaming_mode=StreamingMode.SSE)`` ADK yields every partial
 chunk to the caller as it arrives, and checks each one on its own -- so text
 before a blocked chunk is already delivered, and a pattern split across chunks
 (``"SEC" + "RET-TOKEN"``) is invisible to every per-chunk check. With
-``buffer_stream=True`` the after-model hook keeps a per-model-call buffer:
-every partial is screened as part of the aggregate so far, and its content is
-replaced by what is safe to release:
+``buffer_stream=True`` the after-model hook keeps a per-model-call buffer of
+the text of every partial it is handed, and replaces each partial's content by
+what is safe to release:
 
-* ``stream_holdback=None`` (default): nothing is released until the complete
-  response has passed. Strict, but the caller sees no incremental text -- the
+* ``stream_holdback=None`` (default): every partial is emptied, so nothing is
+  released until the response is complete. The collected text is screened
+  **once**, when the final (non-partial) response arrives -- the hook's own
+  copy of what was streamed, not only what the final response carries, so a
+  split match is caught even when the final event has no text or different
+  text -- and then the final response itself is screened. One scan per
+  response (two if the final text differs from the chunks), however many
+  chunks there were. Strict, but the caller sees no incremental text -- the
   partial events still arrive, empty, and the final event carries the answer.
-* ``stream_holdback=N``: everything except the last ``N`` characters is
-  released once the aggregate passes. Incremental, at an ``N``-character delay;
+* ``stream_holdback=N``: on every partial the whole text so far is screened,
+  and everything except the last ``N`` characters is released once it passes.
+  Incremental, at an ``N``-character delay, and the cost grows with the square
+  of the response length (each chunk rescans the aggregate);
   a match longer than ``N`` characters can have its start released before it
   completes, so set ``N`` to at least the longest string your rules must catch.
 
+A model call that ends without a final response (an error mid-stream) released
+nothing in the first mode; its buffer is dropped when the invocation ends.
+
 Because the hook rewrites the events the ``Runner`` yields, this works for a
 bare ``Runner`` as well as through the adapter. Without ``buffer_stream`` the
-limitation above applies in full. Live (bidi) runs are not buffered.
+limitation above applies in full.
+
+Live (bidi-streaming) runs
+--------------------------
+``runner.run_live`` is a different flow, and nothing in it is buffered:
+``buffer_stream`` and ``stream_holdback`` do not apply. What is governed there
+(verified against the real live flow with a scripted model connection):
+
+* **Tool calls and results** go through the same tool callbacks. An ask cannot
+  pause a live call and fails closed to a block.
+* **Typed user messages and finished input transcriptions** reach the
+  before-model hook; a blocked one is not sent to the model.
+* **The model's output** -- only through :func:`governance_plugin`. ADK hands
+  live text to the caller without any model callback, so the plugin screens
+  every event before the ``Runner`` yields or stores it (``on_event_callback``):
+  the event's text and output transcription together with the last
+  :data:`LIVE_SCREEN_WINDOW` characters the same turn already delivered, so a
+  match split across events is caught on the event that completes it. That
+  event and everything after it in the turn is withheld: ``on_block="raise"``
+  aborts the run; ``"refuse"`` delivers the refusal in its place and empties
+  the rest of the turn's output. **What was delivered before the match
+  completed stays delivered** -- a live stream cannot be recalled -- so the
+  start of a split match does reach the caller; a match that is whole within
+  one event never does. The window resets at the end of each turn (a match
+  does not span turns), and a match longer than the window plus one event can
+  be missed. Audio and other binary parts are not screened; only their
+  transcription is, which needs output transcription enabled on the run.
+* :func:`governance_callbacks` on its own has no seam for live text output and
+  says so with a ``RuntimeWarning`` the first time its hooks run in a live
+  run; it still governs tools, typed input and transcriptions there.
 
 Policy state
 ------------
@@ -150,7 +190,9 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from adapt_agent.core.governance import (
@@ -186,6 +228,11 @@ WITHHELD_MESSAGE = "[message withheld by a security policy]"
 DEFAULT_PLUGIN_NAME = "adapt_agent_governance"
 
 _MODES = ("raise", "refuse")
+
+#: Live runs: how much already-delivered text of a turn is screened again with
+#: each new event, so that a match split across events is caught. A match longer
+#: than this many characters *plus* the event that completes it can be missed.
+LIVE_SCREEN_WINDOW = 4096
 
 #: How many tool decisions a plugin keeps in ``decisions``.
 _DECISION_HISTORY = 256
@@ -291,6 +338,15 @@ class _Stream:
         self.threats: list[str] = []
 
 
+class _LiveTurn:
+    __slots__ = ("blocked", "tail", "threats")
+
+    def __init__(self) -> None:
+        self.tail = ""
+        self.blocked = False
+        self.threats: list[str] = []
+
+
 class _Governor:
     """The hook bodies, shared by the plugin and the per-agent callbacks.
 
@@ -336,6 +392,12 @@ class _Governor:
         # `_review_request`).
         self._runs = RunScreens()
         self._streams: dict[tuple[str, ...], _Stream] = {}
+        # Live (bidi) runs: one tail of already-screened text per model turn.
+        self._live: dict[tuple[str, ...], _LiveTurn] = {}
+        #: Whether this binding also sees the run's events (the plugin does;
+        #: per-agent callbacks do not, and say so once when they meet a live run).
+        self.screens_events = False
+        self._warned_live = False
         self._refused_invocations: set[str] = set()
         #: The most recent tool decisions, newest last -- report-only ones
         #: included, which is how a ``block_on_violation=False`` rollout sees
@@ -385,6 +447,8 @@ class _Governor:
 
     def before_model(self, context: Any, llm_request: Any) -> Any:
         resolved = self.gate_for(context)
+        if _is_live(context):
+            self._note_live(context)
         contents = getattr(llm_request, "contents", None)
         screened = _without_function_calls(contents) if self.tools_governed else contents
         try:
@@ -403,6 +467,8 @@ class _Governor:
 
     def after_model(self, context: Any, llm_response: Any) -> Any:
         resolved = self.gate_for(context)
+        if _is_live(context):
+            return self._after_model_live(context, resolved, llm_response)
         partial = getattr(llm_response, "partial", None) is True
         if self.buffer_stream and partial:
             return self._buffer_partial(context, resolved, llm_response)
@@ -416,12 +482,117 @@ class _Governor:
                         f"Output blocked by security controls [{resolved.agent_id}]",
                         stream.threats,
                     )
-                self._review_response(resolved, getattr(llm_response, "content", llm_response))
+                content = getattr(llm_response, "content", llm_response)
+                if (
+                    stream is not None
+                    and self.stream_holdback is None
+                    and stream.text
+                    and stream.text != _text_of(content)
+                ):
+                    # The chunks this hook was handed, joined: screened here,
+                    # once, rather than trusted to come back in the final
+                    # response. A final event that carries no text, or other
+                    # text, is no reason to pass what was actually streamed.
+                    self._review_response(resolved, stream.text)
+                self._review_response(resolved, content)
         except SecurityBlockedError as exc:
             if self.on_block == "raise":
                 raise
             return _refusal_response(self.refusal_text, resolved.agent_id, exc.threats)
         return None  # None = keep the model's own response
+
+    # -- live (bidi) runs ---------------------------------------------------------
+
+    def _after_model_live(self, context: Any, resolved: GovernanceGate, llm_response: Any) -> Any:
+        """The after-model hook as a live run calls it: screen, never buffer.
+
+        In a live run ADK calls this hook with the model's spoken output so far
+        -- the turn's accumulated ``output_transcription`` -- and treats *any*
+        response it gets back as "blocked": it delivers that response, ends the
+        turn and reconnects, dropping whatever the model had left to say. So
+        nothing may be returned for a clean chunk (the SSE buffer's empty
+        placeholder would end every turn), and a refusal is exactly right for
+        a flagged one.
+        """
+        self._note_live(context)
+        spoken = _transcript_of(llm_response, "output_transcription")
+        try:
+            with traced(self.observer, resolved.agent_id, "google_adk.live_response"):
+                content = getattr(llm_response, "content", None)
+                if content is not None:
+                    self._review_response(resolved, content)
+                if spoken:
+                    self._review_response(resolved, spoken)
+        except SecurityBlockedError as exc:
+            if self.on_block == "raise":
+                raise
+            return _refusal_response(self.refusal_text, resolved.agent_id, exc.threats)
+        return None
+
+    def live_event(self, invocation_context: Any, event: Any) -> Any:
+        """Screen one event of a live run before it is yielded and stored.
+
+        ADK hands a live model's *text* straight to the caller -- no model
+        callback sees it -- but every event still passes the plugin's
+        ``on_event_callback`` first. The text of each model-authored event
+        (content text and output transcription) is screened here together
+        with the tail of what the same turn already said, so a match split
+        across events is caught on the event that completes it. A flagged
+        event is never delivered: ``on_block="raise"`` aborts the run;
+        ``"refuse"`` replaces it with the refusal and empties the rest of the
+        turn. Returns the replacement event, or ``None`` to keep the original.
+        """
+        author = getattr(event, "author", None)
+        if author == "user":
+            return None  # the user's own words: screened on their way *to* the model
+        key = (
+            str(getattr(invocation_context, "invocation_id", "")),
+            str(author or ""),
+            str(getattr(event, "branch", "") or ""),
+        )
+        ends_turn = bool(
+            getattr(event, "turn_complete", None) or getattr(event, "interrupted", None)
+        )
+        text = _event_text(event)
+        turn = self._live.get(key)
+        try:
+            if turn is not None and turn.blocked:
+                return _withheld_event(event, "") if _carries_output(event) else None
+            if not text:
+                return None
+            if turn is None:
+                turn = self._live[key] = _LiveTurn()
+            resolved = self.gate_for(SimpleNamespace(agent_name=author))
+            window = turn.tail + text
+            try:
+                with traced(self.observer, resolved.agent_id, "google_adk.live_event"):
+                    self._review_response(resolved, window)
+            except SecurityBlockedError as exc:
+                turn.blocked = True
+                turn.threats = list(exc.threats)
+                if self.on_block == "raise":
+                    raise
+                return _withheld_event(event, self.refusal_text)
+            turn.tail = window[-LIVE_SCREEN_WINDOW:]
+            return None
+        finally:
+            if ends_turn:
+                self._live.pop(key, None)
+
+    def _note_live(self, context: Any) -> None:
+        """Say, once, that per-agent callbacks do not see a live run's text output."""
+        if self.screens_events or self._warned_live:
+            return
+        self._warned_live = True
+        warnings.warn(
+            "ADAPT-Agent: governance_callbacks() is attached to an agent in a live "
+            "(bidi-streaming) run. Its hooks govern typed input, spoken input and output "
+            "transcriptions, and tool calls there, but ADK gives per-agent callbacks no "
+            "seam for the live model's text output, which is delivered unscreened. "
+            "Register governance_plugin() on the App to screen it.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
     def _buffer_partial(self, context: Any, resolved: GovernanceGate, llm_response: Any) -> Any:
         """Screen one streamed chunk as part of the aggregate; release what is safe."""
@@ -431,8 +602,9 @@ class _Governor:
             stream.text += _text_of(getattr(llm_response, "content", None))
         if not stream.blocked and self.stream_holdback is not None:
             # With no holdback nothing is released before the final response,
-            # which is screened whole in `after_model`: scanning the growing
-            # aggregate on every chunk would be quadratic work for no release.
+            # and `after_model` screens the text collected here once, when the
+            # response completes: scanning the growing aggregate on every chunk
+            # would be quadratic work for no release.
             try:
                 self._review_response(resolved, stream.text)
             except SecurityBlockedError as exc:
@@ -485,6 +657,8 @@ class _Governor:
         # A model call that errored mid-stream never delivers its final chunk.
         for key in [k for k in self._streams if k and k[0] == invocation_id]:
             self._streams.pop(key, None)
+        for key in [k for k in self._live if k and k[0] == invocation_id]:
+            self._live.pop(key, None)
 
     # -- tools ------------------------------------------------------------------
 
@@ -615,6 +789,62 @@ def _stream_key(context: Any) -> tuple[str, ...]:
         str(getattr(context, "invocation_id", "")),
         str(getattr(context, "agent_name", "")),
         str(getattr(context, "branch", "") or ""),
+    )
+
+
+def _invocation_of(context: Any) -> Any:
+    """The ``InvocationContext`` behind a callback or tool context, if it has one."""
+    if hasattr(context, "live_request_queue"):
+        return context
+    get_ic = getattr(context, "get_invocation_context", None)
+    if callable(get_ic):
+        try:
+            return get_ic()
+        except Exception:
+            return None
+    return getattr(context, "_invocation_context", None)
+
+
+def _is_live(context: Any) -> bool:
+    """Whether ``context`` belongs to a live (bidi-streaming) run."""
+    return getattr(_invocation_of(context), "live_request_queue", None) is not None
+
+
+def _transcript_of(carrier: Any, field: str) -> str:
+    text = getattr(getattr(carrier, field, None), "text", None)
+    return text if isinstance(text, str) else ""
+
+
+def _event_text(event: Any) -> str:
+    """The model text an event delivers: content text, then spoken transcription."""
+    return _text_of(getattr(event, "content", None)) + _transcript_of(event, "output_transcription")
+
+
+def _carries_output(event: Any) -> bool:
+    """Whether an event carries model output (text, speech, media) rather than tool traffic."""
+    if _transcript_of(event, "output_transcription"):
+        return True
+    parts = getattr(getattr(event, "content", None), "parts", None) or []
+    return any(
+        getattr(part, "function_call", None) is None
+        and getattr(part, "function_response", None) is None
+        for part in parts
+    )
+
+
+def _withheld_event(event: Any, text: str) -> Any:
+    """What replaces a live event: ``text`` (possibly none) for its content and speech.
+
+    ADK merges the fields set here onto the original event, so its identity,
+    author and turn markers are kept and only what it said is replaced.
+    """
+    events = optional_import("google.adk.events.event", "google-adk", "live screening")
+    genai_types = optional_import("google.genai.types", "google-adk", "live screening")
+    parts = [genai_types.Part(text=text)] if text else []
+    return events.Event(
+        author=getattr(event, "author", None) or "model",
+        content=genai_types.Content(role="model", parts=parts),
+        output_transcription=None,
     )
 
 
@@ -782,6 +1012,7 @@ def _plugin_class(base: type) -> type:
             screen_user_message: bool,
         ):
             super().__init__(name=name)
+            governor.screens_events = True
             self.governor = governor
             self.gate = governor.gate
             #: Recent :class:`~adapt_agent.core.governance.ToolDecision` objects.
@@ -815,6 +1046,12 @@ def _plugin_class(base: type) -> type:
             return await asyncio.to_thread(
                 self.governor.after_model, callback_context, llm_response
             )
+
+        async def on_event_callback(self, *, invocation_context: Any, event: Any) -> Any:
+            # Live runs only: elsewhere the model callbacks have seen the text.
+            if not self.screen_output or not _is_live(invocation_context):
+                return None
+            return await asyncio.to_thread(self.governor.live_event, invocation_context, event)
 
         async def before_tool_callback(
             self, *, tool: Any, tool_args: dict[str, Any], tool_context: Any
@@ -1032,6 +1269,7 @@ def mcp_toolset_kwargs(
 __all__ = [
     "DEFAULT_PLUGIN_NAME",
     "DEFAULT_REFUSAL",
+    "LIVE_SCREEN_WINDOW",
     "WITHHELD_MESSAGE",
     "find_security_error",
     "gate_confirmation",

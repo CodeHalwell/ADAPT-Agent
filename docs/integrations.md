@@ -252,8 +252,8 @@ full.
 | Pydantic AI | `before_tool_execute` / `after_tool_execute` | `ApprovalRequired` → `DeferredToolRequests`, resumed with `DeferredToolResults`; a run that cannot pause raises `SecurityBlockedError` | capability per run (`run(capabilities=[...])`); a delegate agent's run does not inherit it | `buffer_streams=True` (default): held at the model until screened | same hooks; verified with an in-process MCP server | a hosted tool is offered only if the `ToolPolicy` allows its name; its arguments are not screened and its return only after the model read it; system prompts not screened; durable-execution wrappers untested |
 | CrewAI | `pre_tool_call` / `post_tool_call` hooks | `approve=`: `True` (console prompt), a callable, or `None` (default: block) | `with governance_hooks(...)` covers every crew, agent and flow in the block | none in the hooks; `CrewAIAdapter` drains `stream=True` crews before returning | same tool hook; pinned offline with `MCPNativeTool` | A2A delegation not hooked; streamed chunks cannot be held outside the adapter; needs CrewAI 1.15+ |
 | OpenAI Agents SDK | tool input / output guardrails on every `FunctionTool` and `MCPServer`; handoffs judged by the `ToolPolicy` | `needs_approval` → `result.interruptions` → `RunState.approve` / `reject` → resume | `governance_run_hooks()` on `Runner.run(hooks=...)`: every agent's model calls | `govern_stream()` / `OpenAIAgentsAdapter.run_streamed()`; otherwise fail-open | server guardrails; an MCP ask needs the server's `require_approval`, else block | hosted server-side tools, `ComputerTool`, `LocalShellTool` have no per-call seam; Pydantic-plugin approval quirk |
-| Claude Agent SDK | `PreToolUse` / `PostToolUse` hooks | `permissionDecision: "ask"` → `can_use_tool` or the CLI prompt; `approvals=False` makes it a deny | hooks on `ClaudeAgentOptions` cover the main agent and every sub-agent | none; `ClaudeAgentSDKAdapter` drains the stream before returning | same hooks (`mcp__<server>__<tool>`); verified at the hook level only | **behaviour against the real CLI unverified**; a built-in tool may reject a replaced result; no raise mode |
-| Google ADK | `before_tool_callback` / `after_tool_callback` | `tool_context.request_confirmation` → `adk_request_confirmation`; live runs and `approvals=False` block | plugin on the `App`: every agent, sub-agent, `AgentTool` and `Workflow` node | `buffer_stream=True` (default off), optional `stream_holdback` | same callbacks; verified with a real stdio MCP server | live / bidi runs not buffered; binary content not screened |
+| Claude Agent SDK | `PreToolUse` / `PostToolUse` hooks | `permissionDecision: "ask"` → `can_use_tool` or the CLI prompt; `approvals=False` makes it a deny | hooks on `ClaudeAgentOptions` cover the main agent and every sub-agent | none; `ClaudeAgentSDKAdapter` drains the stream before returning | same hooks (`mcp__<server>__<tool>`); verified against a live CLI with an in-process MCP server | sub-agents and web-tool results not exercised against a live CLI; a built-in tool may reject a replaced result; no raise mode |
+| Google ADK | `before_tool_callback` / `after_tool_callback` | `tool_context.request_confirmation` → `adk_request_confirmation`; live runs and `approvals=False` block | plugin on the `App`: every agent, sub-agent, `AgentTool` and `Workflow` node | `buffer_stream=True` (default off), optional `stream_holdback` | same callbacks; verified with a real stdio MCP server | live / bidi output screened per event but not held back; binary content not screened |
 | Microsoft Agent Framework | function middleware | `function_approval_request` on `user_input_requests`; needs an `AgentSession`, else refused | bundle per agent or per run (`agent.run(middleware=[bundle])`); one bundle per agent in a workflow | `buffer_streams=True` (default) | function middleware; verified with a real `MCPStdioTool` | provider-hosted tools bypass function middleware; unbuffered streams leak the prefix |
 
 "Verified" means exercised against the installed framework by
@@ -272,12 +272,12 @@ leave the capability off the agent, using the framework's own configuration.
 <!-- coverage-table:start (generated from adapt_agent/integrations/_coverage.py; tests/test_integrations_coverage.py compares them) -->
 | Binding | Model input | Model output | Tool call | Tool result | Provider-hosted tools | Streamed output | Sub-agents, handoffs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| LangGraph (`governance_middleware`) | **Yes** — every model call; not the system prompt | **Yes** — every model response | **Yes** — policy, arguments, tool-scoped rules | **Partly** — content yes; `ToolMessage.artifact` no | **No** — a provider's server-side tool never reaches the `ToolNode`; do not bind one | **Partly** — `screen_stream=True` holds each message; off by default, and tokens then precede a block | **Partly** — middleware is per agent; add `governance_callback_handler()` for the whole run (abort-only) |
+| LangGraph (`governance_middleware`) | **Yes** — every model call; not the system prompt | **Yes** — every model response | **Yes** — policy, arguments, tool-scoped rules | **Partly** — content yes; `ToolMessage.artifact` no | **No** — a provider's server-side tool never reaches the `ToolNode` (pinned by a test); do not bind one | **Partly** — `screen_stream=True` holds each message; off by default, and tokens then precede a block | **Partly** — middleware is per agent; add `governance_callback_handler()` for the whole run (abort-only) |
 | Pydantic AI (`governance_capability`) | **Yes** — prompt, history, tool returns; not instructions | **Yes** — text, thinking, structured output | **Yes** — policy, arguments, tool-scoped rules | **Yes** — local, MCP and deferred results | **Partly** — offered only if the `ToolPolicy` allows the name; arguments unseen, return screened after the model read it | **Yes** — `buffer_streams=True` (default) holds the response | **Partly** — a delegate agent's run does not inherit the capability; give it one |
-| CrewAI (`governance_hooks`) | **Yes** — kickoff inputs and every model call | **Yes** — every model response and task output | **Yes** — policy, arguments, tool-scoped rules | **Yes** — replaced or raised | **No** — a tool the model provider runs has no CrewAI hook; do not configure one | **Partly** — chunks cannot be held; `CrewAIAdapter` drains the stream before returning | **Partly** — every crew, agent and flow inside the `with` block; A2A delegation is not hooked |
+| CrewAI (`governance_hooks`) | **Yes** — kickoff inputs and every model call | **Yes** — every model response and task output | **Yes** — policy, arguments, tool-scoped rules | **Yes** — replaced or raised | **No** — a tool the model provider runs has no CrewAI hook (reasoned from CrewAI's hook surface; unverified by a test); do not configure one | **Partly** — chunks cannot be held; `CrewAIAdapter` drains the stream before returning | **Partly** — every crew, agent and flow inside the `with` block; A2A delegation is not hooked |
 | OpenAI Agents SDK (`govern_tools` + `governance_run_hooks`) | **Yes** — every agent's model call, with the run hooks; `governance_guardrails` alone covers the entry agent | **Partly** — the final answer (output guardrail); each response as input to the next call; `govern_stream` for streams | **Partly** — function and MCP tools fully; `ComputerTool` and `LocalShellTool` by name only | **Partly** — function and MCP results replaced or raised; shell, apply-patch, custom and computer results can only abort | **No** — web search, file search, code interpreter, image generation and hosted MCP run at OpenAI; `govern_tools` warns; leave them off the agent | **Partly** — `govern_stream()` / `run_streamed` hold each response; a bare streamed run is fail-open | **Partly** — handoff targets and agents-as-tools are governed by `govern_tools`; a nested `as_tool` run does not inherit run hooks |
-| Claude Agent SDK (`governance_hooks`) | **Partly** — the user prompt (`UserPromptSubmit`); tool results at `PostToolUse`; not the transcript the CLI keeps | **Partly** — no hook sees assistant text; `ClaudeAgentSDKAdapter` screens the drained result | **Yes** — built-in and MCP tools, at `PreToolUse` | **Partly** — replaced at `PostToolUse`; a built-in tool may reject the replacement | **Partly** — the CLI's web tools are tools like any other and reach the hooks; unverified against a live CLI | **No** — an assistant message already streamed cannot be recalled; use the adapter | **Yes** — hooks cover the main agent and every sub-agent |
-| Google ADK (`governance_plugin`) | **Yes** — the user message and every model request | **Yes** — every model response | **Yes** — policy, arguments, tool-scoped rules | **Yes** — function tools, `AgentTool`, `McpToolset` | **No** — a model-side built-in tool (search, code execution) fires no tool callback; leave it off the agent | **Partly** — `buffer_stream=True` holds SSE output (off by default); live / bidi runs are never held | **Partly** — every agent in the `App`; an `AgentTool` with `include_plugins=False` is not |
+| Claude Agent SDK (`governance_hooks`) | **Partly** — the user prompt (`UserPromptSubmit`); tool results at `PostToolUse`; not the transcript the CLI keeps | **Partly** — no hook sees assistant text; `ClaudeAgentSDKAdapter` screens the drained result | **Yes** — built-in and MCP tools, at `PreToolUse` | **Partly** — replaced at `PostToolUse`; a built-in tool may reject the replacement | **Partly** — the CLI's web tools reach `PreToolUse` like any other tool (a deny stops them: verified against a live CLI); their results are not verified | **No** — an assistant message already streamed cannot be recalled; use the adapter | **Yes** — hooks cover the main agent and every sub-agent |
+| Google ADK (`governance_plugin`) | **Yes** — the user message and every model request | **Yes** — every model response | **Yes** — policy, arguments, tool-scoped rules | **Yes** — function tools, `AgentTool`, `McpToolset` | **No** — a model-side built-in tool (search, code execution) fires no tool callback (pinned by a test); leave it off the agent | **Partly** — `buffer_stream=True` holds SSE output (off by default); live / bidi output is screened per event but never held, so text before a match completes is delivered | **Partly** — every agent in the `App`; an `AgentTool` with `include_plugins=False` is not |
 | Microsoft Agent Framework (`governance_bundle`) | **Yes** — the caller's input and every model call | **Yes** — every model response's text | **Yes** — policy, arguments, tool-scoped rules | **Yes** — function and MCP tools | **No** — provider-hosted tools bypass function middleware; `mcp_tool_options()` for MCP, otherwise leave them off | **Yes** — `buffer_streams=True` (default) holds the response | **Partly** — one bundle per agent, or per run; a workflow needs it on each agent |
 <!-- coverage-table:end -->
 
@@ -471,10 +471,17 @@ copies (a bare agent becomes the equivalent `agents.handoff(agent)` first); the
 list and `Handoff` objects you passed are not modified, so a clone or another
 agent sharing them is unaffected. A handoff the policy does not allow is not
 offered to the model at all (`is_enabled`), and one taken anyway raises
-`SecurityBlockedError`. `governance_run_hooks()` applies its own policy in
-`on_handoff` to any handoff not governed under the same controls — one
-`govern_tools` never reached, one added afterwards, one governed by another
-gate — aborting the run. A tool shared by agents governed under different
+`SecurityBlockedError`. **A tool, MCP server or handoff added to an agent after
+`govern_tools` is governed when the agent runs**: `govern_tools` sets
+`agent.hooks` (yours are kept and still called), and before the agent's first
+model call of a run, and before each later one, those hooks govern whatever is
+new exactly as `govern_tools` would have. The two things that cannot be wrapped
+in time are refused instead: a handoff added mid-run and taken on the very turn
+it appeared, and a tool of an MCP server added mid-run, are judged by the gate
+in the agent's hooks and a block aborts the run. `governance_run_hooks()`
+applies its own policy in `on_handoff` to any handoff not governed under the
+same controls — an agent `govern_tools` never reached, one whose `hooks` were
+replaced afterwards, one governed by another gate — aborting the run. A tool shared by agents governed under different
 controls is judged by each of them. Handoffs have no approval flow, so `require_approval` on a
 handoff is a block. `"refuse"` (default) is the SDK's
 `reject_content`; `"raise"` aborts with `ToolInputGuardrailTripwireTriggered` /
@@ -544,12 +551,17 @@ denied tool; it never sets `allowed_tools` (which auto-approves), and raises on
 a pattern the CLI cannot express. `ClaudeAgentSDKAdapter` drains the message
 stream before returning, so a blocked answer is never delivered.
 
-**Known gaps.** The CLI cannot run offline, so **behaviour against the real CLI
-is unverified**: the tests drive the hook callables, and the SDK's own client
-and control protocol with a stand-in for the CLI process, and validate every
-registration and answer against the SDK's typed contract. What the CLI then
-does with a `deny`, a replaced result or a failed hook rests on the SDK's
-documentation. A
+**Verified against a live CLI.** `tests/test_real_claude_cli.py` starts the real
+CLI (the one bundled with the SDK) against a local stand-in for the model — no
+network, no credentials — and asserts on what the CLI did: a `deny` stops the
+tool (an MCP tool, `Bash`, `WebFetch`, `WebSearch`), a replaced result is what
+the next model request carries (an MCP tool and the built-in `Read`), a blocked
+prompt produces no model request, an ask reaches `can_use_tool` before the tool
+runs, and a hook that outlives its `timeout` has its call refused.
+
+**Known gaps.** **Not exercised against a live CLI:** sub-agents, the *results*
+of the CLI's web tools, and built-in tools other than `Read` and `Bash`; those
+rest on the SDK's typed contract and documentation. A
 **built-in tool may reject a replaced result** whose shape does not match its
 output schema, in which case the SDK keeps the original output (and a CLI that
 ignores `updatedToolOutput` keeps it too); deny such a tool in `ToolPolicy` if
@@ -593,10 +605,20 @@ hooks for one `LlmAgent` (in addition to the plugin, not instead of it). With
 split across chunks is caught and no part of a blocked answer is released;
 `stream_holdback=N` releases all but the last `N` characters as it goes.
 
-**Known gaps.** **Live / bidi runs (`run_live`) are not buffered**, and an ask
-there fails closed: ADK offers no seam that holds live audio or text back, so
-serve an agent whose output must be screened over SSE (`run_async`) with
-`buffer_stream=True`, not live. Unbuffered SSE (`buffer_stream=False`, the
+**Live / bidi runs (`run_live`).** Tool calls, typed user messages and input /
+output transcriptions pass through the same callbacks. ADK gives no model
+callback the live model's *text*, so the plugin screens every event before the
+`Runner` yields it (`on_event_callback`), together with the tail of what the
+turn already said: a match split across events is caught on the event that
+completes it, and that event and the rest of the turn are withheld (`raise`
+aborts the run, `refuse` delivers the refusal instead). `governance_callbacks()`
+alone cannot see live text and warns once when it meets a live run.
+
+**Known gaps.** **Live output is screened as it is delivered, never held
+back**: text delivered before a match completes stays delivered, audio is
+screened only through its transcription, and an ask in a live run fails closed.
+Serve an agent whose output must be screened before any of it is seen over SSE
+(`run_async`) with `buffer_stream=True`, not live. Unbuffered SSE (`buffer_stream=False`, the
 default) delivers chunks before the aggregate is screened. With
 `stream_holdback=N` the start of a match longer than `N` characters is released
 before the match completes: set `N` to at least the longest string your rules

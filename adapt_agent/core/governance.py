@@ -28,12 +28,12 @@ import inspect
 import json
 import numbers
 import re
-import time
 from collections import Counter
-from collections.abc import AsyncIterator, Collection, Iterable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Collection, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from adapt_agent.exceptions import SecurityBlockedError
+from adapt_agent.security._deadline import Deadline, scan_deadline
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle avoidance, typing only
     from adapt_agent.adversarial import AdversarialDefense
@@ -141,9 +141,11 @@ SCAN_TIMEOUT = "scan_timeout"
 #: expensive (dense markup, thousands of role-marker lines) takes several
 #: times that, and this is what stops it. It also bounds a slow user-supplied
 #: firewall pattern, custom filter or classifier multiplied by the strings of
-#: one request. The clock is read between strings, so one string can overrun
-#: it by its own scan time -- bounded in turn by the scanners'
-#: ``max_content_length``.
+#: one request. The clock is read between strings and, inside one string,
+#: between the scanners' own steps (each view, rule, pattern and 64k chunk of
+#: normalization), so the overrun is one such step: a linear pass over one
+#: string. A call into user code -- a custom filter, a classifier -- is not
+#: interrupted.
 DEFAULT_MAX_SCAN_SECONDS = 30.0
 
 #: Threat label for a tool call whose name is not a string.
@@ -1091,8 +1093,10 @@ class GovernanceGate:
             the time one request can spend in the scanners. Defaults to
             :data:`DEFAULT_MAX_PAYLOAD_CHARS`; ``None`` disables the bound.
         max_scan_seconds: Wall-clock budget for scanning one payload. Checked
-            between strings; once spent, the rest is not scanned and the
-            payload yields the threat ``"scan_timeout"``. Defaults to
+            between strings and between the scanners' steps inside one
+            string; once spent, the rest is not scanned and the payload
+            yields the threat ``"scan_timeout"``. Calls into user code (a
+            custom filter, a classifier) are not interrupted. Defaults to
             :data:`DEFAULT_MAX_SCAN_SECONDS`; ``None`` disables the bound.
         trusted_roles: Message roles whose text the *adversarial defense* does
             not analyse when screening input -- typically
@@ -1178,20 +1182,49 @@ class GovernanceGate:
             payload, opaque_is_unread=not role_aware, trusted=trusted
         )
         pending: list[str] = []
-        for text in self._within_budget(texts, threats):
-            if self.firewall is not None and not self.firewall.check_input(text):
-                threats.append("firewall")
-            if self.defense is None or text in exempt:
-                continue
-            if len(text) < _BATCH_BELOW:
-                pending.append(text)
-                if sum(map(len, pending)) < _BATCH_CHARS:
+        with scan_deadline(self.max_scan_seconds) as deadline:
+            for text in self._within_budget(texts, threats, deadline):
+                if self.firewall is not None and not self._firewall_allows(
+                    self.firewall.check_input, text, deadline
+                ):
+                    threats.append("firewall")
+                if self.defense is None or text in exempt:
                     continue
-                text, pending = _BATCH_SEPARATOR.join(pending), []
-            self._analyze(text, threats)
-        if pending and SCAN_TIMEOUT not in threats:
-            self._analyze(_BATCH_SEPARATOR.join(pending), threats)
+                if len(text) < _BATCH_BELOW:
+                    pending.append(text)
+                    if sum(map(len, pending)) < _BATCH_CHARS:
+                        continue
+                    text, pending = _BATCH_SEPARATOR.join(pending), []
+                self._analyze(text, threats)
+            if pending and not self._cut_short(deadline, threats):
+                self._analyze(_BATCH_SEPARATOR.join(pending), threats)
+            self._cut_short(deadline, threats)
         return _distinct(threats)
+
+    @staticmethod
+    def _firewall_allows(
+        check: Callable[[str], bool], text: str, deadline: Deadline | None
+    ) -> bool:
+        """The firewall's verdict on ``text``, unless the deadline cut it short.
+
+        A check the deadline interrupted returns "blocked" without having
+        reached a verdict. That is a ``scan_timeout``, reported by
+        :meth:`_cut_short`, not a firewall finding.
+        """
+        if deadline is None:
+            return check(text)
+        before = deadline.exceeded
+        allowed = check(text)
+        return allowed or (deadline.exceeded and not before)
+
+    @staticmethod
+    def _cut_short(deadline: Deadline | None, threats: list[str]) -> bool:
+        """Whether the deadline stopped a scan; records ``scan_timeout`` if so."""
+        if deadline is None or not deadline.exceeded:
+            return False
+        if SCAN_TIMEOUT not in threats:
+            threats.append(SCAN_TIMEOUT)
+        return True
 
     def _analyze(self, text: str, threats: list[str]) -> None:
         assert self.defense is not None
@@ -1204,26 +1237,29 @@ class GovernanceGate:
         if self.firewall is None:
             return []
         texts, _, threats = self._texts_to_scan(payload)
-        for text in self._within_budget(texts, threats):
-            if not self.firewall.check_output(text):
-                threats.append("firewall")
+        with scan_deadline(self.max_scan_seconds) as deadline:
+            for text in self._within_budget(texts, threats, deadline):
+                if not self._firewall_allows(self.firewall.check_output, text, deadline):
+                    threats.append("firewall")
+            self._cut_short(deadline, threats)
         return _distinct(threats)
 
-    def _within_budget(self, texts: list[str], threats: list[str]) -> Iterator[str]:
-        """Yield ``texts`` until ``max_scan_seconds`` is spent.
+    @staticmethod
+    def _within_budget(
+        texts: list[str], threats: list[str], deadline: Deadline | None
+    ) -> Iterator[str]:
+        """Yield ``texts`` until the scan ``deadline`` has passed.
 
-        The clock is read between strings -- a scan in progress is not
-        interrupted -- and once it runs out the remaining strings are not
-        yielded and ``"scan_timeout"`` is added to ``threats``: unread text is
-        not clean text.
+        The clock is read here between strings, and by the scanners between
+        the steps of one string (:mod:`adapt_agent.security._deadline`). Once
+        it runs out the remaining strings are not yielded and
+        ``"scan_timeout"`` is added to ``threats``: unread text is not clean
+        text.
         """
-        if self.max_scan_seconds is None:
-            yield from texts
-            return
-        deadline = time.monotonic() + self.max_scan_seconds
         for text in texts:
-            if time.monotonic() > deadline:
-                threats.append(SCAN_TIMEOUT)
+            if deadline is not None and deadline.expired():
+                if SCAN_TIMEOUT not in threats:
+                    threats.append(SCAN_TIMEOUT)
                 return
             yield text
 

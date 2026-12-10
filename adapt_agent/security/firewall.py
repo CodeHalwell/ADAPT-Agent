@@ -23,7 +23,6 @@ import hashlib
 import logging
 import re
 import threading
-import unicodedata
 from collections import deque
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -31,7 +30,17 @@ from re import Pattern
 from typing import Any, NamedTuple, cast
 
 from adapt_agent.core.types import AgentMessage, SecurityEvent
-from adapt_agent.security._text import escape_for_log, normalize_for_matching
+from adapt_agent.security._deadline import (
+    ScanDeadlineExceeded,
+    check_deadline,
+    remaining_seconds,
+)
+from adapt_agent.security._text import (
+    escape_for_log,
+    expansion_limit,
+    nfkc_length_exceeds,
+    normalize_for_matching,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +55,9 @@ _LENGTH_SCRUB_WINDOW = 1_000
 #: Seconds one pattern may spend on one search, when the ``regex`` module is
 #: available to enforce it.
 PATTERN_TIMEOUT = 1.0
+#: The shortest time limit handed to the engine when a scan deadline has all
+#: but run out.
+_MIN_PATTERN_TIMEOUT = 0.001
 
 
 def _load_regex_engine() -> Any:
@@ -72,6 +84,20 @@ class _PatternTimeout(Exception):
     """A pattern ran out of time on one input."""
 
 
+def _time_limit() -> float:
+    """Seconds one pattern may run now: :data:`PATTERN_TIMEOUT`, or less.
+
+    Under a scan deadline (a governance gate's ``max_scan_seconds``) a search
+    gets what is left of it when that is the smaller figure, so a slow pattern
+    cannot carry a scan past its budget by its own time limit. Never zero:
+    the engine reads a zero timeout as "none".
+    """
+    left = remaining_seconds()
+    if left is None:
+        return PATTERN_TIMEOUT
+    return max(min(PATTERN_TIMEOUT, left), _MIN_PATTERN_TIMEOUT)
+
+
 class _CompiledPattern(NamedTuple):
     """A pattern as :mod:`re` compiled it, and as the time-limited engine did."""
 
@@ -81,7 +107,7 @@ class _CompiledPattern(NamedTuple):
     def search(self, text: str) -> bool:
         if self.limited is not None:
             try:
-                return self.limited.search(text, timeout=PATTERN_TIMEOUT) is not None
+                return self.limited.search(text, timeout=_time_limit()) is not None
             except TimeoutError as exc:
                 raise _PatternTimeout from exc
         return self.compiled.search(text) is not None
@@ -89,7 +115,7 @@ class _CompiledPattern(NamedTuple):
     def fullmatch(self, text: str) -> bool:
         if self.limited is not None:
             try:
-                return self.limited.fullmatch(text, timeout=PATTERN_TIMEOUT) is not None
+                return self.limited.fullmatch(text, timeout=_time_limit()) is not None
             except TimeoutError as exc:
                 raise _PatternTimeout from exc
         return self.compiled.fullmatch(text) is not None
@@ -97,7 +123,7 @@ class _CompiledPattern(NamedTuple):
     def sub(self, replacement: str, text: str) -> str:
         if self.limited is not None:
             try:
-                return cast(str, self.limited.sub(replacement, text, timeout=PATTERN_TIMEOUT))
+                return cast(str, self.limited.sub(replacement, text, timeout=_time_limit()))
             except TimeoutError as exc:
                 raise _PatternTimeout from exc
         return self.compiled.sub(replacement, text)
@@ -525,7 +551,12 @@ class Firewall:
         visible = content if scrub_window is None else content[:scrub_window]
         scrubbed = self.sanitize(visible)
         if self.normalize and self._blocked:
-            folded = normalize_for_matching(scrubbed)
+            try:
+                folded = normalize_for_matching(scrubbed)
+            except ScanDeadlineExceeded:
+                # The verdict is already reached; only the snippet is not, and
+                # one that cannot be redacted in time is not stored.
+                return f"…(sha256:{digest})"
             if folded != scrubbed and self.sanitize(folded) != folded:
                 scrubbed = self.sanitize(folded)
         safe_snippet = self._truncate_escaped(scrubbed, _SNIPPET_CHARS)
@@ -541,10 +572,22 @@ class Firewall:
         Returns:
             ``(allowed, reason, detail)``. ``reason`` is one of ``"length"``,
             ``"blocked_pattern"``, ``"pattern_timeout"``, ``"custom_filter"``,
-            ``"custom_filter_error"`` (all blocked), ``"allowed_pattern"`` or
-            ``"no_match"`` (allowed). ``detail`` is the matching pattern's
-            source where there is one.
+            ``"custom_filter_error"``, ``"scan_timeout"`` (all blocked),
+            ``"allowed_pattern"`` or ``"no_match"`` (allowed). ``detail`` is
+            the matching pattern's source where there is one.
+
+            ``"scan_timeout"`` only happens under a scan deadline (a
+            governance gate's ``max_scan_seconds``): it ran out between two
+            of the steps below, so no verdict was reached and the content is
+            blocked.
         """
+        try:
+            return self._decide_in_time(content)
+        except ScanDeadlineExceeded:
+            return False, "scan_timeout", None
+
+    def _decide_in_time(self, content: str) -> tuple[bool, str, str | None]:
+        """:meth:`_decide`, reading the scan deadline between its steps."""
         # SECURITY: DoS protection by limiting content length. Always first, in
         # both modes: it is what bounds the cost of every regex below, the
         # allowed patterns included. Checking it after the whitelist ran those
@@ -566,11 +609,12 @@ class Firewall:
         if self.normalize:
             # Compatibility forms expand under normalization (one U+FDFA is
             # eighteen characters), so a string under the cap as written can
-            # be many times the work. The cap is on what the patterns read.
-            if (
-                self.max_content_length is not None
-                and not content.isascii()
-                and len(unicodedata.normalize("NFKC", content)) > self.max_content_length
+            # be many times the work. The cap is on what the patterns read --
+            # and with no cap, text that is mostly expansion is refused all
+            # the same (four megabytes of U+FDFA is seventy-two to match).
+            # Counted a probe at a time: refusing costs one probe.
+            if not content.isascii() and nfkc_length_exceeds(
+                content, expansion_limit(content, self.max_content_length)
             ):
                 return False, "length", None
             normalized = normalize_for_matching(content)
@@ -578,8 +622,10 @@ class Firewall:
                 forms.append(normalized)
         for pattern in self._blocked:
             try:
-                if any(pattern.search(form) for form in forms):
-                    return False, "blocked_pattern", pattern.compiled.pattern
+                for form in forms:
+                    check_deadline()
+                    if pattern.search(form):
+                        return False, "blocked_pattern", pattern.compiled.pattern
             except _PatternTimeout:
                 # SECURITY: a pattern that cannot reach a verdict blocks.
                 logger.warning("Blocked pattern timed out: %r", pattern.compiled.pattern)
@@ -587,9 +633,12 @@ class Firewall:
 
         # Check custom filters.
         for filter_func in self._custom_filters:
+            check_deadline()
             try:
                 if filter_func(content):
                     return False, "custom_filter", None
+            except ScanDeadlineExceeded:
+                raise  # a filter that scans under the same deadline
             except Exception as e:  # noqa: BLE001 - fail closed on any filter error
                 # Log error and block on filter failure (fail-closed).
                 logger.error("Error in custom filter: %s", e)
@@ -612,6 +661,7 @@ class Firewall:
         the closed direction for an allowlist.
         """
         for pattern in self._allowed:
+            check_deadline()
             try:
                 if pattern.fullmatch(content):
                     return pattern.compiled.pattern
@@ -710,6 +760,19 @@ class Firewall:
                     # No scrubbing: running the pattern that just timed out
                     # over the same content again is the one thing not to do.
                     "content_snippet": self._redact_snippet(content, 0),
+                },
+            )
+        elif reason == "scan_timeout":
+            self._record_security_event(
+                event_type=event_type,
+                severity="high",
+                description="Content blocked: the scan budget ran out before a verdict",
+                metadata={
+                    # No scrubbing, as for a pattern that timed out: the
+                    # budget is spent, and scrubbing runs every pattern again.
+                    "content_snippet": self._redact_snippet(
+                        content, 0, opaque=bool(self._custom_filters)
+                    ),
                 },
             )
         elif reason == "custom_filter":

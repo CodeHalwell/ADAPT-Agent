@@ -652,7 +652,9 @@ def test_a_late_handoff_is_governed_as_a_copy_and_its_agent_is_reached():
         name="specialist",
         instructions="s",
         tools=[tools.shell],
-        model=_model(function_call("shell", {"cmd": "rm -rf /"}, call_id="s1"), assistant_message("ok")),
+        model=_model(
+            function_call("shell", {"cmd": "rm -rf /"}, call_id="s1"), assistant_message("ok")
+        ),
     )
     shared = handoff(specialist)
     before = (shared.is_enabled, shared.on_invoke_handoff)
@@ -778,7 +780,9 @@ def test_an_allowed_handoff_added_while_the_run_is_under_way_goes_through():
 
 def test_an_mcp_server_added_after_govern_tools_is_governed():
     server = _FakeMCPServer()
-    model = _model(function_call("drop_table", {"q": "users"}, call_id="m1"), assistant_message("ok"))
+    model = _model(
+        function_call("drop_table", {"q": "users"}, call_id="m1"), assistant_message("ok")
+    )
     agent = Agent(name="ops", instructions="x", model=model)
     oa.govern_tools(agent, tool_policy=ToolPolicy(deny=["drop_table"]))
     agent.mcp_servers.append(server)

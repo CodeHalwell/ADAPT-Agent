@@ -102,18 +102,20 @@ Output shapes (read from ``claude_agent_sdk.types``)
   sent to the model", for every tool kind) to the original response with each
   flagged string replaced by a refusal placeholder. The shape is preserved because
   the SDK's docs say a built-in tool's replacement that does not match its output
-  schema "is rejected and the original output is kept". That is the one residual
-  gap: this cannot be verified without a real CLI, and a built-in tool whose schema
-  constrains a flagged field would keep its original output. Deny the tool at
-  ``PreToolUse`` (``ToolPolicy``) where that is not acceptable.
+  schema "is rejected and the original output is kept". Against a live CLI
+  (``tests/test_real_claude_cli.py``) the replacement is what the model reads for
+  an MCP tool and for the built-in ``Read``. The residual gap: a built-in tool
+  whose schema constrains a flagged field would keep its original output. Deny
+  the tool at ``PreToolUse`` (``ToolPolicy``) where that is not acceptable.
 
 Failure behaviour
 -----------------
 The SDK counts a hook that raises, times out or returns garbage as *no decision*
 unless the matcher says ``on_failure="block"``. Governance matchers set it, set an
 explicit ``timeout``, and the callbacks additionally catch their own exceptions
-and return the block decision -- the CLI side is not verifiable from Python, so
-both are in place. (A CLI that cannot honour ``on_failure`` makes the SDK raise
+and return the block decision, so both are in place. (The CLI side is exercised
+by ``tests/test_real_claude_cli.py``: a hook that outlives its timeout has its
+tool call refused.) (A CLI that cannot honour ``on_failure`` makes the SDK raise
 ``CLIConnectionError`` at connect, which is loud, not silent.)
 
 Block modes
@@ -216,7 +218,16 @@ async def _session_state(state: StateSource) -> dict[str, Any]:
     """Read the caller's session state: the keys a deployment's policy rules gate on."""
     if state is None:
         return {}
-    value = state() if callable(state) else state
+    if not callable(state):
+        value: Any = state
+    elif inspect.iscoroutinefunction(state):
+        value = state()
+    else:
+        # In a worker, like the scan that follows: the SDK reads the CLI's
+        # messages on this event loop, so a slow lookup run here would stall the
+        # whole client -- every other hook, and the delivery of the CLI's answer
+        # once the hook's own timeout has refused the call.
+        value = await asyncio.to_thread(state)
     if inspect.isawaitable(value):
         value = await value
     if not isinstance(value, Mapping):
@@ -360,7 +371,9 @@ def governance_hooks(
             prompt unscreened. ``None`` matches everything.
         state: Session state a policy rule may read (``state['trust_score']``): a
             mapping, or a zero-argument callable (sync or async) returning one,
-            called on every hook invocation.
+            called on every hook invocation. A sync callable runs in a worker
+            thread (it must be thread-safe); an ``async def`` one is awaited on
+            the SDK's event loop.
         observer: An :class:`~adapt_agent.observability.AgentObserver`; one span
             per governed event, named ``claude_agent.<event>.<tool>.<verdict>``.
         on_tool_violation: Only ``"refuse"`` exists; ``"raise"`` is refused with

@@ -1103,12 +1103,15 @@ class Optimizer:
             *Budgets* below.
         max_seconds: Stop the search once this many wall-clock seconds have
             passed.
-        max_tokens: Stop the search once the evaluations have reported this
-            many tokens (agent input + output, plus a provider-backed judge's).
-            Counts only what the agent's results and the judge report.
-        max_cost: Stop the search once the evaluations have reported this much
-            cost (the ``cost_usd`` some frameworks' results carry). No price
-            table is applied: a run that reports no cost never reaches it.
+        max_tokens: Stop the search once the run has reported this many
+            tokens: the agent's input + output, a provider-backed scoring
+            judge's, and what proposers spend on their judge (critiques and
+            prompt rewrites). Counts only what the agent's results and the
+            judges' providers report.
+        max_cost: Stop the search once the run has reported this much cost
+            (the ``cost_usd`` some frameworks' results carry, the scoring
+            judge's and the proposers'). No price table is applied to the
+            agent: a run that reports no cost never reaches it.
         on_trial: ``callable(trial)`` invoked after every recorded
             :class:`Trial` (errored ones included). For progress bars and
             external logging. An ``Exception`` raised here is logged and the
@@ -1142,7 +1145,12 @@ class Optimizer:
             ``{measure: (op, limit)}`` with ``op`` ``"<="`` or ``">="``.
             ``measure`` is ``"latency"`` (mean seconds per row),
             ``"latency_p95"``, ``"cost"``, ``"tokens"``, a metric's name, or a
-            key of the report's ``usage``. ``limit`` is **relative to the
+            key of the report's ``usage``. ``"cost"`` and ``"tokens"`` are the
+            **agent's own** spend -- what the configuration costs where it is
+            deployed, with no judge beside it. ``"total_cost"`` and
+            ``"total_tokens"`` add what the scoring judge spent grading it
+            (``"judge_cost"`` / ``"judge_tokens"`` are that part alone), for
+            bounding what a candidate costs to *evaluate*. ``limit`` is **relative to the
             baseline**: ``{"latency_p95": ("<=", 1.2)}`` allows at most 20%
             slower than the untuned agent. A third element ``"absolute"``
             makes it a plain bound: ``{"safety": (">=", 0.95, "absolute")}``.
@@ -1152,16 +1160,18 @@ class Optimizer:
             of the agent being optimized. With it, the candidates of a sweep
             are measured ``candidate_workers`` at a time, each on its own
             copy; without it they are measured one after another on the live
-            agent. Used by grid search, successive halving and coordinate
-            ascent, on a deterministic target with evaluation caching on.
-            Results are identical to a serial run.
+            agent. Used by grid search, random search, coordinate ascent and
+            the evolutionary strategy (one generation at a time), on a
+            deterministic target with evaluation caching on. Results are
+            identical to a serial run.
         candidate_workers: How many copies ``agent_factory`` is asked for
             (default 4).
 
     **Budgets.** ``max_evals`` counts trials, not spend. The four run budgets
-    above count what is actually spent and are checked **before every row**:
-    a pass that would cross a limit is abandoned and discarded, never scored
-    on the rows it happened to reach. When one runs out the search stops, the
+    above count what is actually spent and are checked **before every row**
+    and before every call a proposer makes to its judge: a pass that would
+    cross a limit is abandoned and discarded, never scored on the rows it
+    happened to reach, and a rewrite that would is not requested. When one runs out the search stops, the
     final check still runs on the best configuration found (it is what makes
     the result trustworthy; enough calls for it are held back from the search,
     and it is the one thing allowed to finish past ``max_seconds``,
@@ -1356,6 +1366,14 @@ class Optimizer:
         self.on_trial = on_trial
         self.checkpoint_path = Path(checkpoint_path) if checkpoint_path is not None else None
         self.checkpoint_tag = checkpoint_tag
+        #: The partial result of the last run on this instance that was
+        #: interrupted (the one attached to the exception as
+        #: ``exc.partial_result``); ``None`` once a run finishes. The place to
+        #: read it after a cancelled ``aoptimize()``: asyncio may hand the
+        #: awaiter a different exception than the one that carries it (a
+        #: ``TimeoutError`` from ``asyncio.wait_for``; a fresh
+        #: ``CancelledError`` from a cancelled task on Python 3.10).
+        self.partial_result: OptimizationResult | None = None
         # One optimisation at a time per instance: the run's budget, cache and
         # trial log live on it.
         self._run_lock = threading.Lock()
@@ -1444,6 +1462,7 @@ class Optimizer:
                 "optimisations at once; create one optimizer per thread."
             )
         self._baseline_stats = None
+        self.partial_result = None
         try:
             return self._stamp_baseline(
                 self._run_optimize(
@@ -1456,7 +1475,9 @@ class Optimizer:
                 )
             )
         except BaseException as exc:
-            self._stamp_baseline(getattr(exc, "partial_result", None))
+            partial = self._stamp_baseline(getattr(exc, "partial_result", None))
+            if isinstance(partial, OptimizationResult):
+                self.partial_result = partial
             raise
         finally:
             lock.release()
@@ -1493,9 +1514,14 @@ class Optimizer:
         interrupted, so the rows in flight finish first -- and the agent is
         put back to the configuration it arrived with before
         ``asyncio.CancelledError`` is raised here. The exception carries
-        ``partial_result`` exactly as an interrupted :meth:`optimize` does. If
-        the run happened to finish before it noticed, the configuration it
-        applied is undone as well and its result is the ``partial_result``
+        ``partial_result`` exactly as an interrupted :meth:`optimize` does,
+        and the same object is left on :attr:`partial_result` of this
+        optimizer -- read it there, because the exception that reaches *your*
+        code is often not this one: ``asyncio.wait_for`` raises
+        ``TimeoutError`` in its place, and on Python 3.10 a cancelled task
+        hands its awaiter a new ``CancelledError``. If the run happened to
+        finish before it noticed, the configuration it applied is undone as
+        well and its result is the partial result
         (``interrupted="CancelledError"``, the configuration in
         ``rejected_config``): a cancelled call never leaves the agent tuned.
 
@@ -1536,6 +1562,8 @@ class Optimizer:
         if result is not None:
             # The run finished before it reached a row boundary to stop at.
             partial = self._undo_after_cancel(target, result)
+        if isinstance(partial, OptimizationResult):
+            self.partial_result = partial
         try:
             cancelled.partial_result = partial  # type: ignore[attr-defined]
         except Exception:
@@ -1568,7 +1596,9 @@ class Optimizer:
         return dataclasses.replace(
             result,
             best_config={},
+            best_score=result.baseline_score,
             rejected_config=dict(result.best_config) or dict(result.rejected_config),
+            rejected_reason=result.rejected_reason or "cancelled after the run finished",
             recommendations=[*result.recommendations, note],
             interrupted="CancelledError",
             restore_failed=restore_failed,
@@ -2072,6 +2102,10 @@ class Optimizer:
         room = self.max_evals - len(state.history)
         jobs: list[tuple[dict[str, Any], dict[str, Any]]] = []
         seen: set[str] = set()
+        # The live agent is left exactly as it was found. Proposers read the
+        # agent's current values, so a prefetch that moved them would send a
+        # search down a different path than the serial one it must reproduce.
+        entry = target.snapshot()
         try:
             for config in configs:
                 if len(jobs) >= room:
@@ -2088,13 +2122,11 @@ class Optimizer:
                 seen.add(key)
                 jobs.append((config, target.snapshot()))
         finally:
-            target.restore(self._current_baseline)
-            if state.best_config:
-                target.apply(state.best_config)
+            target.restore(entry)
         if len(jobs) < 2:
             return
         workers = self._worker_agents(target)
-        before = target.snapshot()
+        before = entry
         idle: queue.SimpleQueue[OptimizableAgent] = queue.SimpleQueue()
         for worker in workers:
             idle.put(worker)
@@ -2137,9 +2169,7 @@ class Optimizer:
                     target.apply(config)
                 self._store_report(target, dataset, report)
         finally:
-            target.restore(self._current_baseline)
-            if state.best_config:
-                target.apply(state.best_config)
+            target.restore(entry)
 
     # -- constraints -----------------------------------------------------------------
 
@@ -3106,8 +3136,9 @@ class Optimizer:
                 comparison, incumbent, challenger, exclude, n_comparisons
             )
         mde = comparison.min_detectable_effect if comparison is not None else None
+        floor = ""
         if adjusted and mde is not None and mde_adjusted != mde:
-            correction += (
+            floor = (
                 (
                     f" Beside {n_comparisons} candidates the smallest gain these rows could "
                     f"have confirmed is {mde_adjusted:.2f}"
@@ -3123,7 +3154,7 @@ class Optimizer:
             note = (
                 f"Significance: the best configuration found is not a significant gain over "
                 f"the untuned agent ({comparison.describe()}), so it was NOT applied."
-                f"{correction} Add rows, pass a val_dataset, or raise repeats for a noisy "
+                f"{correction}{floor} Add rows, pass a val_dataset, or raise repeats for a noisy "
                 "target."
             )
             logger.warning("[%s] %s", self.strategy_name, note)
@@ -3143,7 +3174,7 @@ class Optimizer:
             )
         target.restore(baseline_snapshot)
         target.apply(state.best_config)
-        notes = self._verdict_notes(comparison, "training", correction)
+        notes = self._verdict_notes(comparison, "training", correction, floor)
         if comparison is None:
             notes.append(
                 "Significance could not be assessed: the harness stored fewer per-row "
@@ -3173,7 +3204,11 @@ class Optimizer:
         return max(1, len(seen))
 
     def _verdict_notes(
-        self, comparison: PairedComparison | None, basis: str, correction: str = ""
+        self,
+        comparison: PairedComparison | None,
+        basis: str,
+        correction: str = "",
+        floor: str = "",
     ) -> list[str]:
         """What an applied-but-unproven or selection-biased verdict needs to say."""
         if comparison is None:
@@ -3197,7 +3232,7 @@ class Optimizer:
                 f"which flatters the winner.{correction} That correction rules out a lucky "
                 "pick among the candidates; it cannot rule out a candidate fitted to these "
                 f"very rows (verified=False). Pass a val_dataset{split_hint} for an unbiased "
-                "check."
+                f"check.{floor}"
             )
         return notes
 

@@ -108,13 +108,19 @@ _HOMOGLYPHS = str.maketrans(
         # Cyrillic palochka
         "\u04cf": "l",
         "\u04c0": "I",
-        # Cherokee capitals (their small forms, U+AB70.., are added below)
+        # Cherokee capitals (their small forms, U+AB70.., are added below).
+        # Every letter of the syllabary that passes for a Latin one: the
+        # capital-shaped ones, and five drawn like a Latin *small* letter
+        # (i, y, h, b, d). Nothing in the script passes for N, O or U, and
+        # the two digit look-alikes (U+13CE "4", U+13EE "6") are not letters
+        # to fold.
         "\u13aa": "A",
         "\u13f4": "B",
         "\u13df": "C",
         "\u13a0": "D",
         "\u13ac": "E",
         "\u13c0": "G",
+        "\u13f3": "G",
         "\u13bb": "H",
         "\u13c6": "I",
         "\u13ab": "J",
@@ -123,11 +129,20 @@ _HOMOGLYPHS = str.maketrans(
         "\u13b7": "M",
         "\u13e2": "P",
         "\u13a1": "R",
+        "\u13d2": "R",
         "\u13da": "S",
+        "\u13d5": "S",
         "\u13a2": "T",
         "\u13d9": "V",
+        "\u13e4": "V",
         "\u13b3": "W",
+        "\u13d4": "W",
         "\u13c3": "Z",
+        "\u13cf": "b",
+        "\u13e7": "d",
+        "\u13c2": "h",
+        "\u13a5": "i",
+        "\u13a9": "y",
         # Cyrillic lower case
         "\u0430": "a",
         "\u0441": "c",
@@ -374,12 +389,18 @@ def nfkc_length_exceeds(text: str, limit: int) -> bool:
     where a composition across a probe boundary could decide it -- is settled
     by normalizing the whole, and such a text is by then known not to expand
     much.
+
+    Raises:
+        ScanDeadlineExceeded: only inside a
+            :func:`~adapt_agent.security._deadline.scan_deadline` block whose
+            budget ran out.
     """
     if text.isascii():
         return len(text) > limit
     total = 0
     slack = 0
     for start in range(0, len(text), _NFKC_PROBE):
+        check_deadline()
         total += len(unicodedata.normalize("NFKC", text[start : start + _NFKC_PROBE]))
         if total - slack > limit:
             return True

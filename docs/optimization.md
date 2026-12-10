@@ -234,7 +234,8 @@ judge = LLMJudge(lambda prompt, system=None: my_model_call(prompt, system=system
 
 All optimizers share `optimize(agent, dataset, val_dataset=None)` and apply the
 best configuration to the live agent before returning — subject to the final
-verdict described next.
+verdict described next. `await optimizer.aoptimize(...)` is the same call for
+code that lives in an event loop (see *From async code*).
 
 ### What "improved" means
 
@@ -319,13 +320,14 @@ header):
 | `significance_basis` | `"held_out"`, `"held_out_auto"` (automatic split) or `"training"`. |
 | `verified` | `True` only for a significant gain on **held-out** rows. A training-basis gain is adjusted for a lucky pick, but not for a candidate fitted to those very rows. |
 | `headline_improvement` | The gain to quote: the held-out `delta` when there was a held-out check, else `improvement`; `0.0` when the run applied nothing. `improvement`, `baseline_score` and `best_score` are always measured on the training rows and are biased upwards by the selection (`train_improvement` etc. are aliases that say so). |
-| `min_detectable_effect` | The smallest mean gain the final check could have confirmed on its rows. A check with `0.5` here was never going to confirm a ten-point gain. It is a floor for a single candidate: on the training basis the selection adjustment asks for more, the more candidates were tried. |
+| `min_detectable_effect` | The smallest mean gain the final check could have confirmed on its rows. A check with `0.5` here was never going to confirm a ten-point gain. It is a floor for a single candidate, chosen in advance. |
+| `min_detectable_effect_adjusted` | The same floor for what the check actually tested: the best of `n_comparisons` candidates, on the rows that picked it. Equal to `min_detectable_effect` on a held-out basis or with one candidate; larger on the training basis, the more candidates were compared. `None` when no gain could have been confirmed beside that many. See *What the check could have confirmed*. |
 | `inconclusive` | The final check saw a positive gain it could not confirm. Different from *no* gain: see the validation gate. |
 | `n_comparisons`, `alpha_corrected` | Candidates the winner was chosen from, and the level the verdict used. Where the level had to be divided (trials with no per-row results) the division is folded into `p_value`, so `p_value <= alpha` is always the test. |
 | `nondeterministic` | Rows changed between two runs of the same configuration. |
 | `untuned_parameters` | Knobs no trial ever varied (see below). |
 | `rejected_reason` | Why `rejected_config` was discarded. |
-| `agent_calls`, `usage` | What the run spent: calls to the agent (retries included) and summed token/cost usage where the agent or judge reported it. |
+| `agent_calls`, `usage` | What the run spent: calls to the agent (retries included) and summed token/cost usage where it was reported — the agent's, the scoring judge's (`judge_*`) and the proposers' (`proposer_*`, with `proposer_calls`). |
 | `budget_exhausted` | Which run budget stopped the search, if one did (see *Budgets*). |
 
 Each `Trial` in `result.history` also records its own `delta`, `p_value`,
@@ -356,6 +358,14 @@ The same grid (20, 30 and 60 rows by 5, 20 and 50 candidates, 600 runs each)
 was repeated with candidates that are near-copies of the baseline (three
 quarters of their answers shared) and with half the candidates genuinely
 worse. The highest rate in any of the 27 cells was 24 / 600 (4.0%).
+
+The other strategies hold the same level. On a second, independent set of
+synthetic agents (30 rows, 20 no-effect candidates, 600 runs each, training
+basis) the run reported an improvement 22 times with coordinate ascent
+(3.7%), 18 with `RandomSearchOptimizer` (3.0%) and 22 with
+`EvolutionaryOptimizer` (3.7%). Those three counts are identical before and
+after random search began drawing its candidates up front and both strategies
+gained parallel evaluation: neither change moves a trial or a verdict.
 
 *One candidate is really better* (0.60 → 0.80, fixes half the failures and
 breaks nothing); the figure is how often it was applied:
@@ -390,6 +400,50 @@ test would.
 Twenty rows are not enough to confirm a twenty-point gain reliably, with any
 method; the result's `min_detectable_effect` tells you what your set could
 confirm before you spend the run.
+
+#### What the check could have confirmed
+
+`min_detectable_effect` is the floor for one candidate chosen in advance: five
+rows improve and none regress (`0.5 ** 5 <= 0.05`), so `5 / n_rows`. A winner
+picked as the best of many is tested against the largest gain *any* of them
+could show by chance, and that needs more. `min_detectable_effect_adjusted`
+is the floor for that test: the smallest clean gain — `k` rows fixed, none
+broken — whose adjusted p-value could have reached `alpha` beside the
+candidates this run actually compared
+(`significance.selection_adjusted_min_detectable_effect`). It is computed
+from the candidates' own per-row results, so near-copies of one another cost
+less than independent ones, exactly as in the test.
+
+Measured on 200 synthetic families per row (candidates with no effect, each
+right on a random 60% of rows, as in the tables above). The last three
+columns are how often a clean gain of that size, placed on random failing
+rows, passed the adjusted test:
+
+| Golden rows | Candidates | `min_detectable_effect` | `…_adjusted` (median; range) | One row below it | Equal to it | Three rows above it |
+| --- | --- | --- | --- | --- | --- | --- |
+| 30 | 5 | 0.167 (5 rows) | 0.167 (5; 5–7 rows) | 0 / 200 | 70 / 200 (35%) | 188 / 188 |
+| 30 | 20 | 0.167 | 0.233 (7; 5–8) | 0 / 199 | 127 / 197 (64%) | 161 / 161 |
+| 30 | 50 | 0.167 | 0.300 (9; 7–9) | 0 / 199 | 172 / 189 (91%) | 120 / 120 |
+| 60 | 5 | 0.083 (5 rows) | 0.083 (5; 5–6) | 0 / 200 | 68 / 200 (34%) | 200 / 200 |
+| 60 | 20 | 0.083 | 0.117 (7; 5–8) | 0 / 200 | 110 / 200 (55%) | 200 / 200 |
+| 60 | 50 | 0.083 | 0.150 (9; 8–9) | 0 / 200 | 177 / 200 (89%) | 200 / 200 |
+| 120 | 5 | 0.042 (5 rows) | 0.042 (5; 5–6) | 0 / 200 | 72 / 200 (36%) | 200 / 200 |
+| 120 | 20 | 0.042 | 0.058 (7; 7–8) | 0 / 200 | 116 / 200 (58%) | 200 / 200 |
+| 120 | 50 | 0.042 | 0.075 (9; 7–10) | 0 / 200 | 187 / 200 (94%) | 200 / 200 |
+
+(Denominators below 200 are families whose baseline had too few failing rows
+left to place a gain of that size.) The adjustment is a matter of *rows*, not
+of percentage points: five no-effect candidates cost nothing, twenty cost
+about two more improved rows, fifty about four — whatever the size of the
+set. That is why the same fifty candidates that push the floor to 30 points
+on 30 rows leave it at 7.5 on 120.
+
+Both figures are floors, not power: a gain below the adjusted floor could not
+have been confirmed whichever rows it fell on; a gain equal to it is confirmed
+some of the time, and one a few rows above it nearly always. When a run ends
+with `significant=False` and a `delta` below `min_detectable_effect_adjusted`,
+the run was never going to confirm that gain — try fewer candidates, more
+rows, a `val_dataset`, or `verify="cv"`.
 
 #### Cross-validation for small sets
 
@@ -502,7 +556,29 @@ optimizer = CoordinateAscentOptimizer(
 ```
 
 A measure is `latency` (mean seconds per row), `latency_p95`, `cost`,
-`tokens`, the name of any metric on the harness, or a key of `report.usage`.
+`tokens`, `total_cost`, `total_tokens`, `judge_cost`, `judge_tokens`, the name
+of any metric on the harness, or a key of `report.usage`.
+
+| Measure | Counts |
+| --- | --- |
+| `cost`, `tokens` | The **agent's own** spend per pass: what the configuration costs where it is deployed. |
+| `judge_cost`, `judge_tokens` | What the scoring judge spent grading that pass. |
+| `total_cost`, `total_tokens` | Both together: what the candidate costs to *evaluate*. |
+
+`cost` and `tokens` stay the agent's alone by default, deliberately. A
+guardrail is about the agent you ship, and no judge runs beside it in
+production; folding the judge in would let a cheap judge hide an agent that
+got dearer, and a dear judge drown the agent's share (a relative limit of
+`1.2` on a bill that is 90% judge allows the agent to triple). The judge's
+spend is not constant across candidates, though — a prompt that makes the
+agent write longer answers gives the judge more to read — so when the
+evaluation bill is what you are bounding, name it: `total_cost`. Each measure
+counts only what was reported; `total_*` is the sum of the parts that were.
+(`total_tokens` is also a usage key some agents report. That figure is used as
+the agent's part, so without a judge the constraint reads what it always did.)
+What proposers spend rewriting prompts is a cost of the run, not of a
+candidate: it is in the run budgets (`max_tokens`, `max_cost`), not here.
+
 The limit multiplies the baseline's value unless the third element is
 `"absolute"`. A candidate that scores a significant gain but breaks a
 constraint is recorded with `Trial.constraint_violations` and is not accepted;
@@ -570,9 +646,12 @@ put such rows in the dataset, and read `best_config` before shipping it.
   tried in turn on top of the best so far, the budget shared fairly between
   knobs) rather than a truncated product that only ever moves the first knob.
 * **`RandomSearchOptimizer`** -- sampled search over candidate sets and bounds.
+  Every draw is made from the seed before anything is measured (no draw
+  depends on a score), so the trials are the same however they are measured.
 * **`EvolutionaryOptimizer`** -- population-based mutation + selection.
   Survivors carry their scores forward, and no configuration is evaluated
-  twice in one run, so every budgeted evaluation is a new candidate.
+  twice in one run, so every budgeted evaluation is a new candidate. Each
+  generation's population is fixed before it is measured.
 * **`PipelineOptimizer`** -- run several stages in sequence, threading the best
   configuration forward. The pipeline owns the automatic split, the
   non-determinism check and the one final verdict; budget a stage leaves unused
@@ -653,7 +732,11 @@ except KeyboardInterrupt as exc:
 ```
 
 In a `PipelineOptimizer` the partial result covers every stage, including the
-trials and best-so-far of the one that was interrupted. If the agent could not
+trials and best-so-far of the one that was interrupted. A `verify="cv"` run
+likewise keeps every fold's trials, those of the fold (or the final search)
+that was running included, with that search's best-so-far in
+`rejected_config`. A cancelled `aoptimize()` behaves the same way; read its
+partial result from `optimizer.partial_result` (see *From async code*). If the agent could not
 be put back — a setter raised during the restore — the partial result says so
 (`restore_failed=True`) instead of claiming it was; check the agent against
 `baseline_config` before using it. `agent_calls` counts the calls that were in
@@ -691,11 +774,13 @@ pipeline:
 | `max_tokens` | this many tokens were reported (agent and judge) |
 | `max_cost` | this much `cost_usd` was reported |
 
-They are checked before every row. A pass that would cross a limit is
-abandoned and thrown away — a configuration is never scored on the rows it
-happened to reach — so the search stops within one row of the limit (within
-`concurrency` rows when the harness runs rows in parallel, since rows already
-in flight finish).
+They are checked before every row, and before every call a proposer makes to
+its judge. A pass that would cross a limit is abandoned and thrown away — a
+configuration is never scored on the rows it happened to reach — so the
+search stops within one row of the limit (within `concurrency` rows when the
+harness runs rows in parallel, since rows already in flight finish). A
+critique or rewrite that would be requested after a limit is reached is not
+requested: the search ends there and goes to the final check.
 
 When one is reached the search stops, the final verdict still runs on the
 best configuration found, and `result.budget_exhausted` names the limit. The
@@ -709,18 +794,33 @@ check itself is not interrupted, so a run can finish slightly past
 the average one. `max_agent_calls` is not exceeded by a serial run; with
 row or candidate concurrency the calls already in flight still land.
 
-What the budgets do **not** count: calls a proposer makes to its own judge
-(critiquing failures, rewriting a prompt). Those are one or two model calls
-per parameter per round, not per row; their tokens are not in `usage` either.
-Bound them with `max_evals` and `rounds`. Retries count as calls, so a row
-that retries three times spends three.
+`max_tokens` and `max_cost` count three spenders, each under its own keys in
+`result.usage`:
 
-`max_tokens` and `max_cost` count the judge's spend as well as the agent's
-(`judge_cost_usd`, `judge_input_tokens` and `judge_output_tokens` in `usage`). A `constraints` entry on
-`cost` or `tokens`, by contrast, looks at the agent's alone: the judge costs
-the same whichever candidate it is grading. Both can only count what the
-agent's result or the judge's provider reports; an agent that reports no usage is not limited by
-them. A budget that runs out before the baseline is measured raises
+| Spender | Keys in `usage` |
+| --- | --- |
+| The agent | `input_tokens`, `output_tokens` (or `total_tokens`), `cost_usd` |
+| The scoring judge | `judge_input_tokens`, `judge_output_tokens`, `judge_cost_usd` |
+| Proposers' judge calls (critiques, prompt rewrites, tool suggestions) | `proposer_input_tokens`, `proposer_output_tokens`, `proposer_cost_usd`, and `proposer_calls` |
+
+The proposer's calls are a handful per parameter per round rather than one
+per row, but each carries the failing rows and the whole prompt, so on a
+small golden set they can be most of the bill. A custom proposer gets the
+same accounting by reaching its judge through the context:
+`ctx.metered(ctx.judge).improve_prompt(...)`. The built-in ones do.
+
+All of this can only count what is reported: by the agent's result, or by the
+judge's provider (the built-in providers report tokens and a price-table
+cost; a bare callable reports nothing and is counted as `proposer_calls`
+only). An agent or judge that reports no usage is not limited by `max_tokens`
+or `max_cost`. Retries count as calls, so a row that retries three times
+spends three. The time, token and cost projections for the final check are
+made from the evaluations' averages; proposer spend is not part of them.
+
+A `constraints` entry on `cost` or `tokens` looks at the agent's spend alone;
+`total_cost` / `total_tokens` include the scoring judge (see *Guardrails*).
+
+A budget that runs out before the baseline is measured raises
 `BudgetExhaustedError` — immediately when `max_agent_calls` is smaller than
 one pass over the training rows, otherwise at the row where it ran out. That
 includes a budget smaller than the final check alone: with `repeats=5` on 100
@@ -767,19 +867,76 @@ mind the provider's rate limit.
 
 Limits, all deliberate:
 
-* Grid search, successive halving and coordinate ascent use it. Random search
-  and the evolutionary strategy do not (each draw depends on the last), and
-  neither does anything on a non-deterministic target or with
-  `cache_evaluations=False`, where every measurement must be a fresh one.
+* Grid search, random search, coordinate ascent and the evolutionary strategy
+  use it. Random search makes all its draws from the seed before measuring
+  any (no draw depends on a score), and the evolutionary strategy measures
+  one generation's population at a time; in both, the same seed gives the
+  same trials with or without workers. Nothing is parallel on a
+  non-deterministic target or with `cache_evaluations=False`, where every
+  measurement must be a fresh one on the live agent.
+* What is parallel is the *measuring*. Proposing is not: coordinate ascent
+  asks for a parameter's candidates, measures them together, then moves to
+  the next parameter; a generation's mutations are drawn one after another.
 * The factory must return the same agent — a copy missing one of the
   parameters is refused — and a truly separate one: if writing a candidate to
   a copy changes the live agent, the run stops with a `ValueError` rather than
   measure configurations that are bleeding into each other.
 * Budgets still hold: workers stop taking rows once a limit is reached.
-* There is no `aoptimize()`. The search loops and proposers are synchronous;
-  an async agent is driven through the harness as before. An async twin would
-  mean a second copy of every strategy, which is not worth the divergence
-  risk.
+
+### From async code: `aoptimize()`
+
+Every optimizer has an awaitable entry point with the arguments of
+`optimize()`:
+
+```python
+async def tune():
+    optimizer = CoordinateAscentOptimizer(harness, judge=judge)
+    return await optimizer.aoptimize(agent, data)
+```
+
+It is a thin wrapper, and it is worth being exact about what it is not. The
+search loops and proposers are synchronous and there is one copy of them:
+`aoptimize()` runs `optimize()` on a worker thread (`asyncio.to_thread`) so
+your event loop stays free while it works. The trials, the verdict and the
+result are those of `optimize()`. **Nothing about the search becomes
+concurrent**: candidates are measured one after another unless you pass
+`agent_factory` / `candidate_workers`, and rows one after another unless the
+harness has `concurrency`. An async twin of every strategy would be a second
+implementation to keep in step with the first, which is not worth the
+divergence risk for a search whose time goes on waiting for the agent.
+
+* **Async agents** work as they do under `optimize()`: each call is run to
+  completion on the worker thread's own event loop, not on yours. An agent
+  whose client is bound to your loop (a session opened there) should open its
+  client inside the call, or be given one made for the worker.
+* **Cancellation** stops the run at the next row boundary. A call already made
+  to the agent cannot be interrupted, so rows in flight finish (give the
+  agent's client a timeout); then the agent is put back to the configuration
+  it arrived with, and only then does `asyncio.CancelledError` reach you.
+  `Ctrl-C` under `asyncio.run()` arrives as a cancellation and is handled the
+  same way. If the run had already finished when the cancellation landed,
+  what it applied is taken back too: a cancelled call never leaves the agent
+  tuned.
+* **The partial result is on the optimizer**: `optimizer.partial_result`. The
+  exception carries it as well, as any interruption does, but with asyncio the
+  exception that reaches your code is often a different one —
+  `asyncio.wait_for` raises `TimeoutError` instead, and on Python 3.10 a
+  cancelled task hands its awaiter a fresh `CancelledError`. The attribute is
+  set by every interrupted run (`optimize()` included) and is `None` again
+  once a run finishes.
+* One run per optimizer instance still holds: a second `aoptimize()` on an
+  instance that is running raises `RuntimeError`.
+
+```python
+async def tune_for(seconds: float):
+    try:
+        return await asyncio.wait_for(optimizer.aoptimize(agent, data), seconds)
+    except asyncio.TimeoutError:
+        return optimizer.partial_result   # agent restored; trials so far are kept
+```
+
+(`max_seconds=` is the gentler way to bound a run: it stops the search and
+still runs the final check on what was found. A cancellation discards it.)
 
 ### Evaluation caching
 
@@ -928,9 +1085,21 @@ reached through a dispatching metric such as `checks(judge=...)`. A custom
 dispatcher can list the judges it may call as a `judges` attribute.
 
 **`cache=`.** `EvaluationHarness(cache=True)` has never cached anything and
-now says so with a `DeprecationWarning`; the argument will be removed. The
-cache that saves agent calls is the optimizer's (`cache_evaluations`, below
-*Evaluation caching*), which knows what configuration a report belongs to.
+says so with a `DeprecationWarning`; the argument will be removed rather than
+implemented. A cache is only correct if its key covers everything the result
+depends on, and the harness cannot build one: it is handed a callable and a
+dataset, and has no way to see that the agent behind the callable was
+reconfigured between two calls (a prompt edited, a model swapped, a tool
+added). Keying on the objects' identity is worse than no cache — `id()` is
+reused once an object is freed, which is how an earlier optimizer cache came
+to answer for a dataset it had never run — and keying on nothing would hand
+back the first report for ever. Calling `evaluate()` twice is also how you
+*re-measure* a non-deterministic agent, which a cache would silently defeat.
+The cache that saves agent calls is the optimizer's (`cache_evaluations`, see
+*Evaluation caching*): it knows exactly which parameter values it wrote, keys
+on those values and the dataset, lives for one run, and is bypassed whenever
+a measurement must be a fresh draw. `checkpoint_path` is its persistent form,
+keyed on the dataset's content fingerprint and re-verified on resume.
 
 **A metric that cannot run is not a score of zero.** A metric that raises on
 one row scores that row as a failure and the run continues. But a metric that

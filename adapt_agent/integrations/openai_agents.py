@@ -1419,14 +1419,11 @@ class _LateAdditions:
             for item in taken:
                 name = str(_item_field(item, "name"))
                 arguments = _parse_arguments(_item_field(item, "arguments") or "")
-                decision = _traced_decision(
-                    governor.observer,
-                    gate.agent_id,
-                    _OP_HANDOFF,
-                    lambda name=name, arguments=arguments: gate.check_tool_call(
-                        name, arguments, state=_tool_state(context)
-                    ),
-                )
+
+                def judge(name: str = name, arguments: Any = arguments) -> ToolDecision:
+                    return gate.check_tool_call(name, arguments, state=_tool_state(context))
+
+                decision = _traced_decision(governor.observer, gate.agent_id, _OP_HANDOFF, judge)
                 if decision.resolve(approvals_supported=False) == BLOCK:
                     raise SecurityBlockedError(decision.reason, list(decision.threats))
 

@@ -40,7 +40,8 @@ COVERAGE: Final[dict[str, tuple[str, dict[str, Cell]]]] = {
             "tool_result": ("partial", "content yes; `ToolMessage.artifact` no"),
             "hosted_tools": (
                 "no",
-                "a provider's server-side tool never reaches the `ToolNode`; do not bind one",
+                "a provider's server-side tool never reaches the `ToolNode` (pinned by "
+                "a test); do not bind one",
             ),
             "stream": (
                 "partial",
@@ -82,7 +83,8 @@ COVERAGE: Final[dict[str, tuple[str, dict[str, Cell]]]] = {
             "tool_result": ("yes", "replaced or raised"),
             "hosted_tools": (
                 "no",
-                "a tool the model provider runs has no CrewAI hook; do not configure one",
+                "a tool the model provider runs has no CrewAI hook (reasoned from "
+                "CrewAI's hook surface; unverified by a test); do not configure one",
             ),
             "stream": (
                 "partial",
@@ -153,8 +155,8 @@ COVERAGE: Final[dict[str, tuple[str, dict[str, Cell]]]] = {
             ),
             "hosted_tools": (
                 "partial",
-                "the CLI's web tools are tools like any other and reach the hooks; "
-                "unverified against a live CLI",
+                "the CLI's web tools reach `PreToolUse` like any other tool (a deny "
+                "stops them: verified against a live CLI); their results are not verified",
             ),
             "stream": (
                 "no",
@@ -173,12 +175,13 @@ COVERAGE: Final[dict[str, tuple[str, dict[str, Cell]]]] = {
             "hosted_tools": (
                 "no",
                 "a model-side built-in tool (search, code execution) fires no tool "
-                "callback; leave it off the agent",
+                "callback (pinned by a test); leave it off the agent",
             ),
             "stream": (
                 "partial",
                 "`buffer_stream=True` holds SSE output (off by default); live / bidi "
-                "runs are never held",
+                "output is screened per event but never held, so text before a "
+                "match completes is delivered",
             ),
             "other_agents": (
                 "partial",

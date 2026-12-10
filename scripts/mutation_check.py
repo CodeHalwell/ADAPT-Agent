@@ -73,6 +73,8 @@ _MEMORY = "adapt_agent/core/memory.py"
 _MIDDLEWARE = "adapt_agent/core/middleware.py"
 _DEFENSE = "adapt_agent/adversarial/__init__.py"
 _TEXT = "adapt_agent/security/_text.py"
+_DEADLINE = "adapt_agent/security/_deadline.py"
+_CLASSIFIER = "adapt_agent/adversarial/classifier.py"
 _OBSERVER = "adapt_agent/observability/__init__.py"
 _OTEL = "adapt_agent/observability/otel.py"
 _PATCHES = "adapt_agent/patches/__init__.py"
@@ -115,6 +117,7 @@ _TESTS_GATE = _tests(
     "structured_evals",
     "core",
     "security",
+    "security_deadline",
     "integrations",
     "fix_security_gate",
     "fix_security_classifier",
@@ -141,6 +144,9 @@ _TESTS_DETECTOR = _tests(
     "core",
     "governance_properties",
     "mutant_kills",
+    "security_deadline",
+    "detector_precision",
+    "llm_classifier",
     "fix_security_gate",
     "detector_hardening",
     "fix_security_detector",
@@ -342,10 +348,10 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "fw-allow-search",
         _FIREWALL,
-        """        for pattern in self._allowed:
+        """            check_deadline()
             try:
                 if pattern.fullmatch(content):""",
-        """        for pattern in self._allowed:
+        """            check_deadline()
             try:
                 if pattern.search(content):""",
         "an allowed pattern must match the whole content",
@@ -470,10 +476,10 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-output-unscanned",
         _GATE,
-        """        for text in self._within_budget(texts, threats):
-            if not self.firewall.check_output(text):""",
-        """        for text in []:
-            if not self.firewall.check_output(text):""",
+        """            for text in self._within_budget(texts, threats, deadline):
+                if not self._firewall_allows(self.firewall.check_output, text, deadline):""",
+        """            for text in []:
+                if not self._firewall_allows(self.firewall.check_output, text, deadline):""",
         "agent output is screened",
         tests=_TESTS_GATE,
     ),
@@ -696,9 +702,20 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-scan-timeout-silent",
         _GATE,
-        "            if time.monotonic() > deadline:\n                threats.append(SCAN_TIMEOUT)\n                return",
-        "            if time.monotonic() > deadline:\n                return",
+        "                if SCAN_TIMEOUT not in threats:\n"
+        "                    threats.append(SCAN_TIMEOUT)\n"
+        "                return",
+        "                return",
         "text left unread when the scan budget runs out is reported",
+        # The same report is made where a scan is cut short inside a string.
+        extra=(
+            (
+                "        if SCAN_TIMEOUT not in threats:\n"
+                "            threats.append(SCAN_TIMEOUT)\n"
+                "        return True",
+                "        return True",
+            ),
+        ),
         tests=_TESTS_GATE,
     ),
     Mutant(
@@ -840,7 +857,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "defense-length-cap",
         _DEFENSE,
-        "        if len(input_text) > self.max_content_length:\n            indicator = (",
+        "        if self.max_content_length is not None and len(input_text) > self.max_content_length:\n"
+        "            indicator = (",
         "        if False:\n            indicator = (",
         "oversize input is refused before analysis",
         "2026-05-23 - AdversarialDefense Resource Exhaustion",
@@ -1468,9 +1486,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "defense-role-field-judgement",
         _DEFENSE,
-        "                    if key_value or _INLINE_KEY_VALUE_RE.search(tail) is not None:\n"
-        "                        continue",
-        "                    if False:\n                        continue",
+        "            return None if pairs or layout.key_value else LOW",
+        "            return LOW",
         "a benign role field is not flagged as spoofing",
         tests=_TESTS_DETECTOR,
     ),
@@ -1828,8 +1845,11 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "defense-normalized-length-uncapped",
         _DEFENSE,
-        "            if expanded <= self.max_content_length:\n                return None",
-        "            if True:\n                return None",
+        "        elif not nfkc_length_exceeds(\n"
+        "            input_text, expansion_limit(input_text, self.max_content_length)\n"
+        "        ):\n"
+        "            return None",
+        "        elif True:\n            return None",
         "input that expands past the cap once normalized is refused",
         tests=_TESTS_DETECTOR,
     ),
@@ -1844,8 +1864,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "defense-classifier-timeout-ignored",
         _DEFENSE,
-        "                answer = future.result(timeout=self.classifier_timeout)",
-        "                answer = future.result()",
+        "        if not finished.wait(max(0.0, give_up - time.monotonic())):",
+        "        if not finished.wait():",
         "a slow classifier is abandoned at classifier_timeout",
         tests=_TESTS_DETECTOR,
     ),
@@ -1877,8 +1897,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "fw-normalized-length-uncapped",
         _FIREWALL,
-        '                and len(unicodedata.normalize("NFKC", content)) > self.max_content_length',
-        "                and False",
+        "            if not content.isascii() and nfkc_length_exceeds(",
+        "            if False and nfkc_length_exceeds(",
         "content that expands past the cap once normalized is refused",
         tests=_TESTS_GATE,
     ),
@@ -1945,6 +1965,107 @@ MUTANTS: tuple[Mutant, ...] = (
         "        if False:\n            pre: tuple[int, str, int] = (1, *self.pre)",
         "a pre-release is ordered before the release it precedes",
         tests=_TESTS_PATCHES,
+    ),
+    # ------------------------------------------- scan budget inside one string
+    Mutant(
+        "deadline-never-interrupts",
+        _DEADLINE,
+        "    if deadline is not None and deadline.expired():\n        raise ScanDeadlineExceeded",
+        "    if False:\n        raise ScanDeadlineExceeded",
+        "the scan budget stops a scan inside one string, not only between strings",
+        tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "deadline-nested-extends",
+        _DEADLINE,
+        "        at = min(at, outer.at)",
+        "        at = max(at, outer.at)",
+        "a nested scan budget can only shorten the enclosing one",
+        tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "defense-timeout-reads-as-clean",
+        _DEFENSE,
+        '            SCAN_TIMEOUT, input_text, "the scan budget ran out before the text was read in full"\n'
+        "        )",
+        '            SCAN_TIMEOUT, input_text, "the scan budget ran out before the text was read in full"\n'
+        '        ) | {"is_safe": True, "threats_detected": []}',
+        "text the detector could not finish reading in time is unsafe",
+        tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "fw-timeout-allows",
+        _FIREWALL,
+        '            return False, "scan_timeout", None',
+        '            return True, "no_match", None',
+        "content the firewall could not finish checking in time is blocked",
+        tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "gate-interrupted-firewall-unreported",
+        _GATE,
+        "        return allowed or (deadline.exceeded and not before)",
+        "        return True",
+        "a firewall block is reported when a scan budget is in force",
+        tests=_TESTS_GATE,
+    ),
+    Mutant(
+        "text-expansion-guard-needs-cap",
+        _TEXT,
+        "    return max(MIN_EXPANSION_GUARD, MAX_EXPANSION_FACTOR * len(text))",
+        "    return sys.maxsize",
+        "text that is mostly NFKC expansion is refused even with no length cap",
+        tests=_TESTS_DETECTOR,
+    ),
+    # --------------------------------------------------- role markers by layout
+    Mutant(
+        "defense-layout-hides-override",
+        _DEFENSE,
+        "        if _STRONG_CUE_RE.search(tail) is not None:\n            return HIGH\n        pairs =",
+        "        pairs =",
+        "a system marker introducing override vocabulary blocks whatever its layout",
+        tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "defense-layout-ignored",
+        _DEFENSE,
+        "        if pairs or layout.config or (marker.listed and layout.listed):\n            return LOW",
+        "        if False:\n            return LOW",
+        "a system: line laid out as data is an advisory, not a block",
+        tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "defense-role-element-any-content",
+        _DEFENSE,
+        r'    r"|system_prompt|system-prompt)>[^\s<>]{1,40}</\1>"',
+        r'    r"|system_prompt|system-prompt)>[^<>]{1,400}</\1>"',
+        "only a one-word role element is data; a sentence inside a role tag blocks",
+        tests=_TESTS_DETECTOR,
+    ),
+    # ------------------------------------------------------- classifier adapter
+    Mutant(
+        "classifier-unreadable-reply-passes",
+        _CLASSIFIER,
+        '            raise ValueError("the model\'s reply holds no score")',
+        "            return 0.0",
+        "a model reply with no score in it blocks",
+        tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "classifier-reads-first-window-only",
+        _CLASSIFIER,
+        "    return [text[start : start + size] for start in range(0, len(text) - size + step, step)]",
+        "    return [text[:size]]",
+        "text longer than one window is judged in full",
+        tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "defense-classifier-worker-joined-at-exit",
+        _DEFENSE,
+        '    threading.Thread(target=work, name="adapt-classifier", daemon=True).start()',
+        '    threading.Thread(target=work, name="adapt-classifier", daemon=False).start()',
+        "a classifier call that never returns cannot keep the process from exiting",
+        tests=_TESTS_DETECTOR,
     ),
     *_hook_mutants(),
 )

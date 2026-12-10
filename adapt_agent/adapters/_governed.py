@@ -269,7 +269,15 @@ def _dispose(loop: asyncio.AbstractEventLoop, pid: int) -> None:
                 task.cancel()
             if pending:
                 loop.run_until_complete(asyncio.wait(pending, timeout=CANCEL_GRACE_SECONDS))
-            loop.run_until_complete(loop.shutdown_asyncgens())
+            # Bounded like the wait above: this runs from a finalizer and at
+            # interpreter exit, and an async generator whose cleanup never
+            # returns must not be able to hold either for ever.
+            closing = loop.create_task(loop.shutdown_asyncgens())
+            loop.run_until_complete(asyncio.wait({closing}, timeout=CANCEL_GRACE_SECONDS))
+            if not closing.done():
+                closing.cancel()
+            elif not closing.cancelled():
+                closing.exception()  # retrieved: nothing to report from a finalizer
         except BaseException:  # noqa: BLE001 - e.g. another loop running on this thread
             pass
         loop.close()

@@ -189,9 +189,32 @@ is no approval flow for a handoff, so `require_approval` on one is a block.
 `governance_run_hooks()` applies its own policy in `on_handoff` unless the
 handoff was governed under those same controls -- the backstop for an agent
 `govern_tools` never visited, for a handoff added to `agent.handoffs` after
-`govern_tools` ran, and for one governed by a different gate. Handoffs added
-later are *only* covered by the hooks, so pass them on every run. Code that
-reads `agent.handoffs` afterwards sees `Handoff` objects, not `Agent`s.
+`govern_tools` ran on an agent whose `hooks` were since replaced, and for one
+governed by a different gate. Code that reads `agent.handoffs` afterwards sees
+`Handoff` objects, not `Agent`s.
+
+**Tools and handoffs added after `govern_tools`.** `agent.tools` and
+`agent.handoffs` are plain lists; an application may append to them, or assign
+new ones, at any time, and the SDK reads them afresh on every turn.
+`govern_tools` therefore also sets `agent.hooks` on every agent it reaches (an
+`AgentHooks` you had set is kept and called after it), and those hooks look at
+the agent again as it runs:
+
+| When the addition is noticed | What happens to it |
+| --- | --- |
+| `on_start` — before the agent's first model call of a run (and when a handoff makes it the running agent) | Governed exactly as `govern_tools` would have: tool guardrails and `needs_approval`, MCP server guardrails, a governed copy of each new handoff, and the agent behind a new handoff (its tools, its handoffs, its own hooks). Nothing ungoverned is offered to the model. |
+| `on_llm_start` — before every later model call | A new **tool** is governed in place before the model can call it. A new **handoff** is replaced by a governed copy for the following turns; for the turn in progress the SDK had already offered the original, so if the model takes it on that turn the gate judges it in `on_llm_end` and a block raises `SecurityBlockedError`. |
+| `on_tool_start` / `on_tool_end` | A function tool that reaches execution without this gate's guardrail — in practice a tool of an **MCP server added mid-run**, listed before the server was governed — is judged here. A hook cannot substitute a result, so a block (or an ask nobody approved) aborts the run; the SDK wraps it in `agents.UserError` (`find_security_block`). |
+
+The rule against editing what you passed in still holds: a late handoff is
+governed as a copy in a new `handoffs` list, and the list or `Handoff` object
+you assigned is left as it was. A tool with no client-side seam that is added
+late is reported once, with the same `RuntimeWarning` as at `govern_tools` time.
+An agent made with `agent.clone(...)` *after* `govern_tools` carries the same
+hooks and resolves its own additions. Three things undo this: assigning
+`agent.hooks` afterwards (wrap yours with `govern_tools` again, or set it
+before), `clone(hooks=...)`, and an agent `govern_tools` never reached at all —
+for those, `governance_run_hooks()` remains the backstop.
 
 **Tool requests the run did not produce.** The run hooks do not re-screen a
 `function_call` item the model produced in this run (it was judged when

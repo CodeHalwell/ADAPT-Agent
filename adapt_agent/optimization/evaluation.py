@@ -731,8 +731,15 @@ class EvaluationHarness:
             that the evaluation stops with :class:`HungAgentError` instead of
             leaking a thread per row. Calls that finish late stop counting.
         cache: Deprecated and without effect; passing ``True`` warns. The
-            harness always re-runs the agent. An optimizer reuses measurements
-            itself (``cache_evaluations``) and persists them with
+            harness always re-runs the agent, on purpose: it is handed a
+            callable and a dataset, and cannot tell that the agent behind the
+            callable was reconfigured between two calls, so any cache it kept
+            could answer for a configuration it never ran. (An earlier
+            attempt keyed on ``id()`` of the agent and dataset and served a
+            freed object's report to whatever was allocated at the same
+            address.) An optimizer does know what it changed: it reuses
+            measurements itself, keyed on the live parameter values and the
+            dataset (``cache_evaluations``), and persists them with
             ``checkpoint_path``.
 
     A metric that cannot grade anything as configured -- a judge whose SDK is
@@ -772,8 +779,11 @@ class EvaluationHarness:
         if cache:
             warnings.warn(
                 "EvaluationHarness(cache=True) has no effect and will be removed: the harness "
-                "always re-runs the agent. Optimizers reuse measurements themselves "
-                "(cache_evaluations=True, the default) and persist them with checkpoint_path.",
+                "always re-runs the agent, because it cannot see whether the agent's "
+                "configuration changed between two calls and so could not cache safely. "
+                "Optimizers reuse measurements themselves, keyed on the configuration they "
+                "wrote (cache_evaluations=True, the default), and persist them with "
+                "checkpoint_path.",
                 DeprecationWarning,
                 stacklevel=2,
             )

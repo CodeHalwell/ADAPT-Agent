@@ -1,7 +1,7 @@
 """The Claude Agent SDK binding, against the installed SDK's own types.
 
-The SDK shells out to the Claude Code CLI, so a real ``query()`` cannot run
-offline and none of these tests tries. What *can* be checked is everything on
+The SDK shells out to the Claude Code CLI; these tests do not start it. What
+they check is everything on
 the Python side of the control channel: the hooks are real ``HookMatcher``
 objects, the callbacks are called with inputs shaped exactly like the SDK's
 ``*HookInput`` TypedDicts, and every returned dict is validated *programmatically*
@@ -10,9 +10,9 @@ against the SDK's output TypedDicts -- so a key the SDK renames fails here.
 The last section goes one step further and drives the SDK's own client and
 control protocol against a stand-in for the CLI process.
 
-What is NOT verified: how the CLI acts on these outputs (that ``deny`` stops a
-tool, that ``updatedToolOutput`` reaches the model, that ``on_failure="block"``
-fires). Those claims rest on the SDK's own documentation strings.
+What is NOT verified here: how the CLI acts on these outputs (that ``deny``
+stops a tool, that ``updatedToolOutput`` reaches the model, that a hook timeout
+refuses). ``tests/test_real_claude_cli.py`` drives the real CLI for that.
 """
 
 from __future__ import annotations

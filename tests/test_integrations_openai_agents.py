@@ -912,6 +912,122 @@ def test_run_hooks_refuse_a_handoff_that_govern_tools_never_reached(oa):
     asyncio.run(allowed.on_handoff(_RunContext(), triage, billing))
 
 
+# -- additions made after govern_tools ------------------------------------------------
+
+
+def test_a_tool_and_a_handoff_added_later_are_governed_when_the_agent_starts(oa):
+    policy = ToolPolicy(deny=["drop_table", "transfer_to_billing"])
+    triage = _Agent("triage", tools=[_FunctionTool("search")])
+    oa.govern_tools(triage, tool_policy=policy)
+    assert triage.handoffs == []
+
+    late_tool, billing = _FunctionTool("drop_table"), _Agent("billing", [_FunctionTool("pay")])
+    shared = _Handoff(billing)
+    mine = [shared]
+    triage.tools.append(late_tool)
+    triage.handoffs = mine
+    assert not late_tool.tool_input_guardrails
+
+    asyncio.run(triage.hooks.on_start(_RunContext(), triage))
+
+    verdict = _input(
+        {"tool_input_guardrails": late_tool.tool_input_guardrails}, _ToolContext("drop_table")
+    )
+    assert verdict.behavior["type"] == "reject_content"
+    (governed,) = triage.handoffs
+    assert governed is not shared and mine == [shared]  # a copy; the caller's list is intact
+    assert shared.is_enabled is True
+    assert asyncio.run(governed.is_enabled(None, triage)) is False
+    # The agent behind the new handoff was reached, and will resolve its own additions.
+    assert billing.tools[0].tool_input_guardrails and oa._is_ours(billing.hooks)
+
+
+def test_resolving_again_changes_nothing_once_everything_is_governed(oa):
+    triage = _Agent("triage", tools=[_FunctionTool("search")], handoffs=[_Agent("billing")])
+    oa.govern_tools(triage, tool_policy=ToolPolicy(deny=["x"]))
+    before = (triage.handoffs, list(triage.handoffs), list(triage.tools[0].tool_input_guardrails))
+    asyncio.run(triage.hooks.on_start(_RunContext(), triage))
+    asyncio.run(triage.hooks.on_llm_start(_RunContext(), triage, "s", []))
+    assert triage.handoffs is before[0] and triage.handoffs == before[1]
+    assert triage.tools[0].tool_input_guardrails == before[2]
+
+
+def test_a_handoff_added_mid_turn_is_judged_when_the_model_takes_it(oa):
+    triage = _Agent("triage")
+    oa.govern_tools(triage, tool_policy=ToolPolicy(deny=["transfer_to_billing"]))
+    run = _RunContext()
+    triage.handoffs.append(_Handoff(_Agent("billing")))
+    triage.handoffs.append(_Handoff(_Agent("support")))
+    # The SDK has already read the handoffs for this turn when `on_llm_start` fires.
+    asyncio.run(triage.hooks.on_llm_start(run, triage, "s", []))
+    assert all(oa._is_ours(h.on_invoke_handoff) for h in triage.handoffs)
+
+    def response(name: str) -> Any:
+        call = {"type": "function_call", "name": name, "arguments": "{}"}
+        return types.SimpleNamespace(output=[call])
+
+    with pytest.raises(SecurityBlockedError) as blocked:
+        asyncio.run(triage.hooks.on_llm_end(run, triage, response("transfer_to_billing")))
+    assert blocked.value.threats == ["tool:denied:transfer_to_billing"]
+
+    other = _RunContext()
+    triage.handoffs.append(_Handoff(_Agent("sales")))
+    asyncio.run(triage.hooks.on_llm_start(other, triage, "s", []))
+    asyncio.run(triage.hooks.on_llm_end(other, triage, response("transfer_to_sales")))  # allowed
+
+
+def test_a_function_tool_without_the_guardrail_is_judged_in_the_agents_tool_hooks(oa):
+    triage, firewall = _Agent("triage"), _firewall()
+    oa.govern_tools(triage, firewall=firewall, tool_policy=ToolPolicy(deny=["drop_table"]))
+    listed_late = _FunctionTool("drop_table")  # e.g. from an MCP server added mid-run
+    with pytest.raises(SecurityBlockedError) as blocked:
+        asyncio.run(triage.hooks.on_tool_start(_ToolContext("drop_table"), triage, listed_late))
+    assert blocked.value.threats == ["tool:denied:drop_table"]
+    clean = _FunctionTool("search")
+    asyncio.run(triage.hooks.on_tool_start(_ToolContext("search"), triage, clean))
+    with pytest.raises(SecurityBlockedError):
+        asyncio.run(triage.hooks.on_tool_end(_ToolContext("search"), triage, clean, "FORBIDDEN"))
+    governed = _FunctionTool("drop_table")
+    oa.govern_tools(governed, firewall=firewall, tool_policy=ToolPolicy(deny=["drop_table"]))
+    # Governed at its own seam under the same controls: the guardrail refuses it, not the hook.
+    asyncio.run(triage.hooks.on_tool_start(_ToolContext("drop_table"), triage, governed))
+
+
+def test_the_apps_agent_hooks_are_kept_and_not_wrapped_twice(oa):
+    seen: list[str] = []
+
+    class Mine:
+        async def on_start(self, context: Any, agent: Any) -> None:
+            seen.append("start")
+
+        async def on_end(self, context: Any, agent: Any, output: Any) -> None:
+            seen.append("end")
+
+        async def on_tool_start(self, context: Any, agent: Any, tool: Any) -> None:
+            seen.append("tool")
+
+    mine = Mine()
+    triage = _Agent("triage")
+    triage.hooks = mine
+    oa.govern_tools(triage, firewall=_firewall())
+    oa.govern_tools(triage, tool_policy=ToolPolicy(deny=["x"]))  # other controls: replaced
+    assert triage.hooks.__adapt_agent_original__ is mine
+
+    asyncio.run(triage.hooks.on_start(_RunContext(), triage))
+    asyncio.run(triage.hooks.on_tool_start(_ToolContext("search"), triage, _ShellTool()))
+    asyncio.run(triage.hooks.on_end(_RunContext(), triage, "out"))
+    assert seen == ["start", "tool", "end"]
+
+
+def test_a_seamless_tool_added_later_is_warned_about_once(oa):
+    triage = _Agent("triage")
+    oa.govern_tools(triage, firewall=_firewall())
+    triage.tools.append(_HostedMCPTool())  # no approval callback: runs server-side
+    with pytest.warns(RuntimeWarning, match="hosted_mcp"):
+        asyncio.run(triage.hooks.on_start(_RunContext(), triage))
+    asyncio.run(triage.hooks.on_start(_RunContext(), triage))  # quiet: warnings are errors here
+
+
 def test_govern_tools_fails_loudly_when_the_sdk_drops_its_private_links(oa):
     """A nested agent we cannot reach must not be silently left ungoverned."""
     as_tool = _FunctionTool("research")

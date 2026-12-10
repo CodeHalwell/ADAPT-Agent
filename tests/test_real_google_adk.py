@@ -83,6 +83,8 @@ class ChunkedModel(BaseLlm):
     """Streams ``chunks`` as partials, then the aggregate, as Gemini does under SSE."""
 
     chunks: list = []
+    #: The final event's text; ``None`` means the chunks joined (Gemini's way).
+    final: str | None = None
 
     async def generate_content_async(self, llm_request, stream=False):
         for chunk in self.chunks:
@@ -90,9 +92,9 @@ class ChunkedModel(BaseLlm):
                 content=types.Content(role="model", parts=[types.Part(text=chunk)]),
                 partial=True,
             )
-        yield LlmResponse(
-            content=types.Content(role="model", parts=[types.Part(text="".join(self.chunks))])
-        )
+        final = "".join(self.chunks) if self.final is None else self.final
+        parts = [types.Part(text=final)] if final else []
+        yield LlmResponse(content=types.Content(role="model", parts=parts))
 
 
 def _dump(contents: Any) -> str:
@@ -612,8 +614,11 @@ def test_the_sync_runner_path_is_governed():
 # -- streaming --------------------------------------------------------------------
 
 
-def _stream(chunks: list[str], **plugin_kwargs: Any) -> tuple[list, BaseException | None]:
-    agent = LlmAgent(name="s", instruction="s", model=ChunkedModel(model="c", chunks=chunks))
+def _stream(
+    chunks: list[str], final: str | None = None, **plugin_kwargs: Any
+) -> tuple[list, BaseException | None]:
+    llm = ChunkedModel(model="c", chunks=chunks, final=final)
+    agent = LlmAgent(name="s", instruction="s", model=llm)
     runner = runner_for(agent, governance_plugin(firewall=firewall(), **plugin_kwargs))
     delivered: list = []
 
@@ -649,6 +654,21 @@ def test_buffered_streaming_never_delivers_a_blocked_response(mode):
     )
     leaked = "".join(texts(delivered))
     assert "SEC" not in leaked and "leaks" not in leaked
+    if mode == "raise":
+        assert error is not None and error.threats == ["firewall"]
+    else:
+        assert error is None and texts(delivered) == [DEFAULT_REFUSAL]
+
+
+@pytest.mark.parametrize("final", ["", "all done"])
+@pytest.mark.parametrize("mode", ["raise", "refuse"])
+def test_a_split_match_is_caught_when_the_final_event_does_not_carry_the_text(mode, final):
+    """The hook screens what it was streamed, not only what the final event says."""
+    delivered, error = _stream(
+        ["the SEC", "RET-TO", "KEN leaks"], final=final, buffer_stream=True, on_block=mode
+    )
+    leaked = "".join(texts(delivered))
+    assert "SEC" not in leaked and "leaks" not in leaked and "all done" not in leaked
     if mode == "raise":
         assert error is not None and error.threats == ["firewall"]
     else:
@@ -878,3 +898,352 @@ def test_buffering_without_a_holdback_scans_the_response_once_not_per_chunk():
     assert texts([e for e in events if not e.partial]) == ["".join(chunks)]
     # Nothing is released before the final response, so only it needs a scan.
     assert len([text for text in counting.outputs if text.startswith("part 0")]) == 1
+
+
+def test_a_final_event_without_the_text_costs_one_more_scan_not_one_per_chunk():
+    counting = _Counting()
+    chunks = [f"part {i} " for i in range(20)]
+    llm = ChunkedModel(model="c", chunks=chunks, final="summary")
+    agent = LlmAgent(name="s", instruction="s", model=llm)
+    runner = runner_for(agent, governance_plugin(firewall=counting, buffer_stream=True))
+
+    async def go() -> list:
+        return await drive(runner, "hi", run_config=RunConfig(streaming_mode=StreamingMode.SSE))
+
+    run(go())
+    assert [text for text in counting.outputs if text.startswith("part 0")] == ["".join(chunks)]
+    assert counting.outputs.count("summary") == 1
+
+
+# -- live (bidi-streaming) runs ------------------------------------------------------
+#
+# ``runner.run_live`` drives a different flow from ``run_async``: the model's
+# text is yielded as it arrives and no model callback sees it; only output
+# transcriptions, typed user input and tool calls reach the callbacks. These
+# tests run the real live flow against a scripted ``BaseLlmConnection``.
+
+from contextlib import asynccontextmanager  # noqa: E402
+
+from google.adk.agents.live_request_queue import LiveRequestQueue  # noqa: E402
+from google.adk.models.base_llm_connection import BaseLlmConnection  # noqa: E402
+
+from adapt_agent.integrations import google_adk as adk_binding  # noqa: E402
+
+
+class _LiveConnection(BaseLlmConnection):
+    """Replays one scripted model turn for every content the user sends."""
+
+    def __init__(self, turns: list, sent: list) -> None:
+        self.turns, self.sent = turns, sent
+        self.inbox: asyncio.Queue = asyncio.Queue()
+
+    async def send_history(self, history):
+        self.sent.append(("history", _dump(history)))
+
+    async def send_content(self, content):
+        self.sent.append(("content", _dump([content])))
+        await self.inbox.put(content)
+
+    async def send_realtime(self, blob):
+        self.sent.append(("realtime", blob))
+
+    async def receive(self):
+        while True:
+            await self.inbox.get()
+            for step in self.turns.pop(0) if self.turns else []:
+                yield step
+                await asyncio.sleep(0)
+
+    async def close(self):
+        pass
+
+
+class LiveModel(BaseLlm):
+    turns: list = []
+    sent: list = []
+
+    async def generate_content_async(self, llm_request, stream=False):
+        yield LlmResponse(content=types.Content(role="model", parts=[types.Part(text="unused")]))
+
+    @asynccontextmanager
+    async def connect(self, llm_request):
+        yield _LiveConnection(self.turns, self.sent)
+
+
+def said(text: str, partial: bool = True) -> LlmResponse:
+    content = types.Content(role="model", parts=[types.Part(text=text)])
+    return LlmResponse(content=content, partial=partial)
+
+
+def spoke(text: str, finished: bool = False) -> LlmResponse:
+    transcription = types.Transcription(text=text, finished=finished)
+    return LlmResponse(output_transcription=transcription, partial=not finished)
+
+
+TURN_END = LlmResponse(turn_complete=True)
+
+
+def live(
+    *turn: Any,
+    prompt: str = "hello",
+    plugin: bool = True,
+    tools: Tools | None = None,
+    then: list | None = None,
+    **kwargs: Any,
+) -> tuple[list, LiveModel, BaseException | None]:
+    """Run one live session; return the events delivered, the model and any error.
+
+    ``turn`` is the model's reply to ``prompt``; ``then`` its reply to a
+    second message, sent once the first turn completes.
+    """
+    turns = 2 if then else 1
+    llm = LiveModel(model="live", turns=[list(turn), *([then] if then else [])], sent=[])
+    kwargs.setdefault("firewall", firewall())
+    agent_kwargs: dict[str, Any] = {} if plugin else governance_callbacks(**kwargs)
+    agent = LlmAgent(
+        name="assistant",
+        instruction="help",
+        model=llm,
+        tools=[tools.shell()] if tools else [],
+        **agent_kwargs,
+    )
+    plugins = [governance_plugin(**kwargs)] if plugin else []
+    runner = InMemoryRunner(app=App(name="live", root_agent=agent, plugins=plugins))
+
+    async def session() -> tuple[list, BaseException | None]:
+        await runner.session_service.create_session(app_name="live", user_id="u", session_id="s")
+        queue = LiveRequestQueue()
+        queue.send_content(user(prompt))
+        events: list = []
+        failure: BaseException | None = None
+
+        async def consume() -> None:
+            remaining = turns
+            async for event in runner.run_live(
+                user_id="u",
+                session_id="s",
+                live_request_queue=queue,
+                run_config=RunConfig(response_modalities=["TEXT"]),
+            ):
+                events.append(event)
+                if event.turn_complete:
+                    remaining -= 1
+                    if not remaining:
+                        return
+                    queue.send_content(user("and then?"))
+
+        try:
+            await asyncio.wait_for(consume(), 10)
+        except Exception as exc:  # the run's own failure is what the test reads
+            failure = exc
+        finally:
+            queue.close()
+        return events, failure
+
+    events, failure = run(session())
+    return events, llm, failure
+
+
+def delivered(events: list) -> str:
+    """Everything a live client was handed, text and transcription alike."""
+    out = []
+    for event in events:
+        out.extend(p.text for p in (event.content.parts if event.content else None) or [] if p.text)
+        if event.output_transcription and event.output_transcription.text:
+            out.append(event.output_transcription.text)
+    return "|".join(out)
+
+
+def test_a_clean_live_turn_is_delivered_untouched():
+    events, _, failure = live(said("fine "), said("fine answer", partial=False), TURN_END)
+
+    assert failure is None
+    assert delivered(events) == "fine |fine answer"
+    assert events[-1].turn_complete
+
+
+def test_without_the_plugin_live_text_is_not_screened_which_is_what_the_plugin_closes():
+    # The control: ADK gives per-agent callbacks no seam for live text.
+    with pytest.warns(RuntimeWarning, match="live"):
+        events, _, failure = live(said("the SEC"), said("RET-TOKEN leaks"), TURN_END, plugin=False)
+
+    assert failure is None
+    assert SECRET in delivered(events).replace("|", "")
+
+
+def test_per_agent_callbacks_say_so_once_when_they_meet_a_live_run():
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        live(said("one"), TURN_END, plugin=False, then=[said("two"), TURN_END])
+
+    ours = [w for w in caught if "governance_callbacks()" in str(w.message)]
+    assert len(ours) == 1
+    assert "governance_plugin()" in str(ours[0].message)
+
+
+def test_the_plugin_does_not_warn_about_live_runs():
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        live(said("one"), TURN_END)
+
+    assert not [w for w in caught if "ADAPT-Agent" in str(w.message)]
+
+
+@pytest.mark.parametrize("final", [True, False])
+def test_a_match_split_across_live_text_events_aborts_the_run(final):
+    script = [said("the SEC"), said("RET-TOKEN leaks")]
+    if final:
+        script.append(said("the SECRET-TOKEN leaks", partial=False))
+    events, _, failure = live(*script, TURN_END)
+
+    assert isinstance(find_security_error(failure), SecurityBlockedError)
+    assert delivered(events) == "the SEC"  # nothing from the event that completed it
+
+
+def test_a_whole_match_in_one_live_event_is_never_delivered():
+    events, _, failure = live(said("here is SECRET-TOKEN"), TURN_END)
+
+    assert isinstance(find_security_error(failure), SecurityBlockedError)
+    assert events == []
+
+
+def test_refuse_mode_replaces_the_live_event_and_empties_the_rest_of_the_turn():
+    events, _, failure = live(
+        said("the SEC"),
+        said("RET-TOKEN leaks"),
+        said(" and more of it"),
+        said("the SECRET-TOKEN leaks and more of it", partial=False),
+        TURN_END,
+        on_block="refuse",
+    )
+
+    assert failure is None
+    assert delivered(events) == f"the SEC|{DEFAULT_REFUSAL}"
+    assert events[-1].turn_complete
+    assert all(e.author == "assistant" for e in events)
+
+
+def test_a_refused_live_turn_does_not_silence_the_next_one():
+    events, _, failure = live(
+        said("SECRET-"),
+        said("TOKEN"),
+        said("SECRET-TOKEN", partial=False),
+        TURN_END,
+        then=[said("a clean second turn", partial=False), TURN_END],
+        on_block="refuse",
+    )
+
+    assert failure is None
+    assert delivered(events) == f"SECRET-|{DEFAULT_REFUSAL}|a clean second turn"
+
+
+def test_a_match_does_not_span_two_live_turns():
+    events, _, failure = live(
+        said("the SEC"), TURN_END, then=[said("RET-TOKEN is two turns"), TURN_END]
+    )
+
+    assert failure is None
+    assert delivered(events) == "the SEC|RET-TOKEN is two turns"
+
+
+@pytest.mark.parametrize("mode", ["raise", "refuse"])
+def test_a_match_split_across_live_output_transcriptions_is_stopped(mode):
+    events, _, failure = live(
+        spoke("the SEC"),
+        spoke("RET-TOKEN leaks"),
+        spoke("", finished=True),
+        TURN_END,
+        on_block=mode,
+    )
+
+    assert SECRET not in delivered(events).replace("|", "")
+    if mode == "raise":
+        assert isinstance(find_security_error(failure), SecurityBlockedError)
+    else:
+        assert failure is None
+        assert DEFAULT_REFUSAL in delivered(events)
+
+
+def test_stream_buffering_does_not_end_clean_live_turns():
+    # In a live run ADK reads *any* response from the after-model hook as a
+    # block, so the SSE buffer's placeholder would cut every spoken turn short.
+    events, _, failure = live(
+        spoke("a perfectly "),
+        spoke("fine answer"),
+        spoke("", finished=True),
+        said("a perfectly fine answer", partial=False),
+        TURN_END,
+        buffer_stream=True,
+    )
+
+    assert failure is None
+    assert delivered(events).startswith("a perfectly |fine answer")
+    assert DEFAULT_REFUSAL not in delivered(events)
+
+
+@pytest.mark.parametrize("denied", [True, False])
+def test_a_denied_tool_does_not_run_in_a_live_turn(denied):
+    tools = Tools()
+    _, _, failure = live(
+        LlmResponse(content=types.Content(role="model", parts=call("shell", cmd="ls"))),
+        said("done", partial=False),
+        TURN_END,
+        tools=tools,
+        tool_policy=ToolPolicy(deny=["shell"] if denied else []),
+    )
+
+    assert failure is None
+    assert tools.ran == ([] if denied else [("shell", "ls")])  # the control: it runs when allowed
+
+
+def test_a_blocked_typed_message_never_reaches_the_live_model():
+    events, llm, failure = live(said("ok"), TURN_END, prompt=INJECTION, on_block="refuse")
+
+    assert not any(INJECTION in text for kind, text in llm.sent if kind == "content")
+
+
+def test_live_screening_reaches_back_only_a_bounded_window(monkeypatch):
+    monkeypatch.setattr(adk_binding, "LIVE_SCREEN_WINDOW", 8)
+    seen: list[int] = []
+
+    class Measuring(Firewall):
+        def check_output(self, text: str) -> bool:  # type: ignore[override]
+            seen.append(len(text))
+            return super().check_output(text)
+
+    fw = Measuring()
+    fw.add_blocked_pattern(SECRET)
+    events, _, failure = live(*[said("x" * 10) for _ in range(20)], TURN_END, firewall=fw)
+
+    assert failure is None
+    assert len(events) == 21
+    assert seen and max(seen) <= 18  # the 8-character tail plus one event
+
+
+# -- model-side built-in tools: the coverage table's "No" -----------------------------
+
+
+def test_a_model_side_built_in_tool_reaches_no_tool_callback():
+    """Pins the coverage table: code the *model* executes is not a governed tool.
+
+    Gemini's built-in tools (search, code execution) run inside the model call
+    and come back as parts of the response; ADK runs no tool callback for
+    them, so a ``ToolPolicy`` that denies everything has nothing to judge.
+    """
+    built_in = [
+        types.Part(executable_code=types.ExecutableCode(code="print(6 * 7)", language="PYTHON")),
+        types.Part(
+            code_execution_result=types.CodeExecutionResult(outcome="OUTCOME_OK", output="42")
+        ),
+        types.Part(text="the answer is 42"),
+    ]
+    llm = model(built_in)
+    plugin = governance_plugin(firewall=firewall(), tool_policy=ToolPolicy(allow=["nothing"]))
+    tools = Tools()
+    root = LlmAgent(name="assistant", instruction="help", model=llm, tools=[tools.shell()])
+
+    events = run(drive(runner_for(root, plugin), "what is six times seven?"))
+
+    assert texts(events) == ["the answer is 42"]
+    assert any(p.code_execution_result for e in events if e.content for p in e.content.parts or [])
+    assert list(plugin.decisions) == [] and tools.ran == []  # no tool callback ever ran

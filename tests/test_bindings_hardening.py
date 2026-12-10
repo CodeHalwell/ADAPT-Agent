@@ -391,6 +391,32 @@ def test_a_threads_loop_is_closed_when_the_thread_ends():
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_closing_a_loop_is_bounded_even_if_an_async_generator_never_finishes_closing(monkeypatch):
+    """A loop is closed from a finalizer and at exit: neither may wait for ever."""
+    monkeypatch.setattr(_governed_module, "CANCEL_GRACE_SECONDS", 0.1)
+    entered = []
+
+    async def stubborn() -> Any:
+        try:
+            yield 1
+        finally:
+            entered.append(True)
+            await asyncio.sleep(3600)  # cleanup that does not come back
+
+    async def start() -> Any:
+        gen = stubborn()
+        await gen.__anext__()
+        return gen
+
+    loop = asyncio.new_event_loop()
+    gen = loop.run_until_complete(start())
+    started = time.monotonic()
+    _governed_module._dispose(loop, os.getpid())
+    assert time.monotonic() - started < 5
+    assert loop.is_closed() and entered == [True]
+    del gen
+
+
 def test_a_forked_child_gets_its_own_loop_and_leaves_the_parents_working():
     async def run(prompt: Any) -> str:
         # A worker thread's result reaches the loop through its wake-up pipe:
@@ -973,6 +999,40 @@ def test_claude_hooks_scan_off_the_event_loop(claude):
     assert asyncio.run(main()) not in firewall.threads and "hello" in firewall.inputs
 
 
+def test_claude_hooks_read_a_slow_session_state_off_the_event_loop(claude):
+    """The SDK reads the CLI's messages on this loop: a slow lookup must not hold it."""
+    called_on: list[int] = []
+    ticks: list[float] = []
+
+    def slow_state() -> dict[str, Any]:
+        called_on.append(threading.get_ident())
+        time.sleep(0.3)
+        return {}
+
+    async def coroutine_state() -> dict[str, Any]:
+        called_on.append(threading.get_ident())
+        return {}
+
+    async def main() -> int:
+        async def heartbeat() -> None:
+            while True:
+                ticks.append(time.monotonic())
+                await asyncio.sleep(0.02)
+
+        beating = asyncio.ensure_future(heartbeat())
+        slow = claude.governance_hooks(firewall=Firewall(), state=slow_state)
+        await slow["UserPromptSubmit"][0].hooks[0]({"prompt": "hello"}, "id", None)
+        beating.cancel()
+        native = claude.governance_hooks(firewall=Firewall(), state=coroutine_state)
+        await native["UserPromptSubmit"][0].hooks[0]({"prompt": "hello"}, "id", None)
+        return threading.get_ident()
+
+    loop_thread = asyncio.run(main())
+    assert called_on[0] != loop_thread  # the blocking lookup ran in a worker
+    assert called_on[1] == loop_thread  # an `async def` one is awaited where it belongs
+    assert len(ticks) >= 5  # the loop kept turning while the lookup slept
+
+
 # -- round 2: gate options, advisories, the cache key and its scope -------------------
 
 
@@ -1283,6 +1343,43 @@ def test_a_run_handle_that_cannot_be_weakly_referenced_still_scopes_a_run():
     assert len(runs) == 2  # bounded: the oldest run was let go
     runs.end(third)
     assert len(runs) == 1
+
+
+def test_a_run_collected_while_another_is_being_registered_does_not_deadlock():
+    """The full-suite hang: a weakref callback re-entering the lock it runs under.
+
+    Registering a run allocates its state with the registry's lock held. Any
+    allocation can start a garbage collection, and collecting an earlier run
+    fires the callback that forgets it -- on the same thread, wanting the same
+    lock. Reproduced here without relying on the collector's timing: the state
+    factory itself drops the last reference to the earlier run.
+    """
+
+    class Run:
+        pass
+
+    earlier: list[Any] = [Run()]
+    armed: list[bool] = []
+
+    def factory() -> set[str]:
+        if armed:
+            earlier.clear()  # the earlier run dies here, inside `for_run`
+        return set()
+
+    runs: Any = _common.RunScoped(factory)
+    runs.for_run(earlier[0])
+    assert len(runs) == 1
+    armed.append(True)
+    done = threading.Event()
+    current = Run()
+
+    def register() -> None:
+        runs.for_run(current)
+        done.set()
+
+    threading.Thread(target=register, daemon=True).start()
+    assert done.wait(10), "RunScoped.for_run deadlocked on its own weakref callback"
+    assert len(runs) == 1  # the dead run was forgotten, the new one registered
 
 
 def test_run_screens_keep_one_memory_per_run_and_forget_finished_runs():

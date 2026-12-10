@@ -229,8 +229,12 @@ class MemorySystem:
 
             A match counts as an access (it is what earns an item
             consolidation and spares it eviction) -- except under an empty or
-            whitespace-only ``query``, which matches everything and is a
-            listing, not evidence that any one item was wanted.
+            whitespace-only ``query``. The empty query matches every item and
+            is a listing; a whitespace-only one is matched like any other
+            substring, so it returns the items whose text contains that exact
+            whitespace (a single space matches most prose, a tab very
+            little). Neither is evidence that any one item was wanted, so
+            neither counts as an access.
         """
         memory: Any = self._long_term.values() if from_long_term else self._short_term_memory
         if limit <= 0:

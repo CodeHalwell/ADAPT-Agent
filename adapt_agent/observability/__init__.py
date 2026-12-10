@@ -530,16 +530,21 @@ class AgentObserver:
                     victim = next(iter(self._traces))
                     self._stats["active_traces_evicted"] += 1
                     orphans.append((self._spans.pop(victim, None), "evicted"))
-                    logger.warning(
-                        "AgentObserver evicted an active trace (all %d stored traces are "
-                        "active); its end_trace will be counted as unknown",
-                        self.max_traces,
-                    )
                 del self._traces[victim]
                 self._clock.pop(victim, None)
             snapshot = self._snapshot(record)
 
         for orphan, reason in orphans:
+            if reason == "evicted":
+                # Logged after the lock is released: it is not reentrant, and a
+                # logging handler that writes back into this observer (a
+                # handler forwarding library logs to ``observer.log``) would
+                # wait on it for ever.
+                logger.warning(
+                    "AgentObserver evicted an active trace (all %d stored traces are "
+                    "active); its end_trace will be counted as unknown",
+                    self.max_traces,
+                )
             self._end_orphan_span(orphan, reason)
         return snapshot
 

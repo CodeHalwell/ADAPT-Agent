@@ -241,9 +241,9 @@ separately. Without buffering, therefore:
   every per-chunk check; only the final aggregate response catches it, after
   every piece was shown.
 
-`buffer_stream=True` fixes both. The after-model hook keeps a buffer per model
-call, screens each partial as part of the aggregate so far, and rewrites the
-partial event's content to what is safe to release:
+`buffer_stream=True` fixes both. The after-model hook keeps, per model call, the
+text of every partial it is handed, and rewrites each partial event's content to
+what is safe to release:
 
 | Option | Delivered to the caller | Latency |
 | --- | --- | --- |
@@ -255,11 +255,68 @@ With a holdback, a match longer than `N` characters can have its beginning
 released before it completes: set `N` to at least the longest string your rules
 must catch. Because the hook rewrites the events the `Runner` yields, buffering
 works for a bare `Runner` as well as through the adapter. Live (bidi) runs are
-not buffered. Without a holdback the response is scanned once, when complete;
-with one, the growing text is scanned on every chunk before anything is
-released, which costs more on very long responses.
+not buffered; they are screened event by event instead (see
+[Live runs](#live-bidi-streaming-runs) below).
+
+When the text is screened depends on the holdback:
+
+- **No holdback (`stream_holdback=None`, the default).** Partials are emptied
+  and not screened one by one. When the final (non-partial) response arrives,
+  the hook screens **its own copy of the streamed text** once, then the final
+  response. A match split across chunks is therefore caught even if the final
+  event carries no text, or text that differs from what was streamed. The cost
+  is linear in the response: one scan (two when the final text is not the
+  chunks joined), however many chunks there were. If the model call fails
+  before a final response, nothing was released.
+- **With a holdback.** Every partial triggers a scan of the whole text so far,
+  before anything is released. That is what makes incremental release safe, and
+  it costs more on very long responses (each chunk rescans the aggregate).
 
 ---
+
+
+### Live (bidi-streaming) runs
+
+`runner.run_live` is a different ADK flow. The model's text is yielded to the
+caller as it arrives and **no model callback sees it**; `after_model_callback`
+runs only on the accumulated output transcription, and ADK treats *any*
+response that hook returns as a block. `buffer_stream` and `stream_holdback`
+therefore do not apply to a live run (and do not disturb one). What governs it:
+
+| In a live run | `governance_plugin()` | `governance_callbacks()` alone |
+| --- | --- | --- |
+| Tool calls and results | governed; an ask becomes a block | same |
+| Typed user message, finished input transcription | screened before the model gets it | same |
+| Output transcription (spoken output) | screened; a flagged turn is ended | same |
+| Text output | screened per event, with the tail of the turn | **not screened** — a `RuntimeWarning` says so once |
+| Audio / binary parts | not screened (only their transcription) | not screened |
+
+The plugin uses ADK's `on_event_callback`, which runs on every event before the
+`Runner` yields or stores it. Each model-authored event's text and output
+transcription is screened together with the last `LIVE_SCREEN_WINDOW` (4096)
+characters the same turn already delivered, so a match split across events is
+caught on the event that completes it. From that event on, the turn is withheld:
+
+- `on_block="raise"` (default): the run aborts; `find_security_error(exc)`
+  gives the `SecurityBlockedError`.
+- `on_block="refuse"`: the event is replaced by the refusal text, and the rest
+  of that turn's text and transcription is emptied; the next turn is delivered
+  normally.
+
+Limits, all of which follow from live output not being recallable:
+
+- what was delivered **before** the match completed stays delivered: with
+  `"the SEC"` then `"RET-TOKEN"`, the caller has seen `"the SEC"`. A match that
+  is whole within one event is never delivered;
+- a match does not span two turns, and a match longer than the window plus one
+  event can be missed;
+- audio is screened only through its transcription, so enable output
+  transcription on the run if spoken output must be screened;
+- an `AgentTool` with `include_plugins=False` has no plugin, live or not.
+
+The live tests in `tests/test_real_google_adk.py` drive the real `run_live`
+flow against a scripted model connection (no network); they do not exercise a
+real Gemini Live session.
 
 ## 4. The adapter: governing the boundary
 
@@ -414,12 +471,14 @@ ADK's tool pipeline (function tools, `AgentTool`, `McpToolset`, `transfer_to_age
 
 Not covered, or covered with limits:
 
-- **Live / bidi streaming** (`run_live`): tool calls go through the same
-  callbacks (per the installed source; not exercised by the test suite), but
-  partial audio/text is not buffered, and an approval cannot pause the call
-  (asks fail closed to blocks). ADK has no seam that holds live output back.
-  If an agent's output must be screened before anyone sees it, serve it over
-  SSE (`run_async`) with `buffer_stream=True`, not live.
+- **Live / bidi streaming** (`run_live`) is screened as it is delivered, not
+  held back: the text before a match completes has already been delivered,
+  audio is screened only through its transcription, `governance_callbacks()`
+  alone does not see live text output (it warns), and an approval cannot pause
+  a live call (asks fail closed to blocks). See
+  [Live runs](#live-bidi-streaming-runs). If an agent's output must be screened
+  before anyone sees any of it, serve it over SSE (`run_async`) with
+  `buffer_stream=True`, not live.
 - **`stream_holdback=N`** releases the start of a match longer than `N`
   characters before the match completes. Set `N` to at least the longest
   string your rules must catch, or leave it `None` (hold the whole response).
