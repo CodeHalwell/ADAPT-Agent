@@ -18,6 +18,7 @@ the implementation or the oracle is wrong; both are short enough to decide.
 from __future__ import annotations
 
 import ast
+import operator
 import asyncio
 import re
 from typing import Any
@@ -366,6 +367,9 @@ def _not_a_bool(value: Any) -> Any:
     return value
 
 
+_ORDERINGS = {"Lt": operator.lt, "LtE": operator.le, "Gt": operator.gt, "GtE": operator.ge}
+
+
 def _kinds_mix(left: Any, right: Any) -> bool:
     if isinstance(left, bool) == isinstance(right, bool):
         return False
@@ -373,11 +377,13 @@ def _kinds_mix(left: Any, right: Any) -> bool:
 
 
 def _same(names: list[str], thunks: list[Any]) -> bool:
-    """An equality / membership chain where a bool never meets a number."""
+    """A comparison chain in which a bool is never taken for a number."""
     left = thunks[0]()
     for name, thunk in zip(names, thunks[1:], strict=True):
         right = thunk()
-        if name in ("Eq", "NotEq"):
+        if name in _ORDERINGS:
+            holds = _ORDERINGS[name](_not_a_bool(left), _not_a_bool(right))
+        elif name in ("Eq", "NotEq"):
             if _kinds_mix(left, right):
                 raise TypeError("a bool is not a number")
             holds = (left == right) == (name == "Eq")
@@ -397,41 +403,26 @@ def _quantity(node: ast.expr) -> ast.expr:
     return ast.Call(ast.Name("_num", ast.Load()), [node], [])
 
 
-_ORDERINGS = (ast.Lt, ast.LtE, ast.Gt, ast.GtE)
-
-
 class _RestrictMul(ast.NodeTransformer):
     """Python, minus the two things the sandbox deliberately refuses."""
 
     def visit_Compare(self, node: ast.Compare) -> ast.AST:
         self.generic_visit(node)
-        if not any(isinstance(op, _ORDERINGS) for op in node.ops):
-            # Lazily, as a chain is: a later operand is not evaluated once an
-            # earlier link is false.
-            thunks = [
-                ast.Lambda(ast.arguments([], [], None, [], [], None, []), operand)
-                for operand in (node.left, *node.comparators)
-            ]
-            names = [ast.Constant(type(op).__name__) for op in node.ops]
-            return ast.copy_location(
-                ast.Call(
-                    ast.Name("_same", ast.Load()),
-                    [ast.List(names, ast.Load()), ast.List(thunks, ast.Load())],
-                    [],
-                ),
-                node,
-            )
-        operands = [node.left, *node.comparators]
-        for index, op in enumerate(node.ops):
-            if isinstance(op, _ORDERINGS):
-                for side in (index, index + 1):
-                    if not (
-                        isinstance(operands[side], ast.Call)
-                        and getattr(operands[side].func, "id", "") == "_num"
-                    ):
-                        operands[side] = _quantity(operands[side])
-        node.left, node.comparators = operands[0], operands[1:]
-        return node
+        # Lazily, as a chain is: a later operand is not evaluated once an
+        # earlier link is false.
+        thunks = [
+            ast.Lambda(ast.arguments([], [], None, [], [], None, []), operand)
+            for operand in (node.left, *node.comparators)
+        ]
+        names = [ast.Constant(type(op).__name__) for op in node.ops]
+        return ast.copy_location(
+            ast.Call(
+                ast.Name("_same", ast.Load()),
+                [ast.List(names, ast.Load()), ast.List(thunks, ast.Load())],
+                [],
+            ),
+            node,
+        )
 
     def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
         self.generic_visit(node)
