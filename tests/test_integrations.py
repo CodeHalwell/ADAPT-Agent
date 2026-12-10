@@ -349,9 +349,13 @@ def test_claude_hooks_block_tool_input_injection():
 
     hooks = ca.governance_hooks(firewall=_firewall(), agent_id="assistant")
     callback = hooks["PreToolUse"][0].hooks[0]
-    clean = asyncio.run(callback({"tool_input": {"content": "hello"}}, "id", {}))
+    clean = asyncio.run(
+        callback({"tool_name": "Write", "tool_input": {"content": "hello"}}, "id", {})
+    )
     assert clean == {}
-    blocked = asyncio.run(callback({"tool_input": {"content": INJECTION}}, "id", {}))
+    blocked = asyncio.run(
+        callback({"tool_name": "Write", "tool_input": {"content": INJECTION}}, "id", {})
+    )
     assert blocked["decision"] == "block"
     assert "assistant" in blocked["reason"]
 

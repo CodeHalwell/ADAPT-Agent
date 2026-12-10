@@ -182,6 +182,30 @@ def test_an_object_that_gives_up_no_text_but_holds_objects_is_not_called_clean()
     assert UNSCANNABLE in decision.threats
 
 
+def test_an_opaque_object_in_a_runs_input_or_output_does_not_refuse_the_run():
+    """A resumed run state or a graph state holds a model client and no text.
+
+    Only a tool result is attacker-shaped as a whole, so only there is an
+    object that gives up no text treated as unread. Text beside the object is
+    still screened.
+    """
+
+    class Client:
+        def __init__(self) -> None:
+            self.pool = object()
+
+    class RunState:
+        def __init__(self) -> None:
+            self.model = Client()
+            self.turn = 2
+
+    gate = _gate()
+    assert gate.scan_input({"input": RunState()}) == []
+    assert gate.scan_output({"result": RunState()}) == []
+    assert gate.scan_input({"input": RunState(), "prompt": ATTACK}) != []
+    assert UNSCANNABLE in gate.check_tool_result("fetch", {"page": RunState()}).threats
+
+
 def test_an_object_with_text_and_a_client_attached_is_judged_on_its_text():
     class Client:
         def __init__(self) -> None:

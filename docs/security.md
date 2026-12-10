@@ -448,9 +448,12 @@ reach in a payload. Four things about *how* it reads were added in 0.7.0:
   enough to hide a line-anchored `SYSTEM:` turn.
 - **Objects.** An object's own string, bytes and built-in container attributes
   are read (a tool returning `Page(body=…)`), and failing that `str()` of it
-  when its class defines one. Objects it refers to are not opened; an object
-  that yields no text at all but holds such objects is `unscannable`, not
-  clean.
+  when its class defines one. Objects it refers to are not opened. In a
+  **tool result**, an object that yields no text at all but holds such objects
+  is `unscannable`, not clean. In a run's input or output it is disregarded:
+  those payloads routinely carry a framework object that holds a model client
+  and no text (a resumed run state, a handle in a graph state), and any text
+  beside it is still screened.
 - **A time budget.** `max_scan_seconds=30.0` by default (`None` disables it).
   The clock is read between strings; text left unread when it runs out is
   reported as `scan_timeout`, which blocks like any other threat.

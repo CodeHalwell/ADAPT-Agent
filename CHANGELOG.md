@@ -57,7 +57,7 @@ read *Behaviour changes* first.
 
 - **The gate reads more and refuses what it cannot read:** strings inside
   JSON-encoded strings, an object's own attributes and its `str()` rendering;
-  an opaque object is `unscannable`. New threat labels `scan_timeout`
+  an opaque object in a tool result is `unscannable`. New threat labels `scan_timeout`
   (`GovernanceGate(max_scan_seconds=30.0)`), `encoded_content_unscanned`,
   `tool:invalid_name` and `policy:error`. **Inputs that used to pass may block.**
 - A bool in a policy ordering comparison or arithmetic is an evaluation error

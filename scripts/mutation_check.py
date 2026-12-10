@@ -1192,9 +1192,17 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-incomplete-not-reported",
         _GATE,
-        "        threats = [UNSCANNABLE] if walk.incomplete else []",
+        "        threats = [UNSCANNABLE] if unread else []",
         "        threats = []",
         "a payload the walk could not finish is flagged unscannable",
+        tests=_TESTS_GATE,
+    ),
+    Mutant(
+        "gate-opaque-refuses-run-input",
+        _GATE,
+        'if opaque_is_unread or reason != "opaque"]',
+        "]",
+        "an object holding a client and no text does not refuse a run's input or output",
         tests=_TESTS_GATE,
     ),
     Mutant(

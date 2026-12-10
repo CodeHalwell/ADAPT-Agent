@@ -198,7 +198,15 @@ class TextExtraction(NamedTuple):
             ``"budget"`` (more than :data:`_MAX_WALK_NODES` objects),
             ``"stream"`` (a one-shot iterator or async iterator, which cannot
             be read without consuming it from its owner), ``"error"`` (a
-            container that raised while being iterated). Empty when complete.
+            container that raised while being iterated), ``"opaque"`` (an
+            object that gave up no text and holds objects the walk does not
+            open). Empty when complete.
+
+    The gate treats every reason as ``unscannable`` for a tool result. For a
+    run's input and output it disregards ``"opaque"`` alone: those payloads
+    routinely carry framework objects that hold a model client or a run
+    context and no text (a resumed run state, a graph state with a handle in
+    it), and refusing them would refuse ordinary runs.
     """
 
     texts: list[str]
@@ -971,7 +979,9 @@ class GovernanceGate:
         if self.firewall is None and self.defense is None:
             return []
 
-        texts, threats = self._texts_to_scan(payload)
+        # ``role_aware`` is False only for a tool result, the one payload that
+        # is attacker-shaped as a whole: there an opaque object is unread text.
+        texts, threats = self._texts_to_scan(payload, opaque_is_unread=not role_aware)
         trusted: frozenset[str] = frozenset()
         if role_aware and self.trusted_roles and self.defense is not None:
             trusted = _texts_of_roles(payload, self.trusted_roles)
@@ -1012,7 +1022,9 @@ class GovernanceGate:
                 return
             yield text
 
-    def _texts_to_scan(self, payload: Any) -> tuple[list[str], list[str]]:
+    def _texts_to_scan(
+        self, payload: Any, *, opaque_is_unread: bool = False
+    ) -> tuple[list[str], list[str]]:
         """The distinct texts of ``payload`` to scan, and the threats found walking it.
 
         Each distinct string is scanned once. Scanning it again cannot change a
@@ -1021,7 +1033,8 @@ class GovernanceGate:
         rest of the bounded history.
         """
         walk = walk_texts(payload)
-        threats = [UNSCANNABLE] if walk.incomplete else []
+        unread = [reason for reason in walk.incomplete if opaque_is_unread or reason != "opaque"]
+        threats = [UNSCANNABLE] if unread else []
         texts = list(dict.fromkeys(walk.texts))
         if self.max_payload_chars is not None:
             if sum(len(text) for text in texts) > self.max_payload_chars:

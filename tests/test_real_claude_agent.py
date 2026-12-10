@@ -41,7 +41,12 @@ BASE = {"session_id": "s1", "transcript_path": "/tmp/t.jsonl", "cwd": "/work"}
 
 
 def _hints(td: Any) -> dict[str, Any]:
-    return typing.get_type_hints(td)
+    # typing_extensions' version strips its own ``NotRequired`` wrapper; on
+    # Python 3.13 the standard one leaves it in place and the literal's values
+    # are then one level further down.
+    import typing_extensions
+
+    return typing_extensions.get_type_hints(td)
 
 
 def assert_conforms(output: dict[str, Any], event: str) -> None:
