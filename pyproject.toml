@@ -252,12 +252,11 @@ warn_no_return = true
 
 [[tool.mypy.overrides]]
 # `pkg.*` matches `pkg` and every submodule, so one entry per top-level package.
+# Only packages the code imports statically belong here: an SDK loaded through
+# importlib needs no entry, and mypy reports an entry nothing uses.
 module = [
     "langgraph.*",
-    "langchain.*",
-    "langchain_core.*",
     "agent_framework.*",
-    "pydantic_ai.*",
     "crewai.*",
     "agents.*",
     "claude_agent_sdk.*",
@@ -267,10 +266,8 @@ module = [
     # Optional LLM-provider SDKs (imported lazily by adapt_agent.optimization.providers)
     "anthropic.*",
     "openai.*",
-    "mistralai.*",
     "cohere.*",
     "boto3.*",
-    "botocore.*",
     # Optional timeout-capable regex engine (adapt_agent.optimization.metrics)
     "regex.*",
     "huggingface_hub.*",

@@ -1836,10 +1836,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "defense-classifier-fails-open",
         _DEFENSE,
-        "        except Exception as exc:\n            return self._classifier_failed(exc)\n"
-        "        return verdict if verdict is not None else _CLEAN",
-        "        except Exception:\n            return _CLEAN\n"
-        "        return verdict if verdict is not None else _CLEAN",
+        '        return _Finding(CLASSIFIER_ERROR, type(exc).__name__, "text")',
+        "        return _CLEAN",
         "a classifier that raises or times out blocks the input",
         tests=_TESTS_DETECTOR,
     ),

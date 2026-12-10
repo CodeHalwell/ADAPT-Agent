@@ -105,6 +105,7 @@ def _row_record(result: ExampleResult, limit: int) -> dict[str, Any]:
         "error_type": result.error_type,
         "transient": result.transient,
         "transient_metrics": list(result.transient_metrics),
+        "not_applicable": list(getattr(result, "not_applicable", ()) or ()),
         "metric_errors": dict(result.metric_errors),
         "latency": result.latency,
         "attempts": result.attempts,
@@ -146,6 +147,7 @@ def results_document(
             "n_metric_errors": report.n_metric_errors,
             "n_agent_errors": report.n_agent_errors,
             "transient_by_metric": dict(report.transient_by_metric),
+            "n_not_applicable": dict(getattr(report, "n_not_applicable", {}) or {}),
         }
     )
     return {
@@ -217,7 +219,8 @@ def to_junit(
     report's ``failure_threshold`` -- and carries the expected and actual
     values in the failure body. A row the agent raised on is an ``<error>``;
     a row dropped as a transient infrastructure fault is ``<skipped>`` (it
-    was not measured). Stored rows only (``max_results`` bounds them).
+    was not measured), and so is a metric that does not apply to a row (a
+    reference metric on a row with no ``expected``). Stored rows only (``max_results`` bounds them).
 
     Once the document approaches ``max_bytes``, failure bodies are reduced to
     their one-line message; cases are never dropped, so the pass/fail counts
@@ -250,6 +253,12 @@ def to_junit(
                 counts["skipped"] += 1
                 ET.SubElement(
                     case, "skipped", message="dropped as a transient infrastructure fault"
+                )
+                continue
+            if metric in (getattr(result, "not_applicable", ()) or ()):
+                counts["skipped"] += 1
+                ET.SubElement(
+                    case, "skipped", message="not applicable to this row (no reference)"
                 )
                 continue
             if result.error is not None and not result.transient:
@@ -391,7 +400,8 @@ def compare_runs(
     runs carry one (stable across reordering), otherwise by position -- which
     is flagged in ``warnings``, because inserting a row then shifts every match.
     A row excluded as transient on either side is not compared for the metric
-    it lost.
+    it lost, and neither is a metric that was not applicable to the row on
+    either side (its stored score is a placeholder, not a measurement).
 
     Args:
         tolerance: How far a metric's aggregate may drop before it counts as a
@@ -471,9 +481,12 @@ def compare_runs(
         # Comparing only the first let a repeated id carry a regression unseen.
         for position, c_row in enumerate(cur_rows[key]):
             b_row = base_group[min(position, len(base_group) - 1)]
-            skip = set(c_row.get("transient_metrics") or ()) | set(
-                b_row.get("transient_metrics") or ()
-            )
+            skip = {
+                metric
+                for row in (c_row, b_row)
+                for field in ("transient_metrics", "not_applicable")
+                for metric in row.get(field) or ()
+            }
             for metric in sorted(set(c_row.get("scores", {})) & set(b_row.get("scores", {}))):
                 if metric in skip:
                     continue
