@@ -417,6 +417,7 @@ def test_closing_a_loop_is_bounded_even_if_an_async_generator_never_finishes_clo
     del gen
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork is POSIX only")
 def test_a_forked_child_gets_its_own_loop_and_leaves_the_parents_working():
     async def run(prompt: Any) -> str:
         # A worker thread's result reaches the loop through its wake-up pipe:

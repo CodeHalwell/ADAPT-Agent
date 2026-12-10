@@ -206,6 +206,11 @@ the agent again as it runs:
 | `on_llm_start` — before every later model call | A new **tool** is governed in place before the model can call it. A new **handoff** is replaced by a governed copy for the following turns; for the turn in progress the SDK had already offered the original, so if the model takes it on that turn the gate judges it in `on_llm_end` and a block raises `SecurityBlockedError`. |
 | `on_tool_start` / `on_tool_end` | A function tool that reaches execution without this gate's guardrail — in practice a tool of an **MCP server added mid-run**, listed before the server was governed — is judged here. A hook cannot substitute a result, so a block (or an ask nobody approved) aborts the run; the SDK wraps it in `agents.UserError` (`find_security_block`). |
 
+On the oldest supported SDK (0.22.x) an MCP server added between `govern_tools`
+and the run is handled by that last row too: a denied call aborts the run
+instead of returning a refusal to the model. The server is not called either
+way.
+
 The rule against editing what you passed in still holds: a late handoff is
 governed as a copy in a new `handoffs` list, and the list or `Handoff` object
 you assigned is left as it was. A tool with no client-side seam that is added

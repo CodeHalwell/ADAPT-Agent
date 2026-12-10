@@ -787,10 +787,19 @@ def test_an_mcp_server_added_after_govern_tools_is_governed():
     oa.govern_tools(agent, tool_policy=ToolPolicy(deny=["drop_table"]))
     agent.mcp_servers.append(server)
 
-    _run(agent)
-
+    # Current SDKs list a server's tools after the agent's start hook, so the
+    # late server is governed like any other and the model reads a refusal.
+    # Older ones (the supported floor) list them first: there the call is
+    # judged in the agent's tool hook, which can only abort the run. Either
+    # way the server is never called.
+    try:
+        _run(agent)
+    except Exception as aborted:  # noqa: BLE001 - the SDK wraps it
+        block = oa.find_security_block(aborted)
+        assert block is not None and block.threats == ["tool:denied:drop_table"]
+    else:
+        assert "tool:denied:drop_table" in _last_tool_output(model)
     assert server.calls == []
-    assert "tool:denied:drop_table" in _last_tool_output(model)
 
 
 def test_an_mcp_server_added_mid_run_is_backstopped_at_the_tool_hook():
