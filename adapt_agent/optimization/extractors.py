@@ -136,6 +136,32 @@ def _unwrap_crewai_output(value: Any) -> Any:
     return getattr(value, "raw", None)
 
 
+def _is_crewai_task_output(value: Any) -> bool:
+    """CrewAI ``TaskOutput``: one task's raw text plus the task it answers."""
+    return (
+        isinstance(getattr(value, "raw", None), str)
+        and hasattr(value, "description")
+        and hasattr(value, "agent")
+    )
+
+
+def _is_model_response(value: Any) -> bool:
+    """Pydantic AI ``ModelResponse``: ``kind == "response"`` plus ``parts``."""
+    return getattr(value, "kind", None) == "response" and isinstance(
+        getattr(value, "parts", None), Sequence
+    )
+
+
+def _unwrap_model_response(value: Any) -> Any:
+    """Join the text parts; tool calls and thinking parts are not the answer."""
+    texts = [
+        part.content
+        for part in value.parts
+        if getattr(part, "part_kind", None) == "text" and isinstance(part.content, str)
+    ]
+    return "".join(texts)
+
+
 def _is_claude_result_message(value: Any) -> bool:
     """Claude Agent SDK ``ResultMessage``: final ``result`` text + ``subtype``.
 
@@ -235,6 +261,9 @@ def _message_role(item: Any) -> str | None:
             role = _role_token(getattr(item, name, None))
             if role is not None:
                 return role
+        kind = getattr(item, "kind", None)  # Pydantic AI ModelRequest / ModelResponse
+        if kind in ("request", "response") and hasattr(item, "parts"):
+            return "assistant" if kind == "response" else "other"
         content = getattr(item, "content", None)
         if content is not None and hasattr(content, "parts"):
             role = _role_token(getattr(content, "role", None))
@@ -265,10 +294,17 @@ def _is_maf_response(value: Any) -> bool:
 
 
 def _unwrap_maf_response(value: Any) -> Any:
+    messages = getattr(value, "messages", None)
+    # ``text`` concatenates every message. A response normally holds only the
+    # agent's own, but if a user or tool message is in there the message list
+    # is read instead, so the role rules apply and the prompt is not scored.
+    if isinstance(messages, Sequence) and not isinstance(messages, (str, bytes)):
+        if any(_message_role(message) == "other" for message in messages):
+            return messages
     text = getattr(value, "text", None)
     if isinstance(text, str) and text.strip():
         return text
-    return getattr(value, "messages", None)
+    return messages
 
 
 def _is_chat_message(value: Any) -> bool:
@@ -279,7 +315,10 @@ def _is_chat_message(value: Any) -> bool:
     """
     if not hasattr(value, "content"):
         return False
-    return hasattr(value, "role") or hasattr(value, "type")
+    if hasattr(value, "role") or hasattr(value, "type"):
+        return True
+    # Claude Agent SDK messages carry neither: ``AssistantMessage(content=[...])``.
+    return type(value).__name__.lower().endswith("message")
 
 
 def _unwrap_chat_message(value: Any) -> Any:
@@ -371,6 +410,8 @@ _BUILTIN_EXTRACTORS: list[tuple[str, ExtractorPredicate, ExtractorFn]] = [
     ("pydantic_ai_result", _is_pydantic_ai_result, _unwrap_pydantic_ai_result),
     ("openai_agents_result", _is_openai_agents_result, _unwrap_openai_agents_result),
     ("crewai_output", _is_crewai_output, _unwrap_crewai_output),
+    ("crewai_task_output", _is_crewai_task_output, _unwrap_crewai_output),
+    ("pydantic_ai_model_response", _is_model_response, _unwrap_model_response),
     ("claude_result_message", _is_claude_result_message, _unwrap_claude_result_message),
     ("microsoft_agent_framework_response", _is_maf_response, _unwrap_maf_response),
     ("chat_message", _is_chat_message, _unwrap_chat_message),

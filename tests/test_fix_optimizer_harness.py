@@ -250,3 +250,109 @@ def test_judge_usage_stays_with_its_own_row_under_concurrency():
         n: float(n) for n in range(1, 9)
     }
     assert report.usage["judge_input_tokens"] == sum(range(1, 9))
+
+
+# -- hung synchronous calls are bounded ------------------------------------------
+
+
+@pytest.mark.timing
+def test_an_agent_that_hangs_on_every_row_stops_the_evaluation():
+    from adapt_agent.optimization.evaluation import HungAgentError
+
+    release = threading.Event()
+    started = []
+
+    def agent(question):
+        started.append(question)
+        release.wait(10)
+        return question
+
+    harness = EvaluationHarness(exact_match(), timeout=0.05, max_hung_calls=3)
+    try:
+        with pytest.raises(HungAgentError, match="max_hung_calls=3") as info:
+            harness.evaluate(agent, rows(20))
+        assert isinstance(info.value, FatalEvaluationError)
+        assert len(started) == 3  # three threads abandoned, not twenty
+    finally:
+        release.set()
+
+
+@pytest.mark.timing
+def test_late_finishers_stop_counting_as_hung():
+    def agent(question):
+        if question in ("q0", "q1"):
+            time.sleep(0.15)
+        return question
+
+    harness = EvaluationHarness(exact_match(), timeout=0.05, max_hung_calls=2)
+    report = harness.evaluate(agent, rows(2))
+    assert report.n_errors == 2
+    time.sleep(0.3)  # both overrunning calls have returned by now
+    assert harness.evaluate(lambda q: q, rows(3)).score == 1.0
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5])
+def test_a_nonsense_max_hung_calls_is_refused(bad):
+    with pytest.raises(ValueError, match="max_hung_calls"):
+        EvaluationHarness(exact_match(), max_hung_calls=bad)
+
+
+def test_harness_cache_flag_warns_that_it_does_nothing():
+    with pytest.warns(DeprecationWarning, match="no effect"):
+        EvaluationHarness(exact_match(), cache=True)
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        EvaluationHarness(exact_match())
+        EvaluationHarness(exact_match(), cache=False)
+
+
+# -- row guards -------------------------------------------------------------------
+
+
+def test_a_row_guard_can_stop_a_pass_and_no_report_is_built():
+    from adapt_agent.optimization.evaluation import row_guard
+
+    class Guard:
+        def __init__(self):
+            self.seen = []
+
+        def before_row(self):
+            if len(self.seen) >= 3:
+                raise RuntimeError("enough")
+
+        def after_row(self, result):
+            self.seen.append(result.index)
+
+    calls = []
+    guard = Guard()
+    with row_guard(guard), pytest.raises(RuntimeError, match="enough"):
+        EvaluationHarness(exact_match()).evaluate(lambda q: calls.append(q) or q, rows(10))
+    assert calls == ["q0", "q1", "q2"] and guard.seen == [0, 1, 2]
+    # Outside the block the harness is unguarded again.
+    assert EvaluationHarness(exact_match()).evaluate(lambda q: q, rows(10)).score == 1.0
+
+
+def test_a_row_guard_stops_an_async_pass_too():
+    from adapt_agent.optimization.evaluation import row_guard
+
+    class Guard:
+        seen = 0
+
+        def before_row(self):
+            if self.seen >= 4:
+                raise RuntimeError("enough")
+
+        def after_row(self, result):
+            self.seen += 1
+
+    async def agent(question):
+        return question
+
+    async def run():
+        with row_guard(Guard()):
+            return await EvaluationHarness(exact_match()).aevaluate(agent, rows(10))
+
+    with pytest.raises(RuntimeError, match="enough"):
+        asyncio.run(run())

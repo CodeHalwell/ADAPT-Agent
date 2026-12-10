@@ -20,6 +20,7 @@ import logging
 import math
 import re
 import threading
+import warnings
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -160,6 +161,17 @@ class RowTimeoutError(AdaptError):
     """
 
 
+class HungAgentError(FatalEvaluationError):
+    """Too many calls to the agent overran ``timeout`` and are still running.
+
+    A synchronous call that overruns cannot be killed, only abandoned on its
+    thread. A few of those are the price of moving on; an agent that hangs on
+    row after row would otherwise leave one live thread (and whatever
+    connection it holds) per row for as long as the process lives. Once
+    ``max_hung_calls`` abandoned calls are still running the evaluation stops.
+    """
+
+
 _AUTH_TAGS = ("Authentication", "Permission", "InvalidAPIKey")
 
 
@@ -208,12 +220,19 @@ def is_fatal_metric_error(exc: BaseException) -> bool:
     return False
 
 
-def _call_with_timeout(runner: Callable[[Any], Any], payload: Any, timeout: float) -> Any:
+def _call_with_timeout(
+    runner: Callable[[Any], Any],
+    payload: Any,
+    timeout: float,
+    abandoned: list[threading.Thread] | None = None,
+) -> Any:
     """Run ``runner(payload)`` on a helper thread, giving up after ``timeout`` seconds.
 
     Python cannot kill a thread, so a call that never returns keeps its
     (daemon) thread; what this buys is that the *evaluation* moves on. The
     caller's ``contextvars`` are carried across, so tracing context survives.
+    A thread given up on is appended to ``abandoned`` so the caller can bound
+    how many are left running.
     """
     context = contextvars.copy_context()
     box: dict[str, Any] = {}
@@ -228,6 +247,8 @@ def _call_with_timeout(runner: Callable[[Any], Any], payload: Any, timeout: floa
     worker.start()
     worker.join(timeout)
     if worker.is_alive():
+        if abandoned is not None:
+            abandoned.append(worker)
         raise RowTimeoutError(f"the agent did not answer within {timeout:g}s")
     if "error" in box:
         raise box["error"]
@@ -648,10 +669,6 @@ class EvaluationHarness:
             ``1.0`` (the default) keeps the historical "only a perfect score
             passes" behaviour; lower it for continuous-score metrics so the
             failure set used by proposers isn't flooded with near-misses.
-        cache: Reserved flag for future result memoization. Currently a no-op:
-            ``evaluate`` always re-runs the agent so results stay correct even
-            for stateful/impure agents. Kept so callers can opt in later without
-            a signature change; setting it does **not** enable any caching today.
         output_extractor: Optional post-processor applied to each raw agent
             output before scoring (and before storing on the result record).
             Pass :func:`adapt_agent.optimization.extractors.extract_output_text`
@@ -680,9 +697,20 @@ class EvaluationHarness:
             (``error_type="RowTimeoutError"``, score 0) and the evaluation
             moves on; it is not retried. On the synchronous path the call runs
             on a helper thread, which Python cannot kill -- a call that truly
-            never returns keeps that (daemon) thread. On :meth:`aevaluate` the
-            coroutine is cancelled. Covers the agent call only: give an LLM
-            judge its own request timeout on its provider.
+            never returns keeps that (daemon) thread, and whatever connection
+            or lock it holds, until the process exits. Give the agent's own
+            client a timeout as well; this one is the backstop. On
+            :meth:`aevaluate` the coroutine is cancelled, which does stop it.
+            Covers the agent call only: give an LLM judge its own request
+            timeout on its provider.
+        max_hung_calls: How many abandoned synchronous calls may still be
+            running at once (default 8). When a call would be started beyond
+            that the evaluation stops with :class:`HungAgentError` instead of
+            leaking a thread per row. Calls that finish late stop counting.
+        cache: Deprecated and without effect; passing ``True`` warns. The
+            harness always re-runs the agent. An optimizer reuses measurements
+            itself (``cache_evaluations``) and persists them with
+            ``checkpoint_path``.
 
     A metric that cannot grade anything as configured -- a judge whose SDK is
     not installed, or whose API key is rejected -- stops the evaluation with
@@ -704,12 +732,28 @@ class EvaluationHarness:
         retry: RetryPolicy | None = None,
         conversation_input: str | Callable[[list[dict[str, Any]], Any], Any] = "messages",
         timeout: float | None = None,
+        max_hung_calls: int = 8,
     ):
         if timeout is not None and (
             isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0
         ):
             raise ValueError(f"timeout must be a positive number of seconds, got {timeout!r}")
         self.timeout = timeout
+        if isinstance(max_hung_calls, bool) or not isinstance(max_hung_calls, int):
+            raise ValueError(f"max_hung_calls must be an integer, got {max_hung_calls!r}")
+        if max_hung_calls < 1:
+            raise ValueError(f"max_hung_calls must be at least 1, got {max_hung_calls!r}")
+        self.max_hung_calls = max_hung_calls
+        self._abandoned: list[threading.Thread] = []
+        self._abandoned_lock = threading.Lock()
+        if cache:
+            warnings.warn(
+                "EvaluationHarness(cache=True) has no effect and will be removed: the harness "
+                "always re-runs the agent. Optimizers reuse measurements themselves "
+                "(cache_evaluations=True, the default) and persist them with checkpoint_path.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         if not callable(conversation_input) and conversation_input not in ("messages", "text"):
             raise ValueError(
                 "conversation_input must be 'messages', 'text', or a callable "
@@ -958,6 +1002,20 @@ class EvaluationHarness:
         except TypeError:
             return float(self.retry.delay_for(exc, attempt))
 
+    def _check_hung_calls(self, timeout: float) -> None:
+        """Refuse to start another timed call while too many abandoned ones still run."""
+        with self._abandoned_lock:
+            self._abandoned[:] = [t for t in self._abandoned if t.is_alive()]
+            hung = len(self._abandoned)
+        if hung >= self.max_hung_calls:
+            raise HungAgentError(
+                f"{hung} calls to the agent overran timeout={timeout:g}s and are still "
+                f"running (max_hung_calls={self.max_hung_calls}). The agent is hanging, not "
+                "failing; the evaluation was stopped rather than abandon a thread per row. "
+                "Give the agent's own client a timeout, or use an async agent with "
+                "aevaluate(), whose calls can be cancelled."
+            )
+
     def _call_with_retry(
         self, runner: Callable[[Any], Any], payload: Any, index: int
     ) -> tuple[Any, int, Exception | None]:
@@ -970,7 +1028,14 @@ class EvaluationHarness:
                 timeout = getattr(self, "timeout", None)
                 if timeout is None:
                     return runner(payload), attempt, None
-                return _call_with_timeout(runner, payload, timeout), attempt, None
+                self._check_hung_calls(timeout)
+                return (
+                    _call_with_timeout(runner, payload, timeout, self._abandoned),
+                    attempt,
+                    None,
+                )
+            except HungAgentError:
+                raise
             except Exception as exc:  # non-fatal: retry if transient, else record
                 elapsed = time.monotonic() - started
                 if not self._should_retry_agent(exc, attempt, elapsed=elapsed):
@@ -1611,6 +1676,7 @@ class _Accumulator:
 
 
 __all__ = [
+    "HungAgentError",
     "RowTimeoutError",
     "is_fatal_metric_error",
     "row_guard",
