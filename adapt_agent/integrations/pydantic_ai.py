@@ -477,7 +477,7 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
                 ),
                 None,
             )
-            if field is None or not dataclasses.is_dataclass(parameters):
+            if field is None or not _is_dataclass_instance(parameters):
                 return
             offered = list(getattr(parameters, field))
             state = self._state(ctx, [])
@@ -495,7 +495,7 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
                     kept.append(tool)
             if len(kept) != len(offered):
                 request_context.model_request_parameters = dataclasses.replace(
-                    parameters, **{field: kept}  # type: ignore[arg-type]
+                    parameters, **{field: kept}
                 )
 
         async def after_model_request(
@@ -630,6 +630,9 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
                     "report_only": decision.report_only,
                 },
             )
+
+    def _is_dataclass_instance(value: Any) -> bool:
+        return dataclasses.is_dataclass(value) and not isinstance(value, type)
 
     def _hosted_tool_name(tool: Any) -> str:
         # `unique_id` is the tool's kind ("web_search"), or the kind and an id

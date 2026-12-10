@@ -424,8 +424,8 @@ class CrewAIGovernance:
         # Raising here would replace whatever exception the block is exiting
         # with, so the innermost block still open is closed instead.
         with self._open_lock:
-            stack = self._open_blocks.pop() if self._open_blocks else None
-        if stack is None:
+            orphan = self._open_blocks.pop() if self._open_blocks else None
+        if orphan is None:
             raise RuntimeError(
                 "CrewAIGovernance.__exit__ without a matching __enter__: no `with` block "
                 "of these hooks is open."
