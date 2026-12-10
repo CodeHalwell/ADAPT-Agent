@@ -249,6 +249,30 @@ full.
 `tests/test_real_<framework>.py` (offline, with a scripted model); "unverified"
 means the seam is the same code path but nothing in the test matrix drives it.
 
+## What each binding governs
+
+Read a row as: with the binding named installed as its section describes, is
+this surface governed *before* the effect — before the tool runs, before the
+model reads the text, before the caller sees the answer? **Yes** means it is.
+**Partly** means it is with the limit stated. **No** means the framework gives
+the binding no seam, and the cell says what to do instead: in every such case,
+leave the capability off the agent, using the framework's own configuration.
+
+<!-- coverage-table:start (generated from adapt_agent/integrations/_coverage.py; tests/test_integrations_coverage.py compares them) -->
+| Binding | Model input | Model output | Tool call | Tool result | Provider-hosted tools | Streamed output | Sub-agents, handoffs |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| LangGraph (`governance_middleware`) | **Yes** — every model call; not the system prompt | **Yes** — every model response | **Yes** — policy, arguments, tool-scoped rules | **Partly** — content yes; `ToolMessage.artifact` no | **No** — a provider's server-side tool never reaches the `ToolNode`; do not bind one | **Partly** — `screen_stream=True` holds each message; off by default, and tokens then precede a block | **Partly** — middleware is per agent; add `governance_callback_handler()` for the whole run (abort-only) |
+| Pydantic AI (`governance_capability`) | **Yes** — prompt, history, tool returns; not instructions | **Yes** — text, thinking, structured output | **Yes** — policy, arguments, tool-scoped rules | **Yes** — local, MCP and deferred results | **Partly** — offered only if the `ToolPolicy` allows the name; arguments unseen, return screened after the model read it | **Yes** — `buffer_streams=True` (default) holds the response | **Partly** — a delegate agent's run does not inherit the capability; give it one |
+| CrewAI (`governance_hooks`) | **Yes** — kickoff inputs and every model call | **Yes** — every model response and task output | **Yes** — policy, arguments, tool-scoped rules | **Yes** — replaced or raised | **No** — a tool the model provider runs has no CrewAI hook; do not configure one | **Partly** — chunks cannot be held; `CrewAIAdapter` drains the stream before returning | **Partly** — every crew, agent and flow inside the `with` block; A2A delegation is not hooked |
+| OpenAI Agents SDK (`govern_tools` + `governance_run_hooks`) | **Yes** — every agent's model call, with the run hooks; `governance_guardrails` alone covers the entry agent | **Partly** — the final answer (output guardrail); each response as input to the next call; `govern_stream` for streams | **Partly** — function and MCP tools fully; `ComputerTool` and `LocalShellTool` by name only | **Partly** — function and MCP results replaced or raised; shell, apply-patch, custom and computer results can only abort | **No** — web search, file search, code interpreter, image generation and hosted MCP run at OpenAI; `govern_tools` warns; leave them off the agent | **Partly** — `govern_stream()` / `run_streamed` hold each response; a bare streamed run is fail-open | **Partly** — handoff targets and agents-as-tools are governed by `govern_tools`; a nested `as_tool` run does not inherit run hooks |
+| Claude Agent SDK (`governance_hooks`) | **Partly** — the user prompt (`UserPromptSubmit`); tool results at `PostToolUse`; not the transcript the CLI keeps | **Partly** — no hook sees assistant text; `ClaudeAgentSDKAdapter` screens the drained result | **Yes** — built-in and MCP tools, at `PreToolUse` | **Partly** — replaced at `PostToolUse`; a built-in tool may reject the replacement | **Partly** — the CLI's web tools are tools like any other and reach the hooks; unverified against a live CLI | **No** — an assistant message already streamed cannot be recalled; use the adapter | **Yes** — hooks cover the main agent and every sub-agent |
+| Google ADK (`governance_plugin`) | **Yes** — the user message and every model request | **Yes** — every model response | **Yes** — policy, arguments, tool-scoped rules | **Yes** — function tools, `AgentTool`, `McpToolset` | **No** — a model-side built-in tool (search, code execution) fires no tool callback; leave it off the agent | **Partly** — `buffer_stream=True` holds SSE output (off by default); live / bidi runs are never held | **Partly** — every agent in the `App`; an `AgentTool` with `include_plugins=False` is not |
+| Microsoft Agent Framework (`governance_bundle`) | **Yes** — the caller's input and every model call | **Yes** — every model response's text | **Yes** — policy, arguments, tool-scoped rules | **Yes** — function and MCP tools | **No** — provider-hosted tools bypass function middleware; `mcp_tool_options()` for MCP, otherwise leave them off | **Yes** — `buffer_streams=True` (default) holds the response | **Partly** — one bundle per agent, or per run; a workflow needs it on each agent |
+<!-- coverage-table:end -->
+
+Nothing in the table screens binary content, and none of it is a sandbox: a
+tool that is allowed runs with whatever access it has.
+
 ---
 
 ## LangGraph / LangChain v1

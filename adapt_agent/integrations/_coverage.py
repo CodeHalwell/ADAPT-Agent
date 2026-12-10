@@ -154,8 +154,8 @@ COVERAGE: Final[dict[str, tuple[str, dict[str, Cell]]]] = {
             ),
             "hosted_tools": (
                 "partial",
-                "tools the CLI runs go through the hooks; behaviour against a live CLI "
-                "is unverified",
+                "the CLI's web tools are tools like any other and reach the hooks; "
+                "unverified against a live CLI",
             ),
             "stream": (
                 "no",
