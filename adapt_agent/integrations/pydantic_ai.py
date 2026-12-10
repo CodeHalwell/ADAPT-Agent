@@ -135,11 +135,16 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
-from adapt_agent.core.governance import GovernanceGate, ToolDecision, ToolPolicy
+from adapt_agent.core.governance import (
+    DEFAULT_MAX_SCAN_SECONDS,
+    GovernanceGate,
+    ToolDecision,
+    ToolPolicy,
+)
 from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.integrations._common import (
     as_state,
@@ -189,6 +194,8 @@ def governance_capability(
     block_on_violation: bool = True,
     agent_id: str = "agent",
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     on_tool_violation: str = "raise",
     approvals: bool = True,
     buffer_streams: bool = True,
@@ -227,6 +234,8 @@ def governance_capability(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
         on_tool_violation=on_tool_violation,
         approvals=approvals,
         buffer_streams=buffer_streams,
@@ -337,6 +346,8 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
             block_on_violation: bool = True,
             agent_id: str = "agent",
             tool_policy: ToolPolicy | None = None,
+            trusted_roles: Iterable[str] = (),
+            max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
             on_tool_violation: str = "raise",
             approvals: bool = True,
             buffer_streams: bool = True,
@@ -356,6 +367,9 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
                 block_on_violation=block_on_violation,
                 agent_id=agent_id,
                 tool_policy=tool_policy,
+                trusted_roles=trusted_roles,
+                max_scan_seconds=max_scan_seconds,
+                observer=observer,
             )
             self.on_tool_violation = on_tool_violation
             self.approvals = approvals
@@ -603,6 +617,8 @@ def governance_output_validator(
     block_on_violation: bool = True,
     agent_id: str = "agent",
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
 ) -> Callable[[Any], Any]:
     """Build an output validator that screens a Pydantic AI result.
 
@@ -634,6 +650,8 @@ def governance_output_validator(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
     )
     _reject_unsupported(resolved)
 
@@ -689,6 +707,8 @@ def install_governance(
     block_on_violation: bool = True,
     agent_id: str = "agent",
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
 ) -> Any:
     """Register output governance on an existing ``agent`` in place and return it.
 
@@ -721,6 +741,8 @@ def install_governance(
             block_on_violation=block_on_violation,
             agent_id=agent_id,
             tool_policy=tool_policy,
+            trusted_roles=trusted_roles,
+            max_scan_seconds=max_scan_seconds,
         )
     )
     return agent

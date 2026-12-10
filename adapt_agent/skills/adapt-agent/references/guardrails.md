@@ -545,7 +545,8 @@ from adapt_agent.adversarial import AdversarialDefense
 from adapt_agent.core import PolicyEnforcer
 from adapt_agent.security import Firewall
 
-config = json.loads(open("config.json").read())
+with open("config.json", encoding="utf-8") as handle:
+    config = json.load(handle)
 fw_config = config.get("firewall", {})
 firewall = Firewall(max_content_length=fw_config.get("max_content_length", 10_000))
 for pattern in fw_config.get("blocked_patterns", []):

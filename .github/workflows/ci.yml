@@ -123,14 +123,13 @@ jobs:
   # `floor` pins the direct requirements to exact versions (the lowest release
   # each `>=` floor admits); transitive dependencies are left to the resolver.
   # The pins below were found by bisecting each framework's releases locally
-  # (whole suite, Python 3.12, uv's resolver). pip resolves transitive
-  # dependencies here, so a conflict the bisect did not meet is possible: the
-  # job stays non-blocking until it has been seen green once; then remove
-  # `continue-on-error` so the floors bind.
+  # (whole suite, Python 3.12, uv's resolver). The job is BLOCKING: all seven
+  # floors were green on the 0.7.0 release commit, so a red one means a floor
+  # in pyproject.toml is no longer true and has to be raised (or the code
+  # fixed), not waved through.
   frameworks-floor:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:

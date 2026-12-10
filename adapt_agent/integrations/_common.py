@@ -7,12 +7,19 @@ import hashlib
 import inspect
 import threading
 import uuid
+import weakref
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, cast
 
-from adapt_agent.core.governance import GovernanceGate, ToolPolicy, walk_texts
-from adapt_agent.exceptions import AdaptError, SecurityBlockedError
+from adapt_agent.core.governance import (
+    DEFAULT_MAX_SCAN_SECONDS,
+    GovernanceGate,
+    ToolPolicy,
+    walk_texts,
+)
+from adapt_agent.exceptions import SecurityBlockedError
+from adapt_agent.observability import describe_error
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from adapt_agent.adversarial import AdversarialDefense
@@ -34,6 +41,9 @@ def build_gate(
     block_on_violation: bool = True,
     agent_id: str = _DEFAULT_AGENT_ID,
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
+    observer: Any = None,
 ) -> GovernanceGate:
     """Return the supplied gate, or build one from individual controls.
 
@@ -42,13 +52,21 @@ def build_gate(
     one-off. Passing ``gate=`` together with a control is refused: the gate
     already carries its own, so the extra one could only be dropped, and a
     ``firewall=`` or ``tool_policy=`` that is accepted and then never consulted
-    looks exactly like one that is working.
+    looks exactly like one that is working. The same holds for the gate's
+    options, ``trusted_roles`` and ``max_scan_seconds``.
 
     ``agent_id`` is the exception, because it identifies the *binding* rather
     than the controls. Sharing one gate across a graph is exactly the case where
     each agent needs its own label: returning the gate unchanged raised errors
     naming the shared gate while the hook traced the same invocation under the
-    binding's id, so one violation was attributed two different ways.
+    binding's id, so one violation was attributed two different ways. A
+    relabelled gate is a *view* of the shared one (see :func:`gate_view`): every
+    control and option is read from the shared gate each time, so a change made
+    to it later reaches every binding.
+
+    ``observer`` receives the detector's *advisories* -- findings below the
+    defense's ``min_confidence``, which never block -- as ``"info"`` log
+    entries. It does nothing without a defense, and never changes a verdict.
     """
     if gate is not None:
         dropped = [
@@ -61,15 +79,110 @@ def build_gate(
             )
             if value is not None
         ]
+        if tuple(trusted_roles or ()):
+            dropped.append("trusted_roles")
+        if max_scan_seconds != DEFAULT_MAX_SCAN_SECONDS:
+            dropped.append("max_scan_seconds")
         if dropped:
             raise ValueError(
                 f"gate= was passed together with {', '.join(dropped)}, which would be "
                 "ignored: a shared gate carries its own controls. Configure them on the "
                 "GovernanceGate, or drop gate= and pass the controls directly."
             )
-        if agent_id == _DEFAULT_AGENT_ID or agent_id == gate.agent_id:
+        relabel = agent_id not in (_DEFAULT_AGENT_ID, gate.agent_id)
+        return gate_view(gate, agent_id=agent_id if relabel else None, observer=observer)
+    built = GovernanceGate(
+        firewall=firewall,
+        defense=defense,
+        policy_enforcer=policy_enforcer,
+        block_on_violation=block_on_violation,
+        agent_id=agent_id,
+        tool_policy=tool_policy,
+        trusted_roles=trusted_roles or (),
+        max_scan_seconds=max_scan_seconds,
+    )
+    return gate_view(built, observer=observer)
+
+
+# -- gate views: a per-binding label and advisory sink over a shared gate -------------
+
+
+class _GateView(GovernanceGate):
+    """A :class:`GovernanceGate` that *is* another gate, under its own label.
+
+    It shares the other gate's attribute dictionary, so every control and
+    option -- including ones a later release adds -- is the shared gate's, live.
+    Only two things are the view's own, kept in slots so they never leak into
+    the shared state: the ``agent_id`` it reports under, and the observer its
+    detector's advisories go to.
+    """
+
+    __slots__ = ("_view_agent_id", "_view_observer", "_view_tap")
+
+    _view_agent_id: str | None
+    _view_observer: Any
+    _view_tap: tuple[Any, Any] | None
+
+    @property
+    def agent_id(self) -> str:
+        own = self._view_agent_id
+        return own if own is not None else cast(str, self.__dict__["agent_id"])
+
+    @agent_id.setter
+    def agent_id(self, value: str) -> None:
+        if self._view_agent_id is not None:
+            self._view_agent_id = value
+        else:
+            self.__dict__["agent_id"] = value
+
+    @property
+    def defense(self) -> Any:
+        inner = self.__dict__.get("defense")
+        observer = self._view_observer
+        if inner is None or observer is None:
+            return inner
+        tap = self._view_tap
+        if tap is None or tap[0] is not inner:
+            tap = self._view_tap = (inner, _tap_defense(inner, observer, self))
+        return tap[1]
+
+    @defense.setter
+    def defense(self, value: Any) -> None:
+        self.__dict__["defense"] = value
+
+
+def gate_view(
+    gate: GovernanceGate, *, agent_id: str | None = None, observer: Any = None
+) -> GovernanceGate:
+    """``gate`` itself, or a live view of it with its own label / advisory sink.
+
+    Returns ``gate`` unchanged when neither is asked for (or when there is no
+    defense for an observer to listen to). A view of a view keeps the label and
+    the sink it already has unless given new ones.
+    """
+    if isinstance(gate, _GateView):
+        agent_id = agent_id if agent_id is not None else gate._view_agent_id
+        observer = observer if observer is not None else gate._view_observer
+        if agent_id == gate._view_agent_id and observer is gate._view_observer:
             return gate
-        return GovernanceGate(
+    wants_tap = (
+        observer is not None
+        and gate.defense is not None
+        and callable(getattr(observer, "log", None))
+    )
+    if agent_id is None and not wants_tap:
+        return gate
+    try:
+        view = object.__new__(_GateView)
+        view.__dict__ = gate.__dict__
+        view._view_agent_id = agent_id
+        view._view_observer = observer if wants_tap else None
+        view._view_tap = None
+        return view
+    except (AttributeError, TypeError):  # pragma: no cover - a gate without a __dict__
+        if agent_id is None:
+            return gate
+        clone = GovernanceGate(
             firewall=gate.firewall,
             defense=gate.defense,
             policy_enforcer=gate.policy_enforcer,
@@ -77,15 +190,74 @@ def build_gate(
             agent_id=agent_id,
             tool_policy=gate.tool_policy,
             max_payload_chars=gate.max_payload_chars,
+            max_scan_seconds=gate.max_scan_seconds,
+            trusted_roles=gate.trusted_roles,
         )
-    return GovernanceGate(
-        firewall=firewall,
-        defense=defense,
-        policy_enforcer=policy_enforcer,
-        block_on_violation=block_on_violation,
-        agent_id=agent_id,
-        tool_policy=tool_policy,
-    )
+        return clone
+
+
+_TAP_CLASSES: dict[type, type] = {}
+_TAP_LOCK = threading.Lock()
+
+
+def _tap_class(base: type) -> type:
+    with _TAP_LOCK:
+        found = _TAP_CLASSES.get(base)
+        if found is None:
+
+            def analyze_input(self: Any, input_text: str) -> Any:
+                result = cast(Any, base).analyze_input(self, input_text)
+                _report_advisories(self._tap_sink, result)
+                return result
+
+            found = type(
+                f"Observed{base.__name__}",
+                (base,),
+                {
+                    "__slots__": ("_tap_sink",),
+                    "__module__": __name__,
+                    "__adapt_tapped__": True,
+                    "analyze_input": analyze_input,
+                },
+            )
+            _TAP_CLASSES[base] = found
+        return found
+
+
+def _tap_defense(defense: Any, observer: Any, gate: GovernanceGate) -> Any:
+    """``defense``, reporting its advisories to ``observer`` as it analyses.
+
+    The same object in every way that matters -- same class (a subclass of it),
+    same state (it shares the instance dictionary, so the attack history, the
+    custom patterns and any later change are common to both). Falls back to
+    the untouched defense for one that cannot be viewed this way.
+    """
+    try:
+        tapped: Any = object.__new__(_tap_class(type(defense)))
+        tapped.__dict__ = defense.__dict__
+        tapped._tap_sink = (weakref.ref(gate), observer)
+        return tapped
+    except (AttributeError, TypeError):
+        return defense
+
+
+def _report_advisories(sink: Any, result: Any) -> None:
+    """Log a scan's advisories. Never raises and never alters the result."""
+    try:
+        advisories = list(result.get("advisories") or ())
+        if not advisories:
+            return
+        gate_ref, observer = sink
+        gate = gate_ref()
+        agent_id = gate.agent_id if gate is not None else _DEFAULT_AGENT_ID
+        observer.log(
+            "info",
+            f"Advisory findings (below the blocking threshold): {', '.join(advisories)}",
+            agent_id,
+            {"kind": "advisory", "advisories": advisories, "blocking": False},
+        )
+    except Exception:  # noqa: BLE001 - reporting must never affect a verdict
+        return
 
 
 @contextlib.contextmanager
@@ -135,20 +307,11 @@ _MAX_ERROR_SUMMARY = 200
 def error_summary(exc: BaseException) -> str:
     """A description of ``exc`` that is safe to put in a span.
 
-    An exception raised by the framework, the model client or the caller's own
-    tool routinely quotes what it was handling -- a provider's 400 echoes the
-    prompt, a ``KeyError`` names the key, a validation error prints the value.
-    A span status is exported to whichever tracing backend is configured, so
-    that text would leave the process with it. Only the library's own errors
-    (:class:`~adapt_agent.exceptions.AdaptError`), whose messages are written to
-    be content-free, are recorded verbatim; anything else is reduced to its
-    class name, which is what an operator needs to tell a timeout from a crash.
+    :func:`adapt_agent.observability.describe_error`, capped for a span status:
+    the library's own errors by their message, anything else by its class name
+    (a framework's or provider's error text can quote the prompt).
     """
-    name = type(exc).__name__
-    if isinstance(exc, AdaptError):
-        text = str(exc)
-        return text[:_MAX_ERROR_SUMMARY] if text else name
-    return name
+    return describe_error(exc, _MAX_ERROR_SUMMARY)
 
 
 def _accepts_keyword(func: Any, name: str) -> bool:
@@ -201,16 +364,19 @@ class ScreenedItems:
     item's verdict depends only on its text and the controls, so an item that
     was clean when it entered the conversation need not be read again.
 
-    Items are remembered by a digest of their text (``blake2b``, 128 bits,
-    together with the identity of the firewall and detector that judged them),
-    never by object identity -- a framework is free to rebuild its message
-    objects between calls. Only *clean* items are remembered: a flagged one is
-    judged again every time, so a block cannot be cached away, and an item the
-    walker could not read in full is never remembered at all.
+    Items are remembered by a digest of their text (``blake2b``, 128 bits)
+    together with a fingerprint of everything that judged them -- see
+    :func:`controls_fingerprint` -- never by object identity: a framework is
+    free to rebuild its message objects between calls. A control changed in
+    place (a pattern added to a live firewall, a different ``min_confidence``
+    or ``trusted_roles``) changes the fingerprint, so everything is judged
+    again under the new configuration. Only *clean* items are remembered: a
+    flagged one is judged again every time, so a block cannot be cached away,
+    and an item the walker could not read in full is never remembered at all.
 
-    Bounded (least-recently-seen entries are dropped) and thread-safe. A control
-    changed in place afterwards -- a pattern added to a live firewall -- applies
-    to everything not yet seen; build a new binding to re-judge old history.
+    Bounded (least-recently-seen entries are dropped) and thread-safe. One
+    instance belongs to one run -- see :class:`RunScreens` -- so a verdict is
+    never carried from one conversation into another.
     """
 
     def __init__(self, limit: int = 8192) -> None:
@@ -222,12 +388,12 @@ class ScreenedItems:
         return len(self._clean)
 
     @staticmethod
-    def _digest(item: Any, gate: GovernanceGate) -> bytes | None:
+    def _digest(item: Any, prefix: bytes) -> bytes | None:
         walk = walk_texts(item)
         if walk.incomplete:
             return None
         digest = hashlib.blake2b(digest_size=16)
-        digest.update(f"{id(gate.firewall)}:{id(gate.defense)}:".encode())
+        digest.update(prefix)
         for text in walk.texts:
             raw = text.encode("utf-8", "surrogatepass")
             digest.update(len(raw).to_bytes(8, "little"))
@@ -238,8 +404,9 @@ class ScreenedItems:
         """The items not known to be clean, and the digests to mark if they pass."""
         pending: list[Any] = []
         digests: list[bytes] = []
+        prefix = repr(controls_fingerprint(gate)).encode() if self._limit else b""
         for item in items:
-            digest = self._digest(item, gate) if self._limit else None
+            digest = self._digest(item, prefix) if self._limit else None
             if digest is not None:
                 with self._lock:
                     if digest in self._clean:
@@ -256,6 +423,126 @@ class ScreenedItems:
                 self._clean.move_to_end(digest)
             while len(self._clean) > self._limit:
                 self._clean.popitem(last=False)
+
+
+#: Configuration a verdict depends on, read off a firewall or a detector when it
+#: offers no ``config_generation``. Scalars are compared by value; collections
+#: by length, which is exact for the append-only pattern and filter lists.
+_CONFIG_SCALARS = ("max_content_length", "whitelist_mode", "normalize", "min_confidence")
+_CONFIG_SIZED = ("_blocked", "_allowed", "_custom_filters", "_attack_patterns_tuple")
+
+
+def _control_fingerprint(control: Any) -> Any:
+    if control is None:
+        return None
+    # A tapped detector shares its instance dictionary with the caller's: the
+    # dictionary, not the wrapper, is what identifies the control.
+    state = getattr(control, "__dict__", None)
+    identity = id(state) if state is not None else id(control)
+    generation = getattr(control, "config_generation", None)
+    if generation is not None:
+        return (identity, generation() if callable(generation) else generation)
+    scalars = tuple(repr(getattr(control, name, None)) for name in _CONFIG_SCALARS)
+    sizes = []
+    for name in _CONFIG_SIZED:
+        value = getattr(control, name, None)
+        try:
+            sizes.append(len(value) if value is not None else None)
+        except TypeError:
+            sizes.append(id(value))
+    return (identity, scalars, tuple(sizes))
+
+
+def controls_fingerprint(gate: GovernanceGate) -> tuple[Any, ...]:
+    """Everything about ``gate`` that can change the verdict on a clean item.
+
+    The identity of the firewall and the detector, their configuration, and the
+    gate's ``trusted_roles`` (which decides whether the detector reads a
+    message at all). A control that exposes ``config_generation`` -- a counter
+    it bumps on every change -- is trusted to say when it changed; otherwise
+    its documented settings and the sizes of its pattern lists are compared.
+    """
+    return (
+        _control_fingerprint(gate.firewall),
+        _control_fingerprint(gate.defense),
+        tuple(sorted(getattr(gate, "trusted_roles", ()) or ())),
+    )
+
+
+class RunScreens:
+    """One :class:`ScreenedItems` per run, so nothing is remembered across runs.
+
+    A binding object outlives the runs it governs; the clean-item memory must
+    not. Each run is identified by the handle its framework gives every hook
+    of that run:
+
+    * a hashable id (an ADK ``invocation_id``, a run id string) -- kept until
+      :meth:`end` or until ``max_runs`` newer runs have displaced it;
+    * any other object (an OpenAI Agents ``RunContextWrapper``) -- kept, by
+      weak reference, exactly as long as the framework keeps the object;
+    * ``None``, or an object that can be neither hashed nor weakly referenced
+      -- no run can be told from another, so nothing is remembered at all and
+      every call screens everything (correct, merely slower).
+    """
+
+    def __init__(self, max_runs: int = 256, limit: int = 8192) -> None:
+        self._max_runs = max(1, int(max_runs))
+        self._limit = limit
+        self._by_key: OrderedDict[Any, ScreenedItems] = OrderedDict()
+        self._by_object: dict[int, tuple[Any, ScreenedItems]] = {}
+        self._lock = threading.Lock()
+
+    def __len__(self) -> int:
+        return len(self._by_key) + len(self._by_object)
+
+    def for_run(self, run: Any) -> ScreenedItems:
+        """The memory of ``run``; a throwaway one when the run has no identity."""
+        if run is None:
+            return ScreenedItems(limit=0)
+        if isinstance(run, (str, int, bytes)) or (
+            isinstance(run, tuple) and isinstance(run, Hashable)
+        ):
+            with self._lock:
+                found = self._by_key.get(run)
+                if found is None:
+                    found = self._by_key[run] = ScreenedItems(self._limit)
+                    while len(self._by_key) > self._max_runs:
+                        self._by_key.popitem(last=False)
+                else:
+                    self._by_key.move_to_end(run)
+                return found
+        key = id(run)
+        with self._lock:
+            entry = self._by_object.get(key)
+            if entry is not None and entry[0]() is run:
+                return entry[1]
+            try:
+                ref = weakref.ref(run, self._forgetter(key))
+            except TypeError:
+                return ScreenedItems(limit=0)
+            items = ScreenedItems(self._limit)
+            self._by_object[key] = (ref, items)
+            return items
+
+    def _forgetter(self, key: int) -> Any:
+        def forget(ref: Any) -> None:
+            with self._lock:
+                entry = self._by_object.get(key)
+                if entry is not None and entry[0] is ref:
+                    del self._by_object[key]
+
+        return forget
+
+    def end(self, run: Any) -> None:
+        """Drop the memory of a finished run. A no-op for an unknown one."""
+        with self._lock:
+            try:
+                self._by_key.pop(run, None)
+            except TypeError:
+                pass
+            entry = self._by_object.get(id(run))
+            if entry is not None and entry[0]() is run:
+                del self._by_object[id(run)]
 
 
 def scan_history(
@@ -338,7 +625,7 @@ def optional_import(module: str, extra: str, needed_for: str) -> Any:
         return __import__(module, fromlist=["_"])
     except ImportError as exc:  # pragma: no cover - exercised without the SDK
         raise ImportError(
-            f"{needed_for} needs the {module!r} package: " f"pip install 'adapt-agent[{extra}]'."
+            f"{needed_for} needs the {module!r} package: pip install 'adapt-agent[{extra}]'."
         ) from exc
 
 
@@ -431,7 +718,10 @@ __all__ = [
     "optional_import",
     "record_refusal",
     "record_tool_decision",
+    "controls_fingerprint",
+    "gate_view",
     "review_history",
+    "RunScreens",
     "scan_history",
     "ScreenedItems",
     "traced",

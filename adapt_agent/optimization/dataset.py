@@ -321,6 +321,48 @@ class GoldenDataset:
             held.extend(members[cut:])
         return GoldenDataset(kept), GoldenDataset(held)
 
+    def folds(
+        self, k: int = 5, *, seed: int | None = None, stratify_by: str | Any = None
+    ) -> list[tuple[GoldenDataset, GoldenDataset]]:
+        """``k`` cross-validation splits: ``[(train, test), ...]``.
+
+        Every row is in exactly one ``test`` part, and each ``train`` part is
+        the rest. Rows are shuffled with ``seed`` first; with ``stratify_by``
+        (a metadata key or a callable, as in :meth:`split`) each group is
+        dealt across the folds in turn so every fold sees every group.
+        """
+        return [
+            (
+                GoldenDataset(
+                    self._examples[i] for i in range(len(self._examples)) if i not in set(test)
+                ),
+                GoldenDataset(self._examples[i] for i in test),
+            )
+            for test in self.fold_indices(k, seed=seed, stratify_by=stratify_by)
+        ]
+
+    def fold_indices(
+        self, k: int = 5, *, seed: int | None = None, stratify_by: str | Any = None
+    ) -> list[list[int]]:
+        """The row indices of each of ``k`` test folds (see :meth:`folds`)."""
+        n = len(self._examples)
+        if isinstance(k, bool) or not isinstance(k, int) or k < 2:
+            raise ValueError(f"k must be an integer of at least 2, got {k!r}")
+        if k > n:
+            raise ValueError(f"cannot cut {n} row(s) into {k} folds")
+        order = list(range(n))
+        random.Random(seed).shuffle(order)
+        if stratify_by is not None:
+            key = stratify_by if callable(stratify_by) else _metadata_key(stratify_by)
+            groups: dict[str, list[int]] = {}
+            for index in order:
+                groups.setdefault(_stable(key(self._examples[index])), []).append(index)
+            order = [index for members in groups.values() for index in members]
+        folds: list[list[int]] = [[] for _ in range(k)]
+        for position, index in enumerate(order):
+            folds[position % k].append(index)
+        return [sorted(fold) for fold in folds]
+
     def fingerprint(self) -> str:
         """A short, stable hash of the rows (inputs, expected, metadata), in order.
 

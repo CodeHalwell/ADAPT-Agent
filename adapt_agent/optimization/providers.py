@@ -46,8 +46,10 @@ Examples::
 from __future__ import annotations
 
 import asyncio
+import importlib
 import inspect
 import logging
+import math
 import os
 import re
 import threading
@@ -75,48 +77,67 @@ logger = logging.getLogger(__name__)
 
 #: Anthropic: Claude Opus 5.5, the current Opus.
 ANTHROPIC_DEFAULT_MODEL = "claude-opus-5-5"
-#: OpenAI: the OpenAI Agents SDK's own default model (openai-agents 0.26).
+#: OpenAI: the OpenAI Agents SDK's own default model; listed in the openai
+#: SDK's ``ChatModel`` type (openai 3.66).
 OPENAI_DEFAULT_MODEL = "gpt-5.6-luna"
-#: Azure OpenAI takes a *deployment* name the operator chose. Unverified.
-AZURE_OPENAI_DEFAULT_DEPLOYMENT = "gpt-4o-mini"
-#: Google: Google ADK's ``LlmAgent.DEFAULT_MODEL`` (google-adk 2.15).
+#: Azure OpenAI takes a *deployment* name the operator chose, so there is no
+#: default: pass ``model=`` or set ``AZURE_OPENAI_DEPLOYMENT``.
+AZURE_OPENAI_DEFAULT_DEPLOYMENT: str | None = None
+#: Google: Google ADK's ``LlmAgent.DEFAULT_MODEL`` (google-adk 2.16).
 GEMINI_DEFAULT_MODEL = "gemini-3.5-flash"
-#: Unverified (SDK not installed where this table was refreshed).
+#: Mistral: the rolling alias the mistralai SDK's own examples use (3.11).
 MISTRAL_DEFAULT_MODEL = "mistral-large-latest"
 #: Cohere: Command A, the model the cohere SDK's own v2 chat reference uses.
 COHERE_DEFAULT_MODEL = "command-a-03-2025"
-#: Unverified (gateway catalogue, no SDK-shipped evidence).
-GROQ_DEFAULT_MODEL = "llama-3.3-70b-versatile"
-#: Unverified (gateway catalogue, no SDK-shipped evidence).
-TOGETHER_DEFAULT_MODEL = "meta-llama/Llama-3.3-70B-Instruct-Turbo"
-#: Unverified (gateway catalogue, no SDK-shipped evidence).
+#: No default. Groq's catalogue turns over quickly and the id that used to be
+#: the default here (``llama-3.3-70b-versatile``) has been reported retired;
+#: a guessed id fails every call with a 404. Pass ``model=``.
+GROQ_DEFAULT_MODEL: str | None = None
+#: No default. Together retired the previous default
+#: (``meta-llama/Llama-3.3-70B-Instruct-Turbo``) from serverless. Pass ``model=``.
+TOGETHER_DEFAULT_MODEL: str | None = None
+#: OpenRouter: listed on OpenRouter's model catalogue when last checked.
 OPENROUTER_DEFAULT_MODEL = "openai/gpt-4o-mini"
-#: Unverified (whatever the local Ollama server has pulled).
-OLLAMA_DEFAULT_MODEL = "llama3.1"
+#: No default: an Ollama server serves whatever was pulled onto it. Pass ``model=``.
+OLLAMA_DEFAULT_MODEL: str | None = None
 #: Bedrock (``bedrock-runtime`` Converse): Claude Opus 5.5 through the global
 #: cross-region inference profile, as listed in Anthropic's Bedrock model
 #: table. Current models are not invocable by bare model id (on-demand
 #: throughput is refused), so the id carries a profile prefix; use
 #: ``us.``/``eu.``/... instead of ``global.`` to pin a geography.
 BEDROCK_DEFAULT_MODEL = "global.anthropic.claude-opus-5-5"
-#: Unverified (Hub model id, no SDK-shipped evidence).
-HUGGINGFACE_DEFAULT_MODEL = "meta-llama/Llama-3.3-70B-Instruct"
+#: No default: which Hub models are served depends on the inference provider
+#: behind the account, so no single id is safe to assume. Pass ``model=``.
+HUGGINGFACE_DEFAULT_MODEL: str | None = None
 
-#: Every default above, keyed by provider name.
+#: The default model of every provider that has one, keyed by provider name.
 DEFAULT_MODELS: dict[str, str] = {
     "anthropic": ANTHROPIC_DEFAULT_MODEL,
     "openai": OPENAI_DEFAULT_MODEL,
-    "azure_openai": AZURE_OPENAI_DEFAULT_DEPLOYMENT,
     "gemini": GEMINI_DEFAULT_MODEL,
     "mistral": MISTRAL_DEFAULT_MODEL,
     "cohere": COHERE_DEFAULT_MODEL,
-    "groq": GROQ_DEFAULT_MODEL,
-    "together": TOGETHER_DEFAULT_MODEL,
     "openrouter": OPENROUTER_DEFAULT_MODEL,
-    "ollama": OLLAMA_DEFAULT_MODEL,
     "bedrock": BEDROCK_DEFAULT_MODEL,
-    "huggingface": HUGGINGFACE_DEFAULT_MODEL,
 }
+
+#: Providers with no default model: constructing one without ``model=`` raises
+#: ``ValueError`` rather than sending a guessed id that fails on every call.
+MODEL_REQUIRED_PROVIDERS: frozenset[str] = frozenset(
+    {"azure_openai", "groq", "together", "ollama", "huggingface"}
+)
+
+
+def _require_model(provider: str, model: str | None, hint: str) -> str:
+    """``model``, or a ``ValueError`` explaining that ``provider`` has no default."""
+    if isinstance(model, str) and model.strip():
+        return model
+    raise ValueError(
+        f"The {provider!r} provider has no default model: {hint} "
+        f"(for example {provider}:<model> on the command line, model=... in code, "
+        f"or judge.model in a training config)."
+    )
+
 
 #: Substrings identifying Anthropic models that reject user-set sampling
 #: parameters (``temperature`` / ``top_p`` / ``top_k``) with a 400 error.
@@ -351,7 +372,18 @@ class TokenUsage:
 
 
 def _int(value: Any) -> int:
-    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+    """A token count as a non-negative int; anything unusable counts as 0.
+
+    Floats are accepted because the Cohere SDK types its token counts as
+    ``float`` (``9.0``); refusing them recorded every Cohere call as free.
+    """
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return max(value, 0)
+    if isinstance(value, float) and math.isfinite(value):
+        return max(int(value), 0)
+    return 0
 
 
 class ModelProvider(ABC):
@@ -1075,7 +1107,7 @@ class AzureOpenAIProvider(OpenAIProvider):
 
     def __init__(
         self,
-        model: str = AZURE_OPENAI_DEFAULT_DEPLOYMENT,
+        model: str | None = AZURE_OPENAI_DEFAULT_DEPLOYMENT,
         *,
         api_key: str | None = None,
         azure_endpoint: str | None = None,
@@ -1083,6 +1115,11 @@ class AzureOpenAIProvider(OpenAIProvider):
         client: Any = None,
         **kw: Any,
     ):
+        model = _require_model(
+            self.name,
+            model or os.environ.get("AZURE_OPENAI_DEPLOYMENT"),
+            "pass your Azure deployment name as model=, or set AZURE_OPENAI_DEPLOYMENT",
+        )
         super().__init__(model, api_key=api_key, client=client, **kw)
         self._azure_endpoint = azure_endpoint or os.environ.get("AZURE_OPENAI_ENDPOINT")
         self._api_version = api_version or os.environ.get("OPENAI_API_VERSION")
@@ -1123,8 +1160,9 @@ class GroqProvider(_OpenAICompatibleProvider):
     api_key_env = "GROQ_API_KEY"
     default_base_url = "https://api.groq.com/openai/v1"
 
-    def __init__(self, model: str = GROQ_DEFAULT_MODEL, **kw: Any):
-        super().__init__(model, **kw)
+    def __init__(self, model: str | None = GROQ_DEFAULT_MODEL, **kw: Any):
+        hint = "pass a model id from Groq's current model list as model="
+        super().__init__(_require_model(self.name, model, hint), **kw)
 
 
 class TogetherProvider(_OpenAICompatibleProvider):
@@ -1134,8 +1172,9 @@ class TogetherProvider(_OpenAICompatibleProvider):
     api_key_env = "TOGETHER_API_KEY"
     default_base_url = "https://api.together.xyz/v1"
 
-    def __init__(self, model: str = TOGETHER_DEFAULT_MODEL, **kw: Any):
-        super().__init__(model, **kw)
+    def __init__(self, model: str | None = TOGETHER_DEFAULT_MODEL, **kw: Any):
+        hint = "pass a model id from Together's current serverless list as model="
+        super().__init__(_require_model(self.name, model, hint), **kw)
 
 
 class OpenRouterProvider(_OpenAICompatibleProvider):
@@ -1160,8 +1199,11 @@ class OllamaProvider(_OpenAICompatibleProvider):
     api_key_env = "OLLAMA_API_KEY"
     default_base_url = "http://localhost:11434/v1"
 
-    def __init__(self, model: str = OLLAMA_DEFAULT_MODEL, *, api_key: str | None = None, **kw: Any):
-        super().__init__(model, api_key=api_key or "ollama", **kw)
+    def __init__(
+        self, model: str | None = OLLAMA_DEFAULT_MODEL, *, api_key: str | None = None, **kw: Any
+    ):
+        hint = "pass the name of a model pulled onto the server (see `ollama list`) as model="
+        super().__init__(_require_model(self.name, model, hint), api_key=api_key or "ollama", **kw)
 
 
 #: Gemini finish reasons meaning the vendor withheld or blocked the output.
@@ -1421,14 +1463,22 @@ class MistralProvider(ModelProvider):
 
     def _get_client(self) -> Any:
         if self._client is None:
+            # mistralai 2.x moved the client to ``mistralai.client``; 1.x has
+            # it at the top level.
             try:
-                from mistralai import Mistral  # lazy
-            except ImportError as exc:  # pragma: no cover
-                raise ImportError("MistralProvider requires 'mistralai'") from exc
+                module = importlib.import_module("mistralai.client")
+                mistral_cls = module.Mistral
+            except (ImportError, AttributeError):
+                try:
+                    mistral_cls = importlib.import_module("mistralai").Mistral
+                except (ImportError, AttributeError) as exc:
+                    raise ImportError(
+                        "MistralProvider requires 'mistralai' (pip install mistralai)"
+                    ) from exc
             client_kwargs: dict[str, Any] = {"api_key": self._api_key}
             if self.timeout is not None:
                 client_kwargs["timeout_ms"] = int(self.timeout * 1000)  # the SDK takes ms
-            self._client = Mistral(**client_kwargs)
+            self._client = mistral_cls(**client_kwargs)
         return self._client
 
     def complete(self, prompt: str, **overrides: Any) -> str:
@@ -1596,8 +1646,6 @@ class BedrockProvider(ModelProvider):
                     "mode": "standard",
                 }
             if options:
-                import importlib
-
                 # botocore ships with boto3.
                 config_cls = importlib.import_module("botocore.config").Config
                 client_kwargs["config"] = config_cls(**options)
@@ -1664,13 +1712,14 @@ class HuggingFaceProvider(ModelProvider):
 
     def __init__(
         self,
-        model: str = HUGGINGFACE_DEFAULT_MODEL,
+        model: str | None = HUGGINGFACE_DEFAULT_MODEL,
         *,
         api_key: str | None = None,
         client: Any = None,
         **kw: Any,
     ):
-        super().__init__(model, **kw)
+        hint = "pass a Hub model id your inference provider serves as model="
+        super().__init__(_require_model(self.name, model, hint), **kw)
         self._api_key = (
             api_key or os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACEHUB_API_TOKEN")
         )
@@ -1812,6 +1861,7 @@ __all__ = [
     "StructuredOutputUnsupported",
     "TokenUsage",
     "DEFAULT_MODELS",
+    "MODEL_REQUIRED_PROVIDERS",
     "register_provider",
     "available_providers",
     "get_provider",

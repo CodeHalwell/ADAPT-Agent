@@ -90,6 +90,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import fnmatch
 import sys
 import uuid
@@ -97,9 +98,18 @@ import warnings
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
-from adapt_agent.core.governance import ALLOW, ASK, BLOCK, GovernanceGate, ToolDecision, ToolPolicy
+from adapt_agent.core.governance import (
+    ALLOW,
+    ASK,
+    BLOCK,
+    DEFAULT_MAX_SCAN_SECONDS,
+    GovernanceGate,
+    ToolDecision,
+    ToolPolicy,
+)
 from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.integrations._common import (
+    RunScreens,
     ScreenedItems,
     as_state,
     build_gate,
@@ -117,6 +127,11 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 #: ``on_tool_violation`` values.
 _TOOL_VIOLATION_MODES = ("refuse", "raise")
+
+#: What the chat layer has screened clean in the run the agent layer opened.
+_RUN_ITEMS: contextvars.ContextVar[ScreenedItems | None] = contextvars.ContextVar(
+    "adapt_maf_run_items", default=None
+)
 
 #: Bounded walk over MAF ``Content`` trees (a function result can hold content
 #: that holds content). Deep enough for any real payload; a cyclic or
@@ -597,6 +612,8 @@ def governance_function_middleware(
     block_on_violation: bool = True,
     agent_id: str = "agent",
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     on_tool_violation: str = "refuse",
     approvals: bool = True,
     observer: Any = None,
@@ -634,6 +651,9 @@ def governance_function_middleware(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
+        observer=observer,
     )
 
     def _refuse_or_raise(context: Any, decision: ToolDecision, refusal: str) -> None:
@@ -754,6 +774,8 @@ def governance_chat_middleware(
     block_on_violation: bool = True,
     agent_id: str = "agent",
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     screen_output: bool = True,
     buffer_streams: bool = True,
     observer: Any = None,
@@ -784,10 +806,16 @@ def governance_chat_middleware(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
+        observer=observer,
     )
     # The request is the whole conversation, re-sent on every step of the tool
-    # loop: a message screened clean on an earlier step is not read again.
-    seen = ScreenedItems()
+    # loop: a message screened clean on an earlier step of *this run* is not
+    # read again. The run is the one the agent layer opened; a chat layer
+    # installed on its own has only the session to tell conversations apart,
+    # and without either nothing is remembered.
+    sessions = RunScreens()
 
     async def adapt_model_call_governance(
         context: Any, call_next: Callable[[], Awaitable[None]]
@@ -798,6 +826,9 @@ def governance_chat_middleware(
         ]
         # In a worker: a regex pass over a long history would otherwise stall
         # every other request on the loop.
+        seen = _RUN_ITEMS.get()
+        if seen is None:
+            seen = sessions.for_run(getattr(context, "session", None))
         threats = await asyncio.to_thread(scan_history, model_gate, screened, seen)
         if threats and model_gate.block_on_violation:
             raise SecurityBlockedError(
@@ -849,6 +880,8 @@ def governance_middleware(
     observer: Any = None,
     operation: str = "agent_framework.run",
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     on_tool_violation: str = "refuse",
     approvals: bool = True,
     govern_tools: bool = True,
@@ -916,6 +949,9 @@ def governance_middleware(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
+        observer=observer,
     )
     inner: list[Callable[..., Awaitable[None]]] = []
     if govern_tools:
@@ -995,12 +1031,16 @@ def _agent_middleware(
         # label wins when a shared gate and a binding both name themselves, and
         # the span must carry the same one the raised error does.
         span = _Span(observer, resolved.agent_id, operation)
+        # What the chat layer has screened clean belongs to this run alone.
+        scope = _RUN_ITEMS.set(ScreenedItems())
         try:
             await call_next()
         except BaseException as exc:
             # BaseException: `asyncio.CancelledError` must close the span too.
             span.end("error", error_summary(exc))
             raise
+        finally:
+            _RUN_ITEMS.reset(scope)
         if not screen_output:
             span.end("completed")
             return
@@ -1035,6 +1075,8 @@ def governance_bundle(
     block_on_violation: bool = True,
     agent_id: str = "agent",
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     on_tool_violation: str = "refuse",
     approvals: bool = True,
     screen_output: bool = True,
@@ -1074,6 +1116,9 @@ def governance_bundle(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
+        observer=observer,
     )
     members: list[Callable[..., Awaitable[None]]] = [
         _agent_middleware(

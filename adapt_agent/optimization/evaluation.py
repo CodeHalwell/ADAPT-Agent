@@ -23,8 +23,8 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from itertools import islice
 from typing import Any, cast
 
 from adapt_agent.exceptions import AdaptError, FatalEvaluationError
@@ -161,6 +161,30 @@ class RowTimeoutError(AdaptError):
 
 
 _AUTH_TAGS = ("Authentication", "Permission", "InvalidAPIKey")
+
+
+#: The row guard of the pass being run on this thread / task, if any.
+_ROW_GUARD: contextvars.ContextVar[Any] = contextvars.ContextVar("adapt_row_guard", default=None)
+
+
+@contextmanager
+def row_guard(guard: Any) -> Iterator[None]:
+    """Let ``guard`` watch -- and stop -- every pass started inside the block.
+
+    ``guard.before_row()`` is called before each row is started and may raise
+    to abandon the pass; ``guard.after_row(result)`` is called with each
+    finished :class:`ExampleResult`. An optimizer uses this to enforce its run
+    budgets between rows instead of between passes. An exception from
+    ``before_row`` propagates out of :meth:`EvaluationHarness.evaluate`; no
+    report is built, so a partial pass is never scored. With ``concurrency``
+    above one the rows already in flight (at most ``concurrency - 1``) finish
+    first and are counted by ``after_row``.
+    """
+    token = _ROW_GUARD.set(guard)
+    try:
+        yield
+    finally:
+        _ROW_GUARD.reset(token)
 
 
 def is_fatal_metric_error(exc: BaseException) -> bool:
@@ -770,14 +794,28 @@ class EvaluationHarness:
         runner = resolve_runner(agent)
         concurrency = self.concurrency if concurrency is None else concurrency
         self._reset_judge_usage(concurrency)
+        guard = _ROW_GUARD.get()
         if concurrency <= 1:
-            return self._build_report(
-                self._run_one(runner, index, example) for index, example in enumerate(dataset)
-            )
-        return self._build_report(self._threaded_results(runner, dataset, concurrency))
+            return self._build_report(self._serial_results(runner, dataset, guard))
+        return self._build_report(self._threaded_results(runner, dataset, concurrency, guard))
+
+    def _serial_results(
+        self, runner: Callable[[Any], Any], dataset: GoldenDataset, guard: Any
+    ) -> Iterator[ExampleResult]:
+        for index, example in enumerate(dataset):
+            if guard is not None:
+                guard.before_row()
+            result = self._run_one(runner, index, example)
+            if guard is not None:
+                guard.after_row(result)
+            yield result
 
     def _threaded_results(
-        self, runner: Callable[[Any], Any], dataset: GoldenDataset, concurrency: int
+        self,
+        runner: Callable[[Any], Any],
+        dataset: GoldenDataset,
+        concurrency: int,
+        guard: Any = None,
     ) -> Iterator[ExampleResult]:
         """Run examples in a thread pool, yielding results in index order.
 
@@ -795,18 +833,37 @@ class EvaluationHarness:
         out of order, which is fine: the accumulator restores index order.
         """
         examples = enumerate(dataset)
+        stop: BaseException | None = None
+
+        def submit_next(pool: ThreadPoolExecutor, pending: set[Any]) -> None:
+            nonlocal stop
+            if stop is not None:
+                return
+            if guard is not None:
+                try:
+                    guard.before_row()
+                except BaseException as exc:  # stop feeding; drain what is in flight
+                    stop = exc
+                    return
+            nxt = next(examples, None)
+            if nxt is not None:
+                pending.add(pool.submit(self._run_one, runner, nxt[0], nxt[1]))
+
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
-            pending = {
-                pool.submit(self._run_one, runner, index, example)
-                for index, example in islice(examples, concurrency)
-            }
+            pending: set[Any] = set()
+            for _ in range(concurrency):
+                submit_next(pool, pending)
             while pending:
                 done, pending = wait(pending, return_when=FIRST_COMPLETED)
                 for future in done:
-                    nxt = next(examples, None)
-                    if nxt is not None:
-                        pending.add(pool.submit(self._run_one, runner, nxt[0], nxt[1]))
-                    yield future.result()
+                    result = future.result()
+                    if guard is not None:
+                        guard.after_row(result)
+                    submit_next(pool, pending)
+                    if stop is None:
+                        yield result
+        if stop is not None:
+            raise stop
 
     async def aevaluate(
         self, agent: Any, dataset: GoldenDataset, *, concurrency: int | None = None
@@ -833,16 +890,22 @@ class EvaluationHarness:
         self._reset_judge_usage(concurrency)
         accumulator = _Accumulator(self)
         examples = enumerate(dataset)
+        guard = _ROW_GUARD.get()
 
         async def _worker() -> None:
             while True:
+                if guard is not None:
+                    guard.before_row()
                 # Safe without a lock: ``next`` on a shared iterator contains no
                 # await, so the event loop cannot switch coroutines mid-call.
                 try:
                     index, example = next(examples)
                 except StopIteration:
                     return
-                accumulator.add(await self._arun_one(runner, index, example))
+                result = await self._arun_one(runner, index, example)
+                if guard is not None:
+                    guard.after_row(result)
+                accumulator.add(result)
 
         workers = [asyncio.ensure_future(_worker()) for _ in range(max(1, concurrency))]
         try:
@@ -1550,6 +1613,7 @@ class _Accumulator:
 __all__ = [
     "RowTimeoutError",
     "is_fatal_metric_error",
+    "row_guard",
     "EvaluationHarness",
     "EvaluationReport",
     "ExampleResult",

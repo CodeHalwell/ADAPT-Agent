@@ -48,12 +48,16 @@ Example
 
 import asyncio
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from adapt_agent.adapters._governed import GovernedAdapter, Runner, _extract_prompt
 from adapt_agent.adversarial import AdversarialDefense
-from adapt_agent.core.governance import DEFAULT_MAX_PAYLOAD_CHARS, ToolPolicy
+from adapt_agent.core.governance import (
+    DEFAULT_MAX_PAYLOAD_CHARS,
+    DEFAULT_MAX_SCAN_SECONDS,
+    ToolPolicy,
+)
 from adapt_agent.core.middleware import Middleware
 from adapt_agent.core.policy import PolicyEnforcer
 from adapt_agent.exceptions import SecurityBlockedError
@@ -126,6 +130,8 @@ class CrewAIAdapter(GovernedAdapter):
         approve: bool | Callable[..., bool] | None = None,
         max_payload_chars: int | None = DEFAULT_MAX_PAYLOAD_CHARS,
         run_timeout: float | None = None,
+        max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
+        trusted_roles: Iterable[str] = (),
     ):
         # Set before the base constructor, which builds `gate` once to validate.
         self.tool_policy = tool_policy
@@ -141,6 +147,8 @@ class CrewAIAdapter(GovernedAdapter):
             tool_policy=tool_policy,
             max_payload_chars=max_payload_chars,
             run_timeout=run_timeout,
+            max_scan_seconds=max_scan_seconds,
+            trusted_roles=trusted_roles,
         )
         if not hooks and (tool_policy is not None or on_tool_violation is not None or approve):
             raise ValueError(

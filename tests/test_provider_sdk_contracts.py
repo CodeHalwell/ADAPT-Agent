@@ -216,7 +216,7 @@ def test_openai_request_binds_to_real_sdk(cls: type, structured: bool) -> None:
     sdk = pytest.importorskip("openai")
     seen: list[Any] = []
     client = _openai_client(sdk, {"content": "hello"}, "stop", seen)
-    provider = cls(client=client)
+    provider = cls("some-model", client=client) if cls is GroqProvider else cls(client=client)
     create, kwargs = provider._request("hi", {"system": "rubric"})
     _bind(create, kwargs)
     if structured and cls is OpenAIProvider:
@@ -358,3 +358,300 @@ def test_gemini_response_attributes_exist_on_sdk_types() -> None:
     assert {"MAX_TOKENS", "SAFETY"} <= set(types.FinishReason.__members__)
     config = set(types.GenerateContentConfig.model_fields)
     assert {"system_instruction", "response_mime_type", "response_json_schema"} <= config
+
+
+# -- request timeouts (anthropic / openai / google-genai) ---------------------------
+
+
+def test_anthropic_timeout_reaches_the_sdk_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    sdk = pytest.importorskip("anthropic")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    assert AnthropicProvider(timeout=12.5)._get_client().timeout == 12.5
+    injected = sdk.Anthropic(api_key="test")
+    assert AnthropicProvider(client=injected, timeout=7)._get_client().timeout == 7
+
+
+def test_openai_timeout_reaches_the_sdk_client() -> None:
+    sdk = pytest.importorskip("openai")
+    assert OpenAIProvider(api_key="test", timeout=12.5)._get_client().timeout == 12.5
+    injected = sdk.OpenAI(api_key="test")
+    assert OpenAIProvider(client=injected, timeout=7)._get_client().timeout == 7
+
+
+def test_gemini_timeout_is_sent_in_milliseconds() -> None:
+    pytest.importorskip("google.genai")
+    from google.genai import types
+
+    assert "timeout" in types.HttpOptions.model_fields
+    client = GeminiProvider(api_key="test", timeout=12.5)._get_client()
+    assert client._api_client._http_options.timeout == 12500
+
+
+# -- mistralai ---------------------------------------------------------------------
+
+
+def _mistral_sdk() -> Any:
+    """The module holding ``Mistral`` (``mistralai.client`` from 2.0, top level before)."""
+    pytest.importorskip("mistralai")
+    try:
+        module = importlib.import_module("mistralai.client")
+        module.Mistral  # noqa: B018
+        return module
+    except (ImportError, AttributeError):
+        return importlib.import_module("mistralai")
+
+
+def _mistral_client(sdk: Any, message: dict[str, Any], finish: str, seen: list[Any]) -> Any:
+    transport_owner = inspect.signature(sdk.Mistral.__init__).parameters["client"]
+    http = importlib.import_module("httpx2" if "httpx2" in str(transport_owner) else "httpx")
+
+    def handler(request: Any) -> Any:
+        sent = json.loads(request.content)
+        seen.append(sent)
+        return http.Response(
+            200,
+            json={
+                "id": "c",
+                "object": "chat.completion",
+                "created": 1,
+                "model": sent["model"],
+                "choices": [{"index": 0, "finish_reason": finish, "message": message}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11},
+            },
+        )
+
+    return sdk.Mistral(api_key="test", client=http.Client(transport=http.MockTransport(handler)))
+
+
+def test_mistral_request_and_response_through_real_sdk() -> None:
+    from adapt_agent.optimization.providers import MistralProvider
+
+    sdk = _mistral_sdk()
+    seen: list[Any] = []
+    client = _mistral_client(sdk, {"role": "assistant", "content": "ok"}, "stop", seen)
+    provider = MistralProvider(client=client, temperature=0.2, max_tokens=64)
+    assert provider.complete("hi", system="rubric") == "ok"
+    assert seen[0]["messages"][0] == {"role": "system", "content": "rubric"}
+    assert seen[0]["max_tokens"] == 64 and seen[0]["temperature"] == 0.2
+    assert provider.last_usage is not None
+    assert (provider.last_usage.input_tokens, provider.last_usage.output_tokens) == (9, 2)
+
+
+def test_mistral_thinking_chunks_are_not_the_answer_and_length_is_truncation() -> None:
+    from adapt_agent.optimization.providers import MistralProvider
+
+    sdk = _mistral_sdk()
+    content = [
+        {"type": "thinking", "thinking": [{"type": "text", "text": "private reasoning"}]},
+        {"type": "text", "text": "final"},
+    ]
+    client = _mistral_client(sdk, {"role": "assistant", "content": content}, "stop", [])
+    assert MistralProvider(client=client).complete("q") == "final"
+    cut = _mistral_client(sdk, {"role": "assistant", "content": "par"}, "length", [])
+    with pytest.raises(TruncatedResponseError):
+        MistralProvider(client=cut).complete("q")
+
+
+def test_mistral_client_is_built_with_the_sdk_constructor(monkeypatch: pytest.MonkeyPatch) -> None:
+    from adapt_agent.optimization.providers import MistralProvider
+
+    sdk = _mistral_sdk()
+    monkeypatch.setenv("MISTRAL_API_KEY", "test")
+    client = MistralProvider(timeout=12.5)._get_client()
+    assert isinstance(client, sdk.Mistral)
+    assert client.sdk_configuration.timeout_ms == 12500
+    # The SDK retries only when given a retry config, so nothing stacks.
+    assert not isinstance(client.sdk_configuration.retry_config, sdk.utils.RetryConfig)
+    finish = str(sdk.models.ChatCompletionChoice.model_fields["finish_reason"].annotation)
+    assert "length" in finish and "model_length" in finish and "error" in finish
+
+
+# -- cohere ------------------------------------------------------------------------
+
+
+def _cohere_client(sdk: Any, body: dict[str, Any], seen: list[Any]) -> Any:
+    import httpx
+
+    def handler(request: Any) -> Any:
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json={"id": "c", **body})
+
+    return sdk.ClientV2(
+        api_key="test", httpx_client=httpx.Client(transport=httpx.MockTransport(handler))
+    )
+
+
+def test_cohere_request_and_response_through_real_sdk() -> None:
+    from adapt_agent.optimization.providers import CohereProvider
+
+    sdk = pytest.importorskip("cohere")
+    seen: list[Any] = []
+    body = {
+        "finish_reason": "COMPLETE",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
+        "usage": {"tokens": {"input_tokens": 9, "output_tokens": 2}},
+    }
+    provider = CohereProvider(client=_cohere_client(sdk, body, seen), temperature=0.2)
+    assert provider.complete("hi", system="rubric", max_tokens=64) == "ok"
+    assert seen[0]["max_tokens"] == 64 and seen[0]["temperature"] == 0.2
+    assert seen[0]["messages"][0] == {"role": "system", "content": "rubric"}
+    assert provider.last_usage is not None
+    assert (provider.last_usage.input_tokens, provider.last_usage.output_tokens) == (9, 2)
+
+    cut = {**body, "finish_reason": "MAX_TOKENS"}
+    with pytest.raises(TruncatedResponseError):
+        CohereProvider(client=_cohere_client(sdk, cut, [])).complete("q")
+
+
+def test_cohere_client_options_and_types() -> None:
+    from adapt_agent.optimization.providers import CohereProvider
+
+    sdk = pytest.importorskip("cohere")
+    accepted = inspect.signature(sdk.ClientV2.__init__).parameters
+    assert {"api_key", "timeout", "max_retries"} <= set(accepted)
+    assert isinstance(CohereProvider(api_key="test", timeout=12.5)._get_client(), sdk.ClientV2)
+    from cohere.v2.client import V2Client
+
+    assert {"model", "messages", "max_tokens", "temperature"} <= set(
+        inspect.signature(V2Client.chat).parameters
+    )
+    finish = str(sdk.types.ChatFinishReason)
+    assert "MAX_TOKENS" in finish and "ERROR" in finish and "TIMEOUT" in finish
+    assert {"input_tokens", "output_tokens"} <= set(sdk.types.UsageTokens.model_fields)
+
+
+# -- boto3 (Bedrock Converse) ------------------------------------------------------
+
+
+def _bedrock(monkeypatch: pytest.MonkeyPatch, model: str | None = None, **kw: Any) -> Any:
+    from adapt_agent.optimization.providers import BEDROCK_DEFAULT_MODEL, BedrockProvider
+
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+    return BedrockProvider(model or BEDROCK_DEFAULT_MODEL, region_name="us-east-1", **kw)
+
+
+def test_bedrock_request_and_response_validate_against_the_service_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("boto3")
+    from botocore.stub import Stubber
+
+    # A model that takes sampling parameters (current Claude models do not).
+    provider = _bedrock(
+        monkeypatch, model="amazon.nova-pro-v1:0", temperature=0.2, max_tokens=64, timeout=12.5
+    )
+    client = provider._get_client()
+    assert client.meta.config.read_timeout == 12.5
+    assert client.meta.config.retries["total_max_attempts"] == 1
+    expected = {
+        "modelId": provider.model,
+        "messages": [{"role": "user", "content": [{"text": "hi"}]}],
+        "inferenceConfig": {"maxTokens": 64, "temperature": 0.2},
+        "system": [{"text": "rubric"}],
+    }
+    response = {
+        "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 9, "outputTokens": 2, "totalTokens": 11},
+        "metrics": {"latencyMs": 1},
+    }
+    # The stubber validates the request and the response against botocore's
+    # Converse model, so a renamed parameter or field fails here.
+    with Stubber(client) as stub:
+        stub.add_response("converse", response, expected)
+        assert provider.complete("hi", system="rubric") == "ok"
+        stub.add_response("converse", {**response, "stopReason": "max_tokens"}, expected)
+        with pytest.raises(TruncatedResponseError):
+            provider.complete("hi", system="rubric")
+        stub.add_response("converse", {**response, "stopReason": "content_filtered"}, expected)
+        with pytest.raises(RefusedResponseError):
+            provider.complete("hi", system="rubric")
+    assert provider.usage.input_tokens == 27
+
+
+def test_bedrock_stop_reasons_and_error_statuses_match_botocore(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("boto3")
+    from botocore.exceptions import ClientError
+
+    from adapt_agent.optimization.retry import _status_of, is_transient_error
+
+    client = _bedrock(monkeypatch)._get_client()
+    converse = client.meta.service_model.operation_model("Converse")
+    handled = {
+        "max_tokens",
+        "model_context_window_exceeded",
+        "content_filtered",
+        "guardrail_intervened",
+        "malformed_model_output",
+        "malformed_tool_use",
+    }
+    normal = {"end_turn", "stop_sequence", "tool_use"}
+    assert set(converse.output_shape.members["stopReason"].enum) == handled | normal
+
+    def error(code: str, status: int) -> ClientError:
+        body = {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}
+        return ClientError(body, "Converse")
+
+    # ClientError keeps its status in a dict; it used to read as "no status".
+    assert _status_of(error("ServiceUnavailableException", 503)) == 503
+    for code, status, transient in [
+        ("ThrottlingException", 429, True),
+        ("ServiceUnavailableException", 503, True),
+        ("ModelNotReadyException", 429, True),
+        ("InternalServerException", 500, True),
+        ("AccessDeniedException", 403, False),
+        ("ValidationException", 400, False),
+    ]:
+        assert is_transient_error(error(code, status)) is transient, code
+
+
+# -- huggingface_hub ---------------------------------------------------------------
+
+
+def test_huggingface_request_binds_and_response_fields_exist() -> None:
+    import dataclasses
+
+    from adapt_agent.optimization.providers import HuggingFaceProvider
+
+    hub = pytest.importorskip("huggingface_hub")
+    provider = HuggingFaceProvider("org/model", api_key="test", timeout=12.5, temperature=0.2)
+    client = provider._get_client()
+    assert isinstance(client, hub.InferenceClient) and client.timeout == 12.5
+
+    captured: dict[str, Any] = {}
+    real = hub.InferenceClient.chat_completion
+
+    def fake(self: Any, messages: Any, **kwargs: Any) -> Any:
+        inspect.signature(real).bind(self, messages, **kwargs)
+        captured.update(kwargs, messages=messages)
+        return hub.ChatCompletionOutput.parse_obj_as_instance(
+            {
+                "id": "c",
+                "created": 1,
+                "model": "m",
+                "system_fingerprint": "f",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": captured.get("_finish", "stop"),
+                        "message": {"role": "assistant", "content": "ok"},
+                    }
+                ],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11},
+            }
+        )
+
+    fake.__signature__ = inspect.signature(real)  # type: ignore[attr-defined]
+    client.chat_completion = fake.__get__(client)
+    assert provider.complete("hi", system="rubric", max_tokens=64) == "ok"
+    assert captured["max_tokens"] == 64 and captured["temperature"] == 0.2
+    assert captured["messages"][0] == {"role": "system", "content": "rubric"}
+    assert (provider.last_usage.input_tokens, provider.last_usage.output_tokens) == (9, 2)
+    captured["_finish"] = "length"
+    with pytest.raises(TruncatedResponseError):
+        provider.complete("hi")
+    fields = {f.name for f in dataclasses.fields(hub.ChatCompletionOutputComplete)}
+    assert {"finish_reason", "message"} <= fields

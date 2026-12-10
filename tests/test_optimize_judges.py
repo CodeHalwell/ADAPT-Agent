@@ -210,19 +210,19 @@ def test_bedrock_judge_scores_offline():
 
 
 def test_huggingface_judge_scores_offline():
-    judge = HuggingFaceJudge(client=FakeHFClient(SCORE_JSON))
+    judge = HuggingFaceJudge("some-model", client=FakeHFClient(SCORE_JSON))
     assert judge.score("i", "o").score == pytest.approx(0.8)
     assert isinstance(judge.provider, HuggingFaceProvider)
 
 
 def test_groq_judge_scores_offline():
-    judge = GroqJudge(client=FakeOpenAIClient(SCORE_JSON))
+    judge = GroqJudge("some-model", client=FakeOpenAIClient(SCORE_JSON))
     assert judge.score("i", "o").score == pytest.approx(0.8)
     assert isinstance(judge.provider, GroqProvider)
 
 
 def test_together_judge_scores_offline():
-    judge = TogetherJudge(client=FakeOpenAIClient(SCORE_JSON))
+    judge = TogetherJudge("some-model", client=FakeOpenAIClient(SCORE_JSON))
     assert judge.score("i", "o").score == pytest.approx(0.8)
     assert isinstance(judge.provider, TogetherProvider)
 
@@ -234,13 +234,14 @@ def test_openrouter_judge_scores_offline():
 
 
 def test_ollama_judge_scores_offline():
-    judge = OllamaJudge(client=FakeOpenAIClient(SCORE_JSON))
+    judge = OllamaJudge("some-model", client=FakeOpenAIClient(SCORE_JSON))
     assert judge.score("i", "o").score == pytest.approx(0.8)
     assert isinstance(judge.provider, OllamaProvider)
 
 
 def test_azure_judge_scores_offline():
     judge = AzureOpenAIJudge(
+        "my-deployment",
         client=FakeOpenAIClient(SCORE_JSON),
         azure_endpoint="https://x.openai.azure.com",
     )
@@ -256,16 +257,16 @@ def test_azure_judge_scores_offline():
     [
         (ClaudeJudge, "claude-opus-5-5"),
         (OpenAIJudge, "gpt-5.6-luna"),
-        (AzureOpenAIJudge, "gpt-4o-mini"),
+        (AzureOpenAIJudge, None),
         (GeminiJudge, "gemini-3.5-flash"),
         (MistralJudge, "mistral-large-latest"),
         (CohereJudge, "command-a-03-2025"),
-        (GroqJudge, "llama-3.3-70b-versatile"),
-        (TogetherJudge, "meta-llama/Llama-3.3-70B-Instruct-Turbo"),
+        (GroqJudge, None),
+        (TogetherJudge, None),
         (OpenRouterJudge, "openai/gpt-4o-mini"),
-        (OllamaJudge, "llama3.1"),
+        (OllamaJudge, None),
         (BedrockJudge, "global.anthropic.claude-opus-5-5"),
-        (HuggingFaceJudge, "meta-llama/Llama-3.3-70B-Instruct"),
+        (HuggingFaceJudge, None),
     ],
 )
 def test_default_model_attribute(judge_cls, expected_model):
@@ -305,8 +306,22 @@ def test_explicit_model_overrides_default():
     ],
 )
 def test_get_judge_routing(name, cls):
-    judge = get_judge(name, client=FakeOpenAIClient(SCORE_JSON))
+    judge = get_judge(name, model="some-model", client=FakeOpenAIClient(SCORE_JSON))
     assert isinstance(judge, cls)
+
+
+@pytest.mark.parametrize("name", ["azure_openai", "groq", "together", "ollama", "huggingface"])
+def test_providers_without_a_verifiable_default_require_a_model(name, monkeypatch):
+    # A guessed model id fails every call with a 404; asking is better.
+    monkeypatch.delenv("AZURE_OPENAI_DEPLOYMENT", raising=False)
+    with pytest.raises(ValueError, match="has no default model"):
+        get_judge(name, client=FakeOpenAIClient(SCORE_JSON))
+
+
+def test_azure_deployment_can_come_from_the_environment(monkeypatch):
+    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "prod-judge")
+    judge = get_judge("azure_openai", client=FakeOpenAIClient(SCORE_JSON))
+    assert judge.provider.model == "prod-judge"
 
 
 def test_get_judge_case_insensitive():

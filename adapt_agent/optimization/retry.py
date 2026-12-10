@@ -31,7 +31,7 @@ import re
 import threading
 import weakref
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
@@ -174,6 +174,17 @@ def _status_of(exc: BaseException) -> int | None:
                 return value
             if isinstance(value, str) and value.isdigit():
                 return int(value)
+    # botocore's ``ClientError.response`` is a plain dict, with the status
+    # under ``ResponseMetadata``. Without this a Bedrock 503 or 429 that is
+    # not named "Throttling" read as permanent, and a 403 was not seen as an
+    # authentication failure.
+    response = getattr(exc, "response", None)
+    if isinstance(response, Mapping):
+        metadata = response.get("ResponseMetadata")
+        if isinstance(metadata, Mapping):
+            value = metadata.get("HTTPStatusCode")
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value
     return None
 
 

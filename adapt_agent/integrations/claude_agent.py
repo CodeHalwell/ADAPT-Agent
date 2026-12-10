@@ -141,7 +141,12 @@ import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
-from adapt_agent.core.governance import GovernanceGate, ToolDecision, ToolPolicy
+from adapt_agent.core.governance import (
+    DEFAULT_MAX_SCAN_SECONDS,
+    GovernanceGate,
+    ToolDecision,
+    ToolPolicy,
+)
 from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.integrations._common import as_state, build_gate, optional_import, traced
 
@@ -318,6 +323,8 @@ def governance_hooks(
     defense: AdversarialDefense | None = None,
     policy_enforcer: PolicyEnforcer | None = None,
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     block_on_violation: bool = True,
     agent_id: str = "agent",
     events: tuple[str, ...] = DEFAULT_EVENTS,
@@ -399,6 +406,9 @@ def governance_hooks(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
+        observer=observer,
     )
 
     def prompt_hook(hook_input: dict[str, Any], session: dict[str, Any]) -> dict[str, Any]:
@@ -631,6 +641,8 @@ def governance_can_use_tool(
     defense: AdversarialDefense | None = None,
     policy_enforcer: PolicyEnforcer | None = None,
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     block_on_violation: bool = True,
     agent_id: str = "agent",
     state: StateSource = None,
@@ -682,6 +694,9 @@ def governance_can_use_tool(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
+        observer=observer,
     )
 
     def deny(message: str) -> Any:

@@ -150,13 +150,19 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
-from adapt_agent.core.governance import BLOCK, GovernanceGate, ToolDecision, ToolPolicy
+from adapt_agent.core.governance import (
+    BLOCK,
+    DEFAULT_MAX_SCAN_SECONDS,
+    GovernanceGate,
+    ToolDecision,
+    ToolPolicy,
+)
 from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.integrations._common import (
-    ScreenedItems,
+    RunScreens,
     as_state,
     build_gate,
     context_state,
@@ -326,8 +332,9 @@ class _Governor:
         self.label_per_agent = label_per_agent
         self.tools_governed = tools_governed
         self._gates: dict[str, GovernanceGate] = {}
-        # History items already screened clean (see `_review_request`).
-        self._seen = ScreenedItems()
+        # History items already screened clean, per invocation (see
+        # `_review_request`).
+        self._runs = RunScreens()
         self._streams: dict[tuple[str, ...], _Stream] = {}
         self._refused_invocations: set[str] = set()
         #: The most recent tool decisions, newest last -- report-only ones
@@ -358,13 +365,17 @@ class _Governor:
     # -- the single review call sites -----------------------------------------
 
     def _review_request(
-        self, resolved: GovernanceGate, payload: Any, state: Mapping[str, Any]
+        self,
+        resolved: GovernanceGate,
+        payload: Any,
+        state: Mapping[str, Any],
+        run: Any = None,
     ) -> list[str]:
         # `state=` is required, or a configured policy_enforcer never runs.
         if isinstance(payload, list):
             # A model request: the whole history, every call. Only what has not
             # already been screened clean is read again.
-            return review_history(resolved, payload, self._seen, state=state)
+            return review_history(resolved, payload, self._runs.for_run(run), state=state)
         return resolved.review_input(payload, state=state)
 
     def _review_response(self, resolved: GovernanceGate, payload: Any) -> list[str]:
@@ -379,7 +390,10 @@ class _Governor:
         try:
             with traced(self.observer, resolved.agent_id, "google_adk.model_request"):
                 self._review_request(
-                    resolved, screened, as_state(contents, **_session_state(context))
+                    resolved,
+                    screened,
+                    as_state(contents, **_session_state(context)),
+                    _run_key(context),
                 )
         except SecurityBlockedError as exc:
             if self.on_block == "raise":
@@ -467,6 +481,7 @@ class _Governor:
     def after_run(self, invocation_context: Any) -> None:
         invocation_id = getattr(invocation_context, "invocation_id", None)
         self._refused_invocations.discard(invocation_id)
+        self._runs.end(invocation_id)
         # A model call that errored mid-stream never delivers its final chunk.
         for key in [k for k in self._streams if k and k[0] == invocation_id]:
             self._streams.pop(key, None)
@@ -588,6 +603,12 @@ def _tool_name(tool: Any) -> str:
     return name if isinstance(name, str) else type(tool).__name__
 
 
+def _run_key(context: Any) -> Any:
+    """The invocation a callback belongs to, or ``None`` when it does not say."""
+    invocation_id = getattr(context, "invocation_id", None)
+    return invocation_id if isinstance(invocation_id, str) and invocation_id else None
+
+
 def _stream_key(context: Any) -> tuple[str, ...]:
     """One buffer per model call: the invocation, the agent and its branch."""
     return (
@@ -644,6 +665,8 @@ def governance_plugin(
     block_on_violation: bool = True,
     agent_id: str = "agent",
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     observer: Any = None,
     on_block: str = "raise",
     on_tool_violation: str = "refuse",
@@ -707,6 +730,9 @@ def governance_plugin(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
+        observer=observer,
     )
     governor = _Governor(
         resolved,
@@ -826,6 +852,8 @@ def governance_callbacks(
     on_block: str = "raise",
     refusal_text: str = DEFAULT_REFUSAL,
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     observer: Any = None,
     on_tool_violation: str = "refuse",
     govern_tools: bool = True,
@@ -883,6 +911,9 @@ def governance_callbacks(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
+        observer=observer,
     )
     governor = _Governor(
         resolved,
@@ -959,6 +990,8 @@ def mcp_toolset_kwargs(
     *,
     gate: GovernanceGate | None = None,
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     tool_name_prefix: str | None = None,
 ) -> dict[str, Any]:
     """``McpToolset(...)`` keyword arguments derived from a ``ToolPolicy``.

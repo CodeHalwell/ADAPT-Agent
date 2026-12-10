@@ -118,10 +118,8 @@ regex = [
 # binding does not hold: a streamed answer that was blocked is still delivered,
 # a denied MCP tool call goes through, or the binding's approval flow raises.
 # The floors are exercised by the `frameworks-floor` job in
-# .github/workflows/ci.yml, which is NON-BLOCKING (`continue-on-error`) until it
-# has been seen green once on CI's resolver -- so today a floor is a tested
-# claim from a local bisect, not yet a gate. Raise or lower one only together
-# with a run of that job at the new pin.
+# .github/workflows/ci.yml, which is blocking: a floor is a gate, not a claim.
+# Raise or lower one only together with a run of that job at the new pin.
 #
 # Install ONE framework per environment. They are mutually constraining (see
 # `all` below), and the test suite's per-framework tests are written to run
@@ -283,7 +281,23 @@ testpaths = ["tests"]
 python_files = "test_*.py"
 python_classes = "Test*"
 python_functions = "test_*"
-addopts = "-v --cov=adapt_agent --cov-report=term-missing"
+addopts = "-v --strict-markers --strict-config --cov=adapt_agent --cov-report=term-missing"
+# A warning is a failure. The suite is otherwise quiet, so a new one -- an
+# unclosed file, a coroutine never awaited, a deprecated call of ours -- is a
+# defect someone just introduced, and a wall of ignored warnings is how those
+# get missed. Later entries win.
+#
+# Deprecations are the exception that needs care: one raised *inside* an
+# installed framework about its own internals is not ours to fix and must not
+# fail the weekly `frameworks` job. One attributed to this package (the
+# framework deprecating something we call) is ours, and stays an error.
+filterwarnings = [
+    "error",
+    "default::DeprecationWarning",
+    "default::PendingDeprecationWarning",
+    "error::DeprecationWarning:adapt_agent",
+    "error::PendingDeprecationWarning:adapt_agent",
+]
 markers = [
     # Tests that assert on wall-clock time. They guard real properties (a
     # detector that is linear, a scan that does not block the event loop) but

@@ -78,10 +78,17 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from adapt_agent.core.governance import ALLOW, ASK, BLOCK, GovernanceGate, ToolDecision
+from adapt_agent.core.governance import (
+    ALLOW,
+    ASK,
+    BLOCK,
+    DEFAULT_MAX_SCAN_SECONDS,
+    GovernanceGate,
+    ToolDecision,
+)
 from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.integrations._common import (
-    ScreenedItems,
+    RunScreens,
     as_state,
     build_gate,
     context_state,
@@ -237,8 +244,7 @@ def _is_ours(obj: Any) -> bool:
 def _check_tool_mode(on_tool_violation: str) -> None:
     if on_tool_violation not in _TOOL_VIOLATION_MODES:
         raise ValueError(
-            f"on_tool_violation must be one of {_TOOL_VIOLATION_MODES!r}, "
-            f"not {on_tool_violation!r}"
+            f"on_tool_violation must be one of {_TOOL_VIOLATION_MODES!r}, not {on_tool_violation!r}"
         )
 
 
@@ -724,6 +730,9 @@ def _tool_gate(
     block_on_violation: bool,
     agent_id: str,
     tool_policy: ToolPolicy | None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
+    observer: Any = None,
 ) -> GovernanceGate:
     """`build_gate`, refusing a ``tool_policy`` it would silently drop."""
     if gate is not None and tool_policy is not None:
@@ -741,6 +750,9 @@ def _tool_gate(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
+        observer=observer,
     )
 
 
@@ -758,6 +770,8 @@ def _governor(
     block_on_violation: bool,
     agent_id: str,
     tool_policy: ToolPolicy | None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     observer: Any,
     on_tool_violation: str,
     approvals: bool,
@@ -772,6 +786,9 @@ def _governor(
             block_on_violation=block_on_violation,
             agent_id=agent_id,
             tool_policy=tool_policy,
+            trusted_roles=trusted_roles,
+            max_scan_seconds=max_scan_seconds,
+            observer=observer,
         ),
         observer=observer,
         on_tool_violation=on_tool_violation,
@@ -789,6 +806,8 @@ def governance_tool_guardrails(
     block_on_violation: bool = True,
     agent_id: str = "agent",
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     observer: AgentObserver | None = None,
     on_tool_violation: str = REFUSE,
     screen_results: bool = True,
@@ -855,6 +874,8 @@ def governance_tool_guardrails(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
         observer=observer,
         on_tool_violation=on_tool_violation,
         approvals=False,
@@ -880,6 +901,8 @@ def govern_tools(
     block_on_violation: bool = True,
     agent_id: str = "agent",
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     observer: AgentObserver | None = None,
     on_tool_violation: str = REFUSE,
     approvals: bool = True,
@@ -937,6 +960,8 @@ def govern_tools(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
         observer=observer,
         on_tool_violation=on_tool_violation,
         approvals=approvals,
@@ -1097,8 +1122,9 @@ class _HookGovernance:
         self.screen_output = screen_output
         self.govern_tool_calls = govern_tool_calls
         # Every model call is handed the whole conversation so far: an item
-        # screened clean on an earlier call is not read again.
-        self.seen = ScreenedItems()
+        # screened clean on an earlier call of the same run is not read again.
+        # The run is the SDK's `RunContextWrapper`, one per `Runner.run`.
+        self.runs = RunScreens()
 
     def model_input(self, context: Any, input_items: Any) -> None:
         # Policy state: the items about to reach the model as `messages`, plus
@@ -1109,7 +1135,7 @@ class _HookGovernance:
             review_history(
                 resolved,
                 _screenable_items(input_items),
-                self.seen,
+                self.runs.for_run(context),
                 state=as_state(input_items, **context_state(context)),
             )
 
@@ -1247,6 +1273,8 @@ def governance_agent_hooks(
     inner: Any = None,
     block_on_violation: bool = True,
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     observer: AgentObserver | None = None,
     govern_tool_calls: bool = True,
 ) -> Any:
@@ -1311,6 +1339,9 @@ def governance_agent_hooks(
             block_on_violation=block_on_violation,
             agent_id=agent_id,
             tool_policy=tool_policy,
+            trusted_roles=trusted_roles,
+            max_scan_seconds=max_scan_seconds,
+            observer=observer,
         ),
         observer=observer,
         screen_output=screen_output,
@@ -1374,6 +1405,8 @@ def governance_run_hooks(
     block_on_violation: bool = True,
     agent_id: str = "agent",
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     observer: AgentObserver | None = None,
     screen_output: bool = True,
     govern_tool_calls: bool = True,
@@ -1434,6 +1467,9 @@ def governance_run_hooks(
             block_on_violation=block_on_violation,
             agent_id=agent_id,
             tool_policy=tool_policy,
+            trusted_roles=trusted_roles,
+            max_scan_seconds=max_scan_seconds,
+            observer=observer,
         ),
         observer=observer,
         screen_output=screen_output,
@@ -1511,6 +1547,8 @@ def governance_model_input_filter(
     block_on_violation: bool = True,
     agent_id: str = "agent",
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     observer: AgentObserver | None = None,
     on_violation: str = RAISE,
     inner: Any = None,
@@ -1560,6 +1598,9 @@ def governance_model_input_filter(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
+        observer=observer,
     )
 
     async def adapt_model_input_filter(data: Any) -> Any:
@@ -1809,6 +1850,8 @@ def govern_stream(
     block_on_violation: bool = True,
     agent_id: str = "agent",
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     observer: AgentObserver | None = None,
 ) -> GovernedStream:
     """Gate a ``Runner.run_streamed`` result so blocked text is never delivered::
@@ -1830,6 +1873,9 @@ def govern_stream(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
+        observer=observer,
     )
     return GovernedStream(result, resolved, observer=observer)
 
@@ -1870,6 +1916,8 @@ def governance_guardrails(
     screen_output: bool = True,
     block_on_violation: bool | None = None,
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     observer: AgentObserver | None = None,
 ) -> dict[str, Any]:
     """Build OpenAI Agents input/output guardrails applying ADAPT-Agent governance.
@@ -1923,6 +1971,9 @@ def governance_guardrails(
         block_on_violation=False,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
+        observer=observer,
     )
     trips = block_on_violation is not False
 

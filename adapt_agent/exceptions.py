@@ -55,6 +55,7 @@ __all__ = [
     "ConfigApplyError",
     "FatalEvaluationError",
     "BudgetExhaustedError",
+    "CheckpointMismatchError",
 ]
 
 
@@ -104,7 +105,9 @@ class ConfigApplyError(AdaptError, ValueError):
     Attributes:
         unknown: Keys that name no parameter of this agent.
         read_only: Keys naming a parameter that cannot be written.
-        out_of_bounds: ``{name: value}`` for values outside the declared bounds.
+        out_of_bounds: ``{name: value}`` for values outside the declared bounds,
+            or outside the candidates of a closed-choice parameter (a model,
+            hyperparameter or routing knob with candidates and no bounds).
         problems: Every other problem, as human-readable lines (e.g. a stale
             ``_provenance`` fingerprint).
     """
@@ -148,4 +151,14 @@ class BudgetExhaustedError(AdaptError):
     Budgets that run out *during* the search stop it gracefully (the result
     says so in ``budget_exhausted``); this is raised only when there is not
     even a baseline to report.
+    """
+
+
+class CheckpointMismatchError(AdaptError, ValueError):
+    """A ``checkpoint_path`` file belongs to a different optimisation.
+
+    The file was written against other rows, other metrics or another search
+    space, so nothing in it could be resumed. Raised before anything is
+    evaluated rather than appending a second, unrelated run to the same file.
+    Delete the file, or give this run its own path.
     """

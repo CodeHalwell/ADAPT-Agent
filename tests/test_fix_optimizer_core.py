@@ -430,3 +430,339 @@ def test_the_header_leads_with_the_held_out_figure(tmp_path):
     assert lines[2].startswith("# training rows (selection-biased):")
     assert "verified=True" in path.read_text()
     assert repr(result).startswith("OptimizationResult(held_out_delta=+1.000")
+
+
+# -- budgets are enforced between rows, not between passes ----------------------
+
+
+def test_a_call_budget_is_never_overshot_and_a_partial_pass_is_not_scored():
+    calls = []
+    state, agent = prompt_agent(candidates=["BAD"] + [f"B{i}" for i in range(20)], calls=calls)
+    result = GridSearchOptimizer(
+        harness(), max_agent_calls=28, detect_nondeterminism=False
+    ).optimize(agent, rows(8))
+    assert len(calls) == 28 == result.agent_calls  # stopped mid-pass, on the row
+    # Baseline (8) + two whole trials (16) + four rows of a third, discarded.
+    # (The grid's first point is the baseline itself, read from the cache.)
+    assert result.n_evals == 3
+    assert all(t.complete for t in result.history)
+    assert state["a.prompt"] == "BAD"
+    assert "max_agent_calls=28" in result.budget_exhausted
+
+
+def test_the_search_leaves_room_for_the_held_out_check():
+    calls = []
+    state, agent = prompt_agent(candidates=["BAD", "B1", "GOOD", "B3", "B4"], calls=calls)
+    result = GridSearchOptimizer(
+        harness(), max_agent_calls=52, detect_nondeterminism=False
+    ).optimize(agent, rows(8), val_dataset=rows(10))
+    # 20 calls are kept for the two held-out passes, so the search has 32.
+    assert len(calls) <= 52
+    assert "kept for the final check" in result.budget_exhausted
+    assert result.verified is True and state["a.prompt"] == "GOOD"
+
+
+def test_a_budget_that_runs_out_during_the_baseline_raises_with_nothing_scored():
+    calls = []
+    _, agent = prompt_agent(calls=calls)
+
+    def usage_agent(question):
+        calls.append(question)
+        return {"output": "x", "usage": {"input_tokens": 10, "output_tokens": 0}}
+
+    target = OptimizableAgent.from_callable(usage_agent, parameters=agent.parameters)
+    evaluator = EvaluationHarness(exact_match(), output_extractor=lambda raw: raw["output"])
+    with pytest.raises(BudgetExhaustedError, match="part-way through") as info:
+        GridSearchOptimizer(evaluator, max_tokens=35).optimize(target, rows(8))
+    assert len(calls) == 4
+    assert info.value.partial_result.history == []
+
+
+def test_row_budgets_hold_under_harness_concurrency():
+    calls = []
+    lock = __import__("threading").Lock()
+    state = {"a.prompt": "BAD"}
+
+    def run(question):
+        with lock:
+            calls.append(question)
+        return state["a.prompt"]
+
+    agent = OptimizableAgent.from_callable(
+        run, parameters=[knob(state, "a.prompt", candidates=[f"B{i}" for i in range(20)])]
+    )
+    evaluator = EvaluationHarness(exact_match(), concurrency=4)
+    result = GridSearchOptimizer(
+        evaluator, max_agent_calls=50, detect_nondeterminism=False
+    ).optimize(agent, rows(16))
+    # At most the rows already in flight (concurrency - 1) finish past the limit.
+    assert 50 <= len(calls) <= 53
+    assert result.agent_calls == len(calls)
+
+
+# -- constraints: a gain that costs too much elsewhere is not accepted ----------
+
+
+def _costly_agent():
+    """``GOOD`` is right everywhere but costs three times the tokens."""
+    state = {"a.prompt": "BAD"}
+
+    def run(question):
+        tokens = 30 if state["a.prompt"] == "GOOD" else 10
+        answer = "GOOD" if state["a.prompt"] in ("GOOD", "CHEAP") else "BAD"
+        return {"output": answer, "usage": {"input_tokens": tokens, "output_tokens": 0}}
+
+    agent = OptimizableAgent.from_callable(
+        run, parameters=[knob(state, "a.prompt", candidates=["BAD", "GOOD", "CHEAP"])]
+    )
+    evaluator = EvaluationHarness(exact_match(), output_extractor=lambda raw: raw["output"])
+    return state, agent, evaluator
+
+
+def test_a_candidate_that_breaks_a_constraint_is_not_accepted():
+    state, agent, evaluator = _costly_agent()
+    unconstrained = GridSearchOptimizer(evaluator).optimize(agent, rows(8))
+    assert unconstrained.best_config == {"a.prompt": "GOOD"}
+
+    state["a.prompt"] = "BAD"
+    result = GridSearchOptimizer(evaluator, constraints={"tokens": ("<=", 1.5)}).optimize(
+        agent, rows(8)
+    )
+    assert result.best_config == {"a.prompt": "CHEAP"} and state["a.prompt"] == "CHEAP"
+    refused = next(t for t in result.history if t.config == {"a.prompt": "GOOD"})
+    assert refused.accepted is False and refused.score == 1.0
+    assert refused.constraint_violations == ["tokens 240 is not <= 1.5 x baseline 80"]
+    assert refused.to_dict()["constraint_violations"]
+
+
+def test_a_constraint_can_be_absolute_or_name_a_metric():
+    state, agent, evaluator = _costly_agent()
+    result = GridSearchOptimizer(
+        evaluator, constraints={"input_tokens": ("<=", 100, "absolute")}
+    ).optimize(agent, rows(8))
+    assert result.best_config == {"a.prompt": "CHEAP"}
+
+    # A second metric as a guardrail: never give up brevity for accuracy.
+    state = {"a.prompt": "BAD"}
+    agent = OptimizableAgent.from_callable(
+        lambda q: state["a.prompt"],
+        parameters=[knob(state, "a.prompt", candidates=["BAD", "GOOD " * 50, "GOOD"])],
+    )
+    from adapt_agent.optimization.metrics import Metric
+
+    accuracy = Metric(name="accuracy", fn=lambda out, ex: float("GOOD" in out))
+    brevity = Metric(name="brevity", fn=lambda out, ex: float(len(out) < 20))
+    result = GridSearchOptimizer(
+        EvaluationHarness([accuracy, brevity]), constraints={"brevity": (">=", 1.0)}
+    ).optimize(agent, rows(8))
+    assert result.best_config == {"a.prompt": "GOOD"}
+
+
+def test_constraints_hold_against_the_pipelines_baseline_in_every_stage():
+    state, agent, evaluator = _costly_agent()
+    pipeline = PipelineOptimizer(
+        evaluator,
+        [GridSearchOptimizer(evaluator), GridSearchOptimizer(evaluator)],
+        constraints={"tokens": ("<=", 1.5)},
+    )
+    result = pipeline.optimize(agent, rows(8))
+    assert result.best_config == {"a.prompt": "CHEAP"}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [{"tokens": 1.2}, {"tokens": ("<", 1.2)}, {"tokens": ("<=", "x")}, {"tokens": ("<=", 1, "?")}],
+)
+def test_a_malformed_constraint_is_refused(bad):
+    with pytest.raises(ValueError, match="constraint"):
+        GridSearchOptimizer(harness(), constraints=bad)
+
+
+def test_a_constraint_on_a_measure_nobody_reports_is_refused_before_the_search():
+    _, agent = prompt_agent()
+    with pytest.raises(ValueError, match="cannot be checked"):
+        GridSearchOptimizer(harness(), constraints={"cost": ("<=", 1.0)}).optimize(agent, rows(8))
+
+
+# -- candidates in parallel, on copies of the agent ----------------------------
+
+
+def _factory_agent(log, delay=0.0):
+    """Returns ``(state, agent, factory)``; every copy has its own state."""
+    import threading
+    import time
+
+    lock = threading.Lock()
+
+    def build():
+        state = {"a.prompt": "BAD"}
+
+        def run(question):
+            if delay:
+                time.sleep(delay)
+            with lock:
+                log.append((id(state), state["a.prompt"]))
+            return state["a.prompt"]
+
+        agent = OptimizableAgent.from_callable(
+            run,
+            parameters=[knob(state, "a.prompt", candidates=["BAD", "B1", "B2", "GOOD", "B4"])],
+        )
+        return state, agent
+
+    state, agent = build()
+    return state, agent, lambda: build()[1]
+
+
+def test_agent_factory_gives_the_same_result_as_the_sequential_search():
+    log: list = []
+    state, agent, factory = _factory_agent(log)
+    parallel = GridSearchOptimizer(harness(), agent_factory=factory).optimize(agent, rows(8))
+    assert state["a.prompt"] == "GOOD"
+    copies = {owner for owner, _ in log if owner != id(state)}
+    assert 1 < len(copies) <= 4  # candidates ran on copies, not on the caller's agent
+
+    sequential_log: list = []
+    seq_state, seq_agent, _ = _factory_agent(sequential_log)
+    sequential = GridSearchOptimizer(harness()).optimize(seq_agent, rows(8))
+    assert [(t.config, t.score, t.accepted) for t in parallel.history] == [
+        (t.config, t.score, t.accepted) for t in sequential.history
+    ]
+    assert parallel.p_value == sequential.p_value
+    assert parallel.agent_calls == sequential.agent_calls == len(sequential_log)
+
+
+@pytest.mark.timing
+def test_agent_factory_runs_candidates_concurrently():
+    import time
+
+    log: list = []
+    _, agent, factory = _factory_agent(log, delay=0.01)
+    started = time.perf_counter()
+    GridSearchOptimizer(harness(), agent_factory=factory, detect_nondeterminism=False).optimize(
+        agent, rows(8)
+    )
+    parallel = time.perf_counter() - started
+
+    _, agent, _ = _factory_agent([], delay=0.01)
+    started = time.perf_counter()
+    GridSearchOptimizer(harness(), detect_nondeterminism=False).optimize(agent, rows(8))
+    assert parallel < 0.8 * (time.perf_counter() - started)
+
+
+def test_an_agent_factory_that_shares_state_is_refused():
+    state, agent = prompt_agent(candidates=("BAD", "B1", "GOOD"))
+    with pytest.raises(ValueError, match="shares state"):
+        GridSearchOptimizer(harness(), agent_factory=lambda: agent).optimize(agent, rows(8))
+    assert state["a.prompt"] == "BAD"
+
+
+def test_an_agent_factory_building_a_different_agent_is_refused():
+    _, agent = prompt_agent(candidates=("BAD", "B1", "GOOD"))
+    other = lambda: OptimizableAgent.from_callable(lambda q: q)  # noqa: E731
+    with pytest.raises(ValueError, match="without the parameter"):
+        GridSearchOptimizer(harness(), agent_factory=other).optimize(agent, rows(8))
+
+
+def test_parallel_candidates_respect_the_call_budget():
+    log: list = []
+    _, agent, factory = _factory_agent(log)
+    result = GridSearchOptimizer(
+        harness(), agent_factory=factory, max_agent_calls=30, detect_nondeterminism=False
+    ).optimize(agent, rows(8))
+    # At most the rows already in flight on other copies finish past the limit.
+    assert len(log) <= 30 + 3 and result.agent_calls == len(log)
+    assert all(t.complete for t in result.history)
+
+
+# -- a checkpoint belongs to one optimisation -----------------------------------
+
+
+def _checkpointed(path, **kw):
+    _, agent = prompt_agent(**kw)
+    return GridSearchOptimizer(harness(), checkpoint_path=path), agent
+
+
+def test_a_checkpoint_from_another_dataset_is_refused(tmp_path):
+    from adapt_agent.exceptions import CheckpointMismatchError
+
+    path = tmp_path / "run.jsonl"
+    optimizer, agent = _checkpointed(path)
+    optimizer.optimize(agent, rows(8))
+    before = path.read_text()
+
+    calls = []
+    optimizer, agent = _checkpointed(path, calls=calls)
+    with pytest.raises(CheckpointMismatchError, match="different dataset") as info:
+        optimizer.optimize(agent, rows(9))
+    assert isinstance(info.value, ValueError)
+    assert calls == [] and path.read_text() == before  # nothing run, nothing appended
+
+
+def test_a_checkpoint_from_other_metrics_or_another_search_space_is_refused(tmp_path):
+    from adapt_agent.exceptions import CheckpointMismatchError
+    from adapt_agent.optimization.metrics import contains
+
+    path = tmp_path / "run.jsonl"
+    optimizer, agent = _checkpointed(path)
+    optimizer.optimize(agent, rows(8))
+
+    _, agent = prompt_agent()
+    other = GridSearchOptimizer(EvaluationHarness(contains()), checkpoint_path=path)
+    with pytest.raises(CheckpointMismatchError, match="metrics"):
+        other.optimize(agent, rows(8))
+
+    state = {"b.prompt": "BAD"}
+    renamed = OptimizableAgent.from_callable(
+        lambda q: state["b.prompt"],
+        parameters=[knob(state, "b.prompt", candidates=["BAD", "GOOD"])],
+    )
+    with pytest.raises(CheckpointMismatchError, match="search space"):
+        GridSearchOptimizer(harness(), checkpoint_path=path).optimize(renamed, rows(8))
+
+
+def test_a_checkpoint_cut_off_mid_line_is_resumed_and_stays_readable(tmp_path):
+    path = tmp_path / "run.jsonl"
+    optimizer, agent = _checkpointed(path, candidates=("BAD", "B1", "GOOD"))
+    optimizer.optimize(agent, rows(8))
+    whole = path.read_text()
+    path.write_text(whole + '{"type": "evaluation", "key": "abc", "rep', encoding="utf-8")
+
+    calls = []
+    optimizer, agent = _checkpointed(path, candidates=("BAD", "B1", "GOOD"), calls=calls)
+    result = optimizer.optimize(agent, rows(8))
+    assert result.best_config == {"a.prompt": "GOOD"}
+    assert "B1" not in calls  # the finished evaluations were still reused
+    lines = path.read_text().splitlines()
+    unreadable = []
+    for line in lines:
+        try:
+            json.loads(line)
+        except ValueError:
+            unreadable.append(line)
+    assert len(unreadable) == 1  # only the torn line; the next record did not join it
+
+
+# -- candidates of a closed choice are a whitelist ------------------------------
+
+
+def test_strict_apply_refuses_a_value_outside_a_closed_choice():
+    state = {"a.model": "small", "a.prompt": "x", "a.top_k": 5}
+    agent = OptimizableAgent.from_callable(
+        lambda q: q,
+        parameters=[
+            knob(state, "a.model", kind=ParameterKind.MODEL, candidates=["small", "large"]),
+            knob(state, "a.prompt", candidates=["x", "y"]),
+            knob(state, "a.top_k", kind=ParameterKind.HYPERPARAM, candidates=[3, 5, 8]),
+        ],
+    )
+    with pytest.raises(ConfigApplyError, match="not one of the declared candidates") as info:
+        agent.apply({"a.model": "lagre", "a.prompt": "y"})
+    assert info.value.out_of_bounds == {"a.model": "lagre"}
+    assert state["a.model"] == "small" and state["a.prompt"] == "x"
+    # A prompt's candidates are a search space, a closed choice's are not.
+    agent.apply({"a.model": "large", "a.prompt": "rewritten by hand", "a.top_k": 8})
+    assert state == {"a.model": "large", "a.prompt": "rewritten by hand", "a.top_k": 8}
+    agent.apply({"a.model": "lagre"}, strict=False)
+    assert state["a.model"] == "lagre"
+    agent.apply({"a.model": "lagre"})  # the value it already holds is always allowed

@@ -179,17 +179,33 @@ class Parameter:
         self.value = new_value
 
     def violation(self, value: Any) -> str | None:
-        """Why ``value`` is outside this parameter's declared ``bounds``, or ``None``.
+        """Why ``value`` is not allowed for this parameter, or ``None``.
 
-        Only numeric bounds are a constraint. ``candidates`` are a *search
-        space*, not a whitelist: proposers legitimately write values outside
-        them (an LLM-rewritten prompt, a tool subset).
+        Numeric ``bounds`` are a constraint. ``candidates`` are a constraint
+        only for a **closed choice**: a model, hyperparameter or routing knob
+        that declares candidates and no bounds. There the list is the set of
+        values that exist (deployments, enum members), and a value outside it
+        is a typo or a stale file. For prompts, few-shot blocks, tools and
+        skills the candidates are a *search space*: proposers legitimately
+        write values outside them (an LLM-rewritten prompt, a tool subset).
+        The value the parameter currently holds is always allowed.
         """
-        if self.bounds is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        if self.bounds is not None:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            low, high = self.bounds
+            if value != value or value < low or value > high:  # NaN, or out of range
+                return f"{value!r} is outside bounds [{low!r}, {high!r}]"
             return None
-        low, high = self.bounds
-        if value != value or value < low or value > high:  # NaN, or out of range
-            return f"{value!r} is outside bounds [{low!r}, {high!r}]"
+        if self.candidates and self.kind in _CLOSED_CHOICE_KINDS:
+            if any(_same(value, option) for option in self.candidates):
+                return None
+            try:
+                if _same(value, self.read()):
+                    return None
+            except Exception:
+                pass
+            return f"{_short(value)} is not one of the declared candidates {self.candidates!r}"
         return None
 
     def enumerate_candidates(self, *, numeric_points: int = 5) -> list[Any]:
@@ -249,6 +265,13 @@ class Parameter:
             ):
                 return int(round(raw))
         return round(raw, 6)
+
+
+#: Kinds whose ``candidates`` (without ``bounds``) are the complete set of
+#: legal values rather than suggestions for a proposer to build on.
+_CLOSED_CHOICE_KINDS = frozenset(
+    {ParameterKind.MODEL, ParameterKind.HYPERPARAM, ParameterKind.ROUTING}
+)
 
 
 class SearchSpace:

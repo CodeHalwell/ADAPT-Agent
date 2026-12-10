@@ -78,13 +78,18 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
-from adapt_agent.core.governance import BLOCK, GovernanceGate, ToolDecision
+from adapt_agent.core.governance import (
+    BLOCK,
+    DEFAULT_MAX_SCAN_SECONDS,
+    GovernanceGate,
+    ToolDecision,
+)
 from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.integrations._common import (
-    ScreenedItems,
+    RunScreens,
     as_state,
     build_gate,
     optional_import,
@@ -478,9 +483,10 @@ class _ModelGovernor:
         self.screen_output = screen_output
         self.screen_stream = screen_stream
         self.observer = observer
-        # Messages already screened clean. The request carries the whole
-        # history on every model call; rescanning it is quadratic over a run.
-        self.seen = ScreenedItems()
+        # Messages already screened clean in the same run. The request carries
+        # the whole history on every model call; rescanning it is quadratic.
+        # The run is LangGraph's `Runtime`, one per invocation of the graph.
+        self.runs = RunScreens()
 
     def wrap(self, request: Any, handler: Callable[[Any], Any]) -> Any:
         with traced(self.observer, self.controls.agent_id, "langgraph.model_call"):
@@ -500,7 +506,8 @@ class _ModelGovernor:
         state = policy_state(request.messages, request.state, request.runtime)
         screened = _screenable(request.messages)
         if isinstance(screened, list):
-            threats = review_history(self.controls, screened, self.seen, state=state)
+            seen = self.runs.for_run(getattr(request, "runtime", None))
+            threats = review_history(self.controls, screened, seen, state=state)
         else:
             threats = self.controls.review_input(screened, state=state)
         _record_threats(self.observer, self.controls.agent_id, "input", threats)
@@ -569,6 +576,8 @@ def governance_middleware(
     block_on_violation: bool = True,
     agent_id: str = "agent",
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     on_tool_violation: str = "raise",
     screen_output: bool = True,
     screen_stream: bool = False,
@@ -652,6 +661,9 @@ def governance_middleware(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
+        observer=observer,
     )
     tools = _ToolGovernor(
         resolved,
@@ -705,6 +717,8 @@ def governance_tool_wrapper(
     block_on_violation: bool = True,
     agent_id: str = "agent",
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     on_tool_violation: str = "raise",
     approvals: bool = True,
     approval_args: bool = True,
@@ -741,6 +755,9 @@ def governance_tool_wrapper(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
+        observer=observer,
     )
     governor = _ToolGovernor(
         resolved,
@@ -768,6 +785,8 @@ def governance_callback_handler(
     block_on_violation: bool = True,
     agent_id: str = "agent",
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     screen_output: bool = True,
     observer: Any = None,
 ) -> Any:
@@ -807,6 +826,9 @@ def governance_callback_handler(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
+        observer=observer,
     )
     tool_names: dict[Any, str] = {}
 
@@ -872,6 +894,8 @@ def governance_hooks(
     agent_id: str = "agent",
     screen_output: bool = True,
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
 ) -> dict[str, Callable[[Any], dict[str, Any]]]:
     """``pre_model_hook`` / ``post_model_hook`` nodes for ``create_react_agent``.
 
@@ -907,6 +931,8 @@ def governance_hooks(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
     )
 
     hooks: dict[str, Callable[[Any], dict[str, Any]]] = {

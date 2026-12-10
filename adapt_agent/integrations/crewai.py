@@ -96,12 +96,17 @@ import hashlib
 import re
 import threading
 import uuid
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
-from adapt_agent.core.governance import GovernanceGate, ToolDecision, ToolPolicy
+from adapt_agent.core.governance import (
+    DEFAULT_MAX_SCAN_SECONDS,
+    GovernanceGate,
+    ToolDecision,
+    ToolPolicy,
+)
 from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.integrations._common import (
     ScreenedItems,
@@ -207,6 +212,9 @@ class _Run:
     refusals: dict[int, str] = field(default_factory=dict)
     #: Open observer spans, keyed by the call they belong to.
     spans: dict[tuple[str, int], str] = field(default_factory=dict)
+    #: Messages this run has already screened clean. CrewAI resends the whole
+    #: conversation on every model call; rescanning it is quadratic.
+    seen: ScreenedItems = field(default_factory=ScreenedItems)
 
 
 _RUN: ContextVar[_Run | None] = ContextVar("adapt_crewai_run", default=None)
@@ -300,10 +308,6 @@ class CrewAIGovernance:
         }
         self._installed: list[tuple[Any, Callable[[Any], Any]]] = []
         self._points: list[tuple[Any, Callable[[Any], Any]]] | None = None
-        # Messages already screened clean: CrewAI resends the whole
-        # conversation on every model call, and rescanning it makes a long run
-        # quadratic. Keyed by content, so an edited message is screened again.
-        self._seen = ScreenedItems()
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -551,7 +555,8 @@ class CrewAIGovernance:
     ) -> None:
         try:
             if history:
-                threats = review_history(self.gate, payload, self._seen, state=state)
+                seen = _current_run().seen
+                threats = review_history(self.gate, payload, seen, state=state)
             else:
                 threats = self.gate.review_input(payload, state=state)
         except SecurityBlockedError as err:
@@ -699,6 +704,8 @@ def governance_hooks(
     block_on_violation: bool = True,
     agent_id: str = "agent",
     tool_policy: ToolPolicy | None = None,
+    trusted_roles: Iterable[str] = (),
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     observer: Any = None,
     on_tool_violation: ToolViolationMode = "refuse",
     approve: bool | Approver | None = None,
@@ -742,6 +749,9 @@ def governance_hooks(
         block_on_violation=block_on_violation,
         agent_id=agent_id,
         tool_policy=tool_policy,
+        trusted_roles=trusted_roles,
+        max_scan_seconds=max_scan_seconds,
+        observer=observer,
     )
     return CrewAIGovernance(
         resolved,

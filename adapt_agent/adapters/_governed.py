@@ -71,6 +71,7 @@ from adapt_agent.adapters.base import BaseAdapter
 from adapt_agent.adversarial import AdversarialDefense
 from adapt_agent.core.governance import (
     DEFAULT_MAX_PAYLOAD_CHARS,
+    DEFAULT_MAX_SCAN_SECONDS,
     GovernanceGate,
     ToolPolicy,
     walk_texts,
@@ -81,7 +82,7 @@ from adapt_agent.core.middleware import Middleware
 from adapt_agent.core.policy import PolicyEnforcer
 from adapt_agent.core.types import Agent, AgentState
 from adapt_agent.exceptions import AdapterError, SecurityBlockedError
-from adapt_agent.integrations._common import _end_trace_error, record_refusal
+from adapt_agent.integrations._common import _end_trace_error, gate_view, record_refusal
 from adapt_agent.observability import AgentObserver
 from adapt_agent.security.firewall import Firewall
 
@@ -421,6 +422,12 @@ class GovernedAdapter(BaseAdapter):
             gate (``adapter.gate.check_tool_call(...)``).
         max_payload_chars: Per-payload text budget for screening; see
             :class:`~adapt_agent.core.governance.GovernanceGate`.
+        max_scan_seconds: Wall-clock budget for scanning one payload; see
+            :class:`~adapt_agent.core.governance.GovernanceGate`.
+        trusted_roles: Message roles the adversarial defense does not analyse
+            (``("system", "developer")``); see
+            :class:`~adapt_agent.core.governance.GovernanceGate`. Only for
+            messages the application itself writes.
         run_timeout: Seconds one run may take before it is cancelled with
             :class:`TimeoutError`. Applies wherever the framework call is
             awaited -- ``aexecute``, and ``execute`` on an async framework. A
@@ -454,8 +461,14 @@ class GovernedAdapter(BaseAdapter):
         tool_policy: ToolPolicy | None = None,
         max_payload_chars: int | None = DEFAULT_MAX_PAYLOAD_CHARS,
         run_timeout: float | None = None,
+        max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
+        trusted_roles: Iterable[str] = (),
     ):
         super().__init__(config)
+        if isinstance(trusted_roles, str):
+            raise TypeError("trusted_roles must be a collection of role names, not a str")
+        self.max_scan_seconds = max_scan_seconds
+        self.trusted_roles = tuple(trusted_roles or ())
         if run_timeout is not None and (
             isinstance(run_timeout, bool)
             or not isinstance(run_timeout, (int, float))
@@ -614,7 +627,7 @@ class GovernedAdapter(BaseAdapter):
         Built per access rather than cached, so reassigning ``adapter.firewall``
         (or any other control) after construction takes effect immediately.
         """
-        return GovernanceGate(
+        gate = GovernanceGate(
             firewall=self.firewall,
             defense=self.defense,
             policy_enforcer=self.policy_enforcer,
@@ -622,7 +635,12 @@ class GovernedAdapter(BaseAdapter):
             agent_id=self.agent_id,
             tool_policy=self.tool_policy,
             max_payload_chars=self.max_payload_chars,
+            max_scan_seconds=self.max_scan_seconds,
+            trusted_roles=self.trusted_roles,
         )
+        # The detector's advisories (findings below its `min_confidence`,
+        # which never block) go to the observer, when there is one.
+        return gate_view(gate, observer=self.observer)
 
     def _screen_input(self, payload: Any) -> list[str]:
         """Run firewall + adversarial defense over a payload, returning threats."""
