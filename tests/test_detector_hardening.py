@@ -157,8 +157,11 @@ def test_the_views_and_rules_are_linear_in_their_length(label: str, build) -> No
     from tests.test_adversarial import _within_ratio
 
     defense = AdversarialDefense(max_content_length=None)
+    # Sizes large enough that the measurement is tens of milliseconds: at a
+    # few milliseconds, fixed costs and cache effects moved the ratio by more
+    # than the margin on a shared CI runner. A quadratic still shows as 4x.
     linear, elapsed = _within_ratio(
-        [partial(defense.analyze_input, build(size)) for size in (3000, 6000)], 3
+        [partial(defense.analyze_input, build(size)) for size in (12000, 24000)], 3
     )
     assert linear, (label, elapsed)
 
