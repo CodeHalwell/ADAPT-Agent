@@ -773,13 +773,64 @@ def test_training_an_agent_that_fails_every_call_is_an_error_too(broken, capsys)
     assert "every call to the agent failed on the baseline" in capsys.readouterr().out
 
 
-def test_the_evaluation_recorder_puts_the_harness_back(broken):
+def test_the_cli_reads_the_baseline_from_the_result_and_patches_nothing(broken):
+    """It used to wrap EvaluationHarness.evaluate for the length of the run."""
     from adapt_agent.optimization.evaluation import EvaluationHarness
 
     data, _ = broken
     before = EvaluationHarness.evaluate
-    main(_optimize("broken_app", data))
-    assert EvaluationHarness.evaluate is before
+    seen = []
+    real = cli._finish_optimization
+
+    def finish(*args, **kwargs):
+        seen.append(EvaluationHarness.evaluate is before)
+        return real(*args, **kwargs)
+
+    cli._finish_optimization = finish
+    try:
+        main(_optimize("broken_app", data))
+    finally:
+        cli._finish_optimization = real
+    assert seen == [True]
+    assert not hasattr(cli, "_FirstEvaluation")
+
+
+class _Baseline:
+    baseline_failed = True
+    baseline_rows = 4
+    baseline_errors = 0
+    baseline_transient_errors = 4
+    baseline_first_error = "429 Too Many Requests"
+
+    def to_dict(self) -> dict:
+        return {"baseline_rows": 4}
+
+
+def test_a_baseline_lost_to_transient_failures_exits_4_as_well(capsys) -> None:
+    """That case raises, carrying the partial result: same outcome, same exit code."""
+    import argparse
+
+    from adapt_agent.exceptions import IncompleteEvaluationError
+
+    exc = IncompleteEvaluationError("the baseline stayed incomplete")
+    exc.partial_result = _Baseline()  # type: ignore[attr-defined]
+    args = argparse.Namespace(json=False, output=None, save_config=None)
+    assert cli._report_interrupted(args, exc) == cli.EXIT_ERRORS
+    out = capsys.readouterr().out
+    assert "every baseline row was dropped as a transient failure (4/4)" in out
+    assert "429 Too Many Requests" in out
+
+    args.json = True
+    assert cli._report_interrupted(args, exc) == cli.EXIT_ERRORS
+    assert json.loads(capsys.readouterr().out)["gates"]["exit_code"] == cli.EXIT_ERRORS
+
+
+def test_a_baseline_that_measured_something_is_not_reported_as_unmeasured() -> None:
+    class Fine(_Baseline):
+        baseline_failed = False
+
+    assert cli._baseline_unmeasured(Fine()) == ""
+    assert cli._baseline_unmeasured(None) == ""
 
 
 @pytest.mark.parametrize(

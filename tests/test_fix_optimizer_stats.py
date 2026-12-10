@@ -71,6 +71,7 @@ def _null_agent(rep: int, n_candidates: int, p: float = 0.6):
 # -- the best of many no-effect candidates is not an improvement --------------
 
 
+@pytest.mark.slow
 def test_the_best_of_fifty_no_effect_candidates_is_not_reported_as_a_gain():
     """Unadjusted, this reported an improvement in about a third of runs.
 

@@ -117,8 +117,21 @@ On the command line the same limits are `--max-agent-calls`, `--max-seconds`,
 `--verify cv`, `--cv-folds` and `--constraint` for the verdict, and in a
 training config they are keys under `optimizer:` ([CLI reference](cli.md#adapt-agent-optimize)).
 
-<!-- TODO(round-2): agent_factory parallelism (per-worker agent instances) and
-     the price hook for max_cost, once documented. -->
+- [ ] `max_cost` has prices to count with. The library ships no price list,
+      and most frameworks report tokens rather than money, so until you call
+      `set_model_prices({...})` with what you pay there may be no `cost_usd`
+      for the budget to count. A model with no price has no cost rather than
+      a cost of zero, so an unpriced run cannot slip under the limit unnoticed
+      ([latency, tokens and cost](evals.md#latency-tokens-and-cost)).
+- [ ] A slow sweep is parallelised with independent copies of the agent, not
+      by sharing one. With `agent_factory=build_agent` and
+      `candidate_workers=4`, grid search, successive halving and coordinate
+      ascent measure candidates side by side and return the same trials and
+      verdict as a serial run. The factory must return a separate agent each
+      call; a copy that shares state with the live agent stops the run. Total
+      concurrency is `candidate_workers × harness.concurrency`, so check it
+      against the provider's rate limit
+      ([evaluating candidates in parallel](optimization.md#evaluating-candidates-in-parallel)).
 
 ## 3. The judge
 
@@ -229,11 +242,26 @@ print(decision.action, decision.report_only, decision.threats)
 - [ ] State is per process. Trust scores, taint, memory and the observer are
       in memory and are not shared between workers or kept across a restart.
 
-<!-- TODO(round-2): the detector's default confidence threshold and the
-     classifier seam (bring your own model as a second opinion), once
-     docs/security.md is final. -->
-<!-- TODO(round-2): new binding options per framework, once
-     docs/integrations.md is final. -->
+- [ ] You know which findings block. Since 0.7.0 `AdversarialDefense()`
+      defaults to `min_confidence="high"`: a low-confidence finding (a shape
+      ordinary text takes as often as an attack does) is listed in
+      `advisories` and does not make the input unsafe.
+      `min_confidence="low"` restores the earlier behaviour, where every
+      finding blocked. Log `advisories` to see what the default lets through
+      ([confidence tiers](security.md#confidence-tiers)).
+- [ ] You have decided whether the rules are enough. They match known shapes
+      of attack and do not catch a paraphrase. `classifier=` takes your own
+      model as a second opinion on input the rules did not block. It fails
+      closed: an exception, a timeout or a nonsense answer is the threat
+      `classifier_error` and the input is unsafe, so set
+      `classifier_timeout` and expect a classifier outage to block traffic
+      ([bring your own classifier](security.md#bring-your-own-classifier)).
+- [ ] Your own callables are thread-safe. In the async bindings screening
+      runs in a worker thread, so a policy rule, a custom firewall filter, a
+      `state=` callable or an observer must not assume it is on the event
+      loop ([what is screened, and how often](integrations.md#what-is-screened-and-how-often)).
+- [ ] Non-text content has its own scanner if it matters. No binding inspects
+      images, audio or files; only their text metadata is read.
 
 ## 6. Versions
 

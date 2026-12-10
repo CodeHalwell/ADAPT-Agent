@@ -86,8 +86,9 @@ What the detection controls promise, so a report can be judged against it:
 documented guarantee** is a vulnerability — a control that fails open on an
 error, an input that makes scanning super-linear, content the gate could not
 read being passed as clean instead of reported (`unscannable`,
-`payload_too_large`, `scan_timeout`, `encoded_content_unscanned`), a secret
-stored verbatim in a security event or span. A **paraphrase, misspelling or
+`payload_too_large`, `scan_timeout`, `encoded_content_unscanned`), a
+configured classifier's failure being read as "clean" rather than
+`classifier_error`, a secret stored verbatim in a security event or span. A **paraphrase, misspelling or
 novel encoding that no rule recognises** is a detection gap, not a
 vulnerability: `docs/security.md` ("What is not covered") lists the known ones,
 and reports of new ones are welcome as ordinary issues.

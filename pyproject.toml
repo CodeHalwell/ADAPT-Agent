@@ -308,6 +308,10 @@ markers = [
     # are the ones to suspect first on a loaded machine: deselect with
     # `-m "not timing"`.
     "timing: asserts on elapsed wall-clock time; can be slow or flaky under load",
+    # Tests that take seconds rather than milliseconds (a simulation over many
+    # runs). They run by default, CI included: deselect locally with
+    # `-m "not slow"` for a quick loop.
+    "slow: takes several seconds; runs by default, deselect with -m 'not slow'",
 ]
 
 [tool.coverage.run]

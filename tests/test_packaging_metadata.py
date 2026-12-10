@@ -325,3 +325,13 @@ def test_code_scanning_has_only_the_permissions_it_needs() -> None:
     assert workflow["permissions"] == {"contents": "read"}
     (job,) = workflow["jobs"].values()
     assert job["permissions"]["security-events"] == "write"
+
+
+def test_the_slow_marker_is_registered_and_nothing_in_ci_deselects_it(pyproject: dict) -> None:
+    """Under --strict-markers an unregistered marker is a collection error."""
+    markers = pyproject["tool"]["pytest"]["ini_options"]["markers"]
+    assert any(m.startswith("slow:") for m in markers)
+    assert any(m.startswith("timing:") for m in markers)
+    assert "not slow" not in pyproject["tool"]["pytest"]["ini_options"]["addopts"]
+    for workflow in (ROOT / ".github" / "workflows").glob("*.yml"):
+        assert "not slow" not in workflow.read_text(encoding="utf-8"), workflow.name

@@ -2069,73 +2069,34 @@ def _parse_constraint_flags(specs: list[str]) -> dict[str, Any]:
         raise ValueError(str(exc).replace("optimizer.constraints.", "--constraint ")) from None
 
 
-class _FirstEvaluation:
-    """Records the first evaluation an optimization run makes: its baseline.
+def _baseline_unmeasured(result: Any) -> str:
+    """Why the baseline measured nothing, or ``""`` when it measured something.
 
-    An ``OptimizationResult`` carries scores, not the rows behind them, so a
-    baseline in which every call to the agent failed looks like any other 0.0
-    -- and a search over an agent that cannot run reports "no improvement" and
-    exits 0. ``evaluate`` already refuses that; this lets ``optimize`` and
-    ``train`` do the same, for the harness either of them builds.
+    A baseline in which every call to the agent failed scores 0.0 like any
+    other, and a search over an agent that cannot run would report "no
+    improvement" and exit 0. ``evaluate`` refuses that; so do ``optimize`` and
+    ``train``, from what the result records about its baseline.
     """
-
-    def __init__(self) -> None:
-        self.report: Any = None
-        self._original: Any = None
-
-    def __enter__(self) -> "_FirstEvaluation":
-        from adapt_agent.optimization.evaluation import EvaluationHarness
-
-        original = self._original = EvaluationHarness.evaluate
-        recorder = self
-
-        def evaluate(harness: Any, *args: Any, **kwargs: Any) -> Any:
-            report = original(harness, *args, **kwargs)
-            if recorder.report is None:
-                recorder.report = report
-            return report
-
-        EvaluationHarness.evaluate = evaluate  # type: ignore[method-assign,assignment]
-        return self
-
-    def __exit__(self, *exc_info: object) -> None:
-        from adapt_agent.optimization.evaluation import EvaluationHarness
-
-        EvaluationHarness.evaluate = self._original  # type: ignore[method-assign]
-
-    def nothing_measured(self) -> str:
-        """Why the baseline measured nothing, or ``""`` when it measured something."""
-        report = self.report
-        total = getattr(report, "n_evaluated", 0) if report is not None else 0
-        if not total:
-            return ""
-        if getattr(report, "n_agent_errors", 0) == total:
-            cause = next(
-                (str(r.error) for r in report.results if getattr(r, "error", None)),
-                "",
-            )
-            detail = f" First error: {cause}" if cause else ""
-            return (
-                f"every call to the agent failed on the baseline ({total}/{total} rows), so "
-                f"nothing was measured and there is nothing to optimise.{detail}"
-            )
-        if getattr(report, "n_transient_errors", 0) == total:
-            return (
-                f"every baseline row was dropped as a transient failure ({total}/{total}); "
-                "no score exists to optimise against."
-            )
+    if result is None or not getattr(result, "baseline_failed", False):
         return ""
-
-
-def _checkpoint_has_measurements(args: Any) -> bool:
-    """Whether a resumed run may read its baseline back instead of measuring it."""
-    checkpoint = getattr(args, "checkpoint", None)
-    if not checkpoint:
-        return False
-    try:
-        return os.path.getsize(str(checkpoint)) > 0
-    except OSError:
-        return False
+    total = getattr(result, "baseline_rows", 0)
+    errors = getattr(result, "baseline_errors", 0)
+    cause = getattr(result, "baseline_first_error", "")
+    detail = f" First error: {cause}" if cause else ""
+    if errors >= total:
+        return (
+            f"every call to the agent failed on the baseline ({total}/{total} rows), so "
+            f"nothing was measured and there is nothing to optimise.{detail}"
+        )
+    if not errors:
+        return (
+            f"every baseline row was dropped as a transient failure ({total}/{total}); "
+            f"no score exists to optimise against.{detail}"
+        )
+    return (
+        f"no baseline row could be scored ({errors} failed, {total - errors} dropped as "
+        f"transient, of {total}); no score exists to optimise against.{detail}"
+    )
 
 
 #: Exit status for a run stopped by Ctrl-C (the shell convention, 128 + SIGINT).
@@ -2148,6 +2109,11 @@ def _report_interrupted(args: Any, exc: BaseException) -> int:
     advised_code, advice = _error_advice(exc)
     code = EXIT_INTERRUPTED if interrupted else advised_code
     partial = getattr(exc, "partial_result", None)
+    unmeasured = "" if interrupted else _baseline_unmeasured(partial)
+    if unmeasured:
+        # The run stopped because its baseline measured nothing: the same
+        # outcome, and the same exit code, as a baseline that scored all zeros.
+        return _finish_optimization(args, partial, "", unmeasured=unmeasured)
     message = "interrupted (Ctrl-C)" if interrupted else f"{type(exc).__name__}: {exc}"
     if partial is None:
         if interrupted:
@@ -2358,18 +2324,16 @@ def _cmd_optimize(args: Any) -> int:
         )
     except Exception as exc:
         return _fail(exc, args.json)
-    resumed = _checkpoint_has_measurements(args)
-    with _FirstEvaluation() as first:
-        try:
-            result = optimizer.optimize(target, dataset, val_dataset=val_dataset)
-        except (KeyboardInterrupt, Exception) as exc:
-            return _report_interrupted(args, exc)
+    try:
+        result = optimizer.optimize(target, dataset, val_dataset=val_dataset)
+    except (KeyboardInterrupt, Exception) as exc:
+        return _report_interrupted(args, exc)
 
     return _finish_optimization(
         args,
         result,
         f"Optimized '{args.target}' with strategy '{args.optimizer}':",
-        unmeasured="" if resumed else first.nothing_measured(),
+        unmeasured=_baseline_unmeasured(result),
     )
 
 
@@ -2488,18 +2452,16 @@ def _cmd_train(args: Any) -> int:
         config = load_training_config(args.config_file)
     except Exception as exc:
         return _fail(exc, args.json)
-    resumed = _checkpoint_has_measurements(args)
-    with _FirstEvaluation() as first:
-        try:
-            result = run_training(config, timeout=timeout, **limits)
-        except (KeyboardInterrupt, Exception) as exc:
-            return _report_interrupted(args, exc)
+    try:
+        result = run_training(config, timeout=timeout, **limits)
+    except (KeyboardInterrupt, Exception) as exc:
+        return _report_interrupted(args, exc)
 
     return _finish_optimization(
         args,
         result,
         f"Trained from '{args.config_file}':",
-        unmeasured="" if resumed else first.nothing_measured(),
+        unmeasured=_baseline_unmeasured(result),
     )
 
 
