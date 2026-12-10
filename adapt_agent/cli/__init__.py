@@ -288,8 +288,9 @@ def _add_optimize_result_arguments(sub: Any) -> None:
         "--max-tokens",
         type=int,
         metavar="N",
-        help="Stop the search after N reported tokens (agent and judge). An agent that "
-        "reports no usage is not limited by this.",
+        help="Stop the search after N reported tokens: the agent's, the scoring judge's and "
+        "the proposers' (prompt rewrites, critiques). An agent or judge that reports no "
+        "usage is not limited by this.",
     )
     limits.add_argument(
         "--timeout",
@@ -331,9 +332,11 @@ def _add_optimize_result_arguments(sub: Any) -> None:
         default=[],
         metavar="MEASURE<=LIMIT",
         help="A guardrail a candidate must keep to be accepted (repeatable). MEASURE is "
-        "latency, latency_p95, cost, tokens, a metric name or a usage key. LIMIT is "
-        "relative to the baseline: 'latency_p95<=1.2' allows 20%% slower. Append "
-        "':absolute' for a plain bound: 'safety>=0.95:absolute'.",
+        "latency, latency_p95, cost or tokens (the agent's own spend), judge_cost or "
+        "judge_tokens (the scoring judge's), total_cost or total_tokens (both together), "
+        "a metric name or a usage key. LIMIT is relative to the baseline: "
+        "'latency_p95<=1.2' allows 20%% slower. Append ':absolute' for a plain bound: "
+        "'safety>=0.95:absolute'.",
     )
 
 
@@ -2153,6 +2156,8 @@ def _report_interrupted(args: Any, exc: BaseException) -> int:
         print("  The agent was restored to the configuration it started with.")
     print(f"  trials completed : {len(getattr(partial, 'history', None) or [])}")
     print(f"  baseline         : {partial.baseline_score:.4f}")
+    for line in _spend_lines(partial):
+        print(line)
     if found:
         print(f"  best found so far: {partial.best_score:.4f} (not verified, not applied)")
         for key, value in found.items():
@@ -2254,6 +2259,8 @@ def _finish_optimization(args: Any, result: Any, title: str, unmeasured: str = "
     for line in _evidence_lines(result):
         print(line)
     print(f"  evaluations: {result.n_evals}")
+    for line in _spend_lines(result):
+        print(line)
     if result.best_config:
         print("  best config:")
         for key, value in result.best_config.items():
@@ -2396,17 +2403,96 @@ def _evidence_lines(result: Any) -> list[str]:
             "  inconclusive: the final check saw a gain it could not confirm; "
             "more rows would settle it"
         )
-    mde = getattr(result, "min_detectable_effect", None)
-    if mde is not None:
-        lines.append(
-            f"  detectable : {mde:+.4f} is the smallest gain this check could have confirmed"
-        )
+    lines.extend(_detectable_lines(result))
     exhausted = getattr(result, "budget_exhausted", "")
     if exhausted:
         lines.append(f"  stopped by : {exhausted} (the search ended early; the verdict still ran)")
     if getattr(result, "restore_failed", False):
         lines.append(_RESTORE_FAILED)
     return lines
+
+
+def _detectable_lines(result: Any) -> list[str]:
+    """The smallest gain the final check could have confirmed.
+
+    ``min_detectable_effect`` is the floor for one candidate chosen in advance.
+    A winner picked as the best of several needs more, and
+    ``min_detectable_effect_adjusted`` is the floor for that; it is shown
+    beside the plain figure only when the two differ, since on a held-out
+    basis or with one candidate they are the same number.
+    """
+    mde = getattr(result, "min_detectable_effect", None)
+    if mde is None:
+        return []
+    line = f"  detectable : {mde:+.4f} is the smallest gain this check could have confirmed"
+    adjusted = getattr(result, "min_detectable_effect_adjusted", None)
+    compared = getattr(result, "n_comparisons", 1) or 1
+    if adjusted is None:
+        if compared <= 1:
+            return [line]
+        return [
+            line + " for one candidate chosen in advance;",
+            f"               no gain could have been confirmed for the best of {compared} "
+            "candidates on these rows",
+        ]
+    if abs(adjusted - mde) <= 1e-9:
+        return [line]
+    return [
+        line + " for one candidate chosen in advance;",
+        f"               {adjusted:+.4f} for the best of {compared} candidates "
+        "(min_detectable_effect_adjusted)",
+    ]
+
+
+#: ``usage`` key prefixes, in the order the spenders are printed.
+_SPENDERS = (("proposer_", "proposers"), ("judge_", "judge"), ("", "agent"))
+
+
+def _spend_lines(result: Any) -> list[str]:
+    """What the run spent, one line per spender: the agent, the judge, the proposers.
+
+    ``result.usage`` is flat, with the scoring judge's keys under ``judge_``
+    and the proposers' under ``proposer_``. Printed as they come the three
+    read as one bill; grouped, each can be compared with its own limit.
+    Nothing is printed for a spender that reported nothing.
+    """
+    usage = getattr(result, "usage", None)
+    calls = getattr(result, "agent_calls", 0)
+    grouped: dict[str, dict[str, float]] = {label: {} for _, label in _SPENDERS}
+    for key, value in (usage.items() if isinstance(usage, dict) else ()):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        prefix, label = next(pair for pair in _SPENDERS if str(key).startswith(pair[0]))
+        grouped[label][str(key)[len(prefix) :]] = float(value)
+    lines: list[str] = []
+    for label in ("agent", "judge", "proposers"):
+        parts = _spend_parts(grouped[label])
+        if label == "agent" and isinstance(calls, int) and not isinstance(calls, bool) and calls:
+            parts.insert(0, f"{calls:,} call{'' if calls == 1 else 's'}")
+        if parts:
+            lines.append(f"    {label:<9}: {', '.join(parts)}")
+    return ["  spent      :", *lines] if lines else []
+
+
+def _spend_parts(numbers: dict[str, float]) -> list[str]:
+    """One spender's usage as readable parts: calls, tokens, cost, then anything else."""
+    rest = dict(numbers)
+    parts: list[str] = []
+    calls = rest.pop("calls", None)
+    if calls:
+        parts.append(f"{calls:,.0f} call{'' if calls == 1 else 's'}")
+    tokens_in = rest.pop("input_tokens", None)
+    tokens_out = rest.pop("output_tokens", None)
+    total = rest.pop("total_tokens", None)
+    if tokens_in is not None or tokens_out is not None:
+        parts.append(f"{tokens_in or 0:,.0f} tokens in, {tokens_out or 0:,.0f} out")
+    elif total is not None:
+        parts.append(f"{total:,.0f} tokens")
+    cost = rest.pop("cost_usd", None)
+    if cost is not None:
+        parts.append(f"${cost:,.4f}")
+    parts.extend(f"{name}={value:g}" for name, value in sorted(rest.items()))
+    return parts
 
 
 _RESTORE_FAILED = (

@@ -20,7 +20,11 @@ The short version:
 **Size it for the verdict you want.** The optimizer accepts a change only on a
 paired significance test, so the number of rows decides what it can ever
 confirm. `result.min_detectable_effect` reports the smallest gain the final
-check could have confirmed; read it before you read the score.
+check could have confirmed; read it before you read the score. When the
+verdict rests on the training rows, read `result.min_detectable_effect_adjusted`
+instead: it is the floor for the best of the candidates the search compared,
+and it rises with their number
+([what the check could have confirmed](optimization.md#what-the-check-could-have-confirmed)).
 
 | You have | What the verdict rests on | What it can tell you |
 | --- | --- | --- |
@@ -87,8 +91,17 @@ optimizer = CoordinateAscentOptimizer(
       configuration found, and `result.budget_exhausted` names the limit
       ([budgets](optimization.md#budgets)).
 - [ ] `max_tokens` / `max_cost` are not your only limit. They count what the
-      agent or the judge *reports*; an agent that reports no usage is not
-      limited by them.
+      agent, the scoring judge and the proposers' judge calls *report*; an
+      agent or judge that reports no usage is not limited by them.
+- [ ] You have looked at what the proposers spent. Prompt rewrites and
+      critiques count against `max_tokens` / `max_cost` and are reported
+      apart from the agent's and the scoring judge's spend, as
+      `proposer_input_tokens`, `proposer_output_tokens`, `proposer_cost_usd`
+      and `proposer_calls` in `result.usage`. They are a handful of calls per
+      parameter per round, but each carries the failing rows and the whole
+      prompt, so on a small golden set they can be most of the bill. A custom
+      proposer is counted when it reaches its judge through
+      `ctx.metered(ctx.judge)` ([budgets](optimization.md#budgets)).
 - [ ] `EvaluationHarness(timeout=...)` is set. Without it one hung call hangs
       the run.
 - [ ] Long runs use `checkpoint_path` (or `--checkpoint`). A crashed run then
@@ -104,6 +117,16 @@ optimizer = CoordinateAscentOptimizer(
 - [ ] Your wrapper handles interruption. If anything escapes `optimize()` the
       agent is restored and the exception carries `partial_result`
       ([interruptions](optimization.md#interruptions-and-failures)).
+- [ ] A service that tunes from an event loop awaits `optimizer.aoptimize(...)`
+      rather than calling `optimize()` on the loop. It runs the same search
+      on a worker thread; it does not make the search concurrent. A
+      cancellation (a timeout, `Ctrl-C` under `asyncio.run()`) stops at the
+      next row boundary and restores the agent before `CancelledError`
+      reaches you, so give the agent's client a timeout: a call already made
+      cannot be interrupted. Read the trials so far from
+      `optimizer.partial_result`, because `asyncio.wait_for` raises a
+      `TimeoutError` that does not carry them
+      ([from async code](optimization.md#from-async-code-aoptimize)).
 - [ ] The tuned configuration is saved (`to_config` / `--save-config`) and
       reviewed as a diff before it ships. A machine-written prompt should not
       reach production unread.
@@ -125,9 +148,10 @@ training config they are keys under `optimizer:` ([CLI reference](cli.md#adapt-a
       ([latency, tokens and cost](evals.md#latency-tokens-and-cost)).
 - [ ] A slow sweep is parallelised with independent copies of the agent, not
       by sharing one. With `agent_factory=build_agent` and
-      `candidate_workers=4`, grid search, successive halving and coordinate
-      ascent measure candidates side by side and return the same trials and
-      verdict as a serial run. The factory must return a separate agent each
+      `candidate_workers=4`, grid search, random search, coordinate ascent
+      and the evolutionary strategy measure candidates side by side and
+      return the same trials and verdict as a serial run. Nothing is parallel
+      on a non-deterministic target. The factory must return a separate agent each
       call; a copy that shares state with the live agent stops the run. Total
       concurrency is `candidate_workers × harness.concurrency`, so check it
       against the provider's rate limit
@@ -239,6 +263,18 @@ print(decision.action, decision.report_only, decision.threats)
       that path against the real framework.
 - [ ] Streaming is either buffered by the binding or accepted as a risk:
       where streams are not held, text can reach the user before a block.
+- [ ] You know the three places a binding's reach depends on how you run it.
+      OpenAI Agents SDK: a tool, MCP server or handoff added after
+      `govern_tools()` is governed when the agent runs, through the
+      `agent.hooks` it installs; assigning `agent.hooks` afterwards removes
+      that, so set yours first and keep `governance_run_hooks()` as the
+      backstop. Google ADK: a live (`run_live`) run is screened per event by
+      `governance_plugin()` and never held back, so text delivered before a
+      match completes stays delivered; `governance_callbacks()` alone does
+      not see live text. Claude Agent SDK: the hooks are verified against the
+      real CLI with a scripted model, but not for sub-agents or the results
+      of the CLI's web tools
+      ([per-framework notes](integrations.md#what-each-binding-governs)).
 - [ ] State is per process. Trust scores, taint, memory and the observer are
       in memory and are not shared between workers or kept across a restart.
 

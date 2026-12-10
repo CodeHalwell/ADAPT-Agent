@@ -166,7 +166,9 @@ was a held-out check, since the training-row figure flatters the winner. When
 a held-out check sees a gain it cannot confirm, `result.inconclusive` is `True`
 and `result.min_detectable_effect` says how large a gain that check could have
 confirmed; `result.recommendations` explains what would settle it (usually:
-more rows).
+more rows). On the training rows the figure to read is
+`result.min_detectable_effect_adjusted`, the floor for the best of the
+candidates the search compared.
 Do not read a non-significant "best" as a win.
 [What "improved" means](optimization.md#what-improved-means) has the detail.
 
@@ -190,6 +192,13 @@ optimizer = GridSearchOptimizer(
     checkpoint_path="run.jsonl",   # re-running after a crash reuses what was measured
 )
 ```
+
+`max_tokens` and `max_cost` count what the agent, the scoring judge and the
+proposers' judge calls report; `result.usage` keeps the three apart
+(`judge_*`, `proposer_*`). From async code, `await optimizer.aoptimize(...)`
+is the same call: it runs the search on a worker thread, and a cancellation
+puts the agent back as it was
+([from async code](optimization.md#from-async-code-aoptimize)).
 
 When a limit is reached the search stops, the verdict still runs on the best
 configuration found, and `result.budget_exhausted` names the limit. If the run

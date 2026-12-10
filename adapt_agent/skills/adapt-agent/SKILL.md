@@ -145,8 +145,12 @@ Things to decide, and get right, because each fails quietly:
   the binding's state has no such key. `add_rule` rejects an unknown `action`
   (`warn`, `block`, `modify`, `require_approval`) or `severity`. Keep `message`
   rules and `state` rules on separate enforcers; tool rules name `tool`.
-* **The Claude Agent SDK binding is unverified against the real CLI**, and
-  LangGraph MCP tools are untested; CrewAI A2A delegation is not hooked.
+* **Know what was not exercised.** The Claude Agent SDK binding is verified
+  against the real CLI with a scripted model (deny, replaced result, blocked
+  prompt, ask, hook timeout), but not for sub-agents or the results of the
+  CLI's web tools. Google ADK live (`run_live`) output is screened per event,
+  never held back. LangGraph MCP tools are untested; CrewAI A2A delegation is
+  not hooked.
 
 ### Wrapping the boundary
 
@@ -360,7 +364,11 @@ reach production unread. `adapt-agent optimize` takes `--alpha`, `--repeats`,
 `--checkpoint` / `--checkpoint-tag`, `--verify cv` / `--cv-folds` for a set too
 small to hold rows back, and `--constraint "latency_p95<=1.2"` to refuse a
 candidate that is slower or dearer than the baseline allows (in Python: the same names on the optimizer,
-`EvaluationHarness(timeout=)` and `checkpoint_path=`). `agent.apply(config)` is
+`EvaluationHarness(timeout=)` and `checkpoint_path=`). The token and cost limits
+count the agent, the scoring judge and the proposers' rewrites
+(`proposer_*` in `result.usage`). In an event loop, `await
+optimizer.aoptimize(...)` is the same call; a cancellation restores the agent
+and leaves the trials so far on `optimizer.partial_result`. `agent.apply(config)` is
 strict and raises `ConfigApplyError` on a key the agent no longer has;
 `load_tuned_config(path, agent=agent)` warns when the agent has drifted. **Without `--save-config`
 the CLI's winner is printed and then lost** when the process exits; `--output`

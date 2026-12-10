@@ -158,7 +158,13 @@ SciPy).
   `ci_low` / `ci_high`, `n_rows`, `repeats`, `alpha`, `significance_basis`
   (`"held_out"`, `"held_out_auto"`, `"training"`), `nondeterministic`,
   `untuned_parameters`, `rejected_reason`; each `Trial` has its own `delta`,
-  `p_value`, `significant`. A non-deterministic target costs `2 * repeats` passes
+  `p_value`, `significant`. `min_detectable_effect` is the smallest gain the
+  final check could have confirmed for one candidate chosen in advance;
+  `min_detectable_effect_adjusted` is the same floor for the best of
+  `n_comparisons` candidates on the rows that picked it (equal on a held-out
+  basis, larger on the training basis, `None` when no gain could have been
+  confirmed). A `delta` below it was never going to be confirmed: use fewer
+  candidates, more rows, a `val_dataset` or `verify="cv"`. A non-deterministic target costs `2 * repeats` passes
   per trial.
 * **`validation_tolerance` is inert** (a `FutureWarning`): the gate requires a gain,
   not a bounded loss.
@@ -188,14 +194,41 @@ actually spent, every optimizer (and `make_default_optimizer`) takes
 `max_agent_calls`, `max_seconds`, `max_tokens` and `max_cost`. They are checked
 between passes; when one is reached the search stops, the final verdict still
 runs, and `result.budget_exhausted` names the limit. `max_tokens` / `max_cost`
-count only what the agent or judge reports. `EvaluationHarness(timeout=30)` bounds
+count three spenders, each under its own keys in `result.usage`: the agent
+(`input_tokens`, `output_tokens`, `cost_usd`), the scoring judge (`judge_*`) and
+the proposers' judge calls: critiques, prompt rewrites, tool suggestions
+(`proposer_input_tokens`, `proposer_output_tokens`, `proposer_cost_usd`,
+`proposer_calls`). Only what is reported is counted; a bare-callable judge is
+counted as `proposer_calls` alone. A custom proposer is metered when it calls
+`ctx.metered(ctx.judge)`. `EvaluationHarness(timeout=30)` bounds
 one call to the agent. `checkpoint_path="run.jsonl"` appends every measurement, so
 the same command re-run after a crash reuses them (deterministic targets only).
 
 If anything escapes `optimize()` (`Ctrl-C`, a provider outage) the agent is put
 back as it arrived and the exception carries `partial_result`: the history so
 far, with the best configuration found in `rejected_config` (found, not verified,
-not applied).
+not applied). The same object is on `optimizer.partial_result`.
+
+**Guardrails.** `constraints={"latency_p95": ("<=", 1.2)}` refuses a candidate
+more than 20% slower than the baseline (a third element `"absolute"` makes it a
+plain bound). Measures: `latency`, `latency_p95`, `cost` / `tokens` (the agent's
+own spend), `judge_cost` / `judge_tokens` (the scoring judge's), `total_cost` /
+`total_tokens` (both), a metric's name or a usage key. Proposer spend is not a
+constraint measure; it is in the run budgets.
+
+**Parallel candidates.** `agent_factory=build_agent, candidate_workers=4` (a
+factory returning a fresh, independent copy each call) lets grid search, random
+search, coordinate ascent and the evolutionary strategy measure candidates side
+by side; trials and verdict are identical to a serial run. Nothing is parallel
+on a non-deterministic target or with `cache_evaluations=False`. Total
+concurrency is `candidate_workers × harness.concurrency`.
+
+**From async code.** `await optimizer.aoptimize(agent, data)` takes the
+arguments of `optimize()` and runs it on a worker thread; the search itself does
+not become concurrent. A cancellation stops at the next row boundary (calls in
+flight finish), restores the agent, then raises `CancelledError`; read the trials
+so far from `optimizer.partial_result`, since `asyncio.wait_for` raises a
+`TimeoutError` that does not carry them.
 
 If one `LLMJudge` both rewrites prompts and scores them, pass a second judge on
 a different model as `proposer_judge=` (on any optimizer or
@@ -352,7 +385,7 @@ before the run starts (extension, parent directory), so a typo costs nothing.
 | `--checkpoint PATH` | JSON Lines log of every measurement; re-running the same command resumes. A file from a different run is refused (`CheckpointMismatchError`, exit 1) |
 | `--checkpoint-tag LABEL` | label the checkpoint must carry (e.g. the agent's version); a file under another label is refused |
 | `--verify cv` / `--cv-folds K` | confirm by K-fold cross-validation (default 5) when the set is too small for a hold-out; costs K + 1 searches; reported as `significance_basis: held_out_cv` |
-| `--constraint "MEASURE<=LIMIT"` | guardrail a candidate must keep (repeatable): `latency`, `latency_p95`, `cost`, `tokens`, a metric or usage key; relative to the baseline unless `:absolute` is appended |
+| `--constraint "MEASURE<=LIMIT"` | guardrail a candidate must keep (repeatable): `latency`, `latency_p95`, `cost`, `tokens`, `judge_cost`, `judge_tokens`, `total_cost`, `total_tokens`, a metric or usage key; relative to the baseline unless `:absolute` is appended |
 | `adapt calibrate labels.jsonl --judge P --min-kappa 0.6` | check a judge against human labels before trusting it; exit 3 below the bar |
 
 The same limits can be set in a training config under `optimizer:` as
@@ -364,8 +397,10 @@ means the agent could not be put back and must be rebuilt.
 
 The summary prints, under `significant:`, `verified` (yes only for a held-out
 gain), `headline` (the gain to quote), `inconclusive` (a held-out gain that could
-not be confirmed), `detectable` (the smallest gain the check could have confirmed)
-and `stopped by` (a run limit). On `Ctrl-C` or an error mid-run the agent is
+not be confirmed), `detectable` (the smallest gain the check could have confirmed,
+with the adjusted figure for the best of N candidates beside it when they differ)
+and `stopped by` (a run limit); `spent` lists calls, tokens and cost for the
+agent, the judge and the proposers. On `Ctrl-C` or an error mid-run the agent is
 restored, the best configuration found so far is printed as *not verified, not
 applied*, `--save-config` is not written, and `--output` gets the partial result.
 

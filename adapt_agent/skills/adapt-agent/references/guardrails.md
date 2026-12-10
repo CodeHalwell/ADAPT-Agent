@@ -204,6 +204,15 @@ block is refused to the model (`on_tool_violation="refuse"`, default) or raises
 agent only**: a handoff target never runs its own, so use
 `governance_run_hooks(...)` (every agent, every model call). A hook block
 surfaces wrapped in `agents.UserError`; `find_security_block(exc)` returns ours.
+**A tool, MCP server or handoff added to an agent after `govern_tools` is
+governed when the agent runs**: `govern_tools` sets `agent.hooks` on every agent
+it reaches (an `AgentHooks` you had set is kept and still called), and those
+hooks govern whatever is new before the agent's next model call. Two late
+additions cannot be wrapped in time and are judged by the gate instead, a block
+aborting the run: a handoff added mid-run and taken on the turn it appeared, and
+a tool of an MCP server added mid-run. Assigning `agent.hooks` afterwards, or
+`clone(hooks=...)`, removes this; set your hooks before `govern_tools` (or call
+it again), and keep `governance_run_hooks()` as the backstop.
 Also: `governance_model_input_filter(...)` (screen or redact model input via
 `RunConfig`), `governance_guardrails(...)` (entry agent only), and
 `govern_stream(Runner.run_streamed(...), firewall=fw)` to hold a streamed answer
@@ -235,8 +244,14 @@ permission settings stay in force); `PostToolUse` replaces a flagged result via
 calls evaluate **tool-scoped** rules. There is no `"raise"` mode
 (`on_tool_violation="raise"` is refused). `governance_can_use_tool(...)` is the
 approver for an ask; `native_tool_options` never sets `allowed_tools` (that
-auto-approves). **Not verified against the real CLI** (tests drive the hook
-callables with SDK-shaped inputs); `updatedToolOutput` for a built-in tool with a
+auto-approves). **Verified against the real CLI** (the one bundled with the SDK)
+with a local stand-in for the model, no network: a `deny` stops the tool (an MCP
+tool, `Bash`, `WebFetch`, `WebSearch`), a replaced result is what the next model
+request carries (an MCP tool and the built-in `Read`), a blocked prompt produces
+no model request, an ask reaches `can_use_tool` before the tool runs, and a hook
+that outlives its `timeout` has its call refused. **Not exercised against a live
+CLI:** sub-agents, the *results* of the CLI's web tools, and built-in tools other
+than `Read` and `Bash`. `updatedToolOutput` for a built-in tool with a
 constraining output schema may be rejected, so deny such a tool in `ToolPolicy`.
 
 ### Google ADK: one plugin on the `App`
@@ -259,7 +274,16 @@ ends with an `adk_request_confirmation` call; answer with a `function_response`
 `{"confirmed": True}`). **ADK wraps plugin exceptions in `RuntimeError`**: use
 `reraise_security_blocks()` / `find_security_error(exc)`, or `GoogleADKAdapter`.
 `buffer_stream=True` (optionally `stream_holdback=N`) screens the aggregate of
-streamed chunks so a match split across chunks is caught. Per-agent
+streamed chunks so a match split across chunks is caught. **Live / bidi runs
+(`run_live`) are screened per event, never held back**: the plugin screens each
+event's text and output transcription before the `Runner` yields it, together
+with the last `LIVE_SCREEN_WINDOW` (4096) characters the turn already
+delivered, and withholds that event and the rest of the turn (`raise` aborts,
+`refuse` delivers the refusal). Text delivered before a match completes stays
+delivered, audio is screened only through its transcription, and an ask in a
+live run fails closed; serve output that must be screened first over SSE with
+`buffer_stream=True`. `governance_callbacks()` alone cannot see live text and
+warns once when it meets a live run. Per-agent
 `LlmAgent(**governance_callbacks(...))` adds stricter rules to one agent; leaving
 the plugin off and attaching per agent leaves every forgotten agent ungoverned.
 `mcp_toolset_kwargs(tool_policy=...)` keeps a denied MCP tool from being offered.

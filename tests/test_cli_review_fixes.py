@@ -1405,3 +1405,129 @@ def test_train_check_knows_cross_validation_needs_two_rows_a_fold(env, capsys):
         encoding="utf-8",
     )
     assert main(["train", str(path), "--check"]) == 0
+
+
+# -- the adjusted floor, the judge's measures and what the proposers spent -------
+
+
+def test_the_constraint_help_lists_the_judge_and_total_measures(capsys):
+    with pytest.raises(SystemExit):
+        main(["optimize", "--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    for measure in ("judge_cost", "judge_tokens", "total_cost", "total_tokens"):
+        assert measure in text, measure
+    assert "the agent's, the scoring judge's and the proposers'" in text  # --max-tokens
+
+
+def test_the_judge_and_total_measures_reach_the_optimizer(env, monkeypatch, capsys):
+    module, data, _ = env
+    built = _capture_optimizer(monkeypatch)
+    # The toy agent reports no usage, so the run itself is refused once the
+    # baseline shows there is nothing to bound; the flags must have parsed.
+    main(
+        _optimize(
+            module,
+            data,
+            "--constraint",
+            "total_cost<=1.2",
+            "--constraint",
+            "judge_tokens<=50000:absolute",
+        )
+    )
+    capsys.readouterr()
+    assert built["optimizer"].constraints == {
+        "total_cost": ("<=", 1.2, True),
+        "judge_tokens": ("<=", 50000.0, False),
+    }
+
+
+class _Evidence:
+    significance_basis = "training"
+    verified = False
+    significant = False
+    headline_improvement = None
+    inconclusive = False
+    min_detectable_effect: float | None = 0.1667
+    min_detectable_effect_adjusted: float | None = 0.1667
+    n_comparisons = 1
+    budget_exhausted = ""
+    restore_failed = False
+
+
+def _evidence(**fields) -> str:
+    return "\n".join(cli._evidence_lines(type("Result", (_Evidence,), fields)()))
+
+
+def test_the_adjusted_floor_is_printed_beside_the_plain_one_only_when_they_differ():
+    same = _evidence()
+    assert "+0.1667 is the smallest gain this check could have confirmed" in same
+    assert "adjusted" not in same and "chosen in advance" not in same
+
+    differs = _evidence(min_detectable_effect_adjusted=0.3, n_comparisons=50)
+    assert "+0.1667 is the smallest gain this check could have confirmed for one candidate" in (
+        differs
+    )
+    assert "+0.3000 for the best of 50 candidates (min_detectable_effect_adjusted)" in differs
+
+
+def test_an_adjusted_floor_of_none_says_nothing_could_have_been_confirmed():
+    hopeless = _evidence(min_detectable_effect_adjusted=None, n_comparisons=40)
+    assert "no gain could have been confirmed for the best of 40 candidates" in hopeless
+    # With one configuration tested there is no selection to adjust for.
+    assert "no gain" not in _evidence(min_detectable_effect_adjusted=None)
+    # A result from before the field existed prints what it always did.
+    legacy = "\n".join(cli._evidence_lines(_Unrestored()))
+    assert "detectable" not in legacy
+
+
+def test_spend_is_printed_per_spender_with_the_proposers_on_their_own_line():
+    class Result:
+        agent_calls = 1240
+        usage = {
+            "input_tokens": 120000.0,
+            "output_tokens": 3400.0,
+            "cost_usd": 0.41,
+            "judge_input_tokens": 80000.0,
+            "judge_output_tokens": 900.0,
+            "judge_cost_usd": 0.2,
+            "proposer_input_tokens": 15000.0,
+            "proposer_output_tokens": 2100.0,
+            "proposer_cost_usd": 0.0625,
+            "proposer_calls": 6.0,
+            "cache_read_tokens": 12.0,
+        }
+
+    assert cli._spend_lines(Result()) == [
+        "  spent      :",
+        "    agent    : 1,240 calls, 120,000 tokens in, 3,400 out, $0.4100, cache_read_tokens=12",
+        "    judge    : 80,000 tokens in, 900 out, $0.2000",
+        "    proposers: 6 calls, 15,000 tokens in, 2,100 out, $0.0625",
+    ]
+
+
+def test_spend_copes_with_what_was_not_reported():
+    class Unpriced:  # a bare-callable proposer judge is counted by its calls alone
+        agent_calls = 1
+        usage = {"total_tokens": 900.0, "proposer_calls": 1.0}
+
+    assert cli._spend_lines(Unpriced()) == [
+        "  spent      :",
+        "    agent    : 1 call, 900 tokens",
+        "    proposers: 1 call",
+    ]
+
+    class Nothing:
+        agent_calls = 0
+        usage: dict = {}
+
+    assert cli._spend_lines(Nothing()) == []
+    assert cli._spend_lines(object()) == []
+
+
+def test_the_summary_says_what_the_run_spent(env, capsys):
+    module, data, tmp_path = env
+    assert main(_optimize(module, data)) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "  spent      :" in out
+    assert f"    agent    : {_calls(tmp_path, module)} calls" in out
+    assert out.index("evaluations:") < out.index("spent      :") < out.index("best config:")

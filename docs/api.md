@@ -364,7 +364,12 @@ Companion utilities (importable from `adapt_agent.evaluation` and
   [Optimization & Evaluation](optimization.md). `timeout` bounds one call to
   the agent in seconds. A synchronous call that overruns cannot be killed,
   only abandoned on its thread; once `max_hung_calls` abandoned calls are
-  still running the evaluation stops with `HungAgentError`.
+  still running the evaluation stops with `HungAgentError`. `cache=True` is
+  deprecated: it has never cached anything, warns with a `DeprecationWarning`
+  and will be removed rather than implemented, because the harness cannot see
+  when the agent behind its callable was reconfigured
+  ([why](optimization.md#evaluation-reports)). Cache the judge's verdicts
+  with `LLMJudge(cache=...)` instead.
 - `EvaluationReport.n_not_applicable` — `{metric: rows}` for rows a metric
   declared itself not applicable to by raising `MetricNotApplicable` (the
   reference metrics do so for a row with no `expected`). Those rows are
@@ -497,19 +502,31 @@ Shared constructor options (keyword-only): `max_evals=50`, `seed=0`,
   explicit `val_dataset` takes precedence.
 - `constraints=None` — guardrails a candidate must keep to be accepted,
   `{measure: (op, limit)}` with `op` `"<="` or `">="`. `measure` is
-  `"latency"`, `"latency_p95"`, `"cost"`, `"tokens"`, a metric's name or a
-  usage key. `limit` is relative to the baseline, so
-  `{"latency_p95": ("<=", 1.2)}` allows 20% slower; a third element
-  `"absolute"` makes it a plain bound. A trial that breaks one records
-  `Trial.constraint_violations` and is never accepted.
+  `"latency"` (mean seconds per row), `"latency_p95"`, `"cost"` or `"tokens"`
+  (the agent's own spend per pass), `"judge_cost"` or `"judge_tokens"` (what
+  the scoring judge spent grading that pass), `"total_cost"` or
+  `"total_tokens"` (both together), a metric's name or a usage key. `limit`
+  is relative to the baseline, so `{"latency_p95": ("<=", 1.2)}` allows 20%
+  slower; a third element `"absolute"` makes it a plain bound. A trial that
+  breaks one records `Trial.constraint_violations` and is never accepted.
+  What proposers spend is a cost of the run, not of a candidate: it counts
+  against the run limits below, not against a constraint. See
+  [guardrails](optimization.md#guardrails-constraints-relative-to-the-baseline).
 - `agent_factory=None`, `candidate_workers=4` — a callable returning a fresh,
-  independent copy of the agent. With it, grid search, successive halving and
-  coordinate ascent measure the candidates of a sweep side by side, each on
-  its own copy; the result is identical to a serial run. See
+  independent copy of the agent. With it, grid search, random search,
+  coordinate ascent and the evolutionary strategy measure candidates side by
+  side, each on its own copy; the trials and the verdict are identical to a
+  serial run, and the same seed gives the same trials with or without
+  workers. Proposing stays serial, and nothing is parallel on a
+  non-deterministic target or with `cache_evaluations=False`. See
   [evaluating candidates in parallel](optimization.md#evaluating-candidates-in-parallel).
 - `max_agent_calls`, `max_seconds`, `max_tokens`, `max_cost` (all `None`) — run
-  limits. `max_cost` counts money only for models given a price with
-  `set_model_prices`.
+  limits. `max_tokens` and `max_cost` count three spenders: the agent, the
+  scoring judge, and the proposers' judge calls (critiques, prompt rewrites,
+  tool suggestions). Each counts only what is reported; an agent or judge
+  that reports no usage is not limited by them. `max_cost` counts money only
+  for models given a price with `set_model_prices`. See
+  [budgets](optimization.md#budgets).
 - `checkpoint_path=None`, `checkpoint_tag=None` — append every measurement to
   a JSON Lines file and read it back on a re-run. A file written for other
   rows, metrics, parameters or another `checkpoint_tag` raises
@@ -519,6 +536,22 @@ Shared constructor options (keyword-only): `max_evals=50`, `seed=0`,
 
 `optimize(agent, dataset, *, val_dataset=None, ...) -> OptimizationResult`
 
+`await aoptimize(agent, dataset, *, val_dataset=None, ...) -> OptimizationResult`
+— the same call for code that lives in an event loop. It runs `optimize()` on
+a worker thread so the loop stays free; nothing about the search becomes
+concurrent. A cancellation stops the run at the next row boundary (rows in
+flight finish), puts the agent back to the configuration it arrived with, and
+only then raises `asyncio.CancelledError`. A second `aoptimize()` on an
+instance that is running raises `RuntimeError`. See
+[from async code](optimization.md#from-async-code-aoptimize).
+
+`optimizer.partial_result` — the `OptimizationResult` of the last interrupted
+run (`optimize()` or `aoptimize()`): the history so far, with the best
+configuration found in `rejected_config`. The exception carries the same
+object as `exc.partial_result`, but under asyncio the exception that reaches
+you is often a different one (`asyncio.wait_for` raises `TimeoutError`), so
+read it here. `None` again once a run finishes.
+
 `OptimizationResult` reports the verdict's evidence: `significant`, `delta`,
 `p_value`, `ci_low`, `ci_high`, `n_rows`, `repeats`, `alpha`,
 `significance_basis`, `nondeterministic`, `untuned_parameters`, and the
@@ -526,6 +559,24 @@ validation-gate fields `validation_baseline_score`, `validation_rejected`,
 `rejected_config`, `rejected_reason`. `improved` is `True` only for a
 significant gain. See [Optimization](optimization.md#what-improved-means).
 
+- `min_detectable_effect` — the smallest mean gain the final check could have
+  confirmed on its rows, for a single candidate chosen in advance.
+- `min_detectable_effect_adjusted` — the same floor for what the check
+  actually tested: the best of `n_comparisons` candidates, on the rows that
+  picked it. Equal to `min_detectable_effect` on a held-out basis or with one
+  candidate; larger on the training basis, the more candidates were compared.
+  `None` when no gain could have been confirmed beside that many. Both are
+  floors, not power
+  ([what the check could have confirmed](optimization.md#what-the-check-could-have-confirmed)).
+- `agent_calls`, `usage` — what the run spent: calls to the agent (retries
+  included) and the summed usage where it was reported. `usage` keeps the
+  three spenders apart: the agent's `input_tokens`, `output_tokens` (or
+  `total_tokens`) and `cost_usd`; the scoring judge's `judge_input_tokens`,
+  `judge_output_tokens` and `judge_cost_usd`; the proposers'
+  `proposer_input_tokens`, `proposer_output_tokens`, `proposer_cost_usd` and
+  `proposer_calls`. A proposer judge that is a bare callable reports nothing
+  and is counted as `proposer_calls` only.
+- `budget_exhausted` — which run limit stopped the search, if one did.
 - `significance_basis` — where the verdict was measured: `"training"`,
   `"held_out"` (a `val_dataset`), `"held_out_auto"` (the automatic split) or
   `"held_out_cv"` (cross-validation; `cv_folds` and `cv_agreement` say how).
@@ -545,6 +596,15 @@ user code, no file and no network, and raises `TrainingConfigError`;
 (`"<= 1.2"`, `["<=", 1.2]` or `[">=", 0.95, "absolute"]`) into the mapping the
 optimizers take.
 
+Proposers (`adapt_agent.optimization.proposers`): a custom `Proposer` receives
+a `ProposalContext`. Reach its judge through `ctx.metered(ctx.judge)` — as the
+built-in proposers do — so that what the call spends is added to
+`result.usage` under `proposer_*` and counted by `max_tokens` / `max_cost`.
+`metered()` returns the judge itself when there is none or when no optimizer
+is metering the context (`ctx.judge_meter` is `None`); a call made once a run
+budget is spent raises `BudgetExhaustedError`, which ends the search, so let
+it propagate.
+
 ### Significance testing
 
 `adapt_agent.optimization.significance` — the paired test behind every
@@ -555,6 +615,15 @@ normal approximation takes over for long runs of continuous deltas).
 `ci_low`, `ci_high`; `min_rows_for_significance(alpha)` is the smallest row
 count that could ever be significant (5 at `alpha=0.05`). `PairedComparison`
 and `compare_rows` are also importable from `adapt_agent.optimization`.
+
+`selection_adjusted_min_detectable_effect(family, n_rows, alpha, *, seed=0) -> float | None`
+is the smallest clean gain (`k` rows fixed, none broken, returned as
+`k / n_rows`) whose selection-adjusted p-value could have reached `alpha`
+beside the candidates in `family`: the per-row deltas against the baseline of
+every candidate the search compared, each of length `n_rows`. It is never
+below `min_detectable_effect(n_rows, alpha)`, and `None` when no gain on those
+rows could have been confirmed at all. It is what
+`OptimizationResult.min_detectable_effect_adjusted` reports.
 
 ### Model providers
 

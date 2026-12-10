@@ -312,13 +312,13 @@ which belong to `evaluate`. Plus:
 | `--fail-if-not-verified` | Stricter. Exit `7` unless `verified` is true: the gain was confirmed on held-out rows the search never saw. Needs `--val-data`, or a dataset large enough for the automatic split. |
 | `--max-agent-calls N` | Stop the search after `N` calls to the agent, retries included. Fewer than one pass over the dataset is an error before anything runs. |
 | `--max-seconds SECONDS` | Stop the search after this much wall-clock time. |
-| `--max-tokens N` | Stop the search after `N` reported tokens (agent and judge). An agent that reports no usage is not limited by it. |
+| `--max-tokens N` | Stop the search after `N` reported tokens: the agent's, the scoring judge's and the proposers' (prompt rewrites, critiques). An agent or judge that reports no usage is not limited by it. |
 | `--timeout SECONDS` | Give up on one call to the agent after this long; that row counts as an error. |
 | `--checkpoint PATH` | Append every measured configuration and trial to a JSON Lines file. Run the same command again after a crash and those measurements are read back rather than paid for again. Delete the file to start clean. A file written for other rows, metrics or parameters is refused (exit `1`) rather than appended to. |
 | `--checkpoint-tag LABEL` | A label the checkpoint must carry, for what the file cannot see: the agent's code version, say. A file written under another label is refused rather than resumed. |
 | `--verify {holdout,cv}` | How the final verdict is reached. `holdout` (default): on held-out rows when there are any. `cv`: cross-validation, for a dataset too small to give up a hold-out. The search is repeated on all but one part of the data and its winner scored on the part it never saw, for every part. Costs `--cv-folds + 1` searches; `--val-data` takes precedence. |
 | `--cv-folds K` | Folds for `--verify cv` (default 5). The dataset needs at least two rows per fold. |
-| `--constraint "MEASURE<=LIMIT"` | A guardrail a candidate must keep to be accepted (repeatable; `<=` or `>=`). `MEASURE` is `latency` (mean seconds per row), `latency_p95`, `cost`, `tokens`, a metric's name or a usage key. `LIMIT` is relative to the baseline: `"latency_p95<=1.2"` allows at most 20% slower than the untuned agent. Append `:absolute` for a plain bound: `"safety>=0.95:absolute"`. Quote it, or the shell reads `<` and `>` as redirections. |
+| `--constraint "MEASURE<=LIMIT"` | A guardrail a candidate must keep to be accepted (repeatable; `<=` or `>=`). `MEASURE` is `latency` (mean seconds per row), `latency_p95`, `cost` or `tokens` (the agent's own spend), `judge_cost` or `judge_tokens` (the scoring judge's), `total_cost` or `total_tokens` (both together), a metric's name or a usage key. What proposers spend is not a constraint measure; it counts against `--max-tokens`. `LIMIT` is relative to the baseline: `"latency_p95<=1.2"` allows at most 20% slower than the untuned agent. Append `:absolute` for a plain bound: `"safety>=0.95:absolute"`. Quote it, or the shell reads `<` and `>` as redirections. |
 | `--concurrency N` | Rows evaluated at once per trial. |
 | `--verbose` | Log each trial. |
 
@@ -335,14 +335,15 @@ rests on:
 | `verified` | `yes` only when the gain was significant on **held-out** rows; it names them: a `--val-data` file, the automatic split, or `K-fold cross-validation`. `no` with `significant: yes` means it was measured on the rows the search selected on: corrected for a lucky pick among the candidates, but not for a candidate fitted to those rows. |
 | `headline` | The gain to quote: the held-out gain when there was a held-out check, otherwise the training-row improvement, which flatters the winner. |
 | `inconclusive` | The final check saw a gain it could not confirm. Different from no gain: more rows would settle it. |
-| `detectable` | The smallest gain the final check could have confirmed on its rows. If this is `+0.5`, a ten-point gain was never going to pass. |
+| `detectable` | The smallest gain the final check could have confirmed on its rows. If this is `+0.5`, a ten-point gain was never going to pass. That figure is for one candidate chosen in advance. When the winner was the best of several on the rows that picked it, a second figure follows, `for the best of N candidates` (`min_detectable_effect_adjusted` in the JSON), or a line saying no gain could have been confirmed beside that many; it is omitted when the two are equal, as they are on held-out rows. |
 | `stopped by` | A run limit ended the search early. |
+| `spent` | Below `evaluations:`. One line per spender that reported anything: `agent` (calls, tokens, cost), `judge` (the scoring judge) and `proposers` (the judge calls that critique and rewrite prompts, with their number). These are `agent_calls` and `usage` in the JSON, where the judge's keys start with `judge_` and the proposers' with `proposer_`. A cost appears only where one was reported. |
 | `WARNING` | The agent could not be put back as it was (`restore_failed` in the JSON). It may be running a candidate that was never accepted: rebuild it before using it. |
 
 **Interrupted runs.** On `Ctrl-C`, or an error part-way through, the agent is
 put back to the configuration it started with and the CLI prints the trials
-completed and the best configuration found so far, marked *not verified, not
-applied*. `--save-config` is not written, because an unfinished search has no
+completed, what was spent and the best configuration found so far, marked
+*not verified, not applied*. `--save-config` is not written, because an unfinished search has no
 verdict; `--output` receives the partial result with `"status": "interrupted"`.
 The exit code is `130` for `Ctrl-C` and `1` for an error. With `--checkpoint`,
 running the same command again resumes. If the agent could not be restored the
