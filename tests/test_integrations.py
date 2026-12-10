@@ -1155,7 +1155,11 @@ def test_native_hook_trace_closes_on_cancellation():
             await asyncio.sleep(10)
 
         task = asyncio.ensure_future(middleware(MafContext(["hi"]), call_next))
-        await asyncio.sleep(0.01)
+        # Cancel once the trace is open, however long the input scan takes.
+        for _ in range(500):
+            if observer.events:
+                break
+            await asyncio.sleep(0.01)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

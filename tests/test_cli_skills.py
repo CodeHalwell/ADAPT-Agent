@@ -30,7 +30,8 @@ def test_install_skill_into_project(tmp_path, monkeypatch, capsys):
 def test_install_skill_prints_relative_path(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     main(["install", "skill"])
-    assert ".claude/skills/adapt-agent" in capsys.readouterr().out
+    # The path is printed with the platform's separator.
+    assert ".claude/skills/adapt-agent" in capsys.readouterr().out.replace("\\", "/")
 
 
 def test_install_skills_plural_alias(tmp_path, monkeypatch):

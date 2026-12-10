@@ -297,6 +297,9 @@ filterwarnings = [
     "default::PendingDeprecationWarning",
     "error::DeprecationWarning:adapt_agent",
     "error::PendingDeprecationWarning:adapt_agent",
+    # Google ADK announces its own experimental features with a UserWarning on
+    # some releases; that is the framework's notice, not a fault in this code.
+    "default:\\[EXPERIMENTAL\\]:UserWarning",
 ]
 markers = [
     # Tests that assert on wall-clock time. They guard real properties (a

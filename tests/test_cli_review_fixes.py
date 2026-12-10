@@ -263,7 +263,7 @@ _TRAIN = """
 target:
   entrypoint: "{module}:run"
 dataset:
-  path: "{data}"
+  path: '{data}'
 metrics: [exact_match]
 optimizer:
   type: grid
