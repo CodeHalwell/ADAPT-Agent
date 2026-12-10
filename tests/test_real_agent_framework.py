@@ -814,7 +814,6 @@ def test_sync_execute_twice_keeps_an_async_client_on_one_loop():
 
 def test_every_text_bearing_content_field_is_screened():
     """A link, an annotation, a consent URL and a speaker's name are all model-visible."""
-    from adapt_agent.core.governance import GovernanceGate
     from adapt_agent.integrations.agent_framework import _content_payload
 
     gate = GovernanceGate(firewall=_firewall())

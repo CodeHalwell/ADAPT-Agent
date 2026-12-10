@@ -96,6 +96,7 @@ import hashlib
 import re
 import threading
 import uuid
+import warnings
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -308,6 +309,10 @@ class CrewAIGovernance:
         }
         self._installed: list[tuple[Any, Callable[[Any], Any]]] = []
         self._points: list[tuple[Any, Callable[[Any], Any]]] | None = None
+        # Every `with` block of this object that is open, in any context: the
+        # fallback for an exit that runs in a different context from its enter.
+        self._open_blocks: list[contextlib.ExitStack] = []
+        self._open_lock = threading.Lock()
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -399,6 +404,8 @@ class CrewAIGovernance:
         stack = contextlib.ExitStack()
         stack.enter_context(self.scope())
         _OPEN_SCOPES.set((*_OPEN_SCOPES.get(), (self, stack)))
+        with self._open_lock:
+            self._open_blocks.append(stack)
         return self
 
     def __exit__(self, *exc_info: Any) -> None:
@@ -407,12 +414,35 @@ class CrewAIGovernance:
             if entries[index][0] is self:
                 _, stack = entries.pop(index)
                 _OPEN_SCOPES.set(tuple(entries))
+                with self._open_lock:
+                    if stack in self._open_blocks:
+                        self._open_blocks.remove(stack)
                 stack.close()
                 return
-        raise RuntimeError(
-            "CrewAIGovernance.__exit__ without a matching __enter__ in this context. "
-            "Enter and exit the hooks in the same thread or task."
-        )
+        # Entered in another context: an `ExitStack` or a fixture torn down in
+        # a different task, a block opened on one thread and closed on another.
+        # Raising here would replace whatever exception the block is exiting
+        # with, so the innermost block still open is closed instead.
+        with self._open_lock:
+            stack = self._open_blocks.pop() if self._open_blocks else None
+        if stack is None:
+            raise RuntimeError(
+                "CrewAIGovernance.__exit__ without a matching __enter__: no `with` block "
+                "of these hooks is open."
+            )
+        try:
+            stack.close()
+        except (ValueError, RuntimeError, LookupError):
+            # CrewAI's scope is itself bound to the context that opened it and
+            # cannot be reset from here; it ends with that context.
+            warnings.warn(
+                "CrewAI governance hooks were exited in a different context (thread or "
+                "task) from the one that entered them. The scoped hooks stay registered "
+                "in the entering context until it ends; enter and exit in the same "
+                "thread or task to end them deterministically.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     # -- plumbing ------------------------------------------------------------
 

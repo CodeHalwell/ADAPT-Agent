@@ -212,6 +212,16 @@ def validate_condition(condition: str) -> None:
 #: Comparisons that order their operands (as opposed to testing equality or
 #: membership); a bool on either side of one is an evaluation error.
 _ORDERING_OPS = (ast.Lt, ast.LtE, ast.Gt, ast.GtE)
+_EQUALITY_OPS = (ast.Eq, ast.NotEq)
+_PLAIN_CONTAINERS = (list, tuple, set, frozenset, dict)
+
+
+def _bool_meets_number(left: Any, right: Any) -> bool:
+    """Whether exactly one side is a bool and the other an int or float."""
+    if isinstance(left, bool) == isinstance(right, bool):
+        return False
+    return isinstance(left, (int, float)) and isinstance(right, (int, float))
+
 
 #: Context key under which a failed ``state[...]`` lookup is noted during one
 #: rule's evaluation. An object, not a string, so no condition can name it.
@@ -777,6 +787,17 @@ class PolicyEnforcer:
                 # A bool is not a quantity: ordering one is an error.
                 if op_type in _ORDERING_OPS and (isinstance(left, bool) or isinstance(right, bool)):
                     raise ValueError("Ordering comparison involves a bool, not a number")
+                # ``True == 1`` holds in Python, so ``state['attempts'] == 1``
+                # matched a state carrying ``attempts=True`` and ``1 in [True]``
+                # found it. Same answer as for orderings: mixing the two kinds
+                # is an error, not a verdict.
+                if op_type in _EQUALITY_OPS:
+                    if _bool_meets_number(left, right):
+                        raise ValueError("Comparison mixes a bool with a number")
+                elif isinstance(right, _PLAIN_CONTAINERS) and any(
+                    _bool_meets_number(left, member) for member in right
+                ):
+                    raise ValueError("Membership test mixes a bool with a number")
                 if not self._OPERATORS[op_type](left, right):
                     return False
                 left = right

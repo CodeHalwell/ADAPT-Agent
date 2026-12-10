@@ -900,6 +900,23 @@ def test_crewai_hooks_nest_and_refuse_an_unmatched_exit(crewai_hooks):
         hooks.__exit__(None, None, None)
 
 
+def test_crewai_hooks_exited_in_another_context_do_not_mask_the_blocks_error(crewai_hooks):
+    from adapt_agent.integrations import crewai as binding
+
+    hooks = binding.governance_hooks(firewall=Firewall())
+    # Entered in one context, exited in another: a fixture or an ExitStack torn
+    # down by a different task. It used to raise RuntimeError over whatever
+    # exception the block was already unwinding with.
+    contextvars.copy_context().run(hooks.__enter__)
+    with pytest.warns(RuntimeWarning, match="different context"):
+        hooks.__exit__(None, None, None)
+    # The block is closed for good: nothing is left open to exit a second time.
+    with pytest.raises(RuntimeError, match="without a matching __enter__"):
+        hooks.__exit__(None, None, None)
+    with hooks:  # and the hooks still work
+        assert crewai_hooks() == 1
+
+
 # -- Claude Agent SDK -------------------------------------------------------------
 
 
