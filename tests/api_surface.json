@@ -1,6 +1,25 @@
 {
   "cli": {
     "commands": {
+      "calibrate": {
+        "flags": [
+          "--criteria",
+          "--json",
+          "--judge",
+          "--judge-model",
+          "--judge-rpm",
+          "--judge-samples",
+          "--judge-tpm",
+          "--min-accuracy",
+          "--min-kappa",
+          "--output",
+          "--show",
+          "--threshold"
+        ],
+        "positionals": [
+          "labels_file"
+        ]
+      },
       "evaluate": {
         "flags": [
           "--baseline",
@@ -16,6 +35,9 @@
           "--json",
           "--judge",
           "--judge-model",
+          "--judge-rpm",
+          "--judge-samples",
+          "--judge-tpm",
           "--junit",
           "--metric",
           "--output",
@@ -56,8 +78,11 @@
         "flags": [
           "--alpha",
           "--checkpoint",
+          "--checkpoint-tag",
           "--component",
           "--concurrency",
+          "--constraint",
+          "--cv-folds",
           "--data",
           "--extract-output",
           "--fail-if-not-improved",
@@ -66,6 +91,9 @@
           "--json",
           "--judge",
           "--judge-model",
+          "--judge-rpm",
+          "--judge-samples",
+          "--judge-tpm",
           "--max-agent-calls",
           "--max-evals",
           "--max-seconds",
@@ -80,7 +108,8 @@
           "--seed",
           "--timeout",
           "--val-data",
-          "--verbose"
+          "--verbose",
+          "--verify"
         ],
         "positionals": [
           "target"
@@ -99,6 +128,9 @@
         "flags": [
           "--check",
           "--checkpoint",
+          "--checkpoint-tag",
+          "--constraint",
+          "--cv-folds",
           "--fail-if-not-improved",
           "--fail-if-not-verified",
           "--json",
@@ -107,7 +139,8 @@
           "--max-tokens",
           "--output",
           "--save-config",
-          "--timeout"
+          "--timeout",
+          "--verify"
         ],
         "positionals": [
           "config_file"
@@ -285,7 +318,9 @@
           "on_error",
           "adversarial",
           "score_is_normalized",
-          "retry"
+          "retry",
+          "samples",
+          "cache"
         ]
       },
       "MemorySystem": {
@@ -308,7 +343,10 @@
           "temperature",
           "max_tokens",
           "system",
-          "timeout"
+          "timeout",
+          "requests_per_minute",
+          "tokens_per_minute",
+          "rate_limiter"
         ]
       },
       "OptimizableAgent": {
@@ -570,7 +608,9 @@
           "on_error",
           "adversarial",
           "score_is_normalized",
-          "retry"
+          "retry",
+          "samples",
+          "cache"
         ]
       },
       "Metric": {
@@ -976,6 +1016,7 @@
           "model",
           "api_key",
           "client",
+          "async_client",
           "sdk_max_retries",
           "**kw"
         ]
@@ -1144,6 +1185,25 @@
           "metric"
         ]
       },
+      "JudgeCalibration": {
+        "kind": "class",
+        "parameters": [
+          "n",
+          "threshold",
+          "accuracy",
+          "cohen_kappa",
+          "precision",
+          "recall",
+          "true_positive",
+          "false_positive",
+          "true_negative",
+          "false_negative",
+          "correlation",
+          "mean_abs_error",
+          "n_errors",
+          "disagreements"
+        ]
+      },
       "JudgeVerdict": {
         "kind": "class",
         "parameters": [
@@ -1166,7 +1226,9 @@
           "on_error",
           "adversarial",
           "score_is_normalized",
-          "retry"
+          "retry",
+          "samples",
+          "cache"
         ]
       },
       "LLMProposer": {
@@ -1209,7 +1271,10 @@
           "temperature",
           "max_tokens",
           "system",
-          "timeout"
+          "timeout",
+          "requests_per_minute",
+          "tokens_per_minute",
+          "rate_limiter"
         ]
       },
       "NumericProposer": {
@@ -1226,6 +1291,7 @@
           "api_key",
           "base_url",
           "client",
+          "async_client",
           "sdk_max_retries",
           "**kw"
         ]
@@ -1277,6 +1343,11 @@
           "usage",
           "budget_exhausted",
           "interrupted",
+          "restore_failed",
+          "baseline_rows",
+          "baseline_errors",
+          "baseline_transient_errors",
+          "baseline_first_error",
           "baseline_fingerprint",
           "cv_folds",
           "cv_agreement"
@@ -1315,7 +1386,8 @@
           "max_tokens",
           "max_cost",
           "on_trial",
-          "checkpoint_path"
+          "checkpoint_path",
+          "checkpoint_tag"
         ]
       },
       "PairedComparison": {
@@ -1425,7 +1497,17 @@
           "max_tokens",
           "max_cost",
           "on_trial",
-          "checkpoint_path"
+          "checkpoint_path",
+          "checkpoint_tag"
+        ]
+      },
+      "RateLimiter": {
+        "kind": "class",
+        "parameters": [
+          "requests_per_minute",
+          "tokens_per_minute",
+          "clock",
+          "sleep"
         ]
       },
       "RetryPolicy": {
@@ -1542,6 +1624,12 @@
           "**kw"
         ]
       },
+      "VerdictCache": {
+        "kind": "class",
+        "parameters": [
+          "path"
+        ]
+      },
       "adk_runner": {
         "kind": "function",
         "parameters": [
@@ -1571,6 +1659,15 @@
       "available_providers": {
         "kind": "function",
         "parameters": []
+      },
+      "calibrate_judge": {
+        "kind": "function",
+        "parameters": [
+          "judge",
+          "rows",
+          "threshold",
+          "criteria"
+        ]
       },
       "checks": {
         "kind": "function",
@@ -1857,6 +1954,13 @@
           "**limits"
         ]
       },
+      "set_model_prices": {
+        "kind": "function",
+        "parameters": [
+          "prices",
+          "replace"
+        ]
+      },
       "to_json": {
         "kind": "function",
         "parameters": [
@@ -1909,6 +2013,14 @@
           "mode",
           "check_args",
           "check"
+        ]
+      },
+      "usage_cost": {
+        "kind": "function",
+        "parameters": [
+          "model",
+          "usage",
+          "prices"
         ]
       },
       "wrap": {

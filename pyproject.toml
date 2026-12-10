@@ -297,10 +297,6 @@ filterwarnings = [
     "default::PendingDeprecationWarning",
     "error::DeprecationWarning:adapt_agent",
     "error::PendingDeprecationWarning:adapt_agent",
-    # TEMPORARY, one known case: adapt_agent/integrations/langgraph.py reads
-    # `model_fields` off a pydantic *instance*, which pydantic 2.11 deprecates.
-    # Remove this line with the fix (read it from the class).
-    "default:Accessing the 'model_fields' attribute on the instance:DeprecationWarning",
 ]
 markers = [
     # Tests that assert on wall-clock time. They guard real properties (a

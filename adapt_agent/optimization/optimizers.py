@@ -60,7 +60,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from adapt_agent.exceptions import (
     BudgetExhaustedError,
@@ -97,6 +97,8 @@ from adapt_agent.optimization.significance import (
 from adapt_agent.optimization.target import OptimizableAgent, wrap
 
 logger = logging.getLogger(__name__)
+
+_ResultT = TypeVar("_ResultT")
 
 
 @dataclass
@@ -1305,7 +1307,7 @@ class Optimizer:
         finally:
             lock.release()
 
-    def _stamp_baseline(self, result: Any) -> Any:
+    def _stamp_baseline(self, result: _ResultT) -> _ResultT:
         """Put what the baseline pass ran into on ``result`` (if it is one)."""
         stats = getattr(self, "_baseline_stats", None)
         if stats is not None and isinstance(result, OptimizationResult):
