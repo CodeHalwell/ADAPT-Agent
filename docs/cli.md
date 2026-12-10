@@ -189,6 +189,10 @@ limit by waiting before a call rather than retrying a 429. All three need
 `--judge`. `--primary` selects the headline metric (defaults to the
 first). `--concurrency N` runs N rows at once (thread pool).
 
+When a metric declared itself not applicable to some rows, the output says how
+many: those rows are outside that metric's average, not zeros in it
+(`n_not_applicable` in `--json` and `--output`).
+
 Every run prints what the score covers -- rows total, scored, how many of
 those errored (an errored row counts as 0), dropped as transient, and with a
 metric error -- and any aggregate computed
@@ -310,7 +314,11 @@ which belong to `evaluate`. Plus:
 | `--max-seconds SECONDS` | Stop the search after this much wall-clock time. |
 | `--max-tokens N` | Stop the search after `N` reported tokens (agent and judge). An agent that reports no usage is not limited by it. |
 | `--timeout SECONDS` | Give up on one call to the agent after this long; that row counts as an error. |
-| `--checkpoint PATH` | Append every measured configuration and trial to a JSON Lines file. Run the same command again after a crash and those measurements are read back rather than paid for again. Delete the file to start clean. |
+| `--checkpoint PATH` | Append every measured configuration and trial to a JSON Lines file. Run the same command again after a crash and those measurements are read back rather than paid for again. Delete the file to start clean. A file written for other rows, metrics or parameters is refused (exit `1`) rather than appended to. |
+| `--checkpoint-tag LABEL` | A label the checkpoint must carry, for what the file cannot see: the agent's code version, say. A file written under another label is refused rather than resumed. |
+| `--verify {holdout,cv}` | How the final verdict is reached. `holdout` (default): on held-out rows when there are any. `cv`: cross-validation, for a dataset too small to give up a hold-out. The search is repeated on all but one part of the data and its winner scored on the part it never saw, for every part. Costs `--cv-folds + 1` searches; `--val-data` takes precedence. |
+| `--cv-folds K` | Folds for `--verify cv` (default 5). The dataset needs at least two rows per fold. |
+| `--constraint "MEASURE<=LIMIT"` | A guardrail a candidate must keep to be accepted (repeatable; `<=` or `>=`). `MEASURE` is `latency` (mean seconds per row), `latency_p95`, `cost`, `tokens`, a metric's name or a usage key. `LIMIT` is relative to the baseline: `"latency_p95<=1.2"` allows at most 20% slower than the untuned agent. Append `:absolute` for a plain bound: `"safety>=0.95:absolute"`. Quote it, or the shell reads `<` and `>` as redirections. |
 | `--concurrency N` | Rows evaluated at once per trial. |
 | `--verbose` | Log each trial. |
 
@@ -324,11 +332,12 @@ rests on:
 
 | Line | Meaning |
 | --- | --- |
-| `verified` | `yes` only when the gain was significant on **held-out** rows. `no` with `significant: yes` means it was measured on the rows the search selected on: corrected for a lucky pick among the candidates, but not for a candidate fitted to those rows. |
+| `verified` | `yes` only when the gain was significant on **held-out** rows; it names them: a `--val-data` file, the automatic split, or `K-fold cross-validation`. `no` with `significant: yes` means it was measured on the rows the search selected on: corrected for a lucky pick among the candidates, but not for a candidate fitted to those rows. |
 | `headline` | The gain to quote: the held-out gain when there was a held-out check, otherwise the training-row improvement, which flatters the winner. |
 | `inconclusive` | The final check saw a gain it could not confirm. Different from no gain: more rows would settle it. |
 | `detectable` | The smallest gain the final check could have confirmed on its rows. If this is `+0.5`, a ten-point gain was never going to pass. |
 | `stopped by` | A run limit ended the search early. |
+| `WARNING` | The agent could not be put back as it was (`restore_failed` in the JSON). It may be running a candidate that was never accepted: rebuild it before using it. |
 
 **Interrupted runs.** On `Ctrl-C`, or an error part-way through, the agent is
 put back to the configuration it started with and the CLI prints the trials
@@ -336,14 +345,24 @@ completed and the best configuration found so far, marked *not verified, not
 applied*. `--save-config` is not written, because an unfinished search has no
 verdict; `--output` receives the partial result with `"status": "interrupted"`.
 The exit code is `130` for `Ctrl-C` and `1` for an error. With `--checkpoint`,
-running the same command again resumes.
+running the same command again resumes. If the agent could not be restored the
+output says so instead, and `"agent_restored"` is `false`.
+
+Two errors come with their remedy. A `--checkpoint` file that belongs to a
+different run (`CheckpointMismatchError`) exits `1` before anything is
+evaluated and leaves the file untouched: delete it or pass another path. An
+agent that keeps overrunning `--timeout` while its abandoned calls are still
+running (`HungAgentError`) exits `4`: find what the agent is waiting on, usually
+a model call with no timeout of its own, or raise `--timeout`. `evaluate`
+reports a hung agent the same way.
 
 Exit codes: `0` ran (whether or not anything improved); `1` could not run --
 including a target with **nothing to tune** (no tunable parameter was found or
 declared), a judge that cannot grade, an unwritable `--save-config` /
-`--output` / `--checkpoint` path, or an error part-way through the search;
-`2` usage error; `4` every call to the agent failed on the baseline, so
-nothing was measured (as for `evaluate`); `7` `--fail-if-not-improved` or
+`--output` / `--checkpoint` path, a checkpoint from another run, or an error
+part-way through the search; `2` usage error; `4` every call to the agent
+failed on the baseline, so nothing was measured (as for `evaluate`), or the
+agent kept hanging past `--timeout`; `7` `--fail-if-not-improved` or
 `--fail-if-not-verified` not met; `130` interrupted with `Ctrl-C`.
 
 A candidate replaces the incumbent only on a paired statistical test over the
@@ -487,11 +506,26 @@ An unknown key anywhere in the config is an error, so a typo such as
 
 `--save-config`, `--output`, `--fail-if-not-improved`, `--fail-if-not-verified`
 and the run limits (`--max-agent-calls`, `--max-seconds`, `--max-tokens`,
-`--timeout`, `--checkpoint`) behave exactly as they do for
+`--timeout`, `--checkpoint`, `--checkpoint-tag`) and the verdict options
+(`--verify`, `--cv-folds`, `--constraint`) behave exactly as they do for
 [`optimize`](#adapt-agent-optimize), including the up-front path check and the
-exit codes. The run limits can also live in the config, under `optimizer:`,
-as `max_agent_calls`, `max_seconds`, `max_tokens`, `timeout` and
-`checkpoint_path`; a flag on the command line overrides the config's value.
+exit codes. They can also live in the config, under `optimizer:`, as
+`max_agent_calls`, `max_seconds`, `max_tokens`, `timeout`, `checkpoint_path`,
+`checkpoint_tag`, `verify`, `cv_folds` and `constraints`; a flag on the command
+line overrides the config's value (`--constraint` replaces the config's whole
+set). In a config a constraint is written as text or as a list:
+
+```yaml
+optimizer:
+  verify: cv
+  cv_folds: 5
+  constraints:
+    latency_p95: "<= 1.2"              # at most 20% slower than the baseline
+    safety: [">=", 0.95, absolute]     # a plain bound
+```
+
+`--check` also confirms the dataset has the two rows per fold that
+cross-validation needs.
 The config's
 `judge:` section accepts only `provider`, `model`, `adversarial`, `scale`,
 `pass_threshold`, `score_is_normalized`, `criteria`, `metric_name`, `rubric`,

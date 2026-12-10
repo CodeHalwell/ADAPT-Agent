@@ -417,7 +417,12 @@ Not covered, or covered with limits:
 - **Live / bidi streaming** (`run_live`): tool calls go through the same
   callbacks (per the installed source; not exercised by the test suite), but
   partial audio/text is not buffered, and an approval cannot pause the call
-  (asks fail closed to blocks).
+  (asks fail closed to blocks). ADK has no seam that holds live output back.
+  If an agent's output must be screened before anyone sees it, serve it over
+  SSE (`run_async`) with `buffer_stream=True`, not live.
+- **`stream_holdback=N`** releases the start of a match longer than `N`
+  characters before the match completes. Set `N` to at least the longest
+  string your rules must catch, or leave it `None` (hold the whole response).
 - **Unbuffered SSE streaming** delivers chunks before the aggregate is screened
   (section 3).
 - **An `AgentTool` with `include_plugins=False`** runs its agent without the

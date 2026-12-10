@@ -1096,3 +1096,261 @@ def test_a_judge_option_without_a_judge_is_an_error_not_a_no_op(
     )
     assert code == 1
     assert "add --judge PROVIDER" in capsys.readouterr().out
+
+
+# --- how the verdict is reached, guardrails, and errors with a known remedy ----
+
+
+def _capture_optimizer(monkeypatch) -> dict:
+    built: dict = {}
+    real = cli._build_optimizer
+
+    def capture(*args, **kwargs):
+        built["optimizer"] = real(*args, **kwargs)
+        return built["optimizer"]
+
+    monkeypatch.setattr(cli, "_build_optimizer", capture)
+    return built
+
+
+def test_cross_validation_is_available_from_the_command_line(env, capsys):
+    """Twelve rows cannot give up a hold-out; --verify cv still checks on unseen rows."""
+    module, data, _ = env
+    args = _optimize(module, data, "--verify", "cv", "--cv-folds", "3")
+    assert main(args) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "3-fold cross-validation" in out
+    assert main([*args, "--json"]) == cli.EXIT_OK
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["significance_basis"] == "held_out_cv" and payload["cv_folds"] == 3
+
+
+def test_constraints_and_the_checkpoint_tag_reach_the_optimizer(env, monkeypatch, capsys):
+    module, data, tmp_path = env
+    built = _capture_optimizer(monkeypatch)
+    code = main(
+        _optimize(
+            module,
+            data,
+            "--constraint",
+            "latency_p95<=1.5",
+            "--constraint",
+            "exact_match >= 0.5:absolute",
+            "--checkpoint",
+            str(tmp_path / "run.jsonl"),
+            "--checkpoint-tag",
+            "agent-v2",
+        )
+    )
+    assert code == cli.EXIT_OK, capsys.readouterr().out
+    optimizer = built["optimizer"]
+    assert optimizer.constraints == {
+        "latency_p95": ("<=", 1.5, True),
+        "exact_match": (">=", 0.5, False),
+    }
+    assert optimizer.checkpoint_tag == "agent-v2"
+
+
+@pytest.mark.parametrize(
+    ("flags", "message"),
+    [
+        (["--constraint", "latency"], "must be MEASURE<=LIMIT or MEASURE>=LIMIT"),
+        (["--constraint", "latency<=fast"], "--constraint latency"),
+        (["--constraint", "<=1.2"], "names no measure"),
+        (["--constraint", "cost<=1.2", "--constraint", "cost<=1.5"], "twice"),
+        (["--constraint", "cost<=1.2:sometimes"], "--constraint cost"),
+        (["--cv-folds", "1"], "--cv-folds must be at least 2"),
+        (["--checkpoint-tag", " "], "--checkpoint-tag must not be empty"),
+    ],
+)
+def test_a_malformed_verdict_flag_is_refused_before_the_agent_is_called(
+    env, capsys, flags, message
+):
+    module, data, tmp_path = env
+    assert main(_optimize(module, data, *flags)) == cli.EXIT_COULD_NOT_RUN
+    assert message in capsys.readouterr().out
+    assert _calls(tmp_path, module) == 0
+
+
+def test_a_checkpoint_from_another_run_is_refused_with_what_to_do(env, capsys):
+    module, data, tmp_path = env
+    checkpoint = tmp_path / "run.jsonl"
+    base = _optimize(module, data, "--checkpoint", str(checkpoint))
+    assert main([*base, "--checkpoint-tag", "v1"]) == cli.EXIT_OK
+    before = checkpoint.read_text(encoding="utf-8")
+    capsys.readouterr()
+
+    assert main([*base, "--checkpoint-tag", "v2"]) == cli.EXIT_COULD_NOT_RUN
+    out = capsys.readouterr().out
+    assert "CheckpointMismatchError" in out
+    assert "Delete the file or pass another path" in out
+    assert checkpoint.read_text(encoding="utf-8") == before, "the other run's file was changed"
+
+    assert main([*base, "--checkpoint-tag", "v2", "--json"]) == cli.EXIT_COULD_NOT_RUN
+    assert "advice" in json.loads(capsys.readouterr().out)
+
+
+def test_an_agent_that_keeps_hanging_exits_4_and_says_why(env, monkeypatch, capsys):
+    from adapt_agent.optimization.evaluation import EvaluationHarness, HungAgentError
+
+    module, data, _ = env
+
+    def hang(self, *args, **kwargs):
+        raise HungAgentError("8 abandoned calls are still running")
+
+    monkeypatch.setattr(EvaluationHarness, "evaluate", hang)
+    assert main(_optimize(module, data, "--timeout", "1")) == cli.EXIT_ERRORS
+    out = capsys.readouterr().out
+    assert "HungAgentError" in out and "raise --timeout" in out
+    assert (
+        main(["evaluate", f"{module}:run", "--data", data, "--metric", "exact_match"])
+        == cli.EXIT_ERRORS
+    )
+    assert "HungAgentError" in capsys.readouterr().out
+
+
+class _Unrestored:
+    significance_basis = "training"
+    verified = False
+    significant = False
+    headline_improvement = None
+    inconclusive = False
+    min_detectable_effect = None
+    budget_exhausted = ""
+    restore_failed = True
+
+
+def test_an_agent_that_could_not_be_put_back_is_called_out() -> None:
+    lines = "\n".join(cli._evidence_lines(_Unrestored()))
+    assert "could NOT be put back" in lines and "restore_failed" in lines
+    _Unrestored.restore_failed = False
+    try:
+        assert "could NOT" not in "\n".join(cli._evidence_lines(_Unrestored()))
+    finally:
+        _Unrestored.restore_failed = True
+
+
+def test_an_interrupted_run_does_not_claim_a_restore_that_failed(capsys) -> None:
+    import argparse
+
+    class Partial:
+        restore_failed = True
+        baseline_score = 0.5
+        best_score = 0.5
+        history: list = []
+        rejected_config: dict = {}
+
+        def to_dict(self) -> dict:
+            return {"baseline_score": 0.5}
+
+    exc = KeyboardInterrupt()
+    exc.partial_result = Partial()  # type: ignore[attr-defined]
+    args = argparse.Namespace(json=False, output=None, save_config=None)
+    assert cli._report_interrupted(args, exc) == cli.EXIT_INTERRUPTED
+    out = capsys.readouterr().out
+    assert "could NOT be put back" in out
+    assert "was restored to the configuration it started with" not in out
+    args.json = True
+    cli._report_interrupted(args, exc)
+    assert json.loads(capsys.readouterr().out)["agent_restored"] is False
+
+
+def test_evaluate_says_when_a_metric_did_not_apply_to_some_rows(env, monkeypatch, capsys):
+    from adapt_agent.optimization.evaluation import EvaluationHarness
+
+    module, data, _ = env
+    real = EvaluationHarness.evaluate
+
+    def evaluate(self, *args, **kwargs):
+        report = real(self, *args, **kwargs)
+        report.n_not_applicable = {"exact_match": 3}
+        return report
+
+    monkeypatch.setattr(EvaluationHarness, "evaluate", evaluate)
+    assert main(["evaluate", f"{module}:run", "--data", data, "--metric", "exact_match"]) == 0
+    assert "exact_match did not apply to 3 row(s)" in capsys.readouterr().out
+
+
+_VERDICT_KEYS = """
+  verify: cv
+  cv_folds: 3
+  checkpoint_tag: agent-v2
+  constraints:
+    latency_p95: "<= 1.5"
+    exact_match: [">=", 0.5, absolute]
+"""
+
+
+def test_a_training_config_can_set_the_verdict_and_the_guardrails(env, monkeypatch, capsys):
+    from adapt_agent.optimization import config as training
+
+    module, data, tmp_path = env
+    (tmp_path / "verdict_app.py").write_text(
+        f"from {module} import build\n\nagent = build()\n", encoding="utf-8"
+    )
+    monkeypatch.delitem(sys.modules, "verdict_app", raising=False)
+    path = pathlib.Path(_write_config(tmp_path, "verdict_app", data).replace("\\", "/"))
+    text = path.read_text(encoding="utf-8").replace(":run", ":agent")
+    assert "optimizer:\n" in text
+    path.write_text(text.replace("optimizer:\n", "optimizer:" + _VERDICT_KEYS, 1), encoding="utf-8")
+
+    assert main(["train", str(path), "--check"]) == 0, capsys.readouterr().out
+    spec = training.load_training_config(str(path)).optimizer
+    assert (spec.verify, spec.cv_folds, spec.checkpoint_tag) == ("cv", 3, "agent-v2")
+    assert spec.constraints == {
+        "latency_p95": ("<=", 1.5),
+        "exact_match": (">=", 0.5, "absolute"),
+    }
+
+    built = {}
+    real = training.build_optimizer
+
+    def capture(cfg, harness, judge):
+        built["optimizer"] = real(cfg, harness, judge)
+        return built["optimizer"]
+
+    monkeypatch.setattr(training, "build_optimizer", capture)
+    capsys.readouterr()
+    # A flag overrides the file.
+    assert main(["train", str(path), "--cv-folds", "2", "--json"]) == cli.EXIT_OK
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["significance_basis"] == "held_out_cv" and payload["cv_folds"] == 2
+    assert built["optimizer"].constraints["exact_match"] == (">=", 0.5, False)
+    assert built["optimizer"].checkpoint_tag == "agent-v2"
+
+
+@pytest.mark.parametrize(
+    ("line", "message"),
+    [
+        ("  verify: sometimes\n", "optimizer.verify must be 'holdout' or 'cv'"),
+        ("  cv_folds: 1\n", "optimizer.cv_folds"),
+        ("  constraints: fast\n", "optimizer.constraints must be a mapping"),
+        ("  constraints: {latency: quick}\n", "optimizer.constraints.latency"),
+        ("  constraints: {latency: ['<', 2]}\n", "must be '<=' or '>='"),
+        ("  checkpoint_tag: ''\n", "optimizer.checkpoint_tag"),
+    ],
+)
+def test_train_check_refuses_a_malformed_verdict_setting(env, capsys, line, message):
+    module, data, tmp_path = env
+    path = pathlib.Path(_write_config(tmp_path, module, data))
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text.replace("optimizer:\n", "optimizer:\n" + line, 1), encoding="utf-8")
+    assert main(["train", str(path), "--check"]) == 1
+    assert message in capsys.readouterr().out
+
+
+def test_train_check_knows_cross_validation_needs_two_rows_a_fold(env, capsys):
+    module, data, tmp_path = env  # twelve rows
+    path = pathlib.Path(_write_config(tmp_path, module, data))
+    text = path.read_text(encoding="utf-8")
+    path.write_text(
+        text.replace("optimizer:\n", "optimizer:\n  verify: cv\n  cv_folds: 7\n", 1),
+        encoding="utf-8",
+    )
+    assert main(["train", str(path), "--check"]) == 1
+    assert "cv_folds=7 needs at least 14 rows" in capsys.readouterr().out
+    path.write_text(
+        text.replace("optimizer:\n", "optimizer:\n  verify: cv\n  cv_folds: 6\n", 1),
+        encoding="utf-8",
+    )
+    assert main(["train", str(path), "--check"]) == 0

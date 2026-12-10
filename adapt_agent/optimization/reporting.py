@@ -257,9 +257,7 @@ def to_junit(
                 continue
             if metric in (getattr(result, "not_applicable", ()) or ()):
                 counts["skipped"] += 1
-                ET.SubElement(
-                    case, "skipped", message="not applicable to this row (no reference)"
-                )
+                ET.SubElement(case, "skipped", message="not applicable to this row (no reference)")
                 continue
             if result.error is not None and not result.transient:
                 counts["errors"] += 1

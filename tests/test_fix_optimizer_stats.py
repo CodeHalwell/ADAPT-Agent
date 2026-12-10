@@ -72,8 +72,13 @@ def _null_agent(rep: int, n_candidates: int, p: float = 0.6):
 
 
 def test_the_best_of_fifty_no_effect_candidates_is_not_reported_as_a_gain():
-    """Unadjusted, this reported an improvement in about a third of runs."""
-    runs, improved, naive = 40, 0, 0
+    """Unadjusted, this reported an improvement in about a third of runs.
+
+    Deterministic (the agent's answers are hashed from the run number), and
+    large enough to tell the nominal 5% from a level that has drifted: at a
+    true rate of 12% a count this low would turn up about once in 300 tries.
+    """
+    runs, improved, naive = 150, 0, 0
     for rep in range(runs):
         state, agent = _null_agent(rep, n_candidates=50)
         result = GridSearchOptimizer(harness(), max_evals=60).optimize(agent, rows(30))
@@ -81,8 +86,8 @@ def test_the_best_of_fifty_no_effect_candidates_is_not_reported_as_a_gain():
         naive += any(t.accepted for t in result.history)
         if not result.improved:
             assert state["a.prompt"] == "p0"
-    assert naive >= 6, "the search itself does accept lucky candidates along the way"
-    assert improved <= 3  # 5% of 40 is 2
+    assert naive >= 40, "the search itself does accept lucky candidates along the way"
+    assert improved <= 7  # under 5% of 150
 
 
 def test_the_training_verdict_reports_how_many_candidates_it_was_chosen_from():
@@ -128,9 +133,34 @@ def test_selection_adjusted_p_value_grows_with_independent_rivals():
     alone = selection_adjusted_p_value(best, [])
     crowded = selection_adjusted_p_value(best, rivals)
     assert crowded > alone
-    # Near-copies of the winner cost almost nothing: they win on the same signs.
+    # Exact copies are one candidate, not forty.
     copies = [list(best) for _ in range(40)]
     assert selection_adjusted_p_value(best, copies) == pytest.approx(alone)
+
+
+def test_correlated_rivals_cost_far_less_than_independent_ones():
+    """Forty variations on the winner are not forty independent chances."""
+    rng = random.Random(0)
+    best = [1.0] * 7 + [0.0] * 22 + [-1.0]
+
+    def variation():
+        rows_ = list(best)
+        for i in rng.sample(range(len(rows_)), 2):
+            rows_[i] = rng.choice([-1.0, 0.0, 1.0])
+        return rows_
+
+    correlated = [variation() for _ in range(40)]
+    distinct = {tuple(r) for r in correlated} - {tuple(best)}
+    assert len(distinct) >= 25, "these must be different candidates, not copies"
+    independent = [[rng.choice([-1.0, 0.0, 1.0]) for _ in best] for _ in range(40)]
+    alone = sign_flip_p_value(best)
+    among_correlated = selection_adjusted_p_value(best, correlated)
+    among_independent = selection_adjusted_p_value(best, independent)
+    # They do cost something -- each differs on rows the winner did not move --
+    # but a fraction of what unrelated candidates cost, and nothing like the
+    # forty-fold a Bonferroni division would charge.
+    assert alone < among_correlated < among_independent / 2
+    assert among_correlated < alone * 5
 
 
 def test_a_clearly_worse_rival_does_not_hide_a_real_gain():

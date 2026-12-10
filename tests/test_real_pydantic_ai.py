@@ -1010,3 +1010,46 @@ def test_a_part_whose_scan_did_not_finish_is_scanned_again() -> None:
             await run.before_model_request(ctx, request)
 
     _run(scenario())
+
+
+# -- provider-hosted tools ---------------------------------------------------------
+
+
+def _offered_hosted_tools(**governance: Any) -> list[str]:
+    """The hosted tools the model is actually offered under ``governance``."""
+    from pydantic_ai.capabilities import NativeTool
+    from pydantic_ai.native_tools import CodeExecutionTool, WebSearchTool
+
+    offered: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        offered.extend(tool.unique_id for tool in info.model_request_parameters.native_tools)
+        return ModelResponse(parts=[TextPart("done")])
+
+    agent = Agent(
+        FunctionModel(model),
+        capabilities=[
+            NativeTool(WebSearchTool()),
+            NativeTool(CodeExecutionTool()),
+            pai.governance_capability(**governance),
+        ],
+    )
+    assert agent.run_sync("hi").output == "done"
+    return offered
+
+
+def test_a_hosted_tool_the_policy_refuses_is_never_offered_to_the_model() -> None:
+    """The provider runs a hosted tool inside the request: refuse it before, or never."""
+    both = ["web_search", "code_execution"]
+    assert _offered_hosted_tools(firewall=_firewall()) == both
+    assert _offered_hosted_tools(tool_policy=ToolPolicy(deny=["code_*"])) == ["web_search"]
+    assert _offered_hosted_tools(tool_policy=ToolPolicy(allow=["fetch"])) == []
+    # Nothing can pause a call the provider makes: an ask is a refusal.
+    assert _offered_hosted_tools(
+        tool_policy=ToolPolicy(require_approval=["web_search"])
+    ) == ["code_execution"]
+    # Report-only records and lets through, as everywhere else.
+    assert (
+        _offered_hosted_tools(tool_policy=ToolPolicy(deny=["code_*"]), block_on_violation=False)
+        == both
+    )

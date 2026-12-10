@@ -54,11 +54,25 @@ async for message in query(prompt="...", options=options):
     ...
 ```
 
-> **Not verified end to end.** The CLI cannot run offline, so the test-suite
-> (`tests/test_real_claude_agent.py`) drives the hook callables directly with
-> inputs shaped like the SDK's `*HookInput` TypedDicts and validates every output
-> against the SDK's output TypedDicts. How the CLI *acts* on those outputs rests
-> on the SDK's own documentation strings, quoted below.
+> **Verified up to the CLI, not through it.** The CLI cannot run offline, so
+> `tests/test_real_claude_agent.py` checks everything on the Python side of the
+> control channel, on the installed SDK and at the declared floor (0.2.177):
+>
+> - the hook callables, called with inputs shaped like the SDK's `*HookInput`
+>   TypedDicts, return only keys and values the SDK's output TypedDicts define,
+>   for every governed event and for the clean, refused and cannot-decide cases;
+> - the same through the SDK's own client and control protocol, with a stand-in
+>   for the CLI process: the `initialize` request registers every hook with its
+>   `timeout` and `onFailure`, `hook_callback` and `can_use_tool` requests get
+>   answers in the SDK's wire form, and the SDK refuses to start when the
+>   process on the other end does not honour `on_failure="block"`.
+>
+> What no offline test can show is what the CLI then *does*: that a `deny`
+> stops the tool, that `updatedToolOutput` replaces what the model reads, that
+> a `UserPromptSubmit` block drops the prompt, that a matcher of `None` fires
+> for every tool and sub-agent, and that a hook timeout is treated as a
+> failure. Those rest on the SDK's documentation strings, quoted below. Run one
+> governed session against your CLI version before relying on them.
 
 ### What `governance_hooks` registers
 

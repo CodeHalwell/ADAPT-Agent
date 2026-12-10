@@ -50,8 +50,14 @@ on unseen rows, and `result.cv_agreement` says how consistently the folds
 arrived at the configuration that was applied
 ([cross-validation](optimization.md#cross-validation-for-small-sets)).
 
-<!-- TODO(round-2): constraints (e.g. token/latency ceilings a candidate must
-     not break) once documented in docs/optimization.md. -->
+- [ ] What a better score may not cost is written down as a constraint. A
+      longer prompt or a larger model often wins on quality and loses on
+      latency or spend. `constraints={"latency_p95": ("<=", 1.2)}`
+      (`--constraint "latency_p95<=1.2"`) refuses any candidate more than 20%
+      slower than the untuned agent; `"cost"`, `"tokens"`, a metric's name or
+      a usage key work the same way, and a third element `"absolute"` makes
+      the limit a plain bound. A trial that breaks one is recorded with its
+      `constraint_violations` and never accepted.
 
 ## 2. Budgets, timeouts and checkpoints
 
@@ -87,7 +93,14 @@ optimizer = CoordinateAscentOptimizer(
       the run.
 - [ ] Long runs use `checkpoint_path` (or `--checkpoint`). A crashed run then
       re-reads what it measured instead of paying for it again
-      ([resuming a run](optimization.md#resuming-a-run)).
+      ([resuming a run](optimization.md#resuming-a-run)). The file is tied to
+      its rows, metrics and parameters, and a mismatch raises
+      `CheckpointMismatchError` rather than mixing two runs. It cannot see
+      your agent's code: set `checkpoint_tag` (`--checkpoint-tag`) to the
+      agent's version so a file from an older build is refused too.
+- [ ] You check `result.restore_failed` after an interrupted run. It is `True`
+      when the agent could not be put back as it was, in which case rebuild
+      the agent rather than carry on with it.
 - [ ] Your wrapper handles interruption. If anything escapes `optimize()` the
       agent is restored and the exception carries `partial_result`
       ([interruptions](optimization.md#interruptions-and-failures)).
@@ -100,8 +113,9 @@ optimizer = CoordinateAscentOptimizer(
       ([exporting the winning configuration](optimization.md#exporting-the-winning-configuration)).
 
 On the command line the same limits are `--max-agent-calls`, `--max-seconds`,
-`--max-tokens`, `--timeout` and `--checkpoint`, and in a training config they
-are keys under `optimizer:` ([CLI reference](cli.md#adapt-agent-optimize)).
+`--max-tokens`, `--timeout`, `--checkpoint` and `--checkpoint-tag`, with
+`--verify cv`, `--cv-folds` and `--constraint` for the verdict, and in a
+training config they are keys under `optimizer:` ([CLI reference](cli.md#adapt-agent-optimize)).
 
 <!-- TODO(round-2): agent_factory parallelism (per-worker agent instances) and
      the price hook for max_cost, once documented. -->

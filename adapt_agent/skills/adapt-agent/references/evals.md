@@ -555,7 +555,11 @@ adapt-agent evaluate "myapp.agents:build()" --data golden.jsonl \
 Target is `module:attribute` (`()` calls a factory). `--metric` repeats (any
 built-in, including the trajectory metrics); `--extract-output` enables framework
 unwrapping; `--judge PROVIDER` adds a `judge` metric and `--metric judge` grades
-every row; `--primary` picks the headline. Every run prints completeness
+every row; `--judge-samples N` averages N gradings, `--judge-rpm` / `--judge-tpm`
+keep the judge under a rate limit; `--primary` picks the headline. Check a judge
+against human labels first: `adapt calibrate labels.jsonl --judge claude
+--min-kappa 0.6` (rows: `input`, `output`, `label` pass/fail or `human_score`;
+exit 3 below the bar). Every run prints completeness
 (`rows: 3 total, 3 scored (of which 2 errored and count as 0), 0 dropped as transient, ...`).
 The same flags work on `adapt-agent optimize`. **A target is imported and a
 trailing `()` is called, so a target or training config is code**: run only ones

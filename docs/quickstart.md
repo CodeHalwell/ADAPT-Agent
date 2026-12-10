@@ -254,7 +254,9 @@ adapt optimize "myapp.agents:build()" --data golden.jsonl --metric exact_match \
 `optimize` prints the verdict next to the numbers, and warns if you did not
 pass `--save-config`. `--max-agent-calls`, `--max-seconds`, `--max-tokens` and
 `--timeout` bound what a run can spend, and `--checkpoint run.jsonl` makes it
-resumable. For anything beyond a few flags, describe the run in a
+resumable. `--verify cv` confirms the result by cross-validation when the
+dataset is too small to hold rows back, and `--constraint "latency_p95<=1.2"`
+refuses a candidate that buys its score with a slower agent. For anything beyond a few flags, describe the run in a
 file and check it before spending anything:
 
 ```bash

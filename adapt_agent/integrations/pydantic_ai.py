@@ -452,11 +452,51 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
             # loop: a scan of a long tool return is CPU work.
             state = self._state(ctx, texts)
             await asyncio.to_thread(self.gate.review_input, texts, state=state)
+            await self._withdraw_refused_hosted_tools(ctx, request_context)
             # Remembered only once the review has passed: a scan that was
             # cancelled or failed must be repeated, not taken as a pass.
             for part in pending:
                 self._screened[id(part)] = part
             return request_context
+
+        async def _withdraw_refused_hosted_tools(self, ctx: Any, request_context: Any) -> None:
+            """Take the hosted tools the gate would not let run out of the request.
+
+            A provider-hosted tool is called and answered inside the model
+            request: there is no call to refuse later. What can be decided is
+            whether the model is offered the tool at all, so the tool policy and
+            the tool-scoped rules are applied to its name here. An ``ask`` has
+            nothing to pause, and is a refusal.
+            """
+            parameters = getattr(request_context, "model_request_parameters", None)
+            field = next(
+                (
+                    name
+                    for name in ("native_tools", "builtin_tools")
+                    if getattr(parameters, name, None)
+                ),
+                None,
+            )
+            if field is None or not dataclasses.is_dataclass(parameters):
+                return
+            offered = list(getattr(parameters, field))
+            state = self._state(ctx, [])
+
+            def judge() -> list[ToolDecision]:
+                return [
+                    self.gate.check_tool_call(_hosted_tool_name(tool), {}, state=state)
+                    for tool in offered
+                ]
+
+            kept = []
+            for tool, decision in zip(offered, await asyncio.to_thread(judge), strict=True):
+                self._observe(decision)
+                if decision.resolve(approvals_supported=False) != "block":
+                    kept.append(tool)
+            if len(kept) != len(offered):
+                request_context.model_request_parameters = dataclasses.replace(
+                    parameters, **{field: kept}  # type: ignore[arg-type]
+                )
 
         async def after_model_request(
             self, ctx: Any, *, request_context: Any, response: Any
@@ -590,6 +630,11 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
                     "report_only": decision.report_only,
                 },
             )
+
+    def _hosted_tool_name(tool: Any) -> str:
+        # `unique_id` is the tool's kind ("web_search"), or the kind and an id
+        # where several may be offered ("mcp_server:docs").
+        return str(getattr(tool, "unique_id", None) or getattr(tool, "kind", None) or "hosted_tool")
 
     def _part_content(part: Any) -> Any:
         if isinstance(part, speech_parts):

@@ -349,11 +349,18 @@ before the run starts (extension, parent directory), so a typo costs nothing.
 | `--fail-if-not-verified` | stricter: exit `7` unless `verified` is true (confirmed on held-out rows) |
 | `--max-agent-calls N` / `--max-seconds S` / `--max-tokens N` | stop the search by what it has spent; the verdict still runs on the best found and the summary prints `stopped by` |
 | `--timeout S` | give up on one agent call after `S` seconds (the row is an error) |
-| `--checkpoint PATH` | JSON Lines log of every measurement; re-running the same command resumes |
+| `--checkpoint PATH` | JSON Lines log of every measurement; re-running the same command resumes. A file from a different run is refused (`CheckpointMismatchError`, exit 1) |
+| `--checkpoint-tag LABEL` | label the checkpoint must carry (e.g. the agent's version); a file under another label is refused |
+| `--verify cv` / `--cv-folds K` | confirm by K-fold cross-validation (default 5) when the set is too small for a hold-out; costs K + 1 searches; reported as `significance_basis: held_out_cv` |
+| `--constraint "MEASURE<=LIMIT"` | guardrail a candidate must keep (repeatable): `latency`, `latency_p95`, `cost`, `tokens`, a metric or usage key; relative to the baseline unless `:absolute` is appended |
+| `adapt calibrate labels.jsonl --judge P --min-kappa 0.6` | check a judge against human labels before trusting it; exit 3 below the bar |
 
 The same limits can be set in a training config under `optimizer:` as
-`max_agent_calls`, `max_seconds`, `max_tokens`, `timeout` and `checkpoint_path`;
-a flag overrides the config's value.
+`max_agent_calls`, `max_seconds`, `max_tokens`, `timeout`, `checkpoint_path`,
+`checkpoint_tag`, `verify`, `cv_folds` and `constraints`
+(`constraints: {latency_p95: "<= 1.2"}`); a flag overrides the config's value.
+A hung agent (`HungAgentError`) exits 4; `restore_failed: true` in the result
+means the agent could not be put back and must be rebuilt.
 
 The summary prints, under `significant:`, `verified` (yes only for a held-out
 gain), `headline` (the gain to quote), `inconclusive` (a held-out gain that could

@@ -568,6 +568,56 @@ def test_untracked_trials_cannot_turn_a_weak_gain_into_an_accepted_one():
         assert adjusted.alpha == 0.05 and adjusted.confidence == pytest.approx(0.90)
         assert optimizer._passes(adjusted) is False
         assert adjusted.p_value >= plain.p_value
+        # The division is reported, and charged to the p-value instead.
+        assert _alpha == pytest.approx(0.05 / (1 + untracked))
+        assert adjusted.p_value == pytest.approx(min(1.0, plain.p_value * (1 + untracked)))
+        assert ("had no complete per-row results" in _note) is bool(untracked)
+
+
+def test_with_no_candidate_rows_at_all_the_verdict_falls_back_to_bonferroni():
+    # A strategy that records its trials some other way leaves nothing to run
+    # the max-statistic test on: the p-value is multiplied by the family size.
+    optimizer = GridSearchOptimizer(harness(), max_evals=5)
+    incumbent = [0.0] * 12
+    challenger = [1.0] * 8 + [0.0] * 4  # one-sided p = 1/256
+    plain = compare_rows(incumbent, challenger, alpha=0.05, interval=True)
+    assert plain.p_value == pytest.approx(1 / 256) and plain.ci_low > 0
+    for family, significant in ((4, True), (20, False), (500, False)):
+        optimizer._trial_rows = [None] * family
+        adjusted, alpha_used, note = optimizer._selection_adjusted(
+            plain, incumbent, challenger, frozenset(), family
+        )
+        assert alpha_used == pytest.approx(0.05 / family)
+        assert adjusted.p_value == pytest.approx(min(1.0, plain.p_value * family))
+        assert adjusted.significant is significant
+        # Same verdict as testing the plain p-value at the divided level.
+        assert adjusted.significant is (plain.p_value <= alpha_used)
+        assert adjusted.alpha == 0.05 and adjusted.ci_low is None
+        assert "Bonferroni" in note and f"0.05/{family}" in note
+
+
+def test_the_result_carries_the_level_the_verdict_was_reached_at():
+    state, _calls, agent = prompt_agent(("p0", "p1", "good", "p3", "p4"))
+    result = GridSearchOptimizer(harness(), max_evals=8).optimize(agent, rows(12))
+    assert result.improved and state["a.prompt"] == "good"
+    assert result.n_comparisons == 4
+    # Every candidate's rows were kept, so nothing was divided.
+    assert result.alpha_corrected == result.alpha == 0.05
+    assert result.to_dict()["alpha_corrected"] == 0.05
+
+    class Untracked(GridSearchOptimizer):
+        def _note_candidate(self, rows, complete):  # records nothing per row
+            super()._note_candidate(None, False)
+
+    state, _calls, agent = prompt_agent(("p0", "p1", "good", "p3", "p4"))
+    result = Untracked(harness(), max_evals=8).optimize(agent, rows(12))
+    assert result.n_comparisons == 4
+    assert result.alpha_corrected == pytest.approx(0.05 / 4)
+    assert result.to_dict()["alpha_corrected"] == pytest.approx(0.0125)
+    # 12 of 12 rows fixed: p = 1/4096, times four, is still well under 0.05.
+    assert result.p_value == pytest.approx(4 / 4096)
+    assert result.improved and state["a.prompt"] == "good"
+    assert any("Bonferroni" in note for note in result.recommendations)
 
 
 def test_the_interval_is_not_reported_beside_an_adjusted_p_value_it_contradicts():

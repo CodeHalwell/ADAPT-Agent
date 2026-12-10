@@ -85,6 +85,7 @@ import importlib
 import json
 import logging
 import math
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -187,6 +188,11 @@ _OPTIMIZER_KEYS = frozenset(
         "max_tokens",
         "timeout",
         "checkpoint_path",
+        "checkpoint_tag",
+        # how the final verdict is reached, and guardrails a candidate must keep
+        "verify",
+        "cv_folds",
+        "constraints",
     }
 )
 _PARAMETER_KEYS = frozenset(
@@ -294,6 +300,23 @@ class OptimizerSpec:
     max_tokens: int | None = None
     timeout: float | None = None
     checkpoint_path: str | None = None
+    #: A label a checkpoint file must carry to be resumed (see ``Optimizer``).
+    checkpoint_tag: str | None = None
+    #: ``"holdout"`` or ``"cv"``; ``None`` keeps the optimizer's default.
+    verify: str | None = None
+    cv_folds: int | None = None
+    #: ``{measure: (op, limit)}`` or ``(op, limit, "absolute")``, as ``Optimizer`` takes it.
+    constraints: dict[str, Any] | None = None
+
+    def verification_kwargs(self) -> dict[str, Any]:
+        """The verdict and guardrail settings that were set, as optimizer keyword arguments."""
+        values = {
+            "verify": self.verify,
+            "cv_folds": self.cv_folds,
+            "constraints": self.constraints,
+            "checkpoint_tag": self.checkpoint_tag,
+        }
+        return {name: value for name, value in values.items() if value is not None}
 
     def limit_kwargs(self) -> dict[str, Any]:
         """The run limits that were set, as optimizer keyword arguments."""
@@ -654,7 +677,13 @@ def parse_training_config(raw: dict[str, Any]) -> TrainingConfig:
         max_tokens=_positive_limit(opt_raw, "max_tokens", int),
         timeout=_positive_limit(opt_raw, "timeout", float),
         checkpoint_path=_checkpoint_path(opt_raw),
+        checkpoint_tag=_checkpoint_tag(opt_raw),
+        verify=_verify_mode(opt_raw),
+        cv_folds=_optional_number(opt_raw, "cv_folds", int),
+        constraints=parse_constraint_specs(opt_raw.get("constraints")),
     )
+    if optimizer.cv_folds is not None:
+        _require(optimizer.cv_folds >= 2, "optimizer.cv_folds", ">= 2", optimizer.cv_folds)
     if optimizer.kinds:
         for k in optimizer.kinds:
             _coerce_kind(k)  # validates
@@ -1249,6 +1278,76 @@ def _checkpoint_path(raw: dict[str, Any]) -> str | None:
     return value
 
 
+def _checkpoint_tag(raw: dict[str, Any]) -> str | None:
+    value = raw.get("checkpoint_tag")
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise TrainingConfigError(f"optimizer.checkpoint_tag must be a label, got {value!r}")
+    return value
+
+
+def _verify_mode(raw: dict[str, Any]) -> str | None:
+    value = raw.get("verify")
+    if value is None:
+        return None
+    if value not in ("holdout", "cv"):
+        raise TrainingConfigError(f"optimizer.verify must be 'holdout' or 'cv', got {value!r}")
+    return str(value)
+
+
+_CONSTRAINT_TEXT = re.compile(r"^\s*(<=|>=)\s*([-+0-9.eE]+)\s*(absolute|relative)?\s*$")
+
+
+def parse_constraint_specs(raw: Any) -> dict[str, Any] | None:
+    """``optimizer.constraints`` as the mapping :class:`Optimizer` takes.
+
+    Each value is written either as text, ``"<= 1.2"`` (relative to the
+    baseline) or ``">= 0.95 absolute"``, or as a list, ``["<=", 1.2]`` or
+    ``[">=", 0.95, "absolute"]``.
+
+    Raises:
+        TrainingConfigError: On anything else, naming the constraint.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise TrainingConfigError(
+            "optimizer.constraints must be a mapping of measure to a bound, "
+            f"e.g. {{latency_p95: '<= 1.2'}}; got {raw!r}"
+        )
+    parsed: dict[str, Any] = {}
+    for name, spec in raw.items():
+        where = f"optimizer.constraints.{name}"
+        if isinstance(spec, str):
+            match = _CONSTRAINT_TEXT.match(spec)
+            if match is None:
+                raise TrainingConfigError(
+                    f"{where} must look like '<= 1.2' or '>= 0.95 absolute', got {spec!r}"
+                )
+            try:
+                limit = float(match.group(2))
+            except ValueError:
+                raise TrainingConfigError(f"{where}: {match.group(2)!r} is not a number") from None
+            spec = [match.group(1), limit, match.group(3) or "relative"]
+        if not isinstance(spec, (list, tuple)) or len(spec) not in (2, 3):
+            raise TrainingConfigError(
+                f"{where} must be '<= 1.2', [op, limit] or [op, limit, 'absolute'], got {spec!r}"
+            )
+        op, limit = spec[0], spec[1]
+        mode = spec[2] if len(spec) == 3 else "relative"
+        if op not in ("<=", ">="):
+            raise TrainingConfigError(f"{where}: the comparison must be '<=' or '>=', got {op!r}")
+        if isinstance(limit, bool) or not isinstance(limit, (int, float)) or limit != limit:
+            raise TrainingConfigError(f"{where}: the bound must be a number, got {limit!r}")
+        if mode not in ("relative", "absolute"):
+            raise TrainingConfigError(
+                f"{where}: the mode must be 'relative' or 'absolute', got {mode!r}"
+            )
+        parsed[str(name)] = (op, float(limit), mode) if mode == "absolute" else (op, float(limit))
+    return parsed or None
+
+
 def _optional_bool(raw: dict[str, Any], key: str) -> bool | None:
     """``optimizer.<key>`` as a bool, or ``None`` when absent or null."""
     value = raw.get(key)
@@ -1283,6 +1382,7 @@ def build_optimizer(config: TrainingConfig, harness: EvaluationHarness, judge: A
         "verbose": spec.verbose,
         **spec.acceptance_kwargs(),
         **spec.limit_kwargs(),
+        **spec.verification_kwargs(),
     }
     if spec.min_improvement is not None:
         common["min_improvement"] = spec.min_improvement
@@ -1301,6 +1401,7 @@ def build_optimizer(config: TrainingConfig, harness: EvaluationHarness, judge: A
             suggest_tools=None if spec.suggest_tools else False,
             **_pipeline_acceptance_kwargs(spec),
             **spec.limit_kwargs(),
+            **spec.verification_kwargs(),
         )
 
     cls = _OPTIMIZER_TYPES[spec.type]
@@ -1317,6 +1418,10 @@ def build_optimizer(config: TrainingConfig, harness: EvaluationHarness, judge: A
 
 #: Run limits ``run_training`` accepts as keyword overrides of the config's own.
 RUN_LIMIT_KEYS = ("max_agent_calls", "max_seconds", "max_tokens", "timeout", "checkpoint_path")
+#: Further per-run overrides ``run_training`` accepts: how the verdict is
+#: reached, the guardrails, and the checkpoint's label.
+RUN_OVERRIDE_KEYS = (*RUN_LIMIT_KEYS, "verify", "cv_folds", "constraints", "checkpoint_tag")
+_UNORDERED_OVERRIDES = frozenset({"checkpoint_path", "verify", "constraints", "checkpoint_tag"})
 
 
 def run_training(config: TrainingConfig | str | Path, **limits: Any) -> OptimizationResult:
@@ -1328,17 +1433,19 @@ def run_training(config: TrainingConfig | str | Path, **limits: Any) -> Optimiza
 
     ``limits`` overrides the config's ``optimizer`` run limits for this run:
     ``max_agent_calls``, ``max_seconds``, ``max_tokens``, ``timeout`` (per agent
-    call, seconds) and ``checkpoint_path``. ``None`` leaves the config's value.
+    call, seconds) and ``checkpoint_path``; and, likewise, ``verify``,
+    ``cv_folds``, ``constraints`` and ``checkpoint_tag``. ``None`` leaves the
+    config's value.
     """
     if not isinstance(config, TrainingConfig):
         config = load_training_config(config)
-    unknown = sorted(set(limits) - set(RUN_LIMIT_KEYS))
+    unknown = sorted(set(limits) - set(RUN_OVERRIDE_KEYS))
     if unknown:
         raise TypeError(f"run_training() got unexpected run limit(s): {', '.join(unknown)}")
     overrides = {key: value for key, value in limits.items() if value is not None}
     if overrides:
         for key, value in overrides.items():
-            if key != "checkpoint_path" and not value > 0:
+            if key not in _UNORDERED_OVERRIDES and not value > 0:
                 raise TrainingConfigError(f"{key} must be greater than 0, got {value!r}")
         if "checkpoint_path" in overrides:
             overrides["checkpoint_path"] = str(overrides["checkpoint_path"])
@@ -1386,6 +1493,7 @@ __all__ = [
     "ParameterSpec",
     "TrainingConfigError",
     "JUDGE_KEYS",
+    "parse_constraint_specs",
     "DEFAULT_ANTHROPIC_MODEL",
     "load_training_config",
     "parse_training_config",

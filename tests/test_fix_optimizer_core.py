@@ -204,6 +204,33 @@ def test_an_interrupted_run_restores_the_agent_and_hands_back_the_history(exc):
     assert partial.rejected_config == {"a.prompt": "GOOD"}  # found, not verified
 
 
+def test_an_interrupt_in_the_middle_of_a_pass_restores_the_agent_too():
+    """The interrupt lands inside the agent, five rows into a candidate's pass."""
+    calls = []
+    state = {"a.prompt": "BAD"}
+
+    def run(question):
+        calls.append((state["a.prompt"], question))
+        if state["a.prompt"] == "WORSE" and question == "q4":
+            raise KeyboardInterrupt
+        return state["a.prompt"]
+
+    agent = OptimizableAgent.from_callable(
+        run, parameters=[knob(state, "a.prompt", candidates=["BAD", "GOOD", "WORSE", "LAST"])]
+    )
+    with pytest.raises(KeyboardInterrupt) as info:
+        GridSearchOptimizer(harness(), detect_nondeterminism=False).optimize(agent, rows(8))
+    assert state["a.prompt"] == "BAD"
+    assert calls[-1] == ("WORSE", "q4") and not any(p == "LAST" for p, _ in calls)
+    partial = info.value.partial_result
+    assert partial.interrupted == "KeyboardInterrupt"
+    assert partial.best_config == {} and partial.significant is False
+    assert partial.rejected_config == {"a.prompt": "GOOD"}
+    # The half-measured candidate is not a trial; the calls it made are counted.
+    assert [t.config["a.prompt"] for t in partial.history] == ["BAD", "GOOD"]
+    assert partial.agent_calls == len(calls)
+
+
 def test_a_failing_pipeline_stage_is_skipped_and_the_run_continues():
     state, agent = prompt_agent()
     shared = harness()
@@ -262,7 +289,10 @@ def test_max_agent_calls_stops_the_search_and_still_reaches_a_verdict():
     result = GridSearchOptimizer(harness(), max_agent_calls=40).optimize(agent, rows(8))
     assert "max_agent_calls=40" in result.budget_exhausted
     assert result.agent_calls == len(calls)
-    assert len(calls) < 21 * 8  # the grid was cut short
+    # Never past the limit, and not wastefully short of it: whole passes of
+    # eight rows, with the last one kept back for the final check.
+    assert 32 <= len(calls) <= 40
+    assert result.n_evals <= 4
     assert any("budget" in note.lower() for note in result.recommendations)
     assert state["a.prompt"] == "BAD"
 
@@ -290,7 +320,10 @@ def test_max_seconds_stops_the_search():
     )
     result = GridSearchOptimizer(harness(), max_seconds=0.2).optimize(agent, rows(5))
     assert "max_seconds" in result.budget_exhausted
-    assert result.n_evals < 30
+    # A pass takes 0.05s, so 0.2s is four passes at most -- final check included.
+    assert result.n_evals <= 4
+    assert result.agent_calls <= 25
+    assert result.duration_seconds < 0.5
 
 
 def test_the_result_reports_what_the_run_spent():

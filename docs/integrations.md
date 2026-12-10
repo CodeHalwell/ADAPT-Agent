@@ -238,7 +238,7 @@ full.
 | Framework | Tool seam | Approval ("ask") | Run-level coverage | Stream screening | MCP | Known gaps (details per section) |
 | --- | --- | --- | --- | --- | --- | --- |
 | LangGraph | middleware `wrap_tool_call`; `ToolNode(wrap_tool_call=...)` | LangGraph `interrupt()`, resumed with `Command(resume=...)`; needs a checkpointer, else block | `governance_callback_handler()` in `config["callbacks"]`: every model and tool call of the run, abort-only (an ask is a block) | `screen_stream=True` (default off); `LangGraphAdapter.stream` / `astream` | same `ToolNode` path; **unverified** | MCP untested; tokens streamed before a block without `screen_stream`; middleware is per agent |
-| Pydantic AI | `before_tool_execute` / `after_tool_execute` | `ApprovalRequired` → `DeferredToolRequests`, resumed with `DeferredToolResults`; a run that cannot pause raises `SecurityBlockedError` | capability per run (`run(capabilities=[...])`); a delegate agent's run does not inherit it | `buffer_streams=True` (default): held at the model until screened | same hooks; verified with an in-process MCP server | a hosted tool's return is screened only after the model read it, its call not at all; system prompts not screened; durable-execution wrappers untested |
+| Pydantic AI | `before_tool_execute` / `after_tool_execute` | `ApprovalRequired` → `DeferredToolRequests`, resumed with `DeferredToolResults`; a run that cannot pause raises `SecurityBlockedError` | capability per run (`run(capabilities=[...])`); a delegate agent's run does not inherit it | `buffer_streams=True` (default): held at the model until screened | same hooks; verified with an in-process MCP server | a hosted tool is offered only if the `ToolPolicy` allows its name; its arguments are not screened and its return only after the model read it; system prompts not screened; durable-execution wrappers untested |
 | CrewAI | `pre_tool_call` / `post_tool_call` hooks | `approve=`: `True` (console prompt), a callable, or `None` (default: block) | `with governance_hooks(...)` covers every crew, agent and flow in the block | none in the hooks; `CrewAIAdapter` drains `stream=True` crews before returning | same tool hook; pinned offline with `MCPNativeTool` | A2A delegation not hooked; streamed chunks cannot be held outside the adapter; needs CrewAI 1.15+ |
 | OpenAI Agents SDK | tool input / output guardrails on every `FunctionTool` and `MCPServer`; handoffs judged by the `ToolPolicy` | `needs_approval` → `result.interruptions` → `RunState.approve` / `reject` → resume | `governance_run_hooks()` on `Runner.run(hooks=...)`: every agent's model calls | `govern_stream()` / `OpenAIAgentsAdapter.run_streamed()`; otherwise fail-open | server guardrails; an MCP ask needs the server's `require_approval`, else block | hosted server-side tools, `ComputerTool`, `LocalShellTool` have no per-call seam; Pydantic-plugin approval quirk |
 | Claude Agent SDK | `PreToolUse` / `PostToolUse` hooks | `permissionDecision: "ask"` → `can_use_tool` or the CLI prompt; `approvals=False` makes it a deny | hooks on `ClaudeAgentOptions` cover the main agent and every sub-agent | none; `ClaudeAgentSDKAdapter` drains the stream before returning | same hooks (`mcp__<server>__<tool>`); verified at the hook level only | **behaviour against the real CLI unverified**; a built-in tool may reject a replaced result; no raise mode |
@@ -345,13 +345,18 @@ capability per run instead. It refuses `policy_enforcer`, `defense` and
 `tool_policy` with a `ValueError`.
 
 **Known gaps.** **Provider-hosted tools** (web search, code execution, a hosted
-MCP server — Pydantic AI's "native" tools) run inside the model request, so no
-tool hook sees them: the `ToolPolicy` and the argument screen do **not** apply
-to their calls. Their *return* is screened as a tool result when the response
-arrives, and again when replayed from `message_history` — but the model has
-already read it by then, so a block ends the run rather than preventing the
-read (`on_tool_violation="refuse"` cannot apply). Do not enable a hosted tool
-you would have denied. System prompts and instructions are not screened; nor
+MCP server — Pydantic AI's "native" tools) are called and answered inside the
+model request, so no tool hook sees the call. What the capability can decide is
+whether the model is *offered* the tool: before every request the `ToolPolicy`
+and tool-scoped rules are applied to each hosted tool's name (`web_search`,
+`code_execution`, `mcp_server:<id>`), and one that would be blocked — or would
+need approval, which nothing can pause for — is taken out of the request. An
+offered tool's **arguments are not screened** (the provider runs the call), and
+its *return* is screened when the response arrives and again when replayed from
+`message_history` — after the model has read it, so a block ends the run rather
+than preventing the read (`on_tool_violation="refuse"` cannot apply). With an
+allow-list `ToolPolicy`, name the hosted tools you want; without a `ToolPolicy`
+every hosted tool on the agent is offered. System prompts and instructions are not screened; nor
 are binary file parts. A delegate
 agent called from a tool does not inherit the parent's capability — give it the
 capability too. Durable-execution wrappers (Temporal, DBOS, Prefect) are
@@ -499,8 +504,11 @@ a pattern the CLI cannot express. `ClaudeAgentSDKAdapter` drains the message
 stream before returning, so a blocked answer is never delivered.
 
 **Known gaps.** The CLI cannot run offline, so **behaviour against the real CLI
-is unverified**: the tests drive the hook callables with inputs shaped like the
-SDK's hook-input types and validate every output against its output types. A
+is unverified**: the tests drive the hook callables, and the SDK's own client
+and control protocol with a stand-in for the CLI process, and validate every
+registration and answer against the SDK's typed contract. What the CLI then
+does with a `deny`, a replaced result or a failed hook rests on the SDK's
+documentation. A
 **built-in tool may reject a replaced result** whose shape does not match its
 output schema, in which case the SDK keeps the original output (and a CLI that
 ignores `updatedToolOutput` keeps it too); deny such a tool in `ToolPolicy` if
@@ -545,8 +553,13 @@ split across chunks is caught and no part of a blocked answer is released;
 `stream_holdback=N` releases all but the last `N` characters as it goes.
 
 **Known gaps.** **Live / bidi runs (`run_live`) are not buffered**, and an ask
-there fails closed. Unbuffered SSE (`buffer_stream=False`, the default) delivers
-chunks before the aggregate is screened. An `AgentTool` with
+there fails closed: ADK offers no seam that holds live audio or text back, so
+serve an agent whose output must be screened over SSE (`run_async`) with
+`buffer_stream=True`, not live. Unbuffered SSE (`buffer_stream=False`, the
+default) delivers chunks before the aggregate is screened. With
+`stream_holdback=N` the start of a match longer than `N` characters is released
+before the match completes: set `N` to at least the longest string your rules
+must catch, or leave it `None` to hold the whole response. An `AgentTool` with
 `include_plugins=False` runs without the plugin. Non-text content (images,
 audio, files) is not screened. Full guide:
 [frameworks/google_adk.md](frameworks/google_adk.md).

@@ -51,12 +51,14 @@ def test_score_parses_json_object_normalized():
     assert v.raw == '{"score": 8, "pass": true, "reasoning": "good"}'
 
 
-def test_score_zero_to_one_float_divided_by_scale_by_default():
-    # The magic "0<value<1 means already normalized" branch has been removed:
-    # with score_is_normalized=False (default) the value is divided by scale.
+def test_score_zero_to_one_float_is_ambiguous_on_an_integer_scale():
+    # Neither reading is assumed: not "already normalized" (the old magic
+    # branch) and not 0.42/10 = 0.042 either. Asked for an integer 0-10, a
+    # sub-one fraction is a grading error, scored on_error.
     judge = LLMJudge(const('{"score": 0.42}'))
     v = judge.score("in", "out")
-    assert v.score == pytest.approx(0.042)
+    assert v.metadata["error_kind"] == "ambiguous_scale"
+    assert v.score == 0.0
     assert v.passed is False
 
 
@@ -494,8 +496,12 @@ def test_normalize_score_int_on_scale():
 
 
 def test_normalize_score_divides_by_scale():
-    # No magic [0,1] passthrough: 0.5 on a 0..10 scale -> 0.05.
-    assert _normalize_score(0.5, 10, 0.0) == pytest.approx(0.05)
+    assert _normalize_score(5, 10, 0.0) == pytest.approx(0.5)
+    assert _normalize_score(7.5, 10, 0.0) == pytest.approx(0.75)
+    # No magic [0,1] passthrough, and no guess the other way: a bare 0.5 on a
+    # 0..10 scale is ambiguous and takes the default.
+    assert _normalize_score(0.5, 10, 0.25) == 0.25
+    assert _normalize_score("0.5/10", 10, 0.25) == pytest.approx(0.05)
 
 
 def test_normalize_score_is_normalized_flag_used_as_is():

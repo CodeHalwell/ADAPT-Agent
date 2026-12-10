@@ -356,8 +356,10 @@ held-out gain is **not applied** (`validation_rejected`, `rejected_config`).
 **optimize → diff → review → commit** loop — machine-rewritten prompts should not
 reach production unread. `adapt-agent optimize` takes `--alpha`, `--repeats`,
 `--holdout-fraction`, `--val-data`, `--save-config`, and the run limits
-`--max-agent-calls`, `--max-seconds`, `--max-tokens`, `--timeout` and
-`--checkpoint` (in Python: the same names on the optimizer,
+`--max-agent-calls`, `--max-seconds`, `--max-tokens`, `--timeout`,
+`--checkpoint` / `--checkpoint-tag`, `--verify cv` / `--cv-folds` for a set too
+small to hold rows back, and `--constraint "latency_p95<=1.2"` to refuse a
+candidate that is slower or dearer than the baseline allows (in Python: the same names on the optimizer,
 `EvaluationHarness(timeout=)` and `checkpoint_path=`). `agent.apply(config)` is
 strict and raises `ConfigApplyError` on a key the agent no longer has;
 `load_tuned_config(path, agent=agent)` warns when the agent has drifted. **Without `--save-config`

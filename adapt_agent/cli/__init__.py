@@ -303,6 +303,38 @@ def _add_optimize_result_arguments(sub: Any) -> None:
         help="Append every measured configuration to this JSON Lines file. Re-running the "
         "same command after a crash reads them back instead of paying for them again.",
     )
+    limits.add_argument(
+        "--checkpoint-tag",
+        metavar="LABEL",
+        help="A label for the checkpoint (for example the agent's version). A file written "
+        "under another label is refused rather than resumed.",
+    )
+    verdict = sub.add_argument_group(
+        "verdict", "How the result is confirmed, and what a candidate must not make worse."
+    )
+    verdict.add_argument(
+        "--verify",
+        choices=("holdout", "cv"),
+        help="holdout (default): confirm on held-out rows when there are any. cv: "
+        "cross-validate, for a dataset too small to give up a hold-out; costs "
+        "--cv-folds + 1 searches.",
+    )
+    verdict.add_argument(
+        "--cv-folds",
+        type=int,
+        metavar="K",
+        help="Folds for --verify cv (default 5; needs at least two rows per fold).",
+    )
+    verdict.add_argument(
+        "--constraint",
+        action="append",
+        default=[],
+        metavar="MEASURE<=LIMIT",
+        help="A guardrail a candidate must keep to be accepted (repeatable). MEASURE is "
+        "latency, latency_p95, cost, tokens, a metric name or a usage key. LIMIT is "
+        "relative to the baseline: 'latency_p95<=1.2' allows 20%% slower. Append "
+        "':absolute' for a plain bound: 'safety>=0.95:absolute'.",
+    )
 
 
 def _prog_name() -> str:
@@ -878,6 +910,16 @@ def _check_training_config(config_file: str) -> tuple[Any, list[str]]:
             continue
         if not rows:
             errors.append(f"{label}: {str(raw)!r} has no rows")
+            continue
+        # Cross-validation needs two rows a fold; the run would stop on this
+        # at its first step (a separate validation set takes precedence).
+        folds = (config.optimizer.cv_folds or 5) if config.optimizer.verify == "cv" else 0
+        if label == "dataset.path" and folds and not config.dataset.val_path:
+            if len(rows) < 2 * folds:
+                errors.append(
+                    f"optimizer.verify: cv with cv_folds={folds} needs at least "
+                    f"{2 * folds} rows; {str(raw)!r} has {len(rows)}"
+                )
     # The metrics and the primary metric are resolved when the harness is
     # built. A stand-in takes the judge's place: building the real one needs
     # its SDK and usually a key, which a validation step should not.
@@ -1528,14 +1570,40 @@ def _cmd_calibrate(args: Any) -> int:
     return exit_code
 
 
+def _error_advice(exc: BaseException) -> tuple[int, str]:
+    """The exit code and next step for an error that has a known remedy."""
+    names = {cls.__name__ for cls in type(exc).__mro__}
+    if "CheckpointMismatchError" in names:
+        return (
+            EXIT_COULD_NOT_RUN,
+            "The --checkpoint file was written by a different run (other rows, metrics, "
+            "parameters or --checkpoint-tag). Nothing was evaluated. Delete the file or "
+            "pass another path.",
+        )
+    if "HungAgentError" in names:
+        return (
+            EXIT_ERRORS,
+            "The agent kept overrunning --timeout and the abandoned calls are still running, "
+            "so the run was stopped. Find what the agent is waiting on (a model call "
+            "without a timeout is the usual cause) or raise --timeout.",
+        )
+    return EXIT_COULD_NOT_RUN, ""
+
+
 def _fail(exc: Exception, as_json: bool) -> int:
-    """Print an error (text or JSON) and return exit code 1."""
+    """Print an error (text or JSON) and return its exit code (1 unless it has its own)."""
     message = f"{type(exc).__name__}: {exc}"
+    code, advice = _error_advice(exc)
     if as_json:
-        print(json.dumps({"status": "error", "error": message}, indent=2))
+        payload = {"status": "error", "error": message}
+        if advice:
+            payload["advice"] = advice
+        print(json.dumps(payload, indent=2))
     else:
         print(f"ERROR: {message}")
-    return 1
+        if advice:
+            print(f"  {advice}")
+    return code
 
 
 def _parse_fail_under(specs: list[str], metric_names: list[str]) -> dict[str, float]:
@@ -1745,6 +1813,11 @@ def _cmd_evaluate(args: Any) -> int:
     )
     for metric_name, value in sorted(report.aggregate.items()):
         print(f"    - {metric_name}: {value:.4f}  {_score_note(report, metric_name)}")
+    for metric_name, count in sorted((getattr(report, "n_not_applicable", None) or {}).items()):
+        print(
+            f"    {metric_name} did not apply to {count} row(s); they are outside its "
+            "average, not zeros in it"
+        )
     print(
         f"  errors: {report.n_errors}   avg latency: {report.avg_latency:.4f}s   "
         f"p50: {report.latency_p50:.4f}s   p95: {report.latency_p95:.4f}s"
@@ -1949,7 +2022,51 @@ def _run_limits(args: Any) -> tuple[dict[str, Any], float | None]:
     checkpoint = getattr(args, "checkpoint", None)
     if checkpoint:
         limits["checkpoint_path"] = checkpoint
+    tag = getattr(args, "checkpoint_tag", None)
+    if tag is not None:
+        if not tag.strip():
+            raise ValueError("--checkpoint-tag must not be empty")
+        limits["checkpoint_tag"] = tag
+    verify = getattr(args, "verify", None)
+    if verify:
+        limits["verify"] = verify
+    folds = getattr(args, "cv_folds", None)
+    if folds is not None:
+        if folds < 2:
+            raise ValueError(f"--cv-folds must be at least 2, got {folds}")
+        limits["cv_folds"] = folds
+    constraints = _parse_constraint_flags(getattr(args, "constraint", None) or [])
+    if constraints:
+        limits["constraints"] = constraints
     return limits, getattr(args, "timeout", None)
+
+
+def _parse_constraint_flags(specs: list[str]) -> dict[str, Any]:
+    """``--constraint MEASURE<=LIMIT[:absolute]`` values as the optimizer's mapping."""
+    from adapt_agent.optimization.config import parse_constraint_specs
+
+    raw: dict[str, Any] = {}
+    for spec in specs:
+        for op in ("<=", ">="):
+            name, found, rest = spec.partition(op)
+            if found:
+                break
+        else:
+            raise ValueError(
+                f"--constraint {spec!r} must be MEASURE<=LIMIT or MEASURE>=LIMIT "
+                "(quote it: the shell reads < and > as redirections)"
+            )
+        name = name.strip()
+        limit, _, mode = rest.partition(":")
+        if not name:
+            raise ValueError(f"--constraint {spec!r} names no measure")
+        if name in raw:
+            raise ValueError(f"--constraint names {name!r} twice")
+        raw[name] = f"{op} {limit.strip()} {mode.strip()}".strip()
+    try:
+        return parse_constraint_specs(raw) or {}
+    except Exception as exc:
+        raise ValueError(str(exc).replace("optimizer.constraints.", "--constraint ")) from None
 
 
 class _FirstEvaluation:
@@ -2028,7 +2145,8 @@ EXIT_INTERRUPTED = 130
 def _report_interrupted(args: Any, exc: BaseException) -> int:
     """A run that stopped part-way: say what it found and what state the agent is in."""
     interrupted = isinstance(exc, KeyboardInterrupt)
-    code = EXIT_INTERRUPTED if interrupted else EXIT_COULD_NOT_RUN
+    advised_code, advice = _error_advice(exc)
+    code = EXIT_INTERRUPTED if interrupted else advised_code
     partial = getattr(exc, "partial_result", None)
     message = "interrupted (Ctrl-C)" if interrupted else f"{type(exc).__name__}: {exc}"
     if partial is None:
@@ -2043,7 +2161,10 @@ def _report_interrupted(args: Any, exc: BaseException) -> int:
     payload = partial.to_dict()
     payload["status"] = "interrupted" if interrupted else "error"
     payload["error"] = message
-    payload["agent_restored"] = True
+    if advice:
+        payload["advice"] = advice
+    restore_failed = bool(getattr(partial, "restore_failed", False))
+    payload["agent_restored"] = not restore_failed
     output = getattr(args, "output", None)
     if output:
         try:
@@ -2058,7 +2179,12 @@ def _report_interrupted(args: Any, exc: BaseException) -> int:
 
     found = getattr(partial, "rejected_config", None) or {}
     print(f"{'Interrupted' if interrupted else 'Stopped by an error'}: {message}")
-    print("  The agent was restored to the configuration it started with.")
+    if advice:
+        print(f"  {advice}")
+    if restore_failed:
+        print(_RESTORE_FAILED)
+    else:
+        print("  The agent was restored to the configuration it started with.")
     print(f"  trials completed : {len(getattr(partial, 'history', None) or [])}")
     print(f"  baseline         : {partial.baseline_score:.4f}")
     if found:
@@ -2278,6 +2404,9 @@ def _evidence_lines(result: Any) -> list[str]:
     where = {
         "held_out": "held-out rows",
         "held_out_auto": "held-out rows (automatic split)",
+        "held_out_cv": (
+            f"held-out rows ({getattr(result, 'cv_folds', 0) or 'k'}-fold cross-validation)"
+        ),
         "training": "training rows",
     }.get(str(basis), "")
     if getattr(result, "verified", False):
@@ -2311,7 +2440,15 @@ def _evidence_lines(result: Any) -> list[str]:
     exhausted = getattr(result, "budget_exhausted", "")
     if exhausted:
         lines.append(f"  stopped by : {exhausted} (the search ended early; the verdict still ran)")
+    if getattr(result, "restore_failed", False):
+        lines.append(_RESTORE_FAILED)
     return lines
+
+
+_RESTORE_FAILED = (
+    "  WARNING    : the agent could NOT be put back as it was (restore_failed). It may be "
+    "running a\n               candidate that was never accepted: rebuild it before using it."
+)
 
 
 def _print_skipped(skipped: list[str]) -> None:
