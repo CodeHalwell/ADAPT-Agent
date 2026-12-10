@@ -97,6 +97,11 @@ read *Behaviour changes* first.
 - **The injection detector blocks on high-confidence findings only by default**
   (`AdversarialDefense(min_confidence="high")`); lower-confidence findings are
   reported as `advisories`. `min_confidence="low"` restores the 0.6 behaviour.
+- `max_scan_seconds` is enforced inside a single string, and text that
+  expands more than fourfold under Unicode normalisation is refused even with
+  no length cap; `scan_timeout` can now come from the detector and the
+  firewall themselves. A `system:` marker laid out as data (a bullet list, a
+  config file, a row of pairs) is an advisory unless override wording follows.
 - `trusted_roles` exempts a trusted message's own words only, not tool results
   nested in it or equal text elsewhere.
 - Tool names containing invisible or control characters are refused. A bool
@@ -180,12 +185,15 @@ read *Behaviour changes* first.
   for Anthropic and the OpenAI family; `validate_training_config`;
   `RunComparison.missing_metrics`.
 - **CLI:** `adapt calibrate`; `--verify`, `--cv-folds`, `--constraint`,
-  `--checkpoint-tag`, `--judge-samples`, `--judge-rpm`, `--judge-tpm`; the
+  `--checkpoint-tag`, `--max-cost` (and `max_cost` in a training config),
+  `--judge-samples`, `--judge-rpm`, `--judge-tpm`; the
   summary prints what the run spent per spender (agent, judge, proposers).
 - **Detector and gate:** a classifier seam
   (`AdversarialDefense(classifier=, classifier_threshold=, classifier_timeout=)`,
   failing closed) with `aanalyze_input` and the gate's `areview_input`,
-  `areview_output`, `acheck_tool_call`, `acheck_tool_result`; `revision` on
+  `areview_output`, `acheck_tool_call`, `acheck_tool_result`;
+  `adapt_agent.adversarial.llm_classifier` to turn any prompt-to-reply callable
+  into a fail-closed classifier; rules for common override paraphrases; `revision` on
   `Firewall`, `AdversarialDefense` and `PolicyEnforcer`;
   `scripts/detector_benchmark.py` with a labelled corpus and a
   precision/recall table in `docs/security.md`.
@@ -231,6 +239,10 @@ read *Behaviour changes* first.
   rewritten text); ordinary encoded volume (a Kubernetes Secret, a log of JWTs)
   blocked as `encoded_content_unscanned`; JSON in strings that a code fence,
   prefix or trailing character hid from the gate.
+- A detector classifier that never returns blocked interpreter exit after its
+  timeout; `AgentObserver.start_trace` logged while holding its lock; a
+  normalising firewall with no cap took about 10 s on 4M expanding characters
+  and allowed them.
 - Bindings: an intermittent deadlock in run-scoped state when a run was
   garbage-collected while another was being registered; a deadlock on nested
   sync `execute`; one run's `SystemExit`
@@ -265,9 +277,11 @@ read *Behaviour changes* first.
   encodings are missed, and the default still flags some benign text. Run it
   report-only first and rely on `ToolPolicy`, policy rules and approvals for
   enforcement. See `docs/security.md`.
-- On the labelled corpus the default detector flags 3.9% of benign texts and
-  catches 80% of attacks; it catches none of the paraphrased attacks, which is
-  what the classifier seam is for.
+- On the labelled corpus the default detector flags 3.0% of benign texts and
+  catches 79.5% of attacks. It catches 7 of 10 paraphrases it has rules for and
+  none of 10 held-out ones written before those rules: novel wording is what
+  the classifier seam is for. Without the optional `regex` package a slow
+  user-supplied firewall pattern cannot be interrupted.
 - The Claude Agent SDK binding is verified against the real CLI with a
   scripted model for deny, result replacement, blocked prompt, ask and hook
   timeout; not for sub-agents or web-tool results. Google ADK live screening

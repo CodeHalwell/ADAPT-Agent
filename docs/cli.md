@@ -318,6 +318,7 @@ which belong to `evaluate`. Plus:
 | `--checkpoint-tag LABEL` | A label the checkpoint must carry, for what the file cannot see: the agent's code version, say. A file written under another label is refused rather than resumed. |
 | `--verify {holdout,cv}` | How the final verdict is reached. `holdout` (default): on held-out rows when there are any. `cv`: cross-validation, for a dataset too small to give up a hold-out. The search is repeated on all but one part of the data and its winner scored on the part it never saw, for every part. Costs `--cv-folds + 1` searches; `--val-data` takes precedence. |
 | `--cv-folds K` | Folds for `--verify cv` (default 5). The dataset needs at least two rows per fold. |
+| `--max-cost AMOUNT` | Stop the search after this much spend, in the currency of the prices given to `set_model_prices` (agent, scoring judge and proposers). Usage with no price attached is not limited by it. |
 | `--constraint "MEASURE<=LIMIT"` | A guardrail a candidate must keep to be accepted (repeatable; `<=` or `>=`). `MEASURE` is `latency` (mean seconds per row), `latency_p95`, `cost` or `tokens` (the agent's own spend), `judge_cost` or `judge_tokens` (the scoring judge's), `total_cost` or `total_tokens` (both together), a metric's name or a usage key. What proposers spend is not a constraint measure; it counts against `--max-tokens`. `LIMIT` is relative to the baseline: `"latency_p95<=1.2"` allows at most 20% slower than the untuned agent. Append `:absolute` for a plain bound: `"safety>=0.95:absolute"`. Quote it, or the shell reads `<` and `>` as redirections. |
 | `--concurrency N` | Rows evaluated at once per trial. |
 | `--verbose` | Log each trial. |
@@ -507,11 +508,12 @@ An unknown key anywhere in the config is an error, so a typo such as
 
 `--save-config`, `--output`, `--fail-if-not-improved`, `--fail-if-not-verified`
 and the run limits (`--max-agent-calls`, `--max-seconds`, `--max-tokens`,
-`--timeout`, `--checkpoint`, `--checkpoint-tag`) and the verdict options
+`--max-cost`, `--timeout`, `--checkpoint`, `--checkpoint-tag`) and the verdict options
 (`--verify`, `--cv-folds`, `--constraint`) behave exactly as they do for
 [`optimize`](#adapt-agent-optimize), including the up-front path check and the
 exit codes. They can also live in the config, under `optimizer:`, as
-`max_agent_calls`, `max_seconds`, `max_tokens`, `timeout`, `checkpoint_path`,
+`max_agent_calls`, `max_seconds`, `max_tokens`, `max_cost`, `timeout`,
+`checkpoint_path`,
 `checkpoint_tag`, `verify`, `cv_folds` and `constraints`; a flag on the command
 line overrides the config's value (`--constraint` replaces the config's whole
 set). In a config a constraint is written as text or as a list:

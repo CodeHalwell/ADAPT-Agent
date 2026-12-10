@@ -1112,8 +1112,8 @@ ranking of noise. Those raise `FatalEvaluationError` and stop the run.
 total time one row's retries may take, agent and metric alike.
 
 **The same limits from a training config.** The `optimizer:` section of a
-training YAML takes `max_agent_calls`, `max_seconds`, `max_tokens`, `timeout`
-(seconds for one agent call) and `checkpoint_path`, and
+training YAML takes `max_agent_calls`, `max_seconds`, `max_tokens`, `max_cost`,
+`timeout` (seconds for one agent call) and `checkpoint_path`, and
 `run_training(config, max_seconds=600, ...)` overrides them for one run — which
 is what `adapt train --max-seconds 600` does.
 

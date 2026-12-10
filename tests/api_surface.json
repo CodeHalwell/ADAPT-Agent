@@ -95,6 +95,7 @@
           "--judge-samples",
           "--judge-tpm",
           "--max-agent-calls",
+          "--max-cost",
           "--max-evals",
           "--max-seconds",
           "--max-tokens",
@@ -135,6 +136,7 @@
           "--fail-if-not-verified",
           "--json",
           "--max-agent-calls",
+          "--max-cost",
           "--max-seconds",
           "--max-tokens",
           "--output",
@@ -1340,7 +1342,8 @@
           "baseline_first_error",
           "baseline_fingerprint",
           "cv_folds",
-          "cv_agreement"
+          "cv_agreement",
+          "min_detectable_effect_adjusted"
         ]
       },
       "Optimizer": {
@@ -1441,7 +1444,8 @@
           "rng",
           "n",
           "recommendations",
-          "demo_rows"
+          "demo_rows",
+          "judge_meter"
         ]
       },
       "Proposer": {

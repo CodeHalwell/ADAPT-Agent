@@ -293,6 +293,14 @@ def _add_optimize_result_arguments(sub: Any) -> None:
         "usage is not limited by this.",
     )
     limits.add_argument(
+        "--max-cost",
+        type=float,
+        metavar="AMOUNT",
+        help="Stop the search after this much spend, in the currency of the prices given to "
+        "adapt_agent.optimization.set_model_prices (agent, scoring judge and proposers). "
+        "Usage with no price attached is not limited by this.",
+    )
+    limits.add_argument(
         "--timeout",
         type=float,
         metavar="SECONDS",
@@ -2003,6 +2011,7 @@ _LIMIT_FLAGS = (
     ("max_agent_calls", "--max-agent-calls"),
     ("max_seconds", "--max-seconds"),
     ("max_tokens", "--max-tokens"),
+    ("max_cost", "--max-cost"),
     ("timeout", "--timeout"),
 )
 
@@ -2019,7 +2028,7 @@ def _run_limits(args: Any) -> tuple[dict[str, Any], float | None]:
             raise ValueError(f"{flag} must be greater than 0, got {value}")
     limits: dict[str, Any] = {
         key: getattr(args, key)
-        for key in ("max_agent_calls", "max_seconds", "max_tokens")
+        for key in ("max_agent_calls", "max_seconds", "max_tokens", "max_cost")
         if getattr(args, key, None) is not None
     }
     checkpoint = getattr(args, "checkpoint", None)

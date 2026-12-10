@@ -440,7 +440,9 @@ def test_run_limits_parse_into_the_optimizer_spec(tmp_path):
     }
 
 
-@pytest.mark.parametrize("key", ["max_agent_calls", "max_seconds", "max_tokens", "timeout"])
+@pytest.mark.parametrize(
+    "key", ["max_agent_calls", "max_seconds", "max_tokens", "max_cost", "timeout"]
+)
 def test_a_run_limit_must_be_positive(tmp_path, key):
     from adapt_agent.optimization.config import TrainingConfigError, parse_training_config
 
@@ -482,3 +484,11 @@ def test_run_training_refuses_an_unknown_or_non_positive_override(tmp_path):
         training.run_training(config, max_evals=3)
     with pytest.raises(training.TrainingConfigError, match="max_seconds"):
         training.run_training(config, max_seconds=0)
+
+
+def test_a_training_config_can_cap_spend(tmp_path):
+    from adapt_agent.optimization.config import parse_training_config
+
+    spec = parse_training_config(_limits_config(tmp_path, {"max_cost": 2.5})).optimizer
+    assert spec.max_cost == 2.5
+    assert spec.limit_kwargs()["max_cost"] == 2.5

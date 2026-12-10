@@ -292,6 +292,11 @@ store and sanitizes recorded content against log poisoning. See
   listed under `advisories` in the report and does not make the input unsafe;
   at `"low"` every finding is a threat, as before 0.7.0. See
   [confidence tiers](security.md#confidence-tiers).
+- `adapt_agent.adversarial.llm_classifier(complete, *, prompt=..., chunk_chars=...)`
+  wraps any plain or async prompt-to-reply callable as a `classifier`; it
+  raises on a reply it cannot read, so the defense fails closed. See
+  `docs/security.md`. `adapt_agent.adversarial.SCAN_TIMEOUT` is the threat
+  label reported when `max_scan_seconds` runs out.
 - `classifier` — your own model as a second opinion: a plain or async callable
   taking the text and returning a bool (`True` = attack) or a score in
   `[0, 1]`. It is asked only about

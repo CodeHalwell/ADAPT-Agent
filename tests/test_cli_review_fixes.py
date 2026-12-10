@@ -510,12 +510,19 @@ def test_run_limits_reach_the_optimizer_and_the_harness(env, monkeypatch, capsys
         "60",
         "--max-tokens",
         "100000",
+        "--max-cost",
+        "1.5",
         "--timeout",
         "2.5",
     )
     assert main(args) == cli.EXIT_OK
     assert seen["timeout"] == 2.5
-    assert seen["limits"] == {"max_agent_calls": 500, "max_seconds": 60.0, "max_tokens": 100000}
+    assert seen["limits"] == {
+        "max_agent_calls": 500,
+        "max_seconds": 60.0,
+        "max_tokens": 100000,
+        "max_cost": 1.5,
+    }
 
 
 def test_an_exhausted_budget_is_named_in_the_summary_and_the_json(env, capsys):

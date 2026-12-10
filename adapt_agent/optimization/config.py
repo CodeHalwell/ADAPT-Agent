@@ -186,6 +186,7 @@ _OPTIMIZER_KEYS = frozenset(
         "max_agent_calls",
         "max_seconds",
         "max_tokens",
+        "max_cost",
         "timeout",
         "checkpoint_path",
         "checkpoint_tag",
@@ -298,6 +299,9 @@ class OptimizerSpec:
     max_agent_calls: int | None = None
     max_seconds: float | None = None
     max_tokens: int | None = None
+    #: A spend limit in the currency of ``set_model_prices`` (agent, judge and
+    #: proposers). Usage with no price attached is not limited by it.
+    max_cost: float | None = None
     timeout: float | None = None
     checkpoint_path: str | None = None
     #: A label a checkpoint file must carry to be resumed (see ``Optimizer``).
@@ -324,6 +328,7 @@ class OptimizerSpec:
             "max_agent_calls": self.max_agent_calls,
             "max_seconds": self.max_seconds,
             "max_tokens": self.max_tokens,
+            "max_cost": self.max_cost,
             "checkpoint_path": self.checkpoint_path,
         }
         return {name: value for name, value in values.items() if value is not None}
@@ -675,6 +680,7 @@ def parse_training_config(raw: dict[str, Any]) -> TrainingConfig:
         max_agent_calls=_positive_limit(opt_raw, "max_agent_calls", int),
         max_seconds=_positive_limit(opt_raw, "max_seconds", float),
         max_tokens=_positive_limit(opt_raw, "max_tokens", int),
+        max_cost=_positive_limit(opt_raw, "max_cost", float),
         timeout=_positive_limit(opt_raw, "timeout", float),
         checkpoint_path=_checkpoint_path(opt_raw),
         checkpoint_tag=_checkpoint_tag(opt_raw),
@@ -1417,7 +1423,14 @@ def build_optimizer(config: TrainingConfig, harness: EvaluationHarness, judge: A
 
 
 #: Run limits ``run_training`` accepts as keyword overrides of the config's own.
-RUN_LIMIT_KEYS = ("max_agent_calls", "max_seconds", "max_tokens", "timeout", "checkpoint_path")
+RUN_LIMIT_KEYS = (
+    "max_agent_calls",
+    "max_seconds",
+    "max_tokens",
+    "max_cost",
+    "timeout",
+    "checkpoint_path",
+)
 #: Further per-run overrides ``run_training`` accepts: how the verdict is
 #: reached, the guardrails, and the checkpoint's label.
 RUN_OVERRIDE_KEYS = (*RUN_LIMIT_KEYS, "verify", "cv_folds", "constraints", "checkpoint_tag")
@@ -1432,7 +1445,7 @@ def run_training(config: TrainingConfig | str | Path, **limits: Any) -> Optimiza
     judge proposed (e.g. new tools/skills to add).
 
     ``limits`` overrides the config's ``optimizer`` run limits for this run:
-    ``max_agent_calls``, ``max_seconds``, ``max_tokens``, ``timeout`` (per agent
+    ``max_agent_calls``, ``max_seconds``, ``max_tokens``, ``max_cost``, ``timeout`` (per agent
     call, seconds) and ``checkpoint_path``; and, likewise, ``verify``,
     ``cv_folds``, ``constraints`` and ``checkpoint_tag``. ``None`` leaves the
     config's value.
