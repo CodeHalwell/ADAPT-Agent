@@ -1017,11 +1017,13 @@ def levenshtein_ratio() -> Metric:
     """Normalised edit-distance similarity in ``[0, 1]`` (1.0 == identical).
 
     Exact for any pair whose length product is within
-    :data:`LEVENSHTEIN_EXACT_CELLS` (about 2,200 x 2,200 characters). Beyond
-    that the distance is computed inside a diagonal band sized to the same
-    budget, so a row costs a bounded amount of work instead of minutes: the
-    result is still exact when the texts are close (the true distance fits in
-    the band) and is otherwise a conservative *lower bound* on the similarity.
+    :data:`LEVENSHTEIN_EXACT_CELLS` (about 100,000 x 100,000 characters, a
+    few seconds; two 10,000-character documents take milliseconds). Only
+    beyond that is the distance computed inside a diagonal band, so a row
+    costs a bounded amount of work: that result is still exact when the texts
+    are close (the true distance fits in the band) and is otherwise a
+    conservative *lower bound* on the similarity -- a long passage inserted or
+    moved can be under-credited, never over-credited.
     """
 
     def _fn(output: Any, expected: Any) -> float:
@@ -1418,9 +1420,14 @@ def _mapping_from_text(text: str) -> dict[str, Any] | None:
     return None
 
 
-#: Dynamic-programming cells one ``levenshtein_ratio`` row may spend before
-#: the computation is confined to a diagonal band (see :func:`_levenshtein`).
-LEVENSHTEIN_EXACT_CELLS = 5_000_000
+#: ``len(a) * len(b)`` up to which ``levenshtein_ratio`` is exact (the
+#: bit-parallel path, see :func:`_levenshtein_exact`). Past it the computation
+#: is confined to a diagonal band (see :func:`_levenshtein`).
+LEVENSHTEIN_EXACT_CELLS = 10_000_000_000
+
+#: Cells the banded fallback may fill; these are Python-level cells, so the
+#: budget is far smaller than the exact path's.
+LEVENSHTEIN_BAND_CELLS = 5_000_000
 
 
 def _levenshtein(a: str, b: str, *, max_cells: int | None = None) -> int:
@@ -1428,8 +1435,8 @@ def _levenshtein(a: str, b: str, *, max_cells: int | None = None) -> int:
 
     Within the budget (``len(a) * len(b) <= max_cells``, default
     :data:`LEVENSHTEIN_EXACT_CELLS`) this is the exact distance. Past it only a
-    band around the diagonal is filled, wide enough to spend about the same
-    budget. A band restricts the alignments considered, so the value returned
+    band around the diagonal is filled, :data:`LEVENSHTEIN_BAND_CELLS` cells
+    wide in total (``max_cells`` when given). A band restricts the alignments considered, so the value returned
     is exact whenever the true distance fits in the band and is otherwise an
     over-estimate -- never an under-estimate.
     """
@@ -1457,16 +1464,43 @@ def _levenshtein(a: str, b: str, *, max_cells: int | None = None) -> int:
     n, m = len(a), len(b)
     budget = LEVENSHTEIN_EXACT_CELLS if max_cells is None else max_cells
     if n * m <= budget:
-        # Two-row dynamic programming (O(min(len)) memory).
-        previous = list(range(m + 1))
-        for i, ca in enumerate(a, 1):
-            current = [i]
-            for j, cb in enumerate(b, 1):
-                cost = 0 if ca == cb else 1
-                current.append(min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + cost))
-            previous = current
-        return previous[-1]
+        return _levenshtein_exact(a, b)
+    if max_cells is None:
+        budget = LEVENSHTEIN_BAND_CELLS
     return _levenshtein_banded(a, b, max(1, budget // (2 * n)))
+
+
+def _levenshtein_exact(a: str, b: str) -> int:
+    """Exact edit distance, bit-parallel (Myers 1999, in Hyyro's formulation).
+
+    ``b`` (the shorter string) becomes one bit per character of an arbitrary-
+    precision integer, and each character of ``a`` updates the whole column in
+    a handful of big-integer operations, so the work is ``len(a) * len(b) / 64``
+    machine words instead of ``len(a) * len(b)`` Python-level cells -- two
+    10,000-character documents take milliseconds, not a minute.
+    """
+    m = len(b)
+    mask = (1 << m) - 1
+    top = 1 << (m - 1)
+    positions: dict[str, int] = {}
+    for index, char in enumerate(b):
+        positions[char] = positions.get(char, 0) | (1 << index)
+    plus, minus, score = mask, 0, m
+    for char in a:
+        eq = positions.get(char, 0)
+        xv = eq | minus
+        xh = (((eq & plus) + plus) ^ plus) | eq
+        ph = minus | (~(xh | plus) & mask)
+        mh = plus & xh
+        if ph & top:
+            score += 1
+        elif mh & top:
+            score -= 1
+        ph = ((ph << 1) | 1) & mask
+        mh = (mh << 1) & mask
+        plus = mh | (~(xv | ph) & mask)
+        minus = ph & xv
+    return score
 
 
 def _levenshtein_banded(a: str, b: str, half_width: int) -> int:

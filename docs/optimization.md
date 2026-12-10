@@ -344,9 +344,18 @@ the figure is how often the run reported `improved=True`:
 | --- | --- | --- | --- |
 | 30 | 10 | training, unadjusted (`correct_multiple_comparisons=False`) | 46 / 300 (15%) |
 | 30 | 50 | training, unadjusted | 104 / 300 (35%) |
-| 30 | 10 | training | 5 / 300 (1.7%) |
-| 30 | 50 | training | 0 / 300 |
+| 30 | 5 | training | 23 / 600 (3.8%) |
+| 30 | 20 | training | 13 / 600 (2.2%) |
+| 30 | 50 | training | 7 / 600 (1.2%) |
+| 60 | 5 | training | 21 / 600 (3.5%) |
+| 60 | 20 | training | 11 / 600 (1.8%) |
+| 60 | 50 | training | 7 / 600 (1.2%) |
 | 200 | 50 | held-out (automatic, 50 rows) | 6 / 300 (2.0%) |
+
+The same grid (20, 30 and 60 rows by 5, 20 and 50 candidates, 600 runs each)
+was repeated with candidates that are near-copies of the baseline (three
+quarters of their answers shared) and with half the candidates genuinely
+worse. The highest rate in any of the 27 cells was 24 / 600 (4.0%).
 
 *One candidate is really better* (0.60 → 0.80, fixes half the failures and
 breaks nothing); the figure is how often it was applied:

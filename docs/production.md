@@ -111,9 +111,13 @@ are keys under `optimizer:` ([CLI reference](cli.md#adapt-agent-optimize)).
 An LLM judge is a model with opinions. Its score is a measurement only after
 you have checked it against people.
 
-- [ ] A sample of rows (fifty is a reasonable start) has been graded by a
-      person and by the judge, and you know how often they agree. Tune the
-      rubric and `pass_threshold` until the disagreements are ones you accept.
+- [ ] A sample of rows (fifty is a reasonable start, with both passes and
+      fails) has been graded by a person and by the judge, and you know how
+      often they agree: `adapt calibrate labels.jsonl --judge claude
+      --min-kappa 0.6` reports accuracy and Cohen's kappa and prints the
+      disagreements ([`adapt calibrate`](cli.md#adapt-agent-calibrate)). Tune
+      the rubric and `pass_threshold` until the disagreements are ones you
+      accept, and re-run it when the judge's model changes.
 - [ ] The judge that *scores* is not the model that *rewrites* prompts. Pass a
       second model as `proposer_judge=`; otherwise the result carries an
       `Independence:` note, because a judge tends to prefer its own writing
@@ -135,10 +139,19 @@ you have checked it against people.
       ([what counts as transient](evals.md#what-counts-as-transient)). Gate
       with `--fail-on-incomplete`.
 
-<!-- TODO(round-2): judge samples (repeat grading), judge result cache, and
-     the calibration helper, once documented in docs/evals.md. -->
-<!-- TODO(round-2): provider request timeouts and rate limits (requests per
-     minute / concurrency caps), once documented. -->
+- [ ] A noisy judge is steadied rather than tolerated. `samples=3`
+      (`--judge-samples 3`, or `judge.samples` in a training config) grades
+      each output three times and uses the mean, at three times the cost.
+- [ ] Repeated grading is not paid for twice. `cache=` on the judge
+      (`judge.cache` in a config) reuses a verdict for the same input, output,
+      rubric and model: `True` keeps it in memory, a path keeps it across runs.
+      Error verdicts are never cached.
+- [ ] The judge stays under the provider's rate limit instead of bouncing off
+      it. `requests_per_minute=` and `tokens_per_minute=` (`--judge-rpm`,
+      `--judge-tpm`) wait before a call; without them a concurrent harness can
+      spend most of its time backing off from 429s. Each judge call also has a
+      `timeout=`, and `retry_deadline` bounds the total a call may spend
+      retrying.
 
 ## 4. Evaluation in CI
 

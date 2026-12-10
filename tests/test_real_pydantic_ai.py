@@ -980,3 +980,33 @@ def test_the_adapter_screens_a_message_history_off_the_event_loop() -> None:
         return threading.get_ident()
 
     assert _run(main()) not in threads and threads
+
+
+def test_a_part_whose_scan_did_not_finish_is_scanned_again() -> None:
+    """A scan that failed or was cancelled is not remembered as a pass."""
+    from types import SimpleNamespace
+
+    class Flaky(Firewall):
+        def __init__(self) -> None:
+            super().__init__()
+            self.add_blocked_pattern(r"SECRET-\d+")
+            self.fail = True
+
+        def check_input(self, text: str) -> bool:
+            if self.fail:
+                self.fail = False
+                raise asyncio.CancelledError()
+            return super().check_input(text)
+
+    capability = pai.governance_capability(firewall=Flaky())
+    request = SimpleNamespace(messages=[ModelRequest(parts=[UserPromptPart("SECRET-1234")])])
+    ctx = SimpleNamespace(deps=None)
+
+    async def scenario() -> None:
+        run = await capability.for_run(ctx)
+        with pytest.raises(asyncio.CancelledError):
+            await run.before_model_request(ctx, request)
+        with pytest.raises(SecurityBlockedError):
+            await run.before_model_request(ctx, request)
+
+    _run(scenario())

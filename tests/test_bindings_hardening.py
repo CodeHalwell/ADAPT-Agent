@@ -1313,3 +1313,44 @@ def test_run_screens_keep_one_memory_per_run_and_forget_finished_runs():
     for _ in range(2):
         _common.review_history(gate, ["hello"], runs.for_run(None))
     assert firewall.inputs.count("hello") == 2
+
+
+# -- cancellation during a scan ------------------------------------------------------
+
+
+class _GatedFirewall(Firewall):
+    """A firewall whose input scan waits until the test lets it finish."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def check_input(self, text: str) -> bool:
+        self.started.set()
+        assert self.release.wait(10)
+        return super().check_input(text)
+
+
+def test_a_run_cancelled_while_its_input_is_being_scanned_never_reaches_the_agent():
+    ran: list[Any] = []
+
+    async def run(messages: Any, **_: Any) -> _RunResult:
+        ran.append(messages)
+        return "done"
+
+    firewall = _GatedFirewall()
+    agent = _governed(run, firewall=firewall)
+
+    async def scenario() -> None:
+        task = asyncio.ensure_future(agent.aexecute(_payload("hello")))
+        assert await asyncio.to_thread(firewall.started.wait, 10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # The scan finishes in its worker thread; its verdict is nobody's to use.
+        firewall.release.set()
+        await asyncio.sleep(0.2)
+
+    asyncio.run(scenario())
+    assert ran == []

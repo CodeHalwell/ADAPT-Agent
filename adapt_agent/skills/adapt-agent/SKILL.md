@@ -385,8 +385,9 @@ the declarative `adapt-agent train config.yaml` flow.
   (so `report.is_complete` is `False`). **Your agent's own exceptions are failures**
   unless they show infrastructure provenance. Gate on `--fail-on-incomplete`.
 - **Default model IDs changed** (`claude-opus-5-5`, `gpt-5.6-luna`,
-  `gemini-3.5-flash`) and SDK clients run with `max_retries=0`; Azure needs an
-  explicit `api_version`. Pass `model=` to pin.
+  `gemini-3.8-flash`) and SDK clients run with `max_retries=0`; Azure needs an
+  explicit `api_version`. Azure, Groq, Together, OpenRouter, Ollama and Hugging
+  Face have **no** default model: pass `model=`. Pin it for the others too.
 - **A structured (non-text) output survives extraction unchanged**, so score it
   with `json_subset` or `field_metrics`, not `exact_match`.
 - **Unlabeled rows are fine** for judge-graded evals; `expected` is optional.

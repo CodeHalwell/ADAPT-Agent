@@ -436,7 +436,9 @@ and `compare_rows` are also importable from `adapt_agent.optimization`.
 
 `get_provider(name, **kwargs) -> ModelProvider` (from `adapt_agent`, or
 `adapt_agent.optimization.providers`). `DEFAULT_MODELS` maps each provider name
-to the model used when none is given (`"anthropic": "claude-opus-5-5"`, ...). A
+to the model used when none is given (`"anthropic": "claude-opus-5-5"`, ...).
+Providers that are not in it (Azure OpenAI, Groq, Together, OpenRouter, Ollama,
+Hugging Face) have no default and raise without `model=`. A
 `ModelProvider(model, *, temperature=0.0, max_tokens=None, system=None)` offers:
 
 - `complete(prompt, **overrides) -> str`, and `acomplete(...)`, its async twin.

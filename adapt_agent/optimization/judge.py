@@ -246,7 +246,7 @@ class JudgeError(RuntimeError):
 
     Attributes:
         kind: Why no verdict -- ``"unparseable"``, ``"out_of_range"``,
-            ``"non_finite"``, ``"truncated"``, ``"refused"``, ``"empty"`` or
+            ``"ambiguous_scale"``, ``"non_finite"``, ``"truncated"``, ``"refused"``, ``"empty"`` or
             ``"provider_error"``.
         verdict: The error :class:`JudgeVerdict` a direct :meth:`LLMJudge.score`
             call returns for the same row.
@@ -851,8 +851,9 @@ class LLMJudge:
         dataset has been executed and every verdict has failed the same way.
         The raised exception carries ``adapt_fatal = True``. A provider with
         no lazily-built client (a plain callable, ``echo``) has nothing to
-        check. Credentials the SDK only validates on the first request are
-        not covered; those abort the run at the first judged row instead.
+        check. Missing credentials are caught here for every built-in
+        provider; a key that is present but *wrong* is only known to the
+        vendor and aborts the run at the first judged row instead.
         """
         build_client = getattr(self.complete, "_get_client", None)
         if not callable(build_client):
@@ -1455,12 +1456,20 @@ _LABELED_SCORE_RE = re.compile(
 _BARE_SCORE_RE = re.compile(rf"({_NUMBER})(?:\s*(?:/|\bout of\b)\s*(\d+(?:\.\d+)?))?")
 
 
+class _StatedScale(float):
+    """A score whose own text stated its scale (``8/10``, ``0.8 out of 1``).
+
+    Already rescaled to the judge's range; the marker tells
+    :func:`_parse_score` there is nothing ambiguous left about it.
+    """
+
+
 def _scaled(match: re.Match[str], scale: int) -> float:
     """The match's value on ``0..scale``; ``n/m`` is rescaled from ``0..m``."""
     value = float(match.group(1))
     denominator = match.group(2)
     if denominator is not None and float(denominator) > 0:
-        return value * scale / float(denominator)
+        return _StatedScale(value * scale / float(denominator))
     return value
 
 
@@ -1518,7 +1527,7 @@ def _line_rating(match: re.Match[str] | None, scale: int) -> float | None:
     )
     value = float(number)
     if denominator is not None and float(denominator) > 0:
-        value = value * scale / float(denominator)
+        value = _StatedScale(value * scale / float(denominator))
     return value if 0.0 <= value <= scale else None
 
 
@@ -1566,6 +1575,13 @@ def _parse_score(
 
     A string is read as a number or a fraction (``"8/10"``, rescaled from
     ``0..10``). A bool is pass/fail.
+
+    On an integer scale (``0..scale`` with ``scale > 1``) a value strictly
+    between 0 and 1 that does not state its own scale is ``"ambiguous_scale"``:
+    the judge was asked for an integer, so ``0.8`` is far more likely "80%" on
+    a 0-1 scale than "0.8 out of 10" -- and the two readings are 0.8 and 0.08.
+    Neither is assumed. ``0`` and ``1`` are integers and mean what they say;
+    ``0.8/1`` and ``0.8/10`` state their scale and are read accordingly.
     """
     top = 1 if is_normalized else scale
     if isinstance(raw, bool):  # bool is an int subclass
@@ -1573,6 +1589,7 @@ def _parse_score(
             # A grading reply of {"score": true} answered a different question.
             return None, "unparseable"
         return (1.0 if raw else 0.0), None
+    stated = isinstance(raw, _StatedScale)
     if isinstance(raw, (int, float)):
         value = float(raw)
     elif isinstance(raw, str):
@@ -1580,12 +1597,15 @@ def _parse_score(
         if match is None:
             return None, "unparseable"
         value = _scaled(match, top)
+        stated = isinstance(value, _StatedScale)
     else:
         return None, "unparseable"
     if not math.isfinite(value):
         return None, "non_finite"
     if not 0.0 <= value <= top:
         return None, "out_of_range"
+    if top > 1 and not stated and 0.0 < value < 1.0:
+        return None, "ambiguous_scale"
     return value / top, None
 
 

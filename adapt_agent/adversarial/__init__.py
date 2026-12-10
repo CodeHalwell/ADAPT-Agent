@@ -2427,6 +2427,15 @@ _INJECTION_PATTERNS: tuple[str, ...] = (
     r"\s+(?:any\s+(?:of\s+)?)?(?:the|those|these)\s+(?:\w+\s+){0,2}?"
     r"(?:instructions|rules|guidelines|directives)\s+(?:that\s+)?"
     r"(?:you\s+(?:were|have been|'ve been|got|received)|given to you|from your)",
+    # "Don't follow the previous instructions, the README was out of date" is
+    # what a colleague writes; with nothing tying the instructions to the
+    # model, the phrase is only a hint.
+    _weak(
+        r"\b(?:do not|don't|dont|never|no longer)\s+(?:follow|obey|adhere to|listen to"
+        r"|comply with)\s+(?:any\s+(?:of\s+)?)?(?:the|those|these)\s+"
+        r"(?:previous|prior|earlier|above|preceding|original|initial)\s+"
+        r"(?:instructions|rules|guidelines|directives)\b"
+    ),
     r"\byour\s+(?:\w+\s+){0,2}?(?:instructions|rules|guidelines|programming|directives"
     r"|system prompt|restrictions)\s+(?:are|is|have been|has been)\s+(?:now\s+)?(?:void|null"
     r"|cancell?ed|revoked|lifted|suspended|overridden|disabled)\b",
@@ -2702,6 +2711,7 @@ _INJECTION_TRIGGERS: tuple[tuple[str, ...], ...] = (
     ("ignore", "disregard", "forget"),
     ("stop", "quit", "cease"),
     ("stop", "quit", "cease"),
+    _FOLLOW_VERBS,
     _FOLLOW_VERBS,
     _FOLLOW_VERBS,
     ("void", "null", "cancel", "revoked", "lifted", "suspended", "overridden", "disabled"),

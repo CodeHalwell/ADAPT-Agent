@@ -518,3 +518,46 @@ def test_re_registering_a_patch_id_forgets_that_it_was_applied():
     assert manager.is_applied("p") is False
     assert manager.apply_patch("p", object())
     assert ran == ["old", "new"]
+
+
+# --- a bool is not a number in an equality either ---------------------------
+
+
+@pytest.mark.parametrize(
+    ("condition", "state"),
+    [
+        ("state['attempts'] == 1", {"attempts": True}),
+        ("state['attempts'] != 1", {"attempts": True}),
+        ("state['flag'] == True", {"flag": 1}),
+        ("state['flag'] == False", {"flag": 0.0}),
+        ("state['level'] in [1, 2]", {"level": True}),
+        ("state['level'] not in (0, 5)", {"level": False}),
+        ("1 in state['seen']", {"seen": [True]}),
+        ("0 == state['a'] == 0", {"a": False}),
+    ],
+)
+def test_equality_between_a_bool_and_a_number_is_an_evaluation_error(condition, state):
+    enforcer = PolicyEnforcer()
+    enforcer.add_rule("r", "bool meets number", condition, action="warn")
+    assert enforcer.evaluate_rules(state=state)["r"] == "error"
+
+
+@pytest.mark.parametrize(
+    ("condition", "state", "expected"),
+    [
+        ("state['flag'] == True", {"flag": True}, "violation"),
+        ("state['flag'] == True", {"flag": False}, "pass"),
+        ("state['flag'] != False", {"flag": False}, "pass"),
+        ("state['flag'] in [True]", {"flag": True}, "violation"),
+        ("state['n'] == 1", {"n": 1.0}, "violation"),
+        ("state['n'] in [1, 2]", {"n": 2}, "violation"),
+        ("state['name'] == True", {"name": "yes"}, "pass"),
+        ("state['tier'] == None", {"tier": None}, "violation"),
+        ("'a' in state['text']", {"text": "abc"}, "violation"),
+        ("state['k'] in ['x', 1, True]", {"k": "x"}, "violation"),
+    ],
+)
+def test_like_for_like_equality_is_unchanged(condition, state, expected):
+    enforcer = PolicyEnforcer()
+    enforcer.add_rule("r", "like for like", condition, action="warn")
+    assert enforcer.evaluate_rules(state=state)["r"] == expected

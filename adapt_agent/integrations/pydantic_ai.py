@@ -434,11 +434,12 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
             # through either binding instead of failing to evaluate (and, under
             # a fail-closed enforcer, blocking every request).
             texts: list[dict[str, Any]] = []
+            pending: list[Any] = []
             for message in request_context.messages:
                 for part in getattr(message, "parts", ()):
                     if not isinstance(part, untrusted_parts) or id(part) in self._screened:
                         continue
-                    self._screened[id(part)] = part
+                    pending.append(part)
                     content = _part_content(part)
                     # A RetryPromptPart's non-string content is Pydantic's own
                     # validation report on the model's arguments, not new input.
@@ -451,6 +452,10 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
             # loop: a scan of a long tool return is CPU work.
             state = self._state(ctx, texts)
             await asyncio.to_thread(self.gate.review_input, texts, state=state)
+            # Remembered only once the review has passed: a scan that was
+            # cancelled or failed must be repeated, not taken as a pass.
+            for part in pending:
+                self._screened[id(part)] = part
             return request_context
 
         async def after_model_request(

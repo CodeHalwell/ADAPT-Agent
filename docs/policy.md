@@ -234,7 +234,14 @@ In Python `True > 500` is a well-formed `False`, so a state carrying
 `amount=True` used to walk past `state['amount'] > 500`. Since 0.7.0 a bool on
 either side of an ordering comparison (`<`, `<=`, `>`, `>=`) or in arithmetic
 is an evaluation error — a violation under the default fail-closed setting.
-Equality and membership on bools (`state['flag'] == True`) are unchanged.
+
+The same holds where a bool meets a number in an equality or a membership
+test: `True == 1` is true in Python, so `state['attempts'] == 1` used to match
+a state carrying `attempts=True`, and `state['level'] in [1, 2]` found
+`level=True`. Both are now evaluation errors, as is `state['flag'] == True`
+when `flag` is `1`. Like against like is unchanged: `state['flag'] == True`
+on a bool, `state['n'] == 1` on `1.0`, and a bool compared with a string or
+`None` is simply unequal.
 
 ### `and` / `or`
 

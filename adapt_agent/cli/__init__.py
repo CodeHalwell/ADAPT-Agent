@@ -57,6 +57,12 @@ Commands
     flags. ``--check`` parses and validates the config without importing the
     target or running anything.
 
+``adapt-agent calibrate <labels_file> --judge PROVIDER [--min-kappa K] ...``
+    Grade human-labelled outputs with an LLM judge and report how often the two
+    agree (accuracy, Cohen's kappa, confusion counts). ``--min-kappa`` and
+    ``--min-accuracy`` exit 3 when the judge falls short; exit 4 when no row
+    could be graded.
+
 Configuration file schema (JSON)
 --------------------------------
 .. code-block:: json
@@ -434,6 +440,52 @@ def build_parser() -> argparse.ArgumentParser:
         "--json", action="store_true", help="Emit machine-readable JSON output"
     )
 
+    calibrate_parser = subparsers.add_parser(
+        "calibrate", help="Check an LLM judge against human-labelled outputs"
+    )
+    calibrate_parser.add_argument(
+        "labels_file",
+        help="Labelled rows (.jsonl, .json or .csv): input, output, optional expected and "
+        "criteria, and label (pass/fail) and/or human_score in [0, 1].",
+    )
+    calibrate_parser.add_argument(
+        "--judge", required=True, help="LLM-judge provider (e.g. claude, openai, gemini)."
+    )
+    calibrate_parser.add_argument("--judge-model", help="Model id for the judge provider.")
+    _add_judge_tuning_arguments(calibrate_parser)
+    calibrate_parser.add_argument(
+        "--threshold",
+        type=float,
+        help="Pass mark applied to the judge's score and to a human_score "
+        "(default: the judge's own pass threshold).",
+    )
+    calibrate_parser.add_argument(
+        "--criteria", help="Task criteria for rows that do not carry their own."
+    )
+    calibrate_parser.add_argument(
+        "--min-kappa",
+        type=float,
+        metavar="K",
+        help="Exit 3 when Cohen's kappa is below K, or cannot be computed.",
+    )
+    calibrate_parser.add_argument(
+        "--min-accuracy",
+        type=float,
+        metavar="A",
+        help="Exit 3 when the judge agrees with the labels on less than this share of rows.",
+    )
+    calibrate_parser.add_argument(
+        "--show",
+        type=int,
+        default=5,
+        metavar="N",
+        help="Disagreements to print (default 5; --output and --json carry all of them).",
+    )
+    calibrate_parser.add_argument("--output", metavar="PATH", help="Write the report as JSON.")
+    calibrate_parser.add_argument(
+        "--json", action="store_true", help="Emit machine-readable JSON output"
+    )
+
     # `evaluate` and `optimize` share the same target/dataset/metric/judge options.
     for name, help_text in (
         ("evaluate", "Evaluate an agent against a golden dataset"),
@@ -469,6 +521,7 @@ def build_parser() -> argparse.ArgumentParser:
         )
         sub.add_argument("--judge", help="LLM-judge provider (e.g. claude, openai, gemini).")
         sub.add_argument("--judge-model", help="Model id for the judge provider.")
+        _add_judge_tuning_arguments(sub)
         sub.add_argument("--primary", help="Name of the primary (headline) metric.")
         sub.add_argument(
             "--extract-output",
@@ -587,6 +640,8 @@ def main(args: list[str] | None = None) -> int:
         return _cmd_optimize(parsed_args)
     if parsed_args.command == "train":
         return _cmd_train(parsed_args)
+    if parsed_args.command == "calibrate":
+        return _cmd_calibrate(parsed_args)
 
     return 0
 
@@ -1206,13 +1261,68 @@ def _output_extractor(args: Any) -> Any:
     return extract_output_text
 
 
-def _build_judge(provider: str | None, model: str | None) -> Any:
+def _add_judge_tuning_arguments(sub: Any) -> None:
+    """The judge options shared by ``evaluate``, ``optimize`` and ``calibrate``."""
+    sub.add_argument(
+        "--judge-samples",
+        type=int,
+        metavar="N",
+        help="Grade each output N times and use the mean (default 1). N judge calls per row.",
+    )
+    sub.add_argument(
+        "--judge-rpm",
+        type=float,
+        metavar="N",
+        help="Keep the judge under N requests a minute by waiting before each call.",
+    )
+    sub.add_argument(
+        "--judge-tpm",
+        type=float,
+        metavar="N",
+        help="Keep the judge under N tokens (input + output) a minute.",
+    )
+
+
+def _judge_options(args: Any) -> dict[str, Any]:
+    """The judge tuning flags as ``get_judge`` keyword arguments.
+
+    Raises:
+        ValueError: A flag is out of range, or is given without ``--judge``:
+            a rate limit that silently applied to nothing would be worse than
+            an error.
+    """
+    samples = getattr(args, "judge_samples", None)
+    rpm = getattr(args, "judge_rpm", None)
+    tpm = getattr(args, "judge_tpm", None)
+    options: dict[str, Any] = {}
+    if samples is not None:
+        if samples < 1:
+            raise ValueError("--judge-samples must be at least 1")
+        options["samples"] = samples
+    for flag, key, value in (
+        ("--judge-rpm", "requests_per_minute", rpm),
+        ("--judge-tpm", "tokens_per_minute", tpm),
+    ):
+        if value is None:
+            continue
+        if not value > 0:
+            raise ValueError(f"{flag} must be greater than 0")
+        options[key] = value
+    if options and not getattr(args, "judge", None):
+        raise ValueError(
+            "--judge-samples, --judge-rpm and --judge-tpm configure the judge: "
+            "add --judge PROVIDER"
+        )
+    return options
+
+
+def _build_judge(provider: str | None, model: str | None, **options: Any) -> Any:
     """Construct an LLM judge for a provider name, or ``None`` when unset."""
     if not provider:
         return None
     from adapt_agent.optimization.judges import get_judge
 
-    return get_judge(provider, model=model)
+    return get_judge(provider, model=model, **options)
 
 
 def _build_metrics(names: list[str], judge: Any, primary: str | None) -> tuple[list[Any], str]:
@@ -1319,6 +1429,103 @@ def _build_optimizer(
     return classes[name](
         harness, max_evals=max_evals, seed=seed, judge=judge, verbose=verbose, **acceptance
     )
+
+
+def _cmd_calibrate(args: Any) -> int:
+    """Grade human-labelled rows with a judge and report the agreement."""
+    try:
+        for flag, value in (("--min-kappa", args.min_kappa), ("--threshold", args.threshold)):
+            low = -1.0 if flag == "--min-kappa" else 0.0
+            if value is not None and not low <= value <= 1.0:
+                raise ValueError(f"{flag} must be between {low:g} and 1, got {value!r}")
+        if args.min_accuracy is not None and not 0.0 <= args.min_accuracy <= 1.0:
+            raise ValueError(f"--min-accuracy must be between 0 and 1, got {args.min_accuracy!r}")
+        if args.show < 0:
+            raise ValueError("--show must be 0 or more")
+        options = _judge_options(args)
+        if args.output:
+            _check_writable_path(args.output, "--output", (".json",))
+        from adapt_agent.optimization.calibration import calibrate_judge, load_labelled_rows
+
+        # Read the labels before building the judge: a bad file should not
+        # need a provider SDK or a key to be reported.
+        rows = load_labelled_rows(args.labels_file)
+        if not rows:
+            raise ValueError(f"{args.labels_file!r} has no rows; nothing to calibrate")
+        judge = _build_judge(args.judge, args.judge_model, **options)
+        report = calibrate_judge(judge, rows, threshold=args.threshold, criteria=args.criteria)
+    except Exception as exc:
+        return _fail(exc, args.json)
+
+    failures: list[tuple[int, str]] = []
+    if report.n == 0:
+        failures.append(
+            (
+                EXIT_ERRORS,
+                f"the judge could not grade any of the {report.n_errors} row(s): "
+                "nothing was measured",
+            )
+        )
+    else:
+        if args.min_kappa is not None:
+            if report.cohen_kappa is None:
+                failures.append(
+                    (
+                        EXIT_THRESHOLD,
+                        "Cohen's kappa cannot be computed: the judge and the labels each gave "
+                        "one answer to every row. Label both passes and fails (--min-kappa)",
+                    )
+                )
+            elif report.cohen_kappa < args.min_kappa:
+                failures.append(
+                    (
+                        EXIT_THRESHOLD,
+                        f"Cohen's kappa = {report.cohen_kappa:.3f} < {args.min_kappa:.3f} "
+                        "(--min-kappa)",
+                    )
+                )
+        if args.min_accuracy is not None and (report.accuracy or 0.0) < args.min_accuracy:
+            failures.append(
+                (
+                    EXIT_THRESHOLD,
+                    f"accuracy = {report.accuracy or 0.0:.3f} < {args.min_accuracy:.3f} "
+                    "(--min-accuracy)",
+                )
+            )
+    exit_code = failures[0][0] if failures else EXIT_OK
+    payload = report.to_dict()
+    payload["gates"] = {
+        "passed": not failures,
+        "exit_code": exit_code,
+        "failures": [message for _, message in failures],
+    }
+    if args.output:
+        try:
+            with open(args.output, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=2, default=str)
+        except OSError as exc:
+            return _fail(exc, args.json)
+    if args.json:
+        print(json.dumps(payload, indent=2, default=str))
+        return exit_code
+
+    print(report)
+    shown = report.disagreements[: args.show]
+    if shown:
+        print(f"  disagreements ({len(shown)} of {len(report.disagreements)}):")
+        for row in shown:
+            text = " ".join(str(row.get("output", "")).split())
+            if len(text) > 80:
+                text = text[:77] + "..."
+            print(
+                f"    row {row['index']}: human {row['human']}, judge {row['judge']} "
+                f"({row['judge_score']:.2f}): {text}"
+            )
+    if args.output:
+        print(f"  report written to: {args.output}")
+    for code, message in failures:
+        print(f"  GATE FAILED (exit {code}): {message}")
+    return exit_code
 
 
 def _fail(exc: Exception, as_json: bool) -> int:
@@ -1432,13 +1639,18 @@ def _evaluate_gates(
     if (
         comparison is not None
         and getattr(args, "fail_on_missing", False)
-        and comparison.missing_rows
+        and (comparison.missing_rows or getattr(comparison, "missing_metrics", None))
     ):
+        absent = []
+        if comparison.missing_rows:
+            absent.append(f"{len(comparison.missing_rows)} baseline row(s)")
+        missing_metrics = list(getattr(comparison, "missing_metrics", None) or [])
+        if missing_metrics:
+            absent.append(f"baseline metric(s) {missing_metrics}")
         failed.append(
             (
                 EXIT_REGRESSION,
-                f"{len(comparison.missing_rows)} baseline row(s) are missing from this run "
-                "(--fail-on-missing)",
+                f"{' and '.join(absent)} are missing from this run (--fail-on-missing)",
             )
         )
     order = [EXIT_ERRORS, EXIT_INCOMPLETE, EXIT_THRESHOLD, EXIT_REGRESSION]
@@ -1474,7 +1686,7 @@ def _cmd_evaluate(args: Any) -> int:
         dataset = _load_dataset(args.data)
         if not dataset:
             raise ValueError(f"dataset {args.data!r} has no rows; nothing to evaluate")
-        judge = _build_judge(args.judge, args.judge_model)
+        judge = _build_judge(args.judge, args.judge_model, **_judge_options(args))
         metrics, primary = _build_metrics(args.metric, judge, args.primary)
         thresholds = _parse_fail_under(args.fail_under, [m.name for m in metrics])
         baseline = reporting.load_results(args.baseline) if args.baseline else None
@@ -1560,6 +1772,9 @@ def _cmd_evaluate(args: Any) -> int:
             f"{len(comparison.improved_rows)}, new: {len(comparison.new_rows)}, missing: "
             f"{len(comparison.missing_rows)}"
         )
+        missing_metrics = list(getattr(comparison, "missing_metrics", None) or [])
+        if missing_metrics:
+            print(f"    metrics the baseline scored and this run did not: {missing_metrics}")
         for warning in comparison.warnings:
             print(f"    note: {warning}")
     if args.output:
@@ -1994,7 +2209,7 @@ def _cmd_optimize(args: Any) -> int:
         target = _build_target(args)
         dataset = _load_dataset(args.data)
         val_dataset = _load_dataset(args.val_data) if args.val_data else None
-        judge = _build_judge(args.judge, args.judge_model)
+        judge = _build_judge(args.judge, args.judge_model, **_judge_options(args))
         metrics, primary = _build_metrics(args.metric, judge, args.primary)
         harness = EvaluationHarness(
             metrics,

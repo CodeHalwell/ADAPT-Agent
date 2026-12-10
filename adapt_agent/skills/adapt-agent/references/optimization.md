@@ -381,7 +381,8 @@ interrupted.
 - **Default model IDs live in `adapt_agent.optimization.providers`**
   (`ANTHROPIC_DEFAULT_MODEL = "claude-opus-5-5"`, `OPENAI_DEFAULT_MODEL`,
   `GEMINI_DEFAULT_MODEL`, `DEFAULT_MODELS`). Pass `model=` to pin one; the default
-  can move with a library upgrade.
+  can move with a library upgrade. Providers absent from `DEFAULT_MODELS` (Azure,
+  Groq, Together, OpenRouter, Ollama, Hugging Face) require `model=`.
 - **Provider and judge errors are not scores.** A truncated, refused or empty judge
   response, an out-of-range or NaN score, and a configuration error surface as
   errors rather than a plausible number; SDK clients are built with

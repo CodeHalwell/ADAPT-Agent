@@ -541,3 +541,149 @@ def test_identical_runs_with_repeated_ids_do_not_regress():
     doubled = _doc([_row("a", m=1.0), _row("a", m=0.0), _row("b", m=1.0)])
     comparison = compare_runs(doubled, doubled)
     assert not comparison.has_regression and not comparison.regressed_rows
+
+
+# -- final pass: Levenshtein, readiness, Cohere usage, ambiguous scale --------
+
+
+def _reference_distance(a: str, b: str) -> int:
+    previous = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        current = [i]
+        for j, cb in enumerate(b, 1):
+            current.append(min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (ca != cb)))
+        previous = current
+    return previous[-1]
+
+
+def test_the_bit_parallel_distance_agrees_with_the_textbook_table() -> None:
+    import random
+
+    from adapt_agent.optimization import metrics
+
+    rnd = random.Random(7)
+    for _ in range(3000):
+        alphabet = rnd.choice(["ab", "abc", "abcdefgh é"])
+        a = "".join(rnd.choice(alphabet) for _ in range(rnd.randint(0, 90)))
+        b = "".join(rnd.choice(alphabet) for _ in range(rnd.randint(0, 90)))
+        assert metrics._levenshtein(a, b) == _reference_distance(a, b), (a, b)
+
+
+def test_a_long_document_with_a_paragraph_inserted_up_front_is_scored_exactly() -> None:
+    """The band used to start at 2,200 x 2,200 characters and lost this alignment:
+    6,000 shared characters behind a 3,000-character insert scored 0.27, not 0.67."""
+    import random
+
+    from adapt_agent.optimization.metrics import levenshtein_ratio
+
+    rnd = random.Random(1)
+    letters = "abcdefghijklmnopqrstuvwxyz "
+    base = "".join(rnd.choice(letters) for _ in range(6000))
+    inserted = "".join(rnd.choice(letters) for _ in range(3000))
+    ratio = levenshtein_ratio()(inserted + base + "x", "y" + base)
+    # The obvious alignment costs 3,001 edits; chance matches can only save a few.
+    assert 1 - 3001 / 9001 <= ratio < 0.67
+
+
+def test_the_banded_fallback_never_overstates_similarity() -> None:
+    from adapt_agent.optimization import metrics
+
+    a, b = "kitten sitting on the mat" * 4, "sitting kitten on a mat" * 4
+    exact = _reference_distance(a, b)
+    for cells in (0, 1, 10, 200):
+        assert metrics._levenshtein(a, b, max_cells=cells) >= exact
+
+
+def test_cohere_style_float_token_counts_are_counted() -> None:
+    from adapt_agent.optimization.providers import _int
+
+    assert _int(9.0) == 9
+    assert _int(12.7) == 12
+    assert _int(float("nan")) == 0
+    assert _int(True) == 0
+
+
+def test_an_anthropic_client_with_no_credentials_is_refused() -> None:
+    from types import SimpleNamespace
+
+    from adapt_agent.optimization.providers import _require_anthropic_credentials
+
+    bare = SimpleNamespace(
+        api_key=None, auth_token=None, credentials=None, base_url="https://api.anthropic.com"
+    )
+    with pytest.raises(ValueError, match="ANTHROPIC_API_KEY"):
+        _require_anthropic_credentials(bare)
+    # Any one credential source is enough, a gateway may need none, and a
+    # client that does not look like the SDK's is left alone.
+    _require_anthropic_credentials(SimpleNamespace(api_key="k", auth_token=None))
+    _require_anthropic_credentials(SimpleNamespace(api_key=None, auth_token="t"))
+    _require_anthropic_credentials(
+        SimpleNamespace(api_key=None, auth_token=None, base_url="http://localhost:8080")
+    )
+    _require_anthropic_credentials(SimpleNamespace())
+
+
+def test_bedrock_with_no_resolvable_credentials_fails_check_ready(monkeypatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from adapt_agent.optimization.judge import LLMJudge
+    from adapt_agent.optimization.providers import BedrockProvider
+
+    built: list[str] = []
+    credentials: list[object] = [None]
+    fake = SimpleNamespace(
+        Session=lambda: SimpleNamespace(get_credentials=lambda: credentials[0]),
+        client=lambda service, **kw: built.append(service) or object(),
+    )
+    monkeypatch.setitem(sys.modules, "boto3", fake)
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    with pytest.raises(ValueError, match="no AWS credentials") as caught:
+        LLMJudge(BedrockProvider(sdk_max_retries=None)).check_ready()
+    assert caught.value.adapt_fatal is True
+    assert built == []
+
+    credentials[0] = object()
+    LLMJudge(BedrockProvider(sdk_max_retries=None)).check_ready()
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "token")
+    credentials[0] = None
+    LLMJudge(BedrockProvider(sdk_max_retries=None)).check_ready()
+    assert built == ["bedrock-runtime", "bedrock-runtime"]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    ['{"score": 0.8}', "Score: 0.8", "0.8", '{"score": "0.8"}'],
+)
+def test_a_sub_one_score_on_an_integer_scale_is_ambiguous_not_a_low_grade(reply) -> None:
+    """`0.8` when asked for an integer 0-10 is "80%" far more often than 0.08."""
+    from adapt_agent.optimization.judge import LLMJudge
+
+    verdict = LLMJudge(lambda prompt, **kw: reply, on_error=0.0).score("q", "a")
+    assert verdict.metadata["error_kind"] == "ambiguous_scale"
+    assert verdict.score == 0.0 and verdict.passed is False
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ('{"score": 0}', 0.0),
+        ('{"score": 1}', 0.1),
+        ('{"score": 7.5}', 0.75),
+        ("Score: 0.8/1", 0.8),
+        ("0.8 out of 10", 0.08),
+        ('{"score": "0.8/1"}', 0.8),
+    ],
+)
+def test_integers_and_scores_that_state_their_scale_are_read_as_written(reply, expected) -> None:
+    from adapt_agent.optimization.judge import LLMJudge
+
+    verdict = LLMJudge(lambda prompt, **kw: reply).score("q", "a")
+    assert verdict.score == pytest.approx(expected)
+
+
+def test_a_normalised_judge_still_takes_fractions() -> None:
+    from adapt_agent.optimization.judge import LLMJudge
+
+    judge = LLMJudge(lambda prompt, **kw: '{"score": 0.8}', score_is_normalized=True)
+    assert judge.score("q", "a").score == pytest.approx(0.8)

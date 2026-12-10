@@ -516,6 +516,26 @@ def _int(value: Any) -> int:
     return 0
 
 
+def _require_anthropic_credentials(client: Any) -> None:
+    """Refuse an Anthropic client the SDK built with nothing to authenticate with.
+
+    The SDK constructs a client without a key and fails on the first request.
+    Only a client that visibly has *none* of its credential sources is
+    refused, and only for Anthropic's own endpoint: a gateway behind a custom
+    ``base_url`` may not need a key at all.
+    """
+    missing = object()
+    sources = [getattr(client, name, missing) for name in ("api_key", "auth_token", "credentials")]
+    if sources[0] is missing or any(s is not None and s is not missing for s in sources):
+        return
+    if "anthropic.com" not in str(getattr(client, "base_url", "anthropic.com")):
+        return
+    raise ValueError(
+        "The 'anthropic' provider needs credentials: set ANTHROPIC_API_KEY "
+        "(or ANTHROPIC_AUTH_TOKEN), or pass api_key=."
+    )
+
+
 class ModelProvider(ABC):
     """Base class for provider-agnostic text completion.
 
@@ -1036,7 +1056,9 @@ class AnthropicProvider(ModelProvider):
                 kwargs["max_retries"] = self._sdk_max_retries
             if self.timeout is not None:
                 kwargs["timeout"] = self.timeout
-            self._client = anthropic.Anthropic(**kwargs)
+            client = anthropic.Anthropic(**kwargs)
+            _require_anthropic_credentials(client)
+            self._client = client
         return self._client
 
     def _get_async_client(self) -> Any:
@@ -1054,7 +1076,9 @@ class AnthropicProvider(ModelProvider):
                 kwargs["max_retries"] = self._sdk_max_retries
             if self.timeout is not None:
                 kwargs["timeout"] = self.timeout
-            self._async_client = anthropic.AsyncAnthropic(**kwargs)
+            async_client = anthropic.AsyncAnthropic(**kwargs)
+            _require_anthropic_credentials(async_client)
+            self._async_client = async_client
         return self._async_client
 
     async def acomplete(self, prompt: str, **overrides: Any) -> str:
@@ -1975,6 +1999,16 @@ class BedrockProvider(ModelProvider):
                 # botocore ships with boto3.
                 config_cls = importlib.import_module("botocore.config").Config
                 client_kwargs["config"] = config_cls(**options)
+            if not os.environ.get("AWS_BEARER_TOKEN_BEDROCK"):
+                # boto3 builds a client without credentials and fails on the
+                # first request; resolve them now (environment, profile, SSO,
+                # container or instance role) so a run stops before it starts.
+                if boto3.Session().get_credentials() is None:
+                    raise ValueError(
+                        "The 'bedrock' provider found no AWS credentials: set "
+                        "AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY, AWS_PROFILE or "
+                        "AWS_BEARER_TOKEN_BEDROCK, or run where a role is attached."
+                    )
             self._client = boto3.client("bedrock-runtime", **client_kwargs)
         return self._client
 

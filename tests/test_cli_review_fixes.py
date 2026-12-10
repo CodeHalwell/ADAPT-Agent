@@ -850,3 +850,249 @@ def test_check_accepts_a_judge_metric_without_building_the_judge(env, capsys):
     text = config.read_text(encoding="utf-8")
     config.write_text(text + "judge:\n  provider: anthropic\n", encoding="utf-8")
     assert main(["train", str(config), "--check"]) == cli.EXIT_OK, capsys.readouterr().out
+
+
+# --- a metric the baseline scored and this run did not ------------------------
+
+
+def test_fail_on_missing_catches_a_metric_that_was_dropped(tmp_path, monkeypatch, capsys) -> None:
+    """Removing the metric an agent fails is as quiet a way to go green as removing rows."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    data = tmp_path / "d.jsonl"
+    data.write_text(json.dumps({"id": "r0", "input": "q", "expected": "ok"}), encoding="utf-8")
+    (tmp_path / "two_metric_app.py").write_text(
+        "def agent(q):\n    return 'ok'\n", encoding="utf-8"
+    )
+    sys.modules.pop("two_metric_app", None)
+    baseline = tmp_path / "baseline.json"
+    common = ["evaluate", "two_metric_app:agent", "--data", str(data), "--metric", "exact_match"]
+    assert main([*common, "--metric", "contains", "--output", str(baseline)]) == cli.EXIT_OK
+    capsys.readouterr()
+
+    assert main([*common, "--baseline", str(baseline), "--fail-on-regression"]) == cli.EXIT_OK
+    assert "metrics the baseline scored and this run did not: ['contains']" in (
+        capsys.readouterr().out
+    )
+    assert main([*common, "--baseline", str(baseline), "--fail-on-missing"]) == (
+        cli.EXIT_REGRESSION
+    )
+    assert "baseline metric(s) ['contains'] are missing" in capsys.readouterr().out
+
+    assert main([*common, "--baseline", str(baseline), "--json"]) == cli.EXIT_OK
+    assert json.loads(capsys.readouterr().out)["baseline"]["missing_metrics"] == ["contains"]
+
+
+# --- judge options and `adapt calibrate` --------------------------------------
+
+
+class _Verdict:
+    def __init__(self, score: float, error: str | None = None) -> None:
+        self.score = score
+        self.reasoning = "because"
+        self.metadata = {"error": error} if error else {}
+
+
+class _FakeJudge:
+    """Passes any output containing "good"; fails to grade one containing "boom"."""
+
+    pass_threshold = 0.6
+    built: list[dict] = []
+
+    def __init__(self, model=None, **options) -> None:
+        type(self).built.append({"model": model, **options})
+
+    def score(self, input, output, expected=None, criteria=None):
+        if "boom" in str(output):
+            return _Verdict(0.0, error="provider failure")
+        return _Verdict(0.9 if "good" in str(output) else 0.1)
+
+    def as_metric(self, name="judge", **_):
+        from adapt_agent.optimization import Metric
+
+        return Metric(name, lambda output, expected: self.score(None, output).score)
+
+
+@pytest.fixture
+def fake_judge(monkeypatch):
+    from adapt_agent.optimization import judges
+
+    _FakeJudge.built = []
+    monkeypatch.setattr(
+        judges, "get_judge", lambda provider, model=None, **kw: _FakeJudge(model, **kw)
+    )
+    return _FakeJudge
+
+
+def _labels(tmp_path, rows) -> str:
+    path = tmp_path / "labels.jsonl"
+    path.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    return str(path)
+
+
+_AGREEING = [
+    {"input": "a", "output": "good one", "label": "pass"},
+    {"input": "b", "output": "good two", "label": "pass"},
+    {"input": "c", "output": "poor", "label": "fail"},
+    {"input": "d", "output": "poor too", "label": "fail"},
+]
+
+
+def test_calibrate_reports_agreement_and_passes_its_gates(tmp_path, fake_judge, capsys) -> None:
+    out = tmp_path / "calibration.json"
+    code = main(
+        [
+            "calibrate",
+            _labels(tmp_path, _AGREEING),
+            "--judge",
+            "claude",
+            "--min-kappa",
+            "0.8",
+            "--min-accuracy",
+            "0.9",
+            "--output",
+            str(out),
+        ]
+    )
+    text = capsys.readouterr().out
+    assert code == cli.EXIT_OK
+    assert "4 labelled row(s)" in text and "Cohen's kappa 1.000" in text
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert saved["cohen_kappa"] == 1.0 and saved["gates"]["passed"] is True
+
+
+def test_calibrate_exits_3_when_the_judge_disagrees_with_the_labels(
+    tmp_path, fake_judge, capsys
+) -> None:
+    rows = [
+        {"input": "a", "output": "good", "label": "fail"},
+        {"input": "b", "output": "good", "label": "pass"},
+        {"input": "c", "output": "poor", "label": "pass"},
+        {"input": "d", "output": "poor", "label": "fail"},
+    ]
+    code = main(["calibrate", _labels(tmp_path, rows), "--judge", "claude", "--min-kappa", "0.6"])
+    text = capsys.readouterr().out
+    assert code == cli.EXIT_THRESHOLD
+    assert "GATE FAILED (exit 3)" in text and "--min-kappa" in text
+    assert "row 0: human fail, judge pass" in text  # the rows to go and read
+
+
+def test_calibrate_refuses_to_pass_a_kappa_gate_on_one_sided_labels(
+    tmp_path, fake_judge, capsys
+) -> None:
+    """All passes, all agreed: accuracy is 1.0 and nothing has been shown about fails."""
+    code = main(
+        ["calibrate", _labels(tmp_path, _AGREEING[:2]), "--judge", "claude", "--min-kappa", "0.5"]
+    )
+    assert code == cli.EXIT_THRESHOLD
+    assert "cannot be computed" in capsys.readouterr().out
+
+
+def test_calibrate_exits_4_when_nothing_could_be_graded(tmp_path, fake_judge, capsys) -> None:
+    rows = [{"input": "a", "output": "boom", "label": "pass"}]
+    code = main(["calibrate", _labels(tmp_path, rows), "--judge", "claude", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == cli.EXIT_ERRORS
+    assert payload["n"] == 0 and payload["n_errors"] == 1
+    assert payload["gates"]["exit_code"] == cli.EXIT_ERRORS
+
+
+def test_calibrate_reports_a_bad_labels_file_without_building_a_judge(
+    tmp_path, fake_judge, capsys
+) -> None:
+    code = main(
+        ["calibrate", _labels(tmp_path, [{"input": "a", "output": "x"}]), "--judge", "claude"]
+    )
+    assert code == 1
+    assert "ERROR" in capsys.readouterr().out
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("", encoding="utf-8")
+    fake_judge.built = []
+    assert main(["calibrate", str(empty), "--judge", "claude"]) == 1
+    assert "has no rows" in capsys.readouterr().out
+    assert fake_judge.built == []
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [["--min-kappa", "1.5"], ["--min-accuracy", "-0.1"], ["--threshold", "2"], ["--show", "-1"]],
+)
+def test_calibrate_refuses_out_of_range_gates(tmp_path, fake_judge, capsys, flags) -> None:
+    code = main(["calibrate", _labels(tmp_path, _AGREEING), "--judge", "claude", *flags])
+    assert code == 1
+    assert flags[0] in capsys.readouterr().out
+    assert fake_judge.built == []
+
+
+def test_judge_samples_and_rate_limits_reach_the_judge(tmp_path, fake_judge) -> None:
+    code = main(
+        [
+            "calibrate",
+            _labels(tmp_path, _AGREEING),
+            "--judge",
+            "openai",
+            "--judge-model",
+            "some-model",
+            "--judge-samples",
+            "3",
+            "--judge-rpm",
+            "60",
+            "--judge-tpm",
+            "90000",
+        ]
+    )
+    assert code == cli.EXIT_OK
+    assert fake_judge.built == [
+        {
+            "model": "some-model",
+            "samples": 3,
+            "requests_per_minute": 60.0,
+            "tokens_per_minute": 90000.0,
+        }
+    ]
+
+
+def test_evaluate_passes_the_judge_options_through(tmp_path, monkeypatch, fake_judge) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    data = tmp_path / "d.jsonl"
+    data.write_text(json.dumps({"input": "q", "expected": "good"}), encoding="utf-8")
+    (tmp_path / "judged_app.py").write_text("def agent(q):\n    return 'good'\n", encoding="utf-8")
+    sys.modules.pop("judged_app", None)
+    args = ["evaluate", "judged_app:agent", "--data", str(data), "--judge", "claude"]
+    assert main([*args, "--judge-samples", "2"]) == cli.EXIT_OK
+    assert fake_judge.built == [{"model": None, "samples": 2}]
+
+
+@pytest.mark.parametrize(
+    "flags", [["--judge-samples", "0"], ["--judge-rpm", "0"], ["--judge-tpm", "-5"]]
+)
+def test_judge_options_out_of_range_are_refused(tmp_path, fake_judge, capsys, flags) -> None:
+    code = main(["calibrate", _labels(tmp_path, _AGREEING), "--judge", "claude", *flags])
+    assert code == 1
+    assert flags[0] in capsys.readouterr().out
+
+
+def test_a_judge_option_without_a_judge_is_an_error_not_a_no_op(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    data = tmp_path / "d.jsonl"
+    data.write_text(json.dumps({"input": "q", "expected": "ok"}), encoding="utf-8")
+    (tmp_path / "plain_app.py").write_text("def agent(q):\n    return 'ok'\n", encoding="utf-8")
+    sys.modules.pop("plain_app", None)
+    code = main(
+        [
+            "evaluate",
+            "plain_app:agent",
+            "--data",
+            str(data),
+            "--metric",
+            "exact_match",
+            "--judge-rpm",
+            "30",
+        ]
+    )
+    assert code == 1
+    assert "add --judge PROVIDER" in capsys.readouterr().out

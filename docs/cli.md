@@ -16,6 +16,7 @@ uv run adapt install skill
 | [`evaluate`](#adapt-agent-evaluate) | Score an agent against a golden dataset; gate CI on the result. |
 | [`optimize`](#adapt-agent-optimize) | Search for a better configuration of an agent; save the winner. |
 | [`train`](#adapt-agent-train) | `optimize`, described by a YAML/JSON file instead of flags. `--check` validates the file without running. |
+| [`calibrate`](#adapt-agent-calibrate) | Check an LLM judge against human-labelled outputs before trusting its scores. |
 | [`validate`](#adapt-agent-validate) | Check a guardrail config (JSON) -- or a training config, as `train --check` does. |
 | [`monitor`](#adapt-agent-monitor) | Print a one-shot summary of the controls a guardrail config loads. It does not stay running. |
 | [`install skill`](#adapt-install-skill) / [`skills`](#adapt-skills) | Install or list the bundled agent skill. |
@@ -176,9 +177,16 @@ options and so cannot be named here; use it through a per-row check or a
 multi-turn conversations (`"turns": [...]`). Adding `--judge PROVIDER` appends
 an LLM-judge metric named `judge` (providers: `claude` or `anthropic`,
 `openai`, `azure_openai`, `gemini` or `google`, `mistral`, `cohere`, `groq`, `together`,
-`openrouter`, `ollama`, `bedrock`, `huggingface`; each defaults to the model in
-`adapt_agent.optimization.providers.DEFAULT_MODELS` unless `--judge-model` is
-given). `--primary` selects the headline metric (defaults to the
+`openrouter`, `ollama`, `bedrock`, `huggingface`). Anthropic, OpenAI, Gemini,
+Mistral, Cohere and Bedrock have a default model, listed in
+`adapt_agent.optimization.providers.DEFAULT_MODELS`; the others (Azure OpenAI,
+Groq, Together, OpenRouter, Ollama, Hugging Face) have none and need
+`--judge-model`. Pin `--judge-model` in CI either way: a default can move with a
+library upgrade. `--judge-samples N` grades each output `N` times and uses the
+mean, which steadies a noisy judge at `N` times the cost; `--judge-rpm` and
+`--judge-tpm` keep the judge under a requests-per-minute or tokens-per-minute
+limit by waiting before a call rather than retrying a 429. All three need
+`--judge`. `--primary` selects the headline metric (defaults to the
 first). `--concurrency N` runs N rows at once (thread pool).
 
 Every run prints what the score covers -- rows total, scored, how many of
@@ -212,7 +220,7 @@ score ([details](evals.md#what-counts-as-transient)).
 | `--fail-on-regression` | With `--baseline`: exit `6` if a metric's aggregate or any row's score dropped by more than the tolerance. |
 | `--regression-tolerance DELTA` | Drop tolerated before `--fail-on-regression` fires (default `0`, right for deterministic metrics). An LLM-judged metric moves between identical runs: give it the spread you measured (`0.02`–`0.05` is typical). |
 | `--row-regression-tolerance DELTA` | The same for a single row's score (default: `--regression-tolerance`). One judged row is noisier than the mean, so this is usually higher. |
-| `--fail-on-missing` | With `--baseline`: exit `6` if rows in the baseline are absent from this run. Removing the rows an agent fails raises its score; this catches it. Missing rows are always reported, with or without the flag. |
+| `--fail-on-missing` | With `--baseline`: exit `6` if rows in the baseline are absent from this run, or if a metric the baseline scored is no longer scored. Removing the rows (or the metric) an agent fails raises its score; this catches it. Missing rows and metrics are always reported, with or without the flag. |
 | `--output PATH` | Write full per-row results as JSON (the `--baseline` input). |
 | `--junit PATH` | Write JUnit XML: one testcase per row × metric; failures carry expected / actual / input (truncated; the document is size-capped). |
 
@@ -226,7 +234,7 @@ Exit codes:
 | `3` | `--fail-under` missed. |
 | `4` | Rows errored with `--fail-on-error` -- **always** when every row errored, or when a metric failed on every row (its `0.0` is then an error default, not a score: typically a check the rows do not declare data for). |
 | `5` | Rows dropped as transient with `--fail-on-incomplete` -- **always** when every row was. |
-| `6` | Regressed against `--baseline` with `--fail-on-regression`, or baseline rows are missing with `--fail-on-missing`. |
+| `6` | Regressed against `--baseline` with `--fail-on-regression`, or baseline rows or metrics are missing with `--fail-on-missing`. |
 
 When several gates fail, the most severe code wins (`4`, `5`, `3`, `6`) and each
 failure is printed. With `--json`, stdout carries the summary, `completeness`,
@@ -277,7 +285,8 @@ adapt-agent optimize myapp.app:orchestrate \
 ```
 
 Takes `evaluate`'s target, dataset, metric and judge options (`target`,
-`--data`, `--metric`, `--judge`, `--judge-model`, `--primary`,
+`--data`, `--metric`, `--judge`, `--judge-model`, `--judge-samples`,
+`--judge-rpm`, `--judge-tpm`, `--primary`,
 `--extract-output`, `--component`, `--runner`, `--concurrency`, `--json`) --
 but **not** its CI-gating flags (`--fail-under`, `--baseline`, `--junit`, …),
 which belong to `evaluate`. Plus:
@@ -378,6 +387,57 @@ fields `significant`, `delta`, `p_value`, `ci_low`, `ci_high`, `n_rows`,
 
 ---
 
+## `adapt-agent calibrate`
+
+A judge is a measuring instrument, and an optimizer climbs whatever it
+measures. Before gating a release or tuning an agent on a judged metric, grade
+a few dozen outputs by hand and see how often the judge agrees.
+
+```bash
+adapt-agent calibrate labels.jsonl --judge claude --judge-model claude-opus-5-5 \
+    --min-kappa 0.6 --output calibration.json
+```
+
+The labels file is `.jsonl`, `.json` (a list) or `.csv`. Each row has `input`
+and `output`, optionally `expected` and `criteria`, and the human judgement:
+`label` (`pass`/`fail`, `true`/`false`, `1`/`0`) and/or `human_score` in
+`[0, 1]`. Include both passes and fails: a file of passes cannot show that the
+judge would catch a failure.
+
+```json
+{"input": "2+2?", "output": "4", "label": "pass"}
+{"input": "2+2?", "output": "5", "label": "fail"}
+{"input": "Capital of France?", "output": "Lyon", "human_score": 0.1}
+```
+
+The report gives accuracy, Cohen's kappa (agreement corrected for chance: the
+number to watch when most rows pass, where a judge that passes everything still
+scores a high accuracy), precision, recall, the confusion counts and, for rows
+with a `human_score`, the correlation and mean absolute error. As a rough guide
+a kappa below 0.4 means the judge is not measuring what the labels measure;
+above 0.6 is usable; above 0.8 is strong. The disagreements are printed so you
+can read them: each is either a rubric to fix or a label to correct.
+
+| Option | Description |
+|--------|-------------|
+| `--judge PROVIDER` | Required. The judge to check, as for `evaluate`. |
+| `--judge-model`, `--judge-samples`, `--judge-rpm`, `--judge-tpm` | As for `evaluate`. Calibrate with the settings you will run with. |
+| `--threshold T` | Pass mark applied to the judge's score and to a `human_score` (default: the judge's own pass threshold, 0.6). |
+| `--criteria TEXT` | Task criteria for rows that do not carry their own. |
+| `--min-kappa K` | Exit `3` when Cohen's kappa is below `K`, or cannot be computed because the judge and the labels each gave one answer to every row. |
+| `--min-accuracy A` | Exit `3` when the judge agrees with the labels on less than this share of rows. |
+| `--show N` | Disagreements to print (default 5). `--output` and `--json` carry all of them. |
+| `--output PATH` | Write the report, with the gate results, as JSON. |
+| `--json` | Print the report as JSON instead of text. |
+
+Exit codes: `0` ok, `1` could not run (bad labels file, unknown provider,
+out-of-range flag), `2` usage, `3` a `--min-kappa` or `--min-accuracy` gate
+missed, `4` the judge could not grade a single row. Cost: one judge call per
+labelled row, times `--judge-samples`. The labels file is read before the judge
+is built, so a malformed file is reported without a provider key.
+
+---
+
 ## `adapt-agent train`
 
 `optimize`, described by a file. Where `optimize` takes the target, dataset,
@@ -437,7 +497,10 @@ The config's
 `pass_threshold`, `score_is_normalized`, `criteria`, `metric_name`, `rubric`,
 `max_failures`, `on_error`, `temperature`, `max_tokens`, `timeout` (seconds
 per judge call), `retry_deadline` (total seconds one call may spend across
-retries) and `system`; `judge: anthropic` is shorthand for
+retries), `samples` (grade each output this many times and average),
+`cache` (a file of verdicts to reuse), `requests_per_minute` and
+`tokens_per_minute` (stay under the provider's rate limit) and `system`;
+`judge: anthropic` is shorthand for
 `judge: {provider: anthropic}`. Anything
 else -- notably `base_url` and `api_key` -- is refused, so a config cannot send
 graded outputs to another host or carry a credential (use the provider's

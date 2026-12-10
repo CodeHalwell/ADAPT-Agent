@@ -1,6 +1,8 @@
 """Tests for the PatchManager."""
 
-from adapt_agent.patches import PatchManager
+import pytest
+
+from adapt_agent.patches import PatchManager, _parse_requirement, _release, _satisfies
 
 
 def test_register_and_apply_patch_calls_func_and_sets_applied():
@@ -121,10 +123,6 @@ def test_list_patches_metadata_applied_flag_and_framework_filter():
 # The version a patch is checked against is whatever the installed framework
 # reports, and frameworks ship pre-releases, post-releases and (rarely) epochs.
 
-import pytest  # noqa: E402
-
-from adapt_agent.patches import _parse_requirement, _release, _satisfies  # noqa: E402
-
 
 def _applies(requirement: str, version: str) -> bool:
     manager = PatchManager()
@@ -172,13 +170,12 @@ def test_versions_are_ordered_as_pep_440_orders_them(requirement, version, expec
     assert _applies(requirement, version) is expected
 
 
-@pytest.mark.parametrize("version", ["", "latest", "1.x", "1..2", "2.0rc", "1.0+", "abc1.0"])
+@pytest.mark.parametrize("version", ["", "latest", "1.x", "1..2", "1.0+", "abc1.0"])
 def test_a_version_that_is_not_pep_440_does_not_satisfy_a_requirement(version, caplog):
-    assert _release(version) is None or version == "2.0rc"
-    if _release(version) is None:
-        with caplog.at_level("WARNING"):
-            assert _applies(">=0", version) is False
-        assert "not a PEP 440 version" in caplog.text
+    assert _release(version) is None
+    with caplog.at_level("WARNING"):
+        assert _applies(">=0", version) is False
+    assert "not a PEP 440 version" in caplog.text
 
 
 def test_the_ordering_agrees_with_packaging_where_it_is_installed():

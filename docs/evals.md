@@ -128,9 +128,11 @@ Two further rules apply to every reference metric (`exact_match`, `contains`,
   Patterns you write in code (`regex_match(pattern=...)`) are trusted and
   unrestricted.
 
-`levenshtein_ratio` is exact up to about five million table cells per row;
-beyond that it uses a banded distance that can only over-estimate the edit
-distance, so a very long pair may score slightly lower, never higher.
+`levenshtein_ratio` is exact for any pair up to about 100,000 x 100,000
+characters (a few seconds at that size; two 10,000-character documents take
+milliseconds). Only beyond that does it use a banded distance, which can only
+over-estimate the edit distance: such a pair may score lower than it should
+(a long passage inserted or moved is the usual case), never higher.
 
 A metric that raises (or returns a non-finite value) on a row scores that row
 with its declared `on_error` fallback (`0.0` by default) and is recorded in
@@ -226,8 +228,10 @@ pass. A transient provider error (429, 5xx) that outlives its retries drops the
 row as transient instead (see [What counts as transient](#what-counts-as-transient)),
 and an authentication or configuration error raises immediately rather than
 scoring every row. `evaluate_agent` also builds the judge's SDK client before
-the first row runs (`judge.check_ready()`), so a missing provider SDK stops the
-run before the agent has answered anything. In tests,
+the first row runs (`judge.check_ready()`), so a missing provider SDK or
+missing credentials (no API key; for Bedrock, no resolvable AWS credentials)
+stop the run before the agent has answered anything. A key that is present
+but wrong is only discovered by the first call. In tests,
 pass a deterministic stub callable -- see
 [`examples/08_agent_evals.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/08_agent_evals.py).
 
@@ -245,6 +249,13 @@ Without an object, a reply that is only a rating (`8`, `8/10`,
 on the first or last line (`Score: 8/10` then reasoning; `8/10 - good
 answer`). Anything else -- a number inside a sentence, `{"score": true}` --
 is unparseable and scored `on_error`; numbers are never scraped out of prose.
+On the default integer scale a score strictly between 0 and 1 that does not
+state its own scale (`0.8`, `{"score": 0.8}`) is also a grading error
+(`ambiguous_scale`): the judge was asked for an integer, so it almost
+certainly answered on 0-1, and reading it as 0.8 out of 10 would turn a good
+answer into a near-zero. `0`, `1`, `7.5`, `0.8/1` and `0.8 out of 10` are
+read as written; with `score_is_normalized=True` fractions are the expected
+answer.
 `passed` is always `score >= pass_threshold`; if the model's own `pass`
 disagrees it is kept as `metadata["model_pass"]`. Each verdict carries the
 tokens it used in `verdict.usage`.

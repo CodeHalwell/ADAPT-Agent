@@ -318,8 +318,9 @@ judge = LLMJudge(my_provider, pass_threshold=0.7, scale=10, adversarial=True)
 ```
 
 Pin `model=` for a reproducible eval: the default model IDs are `claude-opus-5-5`
-(Anthropic), `gpt-5.6-luna` (OpenAI) and `gemini-3.5-flash` (Gemini), and a
-library upgrade can move them. Give a callable a `system` parameter, or every
+(Anthropic), `gpt-5.6-luna` (OpenAI) and `gemini-3.8-flash` (Gemini), and a
+library upgrade can move them. Azure OpenAI, Groq, Together, OpenRouter, Ollama
+and Hugging Face have no default: constructing one without `model=` raises. Give a callable a `system` parameter, or every
 call grades without the rubric (a logged warning, not an error).
 
 `LLMJudge(...)` takes a **registered provider name** — the aliases
