@@ -214,7 +214,7 @@ def test_the_sdist_manifest_ships_what_the_test_suite_reads() -> None:
     """The sdist includes tests/, so it must include the files those tests open."""
     manifest = (ROOT / "MANIFEST.in").read_text(encoding="utf-8")
     for needed in (
-        "recursive-include tests *.py",
+        "recursive-include tests *.py *.json",
         "recursive-include scripts *.py",
         "recursive-include .github",
         "include mkdocs.yml",

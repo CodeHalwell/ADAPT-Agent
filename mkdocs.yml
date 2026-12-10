@@ -48,6 +48,7 @@ nav:
       - Running Evals: evals.md
       - Optimization & Evaluation: optimization.md
       - CLI: cli.md
+  - Production Checklist: production.md
   - Framework Guides:
       - Overview: frameworks/index.md
       - LangGraph: frameworks/langgraph.md

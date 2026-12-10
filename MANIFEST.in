@@ -27,7 +27,7 @@ recursive-include adapt_agent/skills *.md
 # sdist (the `sdist` job) so this list cannot quietly fall behind.
 recursive-include docs *.md
 recursive-include examples *.py *.md *.yaml *.json *.jsonl
-recursive-include tests *.py
+recursive-include tests *.py *.json
 recursive-include scripts *.py
 recursive-include .github *.yml *.md CODEOWNERS
 include mkdocs.yml

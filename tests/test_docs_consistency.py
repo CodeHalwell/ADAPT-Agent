@@ -204,3 +204,99 @@ def test_every_doc_page_is_in_the_mkdocs_nav_once() -> None:
     nav = re.findall(r":\s*([\w/.-]+\.md)\s*$", (ROOT / "mkdocs.yml").read_text(), re.M)
     pages = sorted(_rel(p).removeprefix("docs/") for p in (ROOT / "docs").rglob("*.md"))
     assert sorted(nav) == pages, "mkdocs.yml nav must list every docs/ page exactly once"
+
+
+# -- the pages people copy from are executed, not just parsed ------------------
+#
+# Compiling a snippet proves it is Python. It does not prove the names resolve at
+# run time, that the arguments are accepted, or that the output the prose
+# promises is what comes out. For the three pages a new user copies from, the
+# Python blocks are run in order as one script (later blocks build on earlier
+# ones, as they do for a reader), and every `adapt ...` command line is parsed
+# by the real CLI parser.
+
+EXECUTED_PAGES = ("README.md", "docs/quickstart.md", "docs/production.md")
+CLI_CHECKED_PAGES = (*EXECUTED_PAGES, "docs/index.md", "docs/cli.md")
+
+
+@pytest.mark.parametrize("page", EXECUTED_PAGES)
+def test_the_python_on_this_page_runs(page: str, tmp_path: Path) -> None:
+    import os
+    import subprocess
+
+    blocks = _python_blocks((ROOT / page).read_text(encoding="utf-8"))
+    assert blocks, f"{page} has no Python to run"
+    script = tmp_path / "page.py"
+    script.write_text(
+        "\n\n".join(f"# --- {page}, line {line}\n{body}" for line, body in blocks),
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(ROOT), env.get("PYTHONPATH")]))
+    done = subprocess.run(
+        # A warning from documented usage is a defect in the docs or the library.
+        [sys.executable, "-W", "error", str(script)],
+        cwd=tmp_path,  # the pages write files such as tuned.yaml
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert done.returncode == 0, f"{page} does not run as written:\n{done.stderr[-3000:]}"
+
+
+def _shell_commands(text: str) -> list[tuple[int, list[str]]]:
+    """Every `adapt` / `adapt-agent` invocation in the page's shell blocks."""
+    import shlex
+
+    commands = []
+    for m in _FENCE.finditer(text):
+        if m.group(3).lower() not in ("bash", "sh", "shell", "console"):
+            continue
+        start = text[: m.start()].count("\n") + 2
+        joined = re.sub(r"\\\n\s*", " ", m.group(4))
+        for index, line in enumerate(joined.splitlines()):
+            line = line.strip().removeprefix("$ ")
+            # `cd examples && adapt train ...`: the part after the last `&&`.
+            line = line.split("&&")[-1].strip()
+            if not line.startswith(("adapt ", "adapt-agent ")):
+                continue
+            try:
+                words = shlex.split(line, comments=True)
+            except ValueError:
+                continue
+            commands.append((start + index, words[1:]))
+    return commands
+
+
+@pytest.mark.parametrize("page", CLI_CHECKED_PAGES)
+def test_every_documented_command_line_is_one_the_cli_accepts(page: str, capsys) -> None:
+    """A flag that was renamed or never existed fails here, not in a reader's terminal."""
+    from adapt_agent import cli
+
+    commands = _shell_commands((ROOT / page).read_text(encoding="utf-8"))
+    problems = []
+    for line, words in commands:
+        if any(w in ("|", ">", "<", ";") for w in words):
+            words = words[: min(i for i, w in enumerate(words) if w in ("|", ">", "<", ";"))]
+        parser = cli.build_parser()
+        try:
+            _, unknown = parser.parse_known_args(words)
+        except SystemExit as exc:
+            if exc.code not in (0, None):  # --version / --help exit 0
+                problems.append(f"{page}:{line}: `adapt {' '.join(words)}` is rejected")
+            continue
+        if unknown:
+            problems.append(f"{page}:{line}: unknown argument(s) {unknown}")
+    capsys.readouterr()
+    assert not problems, "\n".join(problems)
+
+
+def test_the_command_line_check_is_not_vacuous() -> None:
+    """The pages that teach the CLI must actually contain commands for it to check."""
+    found = {
+        page: len(_shell_commands((ROOT / page).read_text(encoding="utf-8")))
+        for page in CLI_CHECKED_PAGES
+    }
+    assert found["docs/cli.md"] >= 20, found
+    assert found["README.md"] >= 3 and found["docs/quickstart.md"] >= 3, found

@@ -70,10 +70,12 @@ ones by name; :func:`govern_tools` warns about each such tool it meets.
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import inspect
 import json
 import warnings
+import weakref
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -111,6 +113,10 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 #: second :func:`govern_tools` replaces rather than stacks, and the hooks can
 #: tell a tool that is already governed at its own seam from one that is not.
 _MARKER = "__adapt_agent_governance__"
+#: On a marked callback: the :func:`_controls_key` of the gate behind it.
+_CONTROLS = "__adapt_agent_controls__"
+#: On a marked tool guardrail: the agents it was attached for (a weak set).
+_OWNERS = "__adapt_agent_owners__"
 
 #: Name given to the guardrail objects, as the SDK reports them in results.
 _GUARDRAIL_NAME = "adapt-agent"
@@ -234,14 +240,41 @@ _RESPONSE_END_TYPES = frozenset({"response.completed", "response.failed", "respo
 _F = TypeVar("_F", bound=Callable[..., Any])
 
 
-def _mark(fn: _F) -> _F:
+def _mark(fn: _F, controls: Any = None) -> _F:
     setattr(fn, _MARKER, True)
+    setattr(fn, _CONTROLS, controls)
     return fn
 
 
-def _is_ours(obj: Any) -> bool:
+def _is_ours(obj: Any, controls: Any = None) -> bool:
+    """Whether ``obj`` is a callback of this module -- under ``controls``, if given."""
     fn = getattr(obj, "guardrail_function", obj)
-    return bool(getattr(fn, _MARKER, False))
+    if not getattr(fn, _MARKER, False):
+        return False
+    return controls is None or getattr(fn, _CONTROLS, None) == controls
+
+
+def _controls_key(gate: GovernanceGate) -> tuple[Any, ...]:
+    """What decides a tool call under ``gate``: equal keys judge alike.
+
+    The firewall, detector and policy enforcer by identity (a tapped detector
+    by the instance dictionary it shares with the caller's), the tool policy by
+    value -- it is usually written inline, so two calls with the same policy
+    are the same controls.
+    """
+
+    def identity(control: Any) -> Any:
+        return None if control is None else id(getattr(control, "__dict__", control))
+
+    policy = gate.tool_policy
+    return (
+        identity(gate.firewall),
+        identity(gate.defense),
+        identity(gate.policy_enforcer),
+        None if policy is None else (policy.allow, policy.deny, policy.require_approval),
+        bool(gate.block_on_violation),
+        tuple(sorted(gate.trusted_roles)),
+    )
 
 
 def _check_tool_mode(on_tool_violation: str) -> None:
@@ -448,6 +481,7 @@ class _ToolGovernor:
     ) -> None:
         _check_tool_mode(on_tool_violation)
         self.gate = gate
+        self.controls = _controls_key(gate)
         self.observer = observer
         self.on_tool_violation = on_tool_violation
         self.approvals = approvals
@@ -531,7 +565,9 @@ class _ToolGovernor:
 
         guardrails: dict[str, list[Any]] = {
             "tool_input_guardrails": [
-                agents.ToolInputGuardrail(_mark(adapt_tool_input), name=_GUARDRAIL_NAME)
+                agents.ToolInputGuardrail(
+                    _mark(adapt_tool_input, self.controls), name=_GUARDRAIL_NAME
+                )
             ],
             "tool_output_guardrails": [],
         }
@@ -553,7 +589,9 @@ class _ToolGovernor:
                 return self._refusal(agents, decision, message)
 
             guardrails["tool_output_guardrails"].append(
-                agents.ToolOutputGuardrail(_mark(adapt_tool_output), name=_GUARDRAIL_NAME)
+                agents.ToolOutputGuardrail(
+                    _mark(adapt_tool_output, self.controls), name=_GUARDRAIL_NAME
+                )
             )
         return guardrails
 
@@ -588,7 +626,7 @@ class _ToolGovernor:
             return False
 
         needs_approval.__adapt_agent_original__ = original  # type: ignore[attr-defined]
-        return _mark(needs_approval)
+        return _mark(needs_approval, self.controls)
 
     def approval_pair(
         self, tool_name: str, original_needs: Any, original_on_approval: Any
@@ -642,7 +680,7 @@ class _ToolGovernor:
 
         needs_approval.__adapt_agent_original__ = original_needs  # type: ignore[attr-defined]
         on_approval.__adapt_agent_original__ = original_on_approval  # type: ignore[attr-defined]
-        return _mark(needs_approval), _mark(on_approval)
+        return _mark(needs_approval, self.controls), _mark(on_approval, self.controls)
 
     # -- handoffs ----------------------------------------------------------------
 
@@ -654,8 +692,14 @@ class _ToolGovernor:
         """
         return self.gate.tool_policy is not None or self.gate.policy_enforcer is not None
 
-    def govern_handoff(self, handoff: Any) -> None:
-        """Put one ``Handoff`` under the gate, in place.
+    def governed_handoff(self, handoff: Any) -> Any:
+        """A copy of one ``Handoff`` that is under the gate; ``handoff`` is untouched.
+
+        A copy, because a ``Handoff`` object -- like the ``handoffs`` list that
+        holds it -- is routinely shared: ``agent.clone()`` copies neither, and
+        one ``handoff(specialist)`` is often given to several agents. Governing
+        the shared object would put every one of those agents under whichever
+        gate was applied last.
 
         To the model a handoff is a tool (``transfer_to_<agent>``), so the tool
         policy applies to it by that name. The SDK gives a handoff two seams:
@@ -676,11 +720,12 @@ class _ToolGovernor:
             handoff.on_invoke_handoff, "__adapt_agent_original__", handoff.on_invoke_handoff
         )
         gate = self.gate
+        tool_name = handoff.tool_name
 
         async def is_enabled(ctx: Any, agent: Any) -> bool:
             policy = gate.tool_policy
             if policy is not None and gate.block_on_violation:
-                if policy.verdict(handoff.tool_name)[0] != ALLOW:
+                if policy.verdict(tool_name)[0] != ALLOW:
                     return False
             if callable(original_enabled):
                 return bool(await _maybe_await(original_enabled(ctx, agent)))
@@ -692,7 +737,7 @@ class _ToolGovernor:
                 gate.agent_id,
                 _OP_HANDOFF,
                 lambda: gate.check_tool_call(
-                    handoff.tool_name, _parse_arguments(input_json or ""), state=_tool_state(ctx)
+                    tool_name, _parse_arguments(input_json or ""), state=_tool_state(ctx)
                 ),
             )
             if decision.resolve(approvals_supported=False) == BLOCK:
@@ -701,8 +746,10 @@ class _ToolGovernor:
 
         is_enabled.__adapt_agent_original__ = original_enabled  # type: ignore[attr-defined]
         on_invoke_handoff.__adapt_agent_original__ = original_invoke  # type: ignore[attr-defined]
-        handoff.is_enabled = _mark(is_enabled)
-        handoff.on_invoke_handoff = _mark(on_invoke_handoff)
+        governed = copy.copy(handoff)
+        governed.is_enabled = _mark(is_enabled, self.controls)
+        governed.on_invoke_handoff = _mark(on_invoke_handoff, self.controls)
+        return governed
 
     def hosted_mcp_approval(self, original: Any) -> Callable[..., Awaitable[Any]]:
         """Wrap a ``HostedMCPTool.on_approval_request``: the gate decides first."""
@@ -721,7 +768,7 @@ class _ToolGovernor:
             return await _maybe_await(original(request))
 
         on_approval_request.__adapt_agent_original__ = original  # type: ignore[attr-defined]
-        return _mark(on_approval_request)
+        return _mark(on_approval_request, self.controls)
 
 
 def _tool_gate(
@@ -759,9 +806,44 @@ def _tool_gate(
     )
 
 
-def _merge(existing: Iterable[Any] | None, ours: list[Any]) -> list[Any]:
-    """Our guardrails replace any earlier ADAPT-Agent ones; the app's stay first."""
-    return [g for g in (existing or []) if not _is_ours(g)] + ours
+def _owners(guardrail: Any) -> Any:
+    """The agents whose governance attached ``guardrail`` (a weak set on its function)."""
+    fn = getattr(guardrail, "guardrail_function", guardrail)
+    owners = getattr(fn, _OWNERS, None)
+    if owners is None:
+        owners = weakref.WeakSet()
+        setattr(fn, _OWNERS, owners)
+    return owners
+
+
+def _merge(
+    existing: Iterable[Any] | None, ours: list[Any], controls: Any, owner: Any = None
+) -> list[Any]:
+    """Add our guardrails to a tool's; the app's stay first.
+
+    Guardrails this module attached earlier are replaced, so governing twice
+    does not stack -- with one exception. A tool object can be shared by agents
+    that are governed under different controls; replacing would put all of them
+    under whichever gate was applied last. So a guardrail attached for
+    *another* agent (``owner`` is the agent being governed now) under
+    *different* controls is kept: the shared tool is then judged by both gates,
+    and the stricter prevails for both agents.
+    """
+    kept: list[Any] = []
+    for guardrail in existing or []:
+        if _is_ours(guardrail) and not _is_ours(guardrail, controls):
+            others = _owners(guardrail)
+            if owner is not None:
+                others.discard(owner)
+            if not len(others):
+                continue
+        elif _is_ours(guardrail):
+            continue
+        kept.append(guardrail)
+    if owner is not None:
+        for guardrail in ours:
+            _owners(guardrail).add(owner)
+    return kept + ours
 
 
 def _governor(
@@ -917,8 +999,24 @@ def govern_tools(
     of any of those. From an agent it follows **handoffs** (``Agent`` or
     ``Handoff``), **agents-as-tools** (``Agent.as_tool``) and **MCP servers**
     (``Agent.mcp_servers``), visiting each object once, so a shared tool or a
-    cyclic handoff graph is governed exactly once. Calling it again replaces
-    the earlier ADAPT-Agent callbacks rather than stacking them.
+    cyclic handoff graph is governed exactly once. Calling it again under the
+    same controls replaces the earlier ADAPT-Agent callbacks rather than
+    stacking them.
+
+    Tools and MCP servers are governed **in place**: the object you passed is
+    the governed one, wherever else it is used. A function tool or MCP server
+    shared by *agents* you govern under different controls keeps each agent's
+    guardrails, so every call is judged by all of those gates and the strictest
+    prevails (approvals follow the gate applied last; an "ask" from an earlier
+    gate then fails closed). Give each agent its own tool object if they need
+    independent policies. A shell, apply_patch, custom or hosted MCP tool
+    carries one gate only; governing a shared one again under other controls
+    replaces the first and says so in a ``RuntimeWarning``. An agent's **handoffs** are not edited in place: the
+    agent gets a new ``handoffs`` list holding governed copies, because
+    ``Agent.clone()`` shares that list and one ``Handoff`` is often given to
+    several agents. A handoff added to the agent afterwards is not governed
+    here -- call ``govern_tools`` again, or pass :func:`governance_run_hooks`,
+    whose handoff check covers it.
 
     Per tool kind:
 
@@ -974,14 +1072,21 @@ def govern_tools(
     seen: set[int] = set()
     uncovered: list[str] = []
     unreached: list[str] = []
+    regoverned: list[str] = []
 
-    def govern_tool(tool: Any) -> None:
+    def govern_tool(tool: Any, owner: Any = None) -> None:
         if isinstance(tool, agents.FunctionTool):
             tool.tool_input_guardrails = _merge(
-                tool.tool_input_guardrails, guardrails["tool_input_guardrails"]
+                tool.tool_input_guardrails,
+                guardrails["tool_input_guardrails"],
+                governor.controls,
+                owner,
             )
             tool.tool_output_guardrails = _merge(
-                tool.tool_output_guardrails, guardrails["tool_output_guardrails"]
+                tool.tool_output_guardrails,
+                guardrails["tool_output_guardrails"],
+                governor.controls,
+                owner,
             )
             original = getattr(tool.needs_approval, "__adapt_agent_original__", None)
             if original is None:
@@ -1012,35 +1117,59 @@ def govern_tools(
                 # A hosted shell runs server-side; the SDK refuses approvals on it.
                 uncovered.append(_tool_name(tool))
                 return
+            if _is_ours(tool.on_approval) and not _is_ours(tool.on_approval, governor.controls):
+                regoverned.append(_tool_name(tool))
             tool.needs_approval, tool.on_approval = governor.approval_pair(
                 _tool_name(tool), tool.needs_approval, tool.on_approval
             )
         elif isinstance(tool, agents.HostedMCPTool) and tool.on_approval_request is not None:
-            tool.on_approval_request = governor.hosted_mcp_approval(tool.on_approval_request)
+            request = tool.on_approval_request
+            if _is_ours(request) and not _is_ours(request, governor.controls):
+                regoverned.append(_tool_name(tool))
+            tool.on_approval_request = governor.hosted_mcp_approval(request)
         else:
             uncovered.append(_tool_name(tool))
 
-    def govern_server(server: Any) -> None:
+    def govern_server(server: Any, owner: Any = None) -> None:
         server.tool_input_guardrails = _merge(
-            server.tool_input_guardrails, guardrails["tool_input_guardrails"]
+            server.tool_input_guardrails,
+            guardrails["tool_input_guardrails"],
+            governor.controls,
+            owner,
         )
         server.tool_output_guardrails = _merge(
-            server.tool_output_guardrails, guardrails["tool_output_guardrails"]
+            server.tool_output_guardrails,
+            guardrails["tool_output_guardrails"],
+            governor.controls,
+            owner,
         )
 
-    def visit(obj: Any) -> None:
-        if obj is None or id(obj) in seen:
+    def adopt(obj: Any, owner: Any) -> None:
+        # Seen already in this call (a tool two of these agents share): it
+        # carries this call's guardrails; record that `owner` relies on them.
+        for attr in ("tool_input_guardrails", "tool_output_guardrails"):
+            for guardrail in getattr(obj, attr, None) or []:
+                if any(guardrail is ours for ours in guardrails[attr]):
+                    _owners(guardrail).add(owner)
+
+    def visit(obj: Any, owner: Any = None) -> None:
+        if obj is None:
+            return
+        if id(obj) in seen:
+            if owner is not None:
+                adopt(obj, owner)
             return
         seen.add(id(obj))
         if isinstance(obj, (list, tuple)):
             for item in obj:
-                visit(item)
+                visit(item, owner)
         elif isinstance(obj, agents.Agent):
             for tool in obj.tools:
-                visit(tool)
+                visit(tool, obj)
             for server in getattr(obj, "mcp_servers", None) or []:
-                visit(server)
-            for index, handoff in enumerate(list(obj.handoffs)):
+                visit(server, obj)
+            handoffs: list[Any] = []
+            for handoff in list(obj.handoffs):
                 if isinstance(handoff, agents.Handoff):
                     if not hasattr(handoff, "_agent_ref"):
                         raise RuntimeError(
@@ -1049,7 +1178,7 @@ def govern_tools(
                             "Handoff._agent_ref. Call govern_tools() on the target agent "
                             "directly, and report the SDK version."
                         )
-                    governor.govern_handoff(handoff)
+                    handoffs.append(governor.governed_handoff(handoff))
                     ref = handoff._agent_ref
                     target = ref() if callable(ref) else None
                     if target is None:
@@ -1063,17 +1192,17 @@ def govern_tools(
                     # turns it into a `Handoff` on every turn. Doing that once,
                     # here, gives the gate the handoff's two seams. Behaviour is
                     # otherwise identical: same tool name, same description.
-                    wrapped = agents.handoff(handoff)
-                    governor.govern_handoff(wrapped)
-                    try:
-                        obj.handoffs[index] = wrapped
-                    except TypeError:  # an immutable sequence
-                        obj.handoffs = [*obj.handoffs[:index], wrapped, *obj.handoffs[index + 1 :]]
+                    handoffs.append(governor.governed_handoff(agents.handoff(handoff)))
+                else:
+                    handoffs.append(handoff)
                 visit(handoff)
+            # A new list, never the old one edited: `Agent.clone()` shares the
+            # list with its source, and two agents may share one `Handoff`.
+            obj.handoffs = handoffs
         elif _is_mcp_server(obj):
-            govern_server(obj)
+            govern_server(obj, owner)
         else:
-            govern_tool(obj)
+            govern_tool(obj, owner)
 
     visit(target)
     if unreached:
@@ -1081,6 +1210,15 @@ def govern_tools(
             "ADAPT-Agent governed these handoffs but cannot reach the agents behind "
             f"them (the Handoff was not built by agents.handoff()): {sorted(set(unreached))}. "
             "Call govern_tools() on those agents directly.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    if regoverned:
+        warnings.warn(
+            "These tools were already governed by ADAPT-Agent under different controls, "
+            f"which this call replaced: {sorted(set(regoverned))}. A shell, apply_patch, "
+            "custom or hosted MCP tool carries one gate (its approval callbacks); give "
+            "each agent its own tool object to govern them differently.",
             RuntimeWarning,
             stacklevel=2,
         )
@@ -1099,14 +1237,20 @@ def govern_tools(
 # -- model-call hooks -----------------------------------------------------------
 
 
-def _is_governed_tool(tool: Any, *, result: bool) -> bool:
-    """Whether ``tool`` is already governed at its own seam by this module."""
-    if _is_ours(getattr(tool, "on_approval", None)):
+def _is_governed_tool(tool: Any, *, result: bool, controls: Any = None) -> bool:
+    """Whether ``tool`` is already governed at its own seam by this module.
+
+    With ``controls``, only a seam under those same controls counts: a hook is
+    excused from judging a tool by a gate that judges as its own does, not by
+    any gate at all (one with a firewall only knows nothing of the hook's tool
+    policy).
+    """
+    if _is_ours(getattr(tool, "on_approval", None), controls):
         # Shell / apply_patch / custom: the call is governed by the approval
         # pair; their result has no seam of its own, so the hook still screens it.
         return not result
     attr = "tool_output_guardrails" if result else "tool_input_guardrails"
-    return any(_is_ours(g) for g in getattr(tool, attr, None) or [])
+    return any(_is_ours(g, controls) for g in getattr(tool, attr, None) or [])
 
 
 class _HookGovernance:
@@ -1121,6 +1265,7 @@ class _HookGovernance:
         govern_tool_calls: bool,
     ) -> None:
         self.gate = gate
+        self.controls = _controls_key(gate)
         self.observer = observer
         self.screen_output = screen_output
         self.govern_tool_calls = govern_tool_calls
@@ -1175,7 +1320,9 @@ class _HookGovernance:
         so only the tool policy (by name) and tool rules that do not read
         arguments can decide them here.
         """
-        if not self.govern_tool_calls or _is_governed_tool(tool, result=False):
+        if not self.govern_tool_calls or _is_governed_tool(
+            tool, result=False, controls=self.controls
+        ):
             return
         name = _tool_name(tool)
         arguments = getattr(context, "tool_arguments", None)
@@ -1196,7 +1343,9 @@ class _HookGovernance:
 
     def tool_end(self, context: Any, tool: Any, result: Any) -> None:
         """Abort before a poisoned result from an ungoverned tool reaches the model."""
-        if not self.govern_tool_calls or _is_governed_tool(tool, result=True):
+        if not self.govern_tool_calls or _is_governed_tool(
+            tool, result=True, controls=self.controls
+        ):
             return
         name = _tool_name(tool)
         decision = _traced_decision(
@@ -1215,14 +1364,15 @@ class _HookGovernance:
 
         A handoff is a tool call to the model (``transfer_to_<agent>``), and an
         allow-list reads as "nothing else may be called". A handoff
-        :func:`govern_tools` reached is judged at its own seam, before it is
-        taken; this is the backstop for one it did not, and -- having no
-        refusal channel -- it aborts the run.
+        :func:`govern_tools` reached *under these same controls* is judged at
+        its own seam, before it is taken; this is the backstop for any other --
+        one it did not reach, or one governed by a different gate -- and,
+        having no refusal channel, it aborts the run.
         """
         if not self.govern_tool_calls:
             return
-        name, governed = _handoff_tool_name(from_agent, to_agent)
-        if governed:
+        name, seam = _handoff_tool_name(from_agent, to_agent)
+        if _is_ours(seam, self.controls):
             return
         decision = _traced_decision(
             self.observer,
@@ -1296,8 +1446,8 @@ def _screenable_items(input_items: Any, judged: Any = frozenset()) -> list[Any]:
     ]
 
 
-def _handoff_tool_name(from_agent: Any, to_agent: Any) -> tuple[str, bool]:
-    """The tool name the model called to hand off, and whether we already judged it.
+def _handoff_tool_name(from_agent: Any, to_agent: Any) -> tuple[str, Any]:
+    """The tool name the model called to hand off, and the handoff's invoke seam.
 
     A handoff declared as a bare agent gets the SDK's default name; one declared
     with ``handoff(agent, tool_name_override=...)`` carries its own.
@@ -1306,8 +1456,8 @@ def _handoff_tool_name(from_agent: Any, to_agent: Any) -> tuple[str, bool]:
     for entry in getattr(from_agent, "handoffs", None) or []:
         tool_name = getattr(entry, "tool_name", None)
         if isinstance(tool_name, str) and getattr(entry, "agent_name", None) == target:
-            return tool_name, _is_ours(getattr(entry, "on_invoke_handoff", None))
-    return _default_handoff_name(to_agent), False
+            return tool_name, getattr(entry, "on_invoke_handoff", None)
+    return _default_handoff_name(to_agent), None
 
 
 def _default_handoff_name(agent: Any) -> str:

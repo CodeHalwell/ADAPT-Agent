@@ -373,12 +373,23 @@ def selection_adjusted_p_value(
     ``family`` those of every candidate the search compared on those rows (the
     winner included or not; it is added). Testing the winner alone ignores that
     it was picked for scoring highest on exactly these rows. Here the null
-    distribution is that of the **largest** mean delta across the family: each
-    row's sign is flipped for all candidates together -- which keeps the
-    correlation between candidates that share most of a configuration -- and
-    the p-value is the share of sign assignments under which some candidate
-    does at least as well as the winner did (Westfall-Young "max-T"). With one
-    candidate it is the plain sign-flip test; it is never smaller than that.
+    distribution is that of the **largest studentised gain** across the
+    family: each row's sign is flipped for all candidates together -- which
+    keeps the correlation between candidates that share most of a
+    configuration -- and the p-value is the share of sign assignments under
+    which some candidate does at least as well as the winner did
+    (Westfall-Young "max-T"). With one candidate it is the plain sign-flip
+    test; it is never smaller than that.
+
+    Each candidate's statistic is ``sum(d) / sqrt(sum(d ** 2))``: its total
+    gain in units of its own noise. The denominator does not change when
+    signs are flipped, so the test stays exact, and it puts every candidate
+    on one scale. Comparing raw sums instead lets a rival that merely
+    *changes many rows* -- thirty flips in both directions, no gain -- swing
+    further under the null than a clean winner that fixes twelve rows and
+    breaks none, and so mask it: with fifty such rivals on sixty rows the raw
+    version discarded that winner 96% of the time, worse than dividing the
+    level by fifty.
 
     A candidate that is clearly *worse* than the baseline is left out of the
     family (the recentring of Hansen's test for superior predictive ability:
@@ -389,27 +400,35 @@ def selection_adjusted_p_value(
     Exact for up to 12 changed rows, a seeded Monte Carlo estimate above.
     """
     n = len(best)
-    observed = sum(best)
-    vectors: list[tuple[float, ...]] = []
+    observed_sum = sum(best)
+    best_norm = math.sqrt(sum(d * d for d in best))
+    if observed_sum <= _TIE or best_norm <= _TIE:
+        return 1.0
+    observed = observed_sum / best_norm
+    threshold = observed - 1e-9
+    columns: list[list[float]] = []
     seen: set[tuple[float, ...]] = set()
     first = tuple(best)
+    used: list[tuple[float, ...]] = []
     for candidate in [first, *family]:
         vector = candidate if candidate is first else tuple(candidate)
         if len(vector) != n or vector in seen:
             continue
         seen.add(vector)
-        # A candidate whose deltas cannot add up to the winner's total under
-        # any signs can never be the maximum that reaches it.
-        if sum(abs(d) for d in vector) < observed - _TIE:
+        norm = math.sqrt(sum(d * d for d in vector))
+        if norm <= _TIE:
+            continue
+        # A candidate that cannot reach the winner's statistic under any signs
+        # (every changed row counted in its favour) can never be the maximum.
+        if sum(abs(d) for d in vector) / norm < threshold:
             continue
         if vector is not first and _clearly_worse(vector):
             continue
-        vectors.append(vector)
-    rows = [i for i in range(n) if any(abs(v[i]) > _TIE for v in vectors)]
-    if not rows or observed <= _TIE:
+        used.append(tuple(d / norm for d in vector))
+    rows = [i for i in range(n) if any(abs(v[i]) > _TIE for v in used)]
+    if not rows:
         return 1.0
-    columns = [[v[i] for i in rows] for v in vectors]
-    threshold = observed - _TIE
+    columns = [[v[i] for i in rows] for v in used]
 
     def reached(signs: Sequence[float]) -> bool:
         for column in columns:

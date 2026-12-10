@@ -136,6 +136,19 @@ def _unwrap_crewai_output(value: Any) -> Any:
     return getattr(value, "raw", None)
 
 
+def _is_openai_agents_item(value: Any) -> bool:
+    """OpenAI Agents SDK run item: wraps a Responses item as ``raw_item``."""
+    return (
+        not isinstance(value, Mapping)
+        and hasattr(value, "agent")
+        and getattr(value, "raw_item", None) is not None
+    )
+
+
+def _unwrap_openai_agents_item(value: Any) -> Any:
+    return value.raw_item
+
+
 def _is_crewai_task_output(value: Any) -> bool:
     """CrewAI ``TaskOutput``: one task's raw text plus the task it answers."""
     return (
@@ -221,14 +234,17 @@ def _unwrap_claude_result_message(value: Any) -> Any:
 #: ``content`` beside them.
 _TOOL_ITEM_TYPES = frozenset(
     {
-        "function_call",
         "function_call_output",
-        "computer_call",
         "computer_call_output",
         "reasoning",
         "tool_result",
     }
 )
+
+#: Item ``type`` values that are the *assistant* calling a tool: a turn of the
+#: agent's that carries no answer. A run whose last assistant item is one of
+#: these stopped on a tool call.
+_TOOL_CALL_ITEM_TYPES = frozenset({"function_call", "computer_call"})
 
 _ASSISTANT_ROLES = frozenset({"assistant", "ai", "model", "aimessage", "assistantmessage"})
 _OTHER_ROLES = frozenset(
@@ -289,6 +305,8 @@ def _message_role(item: Any) -> str | None:
     if isinstance(item, Mapping):
         if item.get("type") in _TOOL_ITEM_TYPES:
             return "other"
+        if item.get("type") in _TOOL_CALL_ITEM_TYPES and "call_id" in item:
+            return "assistant"
         if not ("content" in item or "parts" in item):
             return None
         for key in ("role", "type"):
@@ -297,8 +315,15 @@ def _message_role(item: Any) -> str | None:
                 return role
         return None
     try:
+        raw_item = getattr(item, "raw_item", None)
+        if raw_item is not None and hasattr(item, "agent"):
+            # OpenAI Agents SDK run item (MessageOutputItem, ToolCallItem, ...):
+            # the role is the wrapped Responses item's.
+            return _message_role(raw_item)
         if getattr(item, "type", None) in _TOOL_ITEM_TYPES:
             return "other"
+        if getattr(item, "type", None) in _TOOL_CALL_ITEM_TYPES and hasattr(item, "call_id"):
+            return "assistant"
         kind = getattr(item, "kind", None)  # Pydantic AI ModelRequest / ModelResponse
         if kind in ("request", "response") and hasattr(item, "parts"):
             return "assistant" if kind == "response" else "other"
@@ -341,6 +366,12 @@ def _turn_is_empty(item: Any) -> bool:
     not know how to read -- that falls back to scanning the stream as before
     rather than declaring the answer empty.
     """
+    raw_item = None if isinstance(item, Mapping) else getattr(item, "raw_item", None)
+    if raw_item is not None and hasattr(item, "agent"):
+        return _turn_is_empty(raw_item)
+    item_type = item.get("type") if isinstance(item, Mapping) else getattr(item, "type", None)
+    if item_type in _TOOL_CALL_ITEM_TYPES:
+        return True
     if isinstance(item, Mapping):
         if "content" not in item and "parts" not in item:
             return False
@@ -540,6 +571,7 @@ def _parts_text(parts: Sequence[Any]) -> str | None:
 _BUILTIN_EXTRACTORS: list[tuple[str, ExtractorPredicate, ExtractorFn]] = [
     ("pydantic_ai_result", _is_pydantic_ai_result, _unwrap_pydantic_ai_result),
     ("openai_agents_result", _is_openai_agents_result, _unwrap_openai_agents_result),
+    ("openai_agents_item", _is_openai_agents_item, _unwrap_openai_agents_item),
     ("crewai_output", _is_crewai_output, _unwrap_crewai_output),
     ("crewai_task_output", _is_crewai_task_output, _unwrap_crewai_output),
     ("pydantic_ai_model_response", _is_model_response, _unwrap_model_response),
@@ -767,6 +799,8 @@ def _unwrap_stream(value: Sequence[Any], depth: int) -> Any:
             # When it cannot be peeled here (a plain ``{"role", "content"}``
             # dict), the stream goes back whole and text extraction -- which
             # applies the same role rules -- reads the answer out of it.
+            if _turn_is_empty(item):
+                return ""  # the run stopped on a tool call, or said nothing
             unwrapped = _unwrap_envelope(item, depth - 1)
             if unwrapped is item or unwrapped is None or unwrapped == "":
                 return value
