@@ -168,8 +168,8 @@ read *Behaviour changes* first.
   `Firewall`, `AdversarialDefense` and `PolicyEnforcer`;
   `scripts/detector_benchmark.py` with a labelled corpus and a
   precision/recall table in `docs/security.md`.
-- **Bindings:** `trusted_roles`, `max_scan_seconds` and `min_confidence` on
-  every adapter and binding factory; a generated "What each binding governs"
+- **Bindings:** `trusted_roles` and `max_scan_seconds` on every adapter and
+  binding factory; detector advisories reach the observer; a generated "What each binding governs"
   table in `docs/integrations.md`.
 - **Project:** `docs/production.md`; a public-API snapshot test and deprecation
   policy; CI jobs for `pip-audit`, CodeQL, macOS and Windows tests and a docs

@@ -336,7 +336,11 @@ only for an identical grading call -- same model, scale, `samples`, rubric,
 criteria, input, output and reference -- so changing the rubric or the agent's
 answer re-grades it. A cached verdict has `metadata["cached"]` and no `usage`
 (nothing was spent); failed gradings are never cached. In a training config
-these are `judge.samples` and `judge.cache`.
+these are `judge.samples` and `judge.cache`. To share one cache between
+several judges, build a `VerdictCache(path)` and pass it as `cache=` to each;
+its `hits` and `misses` say how much it saved. A training config is checked
+before anything is spent by `validate_training_config(config)` (from
+`adapt_agent.optimization.config`), which is what `adapt train --check` runs.
 
 **Stay under the rate limit.** Every provider takes `requests_per_minute=`
 and `tokens_per_minute=` (or a shared `rate_limiter=RateLimiter(...)`) and
