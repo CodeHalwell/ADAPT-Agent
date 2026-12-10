@@ -244,6 +244,10 @@ def row_scores(report: EvaluationReport | None) -> list[float | None] | None:
         seen += 1
         if result.transient or primary in result.transient_metrics:
             continue
+        if primary in getattr(result, "not_applicable", ()):
+            # The primary metric had nothing to say about this row (no
+            # reference to compare with); it pairs with nothing.
+            continue
         scores[result.index] = float(result.scores.get(primary, 0.0))
     return scores if seen == n_rows else None
 

@@ -4545,6 +4545,7 @@ def _report_from_data(data: dict[str, Any]) -> EvaluationReport:
     for raw in data.get("results", []):
         kept = {k: v for k, v in raw.items() if k in result_fields}
         kept["transient_metrics"] = tuple(kept.get("transient_metrics") or ())
+        kept["not_applicable"] = tuple(kept.get("not_applicable") or ())
         results.append(ExampleResult(**kept))
     report_fields = {f.name for f in dataclasses.fields(EvaluationReport)}
     kept = {k: v for k, v in data.items() if k in report_fields and k != "results"}

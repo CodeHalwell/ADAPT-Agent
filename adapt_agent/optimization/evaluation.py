@@ -261,6 +261,16 @@ def _row_id(example: Example) -> str | None:
     return None if value is None else str(value)
 
 
+def _is_not_applicable(exc: BaseException) -> bool:
+    """Whether ``exc`` is a metric declaring itself not applicable to a row.
+
+    Matched by class name through the MRO rather than by import, so a metric
+    module that defines its own ``MetricNotApplicable`` (or an older
+    ``adapt_agent.optimization.metrics`` without one) behaves the same.
+    """
+    return any(cls.__name__ == "MetricNotApplicable" for cls in type(exc).__mro__)
+
+
 def _percentile(values: list[float], q: float) -> float:
     """Nearest-rank percentile; ``0.0`` for no values."""
     if not values:
@@ -804,8 +814,9 @@ class EvaluationHarness:
         # time; see `_judge_usage`.
         self._attribute_judge_usage = concurrency <= 1
         self._last_judge_usage = {
-            id(m): getattr(getattr(getattr(m, "judge", None), "complete", None), "last_usage", None)
+            (id(m), id(provider)): getattr(provider, "last_usage", None)
             for m in self.metrics
+            for provider in self._providers_of(m)
         }
 
     @staticmethod
@@ -1452,6 +1463,7 @@ class EvaluationHarness:
                 output=text if self.capture_output else None,
                 scores={},
                 transient_metrics=[],
+                not_applicable=[],
                 metric_errors={},
                 usage=extract_usage(output),
             )
@@ -1461,6 +1473,7 @@ class EvaluationHarness:
             output=scored["output"] if self.capture_output else None,
             scores=scored["scores"],
             transient_metrics=scored["transient_metrics"],
+            not_applicable=scored["not_applicable"],
             metric_errors=scored["metric_errors"],
             usage=scored["usage"],
         )
@@ -1484,8 +1497,17 @@ class EvaluationHarness:
                 r["scores"][metric.name]
                 for r in scored_turns
                 if metric.name not in r["transient_metrics"]
+                and metric.name not in r.get("not_applicable", ())
             ]
             scores[metric.name] = sum(samples) / len(samples) if samples else 0.0
+        # A metric is not applicable to the conversation only when it applied
+        # to none of its scored turns; one applicable turn is a measurement.
+        not_applicable = [
+            metric.name
+            for metric in self.metrics
+            if all(metric.name in r.get("not_applicable", ()) for r in scored_turns)
+        ]
+        transient_metrics = [m for m in transient_metrics if m not in not_applicable]
         metric_errors: dict[str, str] = {}
         for r in scored_turns:
             for name, message in r["metric_errors"].items():
@@ -1509,7 +1531,7 @@ class EvaluationHarness:
             attempts=attempts,
             metric_errors=metric_errors,
             usage=usage or None,
-            turns=[{k: v for k, v in r.items() if k != "transient_metrics"} for r in records],
+            turns=[{k: v for k, v in r.items() if k not in ("transient_metrics", "not_applicable")} for r in records],
             row_id=_row_id(example),
         )
 
@@ -1524,7 +1546,7 @@ class EvaluationHarness:
     ) -> ExampleResult:
         result = self._error_result(index, example, latency, exc, attempts=attempts)
         result.error = f"turn {len(records)}: {exc}"
-        result.turns = [{k: v for k, v in r.items() if k != "transient_metrics"} for r in records]
+        result.turns = [{k: v for k, v in r.items() if k not in ("transient_metrics", "not_applicable")} for r in records]
         return result
 
     def _score_with_metric(
@@ -1591,6 +1613,11 @@ class EvaluationHarness:
                 # Consuming at the single entrance rather than at each exit is
                 # what makes that unable to recur.
                 carried = consume_declared_fallback(exc)
+                if _is_not_applicable(exc):
+                    # Not a failure of any kind: the metric is saying this row
+                    # is outside its remit. The caller records that.
+                    consume_retries_exhausted(exc)
+                    raise
                 if is_fatal_metric_error(exc):
                     consume_retries_exhausted(exc)
                     raise FatalEvaluationError(
@@ -1693,6 +1720,7 @@ class _Accumulator:
         self._usage: dict[str, float] = {}
         self._n_metric_errors = 0
         self._n_agent_calls = 0
+        self._not_applicable: dict[str, int] = {}
 
     def add(self, result: ExampleResult) -> None:
         self._n_evaluated += 1
@@ -1722,6 +1750,13 @@ class _Accumulator:
         skip = set(result.transient_metrics)
         for name in skip:
             self._transient_by_metric[name] = self._transient_by_metric.get(name, 0) + 1
+        # A metric that declared itself not applicable has no sample on this
+        # row either -- but nothing went wrong, so it is counted separately and
+        # never makes the report incomplete.
+        for name in result.not_applicable:
+            if name not in skip:
+                self._not_applicable[name] = self._not_applicable.get(name, 0) + 1
+        skip |= set(result.not_applicable)
         for name, score in result.scores.items():
             if name in skip:
                 # This metric's own provider call failed; its zero is not a
@@ -1738,6 +1773,7 @@ class _Accumulator:
         if self._unordered:
             self._results.sort(key=lambda r: r.index)
         aggregate = {n: self._sums[n] / self._counts[n] for n in self._sums if self._counts[n]}
+        self._check_applicability()
         # Ensure every metric appears even if all examples errored before scoring.
         for metric in self._harness.metrics:
             aggregate.setdefault(metric.name, 0.0)
@@ -1757,7 +1793,38 @@ class _Accumulator:
             usage=dict(self._usage),
             n_metric_errors=self._n_metric_errors,
             n_agent_calls=self._n_agent_calls,
+            n_not_applicable=dict(self._not_applicable),
         )
+
+    def _check_applicability(self) -> None:
+        """Refuse (primary) or warn (secondary) when a metric applied to no row.
+
+        An aggregate of ``0.0`` over zero samples reads exactly like a real
+        zero. For the primary metric that would have an optimiser search on
+        nothing, so it is an error; for a secondary it is a warning.
+        """
+        if not self._n_evaluated:
+            return
+        for name, count in self._not_applicable.items():
+            if count < self._n_evaluated:
+                continue
+            message = (
+                f"Metric {name!r} was not applicable to any of the {self._n_evaluated} "
+                "row(s) evaluated (for a reference metric: no row has an `expected` value), "
+                "so it measured nothing."
+            )
+            if name == self._harness.primary_metric:
+                raise FatalEvaluationError(
+                    message + " It is the primary metric, so there is no score to report: "
+                    "add `expected` values to the dataset or choose a metric that does not "
+                    "need them.",
+                    metric=name,
+                )
+            warnings.warn(
+                message + " Its aggregate of 0.0 is a placeholder, not a score.",
+                UserWarning,
+                stacklevel=4,
+            )
 
 
 __all__ = [
