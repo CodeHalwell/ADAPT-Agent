@@ -687,3 +687,42 @@ def test_a_normalised_judge_still_takes_fractions() -> None:
 
     judge = LLMJudge(lambda prompt, **kw: '{"score": 0.8}', score_is_normalized=True)
     assert judge.score("q", "a").score == pytest.approx(0.8)
+
+
+def test_reports_show_a_not_applicable_metric_as_skipped_not_failed() -> None:
+    """The placeholder zero of a metric that had no reference is not a failure."""
+    import xml.etree.ElementTree as ET
+
+    from adapt_agent.optimization import evaluate_agent
+    from adapt_agent.optimization.reporting import compare_runs, results_document, to_junit
+
+    rows = [
+        {"id": "labelled", "input": "a", "expected": "a"},
+        {"id": "unlabelled", "input": "b"},
+    ]
+    report = evaluate_agent(lambda text: text, rows, metrics=["exact_match"])
+    assert report.n_not_applicable == {"exact_match": 1}
+
+    document = results_document(report)
+    by_id = {row["id"]: row for row in document["rows"]}
+    assert by_id["unlabelled"]["not_applicable"] == ["exact_match"]
+    assert by_id["labelled"]["not_applicable"] == []
+    assert document["summary"]["n_not_applicable"] == {"exact_match": 1}
+
+    root = ET.fromstring(to_junit(report))
+    suite = root if root.tag == "testsuite" else root.find("testsuite")
+    assert (suite.get("tests"), suite.get("failures"), suite.get("skipped")) == ("2", "0", "1")
+    skipped = [case for case in suite.iter("testcase") if case.find("skipped") is not None]
+    assert [case.get("name") for case in skipped] == ["row 1 [unlabelled]"]
+    assert "not applicable" in skipped[0].find("skipped").get("message")
+
+    # A row that gains a label is a new measurement, not an improvement on the
+    # placeholder; one that loses it is not a regression.
+    labelled = evaluate_agent(
+        lambda text: text,
+        [rows[0], {"id": "unlabelled", "input": "b", "expected": "b"}],
+        metrics=["exact_match"],
+    )
+    for baseline, current in ((report, labelled), (labelled, report)):
+        diff = compare_runs(baseline, current)
+        assert diff.regressed_rows == [] and diff.improved_rows == []

@@ -869,7 +869,8 @@ regression behind a repeated id still counts.
   results.
 * JUnit: a case fails below its threshold (`--fail-under` values; default the
   harness's `failure_threshold`, 1.0) with expected / actual / input in the
-  body; an agent exception is an `<error>`; a transient row is `<skipped>`.
+  body; an agent exception is an `<error>`; a transient row is `<skipped>`,
+  and so is a metric that did not apply to a row (no `expected`).
   The document is capped (5 MB by default): past the cap failure bodies are
   dropped, never cases, so the counts stay exact.
 * Rows are matched across runs by their dataset **`id`** -- give rows one.
