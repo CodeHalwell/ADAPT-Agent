@@ -138,6 +138,7 @@ def test_aevaluate_does_not_score_on_the_event_loop():
     assert elapsed < delay * 3, "scoring serialised on the event loop"
 
 
+@pytest.mark.timing
 def test_a_blocking_sync_generator_is_drained_off_the_loop():
     """Creating the generator is cheap; iterating it is where a streaming sync
     SDK blocks, so offloading only creation still stalls the loop."""
@@ -175,6 +176,7 @@ def test_a_blocking_sync_generator_is_drained_off_the_loop():
     assert ticks >= 5, "the event loop was blocked while draining the generator"
 
 
+@pytest.mark.timing
 def test_aexecute_does_not_block_the_loop_on_a_sync_agent():
     """A framework with no async entry point still reaches `aexecute`.
 
