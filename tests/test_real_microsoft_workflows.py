@@ -111,6 +111,27 @@ def test_parallel_rows_are_isolated_and_live_conversation_is_preserved():
     assert [m.text for m in editor.client.calls[-1] if m.role == "user"] == ["live", "next"]
 
 
+@pytest.mark.parametrize("build_target", [framework_runner, OptimizableAgent.from_agent])
+def test_a_workflow_that_already_ran_is_refused_when_the_target_is_built(build_target):
+    workflow, editor = build("chain")
+    run_sync(workflow.run("live"))
+    calls = len(editor.client.calls)
+    with pytest.raises(ValueError, match="fresh, idle Microsoft workflow"):
+        build_target(workflow)
+    assert len(editor.client.calls) == calls
+
+
+@pytest.mark.parametrize("build_target", [framework_runner, OptimizableAgent.from_agent])
+def test_a_workflow_that_cannot_be_copied_is_refused_when_the_target_is_built(build_target):
+    import threading
+
+    workflow, editor = build("chain")
+    workflow.get_executors_list()[0].guard = threading.Lock()
+    with pytest.raises(ValueError, match="Cannot isolate this Microsoft workflow"):
+        build_target(workflow)
+    assert not editor.client.calls
+
+
 @pytest.mark.parametrize("stored", ["state", "service_session_id"])
 def test_idle_workflow_with_an_existing_session_is_rejected_before_execution(stored):
     reader = agent("reader", "notes")

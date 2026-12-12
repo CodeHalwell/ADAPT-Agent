@@ -42,8 +42,11 @@ them.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from functools import partial
 from typing import Any
 
@@ -79,8 +82,9 @@ def framework_runner(
             ...), a governed adapter, or any callable. For Google ADK prefer
             :func:`adk_runner`, which handles sessions and message packing.
         input_adapter: ``"auto"`` (default) applies :func:`langgraph_inputs`
-            when the agent is detected as a LangGraph graph and nothing
-            otherwise. Pass a callable for custom adaptation or ``None`` to
+            when the agent is a compiled LangGraph graph and nothing otherwise
+            (an LCEL chain, chat model or ``RunnableLambda`` gets its input
+            unchanged). Pass a callable for custom adaptation or ``None`` to
             disable.
         output_extractor: Applied to each raw result;
             :func:`~adapt_agent.optimization.extractors.extract_output_text`
@@ -114,12 +118,16 @@ def framework_runner(
         return _adapted
     from adapt_agent.optimization.introspection import detect
     from adapt_agent.optimization.introspection.microsoft_agent_framework import (
+        check_isolatable,
         run_workflow,
         workflow_of,
     )
 
     runner: Callable[[Any], Any]
     if workflow_of(agent) is not None:
+        # Fail here, once, rather than on every row: the harness records a
+        # per-row isolation failure as a zero score, not a stop.
+        check_isolatable(agent)
         runner = partial(run_workflow, agent)
     elif detect(agent) == "langgraph" and getattr(agent, "checkpointer", None):
         runner = partial(_invoke_fresh_thread, agent)
@@ -402,12 +410,15 @@ def _resolve_input_adapter(
         # Local import: introspection loads its (framework-free) sub-modules on
         # first use; keep that off this module's import path.
         from adapt_agent.optimization.introspection import detect
+        from adapt_agent.optimization.introspection.langgraph import is_compiled_graph
 
         try:
             detected = detect(agent)
         except Exception:
             detected = None
-        return langgraph_inputs if detected == "langgraph" else None
+        # A plain LangChain runnable is detected as "langgraph" too, but takes
+        # its input as it comes: a chain's prompt variables, a chat model's text.
+        return langgraph_inputs if detected == "langgraph" and is_compiled_graph(agent) else None
     raise ValueError(f"input_adapter must be a callable, None, or 'auto', got {input_adapter!r}")
 
 
@@ -442,12 +453,34 @@ def _ensure_session(runner: Any, app_name: str, user_id: str, session_id: str) -
     service = getattr(runner, "session_service", None)
     if service is None:
         return
+    # The async method first: ADK logs every call of the sync twin as deprecated.
     create = getattr(service, "create_session", None)
     if not callable(create):
         create = getattr(service, "create_session_sync", None)
     if not callable(create):
         return
-    _materialize(create(app_name=app_name, user_id=user_id, session_id=session_id))
+    _outside_running_loop(lambda: create(app_name=app_name, user_id=user_id, session_id=session_id))
+
+
+def _outside_running_loop(call: Callable[[], Any]) -> Any:
+    """Run ``call`` and materialise its result, even from inside a running loop.
+
+    A synchronous runner is often called from a thread that is already running
+    an event loop -- a notebook cell, an async web handler -- where a coroutine
+    cannot be run to completion. There it runs on a short-lived helper thread
+    with its own loop, so the async-only session API works from both places.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return _materialize(call())
+    from adapt_agent.adapters._governed import _aresolve_result
+
+    async def _complete() -> Any:
+        return await _aresolve_result(call())
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(copy_context().run, asyncio.run, _complete()).result()
 
 
 def _adk_user_message(input_data: Any) -> Any:

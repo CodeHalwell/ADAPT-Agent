@@ -376,11 +376,15 @@ def _default_agent_runner(agent: Any) -> Callable[[Any], Any]:
     native outputs exactly as before.
     """
     # Imported lazily to keep this module import-light.
+    from adapt_agent.optimization.introspection.langgraph import is_compiled_graph
     from adapt_agent.optimization.runners import delegated_framework, framework_runner
 
     if delegated_framework(agent) is not None:
         return framework_runner(agent)
-    if detect(agent) in {"langgraph", "microsoft_agent_framework"}:
+    kind = detect(agent)
+    # A LangChain runnable that is not a graph (an LCEL chain, a chat model) is
+    # detected as "langgraph" for its tunable prompts, but runs as it always did.
+    if kind == "microsoft_agent_framework" or (kind == "langgraph" and is_compiled_graph(agent)):
         return framework_runner(agent, output_extractor=None)
     return resolve_runner(agent)
 

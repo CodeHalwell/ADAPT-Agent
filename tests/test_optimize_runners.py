@@ -6,6 +6,7 @@ on); no agent framework is imported or required.
 
 import pytest
 
+from adapt_agent.optimization import OptimizableAgent
 from adapt_agent.optimization.runners import (
     AUTO,
     adk_runner,
@@ -219,6 +220,46 @@ def test_adk_runner_awaits_async_session_creation():
     run = adk_runner(fake, message_factory=lambda s: s)
     assert run("hi") == "final: hi"
     assert len(fake.session_service.created) == 1
+
+
+@pytest.mark.parametrize("asynchronous", [True, False])
+def test_adk_runner_creates_sessions_inside_a_running_loop(asynchronous):
+    # A notebook cell or an async web handler: the calling thread is already
+    # running a loop, where the async session API cannot be run to completion.
+    import asyncio
+
+    fake = _FakeRunner(asynchronous_sessions=asynchronous)
+    run = adk_runner(fake, message_factory=lambda s: s)
+
+    async def cell():
+        return run("hi")
+
+    assert asyncio.run(cell()) == "final: hi"
+    assert len(fake.session_service.created) == 1
+
+
+def test_adk_agent_runs_inside_a_running_loop():
+    import asyncio
+
+    pytest.importorskip("google.adk")
+    from google.adk.agents import LlmAgent
+    from google.adk.models.base_llm import BaseLlm
+    from google.adk.models.llm_response import LlmResponse
+    from google.genai import types
+
+    class Echo(BaseLlm):
+        model: str = "echo"
+
+        async def generate_content_async(self, llm_request, stream=False):
+            text = llm_request.contents[-1].parts[0].text
+            yield LlmResponse(content=types.Content(role="model", parts=[types.Part(text=text)]))
+
+    run = OptimizableAgent.from_agent(LlmAgent(name="echo", model=Echo())).run
+
+    async def cell():
+        return run("inside a loop")
+
+    assert asyncio.run(cell()) == "inside a loop"
 
 
 def test_adk_runner_custom_user_id():

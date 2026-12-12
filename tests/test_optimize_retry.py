@@ -1073,7 +1073,7 @@ def test_optimize_surfaces_an_incomplete_validation_end_to_end(optimizer_name: s
 
 @pytest.mark.parametrize("optimizer_name", ["GridSearchOptimizer", "PipelineOptimizer"])
 def test_optimize_reports_a_clean_validation_as_complete(optimizer_name: str) -> None:
-    train = GoldenDataset([Example(inputs="v_ok", expected="ok")])
+    train = GoldenDataset([Example(inputs="q0", expected="ok")])
     val = GoldenDataset([Example(inputs="v_ok", expected="ok")])
     agent = _tunable_agent(set())
     harness = EvaluationHarness([exact_match()], retry=RetryPolicy(attempts=1))
@@ -1092,7 +1092,7 @@ def test_optimize_re_runs_a_throttled_validation_pass(optimizer_name: str) -> No
     that alone does not pin the wiring. Only the re-run does: this row fails once
     and then succeeds, so a single-shot call reports it partial forever.
     """
-    train = GoldenDataset([Example(inputs="v_ok", expected="ok")])
+    train = GoldenDataset([Example(inputs="q0", expected="ok")])
     val = GoldenDataset(
         [Example(inputs="v_ok", expected="ok"), Example(inputs="v_flaky", expected="ok")]
     )

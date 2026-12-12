@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-12
+
+**Upgrading from 0.7.0:** this release adds multi-agent workflows
+(`AgentWorkflow`) and component-level tuning (`ComponentOptimizer`), and runs
+SDK agents through their own framework runners. Checkpoints written by 0.7.0
+cannot be resumed, and some saved parameter paths change; read *Behaviour
+changes* first.
+
+### Behaviour changes to check before upgrading
+
+- **Checkpoints written by 0.7.0 cannot be resumed.** The harness signature in
+  a checkpoint's header now hashes the scoring code's structure rather than its
+  marshalled bytes, so a 0.7.0 checkpoint raises `CheckpointMismatchError`.
+  Start the run again.
+- **Saved parameter paths change for settings shared between agents.** A
+  Google ADK `generate_content_config` or model object, an OpenAI Agents
+  `ModelSettings` copied with `clone()`, or a CrewAI LLM that several agents
+  share is now bound once, at its first path. Names such as
+  `pipeline.editor.temperature` disappear, and a strict replay of a 0.7.0
+  config that uses them raises `ConfigApplyError`.
+- **`from_agent` runs SDK agents through `framework_runner`.** A compiled
+  LangGraph graph with a checkpointer gets a new thread for every row, even
+  when it has a default thread. A Microsoft Agent Framework workflow runs on a
+  private copy with fresh sessions for every row. A Google ADK agent gets a new
+  `InMemoryRunner` for every row.
+- **A workflow that cannot be isolated is refused up front.** A Microsoft
+  workflow that has already run, holds a used session or cannot be copied
+  raises `ValueError` when the target is built.
+- **Overlapping validation data raises before any agent call.** An explicit
+  `val_dataset` that shares an input with the training rows raises
+  `ValueError` while the validation gate is on (`GoldenDataset.overlap()` lists
+  the rows). Cross-validation raises when there are fewer distinct inputs than
+  folds.
+- **Repeated inputs stay together.** The automatic hold-out and the
+  cross-validation folds keep rows with the same input on one side, so split
+  and fold sizes can differ from 0.7.0 when the golden set has repeats.
+- **Bounded parameters reject non-numeric values** in a strict `apply()`.
+- **Truncated reports fail strict comparisons.** `--fail-on-regression` and
+  `--fail-on-missing` exit with a regression when either run stored only part
+  of its rows.
+- **`from_components` counts more objects as runnable.** OpenAI Agents, Claude
+  Agent SDK and Google ADK agents now count, so a set that used to infer its
+  runner can report that it found two and ask for an explicit `runner`.
+
 ### Added
 
 - `AgentWorkflow` composes SDK agents and Python callables into sequences,
@@ -15,19 +59,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ComponentOptimizer` prioritises components implicated in training failures.
   Set `max_pair_trials` to test two settings together within the evaluation
   budget. The default is zero.
+- `GoldenDataset.split`, `folds` and `fold_indices` take `group_by` to keep
+  related rows on the same side or in the same fold.
 - Examples 16–19 include offline comparisons and configuration replay. The
   optional local Ollama benchmark compares six workflows across seven SDKs.
 
 ### Fixed
 
 - Overlapping validation inputs can no longer produce a verified improvement.
-  Cross-validation rejects inputs shared across folds and measures unchanged
-  agents on folds where no candidate wins.
+  An overlapping `val_dataset` is refused before any agent call, and the
+  automatic hold-out and cross-validation folds keep repeated inputs together
+  instead of rejecting a golden set with repeats.
+- A crashed optimisation run resumes from its checkpoint in a new process. The
+  harness signature no longer depends on file paths, line numbers, hash seeds
+  or whether the scoring code came from a `.pyc` file.
+- LangChain runnables (LCEL chains, chat models, `RunnableLambda`) receive
+  their input unchanged. Only compiled LangGraph graphs get message-state
+  input.
+- Google ADK agents run inside a running event loop (a notebook, an async
+  application).
+- A Microsoft workflow that cannot be isolated is refused when the target is
+  built, rather than scoring 0 on every row.
 - Truncated reports no longer bypass paired comparisons or hide missing cases
   in strict comparisons. Checkpoint reuse accounts for scoring options and
   tags while ignoring cached row checks and compiled patterns.
 - Workflow failures now prioritise the responsible step even when SDK agents
-  share a name. Saved parameter paths stay unchanged.
+  share a name.
 - Per-row judge checks honour the configured rubric. Tool sequence checks
   accept lists. CLI exports include the original configuration fingerprint.
 - Parameter application rolls back failed setters and validates numeric bounds
@@ -3038,7 +3095,8 @@ package that actually installs and is usable end to end.
   optimization, adversarial defense, evaluation, observability, patches, and the
   `adapt-agent` CLI (`info` command).
 
-[Unreleased]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.5.0...v0.5.1

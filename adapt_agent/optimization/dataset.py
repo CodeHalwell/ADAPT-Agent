@@ -47,6 +47,15 @@ def _metadata_key(name: str) -> Any:
     return _key
 
 
+def _groups(examples: Any, group_by: str | Any) -> list[list[Example]]:
+    """Rows sharing a ``group_by`` key, in order of each group's first row."""
+    key = group_by if callable(group_by) else _metadata_key(group_by)
+    groups: dict[str, list[Example]] = {}
+    for example in examples:
+        groups.setdefault(_stable(key(example)), []).append(example)
+    return list(groups.values())
+
+
 @dataclass
 class Example:
     """A single golden record: an input, its expected output, and metadata.
@@ -290,6 +299,7 @@ class GoldenDataset:
         seed: int | None = None,
         shuffle: bool = True,
         stratify_by: str | Any = None,
+        group_by: str | Any = None,
     ) -> tuple[GoldenDataset, GoldenDataset]:
         """Split into ``(train, holdout)`` datasets by fraction.
 
@@ -305,10 +315,27 @@ class GoldenDataset:
                 under-represented by the luck of the shuffle. A group too
                 small to earn a whole row may still get none.
                 ``None`` (default) is a plain split.
+            group_by: Never separate rows that share a key: a metadata key
+                or a callable ``Example -> hashable``, such as
+                ``lambda e: e.inputs`` to keep repeated inputs on one side.
+                Whole groups fill the training side in shuffled order, so
+                the sizes can differ slightly from a plain split; with
+                every group a single row the result is the plain split.
+                Cannot be combined with ``stratify_by``.
         """
         if not 0.0 <= train <= 1.0:
             raise ValueError("train fraction must be between 0 and 1")
+        if group_by is not None and stratify_by is not None:
+            raise ValueError("split() takes stratify_by or group_by, not both")
         source = self.shuffled(seed) if shuffle else self
+        if group_by is not None:
+            cut = int(round(len(source) * train))
+            training: list[Example] = []
+            holdout: list[Example] = []
+            for members in _groups(source, group_by):
+                side = training if len(training) + len(members) <= cut else holdout
+                side.extend(members)
+            return GoldenDataset(training), GoldenDataset(holdout)
         if stratify_by is None:
             cut = int(round(len(source) * train))
             return source[:cut], source[cut:]  # type: ignore[return-value]
@@ -341,14 +368,20 @@ class GoldenDataset:
         return GoldenDataset(kept), GoldenDataset(held)
 
     def folds(
-        self, k: int = 5, *, seed: int | None = None, stratify_by: str | Any = None
+        self,
+        k: int = 5,
+        *,
+        seed: int | None = None,
+        stratify_by: str | Any = None,
+        group_by: str | Any = None,
     ) -> list[tuple[GoldenDataset, GoldenDataset]]:
         """``k`` cross-validation splits: ``[(train, test), ...]``.
 
         Every row is in exactly one ``test`` part, and each ``train`` part is
         the rest. Rows are shuffled with ``seed`` first; with ``stratify_by``
         (a metadata key or a callable, as in :meth:`split`) each group is
-        dealt across the folds in turn so every fold sees every group.
+        dealt across the folds in turn so every fold sees every group. With
+        ``group_by`` rows sharing a key always land in the same fold.
         """
         return [
             (
@@ -357,13 +390,24 @@ class GoldenDataset:
                 ),
                 GoldenDataset(self._examples[i] for i in test),
             )
-            for test in self.fold_indices(k, seed=seed, stratify_by=stratify_by)
+            for test in self.fold_indices(k, seed=seed, stratify_by=stratify_by, group_by=group_by)
         ]
 
     def fold_indices(
-        self, k: int = 5, *, seed: int | None = None, stratify_by: str | Any = None
+        self,
+        k: int = 5,
+        *,
+        seed: int | None = None,
+        stratify_by: str | Any = None,
+        group_by: str | Any = None,
     ) -> list[list[int]]:
-        """The row indices of each of ``k`` test folds (see :meth:`folds`)."""
+        """The row indices of each of ``k`` test folds (see :meth:`folds`).
+
+        With ``group_by`` each group goes whole to the fold with the fewest
+        rows so far (the earliest on a tie), which is the plain round robin
+        when every group is a single row. Raises :class:`ValueError` when
+        there are fewer groups than folds.
+        """
         n = len(self._examples)
         if isinstance(k, bool) or not isinstance(k, int) or k < 2:
             raise ValueError(f"k must be an integer of at least 2, got {k!r}")
@@ -378,8 +422,21 @@ class GoldenDataset:
                 groups.setdefault(_stable(key(self._examples[index])), []).append(index)
             order = [index for members in groups.values() for index in members]
         folds: list[list[int]] = [[] for _ in range(k)]
-        for position, index in enumerate(order):
-            folds[position % k].append(index)
+        if group_by is None:
+            for position, index in enumerate(order):
+                folds[position % k].append(index)
+            return [sorted(fold) for fold in folds]
+        key = group_by if callable(group_by) else _metadata_key(group_by)
+        together: dict[str, list[int]] = {}
+        for index in order:
+            together.setdefault(_stable(key(self._examples[index])), []).append(index)
+        if len(together) < k:
+            raise ValueError(
+                f"cannot cut {n} row(s) into {k} folds without splitting a group: "
+                f"there are only {len(together)} distinct group(s)"
+            )
+        for members in together.values():
+            min(folds, key=len).extend(members)
         return [sorted(fold) for fold in folds]
 
     def fingerprint(self) -> str:
