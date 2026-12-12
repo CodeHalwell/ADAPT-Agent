@@ -157,9 +157,9 @@ To test an actual two-agent handoff, use `--shape sequence --max-calls 216`,
 omit `--check-previous-router` and choose a fresh output directory. This
 reuses the invoice cases from the original prompt study.
 
-To check joint search on all six workflows without a model server, run
-the [scripted SDK tests](../../tests/test_live_component_search.py). Substitute
-any SDK extra and its framework name from the table above.
+To check joint search on all six workflows without a model server, run the
+scripted SDK tests below. Substitute any SDK extra and its framework name
+from the table above.
 
 ```bash
 uv run --isolated --no-project --python 3.12 --with '.[langgraph]' --with pytest \

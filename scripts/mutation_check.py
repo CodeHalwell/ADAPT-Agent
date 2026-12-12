@@ -1059,8 +1059,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "opt-gate-never-rejects",
         _OPTIMIZERS,
-        "if not held_out_gain:",
-        "if False:",
+        "if not self._passes(comparison):\n            # Leave the baseline applied:",
+        "if False:\n            # Leave the baseline applied:",
         "a config that regresses on held-out data is not applied",
         tests=_TESTS_OPTIMIZER_GATE,
     ),

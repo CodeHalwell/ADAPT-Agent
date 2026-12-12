@@ -113,7 +113,7 @@ same task. They do not establish that a larger team improves on one agent.
 
 ### Reproduce the SDK checks
 
-The [matrix](../../tests/test_framework_workflows.py) runs those five shapes
+The test matrix in `tests/test_framework_workflows.py` runs those five shapes
 using real SDK objects with deterministic local responses. Multi-agent cases
 use two separate SDK instances and change only the writer's prompt or goal.
 Five training and five distinct validation inputs exercise selection, restoration,
@@ -138,14 +138,19 @@ uv run --isolated --extra dev --extra langgraph python -m pytest -q -o addopts= 
   tests/test_framework_workflows.py tests/test_real_langgraph_workflows.py -k langgraph
 ```
 
-The shapes are implemented by ADAPT's `AgentWorkflow`. Separate native SDK
-tests exercise [Microsoft workflows](../../tests/test_real_microsoft_workflows.py)
-including group chat and concurrent builders with `agent-framework-orchestrations`
-1.4.2, [compiled LangGraph graphs](../../tests/test_real_langgraph_workflows.py),
-[Google ADK teams and graphs](../../tests/test_real_adk_workflows.py),
-[Pydantic Graph](../../tests/test_real_pydantic_graph.py),
-[OpenAI handoffs](../../tests/test_real_openai_handoff.py) and a
-[standalone CrewAI agent](../../tests/test_real_crewai_single.py).
+The matrix uses ADAPT's `AgentWorkflow`. To test a native SDK workflow, use
+the corresponding file from the [test directory](../../tests/) and filter
+in the command above.
+
+| Native SDK workflow | Test file | Filter |
+| --- | --- | --- |
+| Microsoft workflows, including group chat and concurrent builders with `agent-framework-orchestrations` 1.4.2 | `tests/test_real_microsoft_workflows.py` | `-k microsoft` |
+| Google ADK teams and graphs | `tests/test_real_adk_workflows.py` | `-k "adk or google"` |
+| Pydantic Graph | `tests/test_real_pydantic_graph.py` | `-k pydantic` |
+| Compiled LangGraph graphs | `tests/test_real_langgraph_workflows.py` | `-k langgraph` |
+| OpenAI handoffs | `tests/test_real_openai_handoff.py` | `-k openai` |
+| Standalone CrewAI agent | `tests/test_real_crewai_single.py` | `-k crewai` |
+
 The [Claude CLI test](../../tests/test_real_claude_cli.py) uses the SDK's
 bundled binary and checks the actual system prompt sent to a local HTTP stub.
 It needs permission to listen on loopback. It uses a temporary home and a
