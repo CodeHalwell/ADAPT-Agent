@@ -50,6 +50,7 @@ import asyncio
 import contextvars
 import dataclasses
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -5545,12 +5546,37 @@ def _code_identity(code: types.CodeType) -> list[Any]:
     same metric then hashed differently after an edit elsewhere in its file, in
     a restarted notebook kernel, or once its module was loaded from ``.pyc``,
     and every one of those refused a resume as "a different harness".
+
+    How the arguments bind is part of it: ``def score(output, *expected)``
+    compiles to the same bytecode as ``(output, expected)`` but scores a tuple.
     """
     return [
         code.co_code.hex(),
         list(code.co_names),
         [_constant_identity(c) for c in code.co_consts],
+        [code.co_argcount, code.co_posonlyargcount, code.co_kwonlyargcount],
+        list(code.co_varnames[: _bound_argument_count(code)]),
+        code.co_flags & _CALLING_FLAGS,
     ]
+
+
+#: Code flags that change how a call binds its arguments or what it returns.
+#: Not the others: a ``from __future__`` import, say, changes no score.
+_CALLING_FLAGS = (
+    inspect.CO_VARARGS
+    | inspect.CO_VARKEYWORDS
+    | inspect.CO_GENERATOR
+    | inspect.CO_COROUTINE
+    | inspect.CO_ASYNC_GENERATOR
+    | inspect.CO_ITERABLE_COROUTINE
+)
+
+
+def _bound_argument_count(code: types.CodeType) -> int:
+    """How many leading ``co_varnames`` are parameters, ``*args`` and ``**kwargs`` included."""
+    count = code.co_argcount + code.co_kwonlyargcount
+    count += bool(code.co_flags & inspect.CO_VARARGS)
+    return count + bool(code.co_flags & inspect.CO_VARKEYWORDS)
 
 
 def _constant_identity(value: Any) -> Any:

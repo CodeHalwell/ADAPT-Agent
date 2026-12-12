@@ -55,6 +55,12 @@ def test_the_signature_ignores_where_the_code_lives():
         METRIC.replace(".lower()", ".upper()"),  # only an attribute name
         METRIC.replace('"correct", ', ""),  # a set member
         METRIC.replace(".strip()", ".rstrip()"),  # inside the nested lambda
+        # How the arguments bind, with the body unchanged.
+        METRIC.replace("(output, expected)", "(output, *expected)"),
+        METRIC.replace("(output, expected)", "(output, **expected)"),
+        METRIC.replace("(output, expected)", "(output, *, expected)"),
+        METRIC.replace("(output, expected)", "(output, expected, /)"),
+        METRIC.replace("(output, expected)", "(output, reference)"),
     ],
 )
 def test_the_signature_still_sees_a_change_to_the_scoring_code(changed):
