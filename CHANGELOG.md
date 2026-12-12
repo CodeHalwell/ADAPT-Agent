@@ -24,7 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Cross-validation rejects inputs shared across folds and measures unchanged
   agents on folds where no candidate wins.
 - Truncated reports no longer bypass paired comparisons or hide missing cases
-  in strict comparisons. Checkpoint reuse accounts for scoring options and tags.
+  in strict comparisons. Checkpoint reuse accounts for scoring options and
+  tags while ignoring cached row checks and compiled patterns.
+- Workflow failures now prioritise the responsible step even when SDK agents
+  share a name. Saved parameter paths stay unchanged.
 - Per-row judge checks honour the configured rubric. Tool sequence checks
   accept lists. CLI exports include the original configuration fingerprint.
 - Parameter application rolls back failed setters and validates numeric bounds

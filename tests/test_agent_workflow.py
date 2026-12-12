@@ -3,6 +3,7 @@
 import asyncio
 from contextvars import ContextVar
 from threading import Barrier
+from types import SimpleNamespace
 
 import pytest
 
@@ -107,6 +108,19 @@ def test_nested_targets_only_include_selected_components_and_keep_live_bindings(
     assert target.run("ing") == "FINALING" and param.read() == "final"
     target.restore(baseline)
     assert target.run("ing") == "DRAFTING"
+
+
+def test_dotted_sibling_name_cannot_claim_an_sdk_agents_parameters():
+    editor = SimpleNamespace(name="editor", instructions="draft", handoffs=[], tools=[])
+    workflow = AgentWorkflow(
+        {"write": editor, "write.editor": str.upper},
+        runners={"write": lambda _: editor.instructions},
+    )
+    target = workflow.sequence("write", "write.editor")
+    parameter = target.search_space["write.editor.instructions"]
+    assert parameter.component == "write"
+    target.apply({parameter.name: "final"})
+    assert target.run("input") == "FINAL"
 
 
 def test_wrap_preserves_non_callable_orchestrator_with_separate_components():

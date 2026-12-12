@@ -198,6 +198,9 @@ Only the input reaches the workflow.
 * Use execution order for the expected `stages` mapping. The first mismatch
   is a diagnostic hint. If all labels match, the final component receives the
   failure. Tied or unassigned parameters retain declaration order.
+* Use workflow step names for attribution, even if two SDK agents share a
+  native name. A parameter such as `write.editor.instructions` belongs to
+  the `write` step. Saved configurations keep the full parameter path.
 * A named join can receive credit or blame. An inline join has no component
   name. For repeated speakers or graph cycles, `stages` keeps the final value
   per role and `steps` contains every visit in order.
@@ -1267,8 +1270,10 @@ The validation gate rejects candidates when any held-out input occurs in
 training. Cross-validation raises an error for an input shared across folds.
 Keep `max_results` at least as large as each split so the optimiser can compare
 paired scores. It declines to apply a candidate when those records are missing.
-Changing a built-in metric option such as exact-match normalisation, or adding,
-changing or removing `checkpoint_tag`, requires a new checkpoint.
+You can resume with the same harness after `checks()` has resolved row checks
+or `regex_match()` has cached patterns. Changing a scoring option such as
+exact-match normalisation, a fixed regex pattern or its flags requires a new
+checkpoint. The same applies if you add, change or remove `checkpoint_tag`.
 
 See `examples/06_optimize_with_golden_dataset.py` for a complete, offline,
 runnable walkthrough.

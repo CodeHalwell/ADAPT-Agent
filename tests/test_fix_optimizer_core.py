@@ -32,7 +32,7 @@ from adapt_agent.optimization import (
     load_tuned_config,
     make_default_optimizer,
 )
-from adapt_agent.optimization.metrics import exact_match
+from adapt_agent.optimization.metrics import checks, exact_match, field_match, regex_match
 
 
 def harness() -> EvaluationHarness:
@@ -825,3 +825,58 @@ def test_resume_checks_metric_options_and_tag_presence(tmp_path, before, after, 
     assert run(*before) == run(*before) == 1
     with pytest.raises(CheckpointMismatchError, match=reason):
         run(*after)
+
+
+@pytest.mark.parametrize(
+    "factory,expected",
+    [
+        (checks, "GOOD"),
+        (regex_match, "GOOD"),
+        (lambda: field_match("value", check="regex_match"), {"value": "GOOD"}),
+    ],
+)
+def test_resume_with_warm_and_fresh_metric_caches(tmp_path, factory, expected):
+    data = GoldenDataset(Example(f"q{i}", expected, {"check": "exact_match"}) for i in range(8))
+
+    def run(scoring):
+        calls = []
+        _, agent = prompt_agent(calls=calls)
+        target = agent
+        if isinstance(expected, dict):
+            target = OptimizableAgent.from_callable(
+                lambda q: {"value": agent.run(q)}, parameters=agent.parameters
+            )
+        optimizer = GridSearchOptimizer(
+            scoring, repeats=1, checkpoint_path=tmp_path / "resume.jsonl"
+        )
+        assert optimizer.optimize(target, data).best_score == 1
+        return len(calls)
+
+    harness = EvaluationHarness(factory())
+    initial = run(harness)
+    assert run(harness) == run(EvaluationHarness(factory())) < initial
+
+
+@pytest.mark.parametrize(
+    "first,changed",
+    [
+        (checks(), checks(aggregate="mean")),
+        (checks(), checks(default=exact_match(normalize=False))),
+        (regex_match(), regex_match(flags=0)),
+        (regex_match("GOOD"), regex_match("BAD")),
+        (regex_match("GOOD", untrusted=True), regex_match("BAD", untrusted=True)),
+    ],
+)
+def test_resume_rejects_different_metric_settings_before_agent_calls(tmp_path, first, changed):
+    from adapt_agent.exceptions import CheckpointMismatchError
+
+    path = tmp_path / "resume.jsonl"
+    _, target = prompt_agent()
+    GridSearchOptimizer(EvaluationHarness(first), checkpoint_path=path).optimize(target, rows(8))
+    calls = []
+    _, fresh = prompt_agent(calls=calls)
+    with pytest.raises(CheckpointMismatchError, match="harness"):
+        GridSearchOptimizer(EvaluationHarness(changed), checkpoint_path=path).optimize(
+            fresh, rows(8)
+        )
+    assert not calls

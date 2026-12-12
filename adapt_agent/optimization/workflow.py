@@ -12,7 +12,7 @@ from typing import Any
 
 from adapt_agent.adapters._governed import _resolve_result
 from adapt_agent.optimization.evaluation import resolve_runner
-from adapt_agent.optimization.introspection import detect
+from adapt_agent.optimization.introspection import detect, introspect_components
 from adapt_agent.optimization.parameters import _detach
 from adapt_agent.optimization.runners import framework_runner
 from adapt_agent.optimization.target import OptimizableAgent
@@ -94,6 +94,12 @@ class AgentWorkflow:
         if not names:
             raise ValueError("Select at least one workflow step")
         components = {key: self.components[key] for key in names}
+        discovered = [
+            replace(param, component=key)
+            for key, child in components.items()
+            if not isinstance(child, OptimizableAgent)
+            for param in introspect_components({key: child})
+        ]
         nested = [
             replace(
                 param,
@@ -106,9 +112,9 @@ class AgentWorkflow:
             if isinstance(child, OptimizableAgent)
             for param in child.parameters
         ]
-        return OptimizableAgent.from_components(
-            components, parameters=nested, runner=run, name=name
-        )
+        target = OptimizableAgent(run, parameters=discovered + nested, name=name)
+        target.components = components
+        return target
 
     def sequence(self, *names: str) -> OptimizableAgent:
         """Pass each result to the next step. One name runs a single agent."""

@@ -81,7 +81,7 @@ from adapt_agent.optimization.evaluation import (
     ExampleResult,
     row_guard,
 )
-from adapt_agent.optimization.metrics import Metric
+from adapt_agent.optimization.metrics import Metric, _MetricCache
 from adapt_agent.optimization.parameters import Parameter, ParameterKind
 from adapt_agent.optimization.proposers import (
     ProposalContext,
@@ -5465,6 +5465,8 @@ def _metric_signature(metric: Any) -> tuple[Any, ...]:
 
 
 def _captured_setting(value: Any) -> Any:
+    if isinstance(value, _MetricCache):
+        return {}
     if isinstance(value, Metric):
         return _metric_signature(value)
     if _is_plain_data(value):

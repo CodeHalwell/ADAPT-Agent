@@ -6,12 +6,15 @@ import pytest
 
 from adapt_agent.optimization import (
     AgentWorkflow,
+    CandidateProposer,
+    ComponentOptimizer,
     EvaluationHarness,
     GoldenDataset,
     GridSearchOptimizer,
     OptimizableAgent,
     exact_match,
     extract_output_text,
+    field_match,
     load_tuned_config,
 )
 
@@ -69,6 +72,45 @@ def rows(split):
     return GoldenDataset.from_list(
         [{"input": f"{split} {i}", "expected": "final"} for i in range(5)]
     )
+
+
+@pytest.mark.parametrize("framework", ["microsoft_agent_framework", "google_adk", "pydantic_ai"])
+def test_one_trial_targets_the_failed_step_when_both_sdk_agents_are_named_editor(framework):
+    pytest.importorskip(FRAMEWORKS[framework])
+    module = import_module(f"tests.workflow_agents.{framework}")
+    reader, _, suffix = module.build()
+    writer, _, _ = module.build()
+    agents = {"read": reader, "write": writer}
+    target = AgentWorkflow(agents, trace=True).sequence("read", "write")
+    native = OptimizableAgent.from_components(agents, runner=target.run)
+    assert target.snapshot() == native.snapshot()
+    for param in target.parameters:
+        param.mutable = param.name.endswith(suffix)
+        if param.mutable:
+            param.candidates = ["final"]
+
+    data = GoldenDataset.from_list(
+        [
+            {"input": f"row{i}", "expected": {"answer": "final"}, "stages": {"write": "final"}}
+            for i in range(6)
+        ]
+    )
+    search = ComponentOptimizer(
+        EvaluationHarness(field_match("answer")),
+        proposers=[CandidateProposer()],
+        max_evals=1,
+        repeats=1,
+        allow_small_sample=False,
+    )
+    result = search.optimize(target, data)
+    (winner,) = [
+        p for p in native.parameters if p.name.startswith("write.") and p.name.endswith(suffix)
+    ]
+    assert winner.component == "editor"
+    assert target.search_space[winner.name].component == "write"
+    assert result.best_config == {winner.name: "final"}
+    assert result.significant and result.best_score == 1
+    assert target.run("fresh")["stages"] == {"read": "draft", "write": "final"}
 
 
 @pytest.mark.parametrize("framework", FRAMEWORKS)
