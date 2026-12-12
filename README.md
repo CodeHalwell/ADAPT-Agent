@@ -144,7 +144,8 @@ See [docs/evals.md](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/ev
 ### Optimisation
 
 - **`OptimizableAgent`** — wraps a single agent, a team of specialists, an orchestrator with sub-agents or a workflow as one tunable unit.
-- **Optimizers** — `make_default_optimizer` (a pipeline), `CoordinateAscentOptimizer`, `GridSearchOptimizer`, `RandomSearchOptimizer`, `EvolutionaryOptimizer`, `BootstrapFewShotOptimizer`.
+- **`AgentWorkflow`** — composes SDK agents from any of the supported frameworks, plain functions and existing targets into a sequence, a parallel fan-out with a join, a group chat or a bounded graph, and returns one `OptimizableAgent` whose parameters keep their step names.
+- **Optimizers** — `make_default_optimizer` (a pipeline), `CoordinateAscentOptimizer`, `ComponentOptimizer` (tries first the components that failed rows point to), `GridSearchOptimizer`, `RandomSearchOptimizer`, `EvolutionaryOptimizer`, `BootstrapFewShotOptimizer`.
 - **What can be tuned** — prompts, few-shot examples, models, hyperparameters, routing knobs and tool allow-lists; an LLM judge can propose prompt rewrites from the rows that failed.
 - **Significance-tested acceptance** — a paired sign-flip test on per-row deltas, a held-out check when you supply `val_dataset` (or the dataset is large enough to split), re-measurement of non-deterministic agents; the result reports `significant`, `p_value` and a confidence interval.
 - **Tuned configs as artefacts** — `result.to_config("tuned.yaml")` / `load_tuned_config`, so the loop is *optimise → diff → review → commit*. `apply()` is strict, so a tuned file that no longer matches the agent fails loudly, and `load_tuned_config(path, agent=agent)` warns when the agent has drifted from what the file was tuned against.

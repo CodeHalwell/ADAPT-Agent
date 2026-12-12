@@ -160,7 +160,9 @@ compiled LangGraph graph or a fresh Microsoft workflow to
 on the evaluation harness for text scoring. Native results are available
 for usage and trajectory metrics. Each invocation of a checkpointed LangGraph
 gets a new thread ID. Microsoft workflows are copied per example with shared
-model clients. For non-copyable state or deliberate session continuity,
+model clients. A workflow that has already run, holds a used session or cannot
+be copied is refused with a `ValueError` when the target is built, before any
+row runs. For non-copyable state or deliberate session continuity,
 provide your own runner. With a Pydantic Graph, pass the graph and its live
 agents to `wrap(graph, components={"reader": reader, "writer": writer})`.
 Use `from_components` for a custom orchestrator, including graphs whose nodes
@@ -1264,10 +1266,18 @@ than once, `train.overlap(holdout)` the hold-out rows whose input is also in
 `train` (a hold-out that is not unseen), and `split(..., stratify_by="category")`
 shares the hold-out between the groups in proportion (the hold-out is the
 size a plain split would give it; a group too small to earn a whole row may
-get none).
+get none). `split(..., group_by=lambda e: e.inputs)` and
+`folds(..., group_by=...)` never separate rows that share a key.
 
-The validation gate rejects candidates when any held-out input occurs in
-training. Cross-validation raises an error for an input shared across folds.
+Held-out rows must be unseen. The automatic hold-out and the `verify="cv"`
+folds keep rows with the same input on one side, so a few repeated inputs cost
+nothing. A `val_dataset` that shares an input with the training rows is refused
+with a `ValueError` before any agent call, since the validation gate could not
+verify a result checked on it (pass `validation_gate=False` to judge on the
+training rows instead). Cross-validation is refused the same way when there are
+fewer distinct inputs than folds. If one input fills so much of the set that no
+automatic split can keep it apart, the gate rejects the result rather than call
+it verified.
 Keep `max_results` at least as large as each split so the optimiser can compare
 paired scores. It declines to apply a candidate when those records are missing.
 You can resume with the same harness after `checks()` has resolved row checks

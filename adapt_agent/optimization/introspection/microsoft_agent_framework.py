@@ -278,7 +278,10 @@ def check_fresh(graph: Any, executors: list[Any]) -> None:
     if getattr(graph.status, "name", None) != "IDLE" or any(
         getattr(e, "_full_conversation", None) for e in executors
     ):
-        raise ValueError("Evaluation needs a fresh, idle Microsoft workflow without prior history.")
+        raise ValueError(
+            "Evaluation needs a fresh, idle Microsoft workflow without prior history. "
+            "Build a new workflow, or supply a runner that builds one for each row."
+        )
 
 
 def _isolate_session(owner: Any, agent: Any, memo: dict[int, Any]) -> None:
@@ -333,10 +336,18 @@ def workflow_agents(workflow: Any, *, memo: dict[int, Any] | None = None) -> lis
     return list(agents.values())
 
 
-def run_workflow(obj: Any, data: Any) -> Any:
-    """Run a row with private workflow sessions and the live model clients."""
-    from adapt_agent.adapters._governed import _resolve_result
+def check_isolatable(obj: Any) -> None:
+    """Raise ``ValueError`` now if :func:`run_workflow` could not isolate ``obj``.
 
+    Each row runs on a private copy of the workflow. A workflow that has already
+    run, holds a used session or cannot be copied would fail that on *every*
+    row, which the harness records as a zero-scored row error rather than a stop.
+    Checking once, when the runner is built, turns that into one clear error.
+    """
+    _isolated_copy(obj)
+
+
+def _isolated_copy(obj: Any) -> Any:
     workflow = workflow_of(obj)
     memo: dict[int, Any] = {}
     for agent in workflow_agents(workflow, memo=memo):
@@ -351,7 +362,14 @@ def run_workflow(obj: Any, data: Any) -> Any:
         ) from exc
     if workflow_of(isolated) is workflow:
         raise ValueError("The Microsoft workflow cannot be copied safely for evaluation.")
-    return _resolve_result(isolated.run(data))
+    return isolated
+
+
+def run_workflow(obj: Any, data: Any) -> Any:
+    """Run a row with private workflow sessions and the live model clients."""
+    from adapt_agent.adapters._governed import _resolve_result
+
+    return _resolve_result(_isolated_copy(obj).run(data))
 
 
 def _introspect(obj: Any) -> list[Parameter]:

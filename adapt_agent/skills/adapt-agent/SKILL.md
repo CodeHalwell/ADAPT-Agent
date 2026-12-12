@@ -374,6 +374,19 @@ strict and raises `ConfigApplyError` on a key the agent no longer has;
 the CLI's winner is printed and then lost** when the process exits; `--output`
 writes the full result as JSON and `--fail-if-not-improved` exits `7` when
 `improved` is false.
+
+**Several agents as one target.** `AgentWorkflow({"reader": reader, "writer":
+writer})` takes SDK agents from any supported framework, plain functions and
+existing `OptimizableAgent`s; `.sequence(...)`, `.fan_out(..., join=...)`,
+`.group_chat(..., max_turns=...)` and `.graph(start, route)` each return an
+`OptimizableAgent` whose parameter names start with the step name
+(`writer.instructions`, or `writer.editor.instructions` when the agent's own
+name differs). Pass `trace=True` and label rows with
+`metadata={"stages": {...}}` to let `ComponentOptimizer` try first the
+components the failed rows point to. If the SDK already owns the orchestration
+(a compiled LangGraph graph, a Microsoft workflow), pass it to
+`OptimizableAgent.from_agent` instead.
+
 `references/optimization.md` covers multi-agent systems, the other strategies and
 the declarative `adapt-agent train config.yaml` flow.
 

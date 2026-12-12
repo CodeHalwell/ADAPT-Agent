@@ -375,14 +375,16 @@ def test_fingerprint_duplicates_and_overlap():
     assert len(data.overlap(other)) == 1
 
 
-def test_a_held_out_row_that_is_also_a_training_row_is_reported():
+def test_a_held_out_row_that_is_also_a_training_row_is_refused():
     _, agent = _agent(lambda prompt, question: "yes" if prompt == "good" else "no", ["b", "good"])
     val = GoldenDataset(
         [Example(inputs="q0", expected="yes")]
         + [Example(inputs=f"v{i}", expected="yes") for i in range(9)]
     )
-    result = GridSearchOptimizer(harness()).optimize(agent, rows(10), val_dataset=val)
-    assert any("Held-out leak: 1 of the 10" in note for note in result.recommendations)
+    # The gate could not verify anything checked on a row the search saw, so
+    # the run is refused before it spends a call.
+    with pytest.raises(ValueError, match="1 of the 10 val_dataset rows"):
+        GridSearchOptimizer(harness()).optimize(agent, rows(10), val_dataset=val)
     clean = GridSearchOptimizer(harness()).optimize(
         agent, rows(10), val_dataset=GoldenDataset(list(val)[1:])
     )
@@ -511,3 +513,57 @@ def test_stratified_folds_spread_each_group():
     for fold in data.fold_indices(5, seed=0, stratify_by="kind"):
         groups = [data[i].metadata["kind"] for i in fold]
         assert groups.count("a") == 4 and groups.count("b") == 2
+
+
+# -- group_by: rows sharing a key are never separated -------------------------
+
+
+def _repeated(n: int = 40, repeats: tuple[int, ...] = (3, 9, 17, 30)) -> GoldenDataset:
+    rows = [Example(f"q{i}", "a") for i in range(n)]
+    return GoldenDataset([*rows, *(Example(f"q{i}", "b") for i in repeats)])
+
+
+def _inputs(data) -> set:
+    return {example.inputs for example in data}
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_grouped_split_matches_the_plain_split_without_repeats(seed):
+    data = GoldenDataset(Example(f"q{i}", "a") for i in range(30))
+    plain = data.split(0.75, seed=seed)
+    grouped = data.split(0.75, seed=seed, group_by=lambda e: e.inputs)
+    assert [list(part) for part in plain] == [list(part) for part in grouped]
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_grouped_split_never_separates_a_repeated_input(seed):
+    train, holdout = _repeated().split(0.75, seed=seed, group_by=lambda e: e.inputs)
+    assert not _inputs(train) & _inputs(holdout)
+    assert len(train) + len(holdout) == 44 and abs(len(holdout) - 11) <= 1
+
+
+def test_grouped_split_cannot_be_stratified_as_well():
+    with pytest.raises(ValueError, match="not both"):
+        _repeated().split(0.75, stratify_by="category", group_by="category")
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_grouped_folds_match_plain_folds_without_repeats(seed):
+    data = GoldenDataset(Example(f"q{i}", "a") for i in range(23))
+    assert data.fold_indices(4, seed=seed) == data.fold_indices(
+        4, seed=seed, group_by=lambda e: e.inputs
+    )
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_grouped_folds_keep_a_repeated_input_in_one_fold(seed):
+    data = _repeated()
+    for train, test in data.folds(5, seed=seed, group_by=lambda e: e.inputs):
+        assert not _inputs(train) & _inputs(test)
+        assert 7 <= len(test) <= 10
+
+
+def test_grouped_folds_need_a_group_per_fold():
+    data = GoldenDataset([Example("q", "a")] * 6 + [Example("r", "a")] * 6)
+    with pytest.raises(ValueError, match="only 2 distinct group"):
+        data.fold_indices(3, group_by=lambda e: e.inputs)

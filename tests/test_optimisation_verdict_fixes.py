@@ -7,7 +7,7 @@ def rows(prefix, count=10):
     return opt.GoldenDataset(opt.Example(f"{prefix}{i}", "yes") for i in range(count))
 
 
-def tune(train, holdout=None, *, cap=10, perfect=False, **options):
+def tune(train, holdout=None, *, cap=10, perfect=False, calls=None, **options):
     choice = {"answer": "no"}
     knob = opt.Parameter(
         "answer",
@@ -18,6 +18,8 @@ def tune(train, holdout=None, *, cap=10, perfect=False, **options):
     )
 
     def answer(question):
+        if calls is not None:
+            calls.append(question)
         return "yes" if perfect else choice["answer"]
 
     target = opt.OptimizableAgent.from_callable(answer, parameters=[knob])
@@ -29,18 +31,38 @@ def tune(train, holdout=None, *, cap=10, perfect=False, **options):
 
 
 @pytest.mark.parametrize("size", [1, 10])
-def test_overlapping_validation_restores_the_live_agent(size):
+def test_overlapping_validation_is_refused_before_any_agent_call(size):
+    # The gate could never verify a result here, so the search is not run.
     holdout = opt.GoldenDataset([opt.Example("q0", "yes"), *rows("v", size - 1)])
-    result, live = tune(rows("q"), holdout)
-    assert live == "no" and result.rejected_config == {"answer": "yes"}
-    assert result.validation_rejected and not result.verified
-    assert result.p_value is None and "overlap" in result.rejected_reason
+    calls = []
+    with pytest.raises(ValueError, match="1 of the .* val_dataset rows"):
+        tune(rows("q"), holdout, calls=calls)
+    assert calls == []
 
 
-def test_duplicate_inputs_across_folds_are_refused():
+def test_duplicate_inputs_across_folds_are_refused_before_any_agent_call():
     data = opt.GoldenDataset([opt.Example("q", "yes")] * 10)
+    calls = []
     with pytest.raises(ValueError, match="overlapping inputs"):
-        tune(data, verify="cv", cv_folds=2)
+        tune(data, verify="cv", cv_folds=2, calls=calls)
+    assert calls == []
+
+
+def test_cross_validation_keeps_repeated_inputs_in_one_fold():
+    data = opt.GoldenDataset([*rows("q", 12), opt.Example("q3", "yes"), opt.Example("q7", "yes")])
+    result, live = tune(data, verify="cv", cv_folds=3, cap=1000, allow_small_sample=True)
+    assert result.significance_basis == "held_out_cv"
+    assert live == "yes" and result.cv_folds == 3
+
+
+def test_automatic_split_keeps_repeated_inputs_on_one_side():
+    # Four repeated rows among 240 used to straddle the split, and the gate
+    # then refused a gain it could have verified.
+    data = opt.GoldenDataset(
+        [*rows("q", 240), *[opt.Example(f"q{i}", "yes") for i in (3, 50, 99, 200)]]
+    )
+    result, live = tune(data, cap=1000)
+    assert live == "yes" and result.verified and not result.validation_rejected
 
 
 def test_automatic_split_cannot_verify_a_repeated_input():

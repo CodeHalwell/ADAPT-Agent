@@ -50,14 +50,15 @@ import asyncio
 import contextvars
 import dataclasses
 import hashlib
+import inspect
 import json
 import logging
-import marshal
 import math
 import queue
 import random
 import threading
 import time
+import types
 import warnings
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -74,7 +75,7 @@ from adapt_agent.exceptions import (
     NoTunableParametersError,
     ParameterWriteError,
 )
-from adapt_agent.optimization.dataset import GoldenDataset
+from adapt_agent.optimization.dataset import Example, GoldenDataset, _stable
 from adapt_agent.optimization.evaluation import (
     EvaluationHarness,
     EvaluationReport,
@@ -1135,15 +1136,18 @@ class Optimizer:
         verify: How the final verdict is reached. ``"holdout"`` (default): on
             held-out rows when there are any (``val_dataset`` or the automatic
             split), otherwise on the training rows with the selection
-            adjustment. The validation gate rejects a winner if any held-out
-            input also occurs in training. ``"cv"``: by cross-fitting -- the whole search is run
+            adjustment. The automatic split keeps rows with the same input on
+            one side; a ``val_dataset`` sharing an input with the training rows
+            raises ``ValueError`` before any agent call (unless
+            ``validation_gate=False``). ``"cv"``: by cross-fitting -- the whole search is run
             on ``cv_folds - 1`` parts of the dataset and its winner scored on
             the part it never saw, for every part; the pooled held-out deltas
             are the verdict (``significance_basis="held_out_cv"``). For a set
             too small to give up a hold-out. Costs ``cv_folds + 1`` searches.
             An explicit ``val_dataset`` takes precedence and is used instead.
         cv_folds: Folds for ``verify="cv"`` (default 5; the dataset needs at
-            least two rows per fold). Inputs shared across folds raise ``ValueError``.
+            least two rows per fold). Rows with the same input share a fold;
+            fewer distinct inputs than folds raises ``ValueError``.
         constraints: Guardrails a candidate must respect to be accepted,
             ``{measure: (op, limit)}`` with ``op`` ``"<="`` or ``">="``.
             ``measure`` is ``"latency"`` (mean seconds per row),
@@ -2247,6 +2251,18 @@ class Optimizer:
             raise ValueError(
                 f"verify='cv' with cv_folds={k} needs at least {2 * k} rows, got {len(dataset)}"
             )
+        try:
+            # Rows with the same input share a fold: one on each side would
+            # score a configuration on an input its search already saw.
+            folds = dataset.fold_indices(k, seed=self._stat_seed, group_by=_input_of)
+        except ValueError:
+            distinct = len({_stable(example.inputs) for example in dataset})
+            raise ValueError(
+                f"verify='cv' with cv_folds={k} cannot keep repeated inputs apart: the "
+                f"{len(dataset)} rows have only {distinct} distinct input(s), so some fold "
+                "would test on overlapping inputs. Deduplicate the golden set "
+                "(GoldenDataset.duplicates()) or lower cv_folds."
+            ) from None
         self._require_tunable(target)
         self._rng = random.Random(self.seed)
         self._demo_rows = {}
@@ -2282,7 +2298,7 @@ class Optimizer:
             self._cv_inner = True
             try:
                 untuned, tuned, fold_configs, complete = self._measure_folds(
-                    target, dataset, baseline_snapshot, baseline_rows, trials
+                    target, dataset, folds, baseline_snapshot, baseline_rows, trials
                 )
                 target.restore(baseline_snapshot)
                 # The configuration to ship: the same search, on every row.
@@ -2333,6 +2349,7 @@ class Optimizer:
         self,
         target: OptimizableAgent,
         dataset: GoldenDataset,
+        folds: list[list[int]],
         snapshot: dict[str, Any],
         baseline_rows: Sequence[float | None] | None,
         trials: list[Trial],
@@ -2340,7 +2357,6 @@ class Optimizer:
         untuned: list[float | None] = []
         tuned: list[float | None] = []
         configs: list[dict[str, Any]] = []
-        folds = dataset.fold_indices(self.cv_folds, seed=self._stat_seed)
         examples = list(dataset)
         for number, test_indices in enumerate(folds, start=1):
             if self._budget is not None and self._budget.exhausted():
@@ -2348,8 +2364,6 @@ class Optimizer:
             held = set(test_indices)
             train = GoldenDataset(e for i, e in enumerate(examples) if i not in held)
             test = GoldenDataset(examples[i] for i in test_indices)
-            if train.overlap(test):
-                raise ValueError(f"Cross-validation fold {number} has overlapping inputs")
             target.restore(snapshot)
             if self.verbose:
                 logger.info(
@@ -2677,6 +2691,17 @@ class Optimizer:
                     "val_dataset is empty, so the validation gate could not check anything. "
                     "Pass val_dataset=None to optimize without one."
                 )
+            shared = dataset.overlap(val_dataset) if self.validation_gate else []
+            if shared:
+                # The gate refuses any result checked on inputs the search saw,
+                # so the whole search would be spent for nothing.
+                raise ValueError(
+                    f"{len(shared)} of the {len(val_dataset)} val_dataset rows have an input "
+                    "that is also in the training rows, so the validation gate could not "
+                    "verify any result. Remove them from one side "
+                    "(GoldenDataset.overlap() lists them), or pass validation_gate=False to "
+                    "judge on the training rows instead."
+                )
             return dataset, val_dataset, False
         fraction = self.holdout_fraction
         if fraction <= 0:
@@ -2702,7 +2727,12 @@ class Optimizer:
                 "rows."
             )
             return dataset, None, False
-        train, holdout = dataset.split(1.0 - fraction, seed=self._stat_seed)
+        train, holdout = dataset.split(1.0 - fraction, seed=self._stat_seed, group_by=_input_of)
+        if min(len(train), len(holdout)) < floor:
+            # One input fills so much of the set that no split keeps repeats
+            # apart. The plain split overlaps, and the validation gate then
+            # refuses to call anything verified on it.
+            train, holdout = dataset.split(1.0 - fraction, seed=self._stat_seed)
         logger.info(
             "[%s] no val_dataset given: holding out %d of %d rows for the final check",
             self.strategy_name,
@@ -4957,6 +4987,11 @@ def _same(a: Any, b: Any) -> bool:
         return a is b
 
 
+def _input_of(example: Example) -> Any:
+    """The grouping key that matches :meth:`GoldenDataset.overlap`: the row's input."""
+    return example.inputs
+
+
 def _is_plain_data(value: Any) -> bool:
     """Whether ``value`` is plain data all the way down (tuples included).
 
@@ -5487,11 +5522,74 @@ def _callable_signature(fn: Any) -> str:
     code = getattr(target, "__code__", None)
     if code is not None:
         settings = [target.__defaults__, target.__kwdefaults__]
-        settings.extend(cell.cell_contents for cell in target.__closure__ or ())
-        encoded = json.dumps([_captured_setting(v) for v in settings], sort_keys=True)
-        digest = hashlib.sha256(marshal.dumps(code) + encoded.encode()).hexdigest()
+        settings.extend(_cell_value(cell) for cell in target.__closure__ or ())
+        encoded = json.dumps(
+            [_code_identity(code), [_captured_setting(v) for v in settings]], sort_keys=True
+        )
+        digest = hashlib.sha256(encoded.encode()).hexdigest()
         return f"{name}#{digest}"
     return name
+
+
+def _cell_value(cell: Any) -> Any:
+    try:
+        return cell.cell_contents
+    except ValueError:  # a closure variable not assigned yet
+        return "<empty cell>"
+
+
+def _code_identity(code: types.CodeType) -> list[Any]:
+    """The parts of a code object that decide what it computes.
+
+    Deliberately not ``marshal.dumps(code)``: that also records the file name,
+    the line numbers and which constants happen to be shared at that moment. The
+    same metric then hashed differently after an edit elsewhere in its file, in
+    a restarted notebook kernel, or once its module was loaded from ``.pyc``,
+    and every one of those refused a resume as "a different harness".
+
+    How the arguments bind is part of it: ``def score(output, *expected)``
+    compiles to the same bytecode as ``(output, expected)`` but scores a tuple.
+    """
+    return [
+        code.co_code.hex(),
+        list(code.co_names),
+        [_constant_identity(c) for c in code.co_consts],
+        [code.co_argcount, code.co_posonlyargcount, code.co_kwonlyargcount],
+        list(code.co_varnames[: _bound_argument_count(code)]),
+        code.co_flags & _CALLING_FLAGS,
+    ]
+
+
+#: Code flags that change how a call binds its arguments or what it returns.
+#: Not the others: a ``from __future__`` import, say, changes no score.
+_CALLING_FLAGS = (
+    inspect.CO_VARARGS
+    | inspect.CO_VARKEYWORDS
+    | inspect.CO_GENERATOR
+    | inspect.CO_COROUTINE
+    | inspect.CO_ASYNC_GENERATOR
+    | inspect.CO_ITERABLE_COROUTINE
+)
+
+
+def _bound_argument_count(code: types.CodeType) -> int:
+    """How many leading ``co_varnames`` are parameters, ``*args`` and ``**kwargs`` included."""
+    count = code.co_argcount + code.co_kwonlyargcount
+    count += bool(code.co_flags & inspect.CO_VARARGS)
+    return count + bool(code.co_flags & inspect.CO_VARKEYWORDS)
+
+
+def _constant_identity(value: Any) -> Any:
+    if isinstance(value, types.CodeType):
+        return ["code", _code_identity(value)]
+    if isinstance(value, (frozenset, set)):
+        # Iteration order follows string hashing, which is randomised per process.
+        return ["set", sorted(json.dumps(_constant_identity(v)) for v in value)]
+    if isinstance(value, tuple):
+        return ["tuple", [_constant_identity(v) for v in value]]
+    if isinstance(value, bytes):
+        return ["bytes", value.hex()]
+    return [type(value).__name__, repr(value)]
 
 
 def _harness_signature(harness: Any) -> str:

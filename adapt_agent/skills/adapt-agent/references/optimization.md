@@ -56,7 +56,24 @@ target = OptimizableAgent.from_components(
 
 # Just a callable, with knobs you declare yourself
 target = OptimizableAgent.from_callable(run, parameters=[my_param])
+
+# Named agents from any SDK, plus plain functions, composed here
+from adapt_agent import AgentWorkflow
+
+team = AgentWorkflow({"reader": reader, "writer": writer, "check": check_fn})
+target = team.sequence("reader", "writer", "check")
+target = team.fan_out("reader", "writer", join=lambda answers: answers["writer"])
+target = team.group_chat("writer", "reader", max_turns=4)
+target = team.graph("reader", lambda node, out: "writer" if node == "reader" else None)
 ```
+
+`AgentWorkflow` steps are called through `framework_runner` (SDK agents) or
+directly (callables); pass `runners={"writer": fn}` to change how one step is
+called. Fan-out branches run in parallel on deep copies of the input, so give
+them independent agents. A graph raises `ValueError` on a route to an unknown
+node and `RuntimeError` past `max_steps` (default 32). With `trace=True` the
+target returns `{"answer", "stages", "final_component"}`; score it with
+`field_match("answer")`.
 
 Because the runner is opaque, this works identically for a single agent, six
 specialists, an orchestrator with sub-agents, or a multi-step workflow spread
@@ -110,6 +127,7 @@ target.add_tool_parameter(
 | Class | Strategy | Good for |
 | --- | --- | --- |
 | `CoordinateAscentOptimizer` | tune one knob at a time, keep improvements | the default workhorse |
+| `ComponentOptimizer` | coordinate ascent that starts with the components failed rows point to (`trace=True` workflows, `metadata["stages"]` labels); `max_pair_trials` tries two settings together | multi-agent workflows |
 | `GridSearchOptimizer` | exhaustive over candidate lists | few discrete knobs |
 | `RandomSearchOptimizer` | sample the space | many knobs, small budget |
 | `BootstrapFewShotOptimizer` | build few-shot blocks from successful examples | prompt-heavy tasks |

@@ -84,6 +84,28 @@ def _predicate(obj: Any) -> bool:
 _UNWRAP_ATTRS = ("runnable", "bound", "func", "afunc", "__self__")
 
 
+def is_compiled_graph(obj: Any) -> bool:
+    """Whether ``obj`` is a compiled (or remote) LangGraph graph.
+
+    :func:`_predicate` also accepts any LangChain runnable -- an LCEL chain, a
+    chat model, a ``RunnableLambda`` -- since they share ``invoke`` and
+    ``get_graph``, and their prompts and models are tunable all the same. Only a
+    graph takes message state, so only a graph may have a plain dataset input
+    wrapped as ``{"messages": [...]}``. Recognised by LangGraph's base class,
+    matched by name without importing LangGraph, or by a ``nodes`` attribute,
+    which graphs have and LangChain runnables do not.
+    """
+    if any(
+        cls.__name__ in {"Pregel", "PregelProtocol"} and cls.__module__.startswith("langgraph.")
+        for cls in type(obj).__mro__
+    ):
+        return True
+    try:
+        return hasattr(obj, "nodes")
+    except Exception:
+        return False
+
+
 def _has_tunable_surface(obj: Any) -> bool:
     """Whether ``obj`` exposes anything this introspector could bind."""
     return any(hasattr(obj, attr) for attr in ("system_prompt", "prompt", "model", "llm", "tools"))
@@ -551,4 +573,4 @@ def _introspect(obj: Any) -> list[Parameter]:
 register("langgraph", _predicate, _introspect)
 
 
-__all__ = ["_predicate", "_introspect"]
+__all__ = ["_predicate", "_introspect", "is_compiled_graph"]
