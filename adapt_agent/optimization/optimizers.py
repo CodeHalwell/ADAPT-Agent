@@ -52,13 +52,14 @@ import dataclasses
 import hashlib
 import json
 import logging
+import marshal
 import math
 import queue
 import random
 import threading
 import time
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -80,6 +81,7 @@ from adapt_agent.optimization.evaluation import (
     ExampleResult,
     row_guard,
 )
+from adapt_agent.optimization.metrics import Metric, _MetricCache
 from adapt_agent.optimization.parameters import Parameter, ParameterKind
 from adapt_agent.optimization.proposers import (
     ProposalContext,
@@ -1133,14 +1135,15 @@ class Optimizer:
         verify: How the final verdict is reached. ``"holdout"`` (default): on
             held-out rows when there are any (``val_dataset`` or the automatic
             split), otherwise on the training rows with the selection
-            adjustment. ``"cv"``: by cross-fitting -- the whole search is run
+            adjustment. The validation gate rejects a winner if any held-out
+            input also occurs in training. ``"cv"``: by cross-fitting -- the whole search is run
             on ``cv_folds - 1`` parts of the dataset and its winner scored on
             the part it never saw, for every part; the pooled held-out deltas
             are the verdict (``significance_basis="held_out_cv"``). For a set
             too small to give up a hold-out. Costs ``cv_folds + 1`` searches.
             An explicit ``val_dataset`` takes precedence and is used instead.
         cv_folds: Folds for ``verify="cv"`` (default 5; the dataset needs at
-            least two rows per fold).
+            least two rows per fold). Inputs shared across folds raise ``ValueError``.
         constraints: Guardrails a candidate must respect to be accepted,
             ``{measure: (op, limit)}`` with ``op`` ``"<="`` or ``">="``.
             ``measure`` is ``"latency"`` (mean seconds per row),
@@ -2276,56 +2279,11 @@ class Optimizer:
                 )
             except _BudgetStop as stop:
                 logger.warning("[%s] %s", self.strategy_name, stop)
-            fresh = self._fresh_measurements() or baseline_rows is None
-
-            untuned: list[float | None] = []
-            tuned: list[float | None] = []
-            fold_configs: list[dict[str, Any]] = []
-            complete = True
             self._cv_inner = True
             try:
-                folds = dataset.fold_indices(k, seed=self._stat_seed)
-                for number, test_indices in enumerate(folds, start=1):
-                    if self._budget is not None and self._budget.exhausted():
-                        complete = False
-                        break
-                    held = set(test_indices)
-                    examples = list(dataset)
-                    train_part = GoldenDataset(e for i, e in enumerate(examples) if i not in held)
-                    test_part = GoldenDataset(examples[i] for i in test_indices)
-                    target.restore(baseline_snapshot)
-                    if self.verbose:
-                        logger.info(
-                            "[%s] cross-validation fold %d/%d: searching on %d rows, "
-                            "testing on %d",
-                            self.strategy_name,
-                            number,
-                            k,
-                            len(train_part),
-                            len(test_part),
-                        )
-                    found = self.optimize(target, train_part)
-                    trials.extend(found.history)
-                    config = dict(found.best_config)
-                    fold_configs.append(config)
-                    try:
-                        fold_untuned, fold_tuned = self._cv_fold_rows(
-                            target,
-                            baseline_snapshot,
-                            config,
-                            test_part,
-                            test_indices,
-                            None if fresh else baseline_rows,
-                        )
-                    except _BudgetStop as stop:
-                        logger.warning("[%s] %s", self.strategy_name, stop)
-                        complete = False
-                        break
-                    if fold_untuned is None or fold_tuned is None:
-                        complete = False
-                        break
-                    untuned.extend(fold_untuned)
-                    tuned.extend(fold_tuned)
+                untuned, tuned, fold_configs, complete = self._measure_folds(
+                    target, dataset, baseline_snapshot, baseline_rows, trials
+                )
                 target.restore(baseline_snapshot)
                 # The configuration to ship: the same search, on every row.
                 self._trial_rows = []
@@ -2347,21 +2305,7 @@ class Optimizer:
                 started,
             )
         except BaseException as exc:
-            # The search that was running (a fold's, or the last one on every
-            # row) attached its own partial result: its trials only. The run's
-            # covers every fold, so it replaces that one -- and takes the
-            # interrupted search's trials and best-so-far with it, which are
-            # not in ``trials`` yet (they are added when a search finishes).
-            inner_partial = getattr(exc, "partial_result", None)
-            if inner_partial is not None:
-                try:
-                    exc.partial_result = None  # type: ignore[attr-defined]
-                except Exception:
-                    pass
-                if isinstance(inner_partial, OptimizationResult):
-                    known = {id(trial) for trial in trials}
-                    trials.extend(t for t in inner_partial.history if id(t) not in known)
-                    partial.best_config = dict(inner_partial.rejected_config)
+            self._merge_interrupted_fold(partial, exc)
             self._abandon(target, baseline_snapshot, partial, baseline_score, exc)
             raise
         finally:
@@ -2370,6 +2314,67 @@ class Optimizer:
                 self._cache_pins = {}
             if owns_run:
                 self._end_run()
+
+    @staticmethod
+    def _merge_interrupted_fold(partial: _SearchState, exc: BaseException) -> None:
+        interrupted = getattr(exc, "partial_result", None)
+        if interrupted is None:
+            return
+        try:
+            exc.partial_result = None  # type: ignore[attr-defined]
+        except Exception:
+            pass
+        if isinstance(interrupted, OptimizationResult):
+            known = {id(trial) for trial in partial.history}
+            partial.history.extend(t for t in interrupted.history if id(t) not in known)
+            partial.best_config = dict(interrupted.rejected_config)
+
+    def _measure_folds(
+        self,
+        target: OptimizableAgent,
+        dataset: GoldenDataset,
+        snapshot: dict[str, Any],
+        baseline_rows: Sequence[float | None] | None,
+        trials: list[Trial],
+    ) -> tuple[list[float | None], list[float | None], list[dict[str, Any]], bool]:
+        untuned: list[float | None] = []
+        tuned: list[float | None] = []
+        configs: list[dict[str, Any]] = []
+        folds = dataset.fold_indices(self.cv_folds, seed=self._stat_seed)
+        examples = list(dataset)
+        for number, test_indices in enumerate(folds, start=1):
+            if self._budget is not None and self._budget.exhausted():
+                break
+            held = set(test_indices)
+            train = GoldenDataset(e for i, e in enumerate(examples) if i not in held)
+            test = GoldenDataset(examples[i] for i in test_indices)
+            if train.overlap(test):
+                raise ValueError(f"Cross-validation fold {number} has overlapping inputs")
+            target.restore(snapshot)
+            if self.verbose:
+                logger.info(
+                    "[%s] cross-validation fold %d/%d: searching on %d rows, testing on %d",
+                    self.strategy_name,
+                    number,
+                    self.cv_folds,
+                    len(train),
+                    len(test),
+                )
+            found = self.optimize(target, train)
+            trials.extend(found.history)
+            configs.append(dict(found.best_config))
+            try:
+                before, after = self._cv_fold_rows(
+                    target, snapshot, found.best_config, test, test_indices, baseline_rows
+                )
+            except _BudgetStop as stop:
+                logger.warning("[%s] %s", self.strategy_name, stop)
+                break
+            if before is None or after is None:
+                break
+            untuned.extend(before)
+            tuned.extend(after)
+        return untuned, tuned, configs, len(untuned) == len(dataset)
 
     def _cv_fold_rows(
         self,
@@ -2384,12 +2389,11 @@ class Optimizer:
         if not config:
             # The search found nothing on this fold's training rows: what it
             # would ship *is* the untuned agent, so every delta is zero.
-            if baseline_rows is not None:
-                rows = [baseline_rows[i] for i in test_indices]
-            else:
-                rows = [0.0] * len(test_indices)
+            if baseline_rows is None:
+                return None, None
+            rows = [baseline_rows[i] for i in test_indices]
             return list(rows), list(rows)
-        if baseline_rows is None:
+        if self._fresh_measurements() or baseline_rows is None:
             tuned_reports, untuned_reports = self._paired_passes(
                 target, snapshot, config, test_part
             )
@@ -2666,15 +2670,14 @@ class Optimizer:
         validation": treating it as absent would switch the gate off without a
         word, and the caller plainly meant to have one.
         """
+        self._holdout_note = ""
         if val_dataset is not None:
             if len(val_dataset) == 0:
                 raise ValueError(
                     "val_dataset is empty, so the validation gate could not check anything. "
                     "Pass val_dataset=None to optimize without one."
                 )
-            self._holdout_note = self._overlap_note(dataset, val_dataset)
             return dataset, val_dataset, False
-        self._holdout_note = ""
         fraction = self.holdout_fraction
         if fraction <= 0:
             return dataset, None, False
@@ -2706,16 +2709,12 @@ class Optimizer:
             len(holdout),
             len(dataset),
         )
-        self._holdout_note = self._overlap_note(train, holdout)
         return train, holdout, True
 
     @staticmethod
     def _overlap_note(train: GoldenDataset, holdout: GoldenDataset) -> str:
         """Say so when held-out rows also appear in the training rows."""
-        try:
-            shared = train.overlap(holdout)
-        except Exception:  # a dataset-like object without the helper
-            return ""
+        shared = train.overlap(holdout)
         if not shared:
             return ""
         return (
@@ -2951,15 +2950,24 @@ class Optimizer:
         measurements of the winner are the lucky draws that made it win.
         """
         basis = "held_out_auto" if automatic else "held_out"
-        if holdout is not None and not state.best_config:
-            # Nothing was tuned: the agent *is* the baseline, measured once.
-            tuned = self._evaluate_validation(target, holdout)
+        overlap = self._overlap_note(train, holdout) if holdout is not None else ""
+        if overlap:
+            self._holdout_note = overlap
+        if holdout is not None and (not state.best_config or (self.validation_gate and overlap)):
+            rejected = bool(state.best_config)
+            if rejected:
+                target.restore(baseline_snapshot)
+            baseline = self._evaluate_validation(target, holdout)
             return _ValidationGate(
-                score=tuned.score,
-                complete=tuned.is_complete,
-                baseline_score=tuned.score,
+                score=baseline.score,
+                complete=baseline.is_complete,
+                baseline_score=baseline.score,
+                rejected=rejected,
+                discarded=rejected,
+                rejected_config=dict(state.best_config),
+                reason="overlapping training and held-out inputs" if rejected else "",
                 basis=basis,
-                mde=min_detectable_effect(tuned.n_scored, self.alpha),
+                mde=min_detectable_effect(baseline.n_scored, self.alpha),
             )
         if not state.best_config:
             return _ValidationGate(basis="")
@@ -3004,20 +3012,27 @@ class Optimizer:
             repeats=self._repeats(),
             interval=True,
         )
-        mde = comparison.min_detectable_effect if comparison is not None else None
         if comparison is None:
-            # The harness kept fewer records than rows: no per-row evidence.
-            # Only a complete pair of means is comparable at all.
-            held_out_gain = complete and tuned_score - base_score > self.min_improvement
-        else:
-            held_out_gain = self._passes(comparison)
-        if not held_out_gain:
+            return _ValidationGate(
+                score=base_score,
+                complete=base_complete,
+                baseline_score=base_score if base_complete else None,
+                rejected=True,
+                discarded=True,
+                rejected_config=dict(best_config),
+                notes=[self._missing_rows_note],
+                basis=basis,
+                reason="no paired held-out results",
+                inconclusive=True,
+            )
+        mde = comparison.min_detectable_effect
+        if not self._passes(comparison):
             # Leave the baseline applied: the agent is exactly as it was given.
-            evidence = comparison.describe() if comparison is not None else "no per-row results"
+            evidence = comparison.describe()
             # Two different outcomes used to share one message. "No gain" is
             # evidence against the configuration. A positive gain the rows are
             # too few to confirm is not: it is the check running out of power.
-            inconclusive = comparison is not None and comparison.delta > self.min_improvement
+            inconclusive = comparison.delta > self.min_improvement
             head = (
                 f"Validation gate: the tuned configuration scored {tuned_score:.4f} on the "
                 f"held-out set against {base_score:.4f} for the untuned agent ({evidence}). "
@@ -3028,7 +3043,6 @@ class Optimizer:
                     if mde is None
                     else f"only a gain of {mde:+.2f} or more could have been confirmed"
                 )
-                assert comparison is not None
                 note = head + (
                     "That is a held-out gain, but not a significant one, so it was NOT applied. "
                     f"This is INCONCLUSIVE, not evidence that the tuning failed: on "
@@ -3073,6 +3087,11 @@ class Optimizer:
             mde=mde,
         )
 
+    _missing_rows_note = (
+        "No configuration was applied because paired scores were unavailable. "
+        "Set EvaluationHarness max_results high enough to keep every row."
+    )
+
     def _training_verdict(
         self,
         target: OptimizableAgent,
@@ -3114,12 +3133,21 @@ class Optimizer:
             repeats=self._repeats(),
             interval=True,
         )
+        if comparison is None:
+            target.restore(baseline_snapshot)
+            return _ValidationGate(
+                rejected_config=dict(state.best_config),
+                discarded=True,
+                notes=[self._missing_rows_note],
+                basis="training",
+                reason="no paired training results",
+                inconclusive=True,
+            )
         correction = ""
         adjusted = False
         mde_adjusted: float | None = None
         if (
-            comparison is not None
-            and incumbent is not None
+            incumbent is not None
             and challenger is not None
             and n_comparisons > 1
             and not fresh
@@ -3135,7 +3163,7 @@ class Optimizer:
             mde_adjusted = self._selection_mde(
                 comparison, incumbent, challenger, exclude, n_comparisons
             )
-        mde = comparison.min_detectable_effect if comparison is not None else None
+        mde = comparison.min_detectable_effect
         floor = ""
         if adjusted and mde is not None and mde_adjusted != mde:
             floor = (
@@ -3149,7 +3177,7 @@ class Optimizer:
                     "been confirmed"
                 )
             ) + f" (min_detectable_effect_adjusted; {mde:.2f} for a single candidate)."
-        if comparison is not None and not self._passes(comparison):
+        if not self._passes(comparison):
             target.restore(baseline_snapshot)
             note = (
                 f"Significance: the best configuration found is not a significant gain over "
@@ -3175,11 +3203,6 @@ class Optimizer:
         target.restore(baseline_snapshot)
         target.apply(state.best_config)
         notes = self._verdict_notes(comparison, "training", correction, floor)
-        if comparison is None:
-            notes.append(
-                "Significance could not be assessed: the harness stored fewer per-row "
-                "results than rows were run (raise EvaluationHarness max_results)."
-            )
         return _ValidationGate(
             comparison=comparison,
             basis="training",
@@ -3743,6 +3766,17 @@ class Optimizer:
             )
         return retried
 
+    def _trial_gain(
+        self, state: _SearchState, comparison: PairedComparison | None, score: float
+    ) -> bool:
+        if comparison is not None:
+            return self._passes(comparison)
+        if state.best_report is None:
+            return score > state.best_score + self.min_improvement
+        if self._missing_rows_note not in self._recommendations:
+            self._recommendations.append(self._missing_rows_note)
+        return False
+
     def _record(
         self,
         state: _SearchState,
@@ -3759,9 +3793,7 @@ class Optimizer:
 
         Acceptance is a statistical decision on the per-row deltas between the
         challenger and the incumbent (:meth:`_passes`), never a comparison of
-        two means. ``comparison`` is computed here from the two reports when
-        the caller has not already made it; only when neither side has per-row
-        results (a report built by hand) does the mean comparison remain.
+        two means. If either side lacks per-row results, no gain can be established.
 
         An *incomplete* trial can never be accepted, however well it scored.
         Transient failures drop rows from the score, so an incomplete trial's
@@ -3775,17 +3807,10 @@ class Optimizer:
         measured = list(reports) if reports else [report]
         complete = all(r.is_complete for r in measured)
         score = _mean_score(measured)
-        if comparison is None:
-            incumbent = getattr(state, "best_rows", None)
-            if incumbent is None:
-                incumbent = row_scores(state.best_report)
-            if rows is None:
-                rows = row_scores(report)
-            comparison = self._compare(incumbent, rows)
-        if comparison is None:
-            gain = score > state.best_score + self.min_improvement
-        else:
-            gain = self._passes(comparison)
+        if reports is None:
+            rows = row_scores(report)
+            comparison = self._compare(row_scores(state.best_report), rows)
+        gain = self._trial_gain(state, comparison, score)
         violations = self._constraint_violations(measured) if complete and gain else []
         accepted = complete and gain and not violations
         trial = Trial(
@@ -3796,10 +3821,10 @@ class Optimizer:
             metrics=_mean_aggregate(measured),
             complete=complete,
             n_transient_errors=sum(r.n_transient_errors for r in measured),
-            delta=comparison.delta if comparison is not None else None,
-            p_value=comparison.p_value if comparison is not None else None,
-            significant=comparison.significant if comparison is not None else None,
-            n_rows=comparison.n_rows if comparison is not None else 0,
+            delta=getattr(comparison, "delta", None),
+            p_value=getattr(comparison, "p_value", None),
+            significant=getattr(comparison, "significant", None),
+            n_rows=getattr(comparison, "n_rows", 0),
             repeats=len(measured),
             constraint_violations=violations,
             compared_score=compared_score,
@@ -3826,12 +3851,12 @@ class Optimizer:
             )
         state.history.append(trial)
         if not self._fresh_measurements():
-            self._note_candidate(rows if rows is not None else row_scores(report), complete)
+            self._note_candidate(rows, complete)
         if accepted:
             state.best_config = dict(config)
             state.best_score = score
             state.best_report = report
-            state.best_rows = rows if rows is not None else row_scores(report)
+            state.best_rows = rows
         self._announce(trial)
         if self.verbose:
             # Position out of the run's budget plus wall-clock elapsed time --
@@ -4194,6 +4219,72 @@ class CoordinateAscentOptimizer(Optimizer):
     def _tunable_names(self, target: OptimizableAgent) -> list[str]:
         return [p.name for p in self._params(target) if proposers_for(p, self.proposers)]
 
+    def _parameter_order(
+        self,
+        params: list[Parameter],
+        target: OptimizableAgent,
+        dataset: GoldenDataset,
+        state: _SearchState,
+    ) -> Iterable[Parameter]:
+        return params
+
+    def _coordinate_proposals(
+        self,
+        target: OptimizableAgent,
+        param: Parameter,
+        dataset: GoldenDataset,
+        state: _SearchState,
+    ) -> list[Any]:
+        supporting = proposers_for(param, self.proposers)
+        if not supporting:
+            return []
+        # Build candidates from every supporting proposer, using the
+        # current best report so failure-driven proposers see live errors.
+        ctx = self._proposal_context(
+            target, param, dataset, state.best_report, self.candidates_per_param
+        )
+        candidates: list[Any] = []
+        for proposer in supporting:
+            # A proposer may call a model: checked like a trial is.
+            if self._out_of_budget(state):
+                return []
+            try:
+                candidates.extend(proposer.propose(ctx))
+            except _BudgetStop:
+                raise  # a budget ran out inside the proposer: the search is over
+            except Exception as exc:  # a flaky proposer must not abort the run
+                logger.warning("Proposer %s failed for %s: %s", proposer.name, param.name, exc)
+        self._register_demo_rows(param, ctx)
+        return _dedup(candidates)
+
+    def _coordinate_trials(
+        self,
+        target: OptimizableAgent,
+        param: Parameter,
+        dataset: GoldenDataset,
+        state: _SearchState,
+    ) -> bool | None:
+        """Return whether this parameter improved the score, or None on budget exhaustion."""
+        if self._out_of_budget(state):
+            return None
+        candidates = self._coordinate_proposals(target, param, dataset, state)
+        if not candidates:
+            return False
+        self._prefetch(
+            target,
+            state,
+            [{**state.best_config, param.name: value} for value in candidates],
+            dataset,
+        )
+        improved = False
+        for value in candidates:
+            if self._out_of_budget(state):
+                return None
+            config = {**state.best_config, param.name: value}
+            accepted, _ = self._trial(target, state, config, dataset)
+            improved = improved or accepted
+        return improved
+
     def _search(
         self, target: OptimizableAgent, dataset: GoldenDataset, state: _SearchState
     ) -> None:
@@ -4204,46 +4295,11 @@ class CoordinateAscentOptimizer(Optimizer):
 
         for round_idx in range(self.rounds):
             improved_this_round = False
-            for param in params:
-                if self._out_of_budget(state):
+            for param in self._parameter_order(params, target, dataset, state):
+                improved = self._coordinate_trials(target, param, dataset, state)
+                if improved is None:
                     return
-                supporting = proposers_for(param, self.proposers)
-                if not supporting:
-                    continue
-                # Build candidates from every supporting proposer, using the
-                # current best report so failure-driven proposers see live errors.
-                ctx = self._proposal_context(
-                    target, param, dataset, state.best_report, self.candidates_per_param
-                )
-                candidates: list[Any] = []
-                for proposer in supporting:
-                    # A proposer may call a model: checked like a trial is.
-                    if self._out_of_budget(state):
-                        return
-                    try:
-                        candidates.extend(proposer.propose(ctx))
-                    except _BudgetStop:
-                        raise  # a budget ran out inside the proposer: the search is over
-                    except Exception as exc:  # a flaky proposer must not abort the run
-                        logger.warning(
-                            "Proposer %s failed for %s: %s", proposer.name, param.name, exc
-                        )
-                self._register_demo_rows(param, ctx)
-                self._prefetch(
-                    target,
-                    state,
-                    [{**state.best_config, param.name: value} for value in _dedup(candidates)],
-                    dataset,
-                )
-                for value in _dedup(candidates):
-                    if self._out_of_budget(state):
-                        return
-                    # Compose on top of the current best configuration.
-                    config = dict(state.best_config)
-                    config[param.name] = value
-                    accepted, _ = self._trial(target, state, config, dataset)
-                    if accepted:
-                        improved_this_round = True
+                improved_this_round = improved_this_round or improved
             if not improved_this_round:
                 if self.verbose:
                     logger.info("[%s] converged after round %d", self.strategy_name, round_idx + 1)
@@ -5277,33 +5333,7 @@ class _Checkpoint:
         fingerprint = dict(fingerprint or {})
         if self.path.exists():
             text = self.path.read_text(encoding="utf-8")
-            written: dict[str, Any] | None = None
-            for line in text.splitlines():
-                try:
-                    record = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(record, dict) and record.get("type") == "header":
-                    found = record.get("fingerprint")
-                    written = found if isinstance(found, dict) else None
-                if isinstance(record, dict) and record.get("type") == "evaluation":
-                    key = record.get("key")
-                    if isinstance(key, str) and isinstance(record.get("report"), dict):
-                        self._evaluations[key] = record["report"]
-            if written is not None:
-                # A file from before fingerprints carries none and is accepted:
-                # its evaluations are still keyed on what they measured.
-                differs = sorted(
-                    name
-                    for name in set(written) & set(fingerprint)
-                    if written[name] != fingerprint[name]
-                )
-                if differs:
-                    raise CheckpointMismatchError(
-                        f"{self.path} was written by an optimisation with a different "
-                        f"{' and '.join(n.replace('_', ' ') for n in differs)}, so nothing in "
-                        "it can be resumed here. Delete it or pass another checkpoint_path."
-                    )
+            self.load_entries(text, fingerprint)
             if text and not text.endswith("\n"):
                 # The last run died mid-line. Close that line so the next
                 # record does not become part of it.
@@ -5331,6 +5361,40 @@ class _Checkpoint:
                 "fingerprint": fingerprint,
             }
         )
+
+    def load_entries(self, text: str, fingerprint: dict[str, str]) -> None:
+        matched = False
+        for line in text.splitlines():
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            if record.get("type") == "header":
+                matched = self.check_header(record.get("fingerprint"), fingerprint)
+                continue
+            if not matched or record.get("type") != "evaluation":
+                continue
+            key, report = record.get("key"), record.get("report")
+            if isinstance(key, str) and isinstance(report, dict):
+                self._evaluations[key] = report
+
+    def check_header(self, written: Any, fingerprint: dict[str, str]) -> bool:
+        if not isinstance(written, dict):
+            return False
+        differs = sorted(
+            name
+            for name in set(written) | set(fingerprint)
+            if written.get(name) != fingerprint.get(name)
+        )
+        if differs:
+            raise CheckpointMismatchError(
+                f"{self.path} was written by an optimisation with a different "
+                f"{' and '.join(n.replace('_', ' ') for n in differs)}, so nothing in "
+                "it can be resumed here. Delete it or pass another checkpoint_path."
+            )
+        return True
 
     def _append(self, record: dict[str, Any]) -> None:
         with self.path.open("a", encoding="utf-8") as handle:
@@ -5390,8 +5454,28 @@ class _Checkpoint:
             return None
 
 
+def _metric_signature(metric: Any) -> tuple[Any, ...]:
+    return (
+        getattr(metric, "name", type(metric).__name__),
+        getattr(metric, "on_error", None),
+        getattr(metric, "needs_example", False),
+        getattr(metric, "structural", False),
+        _callable_signature(getattr(metric, "fn", metric)),
+    )
+
+
+def _captured_setting(value: Any) -> Any:
+    if isinstance(value, _MetricCache):
+        return {}
+    if isinstance(value, Metric):
+        return _metric_signature(value)
+    if _is_plain_data(value):
+        return value
+    return type(value).__qualname__
+
+
 def _callable_signature(fn: Any) -> str:
-    """A description of a callable that changes when its code does."""
+    """Hash the implementation and bound scoring options without persisting their values."""
     if fn is None:
         return "none"
     if isinstance(fn, str):
@@ -5402,7 +5486,10 @@ def _callable_signature(fn: Any) -> str:
     )
     code = getattr(target, "__code__", None)
     if code is not None:
-        digest = hashlib.sha256(code.co_code + repr(code.co_consts).encode()).hexdigest()[:8]
+        settings = [target.__defaults__, target.__kwdefaults__]
+        settings.extend(cell.cell_contents for cell in target.__closure__ or ())
+        encoded = json.dumps([_captured_setting(v) for v in settings], sort_keys=True)
+        digest = hashlib.sha256(marshal.dumps(code) + encoded.encode()).hexdigest()
         return f"{name}#{digest}"
     return name
 
@@ -5416,8 +5503,7 @@ def _harness_signature(harness: Any) -> str:
     """
     parts: list[str] = [str(getattr(harness, "primary_metric", ""))]
     for metric in getattr(harness, "metrics", None) or []:
-        fn = getattr(metric, "fn", None)
-        parts.append(f"{getattr(metric, 'name', metric)}={_callable_signature(fn)}")
+        parts.append(repr(_metric_signature(metric)))
     parts.append(f"extractor={_callable_signature(getattr(harness, 'output_extractor', None))}")
     parts.append(
         f"conversation={_callable_signature(getattr(harness, 'conversation_input', None))}"

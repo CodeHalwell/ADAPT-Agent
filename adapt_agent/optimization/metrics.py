@@ -27,8 +27,8 @@ from .extractors import extract_output_text
 from .retry import note_declared_fallback
 
 try:  # Python 3.11+ moved the regex parser; the old name warns there.
-    import re._constants as _sre_constants  # type: ignore[import-not-found,unused-ignore]
-    import re._parser as _sre_parse  # type: ignore[import-not-found,unused-ignore]
+    import re._constants as _sre_constants  # type: ignore[import-not-found,import-untyped,unused-ignore]
+    import re._parser as _sre_parse  # type: ignore[import-not-found,import-untyped,unused-ignore]
 except ImportError:  # pragma: no cover - Python 3.10
     import sre_constants as _sre_constants  # type: ignore[no-redef,unused-ignore]
     import sre_parse as _sre_parse  # type: ignore[no-redef,unused-ignore]
@@ -36,6 +36,10 @@ except ImportError:  # pragma: no cover - Python 3.10
 #: A bare metric function. Either ``(output, expected)`` or, for example-aware
 #: metrics wrapped in :class:`Metric`, ``(output, expected, example)``.
 MetricFn = Callable[..., float]
+
+
+class _MetricCache(dict[Any, Any]):
+    """Per-metric runtime state excluded from checkpoint fingerprints."""
 
 
 class Metric:
@@ -761,6 +765,23 @@ def _is_word(char: str) -> bool:
     return bool(re.match(r"\w", char))
 
 
+def _expected_pattern(
+    expected: Any, flags: int, cache: dict[str, Callable[[str], bool]]
+) -> Callable[[str], bool]:
+    source = _to_text(expected)
+    if not source:
+        raise ValueError(
+            "regex_match has no pattern for this row: expected is empty and no "
+            "pattern= was given"
+        )
+    search = cache.get(source)
+    if search is None:
+        search = _compile_row_pattern(source, flags)
+        if len(cache) < 1024:
+            cache[source] = search
+    return search
+
+
 def regex_match(
     pattern: str | None = None, *, flags: int = re.IGNORECASE, untrusted: bool = False
 ) -> Metric:
@@ -794,26 +815,17 @@ def regex_match(
         row_search = _compile_row_pattern(pattern, flags)
     elif pattern is not None:
         compiled = re.compile(pattern, flags)
-    cache: dict[str, Callable[[str], bool]] = {}
+    cache: dict[str, Callable[[str], bool]] = _MetricCache()
 
     def _fn(output: Any, expected: Any) -> float:
         text = _to_text(output)
+        if pattern is None:
+            search = _expected_pattern(expected, flags, cache)
+            return float(search(text))
         if compiled is not None:
             return 1.0 if compiled.search(text) else 0.0
-        search = row_search
-        if search is None:
-            source = _to_text(expected)
-            if not source:
-                raise ValueError(
-                    "regex_match has no pattern for this row: expected is empty and no "
-                    "pattern= was given"
-                )
-            search = cache.get(source)
-            if search is None:
-                search = _compile_row_pattern(source, flags)
-                if len(cache) < 1024:
-                    cache[source] = search
-        return 1.0 if search(text) else 0.0
+        assert row_search is not None
+        return float(row_search(text))
 
     return Metric("regex_match", _fn)
 
@@ -1038,6 +1050,21 @@ def levenshtein_ratio() -> Metric:
     return Metric("levenshtein_ratio", _fn)
 
 
+def _row_checks(
+    example: Any, default: Metric | None, judge: Metric | None, cache: dict[Any, Metric]
+) -> list[Metric]:
+    meta = getattr(example, "metadata", None) or {}
+    spec = meta.get("check", meta.get("checks"))
+    if spec is None:
+        if default is None:
+            raise ValueError("example declares no check and checks(default=None) was set")
+        return [default]
+    items = spec if isinstance(spec, (list, tuple)) else [spec]
+    if not items:
+        raise ValueError("example declares an empty check list")
+    return [_resolve_check(item, judge, cache, untrusted=True) for item in items]
+
+
 def checks(
     *,
     default: Metric | MetricFn | str | None = "exact_match",
@@ -1084,24 +1111,10 @@ def checks(
         raise ValueError(f"aggregate must be 'min' or 'mean', got {aggregate!r}")
     judge_metric = _judge_check_metric(judge)
     resolved_default = None if default is None else _resolve_check(default, judge_metric, {})
-    cache: dict[Any, Metric] = {}
+    cache: dict[Any, Metric] = _MetricCache()
 
     def _fn(output: Any, expected: Any, example: Any = None) -> float:
-        spec: Any = None
-        if example is not None:
-            meta = getattr(example, "metadata", None) or {}
-            spec = meta.get("check", meta.get("checks"))
-        if spec is None:
-            if resolved_default is None:
-                raise ValueError("example declares no check and checks(default=None) was set")
-            metric_list = [resolved_default]
-        else:
-            spec_list = list(spec) if isinstance(spec, (list, tuple)) else [spec]
-            metric_list = [
-                _resolve_check(item, judge_metric, cache, untrusted=True) for item in spec_list
-            ]
-        if not metric_list:
-            raise ValueError("example declares an empty check list")
+        metric_list = _row_checks(example, resolved_default, judge_metric, cache)
         # The dispatcher is marked structural, so the harness hands it the
         # *payload*. A row asking for a text check wants text, so flatten for
         # those and only those -- the row is the only thing that knows, and it
@@ -1130,6 +1143,27 @@ def _judge_check_metric(judge: Any) -> Metric | None:
     return coerce_metric(judge, default_name="judge")
 
 
+def _check_options(spec: Any) -> tuple[str, dict[str, Any]]:
+    if isinstance(spec, str):
+        return spec, {}
+    if not isinstance(spec, dict):
+        raise TypeError(f"Unsupported check specification: {spec!r}")
+    params = dict(spec)
+    name = params.pop("name", None) or params.pop("check", None)
+    if not isinstance(name, str):
+        raise ValueError(f"check mapping needs a 'name' string, got {spec!r}")
+    return name, params
+
+
+def _check_key(name: str, params: dict[str, Any]) -> Any:
+    try:
+        key = (name, tuple(sorted(params.items())))
+        hash(key)
+        return key
+    except TypeError:
+        return None
+
+
 def _resolve_check(
     spec: Any,
     judge_metric: Metric | None,
@@ -1137,45 +1171,17 @@ def _resolve_check(
     *,
     untrusted: bool = False,
 ) -> Metric:
-    """Resolve one check specification into a :class:`Metric`.
-
-    ``untrusted=True`` marks a specification read from a dataset row: a regex
-    it carries (``{"name": "regex_match", "pattern": ...}``, directly or as the
-    inner check of ``field_match``) is screened and bounded like a pattern in
-    ``expected``, instead of being compiled as if the author had written it.
-    """
-    if isinstance(spec, Metric):
-        return spec
+    """Resolve a check and bound any regex read from a dataset row."""
     if callable(spec):
         return coerce_metric(spec)
-    if isinstance(spec, str):
-        if spec in _JUDGE_CHECK_NAMES:
-            if judge_metric is None:
-                raise ValueError(
-                    f"example declares check {spec!r} but checks() was built without a judge"
-                )
-            return judge_metric
-        key: Any = spec
-        params: dict[str, Any] = {}
-    elif isinstance(spec, dict):
-        params = dict(spec)
-        name = params.pop("name", None) or params.pop("check", None)
-        if not isinstance(name, str):
-            raise ValueError(f"check mapping needs a 'name' string, got {spec!r}")
-        if name in _JUDGE_CHECK_NAMES:
-            if judge_metric is None:
-                raise ValueError(
-                    f"example declares check {name!r} but checks() was built without a judge"
-                )
-            return judge_metric
-        spec = name
-        try:
-            key = (name, tuple(sorted(params.items())))
-        except TypeError:  # unhashable parameter values: skip the cache
-            key = None
-    else:
-        raise TypeError(f"Unsupported check specification: {spec!r}")
-
+    spec, params = _check_options(spec)
+    if spec in _JUDGE_CHECK_NAMES:
+        if judge_metric is None:
+            raise ValueError(
+                f"example declares check {spec!r} but checks() was built without a judge"
+            )
+        return judge_metric
+    key = _check_key(spec, params)
     if key is not None and key in cache:
         return cache[key]
     factory = metric_factory(spec)

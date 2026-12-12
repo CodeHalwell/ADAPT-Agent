@@ -244,6 +244,15 @@
           "config"
         ]
       },
+      "ComponentOptimizer": {
+        "kind": "class",
+        "parameters": [
+          "harness",
+          "attribute",
+          "max_pair_trials",
+          "**kwargs"
+        ]
+      },
       "CoordinateAscentOptimizer": {
         "kind": "class",
         "parameters": [
@@ -1006,6 +1015,14 @@
           "max_suggestions"
         ]
       },
+      "AgentWorkflow": {
+        "kind": "class",
+        "parameters": [
+          "components",
+          "runners",
+          "trace"
+        ]
+      },
       "AnthropicProvider": {
         "kind": "class",
         "parameters": [
@@ -1044,6 +1061,15 @@
       },
       "CompletionFn": {
         "kind": "value"
+      },
+      "ComponentOptimizer": {
+        "kind": "class",
+        "parameters": [
+          "harness",
+          "attribute",
+          "max_pair_trials",
+          "**kwargs"
+        ]
       },
       "CoordinateAscentOptimizer": {
         "kind": "class",

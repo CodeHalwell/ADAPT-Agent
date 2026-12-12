@@ -196,8 +196,8 @@ def test_grid_respects_max_evals_cap():
 
 def test_grid_validation_score_computed():
     _, agent = build_toy(prompt="BAD", gate="prompt", prompt_candidates=["BAD", GOOD_PROMPT])
-    val = GoldenDataset([Example(inputs="q0", expected="a0")])
-    res = GridSearchOptimizer(harness(), seed=0).optimize(agent, dataset(), val_dataset=val)
+    train, val = dataset().split(0.875, shuffle=False)
+    res = GridSearchOptimizer(harness(), seed=0).optimize(agent, train, val_dataset=val)
     assert res.validation_score == 1.0
 
 
@@ -569,9 +569,9 @@ def test_pipeline_search_not_implemented():
 
 def test_pipeline_validation_score():
     state, agent = build_toy(prompt="BAD", gate="prompt", prompt_candidates=["BAD", GOOD_PROMPT])
-    val = GoldenDataset([Example(inputs="q1", expected="a1")])
+    train, val = dataset().split(0.875, shuffle=False)
     stages = [CoordinateAscentOptimizer(harness(), seed=0, kinds=(ParameterKind.PROMPT,))]
-    res = PipelineOptimizer(harness(), stages, seed=0).optimize(agent, dataset(), val_dataset=val)
+    res = PipelineOptimizer(harness(), stages, seed=0).optimize(agent, train, val_dataset=val)
     assert res.validation_score == 1.0
 
 

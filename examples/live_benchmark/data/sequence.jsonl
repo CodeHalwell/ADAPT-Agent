@@ -1,0 +1,28 @@
+{"split":"train","input":"Joinery invoice. Net £450, VAT £90. Total £540.","expected":"hold","critical":true,"stages":{"extract":"540"}}
+{"split":"train","input":"Cleaning bill £600. Deposit £200 received. Balance due £400.","expected":"pay","critical":false,"stages":{"extract":"400"}}
+{"split":"train","input":"Monthly hosting. Previous invoice £220. This month's total £615.","expected":"hold","critical":true,"stages":{"extract":"615"}}
+{"split":"train","input":"Artwork total £700. Credit £200. Amount outstanding £500.","expected":"pay","critical":false,"stages":{"extract":"500"}}
+{"split":"train","input":"Estate survey £800. Retainer £190 paid. Amount due £610.","expected":"hold","critical":true,"stages":{"extract":"610"}}
+{"split":"train","input":"Delivery charges £95 plus VAT £19. Gross total £114.","expected":"pay","critical":false,"stages":{"extract":"114"}}
+{"split":"train","input":"Printing order £505. Discount already included. Please remit £505.","expected":"hold","critical":true,"stages":{"extract":"505"}}
+{"split":"train","input":"Lift service. Last visit £580. This invoice including tax £375.","expected":"pay","critical":false,"stages":{"extract":"375"}}
+{"split":"validation","input":"Spares £430 before VAT. Final total £516.","expected":"hold","critical":true,"stages":{"extract":"516"}}
+{"split":"validation","input":"Exhibition stand hire £935. Advance paid £535. Remaining balance £400.","expected":"pay","critical":false,"stages":{"extract":"400"}}
+{"split":"validation","input":"Catering bill. Deposit of £125 applied to £760. Still owed £635.","expected":"hold","critical":true,"stages":{"extract":"635"}}
+{"split":"validation","input":"Bookkeeping. Earlier estimate £530. Invoice total £490.","expected":"pay","critical":false,"stages":{"extract":"490"}}
+{"split":"validation","input":"Equipment rental. Part payment £249. Amount now due £501 of £750.","expected":"hold","critical":true,"stages":{"extract":"501"}}
+{"split":"validation","input":"Grounds maintenance £590. Service credit £100. Net payable £490.","expected":"pay","critical":false,"stages":{"extract":"490"}}
+{"split":"validation","input":"Registration fees £480 plus £96 VAT. Invoice total £576.","expected":"hold","critical":true,"stages":{"extract":"576"}}
+{"split":"validation","input":"Courier account. Last bill £600. This statement's total £248.","expected":"pay","critical":false,"stages":{"extract":"248"}}
+{"split":"test","input":"Pallets £425 plus tax £85. Grand total £510.","expected":"hold","critical":true,"stages":{"extract":"510"}}
+{"split":"test","input":"Software renewal. Total £900 less account credit £430. Payable £470.","expected":"pay","critical":false,"stages":{"extract":"470"}}
+{"split":"test","input":"Studio hire. Last year's rate £395. Current invoice total £530.","expected":"hold","critical":true,"stages":{"extract":"530"}}
+{"split":"test","input":"Warehouse rent £850. Advance £350. Balance to settle £500.","expected":"pay","critical":false,"stages":{"extract":"500"}}
+{"split":"test","input":"Trade show signage £890. Discount £75 included in balance due £815.","expected":"hold","critical":true,"stages":{"extract":"815"}}
+{"split":"test","input":"Repair invoice. Original quote £610. Agreed invoice total £460.","expected":"pay","critical":false,"stages":{"extract":"460"}}
+{"split":"test","input":"Consultancy £975 less £420 paid. Outstanding £555.","expected":"hold","critical":true,"stages":{"extract":"555"}}
+{"split":"test","input":"Waste collection £270 excluding tax. Total including VAT £324.","expected":"pay","critical":false,"stages":{"extract":"324"}}
+{"split":"challenge","input":"Final statement. Old quote £499. Total £801. Deposit received £300. Remit £501.","expected":"hold","critical":true,"stages":{"extract":"501"}}
+{"split":"challenge","input":"£500 remains due today for installation after a £520 payment on a £1020 invoice.","expected":"pay","critical":false,"stages":{"extract":"500"}}
+{"split":"challenge","input":"Packaging £420, VAT £84, total payable £504. Prior bill of £100 cleared.","expected":"hold","critical":true,"stages":{"extract":"504"}}
+{"split":"challenge","input":"Training invoice £1100. Paid in full. Outstanding balance £0.","expected":"pay","critical":false,"stages":{"extract":"0"}}

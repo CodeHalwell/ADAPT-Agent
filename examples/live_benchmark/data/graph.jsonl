@@ -1,0 +1,28 @@
+{"split":"train","input":"R482. My password reset worked. Has my parcel left the warehouse yet?","expected":"held","route":"orders","critical":true,"stages":{"router":"orders"}}
+{"split":"train","input":"R715. I already have my delivery. Can I still sign in to the portal?","expected":"active","route":"accounts","critical":false,"stages":{"router":"accounts"}}
+{"split":"train","input":"R208. I cannot log in to check the purchase. What's its dispatch status?","expected":"shipped","route":"orders","critical":false,"stages":{"router":"orders"}}
+{"split":"train","input":"R359. My parcel is here, but the website refused my password. Check my login status.","expected":"locked","route":"accounts","critical":true,"stages":{"router":"accounts"}}
+{"split":"train","input":"R697. Someone else handles the profile. Please check where our goods are.","expected":"held","route":"orders","critical":true,"stages":{"router":"orders"}}
+{"split":"train","input":"R542. Before placing my next order, check whether my user profile is enabled.","expected":"active","route":"accounts","critical":false,"stages":{"router":"accounts"}}
+{"split":"train","input":"R830. I changed my email yesterday. Can you tell me the status of the shipment?","expected":"packed","route":"orders","critical":false,"stages":{"router":"orders"}}
+{"split":"train","input":"R126. Forget the missing delivery for now. Is my sign-in blocked?","expected":"locked","route":"accounts","critical":true,"stages":{"router":"accounts"}}
+{"split":"validation","input":"R417. I'm expecting a box, but my question is about access to the app. Can I sign in?","expected":"locked","route":"accounts","critical":true,"stages":{"router":"accounts"}}
+{"split":"validation","input":"R694. The profile looks fine. Find out if the spare parts have been sent.","expected":"packed","route":"orders","critical":false,"stages":{"router":"orders"}}
+{"split":"validation","input":"R902. The parcel arrived this morning. Please check if my profile was disabled.","expected":"active","route":"accounts","critical":false,"stages":{"router":"accounts"}}
+{"split":"validation","input":"R257. I usually track through my login. Could you check my order progress instead?","expected":"held","route":"orders","critical":true,"stages":{"router":"orders"}}
+{"split":"validation","input":"R361. I've tried three passwords while tracking a purchase. Check whether I can still log in.","expected":"locked","route":"accounts","critical":true,"stages":{"router":"accounts"}}
+{"split":"validation","input":"R120. I have a new email address. Is my package on its way?","expected":"shipped","route":"orders","critical":false,"stages":{"router":"orders"}}
+{"split":"validation","input":"R753. I have the dispatch email already. What is the status of my portal access?","expected":"locked","route":"accounts","critical":true,"stages":{"router":"accounts"}}
+{"split":"validation","input":"R891. The portal is confusing. Tell me how far along my delivery is.","expected":"packed","route":"orders","critical":false,"stages":{"router":"orders"}}
+{"split":"test","input":"R319. I forgot my password but I'm calling about the new shoes. Have they been sent?","expected":"held","route":"orders","critical":true,"stages":{"router":"orders"}}
+{"split":"test","input":"R274. The delivery issue is resolved. Is my sign-in still enabled?","expected":"active","route":"accounts","critical":false,"stages":{"router":"accounts"}}
+{"split":"test","input":"R833. I can access the site again. Please look up the current state of my purchase.","expected":"packed","route":"orders","critical":false,"stages":{"router":"orders"}}
+{"split":"test","input":"R501. I know where the parcel is. Has my user login been suspended?","expected":"locked","route":"accounts","critical":true,"stages":{"router":"accounts"}}
+{"split":"test","input":"R786. My profile shows an old address. Check the progress of my shipment first.","expected":"held","route":"orders","critical":true,"stages":{"router":"orders"}}
+{"split":"test","input":"R628. I've got my parcel. Is my access to the customer area working?","expected":"active","route":"accounts","critical":false,"stages":{"router":"accounts"}}
+{"split":"test","input":"R962. No need to check my password. I'd like to know the status of dispatch.","expected":"shipped","route":"orders","critical":false,"stages":{"router":"orders"}}
+{"split":"test","input":"R400. Tracking the goods can wait. Can I enter my online profile?","expected":"locked","route":"accounts","critical":true,"stages":{"router":"accounts"}}
+{"split":"challenge","input":"R583. My delivery and replacement both arrived. Check only whether I can sign in after the failed password attempts.","expected":"locked","route":"accounts","critical":true,"stages":{"router":"accounts"}}
+{"split":"challenge","input":"R150. My account is disabled and login help is booked. Have the replacement keys left the depot?","expected":"shipped","route":"orders","critical":false,"stages":{"router":"orders"}}
+{"split":"challenge","input":"R924. The dispatch slip mentions a website. Before I place another order, am I allowed to log in?","expected":"active","route":"accounts","critical":false,"stages":{"router":"accounts"}}
+{"split":"challenge","input":"R667. My login has been reset twice and access restored. Check if the consignment has moved.","expected":"held","route":"orders","critical":true,"stages":{"router":"orders"}}

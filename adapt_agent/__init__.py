@@ -36,6 +36,7 @@ from adapt_agent.evaluation import AgentEvaluator
 from adapt_agent.observability import AgentObserver
 from adapt_agent.optimization import (
     AgentOptimizer,
+    ComponentOptimizer,
     CoordinateAscentOptimizer,
     EvaluationHarness,
     Example,
@@ -99,6 +100,7 @@ __all__ = [
     "OptimizableAgent",
     "Parameter",
     "ParameterKind",
+    "ComponentOptimizer",
     "CoordinateAscentOptimizer",
     "make_default_optimizer",
     # Patches & adapters

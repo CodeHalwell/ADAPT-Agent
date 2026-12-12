@@ -49,13 +49,15 @@ optimization examples print an `OptimizationResult` line such as
 applied, but on a handful of rows no outcome can pass the paired significance
 test, so `improved` stays `False` -- use a larger golden set for a real verdict.
 
-## What ADAPT-Agent introspects for an `Agent`
+## Which settings can I tune?
 
-`detect(agent)` returns `"microsoft_agent_framework"`; `introspect(agent)`
-yields the agent's instructions (`PROMPT`), its sampling options such as
-`temperature` (`HYPERPARAM`) and its `tools` (`TOOL`, with drop-one ablation
-candidates). Routing limits and the `as_agent()` wrapper expose no knobs --
-example 4 shows how to declare those as explicit `ROUTING` parameters whose
-setter rebuilds the workflow.
+`introspect(agent)` discovers instructions (`PROMPT`), sampling options such as
+`temperature` (`HYPERPARAM`) and tools (`TOOL`). Pass a built workflow or its
+`as_agent()` wrapper to `OptimizableAgent.from_agent` to tune the participants.
+Example 4 registers the participants separately so its explicit `ROUTING`
+parameter can rebuild the graph without losing their bindings.
 
-See the full guide: [`docs/frameworks/microsoft_agent_framework.md`](../../docs/frameworks/microsoft_agent_framework.md).
+Use a fresh, idle workflow. ADAPT-Agent copies it per row to isolate conversation
+history and shares the model clients. If the workflow cannot be copied, supply
+a `runner=` that builds a fresh graph from the live participants on each call.
+See the [multi-agent guide](../../docs/frameworks/microsoft_agent_framework.md#7-multi-agent-teams).

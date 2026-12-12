@@ -1,9 +1,7 @@
 # ADAPT-Agent Examples
 
-Runnable examples covering every part of the library. Each script is
-self-contained, deterministic and offline: **no optional dependencies, no API
-key, no network**. Where a framework or a model is needed, a small stand-in
-plays its part and the ADAPT-Agent code is the real thing.
+All numbered examples run offline by default with the core package. Example 16
+also has an optional mode that calls a local model through Ollama.
 
 ```bash
 python examples/01_firewall_and_policy.py
@@ -25,6 +23,11 @@ python examples/14_end_to_end_support_desk.py     # everything together
 | Trace and measure | [`04`](04_observability.py) |
 | Score an agent against a golden dataset, its tool calls, or a conversation | [`08`](08_agent_evals.py) |
 | Tune prompts, models and parameters | [`06`](06_optimize_with_golden_dataset.py), [`13`](13_optimizer_strategies.py), [`07`](07_train_from_yaml.py) |
+| Tune a sequence, fan-out with fan-in, group chat or routed graph | [`17`](17_workflow_optimisation.py) and the [SDK checks](performance/README.md#workflow-coverage) |
+| Identify the failing component and tune it first | [`18`](18_component_optimisation.py) and the [local model experiment](live_benchmark/README.md#tune-individual-components) |
+| Test a change that needs two agents to agree | [`19`](19_joint_optimisation.py) and the [joint search guide](live_benchmark/README.md#try-two-changes-together) |
+| Compare six workflows on seven SDKs with a local model | [Run the benchmark](live_benchmark/README.md) or [read the Qwen results](live_benchmark/RESULTS.md) |
+| Check whether a saved configuration improves unseen cases | [`16`](16_measure_performance.py) and the [experiment guide](performance/README.md) |
 | Do any of this from a shell, or gate CI on eval scores | [`15`](15_cli_tour.py) |
 
 ## What each part of the library looks like in use
@@ -239,6 +242,36 @@ Builds a throwaway project and runs each `adapt-agent` command against it:
 CI), `monitor`, `skills` and `install skill`, then `evaluate` -- including
 `--fail-under 0.9`, which exits `3` because the untuned agent scores 0.00 --
 and `optimize` with a held-out set and a saved config.
+
+### `16_measure_performance.py`
+Tune a supplier matching threshold offline or try a local Qwen agent on
+service desk tickets. Both experiments compare the original agent with a
+fresh one using the saved configuration on a third, untouched set of cases.
+The [guide](performance/README.md) includes commands, measured results and a
+separate replay that exposes missed escalations.
+
+### `17_workflow_optimisation.py`
+Run the same supplier task with a single agent, a sequence, parallel branches
+and a join, a two-speaker chat and a conditional graph. The script verifies
+the candidate on a validation split, then loads it into a fresh workflow for
+the final test. Pass `graph` to run just the graph, or `--output dist/teams` to
+keep all five sets of reports. Use this checkout for the new workflow API.
+
+### `18_component_optimisation.py`
+
+Run `PYTHONPATH=. .venv/bin/python examples/18_component_optimisation.py` from the
+checkout. The example traces a synthetic invoice workflow, fixes the review
+threshold first, then changes the amount lookup. It validates the combination
+and replays the saved settings on 16 new invoices. This example is deterministic
+and makes no model calls.
+
+### `19_joint_optimisation.py`
+
+A booking agent writes day-first dates and a reminder agent reads month-first
+dates. Each isolated switch to ISO dates makes performance worse. The third
+trial changes both agents, validates the pair, then reloads it into a new team
+for a different year. Run `PYTHONPATH=. .venv/bin/python examples/19_joint_optimisation.py`
+from the checkout. This deterministic example makes no model calls.
 
 ## Per-framework example ladders
 

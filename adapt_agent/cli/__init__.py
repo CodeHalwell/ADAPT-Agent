@@ -1409,7 +1409,7 @@ def _build_metrics(names: list[str], judge: Any, primary: str | None) -> tuple[l
 def _build_target(args: Any) -> Any:
     """Resolve the optimization target from the parsed CLI args."""
     from adapt_agent.optimization import OptimizableAgent, wrap
-    from adapt_agent.optimization.evaluation import resolve_runner
+    from adapt_agent.optimization.target import _default_agent_runner
 
     target_obj = _load_object(args.target)
     components = _build_components(args.component)
@@ -1418,7 +1418,9 @@ def _build_target(args: Any) -> Any:
     if components:
         # With components, the positional target (or --runner) is the entrypoint
         # that drives the whole system; the components supply the tunable knobs.
-        runner = resolve_runner(explicit_runner if explicit_runner is not None else target_obj)
+        runner = _default_agent_runner(
+            explicit_runner if explicit_runner is not None else target_obj
+        )
         return OptimizableAgent.from_components(components, runner=runner, name=args.target)
     if isinstance(target_obj, OptimizableAgent):
         # Already built: its runner and search space are fixed, so a --runner
@@ -1703,11 +1705,20 @@ def _evaluate_gates(
         value = report.aggregate.get(metric, 0.0)
         if value < cutoff:
             failed.append((EXIT_THRESHOLD, f"{metric} = {value:.4f} < {cutoff:.4f} (--fail-under)"))
-    if (
-        comparison is not None
-        and args.fail_on_regression
-        and (comparison.regressed_metrics or comparison.regressed_rows)
-    ):
+    failed.extend(_comparison_gates(args, comparison))
+    order = [EXIT_ERRORS, EXIT_INCOMPLETE, EXIT_THRESHOLD, EXIT_REGRESSION]
+    return sorted(failed, key=lambda item: order.index(item[0]))
+
+
+def _comparison_gates(args: Any, comparison: Any) -> list[tuple[int, str]]:
+    if comparison is None:
+        return []
+    fail_missing = getattr(args, "fail_on_missing", False)
+    if (args.fail_on_regression or fail_missing) and comparison.truncated_runs:
+        runs = " and ".join(comparison.truncated_runs)
+        return [(EXIT_REGRESSION, f"Cannot compare all rows with truncated {runs} results")]
+    failed = []
+    if args.fail_on_regression and (comparison.regressed_metrics or comparison.regressed_rows):
         failed.append(
             (
                 EXIT_REGRESSION,
@@ -1715,11 +1726,7 @@ def _evaluate_gates(
                 f"{len(comparison.regressed_rows)} row score(s) dropped (--fail-on-regression)",
             )
         )
-    if (
-        comparison is not None
-        and getattr(args, "fail_on_missing", False)
-        and (comparison.missing_rows or getattr(comparison, "missing_metrics", None))
-    ):
+    if fail_missing and (comparison.missing_rows or getattr(comparison, "missing_metrics", None)):
         absent = []
         if comparison.missing_rows:
             absent.append(f"{len(comparison.missing_rows)} baseline row(s)")
@@ -1732,8 +1739,7 @@ def _evaluate_gates(
                 f"{' and '.join(absent)} are missing from this run (--fail-on-missing)",
             )
         )
-    order = [EXIT_ERRORS, EXIT_INCOMPLETE, EXIT_THRESHOLD, EXIT_REGRESSION]
-    return sorted(failed, key=lambda item: order.index(item[0]))
+    return failed
 
 
 def _metrics_failed_on_every_row(report: Any) -> list[str]:
@@ -1912,6 +1918,7 @@ def _save_tuned_config(result: Any, path: str) -> list[str]:
             flat[name] = value
     document: dict[str, Any] = dict(flat)
     provenance: dict[str, Any] = {
+        **result._provenance_stamp(),
         "baseline_score": result.baseline_score,
         "best_score": result.best_score,
         "n_evals": result.n_evals,
@@ -1935,7 +1942,6 @@ def _save_tuned_config(result: Any, path: str) -> list[str]:
         value = getattr(result, key, None)
         if value is not None and _round_trips(value):
             provenance[key] = value
-    provenance["adapt_agent_version"] = __version__
     provenance["unexportable"] = skipped
     document["_provenance"] = provenance
     parent = os.path.dirname(os.path.abspath(path))

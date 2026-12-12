@@ -93,7 +93,9 @@ from typing import Any
 
 from adapt_agent.optimization import providers as _providers
 from adapt_agent.optimization.dataset import GoldenDataset
+from adapt_agent.optimization.evals import _choose_extractor
 from adapt_agent.optimization.evaluation import EvaluationHarness
+from adapt_agent.optimization.introspection import detect
 from adapt_agent.optimization.metrics import (
     Metric,
     _resolve_check,
@@ -112,7 +114,7 @@ from adapt_agent.optimization.optimizers import (
     make_default_optimizer,
 )
 from adapt_agent.optimization.parameters import Parameter, ParameterKind
-from adapt_agent.optimization.target import OptimizableAgent
+from adapt_agent.optimization.target import OptimizableAgent, wrap
 
 logger = logging.getLogger(__name__)
 
@@ -1133,45 +1135,34 @@ def build_harness(config: TrainingConfig, judge: Any) -> EvaluationHarness:
     return EvaluationHarness(metrics, primary_metric=primary)
 
 
-def build_target(config: TrainingConfig) -> OptimizableAgent:
+def configured_target(entry: Any, components: dict[str, Any], name: str) -> OptimizableAgent:
+    if isinstance(entry, OptimizableAgent) and components:
+        return OptimizableAgent.from_components(
+            components, runner=entry.run, parameters=entry.parameters, name=name
+        )
+    if entry is None and not components:
+        raise TrainingConfigError("target needs an entrypoint/runner or components")
+    return wrap(entry, components=components or None, name=name)
+
+
+def build_target(
+    config: TrainingConfig, *, harness: EvaluationHarness | None = None
+) -> OptimizableAgent:
     target_spec = config.target
     components = {name: _resolve_object(ref) for name, ref in target_spec.components.items()}
-
-    runner = None
-    if target_spec.runner:
-        runner = _resolve_object(target_spec.runner)
-    elif target_spec.entrypoint:
-        runner = _resolve_object(target_spec.entrypoint)
-
-    # Surface wiring problems (non-callable entrypoint, un-inferrable runner) as a
-    # friendly TrainingConfigError rather than a raw TypeError/ValueError from deep
-    # inside OptimizableAgent.
+    reference = target_spec.runner or target_spec.entrypoint
+    entry = _resolve_object(reference) if reference else None
     try:
-        if isinstance(runner, OptimizableAgent):
-            # The entrypoint is already a wired-up agent: keep the parameters it
-            # declares. Wrapping it as a plain callable used to drop every one,
-            # leaving the optimizer nothing to tune.
-            if components:
-                agent = OptimizableAgent.from_components(
-                    components=components,
-                    runner=runner.run,
-                    parameters=runner.parameters,
-                    name=target_spec.name,
-                )
-            else:
-                agent = runner
-        elif components:
-            agent = OptimizableAgent.from_components(
-                components=components, runner=runner, name=target_spec.name
-            )
-        elif runner is not None:
-            agent = OptimizableAgent.from_callable(runner, name=target_spec.name)
-        else:  # pragma: no cover - guarded in parse
-            raise TrainingConfigError("target needs an entrypoint/runner or components")
+        agent = configured_target(entry, components, target_spec.name)
     except TrainingConfigError:
         raise
     except (TypeError, ValueError) as exc:
         raise TrainingConfigError(f"could not build target: {exc}") from exc
+
+    if harness is not None and not target_spec.runner:
+        sources = [entry] if entry is not None else components.values()
+        if any(detect(obj) for obj in sources):
+            harness.output_extractor = _choose_extractor(harness.metrics)
 
     for pspec in config.parameters:
         try:
@@ -1437,6 +1428,41 @@ RUN_OVERRIDE_KEYS = (*RUN_LIMIT_KEYS, "verify", "cv_folds", "constraints", "chec
 _UNORDERED_OVERRIDES = frozenset({"checkpoint_path", "verify", "constraints", "checkpoint_tag"})
 
 
+def training_limits(config: TrainingConfig, limits: dict[str, Any]) -> TrainingConfig:
+    unknown = sorted(set(limits) - set(RUN_OVERRIDE_KEYS))
+    if unknown:
+        raise TypeError(f"run_training() got unexpected run limit(s): {', '.join(unknown)}")
+    overrides = {key: value for key, value in limits.items() if value is not None}
+    if overrides:
+        for key, value in overrides.items():
+            if key not in _UNORDERED_OVERRIDES and not value > 0:
+                raise TrainingConfigError(f"{key} must be greater than 0, got {value!r}")
+        if "checkpoint_path" in overrides:
+            overrides["checkpoint_path"] = str(overrides["checkpoint_path"])
+        config = dataclasses.replace(
+            config, optimizer=dataclasses.replace(config.optimizer, **overrides)
+        )
+
+    return config
+
+
+def training_harness(config: TrainingConfig) -> tuple[EvaluationHarness, Any]:
+    judge = build_judge(config.judge)
+    check_ready = getattr(judge, "check_ready", None)
+    if callable(check_ready):
+        try:
+            check_ready()
+        except Exception as exc:  # noqa: BLE001 - reported as a config problem
+            raise TrainingConfigError(
+                f"judge provider {config.judge.provider if config.judge else ''!r} "
+                f"cannot be used: {type(exc).__name__}: {exc}"
+            ) from exc
+    harness = build_harness(config, judge)
+    if config.optimizer.timeout is not None:
+        harness.timeout = config.optimizer.timeout
+    return harness, judge
+
+
 def run_training(config: TrainingConfig | str | Path, **limits: Any) -> OptimizationResult:
     """Run an end-to-end training/optimization pass from a config (or config path).
 
@@ -1452,34 +1478,9 @@ def run_training(config: TrainingConfig | str | Path, **limits: Any) -> Optimiza
     """
     if not isinstance(config, TrainingConfig):
         config = load_training_config(config)
-    unknown = sorted(set(limits) - set(RUN_OVERRIDE_KEYS))
-    if unknown:
-        raise TypeError(f"run_training() got unexpected run limit(s): {', '.join(unknown)}")
-    overrides = {key: value for key, value in limits.items() if value is not None}
-    if overrides:
-        for key, value in overrides.items():
-            if key not in _UNORDERED_OVERRIDES and not value > 0:
-                raise TrainingConfigError(f"{key} must be greater than 0, got {value!r}")
-        if "checkpoint_path" in overrides:
-            overrides["checkpoint_path"] = str(overrides["checkpoint_path"])
-        config = dataclasses.replace(
-            config, optimizer=dataclasses.replace(config.optimizer, **overrides)
-        )
-
-    judge = build_judge(config.judge)
-    check_ready = getattr(judge, "check_ready", None)
-    if callable(check_ready):
-        try:
-            check_ready()
-        except Exception as exc:  # noqa: BLE001 - reported as a config problem
-            raise TrainingConfigError(
-                f"judge provider {config.judge.provider if config.judge else ''!r} "
-                f"cannot be used: {type(exc).__name__}: {exc}"
-            ) from exc
-    harness = build_harness(config, judge)
-    if config.optimizer.timeout is not None:
-        harness.timeout = config.optimizer.timeout
-    target = build_target(config)
+    config = training_limits(config, limits)
+    harness, judge = training_harness(config)
+    target = build_target(config, harness=harness)
     optimizer = build_optimizer(config, harness, judge)
 
     val_dataset = None

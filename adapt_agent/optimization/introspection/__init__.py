@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import importlib
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any, Optional
 
 from adapt_agent.optimization.parameters import Parameter, ParameterKind
@@ -178,6 +178,21 @@ def introspect_components(components: dict[str, Any]) -> list[Parameter]:
             seen.add(param.name)
             params.append(param)
     return params
+
+
+def named_components(entries: Iterable[tuple[str, Any]]) -> Iterator[tuple[str, Any]]:
+    """Keep the first path to each object and reserve explicit names before adding suffixes."""
+    unique: dict[int, tuple[str, Any]] = {}
+    for name, obj in entries:
+        unique.setdefault(id(obj), (name, obj))
+    reserved = {name for name, _ in unique.values()}
+    suffixes: dict[str, int] = {}
+    for name, obj in unique.values():
+        suffix = suffixes.get(name, 1)
+        while suffix > 1 and f"{name}_{suffix}" in reserved:
+            suffix += 1
+        suffixes[name] = suffix + 1
+        yield (name if suffix == 1 else f"{name}_{suffix}"), obj
 
 
 def tool_subset_candidates(tools: list | tuple, *, max_candidates: int = 8) -> list[list]:

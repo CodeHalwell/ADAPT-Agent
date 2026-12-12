@@ -485,3 +485,25 @@ def test_a_hook_that_outlives_its_timeout_refuses_the_tool(lab_factory: Any) -> 
     # the hook was still undecided.
     assert lab.model.times[-1] - started < 30
     assert lab.result().is_error is False  # the run itself went on
+
+
+def test_workflow_prompt_reaches_the_bundled_cli(lab_factory, monkeypatch):
+    from adapt_agent.optimization import AgentWorkflow
+
+    lab = lab_factory()
+
+    def answer(body):
+        text = "final" if "review-final" in _dump(body.get("system")) else "draft"
+        return [{"type": "text", "text": text}], "end_turn"
+
+    monkeypatch.setattr(lab.model, "answer", answer)
+    options = sdk.ClaudeAgentOptions(
+        cli_path=CLI, cwd=str(lab.home), tools=[], setting_sources=[], system_prompt="review-draft"
+    )
+    flow = AgentWorkflow({"writer": options, "editor": str.upper})
+    target = flow.sequence("writer", "editor")
+    (prompt,) = [p for p in target.parameters if p.name.endswith(".system_prompt")]
+    assert target.run("first") == "DRAFT"
+    target.apply({prompt.name: "review-final"})
+    assert target.run("second") == "FINAL"
+    assert any("review-draft" in _dump(body.get("system")) for body in lab.model.requests)

@@ -244,74 +244,54 @@ def _preflight_judge(judge_obj: Any) -> None:
         check()
 
 
+def _metric_from_spec(spec: Any, judge_metric: Metric | None) -> Metric:
+    if isinstance(spec, Metric):
+        return spec
+    if isinstance(spec, str):
+        if spec in _JUDGE_NAMES:
+            if judge_metric is None:
+                raise ValueError(
+                    "A 'judge' metric was requested but no judge was supplied: pass "
+                    "judge=<LLMJudge | provider name | completion callable>"
+                )
+            return judge_metric
+        if spec == "checks":
+            return checks(judge=judge_metric)
+        if metric_factory(spec) is not None:
+            return get_metric(spec)
+        raise KeyError(
+            f"Unknown metric {spec!r}. Available: {available_metric_names()} "
+            f"plus {list(_JUDGE_NAMES)}"
+        )
+    if callable(spec):
+        return coerce_metric(spec)
+    raise TypeError(f"Unsupported metric specification: {spec!r}")
+
+
 def _resolve_metrics(
     metrics: Any, judge_obj: Any, *, criteria: str | None, rubric: str | None
 ) -> list[Metric]:
-    """Build the final metric list from user metrics + the optional judge."""
-
-    def _judge_metric() -> Metric:
-        if judge_obj is None:
-            raise ValueError(
-                "A 'judge' metric was requested but no judge was supplied: pass "
-                "judge=<LLMJudge | provider name | completion callable>"
-            )
-        return coerce_metric(judge_obj.as_metric("judge", criteria=criteria, rubric=rubric))
-
-    def _resolve_one(spec: Any) -> Metric:
-        if isinstance(spec, Metric):
-            return spec
-        if isinstance(spec, str):
-            if spec in _JUDGE_NAMES:
-                return _judge_metric()
-            if spec == "checks":
-                return checks(judge=judge_obj)
-            if metric_factory(spec) is not None:
-                return get_metric(spec)
-            raise KeyError(
-                f"Unknown metric {spec!r}. Available: {available_metric_names()} "
-                f"plus {list(_JUDGE_NAMES)}"
-            )
-        if callable(spec):
-            return coerce_metric(spec)
-        raise TypeError(f"Unsupported metric specification: {spec!r}")
-
-    def _routes_judge(spec: Any) -> bool:
-        """Whether a raw spec already involves the judge (or routes it per-row).
-
-        Decided on the *specification*, before any mapping-key renaming, so
-        ``metrics={"accuracy": "checks"}`` still counts as judge-routing.
-        """
-        if isinstance(spec, Metric):
-            return spec.name in (*_JUDGE_NAMES, "checks")
-        if isinstance(spec, str):
-            return spec in _JUDGE_NAMES or spec == "checks"
-        return False
-
+    """Configure the judge once for direct grading and per-row checks."""
+    judge_metric = None
+    if judge_obj is not None:
+        options = {"criteria": criteria, "rubric": rubric}
+        judge_metric = coerce_metric(
+            judge_obj.as_metric("judge", **{k: v for k, v in options.items() if v is not None})
+        )
     if metrics is None:
-        # Judge-only evals grade every row with the judge; otherwise default to
-        # the per-example checks dispatcher (rows fall back to exact_match).
-        return [_judge_metric()] if judge_obj is not None else [checks(judge=judge_obj)]
+        return [judge_metric] if judge_metric is not None else [checks()]
 
     if isinstance(metrics, dict):
-        # A mapping renames each metric after its key (harness convention).
-        raw_specs: list[Any] = list(metrics.values())
-        resolved = []
-        for name, spec in metrics.items():
-            # Renaming must not strip anything the metric carries. Listing the
-            # fields here dropped `structural` once -- automatic extractor
-            # selection fell back to text, so a model-returning agent scored
-            # 0.0 under a renamed field_match -- and dropped `on_error` the
-            # round it was added. `renamed` copies whole, so there is no list.
-            resolved.append(_resolve_one(spec).renamed(name))
+        raw_specs = list(metrics.values())
+        resolved = [
+            _metric_from_spec(spec, judge_metric).renamed(name) for name, spec in metrics.items()
+        ]
     else:
         raw_specs = list(metrics) if isinstance(metrics, (list, tuple)) else [metrics]
-        resolved = [_resolve_one(spec) for spec in raw_specs]
-    # A supplied judge also grades every row -- unless a metric already routes
-    # it: an explicit "judge" entry, or a "checks" dispatcher (which judges
-    # exactly the rows that declare a judge check; grading every row anyway
-    # would burn judge calls the dataset opted out of).
-    if judge_obj is not None and not any(_routes_judge(spec) for spec in raw_specs):
-        resolved.append(_judge_metric())
+        resolved = [_metric_from_spec(spec, judge_metric) for spec in raw_specs]
+    names = (spec.name if isinstance(spec, Metric) else spec for spec in raw_specs)
+    if judge_metric is not None and not any(name in (*_JUDGE_NAMES, "checks") for name in names):
+        resolved.append(judge_metric)
     return resolved
 
 

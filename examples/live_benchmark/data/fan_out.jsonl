@@ -1,0 +1,28 @@
+{"split":"train","input":"Stationery. Amount due GBP 160 on receipt. Queries within 7 days.","expected":"gbp|0","critical":true,"stages":{"currency":"gbp","terms":"0"}}
+{"split":"train","input":"Hosting plan. USD 320. Terms 2% off within 10 days, net 30.","expected":"usd|30","critical":false,"stages":{"currency":"usd","terms":"30"}}
+{"split":"train","input":"Freight. EUR 915. Immediate payment. Transit time 5 days.","expected":"eur|0","critical":true,"stages":{"currency":"eur","terms":"0"}}
+{"split":"train","input":"Rental. GBP 425. Quote valid 30 days. Payment net 14.","expected":"gbp|14","critical":false,"stages":{"currency":"gbp","terms":"14"}}
+{"split":"train","input":"Repair parts. USD 248. Amount due on receipt. Returns within 14 days.","expected":"usd|0","critical":true,"stages":{"currency":"usd","terms":"0"}}
+{"split":"train","input":"Office supplies. EUR 195 payable within 45 days. 5% discount for payment in 7 days.","expected":"eur|45","critical":false,"stages":{"currency":"eur","terms":"45"}}
+{"split":"train","input":"Design fee. EUR 590. Immediate settlement. Draft delivered in 10 days.","expected":"eur|0","critical":true,"stages":{"currency":"eur","terms":"0"}}
+{"split":"train","input":"Printing. USD 78. Net 60. Late fees apply after a 5 day grace period.","expected":"usd|60","critical":false,"stages":{"currency":"usd","terms":"60"}}
+{"split":"validation","input":"Consumables. EUR 117 due on receipt. Report any issues within 30 days.","expected":"eur|0","critical":true,"stages":{"currency":"eur","terms":"0"}}
+{"split":"validation","input":"Accountancy. GBP 700. Pay within 15 days. Discount available for the first 5 days.","expected":"gbp|15","critical":false,"stages":{"currency":"gbp","terms":"15"}}
+{"split":"validation","input":"Refrigeration service. USD 480. Pay immediately. Warranty lasts 90 days.","expected":"usd|0","critical":true,"stages":{"currency":"usd","terms":"0"}}
+{"split":"validation","input":"Labels. EUR 225. Delivery within 4 days. Net 30.","expected":"eur|30","critical":false,"stages":{"currency":"eur","terms":"30"}}
+{"split":"validation","input":"Event hire. GBP 635. Payment on receipt. Equipment collection in 2 days.","expected":"gbp|0","critical":true,"stages":{"currency":"gbp","terms":"0"}}
+{"split":"validation","input":"Consulting. USD 980. Net 45 days. Early payment credit until day 10.","expected":"usd|45","critical":false,"stages":{"currency":"usd","terms":"45"}}
+{"split":"validation","input":"Vehicle servicing. GBP 355. Payment due immediately. Inspection valid 60 days.","expected":"gbp|0","critical":true,"stages":{"currency":"gbp","terms":"0"}}
+{"split":"validation","input":"Materials. EUR 925 payable in 60 days. Quote was valid 14 days.","expected":"eur|60","critical":false,"stages":{"currency":"eur","terms":"60"}}
+{"split":"test","input":"Proofreading. USD 86. Payment due on receipt. Corrections within 3 days.","expected":"usd|0","critical":true,"stages":{"currency":"usd","terms":"0"}}
+{"split":"test","input":"Pallets. EUR 132. 2% discount for settlement in 5 days. Net 14.","expected":"eur|14","critical":false,"stages":{"currency":"eur","terms":"14"}}
+{"split":"test","input":"Flooring. GBP 740. Pay immediately. Installation starts in 10 days.","expected":"gbp|0","critical":true,"stages":{"currency":"gbp","terms":"0"}}
+{"split":"test","input":"Warehouse supplies. USD 828. Net 30 from invoice. Delivery expected in 7 days.","expected":"usd|30","critical":false,"stages":{"currency":"usd","terms":"30"}}
+{"split":"test","input":"Vehicle hire. EUR 560. Contract duration 5 days. Due on receipt.","expected":"eur|0","critical":true,"stages":{"currency":"eur","terms":"0"}}
+{"split":"test","input":"Furniture. GBP 460. Quote expires in 21 days. Payment terms net 60.","expected":"gbp|60","critical":false,"stages":{"currency":"gbp","terms":"60"}}
+{"split":"test","input":"Flowers. GBP 54. Immediate payment. Report damage within 2 days.","expected":"gbp|0","critical":true,"stages":{"currency":"gbp","terms":"0"}}
+{"split":"test","input":"Air freight. USD 378. Pay within 45 days. Save 1% if paid in 10 days.","expected":"usd|45","critical":false,"stages":{"currency":"usd","terms":"45"}}
+{"split":"challenge","input":"Software licence. Trial ran for 30 days. EUR 1200 due on receipt. Renewal in 365 days.","expected":"eur|0","critical":true,"stages":{"currency":"eur","terms":"0"}}
+{"split":"challenge","input":"Transcription. GBP 960. Quote valid 7 days. 2% off in 10 days, net 45.","expected":"gbp|45","critical":false,"stages":{"currency":"gbp","terms":"45"}}
+{"split":"challenge","input":"Fixtures. USD 1420 payable immediately. Grace period of 5 days before fees.","expected":"usd|0","critical":true,"stages":{"currency":"usd","terms":"0"}}
+{"split":"challenge","input":"Consultancy. USD 2040. Terms net 90. Delivery in 30 days, early discount until day 15.","expected":"usd|90","critical":false,"stages":{"currency":"usd","terms":"90"}}

@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `AgentWorkflow` composes SDK agents and Python callables into sequences,
+  group chats, parallel branches with a join, and bounded graphs. Optional
+  traces record intermediate outputs for evaluation.
+- `ComponentOptimizer` prioritises components implicated in training failures.
+  Set `max_pair_trials` to test two settings together within the evaluation
+  budget. The default is zero.
+- Examples 16–19 include offline comparisons and configuration replay. The
+  optional local Ollama benchmark compares six workflows across seven SDKs.
+
+### Fixed
+
+- Overlapping validation inputs can no longer produce a verified improvement.
+  Cross-validation rejects inputs shared across folds and measures unchanged
+  agents on folds where no candidate wins.
+- Truncated reports no longer bypass paired comparisons or hide missing cases
+  in strict comparisons. Checkpoint reuse accounts for scoring options and
+  tags while ignoring cached row checks and compiled patterns.
+- Workflow failures now prioritise the responsible step even when SDK agents
+  share a name. Saved parameter paths stay unchanged.
+- Per-row judge checks honour the configured rubric. Tool sequence checks
+  accept lists. CLI exports include the original configuration fingerprint.
+- Parameter application rolls back failed setters and validates numeric bounds
+  before writing. Workflow evaluation isolates Microsoft Agent Framework sessions
+  and binds live Google ADK child agents.
+
 ## [0.7.0] - 2026-12-10
 
 **Upgrading from 0.6.0:** this release follows a full review of the library for

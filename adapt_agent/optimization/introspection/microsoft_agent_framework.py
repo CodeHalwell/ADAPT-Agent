@@ -23,6 +23,9 @@ sampling settings       client attrs / agent attrs  ``default_options[...]``
 Every lookup tries the attribute first and falls back to the ``default_options``
 mapping, so both layouts yield the same parameter names.
 
+For a built workflow or its ``as_agent()`` wrapper, parameters belong to
+the agents held by the workflow's executors, including nested workflows.
+
 A client attribute is what distinguishes this agent from a Pydantic AI ``Agent``
 -- which *also* carries ``.instructions`` and a callable ``run``, but no client
 -- so the predicate requires one. It additionally rejects objects carrying
@@ -35,11 +38,13 @@ Importing this module registers the introspector under the
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
 from adapt_agent.optimization.introspection import (
     bind_attr,
     bind_mapping_key,
+    named_components,
     register,
     tool_subset_candidates,
 )
@@ -70,7 +75,27 @@ def _options_of(obj: Any) -> dict[str, Any] | None:
     return options if isinstance(options, dict) else None
 
 
+def workflow_of(obj: Any) -> Any:
+    """Return the native workflow behind a Workflow or WorkflowAgent."""
+    try:
+        workflow = getattr(obj, "workflow", obj)
+        if (
+            callable(getattr(obj, "run", None))
+            and isinstance(getattr(workflow, "executors", None), dict)
+            and callable(getattr(workflow, "as_agent", None))
+            and callable(getattr(workflow, "get_executors_list", None))
+        ):
+            return workflow
+    except Exception:
+        return None
+    return None
+
+
 def _predicate(obj: Any) -> bool:
+    return workflow_of(obj) is not None or is_chat_agent(obj)
+
+
+def is_chat_agent(obj: Any) -> bool:
     """Return ``True`` when ``obj`` looks like a Microsoft Agent Framework agent.
 
     Requires a client (``.chat_client`` or ``.client``), a callable ``run``, and
@@ -194,68 +219,44 @@ def _bind_tool_like(obj: Any, attr: str, component: str, kind: ParameterKind) ->
     )
 
 
-def _introspect(obj: Any) -> list[Parameter]:
-    """Walk a Microsoft Agent Framework ``Agent`` (formerly ``ChatAgent``) (best-effort)."""
+def client_parameters(obj: Any, component: str, clients: set[int]) -> list[Parameter]:
+    client = _client_of(obj)
+    params: list[Parameter] = []
+    if client is not None and id(client) not in clients:
+        clients.add(id(client))
+        params.extend(_introspect_hyperparams(client, component))
+        for attr in _MODEL_ATTRS:
+            model = bind_attr(
+                client, attr, f"{component}.model", ParameterKind.MODEL, component=component
+            )
+            if model is not None:
+                return [model, *params]
+    override = bind_mapping_key(
+        obj,
+        _OPTIONS_ATTR,
+        "model_id",
+        f"{component}.model",
+        ParameterKind.MODEL,
+        component=component,
+    )
+    if override is not None:
+        params.append(override)
+    return params
+
+
+def agent_parameters(obj: Any, component: str, clients: set[int]) -> list[Parameter]:
+    """Discover one participant, binding any shared client settings only once."""
     params: list[Parameter] = []
     try:
-        component = _slug(getattr(obj, "name", None)) or "agent"
-
-        # The system prompt is an attribute in older releases and a
-        # ``default_options`` key in current ones. Miss the second and the
-        # headline promise -- point it at your agent, it finds the knobs --
-        # quietly yields no PROMPT parameter at all.
+        name = f"{component}.instructions"
         instructions = bind_attr(
-            obj,
-            "instructions",
-            f"{component}.instructions",
-            ParameterKind.PROMPT,
-            component=component,
+            obj, "instructions", name, ParameterKind.PROMPT, component=component
         ) or bind_mapping_key(
-            obj,
-            _OPTIONS_ATTR,
-            "instructions",
-            f"{component}.instructions",
-            ParameterKind.PROMPT,
-            component=component,
+            obj, _OPTIONS_ATTR, "instructions", name, ParameterKind.PROMPT, component=component
         )
         if instructions is not None:
             params.append(instructions)
-
-        client = _client_of(obj)
-        found_model = False
-        if client is not None:
-            for attr in _MODEL_ATTRS:
-                model = bind_attr(
-                    client,
-                    attr,
-                    f"{component}.model",
-                    ParameterKind.MODEL,
-                    component=component,
-                )
-                if model is not None:
-                    params.append(model)
-                    found_model = True
-                    break
-            params.extend(_introspect_hyperparams(client, component))
-
-        # A per-agent model override can live in ``default_options`` ("model_id"
-        # is a ChatOptions key) rather than on the client -- for a client that
-        # exposes no model attribute at all, this is the only place the model
-        # is tunable from.
-        if not found_model:
-            model = bind_mapping_key(
-                obj,
-                _OPTIONS_ATTR,
-                "model_id",
-                f"{component}.model",
-                ParameterKind.MODEL,
-                component=component,
-            )
-            if model is not None:
-                params.append(model)
-
-        # Sampling settings may live on the agent itself, or in its options
-        # mapping, rather than on the client. First source found wins per knob.
+        params.extend(client_parameters(obj, component, clients))
         seen = {p.name for p in params}
         for param in (
             *_introspect_hyperparams(obj, component),
@@ -264,18 +265,108 @@ def _introspect(obj: Any) -> list[Parameter]:
             if param.name not in seen:
                 params.append(param)
                 seen.add(param.name)
-
-        tool_param = _bind_tool_like(obj, "tools", component, ParameterKind.TOOL)
-        if tool_param is not None:
-            params.append(tool_param)
-
-        # ``skills`` (Semantic-Kernel-style named skills/plugins) are optimized
-        # the same way as tools, under ParameterKind.SKILL.
-        skill_param = _bind_tool_like(obj, "skills", component, ParameterKind.SKILL)
-        if skill_param is not None:
-            params.append(skill_param)
+        for attr, kind in (("tools", ParameterKind.TOOL), ("skills", ParameterKind.SKILL)):
+            selection = _bind_tool_like(obj, attr, component, kind)
+            if selection is not None:
+                params.append(selection)
     except Exception:
         return params
+    return params
+
+
+def check_fresh(graph: Any, executors: list[Any]) -> None:
+    if getattr(graph.status, "name", None) != "IDLE" or any(
+        getattr(e, "_full_conversation", None) for e in executors
+    ):
+        raise ValueError("Evaluation needs a fresh, idle Microsoft workflow without prior history.")
+
+
+def _isolate_session(owner: Any, agent: Any, memo: dict[int, Any]) -> None:
+    """Replace clean sessions on the copy, including their history-store keys."""
+    session = getattr(owner, "_session", None)
+    if session is None or id(session) in memo:
+        return
+    error = (
+        "Evaluation needs fresh Microsoft sessions. Supply an explicit runner for custom sessions."
+    )
+    if session.state or session.service_session_id is not None:
+        raise ValueError(error)
+    fresh = agent.create_session()
+    if (
+        fresh.session_id == session.session_id
+        or fresh.state
+        or fresh.service_session_id is not None
+    ):
+        raise ValueError(error)
+    memo[id(session)] = fresh
+
+
+def _executor_agent(executor: Any, memo: dict[int, Any] | None) -> Any:
+    # GroupChat's orchestrator and Magentic's manager expose no public agent property.
+    owner = getattr(executor, "_manager", executor)
+    agent = getattr(owner, "agent", None) or getattr(owner, "_agent", None)
+    if memo is not None and agent is not None:
+        _isolate_session(owner, agent, memo)
+    return agent
+
+
+def workflow_agents(workflow: Any, *, memo: dict[int, Any] | None = None) -> list[Any]:
+    """Visit each live participant once, even when several executors share it."""
+    agents: dict[int, Any] = {}
+    visited: set[int] = set()
+
+    def visit(graph: Any) -> None:
+        if graph is None or id(graph) in visited:
+            return
+        visited.add(id(graph))
+        executors = graph.get_executors_list()
+        if memo is not None:
+            check_fresh(graph, executors)
+        for executor in executors:
+            agent = _executor_agent(executor, memo)
+            if is_chat_agent(agent):
+                agents[id(agent)] = agent
+            else:
+                visit(workflow_of(agent) or workflow_of(getattr(executor, "workflow", None)))
+
+    visit(workflow)
+    return list(agents.values())
+
+
+def run_workflow(obj: Any, data: Any) -> Any:
+    """Run a row with private workflow sessions and the live model clients."""
+    from adapt_agent.adapters._governed import _resolve_result
+
+    workflow = workflow_of(obj)
+    memo: dict[int, Any] = {}
+    for agent in workflow_agents(workflow, memo=memo):
+        client = _client_of(agent)
+        memo[id(client)] = client
+    try:
+        isolated = deepcopy(obj, memo)
+    except Exception as exc:
+        raise ValueError(
+            "Cannot isolate this Microsoft workflow for evaluation. "
+            "Supply a runner that builds a fresh workflow for each row."
+        ) from exc
+    if workflow_of(isolated) is workflow:
+        raise ValueError("The Microsoft workflow cannot be copied safely for evaluation.")
+    return _resolve_result(isolated.run(data))
+
+
+def _introspect(obj: Any) -> list[Parameter]:
+    workflow = workflow_of(obj)
+    if workflow is None:
+        return agent_parameters(obj, _slug(getattr(obj, "name", None)) or "agent", set())
+
+    params: list[Parameter] = []
+    clients: set[int] = set()
+    entries = (
+        (_slug(getattr(agent, "name", None)) or f"agent_{index}", agent)
+        for index, agent in enumerate(workflow_agents(workflow), start=1)
+    )
+    for component, agent in named_components(entries):
+        params.extend(agent_parameters(agent, component, clients))
     return params
 
 

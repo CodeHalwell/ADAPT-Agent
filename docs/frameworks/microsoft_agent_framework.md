@@ -510,12 +510,17 @@ the judge with a deterministic callable, as the examples do.
 
 ### 6.3 Tool ablation and explicit knobs
 
-A real `Agent` keeps its tools in `default_options["tools"]`. Declare a wider
-pool, including tools it does not have yet:
+A real `Agent` keeps its tools in `default_options["tools"]`. To try a wider
+pool, replace the automatic binding so only one parameter controls that list.
 
 ```python
+from adapt_agent.optimization import OptimizableAgent, ParameterKind
+
+target = OptimizableAgent.from_agent(
+    researcher, component_name="researcher", exclude={"researcher.tools"}
+)
 target.add_tool_parameter(
-    "researcher.tool_pool",                       # distinct from the introspected name
+    "researcher.tool_pool",
     kind=ParameterKind.TOOL,
     getter=lambda: list(researcher.default_options.get("tools") or []),
     setter=lambda v: researcher.default_options.__setitem__("tools", list(v)),
@@ -537,19 +542,41 @@ and Part D of example 4.
 
 ## 7. Multi-agent teams
 
-A workflow built with `WorkflowBuilder` (or an orchestration from
-`agent-framework-orchestrations`, such as `MagenticBuilder`) becomes one agent
-with `workflow.as_agent()`. For governance, put a bundle on each participant
-(§3.8) and, if you like, the adapter around the team (§4). For optimization:
+A built `Workflow` and its `workflow.as_agent()` wrapper expose the same
+participant settings. This includes sequential, concurrent and group-chat
+teams built with `agent-framework-orchestrations`. For governance, put a
+bundle on each participant (§3.8) and optionally wrap the team (§4).
 
-1. **`as_agent()` exposes no knobs.** Register the underlying agents as
-   `components` and run the workflow agent as the runner:
-   `OptimizableAgent.from_components(components={...}, runner=team.run)`.
-2. **Routing limits are not auto-discovered.** Declare them as `ROUTING`
-   parameters whose setter rebuilds the workflow.
-3. **A workflow agent keeps its conversation across runs.** Each `run` adds to
-   the same history; a responder or metric that reads the *first* user message
-   sees the first question forever.
+For a fresh workflow with an agent named `editor`, you can search its
+instructions while scoring the whole team's final response.
+
+```python
+from adapt_agent.optimization import (
+    EvaluationHarness, GridSearchOptimizer, OptimizableAgent, exact_match, extract_output_text,
+)
+
+target = OptimizableAgent.from_agent(workflow.as_agent(), component_name="team")
+prompt = target.search_space["team.editor.instructions"]
+prompt.candidates = [prompt.read(), "Return only the final answer."]
+for parameter in target.parameters:
+    parameter.mutable = parameter is prompt
+harness = EvaluationHarness(exact_match(), output_extractor=extract_output_text)
+result = GridSearchOptimizer(harness).optimize(target, train, val_dataset=held_out)
+```
+
+**Start with a fresh, idle workflow.** Calling the SDK's `run` directly
+retains conversation history. The default ADAPT-Agent runner copies the
+workflow and gives agent executors fresh sessions for every evaluation row,
+while sharing the model clients. It refuses a busy graph, a graph it cannot
+copy, or a participant with prior conversation history, populated session
+state or an existing service session.
+For workflows that need custom session handling, pass an explicit `runner=`
+that builds a new workflow for each row from the same live agents.
+
+When tuning routing limits, register the underlying agents with
+`OptimizableAgent.from_components(components=team.agents, runner=team.run)`
+and declare an explicit `ROUTING` parameter whose setter rebuilds the graph.
+The bindings then stay attached to the same agents across rebuilds.
 
 See [`04_magentic_team_and_training.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/microsoft_agent_framework/04_magentic_team_and_training.py).
 

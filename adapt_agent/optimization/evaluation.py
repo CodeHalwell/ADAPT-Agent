@@ -303,6 +303,14 @@ _ARUN_METHOD_NAMES = (
 )
 
 
+def is_pydantic_graph(agent: Any) -> bool:
+    """Pydantic graphs have a keyword-only inputs argument on both run methods."""
+    return any(
+        cls.__name__ == "Graph" and cls.__module__.startswith("pydantic_graph.")
+        for cls in type(agent).__mro__
+    )
+
+
 def resolve_runner(agent: Any) -> Callable[[Any], Any]:
     """Return a ``Callable[[input], output]`` from a variety of agent shapes.
 
@@ -314,6 +322,8 @@ def resolve_runner(agent: Any) -> Callable[[Any], Any]:
     can be driven synchronously. A plain callable is returned unwrapped. Raises
     :class:`TypeError` when nothing runnable is found.
     """
+    if is_pydantic_graph(agent):
+        return _resolving_runner(lambda value: agent.run(inputs=value))
     for name in _RUN_METHOD_NAMES:
         method = getattr(agent, name, None)
         if callable(method):
@@ -348,6 +358,8 @@ def aresolve_runner(agent: Any) -> Callable[[Any], Awaitable[Any]]:
     duration of its call -- for a sync agent prefer
     :meth:`EvaluationHarness.evaluate` with ``concurrency``, which uses threads.
     """
+    if is_pydantic_graph(agent):
+        return _aresolving_runner(lambda value: agent.run(inputs=value))
     for name in _ARUN_METHOD_NAMES:
         method = getattr(agent, name, None)
         if callable(method):

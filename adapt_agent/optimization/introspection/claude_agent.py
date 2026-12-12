@@ -37,6 +37,7 @@ from typing import Any
 from adapt_agent.optimization.introspection import (
     bind_attr,
     bind_item,
+    named_components,
     register,
     tool_subset_candidates,
 )
@@ -208,20 +209,21 @@ def _definition_params(definition: Any, component: str) -> list[Parameter]:
 def _introspect_subagents(obj: Any, params: list[Parameter]) -> None:
     """Introspect the subagent definitions in ``options.agents``.
 
-    Each definition is namespaced under its slugged dict key. Names already
-    emitted are skipped rather than duplicated -- a subagent literally named
-    ``"agent"`` would otherwise collide with the root component's own knobs and
-    make ``SearchSpace.add`` raise downstream.
+    Keep existing names for distinct settings. A child with a name that
+    normalises to another child's name gets a numbered suffix.
     """
     definitions = getattr(obj, "agents", None)
     if not isinstance(definitions, dict):
         return
     seen = {p.name for p in params}
-    for index, (key, definition) in enumerate(definitions.items()):
-        component = _slug(key) or f"subagent_{index}"
+    entries = (
+        (_slug(key) or f"subagent_{index}", definition)
+        for index, (key, definition) in enumerate(definitions.items())
+    )
+    for component, definition in named_components(entries):
         for param in _definition_params(definition, component):
             if param.name in seen:
-                continue
+                param.name = f"{component}.subagent.{param.name.rsplit('.', 1)[-1]}"
             seen.add(param.name)
             params.append(param)
 

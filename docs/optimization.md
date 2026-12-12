@@ -28,14 +28,14 @@ your system needs.
 | Provider | `ModelProvider` (+ `AnthropicProvider`, `OpenAIProvider`, ...) | provider-agnostic model access |
 | Metrics | `exact_match`, `token_f1`, `numeric_close`, `LLMJudge.as_metric()`, ... | scoring in `[0, 1]` |
 | Measurement | `EvaluationHarness`, `EvaluationReport` | run the agent over the data, aggregate scores |
-| Search | `CoordinateAscentOptimizer`, `GridSearchOptimizer`, `BootstrapFewShotOptimizer`, `EvolutionaryOptimizer`, `PipelineOptimizer` | strategies that find a better configuration |
+| Search | `ComponentOptimizer`, `CoordinateAscentOptimizer`, `GridSearchOptimizer`, `BootstrapFewShotOptimizer`, `EvolutionaryOptimizer`, `PipelineOptimizer` | strategies that find a better configuration |
 
 ## Quick start
 
 ```python
 from adapt_agent.optimization import (
     GoldenDataset, EvaluationHarness, LLMJudge, OptimizableAgent,
-    CoordinateAscentOptimizer, exact_match,
+    CoordinateAscentOptimizer, exact_match, extract_output_text,
 )
 from adapt_agent.optimization.judges import ClaudeJudge
 
@@ -51,6 +51,7 @@ judge = ClaudeJudge(model="claude-opus-5-5")        # ANTHROPIC_API_KEY from env
 harness = EvaluationHarness(
     metrics=[exact_match(), judge.as_metric("quality")],
     primary_metric="quality",
+    output_extractor=extract_output_text,
 )
 
 # 4. Optimize. The best configuration is applied to the live agent in place.
@@ -105,6 +106,147 @@ print(result.best_config)   # the winning prompt/model/... values
       setter=lambda v: setattr(cfg, "threshold", v),
   ))
   ```
+
+### Composing a workflow
+
+`AgentWorkflow` turns named SDK agents, ordinary functions and existing
+`OptimizableAgent` objects into one optimisation target. Every method below
+returns an `OptimizableAgent`. Score the final answer and tune a specific
+participant through its entry in `target.parameters`.
+
+```python
+from adapt_agent.optimization import AgentWorkflow
+
+team = AgentWorkflow({"reader": reader, "writer": writer, "editor": editor})
+single = team.sequence("reader")
+chain = team.sequence("reader", "writer", "editor")
+parallel = team.fan_out("reader", "writer", join=lambda answers: list(answers.values()))
+chat = team.group_chat("writer", "editor", max_turns=4,
+                       until=lambda speaker, reply: speaker == "editor" and reply == "approved")
+
+
+def route(node, reply):
+    if node == "reader":
+        return "writer" if reply else "editor"
+    return None
+
+
+target = team.graph("reader", route, max_steps=3)
+```
+
+* A sequence passes each output directly into the next step. SDK steps return
+  text by default. Python functions can exchange dictionaries or other state.
+  Override any step with `runners={"reader": my_reader}` for custom inputs,
+  output extraction or session management. For example, a CrewAI task using
+  `{topic}` can use `framework_runner(crew, input_adapter=lambda q: {"topic": q})`.
+* Fan-out deep-copies the input for each parallel branch. Use independent
+  agents with thread-safe clients. Fan-in passes an ordered dictionary keyed
+  by branch name to the join function or named join step. A failed branch
+  fails the row before the join runs.
+* Chat starts a fresh text transcript per input. Speakers rotate until
+  `until` returns true or the turn limit is reached. The last reply is scored.
+* Graph routes may cycle. Returning `None` stops the graph. Unknown destinations
+  and exhausted step budgets raise errors. To put a parallel stage inside a
+  graph, register the result of `fan_out` as a node of a second workflow.
+  Child parameters then carry the parent node name as a prefix.
+
+Latency covers the whole workflow. One optimiser call runs the whole team.
+The default text steps discard intermediate usage metadata, so collect token
+and cost totals in your own runner when those form part of the objective.
+
+If your SDK already owns the workflow, keep that orchestration. Pass a
+compiled LangGraph graph or a fresh Microsoft workflow to
+`OptimizableAgent.from_agent` and use `output_extractor=extract_output_text`
+on the evaluation harness for text scoring. Native results are available
+for usage and trajectory metrics. Each invocation of a checkpointed LangGraph
+gets a new thread ID. Microsoft workflows are copied per example with shared
+model clients. For non-copyable state or deliberate session continuity,
+provide your own runner. With a Pydantic Graph, pass the graph and its live
+agents to `wrap(graph, components={"reader": reader, "writer": writer})`.
+Use `from_components` for a custom orchestrator, including graphs whose nodes
+are hidden in closures.
+
+### Choosing which component to tune
+
+Use `AgentWorkflow(..., trace=True)` to capture each component's output without
+changing what the next step receives. `ComponentOptimizer` ranks parameters by
+the number of failed training cases attributed to their component. It
+reconsiders the order of the remaining parameters when it accepts a change.
+Each trial is scored on the final answer across the training set. Validation
+stays separate.
+
+```python
+from adapt_agent.optimization import (
+    AgentWorkflow, CandidateProposer, ComponentOptimizer, EvaluationHarness, field_match,
+)
+
+team = AgentWorkflow({"read": reader, "policy": policy}, trace=True)
+target = team.sequence("read", "policy")
+search = ComponentOptimizer(
+    EvaluationHarness(field_match("answer")),
+    proposers=[CandidateProposer()], rounds=1, max_evals=2,
+)
+result = search.optimize(target, train, val_dataset=validation)
+```
+
+Run `PYTHONPATH=. python examples/18_component_optimisation.py` from the checkout
+for live parameter bindings, independent splits and a saved configuration.
+For example, one labelled row can be represented as
+`Example({"total": 710, "due": 210}, {"answer": "pay"}, {"stages": {"read": 210}})`.
+Only the input reaches the workflow.
+
+* Use execution order for the expected `stages` mapping. The first mismatch
+  is a diagnostic hint. If all labels match, the final component receives the
+  failure. Tied or unassigned parameters retain declaration order.
+* Use workflow step names for attribution, even if two SDK agents share a
+  native name. A parameter such as `write.editor.instructions` belongs to
+  the `write` step. Saved configurations keep the full parameter path.
+* A named join can receive credit or blame. An inline join has no component
+  name. For repeated speakers or graph cycles, `stages` keeps the final value
+  per role and `steps` contains every visit in order.
+* For independent parallel failures or a custom SDK trace, pass an
+  `attribute(row, example)` callback returning a component name, an iterable
+  of names or `None`. A component counts at most once per row. Use
+  `search.diagnose(report, dataset)` to inspect the counts. Preserve the
+  structured output and keep all evaluation rows.
+* The optimiser accepts the same proposers and budget options as coordinate
+  ascent. The example uses explicit alternatives and needs no judge.
+  `result.history` records changes and scores. `result.recommendations`
+  includes training failure counts. Intermediate labels never contribute to
+  the primary score unless your metric explicitly uses them.
+
+### Trying two settings together
+
+Use `max_pair_trials` when two agents share a protocol or a router's wording
+and tool selection may depend on each other. The default is zero. A positive
+value lets the optimiser combine two distinct parameters, including two on
+the same agent, even when the individual trials failed to improve the score.
+
+```python
+search = ComponentOptimizer(
+    EvaluationHarness(field_match("answer")),
+    proposers=[CandidateProposer()],
+    rounds=1,
+    max_evals=3,
+    max_pair_trials=1,
+)
+```
+
+The three trials above allow two individual proposals and one combination.
+Pair trials count against both `max_pair_trials` and `max_evals`. They share
+the ordinary agent call, cost and time limits. A pair is tried only when
+its settings were proposed and individually measured. The search gives
+distinct components a turn first and tries one value per parameter before
+additional values. Candidate order matters when the budget is small.
+
+The optimiser adds proposals to the current best configuration and skips
+duplicates. The same train and validation rules apply. If validation rejects
+the combination, the agent returns to its original settings. Look for
+`Joint trial` in `result.recommendations` to identify the two parameters.
+`trial.config` also includes earlier accepted changes.
+
+Try `PYTHONPATH=. python examples/19_joint_optimisation.py` to compare
+independent and joint changes to a booking and reminder workflow.
 
 ### Resolving collisions with introspection
 
@@ -1123,6 +1265,15 @@ than once, `train.overlap(holdout)` the hold-out rows whose input is also in
 shares the hold-out between the groups in proportion (the hold-out is the
 size a plain split would give it; a group too small to earn a whole row may
 get none).
+
+The validation gate rejects candidates when any held-out input occurs in
+training. Cross-validation raises an error for an input shared across folds.
+Keep `max_results` at least as large as each split so the optimiser can compare
+paired scores. It declines to apply a candidate when those records are missing.
+You can resume with the same harness after `checks()` has resolved row checks
+or `regex_match()` has cached patterns. Changing a scoring option such as
+exact-match normalisation, a fixed regex pattern or its flags requires a new
+checkpoint. The same applies if you add, change or remove `checkpoint_tag`.
 
 See `examples/06_optimize_with_golden_dataset.py` for a complete, offline,
 runnable walkthrough.

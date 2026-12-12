@@ -339,6 +339,7 @@ class RunComparison:
     fail_on_missing: bool = False
     #: Metrics the baseline scored and the current run does not.
     missing_metrics: list[str] = field(default_factory=list)
+    truncated_runs: list[str] = field(default_factory=list, init=False)
 
     @property
     def regressed_metrics(self) -> list[str]:
@@ -351,9 +352,12 @@ class RunComparison:
         """A metric's aggregate dropped, or a row's score did.
 
         Also true when ``fail_on_missing`` is set and baseline rows -- or a
-        whole metric the baseline scored -- are absent from the current run.
+        whole metric the baseline scored -- are absent from the current run,
+        or truncated records prevent a complete comparison.
         """
-        if self.fail_on_missing and (self.missing_rows or self.missing_metrics):
+        if self.fail_on_missing and (
+            self.missing_rows or self.missing_metrics or self.truncated_runs
+        ):
             return True
         return bool(self.regressed_metrics or self.regressed_rows)
 
@@ -366,6 +370,7 @@ class RunComparison:
             "new_rows": list(self.new_rows),
             "missing_rows": list(self.missing_rows),
             "missing_metrics": list(self.missing_metrics),
+            "truncated_runs": list(self.truncated_runs),
             "duplicate_rows": list(self.duplicate_rows),
             "warnings": list(self.warnings),
             "tolerance": self.tolerance,
@@ -413,7 +418,8 @@ def compare_runs(
         fail_on_missing: Treat baseline rows, and whole metrics the baseline
             scored, that are absent from the current run as a regression (they
             are always reported in ``missing_rows`` / ``missing_metrics`` and
-            ``warnings``).
+            ``warnings``). This also fails when either run stored fewer records
+            than it evaluated, so a full comparison is impossible.
     """
     for label, value in (("tolerance", tolerance), ("row_tolerance", row_tolerance)):
         if value is None:
@@ -425,7 +431,12 @@ def compare_runs(
     row_tol = tolerance if row_tolerance is None else row_tolerance
     cur, base = _as_document(current), _as_document(baseline)
     out = RunComparison(tolerance=tolerance, row_tolerance=row_tol, fail_on_missing=fail_on_missing)
-    row_slack = max(row_tol, FLOAT_NOISE)
+    _compare_summaries(out, cur, base)
+    _compare_records(out, cur["rows"], base["rows"])
+    return out
+
+
+def _compare_summaries(out: RunComparison, cur: Mapping[str, Any], base: Mapping[str, Any]) -> None:
     cur_agg = cur["summary"].get("aggregate", {})
     base_agg = base["summary"].get("aggregate", {})
     for metric in sorted(set(cur_agg) & set(base_agg)):
@@ -443,14 +454,24 @@ def compare_runs(
     if cur["summary"].get("primary_metric") != base["summary"].get("primary_metric"):
         out.warnings.append("the two runs have different primary metrics")
     for label, doc in (("current", cur), ("baseline", base)):
+        stored = len(doc["rows"])
+        total = doc["summary"].get("n_evaluated", stored)
+        if stored < total:
+            out.truncated_runs.append(label)
+            out.warnings.append(
+                f"the {label} run is truncated ({stored} of {total} rows stored). "
+                "Raise max_results and rerun to compare all rows."
+            )
         if not doc["summary"].get("is_complete", True):
             out.warnings.append(
                 f"the {label} run is partial (rows dropped as transient); its aggregates "
                 "cover a subset of the dataset"
             )
 
-    cur_rows, cur_dupes = _index_rows(cur["rows"])
-    base_rows, base_dupes = _index_rows(base["rows"])
+
+def _compare_records(out: RunComparison, current: Any, baseline: Any) -> None:
+    cur_rows, cur_dupes = _index_rows(current)
+    base_rows, base_dupes = _index_rows(baseline)
     out.duplicate_rows = sorted(cur_dupes | base_dupes)
     if out.duplicate_rows:
         out.warnings.append(
@@ -479,22 +500,28 @@ def compare_runs(
         # Comparing only the first let a repeated id carry a regression unseen.
         for position, c_row in enumerate(cur_rows[key]):
             b_row = base_group[min(position, len(base_group) - 1)]
-            skip = {
-                metric
-                for row in (c_row, b_row)
-                for field in ("transient_metrics", "not_applicable")
-                for metric in row.get(field) or ()
-            }
-            for metric in sorted(set(c_row.get("scores", {})) & set(b_row.get("scores", {}))):
-                if metric in skip:
-                    continue
-                b, c = float(b_row["scores"][metric]), float(c_row["scores"][metric])
-                entry = {"key": key, "metric": metric, "baseline": b, "current": c}
-                if c < b - row_slack:
-                    out.regressed_rows.append(entry)
-                elif c > b + row_slack:
-                    out.improved_rows.append(entry)
-    return out
+            _compare_row(out, key, c_row, b_row)
+
+
+def _compare_row(
+    out: RunComparison, key: str, c_row: Mapping[str, Any], b_row: Mapping[str, Any]
+) -> None:
+    row_slack = max(out.row_tolerance, FLOAT_NOISE)
+    skip = {
+        metric
+        for row in (c_row, b_row)
+        for field in ("transient_metrics", "not_applicable")
+        for metric in row.get(field) or ()
+    }
+    for metric in sorted(set(c_row.get("scores", {})) & set(b_row.get("scores", {}))):
+        if metric in skip:
+            continue
+        b, c = float(b_row["scores"][metric]), float(c_row["scores"][metric])
+        entry = {"key": key, "metric": metric, "baseline": b, "current": c}
+        if c < b - row_slack:
+            out.regressed_rows.append(entry)
+        elif c > b + row_slack:
+            out.improved_rows.append(entry)
 
 
 __all__ = [

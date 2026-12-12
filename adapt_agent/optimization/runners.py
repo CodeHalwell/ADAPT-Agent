@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Mapping
+from functools import partial
 from typing import Any
 
 from adapt_agent.optimization.evaluation import resolve_runner
@@ -66,6 +67,11 @@ def framework_runner(
     ``execute``, or a bare callable, works) and adds the two eval-specific
     steps: dataset inputs are adapted to the framework's native shape, and
     framework-native results are unwrapped to the final response text.
+
+    A LangGraph graph with a checkpointer gets a fresh thread ID for every
+    invocation, even if the graph has a default thread. To continue an existing
+    thread, supply a custom runner to ``OptimizableAgent.from_agent``, e.g.
+    ``runner=lambda text: graph.invoke(langgraph_inputs(text), config=thread_config)``.
 
     Args:
         agent: A framework agent (LangGraph compiled graph, Microsoft Agent
@@ -106,7 +112,19 @@ def framework_runner(
             return delegated(adapter(input_data))
 
         return _adapted
-    runner = resolve_runner(agent)
+    from adapt_agent.optimization.introspection import detect
+    from adapt_agent.optimization.introspection.microsoft_agent_framework import (
+        run_workflow,
+        workflow_of,
+    )
+
+    runner: Callable[[Any], Any]
+    if workflow_of(agent) is not None:
+        runner = partial(run_workflow, agent)
+    elif detect(agent) == "langgraph" and getattr(agent, "checkpointer", None):
+        runner = partial(_invoke_fresh_thread, agent)
+    else:
+        runner = resolve_runner(agent)
 
     def _run(input_data: Any) -> Any:
         if adapter is not None:
@@ -117,6 +135,11 @@ def framework_runner(
         return output
 
     return _run
+
+
+def _invoke_fresh_thread(graph: Any, state: Any) -> Any:
+    thread_id = f"adapt-eval-{uuid.uuid4().hex}"
+    return graph.invoke(state, config={"configurable": {"thread_id": thread_id}})
 
 
 def langgraph_inputs(input_data: Any) -> Any:
@@ -176,11 +199,12 @@ def adk_runner(
         ImportError: When ``google-adk`` (or ``google-genai`` for default
             message packing) is needed but not installed.
     """
-    runner = target if _is_adk_runner_like(target) else _build_inmemory_runner(target, app_name)
-    session_app_name = getattr(runner, "app_name", None) or app_name
+    factory = None if _is_adk_runner_like(target) else inmemory_runner_factory(target, app_name)
     make_message = message_factory if message_factory is not None else _adk_user_message
 
     def _run(input_data: Any) -> Any:
+        runner = factory() if factory is not None else target
+        session_app_name = getattr(runner, "app_name", None) or app_name
         session_id = f"adapt-eval-{uuid.uuid4().hex}"
         _ensure_session(runner, session_app_name, user_id, session_id)
         events = runner.run(
@@ -400,7 +424,8 @@ def _is_adk_runner_like(obj: Any) -> bool:
     return callable(getattr(obj, "run", None)) and hasattr(obj, "session_service")
 
 
-def _build_inmemory_runner(agent: Any, app_name: str) -> Any:
+def inmemory_runner_factory(agent: Any, app_name: str) -> Callable[[], Any]:
+    """Keep ADK user and app state local to a row when ADAPT owns the runner."""
     try:
         from google.adk.runners import InMemoryRunner
     except ImportError as exc:  # pragma: no cover - exercised without the SDK
@@ -409,7 +434,7 @@ def _build_inmemory_runner(agent: Any, app_name: str) -> Any:
             "pip install 'adapt-agent[google-adk]'. Alternatively pass a "
             "prebuilt google.adk Runner as the target."
         ) from exc
-    return InMemoryRunner(agent=agent, app_name=app_name)
+    return partial(InMemoryRunner, agent=agent, app_name=app_name)
 
 
 def _ensure_session(runner: Any, app_name: str, user_id: str, session_id: str) -> None:
@@ -417,9 +442,9 @@ def _ensure_session(runner: Any, app_name: str, user_id: str, session_id: str) -
     service = getattr(runner, "session_service", None)
     if service is None:
         return
-    create = getattr(service, "create_session_sync", None)
+    create = getattr(service, "create_session", None)
     if not callable(create):
-        create = getattr(service, "create_session", None)
+        create = getattr(service, "create_session_sync", None)
     if not callable(create):
         return
     _materialize(create(app_name=app_name, user_id=user_id, session_id=session_id))
