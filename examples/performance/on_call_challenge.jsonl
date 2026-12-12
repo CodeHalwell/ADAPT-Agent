@@ -1,0 +1,8 @@
+{"split":"test","input":"Our live store rejects debit, credit and mobile wallets. We cannot accept money from anyone.","expected":"page"}
+{"split":"test","input":"The gateway is down. All transactions fail on the public site and we have no fallback.","expected":"page"}
+{"split":"test","input":"We cannot collect a penny from shoppers at the branch. Every terminal has stopped working and no alternatives are available.","expected":"page"}
+{"split":"test","input":"No customer can complete a purchase on the live shop. Both providers are rejecting all charges.","expected":"page"}
+{"split":"test","input":"The new starter needs access to the gateway dashboard.","expected":"queue"}
+{"split":"test","input":"A test terminal in the training room rejects every transaction.","expected":"queue"}
+{"split":"test","input":"Please send me a weekly breakdown of online sales.","expected":"queue"}
+{"split":"test","input":"The debit terminal is broken but shoppers can use the second one as usual.","expected":"queue"}

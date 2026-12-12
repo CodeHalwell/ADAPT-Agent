@@ -1,4 +1,4 @@
-"""Introspection for `CrewAI <https://docs.crewai.com>`_ crews.
+"""Introspection for `CrewAI <https://docs.crewai.com>`_ crews and standalone agents.
 
 A CrewAI ``Crew`` orchestrates a list of ``Agent`` objects against a list of
 ``Task`` objects and is executed with ``crew.kickoff(...)``. This module turns a
@@ -24,6 +24,7 @@ from typing import Any
 
 from adapt_agent.optimization.introspection import (
     bind_attr,
+    named_components,
     register,
     tool_subset_candidates,
 )
@@ -31,24 +32,17 @@ from adapt_agent.optimization.parameters import Parameter, ParameterKind
 
 
 def _predicate(obj: Any) -> bool:
-    """Return ``True`` when ``obj`` looks like a CrewAI ``Crew``.
-
-    A ``Crew`` has an ``agents`` list/tuple and a callable ``kickoff``. We
-    explicitly reject objects belonging to other frameworks (those carrying
-    ``handoffs``/``sub_agents``/``system_prompt``/``chat_client``) to avoid false
-    positives -- in particular a Microsoft Agent Framework ``Agent`` (formerly ``ChatAgent``) (which
-    carries ``chat_client``) must never be hijacked here.
-    """
+    """A Crew or standalone Agent exposes kickoff and its own configuration."""
     try:
-        agents = getattr(obj, "agents", None)
-        if not isinstance(agents, (list, tuple)):
-            return False
         if not callable(getattr(obj, "kickoff", None)):
             return False
         for foreign in ("handoffs", "sub_agents", "system_prompt", "chat_client"):
             if hasattr(obj, foreign):
                 return False
-        return True
+        agents = getattr(obj, "agents", None)
+        if agents is not None:
+            return isinstance(agents, (list, tuple))
+        return all(hasattr(obj, field) for field in ("role", "goal", "backstory", "llm"))
     except Exception:
         return False
 
@@ -152,9 +146,8 @@ def _template_prompt(obj: Any, field: str, name: str, component: str) -> Paramet
     )
 
 
-def _introspect_agent(agent: Any, index: int) -> list[Parameter]:
+def _introspect_agent(agent: Any, component: str, clients: set[int]) -> list[Parameter]:
     """Introspect a single CrewAI ``Agent``."""
-    component = _slug(getattr(agent, "role", None)) or f"agent_{index}"
     params: list[Parameter] = []
 
     prompts = [
@@ -170,7 +163,8 @@ def _introspect_agent(agent: Any, index: int) -> list[Parameter]:
         )
         if model is not None:
             params.append(model)
-    elif llm is not None:
+    elif llm is not None and id(llm) not in clients:
+        clients.add(id(llm))
         params.extend(_introspect_llm(llm, component))
 
     current_tools = getattr(agent, "tools", None)
@@ -257,16 +251,29 @@ def _introspect_task(task: Any, index: int, used: set[str]) -> list[Parameter]:
 
 
 def _introspect(obj: Any) -> list[Parameter]:
-    """Walk a CrewAI ``Crew`` and return its tunable parameters (best-effort)."""
+    """Bind a standalone agent or walk the agents and tasks of a crew."""
     params: list[Parameter] = []
     try:
-        agents = getattr(obj, "agents", None) or []
-        for i, agent in enumerate(agents):
-            params.extend(_introspect_agent(agent, i))
-        used_task_components: set[str] = set()
+        if getattr(obj, "agents", None) is None:
+            return _introspect_agent(obj, _slug(obj.role) or "agent_0", set())
         tasks = getattr(obj, "tasks", None) or []
+        agents = list(obj.agents)
+        agents.append(getattr(obj, "manager_agent", None))
+        agents.extend(getattr(task, "agent", None) for task in tasks)
+        entries = (
+            (_slug(getattr(agent, "role", None)) or f"agent_{i}", agent)
+            for i, agent in enumerate(agents)
+            if agent is not None
+        )
+        clients: set[int] = set()
+        for component, agent in named_components(entries):
+            params.extend(_introspect_agent(agent, component, clients))
+        used_task_components: set[str] = set()
+        seen: set[int] = set()
         for i, task in enumerate(tasks):
-            params.extend(_introspect_task(task, i, used_task_components))
+            if id(task) not in seen:
+                seen.add(id(task))
+                params.extend(_introspect_task(task, i, used_task_components))
     except Exception:
         return params
     return params

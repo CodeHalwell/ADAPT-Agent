@@ -32,6 +32,7 @@ from typing import Any
 
 from adapt_agent.optimization.introspection import (
     bind_attr,
+    named_components,
     register,
     tool_subset_candidates,
 )
@@ -69,11 +70,19 @@ def _predicate(obj: Any) -> bool:
         for foreign in ("handoffs", "kickoff", "allowed_tools"):
             if hasattr(obj, foreign):
                 return False
-        if _is_adk_class_instance(obj):
+        if _is_adk_class_instance(obj) or runner_agent(obj) is not None:
             return True
         return hasattr(obj, "sub_agents") and hasattr(obj, "instruction")
     except Exception:
         return False
+
+
+def runner_agent(obj: Any) -> Any:
+    if hasattr(obj, "session_service") and callable(getattr(obj, "run", None)):
+        agent = getattr(obj, "agent", None)
+        if _is_adk_class_instance(agent):
+            return agent
+    return None
 
 
 def _global_instruction_deprecated(agent: Any) -> bool:
@@ -122,19 +131,17 @@ def _slug(text: Any) -> str | None:
     return slug or None
 
 
-def _introspect_model(model: Any, component: str) -> list[Parameter]:
-    """Introspect a model *object* held on an agent's ``model`` attribute."""
-    params: list[Parameter] = []
-    model_param = bind_attr(
-        model, "model", f"{component}.model", ParameterKind.MODEL, component=component
+def _introspect_model(agent: Any, component: str, clients: set[int]) -> Parameter | None:
+    model = getattr(agent, "model", None)
+    name = f"{component}.model"
+    if isinstance(model, str):
+        return bind_attr(agent, "model", name, ParameterKind.MODEL, component=component)
+    if model is None or id(model) in clients:
+        return None
+    clients.add(id(model))
+    return bind_attr(model, "model", name, ParameterKind.MODEL, component=component) or bind_attr(
+        model, "model_name", name, ParameterKind.MODEL, component=component
     )
-    if model_param is None:
-        model_param = bind_attr(
-            model, "model_name", f"{component}.model", ParameterKind.MODEL, component=component
-        )
-    if model_param is not None:
-        params.append(model_param)
-    return params
 
 
 def _introspect_generate_config(config: Any, component: str) -> list[Parameter]:
@@ -178,15 +185,7 @@ def _introspect_generate_config(config: Any, component: str) -> list[Parameter]:
     return [p for p in candidates if p is not None]
 
 
-def _introspect_agent(agent: Any, index: int, visited: set[int]) -> list[Parameter]:
-    """Introspect a single ADK ``LlmAgent`` and recurse into its ``sub_agents``."""
-    if id(agent) in visited:
-        return []
-    visited.add(id(agent))
-
-    # Use the positional index in the fallback so two name-less sub-agents do
-    # not both collapse to "agent" and produce colliding parameter names.
-    component = _slug(getattr(agent, "name", None)) or f"agent_{index}"
+def _introspect_agent(agent: Any, component: str, clients: set[int]) -> list[Parameter]:
     params: list[Parameter] = []
 
     # Prompts: only emit when the value is a plain string (an instruction may be
@@ -215,20 +214,14 @@ def _introspect_agent(agent: Any, index: int, visited: set[int]) -> list[Paramet
         if global_prompt is not None:
             params.append(global_prompt)
 
-    # Model: a string identifier, or an object to introspect.
-    model = getattr(agent, "model", None)
-    if isinstance(model, str):
-        model_param = bind_attr(
-            agent, "model", f"{component}.model", ParameterKind.MODEL, component=component
-        )
-        if model_param is not None:
-            params.append(model_param)
-    elif model is not None:
-        params.extend(_introspect_model(model, component))
+    model = _introspect_model(agent, component, clients)
+    if model is not None:
+        params.append(model)
 
     # Generation hyperparameters.
     config = getattr(agent, "generate_content_config", None)
-    if config is not None:
+    if config is not None and id(config) not in clients:
+        clients.add(id(config))
         params.extend(_introspect_generate_config(config, component))
 
     # Tools allow-list. When the agent carries two or more tools, expose
@@ -256,29 +249,35 @@ def _introspect_agent(agent: Any, index: int, visited: set[int]) -> list[Paramet
     if routing is not None:
         params.append(routing)
 
-    # Recurse into sub-agents, namespacing each under this agent's component
-    # name. A sub-agent already in ``visited`` (a cycle or a shared/diamond
-    # child reachable by two parents) returns ``[]`` and is skipped silently, so
-    # we never crash on shared topologies. We additionally de-duplicate emitted
-    # names: re-prefixing nested parameters can otherwise collide, and a
-    # duplicate name would make ``SearchSpace.add`` raise downstream.
-    seen = {p.name for p in params}
-    for i, sub in enumerate(_child_agents(agent)):
-        for param in _introspect_agent(sub, i, visited):
-            if not param.name.startswith(f"{component}."):
-                param.name = f"{component}.{param.name}"
-            if param.name in seen:
-                continue
-            seen.add(param.name)
-            params.append(param)
-
     return params
 
 
 def _introspect(obj: Any) -> list[Parameter]:
-    """Walk a Google ADK agent and return its tunable parameters (best-effort)."""
+    """Bind each ADK agent once, retaining the complete path through the workflow."""
+    params: list[Parameter] = []
+    visited: set[int] = set()
+    clients: set[int] = set()
     try:
-        return _introspect_agent(obj, 0, set())
+        obj = runner_agent(obj) or obj
+        pending = [("", _slug(getattr(obj, "name", None)) or "agent_0", obj)]
+        while pending:
+            prefix, component, agent = pending.pop()
+            if id(agent) in visited:
+                continue
+            visited.add(id(agent))
+            for param in _introspect_agent(agent, component, clients):
+                param.name = prefix + param.name
+                params.append(param)
+            entries = (
+                (_slug(getattr(child, "name", None)) or f"agent_{i}", child)
+                for i, child in enumerate(_child_agents(agent))
+                if id(child) not in visited
+            )
+            path = f"{prefix}{component}."
+            pending.extend(
+                (path, name, child) for name, child in reversed(list(named_components(entries)))
+            )
+        return params
     except Exception:
         return []
 

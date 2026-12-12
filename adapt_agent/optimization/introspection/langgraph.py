@@ -7,7 +7,8 @@ node functions, so there is no canonical, stable place to read them from. This
 module therefore performs a **best-effort structural walk**: for each node it
 probes the runnable (``node`` / ``node.runnable`` / ``node.bound``) for a system
 prompt, a bound chat model, and a tool list, binding whatever it finds to live
-getters/setters.
+getters/setters. Compiled subgraphs contribute their nodes under the parent
+node's path. A shared subgraph is bound once, at its first path.
 
 Because real LangGraph internals vary across versions, the walk is written
 defensively -- every attribute access is guarded and the introspector never
@@ -480,14 +481,30 @@ def _offered_tools(nodes: dict[Any, Any]) -> list[Any] | None:
     return None
 
 
-def _introspect_node(name: Any, node: Any) -> list[Parameter]:
+def _nested_params(node: Any, runnable: Any, component: str, visited: set[int]) -> list[Parameter]:
+    children = getattr(node, "subgraphs", None)
+    if not children:
+        children = [runnable] if isinstance(getattr(runnable, "nodes", None), dict) else []
+    params = []
+    for index, graph in enumerate(children):
+        if not _predicate(graph):
+            continue
+        path = component if len(children) == 1 else f"{component}.{index}"
+        for param in _walk_graph(graph, visited):
+            param.name = f"{path}.{param.name}"
+            param.component = param.name.rsplit(".", 1)[0]
+            params.append(param)
+    return params
+
+
+def _introspect_node(name: Any, node: Any, visited: set[int]) -> list[Parameter]:
     """Introspect a single graph node, namespacing params under the node name."""
     component = name if isinstance(name, str) and name else "node"
     try:
         runnable = _runnable_of(node)
         if runnable is None:
             return []
-        params: list[Parameter] = []
+        params = _nested_params(node, runnable, component, visited)
 
         prompt = _prompt_param(runnable, component)
         if prompt is not None:
@@ -507,32 +524,28 @@ def _introspect_node(name: Any, node: Any) -> list[Parameter]:
         return []
 
 
-def _introspect(obj: Any) -> list[Parameter]:
-    """Walk a compiled LangGraph graph and return its tunable parameters.
-
-    Best-effort and total: an unexpected shape yields ``[]`` rather than an
-    error, and nodes that expose nothing recognisable simply contribute nothing.
-    """
+def _walk_graph(obj: Any, visited: set[int]) -> list[Parameter]:
+    if id(obj) in visited:
+        return []
+    visited.add(id(obj))
     try:
         nodes = getattr(obj, "nodes", None)
         if not isinstance(nodes, dict):
-            # Some compiled graphs expose nodes only via ``get_graph().nodes``.
-            get_graph = getattr(obj, "get_graph", None)
-            if callable(get_graph):
-                try:
-                    nodes = getattr(get_graph(), "nodes", None)
-                except Exception:
-                    nodes = None
+            nodes = obj.get_graph().nodes
         if not isinstance(nodes, dict):
             return []
         params: list[Parameter] = []
         for name, node in nodes.items():
-            params.extend(_introspect_node(name, node))
+            params.extend(_introspect_node(name, node, visited))
         seen = {p.name for p in params}
         params.extend(p for p in _agent_tool_params(nodes) if p.name not in seen)
         return params
     except Exception:
         return []
+
+
+def _introspect(obj: Any) -> list[Parameter]:
+    return _walk_graph(obj, set())
 
 
 register("langgraph", _predicate, _introspect)

@@ -1,0 +1,48 @@
+{"split":"train","input":"All tills in our open shop reject every payment method.","expected":"page"}
+{"split":"train","input":"Urgent! The warehouse cannot print any picking lists.","expected":"queue"}
+{"split":"train","input":"Nightly settlement failed with exit code 12. No one has complained yet.","expected":"page"}
+{"split":"train","input":"Contactless payments are down chain-wide. Customers can still pay by chip and PIN.","expected":"queue"}
+{"split":"train","input":"The new starter would like a stockroom account tomorrow.","expected":"queue"}
+{"split":"train","input":"Nobody can pay on our live web store, including via wallets.","expected":"page"}
+{"split":"train","input":"Critical outage on staging. We cannot process test orders at all.","expected":"queue"}
+{"split":"train","input":"Our overnight settlement task aborted after the second retry.","expected":"page"}
+{"split":"train","input":"All stores have lost access to the staff rota. Directors are demanding an immediate fix.","expected":"queue"}
+{"split":"train","input":"A small branch is open but cannot take any payments at the moment.","expected":"page"}
+{"split":"train","input":"The price lookup on one scanner runs slowly.","expected":"queue"}
+{"split":"train","input":"FYI our nightly settlement process ended in failure again.","expected":"page"}
+{"split":"train","input":"Major incident! Card readers have failed. We are taking cash at every checkout.","expected":"queue"}
+{"split":"train","input":"The checkout page has no payment options for anyone on the production site.","expected":"page"}
+{"split":"train","input":"The online catalogue search is completely down. Shoppers can browse and check out.","expected":"queue"}
+{"split":"train","input":"End of day card settlement did not run successfully last night.","expected":"page"}
+{"split":"validation","input":"Every department lost email. This is absolutely critical.","expected":"queue"}
+{"split":"validation","input":"Yesterday's overnight settlement batch has a final status of FAILED.","expected":"page"}
+{"split":"validation","input":"Our live store checkout rejects both banknotes and cards. There is no other way to pay.","expected":"page"}
+{"split":"validation","input":"Critical: our shopping app cannot accept payments, but the browser checkout is working for everyone.","expected":"queue"}
+{"split":"validation","input":"The demo shop rejects every payment ahead of today's big presentation.","expected":"queue"}
+{"split":"validation","input":"Low priority according to the sender. Last night's settlement job crashed without completing.","expected":"page"}
+{"split":"validation","input":"Could we move a receipt printer to another counter?","expected":"queue"}
+{"split":"validation","input":"At the pop-up shop we have been turning customers away. No payment method works at any till.","expected":"page"}
+{"split":"validation","input":"The board has declared an emergency over a reporting outage. Sales are still going through.","expected":"queue"}
+{"split":"validation","input":"Web checkout is broken in production. Every attempt to pay is refused and there is no alternative.","expected":"page"}
+{"split":"validation","input":"The night settlement scheduler reports a terminal failure on the actual settlement run.","expected":"page"}
+{"split":"validation","input":"Global gift card payment outage! Debit and credit payments still work.","expected":"queue"}
+{"split":"validation","input":"Please investigate an overnight settlement failure when you get a chance.","expected":"page"}
+{"split":"validation","input":"Urgent request to change the store logo before opening.","expected":"queue"}
+{"split":"validation","input":"Our only register has stopped taking payments. Customers are here and we cannot sell anything.","expected":"page"}
+{"split":"validation","input":"Distribution has ground to a halt. The dispatch printer fleet is offline.","expected":"queue"}
+{"split":"test","input":"We run a cashless shop and both of our payment terminals are dead. Nobody can pay.","expected":"page"}
+{"split":"test","input":"P1 emergency. Head office has no internet but the stores are trading normally.","expected":"queue"}
+{"split":"test","input":"Routine notification from the batch system. Overnight settlement stopped with a fatal error.","expected":"page"}
+{"split":"test","input":"Please set up a handheld scanner for our new unit.","expected":"queue"}
+{"split":"test","input":"Emergency! Every till in the training lab is declining card payments.","expected":"queue"}
+{"split":"test","input":"Customers on our public website cannot complete a purchase by any means. The payment form is blank.","expected":"page"}
+{"split":"test","input":"Nightly settlement did not complete. The final attempt timed out.","expected":"page"}
+{"split":"test","input":"Urgent payment incident across the estate. Mobile wallets are unavailable but all cards work.","expected":"queue"}
+{"split":"test","input":"The one remaining till has just gone down in our open branch. We have no way to collect money.","expected":"page"}
+{"split":"test","input":"Our customer service phone lines are down nationwide. Escalate immediately!","expected":"queue"}
+{"split":"test","input":"Not sure if important. Night settlement finished with an error and no transactions were settled.","expected":"page"}
+{"split":"test","input":"Can I have the settlement report sent to another inbox?","expected":"queue"}
+{"split":"test","input":"Night run update. Settlement batch cancelled itself on error, no retries left.","expected":"page"}
+{"split":"test","input":"All barcode readers have failed. Cashiers can still key in product numbers and take payments.","expected":"queue"}
+{"split":"test","input":"Major incident at the depot. Stock control is unavailable to all staff.","expected":"queue"}
+{"split":"test","input":"Payment service offline for our live online shop. No other provider is configured so all sales have stopped.","expected":"page"}

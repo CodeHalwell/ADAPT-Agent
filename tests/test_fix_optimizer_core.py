@@ -453,7 +453,8 @@ def test_a_file_from_a_newer_layout_is_refused(tmp_path):
 
 def test_the_header_leads_with_the_held_out_figure(tmp_path):
     state, agent = prompt_agent()
-    result = GridSearchOptimizer(harness()).optimize(agent, rows(12), val_dataset=rows(12))
+    validation = GoldenDataset(Example(f"v{i}", "GOOD") for i in range(12))
+    result = GridSearchOptimizer(harness()).optimize(agent, rows(12), val_dataset=validation)
     assert result.verified is True
     assert result.headline_improvement == result.delta == 1.0
     path = tmp_path / "tuned.yaml"
@@ -486,9 +487,10 @@ def test_a_call_budget_is_never_overshot_and_a_partial_pass_is_not_scored():
 def test_the_search_leaves_room_for_the_held_out_check():
     calls = []
     state, agent = prompt_agent(candidates=["BAD", "B1", "GOOD", "B3", "B4"], calls=calls)
+    validation = GoldenDataset(Example(f"v{i}", "GOOD") for i in range(10))
     result = GridSearchOptimizer(
         harness(), max_agent_calls=52, detect_nondeterminism=False
-    ).optimize(agent, rows(8), val_dataset=rows(10))
+    ).optimize(agent, rows(8), val_dataset=validation)
     # 20 calls are kept for the two held-out passes, so the search has 32.
     assert len(calls) <= 52
     assert "kept for the final check" in result.budget_exhausted
@@ -799,3 +801,27 @@ def test_strict_apply_refuses_a_value_outside_a_closed_choice():
     agent.apply({"a.model": "lagre"}, strict=False)
     assert state["a.model"] == "lagre"
     agent.apply({"a.model": "lagre"})  # the value it already holds is always allowed
+
+
+@pytest.mark.parametrize(
+    "before,after,reason",
+    [
+        ((True, None), (False, None), "harness"),
+        ((True, None), (True, "model-v1"), "checkpoint tag"),
+        ((True, "model-v1"), (True, None), "checkpoint tag"),
+    ],
+)
+def test_resume_checks_metric_options_and_tag_presence(tmp_path, before, after, reason):
+    from adapt_agent.exceptions import CheckpointMismatchError
+
+    def run(normalize, tag):
+        _, target = prompt_agent()
+        scoring = EvaluationHarness(exact_match(normalize=normalize))
+        optimizer = GridSearchOptimizer(
+            scoring, checkpoint_path=tmp_path / "resume.jsonl", checkpoint_tag=tag
+        )
+        return optimizer.optimize(target, rows(8)).best_score
+
+    assert run(*before) == run(*before) == 1
+    with pytest.raises(CheckpointMismatchError, match=reason):
+        run(*after)

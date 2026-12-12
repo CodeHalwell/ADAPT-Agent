@@ -215,7 +215,7 @@ class Parameter:
         """
         if self.bounds is not None:
             if isinstance(value, bool) or not isinstance(value, (int, float)):
-                return None
+                return f"{_short(value)} must be a number within bounds {self.bounds!r}"
             low, high = self.bounds
             if value != value or value < low or value > high:  # NaN, or out of range
                 return f"{value!r} is outside bounds [{low!r}, {high!r}]"
@@ -436,24 +436,17 @@ class SearchSpace:
             problem = self.check(config)
             if problem is not None:
                 raise problem
-        written: list[tuple[Parameter, Any]] = []
+        previous: dict[str, Any] = {}
         for name, value in config.items():
             param = self._params.get(name)
             if param is None or not param.optimizable:
                 continue
-            previous = _detach(param.read())
+            previous[name] = _detach(param.read())
             try:
                 param.write(value)
             except ParameterWriteError:
-                for done, old in reversed(written):
-                    try:
-                        done.write(old)
-                    except Exception:  # best effort; the original error is the story
-                        logger.warning(
-                            "Could not roll back %r after a failed apply", done.name, exc_info=True
-                        )
+                self.restore(dict(reversed(previous.items())))
                 raise
-            written.append((param, previous))
 
     def restore(self, snapshot: dict[str, Any]) -> None:
         """Restore values captured by :meth:`snapshot`.

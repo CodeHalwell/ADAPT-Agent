@@ -27,8 +27,8 @@ from .extractors import extract_output_text
 from .retry import note_declared_fallback
 
 try:  # Python 3.11+ moved the regex parser; the old name warns there.
-    import re._constants as _sre_constants  # type: ignore[import-not-found,unused-ignore]
-    import re._parser as _sre_parse  # type: ignore[import-not-found,unused-ignore]
+    import re._constants as _sre_constants  # type: ignore[import-not-found,import-untyped,unused-ignore]
+    import re._parser as _sre_parse  # type: ignore[import-not-found,import-untyped,unused-ignore]
 except ImportError:  # pragma: no cover - Python 3.10
     import sre_constants as _sre_constants  # type: ignore[no-redef,unused-ignore]
     import sre_parse as _sre_parse  # type: ignore[no-redef,unused-ignore]
@@ -1130,6 +1130,27 @@ def _judge_check_metric(judge: Any) -> Metric | None:
     return coerce_metric(judge, default_name="judge")
 
 
+def _check_options(spec: Any) -> tuple[str, dict[str, Any]]:
+    if isinstance(spec, str):
+        return spec, {}
+    if not isinstance(spec, dict):
+        raise TypeError(f"Unsupported check specification: {spec!r}")
+    params = dict(spec)
+    name = params.pop("name", None) or params.pop("check", None)
+    if not isinstance(name, str):
+        raise ValueError(f"check mapping needs a 'name' string, got {spec!r}")
+    return name, params
+
+
+def _check_key(name: str, params: dict[str, Any]) -> Any:
+    try:
+        key = (name, tuple(sorted(params.items())))
+        hash(key)
+        return key
+    except TypeError:
+        return None
+
+
 def _resolve_check(
     spec: Any,
     judge_metric: Metric | None,
@@ -1137,45 +1158,17 @@ def _resolve_check(
     *,
     untrusted: bool = False,
 ) -> Metric:
-    """Resolve one check specification into a :class:`Metric`.
-
-    ``untrusted=True`` marks a specification read from a dataset row: a regex
-    it carries (``{"name": "regex_match", "pattern": ...}``, directly or as the
-    inner check of ``field_match``) is screened and bounded like a pattern in
-    ``expected``, instead of being compiled as if the author had written it.
-    """
-    if isinstance(spec, Metric):
-        return spec
+    """Resolve a check and bound any regex read from a dataset row."""
     if callable(spec):
         return coerce_metric(spec)
-    if isinstance(spec, str):
-        if spec in _JUDGE_CHECK_NAMES:
-            if judge_metric is None:
-                raise ValueError(
-                    f"example declares check {spec!r} but checks() was built without a judge"
-                )
-            return judge_metric
-        key: Any = spec
-        params: dict[str, Any] = {}
-    elif isinstance(spec, dict):
-        params = dict(spec)
-        name = params.pop("name", None) or params.pop("check", None)
-        if not isinstance(name, str):
-            raise ValueError(f"check mapping needs a 'name' string, got {spec!r}")
-        if name in _JUDGE_CHECK_NAMES:
-            if judge_metric is None:
-                raise ValueError(
-                    f"example declares check {name!r} but checks() was built without a judge"
-                )
-            return judge_metric
-        spec = name
-        try:
-            key = (name, tuple(sorted(params.items())))
-        except TypeError:  # unhashable parameter values: skip the cache
-            key = None
-    else:
-        raise TypeError(f"Unsupported check specification: {spec!r}")
-
+    spec, params = _check_options(spec)
+    if spec in _JUDGE_CHECK_NAMES:
+        if judge_metric is None:
+            raise ValueError(
+                f"example declares check {spec!r} but checks() was built without a judge"
+            )
+        return judge_metric
+    key = _check_key(spec, params)
     if key is not None and key in cache:
         return cache[key]
     factory = metric_factory(spec)

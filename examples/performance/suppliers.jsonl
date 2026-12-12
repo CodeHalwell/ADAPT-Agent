@@ -1,0 +1,48 @@
+{"split":"train","input":"Beacon Office Suplies","expected":"Beacon Office Supplies"}
+{"split":"train","input":"Copper Lane Coffe","expected":"Copper Lane Coffee"}
+{"split":"train","input":"Eastmere Trnsport","expected":"Eastmere Transport"}
+{"split":"train","input":"Fennel St Foods","expected":"Fennel Street Foods"}
+{"split":"train","input":"GREY OAK JOINERY","expected":"Grey Oak Joinery"}
+{"split":"train","input":"Hilltop Packging","expected":"Hilltop Packaging"}
+{"split":"train","input":"Ivory Coast Prnt","expected":"Ivory Coast Print"}
+{"split":"train","input":"Junipr Design","expected":"Juniper Design"}
+{"split":"train","input":"Beacon Medical Supplies","expected":"review"}
+{"split":"train","input":"Copper Lane Kitchen","expected":"review"}
+{"split":"train","input":"Eastmere Storage","expected":"review"}
+{"split":"train","input":"Fennel Street Rugs","expected":"review"}
+{"split":"train","input":"Green Oak Interiors","expected":"review"}
+{"split":"train","input":"Hilltop Paints","expected":"review"}
+{"split":"train","input":"Ivory Coast Tea","expected":"review"}
+{"split":"train","input":"Jupiter Design","expected":"review"}
+{"split":"validation","input":"Kingfisher Sgns","expected":"Kingfisher Signs"}
+{"split":"validation","input":"Larchfield Lightng","expected":"Larchfield Lighting"}
+{"split":"validation","input":"Maple Grv Bakery","expected":"Maple Grove Bakery"}
+{"split":"validation","input":"Northport Courers","expected":"Northport Couriers"}
+{"split":"validation","input":"orchard hill events","expected":"Orchard Hill Events"}
+{"split":"validation","input":"Pinewood Plastcs","expected":"Pinewood Plastics"}
+{"split":"validation","input":"Quaysde Imports","expected":"Quayside Imports"}
+{"split":"validation","input":"River Bend Books","expected":"Riverbend Books"}
+{"split":"validation","input":"Kingfisher Glass","expected":"review"}
+{"split":"validation","input":"Larchfield Heating","expected":"review"}
+{"split":"validation","input":"Maple Grove Dairy","expected":"review"}
+{"split":"validation","input":"Southport Couriers","expected":"review"}
+{"split":"validation","input":"Orchard Hill Vets","expected":"review"}
+{"split":"validation","input":"Oakwood Plastics","expected":"review"}
+{"split":"validation","input":"Quayside Boats","expected":"review"}
+{"split":"validation","input":"Riverside Books","expected":"review"}
+{"split":"test","input":"Silver Birch Textles","expected":"Silver Birch Textiles"}
+{"split":"test","input":"Tidemill Enginering","expected":"Tidemill Engineering"}
+{"split":"test","input":"Union Sq Florists","expected":"Union Square Florists"}
+{"split":"test","input":"Vale Rd Motors","expected":"Vale Road Motors"}
+{"split":"test","input":"Westgate Stationary","expected":"Westgate Stationery"}
+{"split":"test","input":"Yelow Finch Media","expected":"Yellow Finch Media"}
+{"split":"test","input":"Amber Mill Crpets","expected":"Amber Mill Carpets"}
+{"split":"test","input":"BRIDGE END CYCLES","expected":"Bridge End Cycles"}
+{"split":"test","input":"Silver Birch Hotels","expected":"review"}
+{"split":"test","input":"Windmill Engineering","expected":"review"}
+{"split":"test","input":"Union Square Fitness","expected":"review"}
+{"split":"test","input":"Vale Road Tyres","expected":"review"}
+{"split":"test","input":"Eastgate Stationery","expected":"review"}
+{"split":"test","input":"Yellow Finch Travel","expected":"review"}
+{"split":"test","input":"Amber Mill Fabrics","expected":"review"}
+{"split":"test","input":"Bridge End Cars","expected":"review"}

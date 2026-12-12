@@ -36,7 +36,7 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from adapt_agent.optimization.evaluation import _RUN_METHOD_NAMES, resolve_runner
-from adapt_agent.optimization.introspection import introspect_components
+from adapt_agent.optimization.introspection import detect, introspect_components
 from adapt_agent.optimization.parameters import Parameter, ParameterKind, SearchSpace
 
 
@@ -126,8 +126,8 @@ class OptimizableAgent:
     ) -> OptimizableAgent:
         """Build from named framework objects.
 
-        If ``runner`` is omitted and exactly one component is directly runnable
-        (callable, has ``run``, or has ``execute``), it becomes the runner.
+        If ``runner`` is omitted and exactly one component is runnable
+        (including via an SDK runner), it becomes the runner.
         See the class docstring for ``exclude``/``replace``.
         """
         if runner is None:
@@ -160,10 +160,12 @@ class OptimizableAgent:
         governed ``execute``). An object with none of those -- an OpenAI Agents
         ``Agent`` (the SDK drives it via ``Runner.run_sync``), a Claude Agent
         SDK options object (driven via ``query``), a bare Google ADK agent
-        (driven inside a ``Runner``) -- falls back to
+        (driven inside a ``Runner``) -- uses
         :func:`~adapt_agent.optimization.runners.framework_runner`, which knows
         each framework's driving machinery and unwraps results to final
-        response text. See the class docstring for ``exclude``/``replace``.
+        response text. Native methods retain their result objects. LangGraph
+        accepts plain strings and Microsoft workflows get fresh sessions per row.
+        See the class docstring for ``exclude``/``replace``.
         """
         run = runner if runner is not None else _default_agent_runner(agent)
         return cls(
@@ -378,11 +380,15 @@ def _default_agent_runner(agent: Any) -> Callable[[Any], Any]:
 
     if delegated_framework(agent) is not None:
         return framework_runner(agent)
+    if detect(agent) in {"langgraph", "microsoft_agent_framework"}:
+        return framework_runner(agent, output_extractor=None)
     return resolve_runner(agent)
 
 
 def _is_runnable(obj: Any) -> bool:
-    if callable(obj):
+    from adapt_agent.optimization.runners import delegated_framework
+
+    if callable(obj) or delegated_framework(obj) is not None:
         return True
     # Recognize the same entrypoints as ``resolve_runner`` (framework-native run
     # methods + the governed ``execute``) so a single framework component can be
@@ -433,15 +439,17 @@ def wrap(
             )
         return target
     if components is not None:
+        if runner is None and target is not None:
+            runner = _default_agent_runner(target)
         return OptimizableAgent.from_components(
             components,
-            runner=runner or (target if callable(target) else None),
+            runner=runner,
             parameters=parameters,
             name=name,
             exclude=exclude,
             replace=replace,
         )
-    if callable(target) and runner is None:
+    if callable(target) and runner is None and detect(target) is None:
         return OptimizableAgent.from_callable(
             target, parameters=parameters, name=name, exclude=exclude, replace=replace
         )

@@ -180,6 +180,9 @@ jobs:
       - name: Install dependencies (latest ${{ matrix.extra }})
         run: |
           uv pip install --system -e ".[dev,${{ matrix.extra }}]"
+          if [ "${{ matrix.extra }}" = microsoft-agent-framework ]; then
+            uv pip install --system agent-framework-orchestrations
+          fi
           uv pip list --system
       # Warnings are errors (pyproject.toml), with one relaxation here: a real
       # SDK leaves sockets and event loops for the garbage collector, and the

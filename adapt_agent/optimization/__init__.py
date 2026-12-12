@@ -12,6 +12,7 @@ The pieces:
   observability helper).
 * :class:`Parameter` / :class:`SearchSpace` -- the tunable knobs.
 * :class:`OptimizableAgent` -- wraps your agent code as ``run`` + a search space.
+* :class:`AgentWorkflow` -- composes sequences, parallel branches, chats and graphs.
 * :class:`GoldenDataset` / :class:`Example` -- the evaluation data.
 * :class:`LLMJudge` -- model-graded scoring *and* prompt improvement, used at
   every stage and backed by a pluggable completion function (no LLM dependency).
@@ -22,19 +23,20 @@ Quick start::
 
     from adapt_agent.optimization import (
         GoldenDataset, EvaluationHarness, LLMJudge, OptimizableAgent,
-        CoordinateAscentOptimizer, exact_match,
+        CoordinateAscentOptimizer, exact_match, extract_output_text,
     )
 
     data = GoldenDataset.from_list([{"input": "2+2", "expected": "4"}, ...])
     judge = LLMJudge(complete=my_llm)            # my_llm: str -> str
     harness = EvaluationHarness([exact_match(), judge.as_metric()],
-                                primary_metric="llm_judge")
+                                primary_metric="llm_judge", output_extractor=extract_output_text)
     agent = OptimizableAgent.from_agent(my_pydantic_ai_agent)
     result = CoordinateAscentOptimizer(harness, judge=judge).optimize(agent, data)
     print(result)   # baseline vs best, with the best config applied in place
 """
 
 from adapt_agent.optimization.calibration import JudgeCalibration, calibrate_judge
+from adapt_agent.optimization.components import ComponentOptimizer
 from adapt_agent.optimization.config import (
     TrainingConfig,
     TrainingConfigError,
@@ -155,6 +157,7 @@ from adapt_agent.optimization.trajectory import (
     tool_called,
     tool_sequence,
 )
+from adapt_agent.optimization.workflow import AgentWorkflow
 
 __all__ = [
     "JudgeCalibration",
@@ -247,6 +250,7 @@ __all__ = [
     "to_junit",
     # target
     "OptimizableAgent",
+    "AgentWorkflow",
     "wrap",
     # proposers
     "Proposer",
@@ -267,6 +271,7 @@ __all__ = [
     "Trial",
     "GridSearchOptimizer",
     "RandomSearchOptimizer",
+    "ComponentOptimizer",
     "CoordinateAscentOptimizer",
     "BootstrapFewShotOptimizer",
     "EvolutionaryOptimizer",

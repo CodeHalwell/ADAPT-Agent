@@ -365,11 +365,7 @@ def test_dict_shaped_subagent_definition_setter_mutates_mapping() -> None:
 
 
 def test_subagent_named_agent_does_not_collide_with_root_component() -> None:
-    """A subagent slugging to the root component name must not duplicate names.
-
-    Duplicate names would make ``SearchSpace.add`` raise downstream; the root's
-    binding wins and the colliding subagent knob is skipped.
-    """
+    """A subagent sharing the root name keeps its own model binding."""
     options = types.SimpleNamespace(
         system_prompt="hi",
         model="claude-sonnet-4-5",
@@ -382,6 +378,7 @@ def test_subagent_named_agent_does_not_collide_with_root_component() -> None:
     by_name = {p.name: p for p in params}
     # The root options model keeps the "agent.model" name...
     assert by_name["agent.model"].read() == "claude-sonnet-4-5"
+    assert by_name["agent.subagent.model"].read() == "haiku"
     # ...while the subagent's non-colliding prompts are still bound.
     assert by_name["agent.prompt"].read() == "p"
     assert by_name["agent.description"].read() == "d"

@@ -317,3 +317,10 @@ def test_the_cli_tour_runs_every_command():
     assert "0.00 -> 1.00 on training, 1.00 on held-out, rejected by the gate: False" in out
     assert '"capitals.prompt": "Reply with only the city name."' in out
     assert out.count("(exit 0)") == 8
+
+
+def test_component_optimisation_reorders_steps_and_reloads_both_settings():
+    run = _run(REPO_ROOT / "examples" / "18_component_optimisation.py")
+    assert run.returncode == 0, run.stderr
+    assert "{'policy.limit': 500} -> 62.5%" in run.stdout
+    assert "Fresh replay on 16 invoices, 12.5% -> 100.0%" in run.stdout

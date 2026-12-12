@@ -25,15 +25,15 @@ participant ``Agent``s and a manager agent; check the installed package for its
 current constructor. Everything below applies to it unchanged: the governance
 is on the agents, and routing limits are applied by rebuilding the workflow.
 
-TWO GOTCHAS THIS EXAMPLE TEACHES
---------------------------------
-1. ``as_agent()`` exposes NO introspectable knobs -- it is an opaque wrapper. So
-   to tune the team you register the five underlying ``Agent``s as
-   ``components`` and run the *workflow agent* as the runner.
-2. Routing limits (here ``max_round_count``: how many steps the team may take)
-   live on the workflow, not on any agent attribute, so they are NOT
-   auto-discovered. We declare them as explicit ROUTING ``Parameter``s whose
-   **setter rebuilds the workflow** (the only way to change them).
+TUNING A WORKFLOW
+-----------------
+1. ``OptimizableAgent.from_agent(workflow.as_agent())`` discovers the
+   participants automatically. Here the routing parameter ``max_round_count``
+   rebuilds the graph, so we register the underlying agents once and run
+   whichever graph the current routing limit selects.
+2. ``framework_runner`` copies the fresh, idle workflow for each question
+   to isolate the conversations. For a graph that cannot be copied, pass
+   an explicit runner that rebuilds it on every call, as in Part D.
 
 Run it with:
 
@@ -64,6 +64,7 @@ from adapt_agent.optimization import (  # noqa: E402
     Parameter,
     ParameterKind,
     exact_match,
+    framework_runner,
     make_default_optimizer,
 )
 from adapt_agent.optimization.introspection import introspect  # noqa: E402
@@ -200,7 +201,6 @@ class Team:
     def __init__(self) -> None:
         self.agents = build_agents()
         self.max_round_count = 8
-        self.max_stall_count = 3
         self.team_agent: Any = None
         self.rebuild()
 
@@ -210,7 +210,7 @@ class Team:
 
     def run(self, question: str) -> str:
         """The runner: drive the wrapped workflow agent synchronously."""
-        return str(run_sync(self.team_agent.run(question)).text)
+        return str(framework_runner(self.team_agent)(question))
 
 
 # =========================================================================== #
@@ -288,46 +288,31 @@ def guard_the_team(team: Team) -> None:
 
 
 def build_target(team: Team) -> OptimizableAgent:
-    """Wrap the team as an OptimizableAgent.
-
-    * ``components`` = all five live ``Agent``s -> each is introspected for its
-      prompt/hyperparams/tools (gotcha #1: we register the agents, not the
-      opaque ``as_agent`` wrapper).
-    * ``runner`` drives the wrapped *workflow agent* (``team.run``).
-    * Routing limits are declared explicitly (gotcha #2): their setters rebuild
-      the workflow so the change actually takes effect on the next run.
-    """
+    """Keep all five agents bound across routing changes, including a skipped writer."""
     target = OptimizableAgent.from_components(
         components=dict(team.agents),  # manager, researcher, coder, writer, reviewer
         runner=team.run,
         name="research-team",
+        exclude={"researcher.tools"},
     )
 
-    def _make_routing(attr: str, bounds: tuple[int, int]) -> Parameter:
-        def setter(value: int, _attr: str = attr) -> None:
-            setattr(team, _attr, int(value))
-            team.rebuild()  # the ONLY way to apply a routing change
+    def set_rounds(value: int) -> None:
+        team.max_round_count = int(value)
+        team.rebuild()
 
-        return Parameter(
-            name=f"manager.{attr}",
+    target.add_parameter(
+        Parameter(
+            name="manager.max_round_count",
             kind=ParameterKind.ROUTING,
-            value=getattr(team, attr),
-            bounds=bounds,
+            value=team.max_round_count,
+            bounds=(4, 10),
             step=1,
-            getter=lambda _attr=attr: getattr(team, _attr),
-            setter=setter,
+            getter=lambda: team.max_round_count,
+            setter=set_rounds,
             component="manager",
         )
-
-    target.add_parameter(_make_routing("max_round_count", (4, 10)))
-    target.add_parameter(_make_routing("max_stall_count", (1, 5)))
-
-    # Tool ablation on a specialist. The researcher's existing tools are already
-    # introspected automatically (as ``researcher.tools`` with drop-one
-    # candidates). Here we ALSO declare an explicit knob over a *wider* pool that
-    # includes a tool the agent does not yet have (``arxiv``), so the optimizer
-    # can search adding/removing tools, not just dropping current ones. A real
-    # ``Agent`` keeps its tools in ``default_options["tools"]``.
+    )
+    # Replace the discovered tools with a wider pool that also includes arxiv.
     researcher = team.agents["researcher"]
     target.add_tool_parameter(
         "researcher.tool_pool",
@@ -432,7 +417,6 @@ def _register_yaml_app() -> None:
     agents = build_agents()
     manager = agents["manager"]
     manager.max_round_count = 8  # type: ignore[attr-defined]  # routing knobs live here
-    manager.max_stall_count = 3  # type: ignore[attr-defined]
 
     def run(question: str) -> str:
         workflow = build_workflow(agents, manager.max_round_count)  # type: ignore[attr-defined]
@@ -518,14 +502,6 @@ def train_from_yaml() -> None:
                         "component": "manager",
                         "attr": "max_round_count",
                         "bounds": [4, 10],
-                        "step": 1,
-                    },
-                    {
-                        "name": "manager.max_stall_count",
-                        "kind": "routing",
-                        "component": "manager",
-                        "attr": "max_stall_count",
-                        "bounds": [1, 5],
                         "step": 1,
                     },
                 ],

@@ -19,7 +19,7 @@ Recognised shapes include:
 
 * Pydantic AI ``AgentRunResult`` (``.output`` / legacy ``.data``)
 * OpenAI Agents SDK ``RunResult`` (``.final_output``)
-* CrewAI ``CrewOutput`` (``.raw``)
+* CrewAI ``CrewOutput`` and ``LiteAgentOutput`` (``.raw``)
 * Claude Agent SDK ``ResultMessage`` (``.result``) and content-block messages
 * Microsoft Agent Framework ``AgentResponse`` (``AgentRunResponse`` before
   1.14) / ``ChatResponse``
@@ -130,8 +130,11 @@ def _unwrap_openai_agents_result(value: Any) -> Any:
 
 
 def _is_crewai_output(value: Any) -> bool:
-    """CrewAI ``CrewOutput``: raw text plus per-task outputs."""
-    return hasattr(value, "raw") and hasattr(value, "tasks_output")
+    """CrewAI returns CrewOutput for a crew and LiteAgentOutput for a single agent."""
+    return hasattr(value, "raw") and (
+        hasattr(value, "tasks_output")
+        or (hasattr(value, "agent_role") and hasattr(value, "usage_metrics"))
+    )
 
 
 def _unwrap_crewai_output(value: Any) -> Any:
