@@ -389,6 +389,7 @@ _EXAMPLE_OBJECTS = {
     "gate": "adapt_agent.core:GovernanceGate",
     "decision": "adapt_agent.core:ToolDecision",
     "diff": "adapt_agent.evaluation:RunComparison",
+    "team": "adapt_agent.optimization:AgentWorkflow",
 }
 
 #: Names that legitimately are not first-party objects (user code, stdlib,

@@ -55,7 +55,9 @@ changes* first.
 
 - `AgentWorkflow` composes SDK agents and Python callables into sequences,
   group chats, parallel branches with a join, and bounded graphs. Optional
-  traces record intermediate outputs for evaluation.
+  traces record intermediate outputs for evaluation. It is exported from
+  `adapt_agent` as well as `adapt_agent.optimization`, and documented in the
+  API reference, the README and the bundled agent skill.
 - `ComponentOptimizer` prioritises components implicated in training failures.
   Set `max_pair_trials` to test two settings together within the evaluation
   budget. The default is zero.

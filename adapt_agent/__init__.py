@@ -36,6 +36,7 @@ from adapt_agent.evaluation import AgentEvaluator
 from adapt_agent.observability import AgentObserver
 from adapt_agent.optimization import (
     AgentOptimizer,
+    AgentWorkflow,
     ComponentOptimizer,
     CoordinateAscentOptimizer,
     EvaluationHarness,
@@ -98,6 +99,7 @@ __all__ = [
     "ModelProvider",
     "get_provider",
     "OptimizableAgent",
+    "AgentWorkflow",
     "Parameter",
     "ParameterKind",
     "ComponentOptimizer",

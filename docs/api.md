@@ -474,12 +474,61 @@ Key methods:
 
 Getters return snapshots: mutating them does not change what is stored.
 
+### AgentWorkflow
+
+`AgentWorkflow(components, *, runners=None, trace=False)` composes named SDK
+agents, Python callables and existing `OptimizableAgent` objects into one
+optimisation target. It is exported from `adapt_agent` and
+`adapt_agent.optimization`.
+
+```python
+from adapt_agent import AgentWorkflow
+
+team = AgentWorkflow({"reader": reader, "writer": writer})
+target = team.sequence("reader", "writer")  # an OptimizableAgent
+```
+
+- `components` — `{name: component}`. Each component's tunable parameters are
+  discovered and keep their live bindings, under the step's name.
+- `runners` — `{name: callable}` to override how a step is called: adapt its
+  input, keep its native output or open a fresh session per call. By default
+  an SDK step is driven through `framework_runner` and returns final text, and
+  a callable is called as it is.
+- `trace` — return `{"answer", "stages", "final_component"}` (plus `steps` when
+  a component runs more than once) instead of the bare answer, for
+  `ComponentOptimizer` and for checks on intermediate outputs.
+
+Each method returns an `OptimizableAgent`:
+
+- `sequence(*names)` — each step's output is the next step's input.
+- `fan_out(*names, join=...)` — runs the branches in parallel on copies of the
+  input. `join` is a callable or a step name, and receives
+  `{branch: output}` in the order given.
+- `group_chat(*speakers, max_turns, until=None)` — speakers take turns on a
+  fresh text transcript until `until(speaker, reply)` is true or `max_turns`
+  is reached. The last reply is the answer.
+- `graph(start, route, *, max_steps=32)` — `route(node, output)` names the next
+  node, or returns `None` to finish. Cycles are allowed. Routing to an unknown
+  node raises `ValueError`, and running past `max_steps` raises `RuntimeError`.
+
+See [Composing a workflow](optimization.md#composing-a-workflow).
+
 ### Optimizers
 
 `GridSearchOptimizer`, `RandomSearchOptimizer`, `CoordinateAscentOptimizer`,
-`BootstrapFewShotOptimizer`, `EvolutionaryOptimizer`, `PipelineOptimizer` and
-`make_default_optimizer(harness, ...)`. See
+`ComponentOptimizer`, `BootstrapFewShotOptimizer`, `EvolutionaryOptimizer`,
+`PipelineOptimizer` and `make_default_optimizer(harness, ...)`. See
 [Optimization & Evaluation](optimization.md).
+
+`ComponentOptimizer` is coordinate ascent that tries first the parameters of
+the workflow components most often blamed for failed training rows. It takes
+two options of its own: `attribute(row, example)`, which names the component(s)
+responsible for a failed row (by default, the first step whose output differs
+from `example.metadata["stages"]`, or else the step that produced the final
+answer), and `max_pair_trials=0`, the number of
+trials that may change two parameters together. `diagnose(report, dataset)`
+returns the per-component failure counts. See
+[Choosing which component to tune](optimization.md#choosing-which-component-to-tune).
 
 Shared constructor options (keyword-only): `max_evals=50`, `seed=0`,
 `min_improvement=1e-3`, `judge=None`, `suggest_tools=False`,

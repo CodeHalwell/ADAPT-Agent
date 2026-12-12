@@ -238,6 +238,14 @@
           "**kwargs"
         ]
       },
+      "AgentWorkflow": {
+        "kind": "class",
+        "parameters": [
+          "components",
+          "runners",
+          "trace"
+        ]
+      },
       "BaseAdapter": {
         "kind": "class",
         "parameters": [
