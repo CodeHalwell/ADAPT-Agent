@@ -8,7 +8,7 @@ as supported at 0.5.1, a black target older than the Python floor.
 from __future__ import annotations
 
 import re
-import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -17,15 +17,9 @@ import adapt_agent
 
 ROOT = Path(__file__).resolve().parent.parent
 
-pytestmark = pytest.mark.skipif(
-    sys.version_info < (3, 11), reason="tomllib needs Python 3.11+ (dev extras ship no tomli)"
-)
-
 
 @pytest.fixture(scope="module")
 def pyproject() -> dict:
-    import tomllib
-
     return tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
 
@@ -236,19 +230,8 @@ def test_the_pypi_readme_has_no_relative_links_or_images() -> None:
     assert not relative, f"README.md has links PyPI cannot resolve: {relative}"
 
 
-def test_every_provider_extra_installs_on_the_oldest_supported_python(pyproject) -> None:
-    """`google-genai>=3.0` needs Python 3.11 while this package declares 3.10.
-
-    An extra that cannot be installed on a supported interpreter is a broken
-    promise, so a floor above the oldest Python must carry a marker and have a
-    sibling requirement that covers the rest.
-    """
-    assert pyproject["project"]["requires-python"] == ">=3.10"
-    gemini = _extras(pyproject)["gemini"]
-    unmarked = [r for r in gemini if ";" not in r]
-    assert not unmarked, f"gemini needs a per-Python floor, got {unmarked}"
-    markers = sorted(r.split(";", 1)[1].strip() for r in gemini)
-    assert markers == ["python_version < '3.11'", "python_version >= '3.11'"]
+def test_gemini_extra_uses_one_sdk_floor(pyproject) -> None:
+    assert _extras(pyproject)["gemini"] == ["google-genai>=3.0"]
 
 
 # --- test configuration and workflow structure --------------------------------

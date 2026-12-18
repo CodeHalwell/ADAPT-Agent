@@ -6,7 +6,7 @@ import heapq
 import threading
 from collections import deque
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from functools import wraps
 from typing import Any, TypeVar, cast
 
@@ -115,7 +115,7 @@ class MemorySystem:
             "value": value,
             "search_value": str(value).lower(),  # ⚡ Bolt: Pre-compute for faster search
             "metadata": metadata or {},
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
             "access_count": 0,
         }
 
@@ -156,7 +156,7 @@ class MemorySystem:
             if access_count > existing["access_count"]:
                 existing["access_count"] = access_count
                 self._note_count(existing)
-            existing["timestamp"] = datetime.now(timezone.utc).isoformat()
+            existing["timestamp"] = datetime.now(UTC).isoformat()
             return
 
         memory_item = {
@@ -164,7 +164,7 @@ class MemorySystem:
             "value": value,
             "search_value": str(value).lower(),  # ⚡ Bolt: Pre-compute for faster search
             "metadata": metadata or {},
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
             "access_count": access_count,
             "_seq": self._sequence,
         }
@@ -197,13 +197,13 @@ class MemorySystem:
             if found is None:
                 return None
             self._bump(found, long_term=True)
-            found["last_accessed"] = datetime.now(timezone.utc).isoformat()
+            found["last_accessed"] = datetime.now(UTC).isoformat()
             return found["value"]
 
         for item in reversed(self._short_term_memory):
             if item["key"] == key:
                 item["access_count"] += 1
-                item["last_accessed"] = datetime.now(timezone.utc).isoformat()
+                item["last_accessed"] = datetime.now(UTC).isoformat()
                 return item["value"]
 
         return None
