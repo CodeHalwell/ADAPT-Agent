@@ -3,10 +3,10 @@
 from functools import partial
 from itertools import pairwise
 from operator import or_
-from typing import Annotated
+from typing import Annotated, NotRequired
 
 from langgraph.graph import END, START, StateGraph
-from typing_extensions import NotRequired, TypedDict
+from typing_extensions import TypedDict
 
 from adapt_agent.optimization import OptimizableAgent
 

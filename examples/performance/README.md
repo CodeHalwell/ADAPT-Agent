@@ -1,6 +1,6 @@
 # Does the saved configuration improve the agent?
 
-Run from the repository root with Python 3.10 or newer. The first command uses
+Run from the repository root with Python 3.11 or newer. The first command uses
 the published package in an isolated environment. The second uses this checkout.
 
 ```bash

@@ -27,7 +27,7 @@ from adapt_agent.exceptions import ConfigApplyError, ParameterWriteError
 logger = logging.getLogger(__name__)
 
 
-class ParameterKind(str, Enum):
+class ParameterKind(str, Enum):  # noqa: UP042 - preserve the public string representation
     """The category of an optimizable knob.
 
     The string values are stable identifiers usable in configs and reports.

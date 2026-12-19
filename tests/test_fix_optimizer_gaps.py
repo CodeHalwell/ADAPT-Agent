@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import random
-import sys
 import threading
 import time
 
@@ -176,9 +175,7 @@ async def _cancel_once_blocked(optimizer, agent, data, entered, release):
     release.set()
     with pytest.raises(asyncio.CancelledError) as info:
         await task
-    if sys.version_info >= (3, 11):
-        # From 3.11 a cancelled task re-raises the exception it ended with.
-        assert info.value.partial_result is optimizer.partial_result
+    assert info.value.partial_result is optimizer.partial_result
     return optimizer.partial_result
 
 

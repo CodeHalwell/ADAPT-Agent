@@ -1,8 +1,6 @@
 """Core type definitions for ADAPT-Agent."""
 
-from typing import Any, Protocol, TypedDict
-
-from typing_extensions import NotRequired
+from typing import Any, NotRequired, Protocol, TypedDict
 
 
 class AgentMessage(TypedDict):

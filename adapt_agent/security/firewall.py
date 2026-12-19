@@ -25,7 +25,7 @@ import re
 import threading
 from collections import deque
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from re import Pattern
 from typing import Any, NamedTuple, cast
 
@@ -935,7 +935,7 @@ class Firewall:
             # bounds the input, not the result: every newline doubles, so a
             # 10,000-character description could be stored at nearly 20,000.
             "description": self._truncate_escaped(description, _MAX_DESCRIPTION_LENGTH),
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
             "metadata": metadata,
         }
         # ⚡ Bolt: deque(maxlen) bounds the ring buffer in O(1) without list.pop(0).

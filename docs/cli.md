@@ -16,6 +16,7 @@ uv run adapt install skill
 | [`evaluate`](#adapt-agent-evaluate) | Score an agent against a golden dataset; gate CI on the result. |
 | [`optimize`](#adapt-agent-optimize) | Search for a better configuration of an agent; save the winner. |
 | [`train`](#adapt-agent-train) | `optimize`, described by a YAML/JSON file instead of flags. `--check` validates the file without running. |
+| [`tui`](#adapt-tui) | Reopen a saved optimisation run and browse its trial history. |
 | [`calibrate`](#adapt-agent-calibrate) | Check an LLM judge against human-labelled outputs before trusting its scores. |
 | [`validate`](#adapt-agent-validate) | Check a guardrail config (JSON) -- or a training config, as `train --check` does. |
 | [`monitor`](#adapt-agent-monitor) | Print a one-shot summary of the controls a guardrail config loads. It does not stay running. |
@@ -553,6 +554,36 @@ not significant; `false` accepts nothing unproven) and
 `detect_nondeterminism` (default `true`). `detect_nondeterminism` is refused
 for `type: default`, whose pipeline has no such switch. The text output
 prints the same `significant:` line as `optimize`.
+
+---
+
+## `adapt tui`
+
+Open the JSON written by `adapt train --output` or `adapt optimize --output`.
+Pass the checkpoint from the same run to browse individual trial
+configurations, metrics and outcomes.
+
+```bash
+cd examples
+adapt train train.example.yaml --output /tmp/adapt-result.json --checkpoint /tmp/adapt-trials.jsonl
+adapt tui /tmp/adapt-result.json --checkpoint /tmp/adapt-trials.jsonl
+```
+
+Use **Tab** to switch between the overview and trials, **Left/Right** to move
+between trials, **Up/Down** or **Page Up/Page Down** to scroll, and **q** to quit.
+The overview shows the recorded verification verdict and the training and
+held-out scores. Opening the inspector only reads the supplied files.
+
+```bash
+adapt tui /tmp/adapt-result.json --plain
+adapt tui --checkpoint /tmp/adapt-trials.jsonl
+adapt tui path/to/optimisation_lab_run/search.json
+```
+
+`--plain` prints the overview and trial scores in terminals without curses
+and in redirected output. A checkpoint alone shows the trials from its
+latest session while the run verdict is unavailable. Optimisation lab
+`search.json` files include their trials in the result.
 
 ---
 

@@ -6,7 +6,7 @@ import logging
 import math
 import threading
 from collections import OrderedDict, deque
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from adapt_agent.core.types import AgentState, TrustScore
 
@@ -132,7 +132,7 @@ class TrustManager:
                 "score": new_score,
                 "confidence": 1.0,
                 "factors": factors or {},
-                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "timestamp": datetime.now(UTC).isoformat(),
             }
 
             # deque(maxlen) bounds history in O(1) without list.pop(0).
@@ -221,7 +221,7 @@ class TrustManager:
             "score": max(self.min_trust, min(self.max_trust, current_score + factor_sum)),
             "confidence": 0.8,
             "factors": factors,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
         }
 
         return trust_score

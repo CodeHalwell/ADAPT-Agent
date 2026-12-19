@@ -60,7 +60,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -308,9 +308,8 @@ jobs:
           fi
 
   # The declared floors of the two core dependencies, tested rather than
-  # asserted. On the oldest supported Python, because PyYAML 6.0 ships no wheel
-  # for newer interpreters. Only the test runner is installed beside them: the
-  # lint tools need a newer typing-extensions and would lift the pin.
+  # asserted. Use the oldest supported Python with just the test runner.
+  # The lint tools need a newer typing-extensions and would lift the pin.
   min-deps:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -318,7 +317,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.10"
+          python-version: "3.11"
           cache: "pip"
       - name: Install with core dependencies at their floors
         run: |

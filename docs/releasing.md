@@ -57,7 +57,7 @@ with a uv too old to attest.
 
 **What gates a release.** The release reuses `ci.yml`, so everything that
 guards `main` guards a release: lint and type checks, the test matrix on
-Python 3.10–3.14, the suite against each real framework at its latest release,
+Python 3.11–3.14, the suite against each real framework at its latest release,
 the mutation check, the docs build, the minimum-dependency run, a wheel
 installed and exercised on Linux, macOS and Windows, and the suite run from the
 unpacked sdist. Note that the framework jobs install *latest* releases: a
@@ -182,7 +182,7 @@ after deletion — so the pipeline front-loads everything that could go wrong:
 | --- | --- |
 | `version` | Whether the version is already on PyPI — a published version is never republished. |
 | `version` | On a hand-pushed tag, that the tag matches `adapt_agent.__version__`, so `v0.3.0` cannot ship `0.2.0`. |
-| `ci` | The same lint, type-check and 3.10–3.14 test matrix that guards `main`, re-run on the released commit. |
+| `ci` | The same lint, type-check and 3.11–3.14 test matrix that guards `main`, re-run on the released commit. |
 | `build` | Built with `uv build --no-sources`, then `twine check --strict` (via `uvx`) on both artifacts. |
 | `build` | The built filenames carry the expected version. |
 | `build` | The wheel really contains `SKILL.md` and its reference files, `py.typed`, and both console scripts; the sdist carries the skill too. |

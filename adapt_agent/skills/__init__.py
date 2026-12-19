@@ -35,24 +35,16 @@ import hashlib
 import json
 import re
 import shutil
-import sys
 import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    # Annotation-only: this module has `from __future__ import annotations`, so
-    # nothing here is evaluated at runtime. The import is version-gated because
-    # `importlib.abc.Traversable` was deprecated in 3.12 and REMOVED in 3.14,
-    # while its replacement `importlib.resources.abc` only exists from 3.11.
-    if sys.version_info >= (3, 11):
-        from importlib.resources.abc import Traversable
-    else:
-        from importlib.abc import Traversable
+    from importlib.resources.abc import Traversable
 
 from adapt_agent.exceptions import SkillError
 
@@ -537,7 +529,7 @@ def _write_manifest(skill: Skill, destination: Path) -> str:
     manifest = {
         "skill": skill.name,
         "version": version,
-        "installed_at": datetime.now(timezone.utc).isoformat(),
+        "installed_at": datetime.now(UTC).isoformat(),
         "files": digests,
     }
     (destination / MANIFEST_FILE).write_text(

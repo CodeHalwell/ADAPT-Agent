@@ -37,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   raise `ToolCallingUnsupported`.
 - `adapt_agent.core.messages`: the provider-neutral message types these use.
 
+### Changed
+
+- ADAPT-Agent now requires Python 3.11 or later.
+
 ## [0.8.0] - 2026-12-12
 
 **Upgrading from 0.7.0:** this release adds multi-agent workflows

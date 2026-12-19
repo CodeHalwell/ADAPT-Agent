@@ -57,6 +57,9 @@ Commands
     flags. ``--check`` parses and validates the config without importing the
     target or running anything.
 
+``adapt tui [RESULT] [--checkpoint PATH] [--plain]``
+    Inspect a saved optimization result and its trial history.
+
 ``adapt-agent calibrate <labels_file> --judge PROVIDER [--min-kappa K] ...``
     Grade human-labelled outputs with an LLM judge and report how often the two
     agree (accuracy, Cohen's kappa, confusion counts). ``--min-kappa`` and
@@ -87,7 +90,7 @@ import json
 import os
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Optional
 
 from adapt_agent import __version__
@@ -529,6 +532,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--json", action="store_true", help="Emit machine-readable JSON output"
     )
 
+    tui_parser = subparsers.add_parser("tui", help="Inspect a saved optimization run")
+    tui_parser.add_argument("result", nargs="?", help="Optimization result JSON file")
+    tui_parser.add_argument("--checkpoint", metavar="PATH", help="Trial checkpoint JSONL file")
+    tui_parser.add_argument("--plain", action="store_true", help="Print a summary without a TUI")
+
     # `evaluate` and `optimize` share the same target/dataset/metric/judge options.
     for name, help_text in (
         ("evaluate", "Evaluate an agent against a golden dataset"),
@@ -683,10 +691,35 @@ def main(args: list[str] | None = None) -> int:
         return _cmd_optimize(parsed_args)
     if parsed_args.command == "train":
         return _cmd_train(parsed_args)
+    if parsed_args.command == "tui":
+        return _cmd_tui(parsed_args)
     if parsed_args.command == "calibrate":
         return _cmd_calibrate(parsed_args)
 
     return 0
+
+
+def _cmd_tui(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from adapt_agent.cli.run_inspection import SavedRun
+
+    try:
+        run = SavedRun(
+            Path(args.result) if args.result else None,
+            Path(args.checkpoint) if args.checkpoint else None,
+        )
+        if args.plain:
+            print(run.summary())
+        else:
+            from adapt_agent.cli.tui import display
+
+            display(run)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return _fail(exc, as_json=False)
+    except KeyboardInterrupt:
+        return EXIT_INTERRUPTED
+    return EXIT_OK
 
 
 def _cmd_info() -> int:
@@ -1226,7 +1259,7 @@ def _cmd_monitor(agent_id: str, config_file: str | None = None, as_json: bool = 
         "agent_id": agent_id,
         "version": __version__,
         "controls": controls,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now(UTC).isoformat(),
     }
 
     if as_json:

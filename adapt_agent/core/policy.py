@@ -8,7 +8,7 @@ import operator
 import threading
 from collections import deque
 from collections.abc import Callable, Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Any, cast
 
@@ -911,7 +911,7 @@ class PolicyEnforcer:
             "rule_name": rule_name,
             "violation_type": violation_type,
             "severity": rule["severity"] if rule is not None else "unknown",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
             "data": self._summarise(data),
         }
         self._violations.append(violation)
