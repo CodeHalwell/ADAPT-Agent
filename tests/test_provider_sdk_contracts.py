@@ -25,7 +25,7 @@ from typing import Any
 
 import pytest
 
-from adapt_agent.core.messages import Message, ToolResultBlock, ToolSpec
+from adapt_agent.core.messages import Message, RawBlock, ToolResultBlock, ToolSpec
 from adapt_agent.optimization.providers import (
     ANTHROPIC_DEFAULT_MODEL,
     GEMINI_DEFAULT_MODEL,
@@ -966,6 +966,228 @@ def test_anthropic_respond_rejects_an_unknown_stop_reason() -> None:
     )
     with pytest.raises(ProviderResponseError, match="something_new"):
         AnthropicProvider("claude-opus-5-5", client=client).respond([Message.user("q")])
+
+
+_COMPACTION_SETTINGS: dict[str, Any] = {
+    "betas": ["compact-2026-01-12"],
+    "context_management": {"edits": [{"type": "compact_20260112"}]},
+}
+
+#: A turn the API compacted before answering: a ``compaction`` block first,
+#: and the compaction's own tokens reported apart from the top-level usage.
+_COMPACTED_REPLY = {
+    **_anthropic_reply(
+        [
+            {"type": "compaction", "content": "Earlier: order 1042 was looked up."},
+            {"type": "text", "text": "Shipped."},
+        ],
+        "end_turn",
+    ),
+    "usage": {
+        "input_tokens": 11,
+        "output_tokens": 7,
+        "iterations": [
+            {
+                "type": "compaction",
+                "input_tokens": 1000,
+                "output_tokens": 100,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+            },
+            {
+                "type": "message",
+                "input_tokens": 11,
+                "output_tokens": 7,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+            },
+        ],
+    },
+}
+
+
+def _recording(sdk: Any, replies: list[dict[str, Any]], seen: list[Any], *, async_: bool) -> Any:
+    """Like :func:`_turns`, but records ``(url, headers, body)`` for each request."""
+    http = _http_module(sdk)
+    queue = list(replies)
+
+    def handler(request: Any) -> Any:
+        sent = json.loads(request.content)
+        seen.append((str(request.url), dict(request.headers), sent))
+        return http.Response(200, json={"model": sent["model"], **queue.pop(0)})
+
+    client = http.AsyncClient if async_ else http.Client
+    return client(transport=http.MockTransport(handler))
+
+
+def _check_compaction(response: Any, seen: list[Any], provider: Any) -> None:
+    _, headers, body = seen[0]
+    # The beta Messages API, where compaction lives, sends the betas as a header.
+    assert headers["anthropic-beta"] == "compact-2026-01-12"
+    assert body["context_management"] == {"edits": [{"type": "compact_20260112"}]}
+    assert "betas" not in body
+    compaction, text = response.content
+    assert isinstance(compaction, RawBlock) and compaction.payload == {
+        "type": "compaction",
+        "content": "Earlier: order 1042 was looked up.",
+    }
+    assert text.text == "Shipped."
+    # The compaction's tokens are billed, so they count.
+    assert response.usage is not None
+    assert (response.usage.input_tokens, response.usage.output_tokens) == (1011, 107)
+    assert provider.last_usage.input_tokens == 1011
+
+
+def test_anthropic_betas_send_the_request_to_the_real_beta_api() -> None:
+    sdk = pytest.importorskip("anthropic")
+    seen: list[Any] = []
+    replies = [_COMPACTED_REPLY, _anthropic_reply([{"type": "text", "text": "ok"}], "end_turn")]
+    client = sdk.Anthropic(
+        api_key="test", max_retries=0, http_client=_recording(sdk, replies, seen, async_=False)
+    )
+    provider = AnthropicProvider("claude-opus-5-5", client=client)
+    kwargs, _ = provider._respond_request(
+        client.beta.messages.create, [Message.user("q")], [_LOOKUP], None, _COMPACTION_SETTINGS
+    )
+    _bind(client.beta.messages.create, kwargs)
+    messages = [Message.user("where is 1042?")]
+    response = provider.respond(messages, tools=[_LOOKUP], **_COMPACTION_SETTINGS)
+    _check_compaction(response, seen, provider)
+    # The compaction block goes back verbatim, as the API requires.
+    provider.respond(
+        [*messages, response.to_message(), Message.user("thanks")], **_COMPACTION_SETTINGS
+    )
+    assert seen[1][2]["messages"][1]["content"][0] == {
+        "type": "compaction",
+        "content": "Earlier: order 1042 was looked up.",
+    }
+
+
+def test_anthropic_betas_use_the_async_beta_api() -> None:
+    sdk = pytest.importorskip("anthropic")
+    seen: list[Any] = []
+    async_client = sdk.AsyncAnthropic(
+        api_key="test",
+        max_retries=0,
+        http_client=_recording(sdk, [_COMPACTED_REPLY], seen, async_=True),
+    )
+    provider = AnthropicProvider("claude-opus-5-5", async_client=async_client)
+    response = asyncio.run(
+        provider.arespond([Message.user("q")], tools=[_LOOKUP], **_COMPACTION_SETTINGS)
+    )
+    _check_compaction(response, seen, provider)
+
+
+def test_without_betas_the_request_stays_on_the_messages_api() -> None:
+    sdk = pytest.importorskip("anthropic")
+    seen: list[Any] = []
+    replies = [_anthropic_reply([{"type": "text", "text": "ok"}], "end_turn")]
+    client = sdk.Anthropic(
+        api_key="test", max_retries=0, http_client=_recording(sdk, replies, seen, async_=False)
+    )
+    AnthropicProvider("claude-opus-5-5", client=client).respond([Message.user("q")])
+    _, headers, _ = seen[0]
+    assert "anthropic-beta" not in headers
+
+
+def test_a_client_without_the_beta_api_sends_betas_as_a_header() -> None:
+    seen: list[dict[str, Any]] = []
+
+    class Messages:  # an SDK whose messages.create has no betas keyword
+        def create(
+            self,
+            *,
+            model: str,
+            max_tokens: int,
+            messages: Any,
+            extra_headers: Any = None,
+            extra_body: Any = None,
+        ) -> Any:
+            seen.append({"extra_headers": extra_headers, "extra_body": extra_body or {}})
+            return {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn"}
+
+    class Client:
+        messages = Messages()
+
+    provider = AnthropicProvider("claude-opus-5-5", client=Client())
+    provider.respond([Message.user("q")], betas="compact-2026-01-12", extra_headers={"x-a": "1"})
+    (sent,) = seen
+    assert sent["extra_headers"] == {"x-a": "1", "anthropic-beta": "compact-2026-01-12"}
+    assert "betas" not in sent["extra_body"]
+
+
+def test_betas_must_be_names() -> None:
+    provider = AnthropicProvider("claude-opus-5-5", client=object())
+    with pytest.raises(ValueError, match="betas"):
+        provider._respond_request(lambda **kw: None, [Message.user("q")], [], None, {"betas": [1]})
+
+
+def test_a_large_beta_request_streams_through_the_real_beta_api() -> None:
+    """The streaming fallback stays on the API the request was made for."""
+    sdk = pytest.importorskip("anthropic")
+    http = _http_module(sdk)
+    seen: list[Any] = []
+
+    def handler(request: Any) -> Any:
+        sent = json.loads(request.content)
+        seen.append((dict(request.headers), sent))
+        message = {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": sent["model"],
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": 11, "output_tokens": 1},
+        }
+        events = [
+            {"type": "message_start", "message": message},
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": ""},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "ok"},
+            },
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                "usage": {"output_tokens": 2},
+            },
+            {"type": "message_stop"},
+        ]
+        return http.Response(
+            200, content=_sse(events), headers={"content-type": "text/event-stream"}
+        )
+
+    client = sdk.Anthropic(
+        api_key="test",
+        max_retries=0,
+        http_client=http.Client(transport=http.MockTransport(handler)),
+    )
+    provider = AnthropicProvider("claude-opus-5-5", client=client, max_tokens=64000)
+    response = provider.respond([Message.user("q")], **_COMPACTION_SETTINGS)
+    assert response.text == "ok"
+    headers, body = seen[-1]
+    assert body["stream"] is True and body["context_management"]
+    assert headers["anthropic-beta"] == "compact-2026-01-12"
+
+
+def test_a_compaction_pause_is_a_paused_turn() -> None:
+    sdk = pytest.importorskip("anthropic")
+    reply = _anthropic_reply([{"type": "compaction", "content": "summary"}], "compaction")
+    client = sdk.Anthropic(
+        api_key="test", max_retries=0, http_client=_recording(sdk, [reply], [], async_=False)
+    )
+    response = AnthropicProvider("claude-opus-5-5", client=client).respond(
+        [Message.user("q")], **_COMPACTION_SETTINGS
+    )
+    assert response.stop_reason == "pause_turn"
 
 
 def _openai_reply(message: dict[str, Any], finish: str | None) -> dict[str, Any]:

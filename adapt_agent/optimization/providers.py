@@ -622,6 +622,12 @@ class ModelProvider(ABC):
     #: Output-token budget when the caller sets none.
     default_max_tokens: int = 1024
 
+    #: The server-side context management (compaction, context editing) this
+    #: provider's API can be asked for in :meth:`respond`, named by wire
+    #: format (``"anthropic"``), or ``None`` when it has none. The agent
+    #: harness reads it before sending its own ``context_management`` settings.
+    context_editing: str | None = None
+
     def __init__(
         self,
         model: str,
@@ -1135,6 +1141,7 @@ class AnthropicProvider(ModelProvider):
 
     name = "anthropic"
     max_temperature = 1.0
+    context_editing = "anthropic"
     #: Current models always think, and thinking counts against
     #: ``max_tokens``; a small budget truncates the answer.
     default_max_tokens = 16000
@@ -1248,13 +1255,14 @@ class AnthropicProvider(ModelProvider):
         kwargs["output_config"] = {"format": {"type": "json_schema", "schema": schema}}
         return self._finish(self._send(create, kwargs))
 
-    def _send(self, create: Any, kwargs: dict[str, Any]) -> Any:
+    def _send(self, create: Any, kwargs: dict[str, Any], *, api: Any = None) -> Any:
         """Call ``messages.create``, streaming when the SDK insists on it.
 
         The SDK refuses a non-streaming request whose ``max_tokens`` could run
         past ten minutes (``ValueError: Streaming is required ...``) before
         anything is sent. A large ``max_tokens`` is a legitimate setting, so
-        the same request goes through ``messages.stream`` and the final
+        the same request goes through ``stream`` on ``api`` (the Messages API
+        ``create`` belongs to; ``client.messages`` when omitted) and the final
         message is assembled from it.
         """
         try:
@@ -1262,7 +1270,9 @@ class AnthropicProvider(ModelProvider):
         except ValueError as exc:
             if "streaming is required" not in str(exc).lower():
                 raise
-            stream = getattr(self._get_client().messages, "stream", None)
+            stream = getattr(
+                api if api is not None else self._get_client().messages, "stream", None
+            )
             if stream is None:
                 raise
 
@@ -1320,10 +1330,17 @@ class AnthropicProvider(ModelProvider):
 
         ``effort`` is sent as ``output_config.effort``. The model is never
         forced to call a tool: current models reject a forced ``tool_choice``.
+
+        ``betas`` (a list of beta names) sends the request to the SDK's beta
+        Messages API, which is where server-side compaction
+        (``context_management``) lives. The blocks it returns, ``compaction``
+        blocks included, go back verbatim on the next request, and the tokens a
+        compaction itself used are added to the usage: the API reports them
+        apart from the top-level counts.
         """
-        create = self._get_client().messages.create
-        kwargs, model = self._respond_request(create, messages, tools, system, settings)
-        return self._parse_response(self._send(create, kwargs), model)
+        api = _anthropic_messages_api(self._get_client(), settings)
+        kwargs, model = self._respond_request(api.create, messages, tools, system, settings)
+        return self._parse_response(self._send(api.create, kwargs, api=api), model)
 
     async def arespond(
         self,
@@ -1336,7 +1353,7 @@ class AnthropicProvider(ModelProvider):
         client = self._get_async_client()
         if client is None:
             return await super().arespond(messages, tools=tools, system=system, **settings)
-        acreate = client.messages.create
+        acreate = _anthropic_messages_api(client, settings).create
         kwargs, model = self._respond_request(acreate, messages, tools, system, settings)
         try:
             message = await self._acall_remembering(acreate, kwargs)
@@ -1368,6 +1385,7 @@ class AnthropicProvider(ModelProvider):
         model = rest.pop("model", None) or self.model
         max_tokens = rest.pop("max_tokens", None)
         effort = rest.pop("effort", None)
+        betas = _beta_names(rest.pop("betas", None))
         sampling: dict[str, Any] = {
             key: rest.pop(key) for key in ("temperature", "top_p") if key in rest
         }
@@ -1388,6 +1406,15 @@ class AnthropicProvider(ModelProvider):
                 **(dict(config) if isinstance(config, Mapping) else {}),
                 "effort": effort,
             }
+        if betas and _accepts_keyword(create, "betas"):
+            kwargs["betas"] = betas
+        elif betas:
+            # A client without the beta API: the same request, flagged by header.
+            headers = rest.pop("extra_headers", None)
+            rest["extra_headers"] = {
+                **(dict(headers) if isinstance(headers, Mapping) else {}),
+                "anthropic-beta": ",".join(betas),
+            }
         _pass_through(create, rest, kwargs)
         return kwargs, model
 
@@ -1396,9 +1423,7 @@ class AnthropicProvider(ModelProvider):
         usage = getattr(message, "usage", None)
         recorded = None
         if usage is not None:
-            recorded = self._record_usage(
-                getattr(usage, "input_tokens", 0), getattr(usage, "output_tokens", 0), model=model
-            )
+            recorded = self._record_usage(*_anthropic_tokens(usage), model=model)
         blocks: list[Any] = []
         for item in getattr(message, "content", None) or ():
             payload = _block_json(item)
@@ -2605,6 +2630,10 @@ _ANTHROPIC_STOP_REASONS: dict[str, str] = {
     "model_context_window_exceeded": "context_window_exceeded",
     "refusal": "refusal",
     "stop_sequence": "stop_sequence",
+    # Server-side compaction with ``pause_after_compaction``: the turn stopped
+    # after the compaction block, and continues when the history (that block
+    # included) is sent back -- what ``pause_turn`` means.
+    "compaction": "pause_turn",
 }
 
 #: Chat Completions finish reasons, normalised. ``eos`` and ``end_turn`` are
@@ -2661,6 +2690,50 @@ def _block_json(block: Any) -> dict[str, Any]:
     if hasattr(block, "__dict__"):
         return {k: v for k, v in vars(block).items() if not k.startswith("_")}
     return {"type": getattr(block, "type", None)}
+
+
+def _anthropic_messages_api(client: Any, settings: Mapping[str, Any]) -> Any:
+    """``client.beta.messages`` when the request names betas, else ``client.messages``.
+
+    A client without the beta API (an old SDK, a stand-in) gets
+    ``client.messages``; :meth:`AnthropicProvider._respond_request` then sends
+    the betas as a header.
+    """
+    if settings.get("betas"):
+        api = getattr(getattr(client, "beta", None), "messages", None)
+        if api is not None:
+            return api
+    return client.messages
+
+
+def _beta_names(value: Any) -> list[str]:
+    """The ``betas`` setting as a list of names (a single name is accepted)."""
+    if value is None:
+        return []
+    names = [value] if isinstance(value, str) else list(value)
+    if not all(isinstance(name, str) and name for name in names):
+        raise ValueError(f"betas must be beta names (strings), not {value!r}")
+    return list(dict.fromkeys(names))
+
+
+def _anthropic_tokens(usage: Any) -> tuple[int, int]:
+    """``(input, output)`` tokens billed for one Messages API call.
+
+    The top-level counts leave out what a server-side compaction used; those
+    tokens are reported in ``usage.iterations`` as ``compaction`` entries, and
+    are billed, so they are added here.
+    """
+    input_tokens = _int(getattr(usage, "input_tokens", 0))
+    output_tokens = _int(getattr(usage, "output_tokens", 0))
+    for item in getattr(usage, "iterations", None) or ():
+        if _field(item, "type") == "compaction":
+            input_tokens += _int(_field(item, "input_tokens"))
+            output_tokens += _int(_field(item, "output_tokens"))
+    return input_tokens, output_tokens
+
+
+def _field(item: Any, key: str) -> Any:
+    return item.get(key) if isinstance(item, Mapping) else getattr(item, key, None)
 
 
 def _anthropic_messages(messages: Sequence[Message]) -> list[dict[str, Any]]:
