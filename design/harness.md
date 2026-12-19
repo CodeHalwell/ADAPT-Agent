@@ -232,7 +232,7 @@ run_tool(call):                                 # inside observer.tool_span(...)
     block -> error result carrying decision.reason (threat labels only, never the arguments)
     run the tool with its timeout; an exception -> error result from error_summary(exc)
     verdict = gate.check_tool_result(name, value)
-    block -> the result is replaced by "[withheld by ADAPT-Agent: <reason>]"
+    block -> the result is replaced by "[withheld by ADAPT-Agent: the result of '<tool>' was flagged: <threats>]"
     allow -> the result goes back to the model
 ```
 
@@ -258,9 +258,10 @@ its `refusal` field) map onto them.
 | Out of turns, tool calls or time | Finish with `stop_reason` set to `"max_turns"`, `"max_tool_calls"` or `"timeout"`, returning the last text. |
 
 **Run state for policy rules.** Tool-scoped policy rules see
-`state = {"agent_id", "turn", "messages", "tool_calls"}`, where `tool_calls` is
-the calls made so far. A rule can therefore read
-`len(state['tool_calls']) > 10` as easily as
+`state = {"agent_id", "turn", "messages", "tool_calls", "tool_call_count"}`,
+where `tool_calls` is the calls made so far. Policy conditions cannot call
+functions, so `tool_call_count` carries the count: a rule can read
+`state['tool_call_count'] > 10` as easily as
 `tool['arguments']['amount'] > 500`.
 
 **What is screened, and what isn't:**

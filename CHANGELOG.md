@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **An agent harness, `adapt_agent.harness` (experimental).** ADAPT-Agent can
+  now run the agent loop itself, so the governance gate checks the input,
+  every tool call, every approval, every tool result and the final answer at
+  fixed points that user code cannot route around. `Agent.run()` returns a
+  `RunResult` with the transcript, trajectory, token usage, cost and every gate
+  verdict. The extractors read it directly, so `evaluate_agent` and every
+  trajectory and budget metric work on a harness agent unchanged, and
+  `OptimizableAgent.from_agent` finds exactly the parameters the agent
+  declares: system prompt, model, provider settings such as `effort`, turn
+  limit, tool set, tool descriptions and few-shot examples. Its API may change
+  before it is declared stable. See `docs/harness.md` and
+  `examples/20_harness_offline.py`.
+  - `@tool` builds a tool's JSON Schema from its type hints and docstring, and
+    validates and converts the model's arguments before the gate or the tool
+    sees them.
+  - `ScriptedProvider` plays back model turns, for offline tests.
+  - Limits: `max_turns`, `max_tool_calls`, `max_seconds` and
+    `max_tool_result_chars`. A turn cut off at the token limit raises
+    `TruncatedResponseError` without running its tool calls.
+- **Tool calling on model providers.** `ModelProvider.respond()` and
+  `arespond()` take a conversation and tool specs and return a
+  `ModelResponse`, implemented for `AnthropicProvider` and `OpenAIProvider`.
+  Provider blocks the harness does not interpret, such as thinking blocks, are
+  sent back exactly as they arrived. `tunable_settings()` lists the request
+  settings an optimiser may tune for the provider's model. Other providers
+  raise `ToolCallingUnsupported`.
+- `adapt_agent.core.messages`: the provider-neutral message types these use.
+
 ## [0.8.0] - 2026-12-12
 
 **Upgrading from 0.7.0:** this release adds multi-agent workflows

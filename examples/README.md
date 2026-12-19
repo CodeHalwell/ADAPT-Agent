@@ -26,6 +26,7 @@ python examples/14_end_to_end_support_desk.py     # everything together
 | Tune a sequence, fan-out with fan-in, group chat or routed graph | [`17`](17_workflow_optimisation.py) and the [SDK checks](performance/README.md#workflow-coverage) |
 | Identify the failing component and tune it first | [`18`](18_component_optimisation.py) and the [local model experiment](live_benchmark/README.md#tune-individual-components) |
 | Test a change that needs two agents to agree | [`19`](19_joint_optimisation.py) and the [joint search guide](live_benchmark/README.md#try-two-changes-together) |
+| Build the agent on ADAPT-Agent's own loop, governed at every step (experimental) | [`20`](20_harness_offline.py) and the [harness guide](../docs/harness.md) |
 | Compare six workflows on seven SDKs with a local model | [Run the benchmark](live_benchmark/README.md) or [read the Qwen results](live_benchmark/RESULTS.md) |
 | Check whether a saved configuration improves unseen cases | [`16`](16_measure_performance.py) and the [experiment guide](performance/README.md) |
 | Do any of this from a shell, or gate CI on eval scores | [`15`](15_cli_tour.py) |
@@ -58,6 +59,7 @@ python examples/14_end_to_end_support_desk.py     # everything together
 | Exporting and reloading a tuned config | `to_config`, `load_tuned_config`, `--save-config` | 06, 13 |
 | Training from a config file | `TrainingConfig`, `adapt-agent train` | 07, `train.example.yaml` |
 | Runtime performance hints | `AgentOptimizer` | 13 |
+| An agent loop with the gate built in (experimental) | `adapt_agent.harness.Agent`, `tool`, `ScriptedProvider` | 20 |
 | Command line | `adapt-agent ...` | 15 |
 
 ## The examples
@@ -272,6 +274,17 @@ dates. Each isolated switch to ISO dates makes performance worse. The third
 trial changes both agents, validates the pair, then reloads it into a new team
 for a different year. Run `PYTHONPATH=. .venv/bin/python examples/19_joint_optimisation.py`
 from the checkout. This deterministic example makes no model calls.
+
+### `20_harness_offline.py`
+
+A support agent built on ADAPT-Agent's own harness, which runs the agent loop
+itself so the gate sits at every step. One run shows a planted note withheld
+before the model reads it, a large refund refused by the approver, a denied
+tool, and a small refund approved. The same agent is then scored with
+`EvaluationHarness` and tuned with `GridSearchOptimizer`, which finds the system
+prompt that makes it look orders up. A scripted model stands in for a real one,
+so it runs offline and prints the same thing every time. The harness is
+experimental.
 
 ## Per-framework example ladders
 
