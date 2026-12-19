@@ -6,6 +6,9 @@ One run, in order::
     gate.review_input(history + input)          blocked -> SecurityBlockedError; nothing runs
     messages = few_shot + history + [user(input)]
     each turn:
+        (Summarize policy, once the conversation is long enough: the model
+         summarises it; gate.review_input(summary); passed -> the conversation
+         becomes one user message holding the summary)
         before_model hooks                       may answer in place of the model
         response = model.respond(messages, tools, system, **settings)
         after_model hooks                        may replace the response
@@ -52,15 +55,26 @@ from typing import TYPE_CHECKING, Any
 from adapt_agent.core.governance import ALLOW, ASK, BLOCK, GovernanceGate, ToolDecision
 from adapt_agent.core.messages import (
     TRUNCATED_STOP_REASONS,
+    Block,
     Message,
     ModelResponse,
+    TextBlock,
     ToolResultBlock,
     ToolUseBlock,
 )
 from adapt_agent.exceptions import SecurityBlockedError
+from adapt_agent.harness.context import (
+    CONTINUE,
+    SUMMARY_FRAME,
+    estimate_tokens,
+    summarizer,
+    summary_request,
+    summary_text,
+)
 from adapt_agent.harness.events import (
     Event,
     RunFinished,
+    Summarized,
     TextEvent,
     TextWithheld,
     ToolFinished,
@@ -74,7 +88,7 @@ from adapt_agent.harness.hooks import (
     run_before_model,
     run_before_tool,
 )
-from adapt_agent.harness.result import GateVerdict, RunResult
+from adapt_agent.harness.result import GateVerdict, RunResult, Summary
 from adapt_agent.harness.tools import Tool, render_result
 from adapt_agent.integrations._common import _end_trace_error, error_summary, gate_view
 from adapt_agent.optimization.extractors import ToolCall, Trajectory
@@ -169,8 +183,9 @@ class _Run:
             else gate
         )
         self.run_id = uuid.uuid4().hex
-        self.tools: dict[str, Tool] = {t.name: t for t in agent.tools}
-        self.specs = tuple(t.spec() for t in agent.tools)
+        offered = agent.run_tools()
+        self.tools: dict[str, Tool] = {t.name: t for t in offered}
+        self.specs = tuple(t.spec() for t in offered)
         self.system = agent.system_text()
         self.settings = agent.request_settings()
         self.messages: list[Message] = []
@@ -185,6 +200,13 @@ class _Run:
         # them (see _state). Empty outside a group.
         self._pending: list[ToolCall] = []
         self._batch_failed = False
+        self.summarize = summarizer(agent.context)
+        self.summaries: list[Summary] = []
+        self._summary_failed = False
+        # Leading messages a summary never replaces: the agent's examples.
+        self._kept = 0
+        # The last turn's reported size (input plus output tokens).
+        self._reported = 0
 
     # -- the run ------------------------------------------------------------------
 
@@ -224,6 +246,7 @@ class _Run:
             run_id=self.run_id,
             duration_s=time.monotonic() - started,
             agent=self.agent.name,
+            summaries=list(self.summaries),
         )
 
     async def _turns(self, input_data: Any, history: Sequence[Message]) -> tuple[str, str]:
@@ -232,7 +255,9 @@ class _Run:
         await self.gate.areview_input(
             _screened_input(history, input_data), state=self._state(0, history)
         )
-        self.messages = [*([] if history else agent.example_messages()), *history, user]
+        examples = [] if history else agent.example_messages()
+        self.messages = [*examples, *history, user]
+        self._kept = len(examples)
         last_text = ""
         pauses = 0
         while True:
@@ -241,6 +266,8 @@ class _Run:
             if self._expired():
                 return last_text, "timeout"
             try:
+                if self.summarize is not None:
+                    await self._maybe_summarize()
                 response = await self._call_model()
             except _TIMEOUTS:
                 if self._expired():
@@ -249,6 +276,7 @@ class _Run:
             self.turns += 1
             if response.usage is not None:
                 self.usage = self.usage.plus(response.usage)
+                self._reported = response.usage.input_tokens + response.usage.output_tokens
             if response.model:
                 self.model = response.model
             self.messages.append(response.to_message())
@@ -284,20 +312,25 @@ class _Run:
             if limit is not None:
                 return last_text, limit
 
-    async def _call_model(self) -> ModelResponse:
+    async def _call_model(
+        self, messages: Sequence[Message] | None = None, purpose: str = "turn"
+    ) -> ModelResponse:
         remaining = self._remaining()
-        asked = self._ask_model()
+        asked = self._ask_model(messages, purpose)
         response: ModelResponse = await (
             asyncio.wait_for(asked, remaining) if remaining is not None else asked
         )
         return response
 
-    async def _ask_model(self) -> ModelResponse:
-        """One model turn, with the model hooks around it."""
-        snapshot = tuple(self.messages)
+    async def _ask_model(
+        self, messages: Sequence[Message] | None = None, purpose: str = "turn"
+    ) -> ModelResponse:
+        """One model call (the conversation, unless ``messages`` is given),
+        with the model hooks around it."""
+        snapshot = tuple(self.messages if messages is None else messages)
         response: ModelResponse | None = None
         if self.hooks:
-            request = ModelRequest(snapshot, self.specs, self.system, dict(self.settings))
+            request = ModelRequest(snapshot, self.specs, self.system, dict(self.settings), purpose)
             response = await run_before_model(self.hooks, self._ctx(), request)
         if response is None:
             kwargs: dict[str, Any] = {"tools": self.specs, "system": self.system, **self.settings}
@@ -308,6 +341,65 @@ class _Run:
         if self.hooks:
             response = await run_after_model(self.hooks, self._ctx(), response)
         return response
+
+    async def _maybe_summarize(self) -> None:
+        """Replace the conversation with a summary once it has grown past the
+        policy's size (see :class:`~adapt_agent.harness.context.Summarize`).
+
+        Only between turns, never part-way through one: the last message is
+        the user's, so every tool call so far has its result. The summary is
+        screened by the gate's input check before it is used; a failed or
+        blocked summary leaves the conversation as it was.
+        """
+        policy = self.summarize
+        if policy is None or self._summary_failed:
+            return
+        last = self.messages[-1]
+        if last.role != "user":
+            return  # a paused turn: it carries on as it is
+        size = max(self._reported, estimate_tokens(self.messages, self.system, self.specs))
+        if size < policy.trigger_tokens:
+            return
+        tail: tuple[Block, ...]
+        if last.tool_results:
+            source, tail = list(self.messages), (TextBlock(CONTINUE),)
+        else:
+            # A new user turn: summarise what came before it and keep it verbatim.
+            source, tail = self.messages[:-1], last.content
+        if not any(message.role == "assistant" for message in source[self._kept :]):
+            return  # nothing has happened yet for a summary to stand in for
+        response = await self._call_model(
+            summary_request(source, policy.instructions), purpose="summary"
+        )
+        if response.usage is not None:
+            self.usage = self.usage.plus(response.usage)
+        text = summary_text(response.text)
+        failure: str | None = None
+        if response.stop_reason in TRUNCATED_STOP_REASONS or response.stop_reason == "refusal":
+            failure = f"the summary call stopped with {response.stop_reason}"
+        elif response.tool_calls:
+            # Its text is a preamble to the calls, not a summary; the calls are not run.
+            failure = "the model called a tool instead of writing a summary"
+        elif not text:
+            failure = "the summary was empty"
+        else:
+            try:
+                await self.gate.areview_input(text)
+            except SecurityBlockedError as exc:
+                if self.agent.on_block == "raise":
+                    raise
+                failure = f"the gate blocked the summary ({', '.join(exc.threats) or 'blocked'})"
+        if failure is not None:
+            self._summary_failed = True
+            logger.warning("%s: %s; carrying on without one", self.agent.name, failure)
+            return
+        summary = Summary(self.turns, text, tuple(self.messages))
+        opening = Message("user", (TextBlock(SUMMARY_FRAME.format(summary=text)), *tail))
+        self.messages = [*self.messages[: self._kept], opening]
+        self.summaries.append(summary)
+        self._reported = 0
+        if self.emit is not None:
+            self.emit(Summarized(self.turns, summary))
 
     # -- tool calls -----------------------------------------------------------------
 

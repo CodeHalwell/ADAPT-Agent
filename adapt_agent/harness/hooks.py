@@ -89,12 +89,16 @@ class ModelRequest:
         tools: The tools offered.
         system: The system prompt.
         settings: The other request settings (``effort``, ``model``, ...).
+        purpose: ``"turn"`` for a turn of the run, or ``"summary"`` for the
+            call a :class:`~adapt_agent.harness.context.Summarize` policy
+            makes to have the conversation summarised.
     """
 
     messages: tuple[Message, ...]
     tools: tuple[ToolSpec, ...]
     system: str | None
     settings: Mapping[str, Any]
+    purpose: str = "turn"
 
 
 class Hooks:

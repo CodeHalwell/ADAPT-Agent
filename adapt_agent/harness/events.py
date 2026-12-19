@@ -26,6 +26,10 @@ refusal, or the ``[withheld by ADAPT-Agent ...]`` placeholder. A call the gate
 lets through also gets a :class:`ToolStarted` just before the tool runs.
 Concurrent calls start and finish in whatever order they run; each event
 carries its call's id.
+
+When a :class:`~adapt_agent.harness.context.Summarize` policy replaces the
+conversation with a summary, the run yields :class:`Summarized`, after the
+gate's input screen has passed the summary.
 """
 
 from __future__ import annotations
@@ -33,7 +37,7 @@ from __future__ import annotations
 import dataclasses
 
 from adapt_agent.core.messages import ToolResultBlock, ToolUseBlock
-from adapt_agent.harness.result import RunResult
+from adapt_agent.harness.result import RunResult, Summary
 
 
 @dataclasses.dataclass(frozen=True)
@@ -94,6 +98,20 @@ class ToolFinished:
 
 
 @dataclasses.dataclass(frozen=True)
+class Summarized:
+    """The conversation was replaced by a summary, which the gate passed.
+
+    Attributes:
+        turn: Model calls made before it.
+        summary: The :class:`~adapt_agent.harness.result.Summary`, with the
+            messages it replaced.
+    """
+
+    turn: int
+    summary: Summary
+
+
+@dataclasses.dataclass(frozen=True)
 class RunFinished:
     """The last event of a run.
 
@@ -106,11 +124,12 @@ class RunFinished:
 
 
 #: Anything :meth:`Agent.astream <adapt_agent.harness.Agent.astream>` yields.
-Event = TextEvent | TextWithheld | ToolStarted | ToolFinished | RunFinished
+Event = TextEvent | TextWithheld | ToolStarted | ToolFinished | Summarized | RunFinished
 
 __all__ = [
     "Event",
     "RunFinished",
+    "Summarized",
     "TextEvent",
     "TextWithheld",
     "ToolFinished",

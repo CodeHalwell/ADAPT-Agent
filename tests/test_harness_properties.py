@@ -14,7 +14,10 @@ mix of turns breaks the guarantees the loop makes:
 5. the run makes at most ``max_turns`` model calls and ``max_tool_calls`` tool
    calls, and a truncated or refused turn runs none of its tools;
 6. with user hooks in play, the gate checks the arguments a tool actually runs
-   with and screens the value the model is actually shown.
+   with and screens the value the model is actually shown;
+7. with summaries in play, the same guarantees hold across the fresh
+   conversations a summary starts, and a summariser that repeats everything it
+   is shown still never repeats a withheld result.
 
 Each call carries a unique ``n``, so the tools' own log says exactly which
 calls ran. ``read`` and ``fetch`` are parallel-safe, so the scripts mix calls
@@ -32,7 +35,8 @@ from hypothesis import strategies as st
 
 from adapt_agent.core import GovernanceGate, ToolPolicy
 from adapt_agent.core.messages import Message, ModelResponse
-from adapt_agent.harness import Agent, Hooks, ScriptedProvider, tool
+from adapt_agent.harness import Agent, Hooks, ScriptedProvider, Summarize, tool
+from adapt_agent.harness.context import SUMMARY_PROMPT
 from adapt_agent.harness.result import RUN_STOP_REASONS, RunResult
 from adapt_agent.harness.testing import call_tool, reply, tool_calls
 from adapt_agent.optimization.providers import TruncatedResponseError
@@ -143,12 +147,32 @@ def _build(script: list[Any]) -> list[ModelResponse]:
     return responses
 
 
+def _is_summary_request(request: Any) -> bool:
+    return bool(request.messages) and request.messages[-1].text.endswith(SUMMARY_PROMPT)
+
+
+def _echo_summary(request: Any) -> ModelResponse:
+    """A summariser that repeats every tool result it was shown."""
+    shown = [r.content for m in request.messages for r in m.tool_results]
+    return reply("<summary>" + " | ".join(shown or ["nothing"]) + "</summary>")
+
+
 def _run(
-    script: list[Any], max_turns: int, max_tool_calls: int | None, hooks: Any = None
+    script: list[Any],
+    max_turns: int,
+    max_tool_calls: int | None,
+    hooks: Any = None,
+    context: Any = None,
 ) -> tuple[RunResult | None, ScriptedProvider, list[ModelResponse], list[Any], LoggingGate]:
     responses = _build(script)
     queue = list(responses)
-    model = ScriptedProvider(lambda request: queue.pop(0) if queue else reply("done"))
+
+    def answer(request: Any) -> ModelResponse:
+        if _is_summary_request(request):
+            return _echo_summary(request)
+        return queue.pop(0) if queue else reply("done")
+
+    model = ScriptedProvider(answer)
     ran: list[tuple[str, int]] = []
     gate = LoggingGate()
     agent = Agent(
@@ -160,6 +184,7 @@ def _run(
         max_tool_calls=max_tool_calls,
         max_pause_turns=2,
         hooks=hooks,
+        context=context,
     )
     try:
         result: RunResult | None = agent.run("go")
@@ -217,25 +242,29 @@ def test_every_call_is_answered_once_in_one_message_in_order(
 ) -> None:
     result, model, _, _, _ = _run(script, max_turns, max_tool_calls)
     for messages in _transcripts(result, model):
-        answered: list[str] = []
-        for i, message in enumerate(messages):
-            if message.role == "assistant" and message.tool_calls:
-                ids = [c.id for c in message.tool_calls]
-                if i + 1 < len(messages):
-                    nxt = messages[i + 1]
-                    assert nxt.role == "user"
-                    assert [r.tool_use_id for r in nxt.tool_results] == ids
-                    # Results come first in the message: nothing ahead of them.
-                    assert list(nxt.content[: len(ids)]) == list(nxt.tool_results)
-                    answered.extend(ids)
-                else:
-                    # Only a request can end on unanswered calls, and never: the
-                    # model is only asked after every call is answered.
-                    raise AssertionError("a request or result ends on unanswered calls")
-            elif message.role == "assistant":
-                assert not message.tool_results
-        results = [r.tool_use_id for m in messages for r in m.tool_results]
-        assert results == answered, "a result answers no call, or twice"
+        _check_answered(messages)
+
+
+def _check_answered(messages: list[Message]) -> None:
+    answered: list[str] = []
+    for i, message in enumerate(messages):
+        if message.role == "assistant" and message.tool_calls:
+            ids = [c.id for c in message.tool_calls]
+            if i + 1 < len(messages):
+                nxt = messages[i + 1]
+                assert nxt.role == "user"
+                assert [r.tool_use_id for r in nxt.tool_results] == ids
+                # Results come first in the message: nothing ahead of them.
+                assert list(nxt.content[: len(ids)]) == list(nxt.tool_results)
+                answered.extend(ids)
+            else:
+                # Only a request can end on unanswered calls, and never: the
+                # model is only asked after every call is answered.
+                raise AssertionError("a request or result ends on unanswered calls")
+        elif message.role == "assistant":
+            assert not message.tool_results
+    results = [r.tool_use_id for m in messages for r in m.tool_results]
+    assert results == answered, "a result answers no call, or twice"
 
 
 # -- 3. withheld results never leak ----------------------------------------------------
@@ -348,3 +377,45 @@ def test_the_gate_checks_what_the_hooks_produced(
             if r.content.startswith("[withheld by ADAPT-Agent")
         ]
         assert len(withheld) == len(screened)
+
+
+# -- 7. summaries keep every guarantee --------------------------------------------------------
+
+
+@given(
+    script=_scripts,
+    max_turns=st.integers(1, 8),
+    max_tool_calls=st.none() | st.integers(1, 6),
+    trigger=st.integers(100, 300),
+)
+def test_summaries_keep_the_gates_guarantees(
+    script: list[Any], max_turns: int, max_tool_calls: int | None, trigger: int
+) -> None:
+    result, model, _, ran, gate = _run(
+        script, max_turns, max_tool_calls, context=Summarize(trigger_tokens=trigger)
+    )
+    verdicts = {n: (name, action) for name, n, action in gate.calls}
+    for name, n in ran:
+        action = verdicts[n][1]
+        assert action == "allow" or (action == "ask" and n % 2 == 0), (name, n, action)
+
+    # The summariser repeats everything it is shown, so a withheld result that
+    # reached any request would show up again in every one after it.
+    for request in model.requests:
+        assert SECRET not in json.dumps([m.to_dict() for m in request.messages])
+        _check_answered(list(request.messages))
+    turns = [r for r in model.requests if not _is_summary_request(r)]
+    assert len(turns) <= max_turns
+    for earlier, later in zip(turns, turns[1:], strict=False):
+        extends = later.messages[: len(earlier.messages)] == earlier.messages
+        fresh = later.messages[0].text.startswith("[The conversation so far was replaced")
+        assert extends or fresh, "a request neither extends the last nor starts afresh"
+    if result is not None:
+        assert SECRET not in json.dumps(result.to_record())
+        _check_answered(result.messages)
+        assert result.trajectory.steps == len(turns)
+        assert len(result.summaries) == len(model.requests) - len(turns)
+        # Every call the model made is in the record, summarised or not.
+        made = [c.id for s in result.summaries for m in s.replaced for c in m.tool_calls]
+        made += [c.id for m in result.messages for c in m.tool_calls if c.id not in made]
+        assert [c.id for c in result.trajectory.tool_calls] == made

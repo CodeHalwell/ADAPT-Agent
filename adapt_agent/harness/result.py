@@ -82,6 +82,25 @@ class GateVerdict:
         return out
 
 
+@dataclasses.dataclass(frozen=True)
+class Summary:
+    """A summary that replaced the conversation part-way through a run
+    (see :class:`~adapt_agent.harness.context.Summarize`).
+
+    Attributes:
+        turn: Model calls made before it.
+        text: The summary the model wrote.
+        replaced: The messages it replaced, oldest first.
+    """
+
+    turn: int
+    text: str
+    replaced: tuple[Message, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"turn": self.turn, "text": self.text, "replaced": messages_to_dicts(self.replaced)}
+
+
 @dataclasses.dataclass
 class RunResult:
     """The outcome of :meth:`Agent.run <adapt_agent.harness.Agent.run>`.
@@ -95,8 +114,9 @@ class RunResult:
     Attributes:
         output: The final assistant text. For a run that stopped at a limit,
             the last text the model wrote (possibly ``""``).
-        messages: The full transcript, reusable as ``history=`` for the next
-            run.
+        messages: The conversation as it stands at the end, reusable as
+            ``history=`` for the next run. After a summary it starts from the
+            summary, and the messages it replaced are in :attr:`summaries`.
         trajectory: Every tool call the model asked for, in order, with its
             result -- blocked and failed calls included, with the refusal or
             error as their result. ``steps`` is the number of model calls.
@@ -113,6 +133,9 @@ class RunResult:
         run_id: A unique id for the run (also the trace id).
         duration_s: Wall-clock seconds.
         agent: The agent's name.
+        summaries: Each summary that replaced the conversation, in order
+            (:class:`Summary`); empty unless the agent has a
+            :class:`~adapt_agent.harness.context.Summarize` policy.
     """
 
     output: str
@@ -126,6 +149,7 @@ class RunResult:
     run_id: str
     duration_s: float
     agent: str = "agent"
+    summaries: list[Summary] = dataclasses.field(default_factory=list)
 
     #: Lets ``adapt_agent.optimization.extractors`` recognise a run result
     #: without importing the harness. A plain dataclass would otherwise be read
@@ -161,7 +185,8 @@ class RunResult:
             },
             "decisions": [verdict.to_dict() for verdict in self.decisions],
             "messages": messages_to_dicts(self.messages),
+            "summaries": [summary.to_dict() for summary in self.summaries],
         }
 
 
-__all__ = ["RUN_STOP_REASONS", "GateVerdict", "RunResult"]
+__all__ = ["RUN_STOP_REASONS", "GateVerdict", "RunResult", "Summary"]

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import dataclasses
+import warnings
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -16,13 +18,16 @@ from collections.abc import (
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Literal, TypeVar
 
-from adapt_agent.core.governance import GovernanceGate, ToolDecision
+from adapt_agent.core.governance import BLOCK, GovernanceGate, ToolDecision
 from adapt_agent.core.messages import Message, ToolUseBlock, messages_from_dicts
 from adapt_agent.harness import loop
+from adapt_agent.harness.context import ContextPolicy, as_policies
+from adapt_agent.harness.context import request_settings as context_settings
 from adapt_agent.harness.events import Event
 from adapt_agent.harness.hooks import Hooks, as_hooks
 from adapt_agent.harness.result import RunResult
 from adapt_agent.harness.session import Session
+from adapt_agent.harness.skills import LOAD_SKILL, SkillSource, as_skills, skill_tool, skills_prompt
 from adapt_agent.harness.tools import Tool, as_tool
 from adapt_agent.optimization.introspection import tool_subset_candidates
 from adapt_agent.optimization.parameters import Parameter, ParameterKind
@@ -61,6 +66,10 @@ class Agent:
             functions (wrapped with :func:`~adapt_agent.harness.tools.tool`).
             The agent keeps its own copies, so tuning one agent's tool
             descriptions leaves another's alone.
+        skills: Skills the model may read (see :mod:`adapt_agent.harness.skills`):
+            :class:`~adapt_agent.skills.Skill` objects, or paths to a skill's
+            directory or a directory of skills. Their descriptions go into the
+            system prompt and the agent gets a ``load_skill`` tool.
         gate: The :class:`~adapt_agent.core.governance.GovernanceGate`. Without
             one, a gate with no controls is used: every checkpoint still runs,
             and allows everything.
@@ -75,6 +84,12 @@ class Agent:
             call. They run ahead of the gate's checks, so the gate checks what
             they produce (see :mod:`adapt_agent.harness.hooks`).
         settings: Request settings for every model call (``{"effort": "high"}``).
+        context: How long runs stay inside the context window (see
+            :mod:`adapt_agent.harness.context`): a
+            :class:`~adapt_agent.harness.context.ServerCompaction`,
+            :class:`~adapt_agent.harness.context.ClearToolResults` or
+            :class:`~adapt_agent.harness.context.Summarize` policy, or several
+            of them. None of them edits the history.
         few_shot: Example turns placed before the conversation (messages, or
             ``{"role", "content"}`` mappings), or a text block of examples
             appended to the system prompt.
@@ -106,11 +121,13 @@ class Agent:
         name: str = "agent",
         system_prompt: str = "",
         tools: Iterable[Tool | Callable[..., Any]] = (),
+        skills: Iterable[SkillSource] = (),
         gate: GovernanceGate | None = None,
         approve: bool | Approver | None = None,
         observer: Any = None,
         hooks: Hooks | Iterable[Hooks] | None = None,
         settings: Mapping[str, Any] | None = None,
+        context: ContextPolicy | Iterable[ContextPolicy] | None = None,
         few_shot: str | Iterable[Message | Mapping[str, Any]] = (),
         max_turns: int = 10,
         max_tool_calls: int | None = None,
@@ -158,11 +175,25 @@ class Agent:
         #: Every tool the agent was given; :attr:`tools` is the active subset.
         self.toolbox: dict[str, Tool] = toolbox
         self.tools: list[Tool] = list(toolbox.values())
+        skillbox = as_skills(skills)
+        if skillbox and LOAD_SKILL in toolbox:
+            raise ValueError(f"a tool is named {LOAD_SKILL!r}, the name of the skill tool")
+        #: Every skill the agent was given; :attr:`skills` is the active subset.
+        self.skillbox = skillbox
+        self.skills = list(skillbox.values())
         self.gate = gate if gate is not None else GovernanceGate(agent_id=name)
+        if skillbox:
+            _warn_if_refused(self.gate, LOAD_SKILL)
         self.approve = approve
         self.observer = observer
         self.hooks: tuple[Hooks, ...] = as_hooks(hooks)
         self.settings: dict[str, Any] = dict(settings or {})
+        #: The context policies (:mod:`adapt_agent.harness.context`).
+        self.context: tuple[ContextPolicy, ...] = as_policies(context)
+        if context_settings(self.context, provider) and "context_management" in self.settings:
+            raise ValueError(
+                "context_management is set both in settings and by a context policy; use one"
+            )
         self.few_shot: str | list[Message] = (
             few_shot if isinstance(few_shot, str) else messages_from_dicts(few_shot)
         )
@@ -176,9 +207,10 @@ class Agent:
         self.system_prompt_candidates = list(system_prompt_candidates or [])
 
     def __repr__(self) -> str:
+        skills = f", skills={[s.name for s in self.skills]!r}" if self.skills else ""
         return (
             f"Agent(name={self.name!r}, model={self.model_id!r}, "
-            f"tools={[t.name for t in self.tools]!r})"
+            f"tools={[t.name for t in self.tools]!r}{skills})"
         )
 
     # -- running ----------------------------------------------------------------
@@ -248,9 +280,17 @@ class Agent:
             return None
         return self.approve
 
+    def run_tools(self) -> list[Tool]:
+        """The tools offered in a run: :attr:`tools`, and ``load_skill`` when
+        the agent has skills."""
+        return [*self.tools, skill_tool(self.skills)] if self.skills else list(self.tools)
+
     def system_text(self) -> str | None:
-        """The system prompt sent, with a text block of examples appended."""
+        """The system prompt sent: :attr:`system_prompt`, the skills section,
+        and a text block of examples."""
         parts = [self.system_prompt] if self.system_prompt else []
+        if self.skills:
+            parts.append(skills_prompt(self.skills))
         if isinstance(self.few_shot, str) and self.few_shot.strip():
             parts.append(self.few_shot)
         return "\n\n".join(parts) or None
@@ -260,8 +300,15 @@ class Agent:
         return [] if isinstance(self.few_shot, str) else list(self.few_shot)
 
     def request_settings(self) -> dict[str, Any]:
-        """The settings sent with each call (the model id too, when tuned away)."""
+        """The settings sent with each call: :attr:`settings`, those the
+        server-side context policies add, and the model id when tuned away."""
         out = dict(self.settings)
+        server = context_settings(self.context, self.provider)
+        if server:
+            given = out.get("betas") or ()
+            betas = [given] if isinstance(given, str) else list(given)
+            out["betas"] = list(dict.fromkeys([*betas, *server["betas"]]))
+            out["context_management"] = server["context_management"]
         if self.model_id and self.model_id != self.provider.model:
             out["model"] = self.model_id
         return out
@@ -279,6 +326,9 @@ class Agent:
         * ``<name>.tools``: tool names, searched by dropping one at a time and
           never able to add a tool the agent was not given;
         * ``<name>.tool.<tool>.description`` for each tool;
+        * ``<name>.skills``: skill names, searched the same way as the tools,
+          and ``<name>.skill.<skill>.description`` for each skill, when the
+          agent has skills;
         * ``<name>.few_shot``.
 
         Changing the tools between runs is safe: each run is a fresh
@@ -331,6 +381,12 @@ class Agent:
                     ParameterKind.PROMPT,
                 )
             )
+        if self.skillbox:
+            params.append(self._skills_parameter(f"{name}.skills"))
+            for skill_name in self.skillbox:
+                params.append(
+                    self._skill_description(skill_name, f"{name}.skill.{skill_name}.description")
+                )
         params.append(_attr(self, "few_shot", f"{name}.few_shot", ParameterKind.FEW_SHOT))
         for param in params:
             param.component = name
@@ -364,9 +420,71 @@ class Agent:
             metadata={"source": "attr:tools"},
         )
 
+    def _skills_parameter(self, label: str) -> Parameter:
+        subsets = tool_subset_candidates(list(self.skillbox))
+
+        def _get() -> list[str]:
+            return [s.name for s in self.skills]
+
+        def _set(value: Any) -> None:
+            if not isinstance(value, (list, tuple)) or not all(isinstance(v, str) for v in value):
+                raise ValueError(f"{label} must be a list of skill names")
+            unknown = [v for v in value if v not in self.skillbox]
+            if unknown:
+                raise ValueError(
+                    f"{label} may only choose among the agent's own skills; unknown: {unknown!r}"
+                )
+            self.skills = [self.skillbox[v] for v in dict.fromkeys(value)]
+
+        return Parameter(
+            name=label,
+            kind=ParameterKind.SKILL,
+            value=_get(),
+            candidates=subsets or None,
+            getter=_get,
+            setter=_set,
+            metadata={"source": "attr:skills"},
+        )
+
+    def _skill_description(self, skill_name: str, label: str) -> Parameter:
+        def _get() -> str:
+            return self.skillbox[skill_name].description
+
+        def _set(value: Any) -> None:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{label} must be non-empty text")
+            changed = dataclasses.replace(self.skillbox[skill_name], description=value)
+            self.skillbox[skill_name] = changed
+            self.skills = [changed if s.name == skill_name else s for s in self.skills]
+
+        return Parameter(
+            name=label,
+            kind=ParameterKind.PROMPT,
+            value=_get(),
+            getter=_get,
+            setter=_set,
+            metadata={"source": f"skill:{skill_name}.description"},
+        )
+
 
 async def _approve_all(decision: ToolDecision, call: ToolUseBlock) -> bool:
     return True
+
+
+def _warn_if_refused(gate: Any, tool_name: str) -> None:
+    """Warn when the gate's tool policy refuses ``tool_name`` outright."""
+    policy = getattr(gate, "tool_policy", None)
+    verdict = getattr(policy, "verdict", None)
+    if not callable(verdict):
+        return
+    action, _ = verdict(tool_name)
+    if action == BLOCK:
+        warnings.warn(
+            f"the gate's tool policy refuses {tool_name!r}, so the model cannot read any "
+            f"skill; add {tool_name!r} to its allow list",
+            UserWarning,
+            stacklevel=3,
+        )
 
 
 def _provider(model: ModelProvider | str) -> ModelProvider:
