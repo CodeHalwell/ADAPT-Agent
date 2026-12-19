@@ -1,0 +1,118 @@
+"""What :meth:`Agent.astream <adapt_agent.harness.Agent.astream>` yields.
+
+A streamed run yields events as it goes and ends with :class:`RunFinished`,
+which carries the same :class:`~adapt_agent.harness.result.RunResult` that
+:meth:`~adapt_agent.harness.Agent.arun` returns::
+
+    async for event in agent.astream("Where is order 1042?"):
+        if isinstance(event, TextEvent):
+            print(event.text)
+        elif isinstance(event, ToolStarted):
+            print(f"calling {event.call.name}...")
+        elif isinstance(event, RunFinished):
+            result = event.result
+
+**Text arrives a turn at a time, and only after the gate has screened it.**
+The final answer goes through the same output screen as in ``arun`` before it
+is emitted. Text the model writes between tool calls, which an unstreamed run
+shows nobody, is screened the same way before it is emitted; if the screen
+blocks it, the run yields :class:`TextWithheld` instead and carries on (or
+raises, with ``on_block="raise"``). Nothing the gate has not passed is ever
+yielded, which is why there are no token-by-token deltas.
+
+Every tool call the model makes gets exactly one :class:`ToolFinished`,
+carrying the result the model was shown: the tool's answer, an error, a
+refusal, or the ``[withheld by ADAPT-Agent ...]`` placeholder. A call the gate
+lets through also gets a :class:`ToolStarted` just before the tool runs.
+Concurrent calls start and finish in whatever order they run; each event
+carries its call's id.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+
+from adapt_agent.core.messages import ToolResultBlock, ToolUseBlock
+from adapt_agent.harness.result import RunResult
+
+
+@dataclasses.dataclass(frozen=True)
+class TextEvent:
+    """A turn's text, emitted once the gate has screened it.
+
+    Attributes:
+        turn: The model call that wrote it, counting from 1.
+        text: The text.
+        final: ``True`` for the answer the run ends with.
+    """
+
+    turn: int
+    text: str
+    final: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class TextWithheld:
+    """A turn's text that the gate's output screen blocked; it is not shown.
+
+    Attributes:
+        turn: The model call that wrote it.
+        threats: The gate's threat labels (never the text itself).
+    """
+
+    turn: int
+    threats: tuple[str, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class ToolStarted:
+    """The gate let a call through and the tool is about to run.
+
+    Attributes:
+        turn: The model call that asked for it.
+        call: The call, with the arguments it runs with (after any
+            ``before_tool`` hooks).
+    """
+
+    turn: int
+    call: ToolUseBlock
+
+
+@dataclasses.dataclass(frozen=True)
+class ToolFinished:
+    """A call has been answered.
+
+    Attributes:
+        turn: The model call that asked for it.
+        call: The call, with the arguments it ran with.
+        result: What the model was shown.
+    """
+
+    turn: int
+    call: ToolUseBlock
+    result: ToolResultBlock
+
+
+@dataclasses.dataclass(frozen=True)
+class RunFinished:
+    """The last event of a run.
+
+    Attributes:
+        result: The run's result, as :meth:`Agent.arun
+            <adapt_agent.harness.Agent.arun>` would have returned it.
+    """
+
+    result: RunResult
+
+
+#: Anything :meth:`Agent.astream <adapt_agent.harness.Agent.astream>` yields.
+Event = TextEvent | TextWithheld | ToolStarted | ToolFinished | RunFinished
+
+__all__ = [
+    "Event",
+    "RunFinished",
+    "TextEvent",
+    "TextWithheld",
+    "ToolFinished",
+    "ToolStarted",
+]

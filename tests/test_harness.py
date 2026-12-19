@@ -741,6 +741,50 @@ def test_a_raised_block_stops_the_rest_of_a_concurrent_group() -> None:
     assert started == ["a"]
 
 
+# -- streaming: nothing is shown before the gate has passed it -----------------------------
+# The rest of streaming is in test_harness_streaming.py; these two are the
+# checks the mutation check relies on.
+
+
+class PasswordGate(GovernanceGate):
+    """Blocks any output that mentions a password."""
+
+    def scan_output(self, payload: Any) -> list[str]:
+        return ["leak"] if "password" in str(payload) else []
+
+
+async def _collect(agent: Agent, prompt: str, events: list[Any]) -> None:
+    async for event in agent.astream(prompt):
+        events.append(event)
+
+
+def test_streamed_text_between_tool_calls_is_screened_before_it_is_shown() -> None:
+    from adapt_agent.harness import TextEvent, TextWithheld
+
+    agent, _ = _agent(
+        [
+            tool_calls(("lookup_order", {"order_id": "1"}), text="the password is hunter2"),
+            reply("done"),
+        ],
+        gate=PasswordGate(),
+    )
+    events: list[Any] = []
+    asyncio.run(_collect(agent, "go", events))
+    texts = [e.text for e in events if isinstance(e, TextEvent)]
+    assert texts == ["done"]
+    assert [e.threats for e in events if isinstance(e, TextWithheld)] == [("leak",)]
+
+
+def test_a_streamed_final_answer_is_shown_only_after_the_output_screen() -> None:
+    from adapt_agent.harness import TextEvent
+
+    agent, _ = _agent([reply("the password is hunter2")], gate=PasswordGate())
+    events: list[Any] = []
+    with pytest.raises(SecurityBlockedError, match="Output blocked"):
+        asyncio.run(_collect(agent, "go", events))
+    assert not [e for e in events if isinstance(e, TextEvent)]
+
+
 # -- the loop: stop reasons and limits ---------------------------------------------------
 
 

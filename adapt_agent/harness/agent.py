@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Literal, TypeVar
 
 from adapt_agent.core.governance import GovernanceGate, ToolDecision
 from adapt_agent.core.messages import Message, ToolUseBlock, messages_from_dicts
 from adapt_agent.harness import loop
+from adapt_agent.harness.events import Event
 from adapt_agent.harness.hooks import Hooks, as_hooks
 from adapt_agent.harness.result import RunResult
 from adapt_agent.harness.tools import Tool, as_tool
@@ -203,6 +212,24 @@ class Agent:
     ) -> RunResult:
         """Async twin of :meth:`run`, using the provider's async client."""
         return await loop.run(self, input_data, messages_from_dicts(history), sync_model=False)
+
+    def astream(
+        self, input_data: Any, *, history: Iterable[Message | Mapping[str, Any]] = ()
+    ) -> AsyncIterator[Event]:
+        """Run the agent, yielding events as the run goes::
+
+            async for event in agent.astream("Where is order 1042?"):
+                ...
+
+        The events are in :mod:`adapt_agent.harness.events`. Each turn's text
+        is yielded only after the gate has screened it, every tool call gets a
+        :class:`~adapt_agent.harness.events.ToolFinished`, and the last event
+        is a :class:`~adapt_agent.harness.events.RunFinished` carrying the
+        :class:`~adapt_agent.harness.result.RunResult`. Leaving the loop early
+        cancels the run. Errors are raised from the loop, as :meth:`arun`
+        raises them.
+        """
+        return loop.stream(self, input_data, messages_from_dicts(history))
 
     # -- what the loop reads ----------------------------------------------------
 

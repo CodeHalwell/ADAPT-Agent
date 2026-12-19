@@ -33,7 +33,7 @@ import inspect
 import logging
 import time
 import uuid
-from collections.abc import Coroutine, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from typing import TYPE_CHECKING, Any
 
 from adapt_agent.core.governance import ALLOW, ASK, BLOCK, GovernanceGate, ToolDecision
@@ -45,6 +45,14 @@ from adapt_agent.core.messages import (
     ToolUseBlock,
 )
 from adapt_agent.exceptions import SecurityBlockedError
+from adapt_agent.harness.events import (
+    Event,
+    RunFinished,
+    TextEvent,
+    TextWithheld,
+    ToolFinished,
+    ToolStarted,
+)
 from adapt_agent.harness.hooks import (
     HookContext,
     ModelRequest,
@@ -91,6 +99,14 @@ class _NoSpan:
         pass
 
 
+#: Stop reasons whose final turn's text has not been emitted yet when the
+#: turns end: the run ends on that turn. Every other way of ending (a limit, a
+#: pause) returns text an earlier turn already emitted.
+_ENDS_ON_ITS_TEXT = frozenset({"end_turn", "stop_sequence", "refusal"})
+
+_DONE = object()
+
+
 async def run(
     agent: Agent,
     input_data: Any,
@@ -103,11 +119,32 @@ async def run(
     return await _Run(agent, sync_model).execute(input_data, history)
 
 
+async def stream(agent: Agent, input_data: Any, history: Sequence[Message]) -> AsyncIterator[Event]:
+    """Run ``agent`` once, yielding events as it goes (see
+    :mod:`adapt_agent.harness.events`). Leaving the loop early cancels the run."""
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    task = asyncio.ensure_future(
+        _Run(agent, sync_model=False, emit=queue.put_nowait).execute(input_data, history)
+    )
+    task.add_done_callback(lambda _: queue.put_nowait(_DONE))
+    try:
+        while (item := await queue.get()) is not _DONE:
+            yield item
+        yield RunFinished(task.result())  # raises the run's own error, if it failed
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+
 class _Run:
-    def __init__(self, agent: Agent, sync_model: bool):
+    def __init__(self, agent: Agent, sync_model: bool, emit: Callable[[Event], None] | None = None):
         self.agent = agent
         self.provider = agent.provider
         self.sync_model = sync_model
+        #: Where events go when the run is streamed; ``None`` otherwise.
+        self.emit = emit
         self.observer = agent.observer
         self.hooks = agent.hooks
         # A view relabels the verdicts with this agent's name. It is built as a
@@ -153,6 +190,9 @@ class _Run:
         try:
             output, stop = await self._turns(input_data, history)
             await self.gate.areview_output(output)
+            if self.emit is not None and output and stop in _ENDS_ON_ITS_TEXT:
+                # Only now: the final answer is emitted after the output screen.
+                self.emit(TextEvent(self.turns, output, final=True))
         except BaseException as exc:  # CancelledError derives from BaseException
             if observer is not None:
                 _end_trace_error(observer, self.run_id, exc)
@@ -219,11 +259,13 @@ class _Run:
                 return response.text, "refusal"
             if not calls:
                 if reason == "pause_turn":
+                    await self._show(response.text)
                     pauses += 1
                     if pauses > agent.max_pause_turns:
                         return last_text, "pause_turn"
                     continue  # send the history back unchanged; the model resumes
                 return response.text, "stop_sequence" if reason == "stop_sequence" else "end_turn"
+            await self._show(response.text)
             results, limit = await self._run_calls(calls)
             self.messages.append(Message("user", tuple(results)))
             if limit is not None:
@@ -359,13 +401,17 @@ class _Run:
         """``handled`` within the run's deadline; ``None`` if the deadline cut it off."""
         remaining = self._remaining()
         try:
-            return await (
+            outcome = await (
                 asyncio.wait_for(handled, remaining) if remaining is not None else handled
             )
         except _TIMEOUTS:
             if not self._expired():
                 raise
             return None
+        if self.emit is not None:
+            block, _, ran = outcome
+            self.emit(ToolFinished(self.turns, ran, block))
+        return outcome
 
     async def _handle(
         self,
@@ -408,6 +454,8 @@ class _Run:
                 return decided  # not run: unknown, invalid or refused
             call, tool, kwargs = decided
 
+            if self.emit is not None:
+                self.emit(ToolStarted(self.turns, call))
             try:
                 value = await tool.ainvoke(kwargs)
             except SecurityBlockedError:
@@ -505,7 +553,28 @@ class _Run:
     def _unrun(self, call: ToolUseBlock, why: str) -> ToolResultBlock:
         text = f"Tool call {call.name!r} was not run: {why}."
         self.calls.append(ToolCall(call.name, dict(call.arguments), text, call.id))
-        return ToolResultBlock(call.id, text, is_error=True)
+        block = ToolResultBlock(call.id, text, is_error=True)
+        if self.emit is not None:
+            self.emit(ToolFinished(self.turns, call, block))
+        return block
+
+    async def _show(self, text: str) -> None:
+        """Emit a turn's text, once the gate's output screen has passed it.
+
+        Only a streamed run shows text between tool calls, so only a streamed
+        run screens it. A blocked text is replaced by :class:`TextWithheld`
+        and the run carries on, unless ``on_block="raise"``.
+        """
+        if self.emit is None or not text:
+            return
+        try:
+            await self.gate.areview_output(text)
+        except SecurityBlockedError as exc:
+            if self.agent.on_block == "raise":
+                raise
+            self.emit(TextWithheld(self.turns, tuple(exc.threats)))
+            return
+        self.emit(TextEvent(self.turns, text))
 
     def _answer_unrun(self, calls: Sequence[ToolUseBlock], why: str) -> None:
         """Answer calls that will not run, so the transcript stays valid as history."""
@@ -578,4 +647,4 @@ def _screened_input(history: Sequence[Message], input_data: Any) -> Any:
     return [*(_plain(message) for message in history), {"role": "user", "content": input_data}]
 
 
-__all__ = ["OPERATION", "WITHHELD", "run"]
+__all__ = ["OPERATION", "WITHHELD", "run", "stream"]

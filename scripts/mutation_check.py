@@ -1784,6 +1784,27 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_HARNESS,
     ),
     Mutant(
+        "harness-stream-unscreened",
+        _HARNESS_LOOP,
+        "            await self.gate.areview_output(text)\n",
+        "            await " + _ANO_OP + "text)\n",
+        "a streamed turn's text is screened before it is shown",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-stream-final-before-screen",
+        _HARNESS_LOOP,
+        "            await self.gate.areview_output(output)\n"
+        "            if self.emit is not None and output and stop in _ENDS_ON_ITS_TEXT:\n"
+        "                # Only now: the final answer is emitted after the output screen.\n"
+        "                self.emit(TextEvent(self.turns, output, final=True))\n",
+        "            if self.emit is not None and output and stop in _ENDS_ON_ITS_TEXT:\n"
+        "                self.emit(TextEvent(self.turns, output, final=True))\n"
+        "            await self.gate.areview_output(output)\n",
+        "a streamed final answer is shown only after the output screen passes it",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
         "hook-langgraph-model-input",
         "adapt_agent/integrations/langgraph.py",
         "threats = review_history(",
