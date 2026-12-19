@@ -22,6 +22,7 @@ from adapt_agent.harness import loop
 from adapt_agent.harness.events import Event
 from adapt_agent.harness.hooks import Hooks, as_hooks
 from adapt_agent.harness.result import RunResult
+from adapt_agent.harness.session import Session
 from adapt_agent.harness.tools import Tool, as_tool
 from adapt_agent.optimization.introspection import tool_subset_candidates
 from adapt_agent.optimization.parameters import Parameter, ParameterKind
@@ -230,6 +231,11 @@ class Agent:
         raises them.
         """
         return loop.stream(self, input_data, messages_from_dicts(history))
+
+    def session(self, *, messages: Iterable[Message | Mapping[str, Any]] = ()) -> Session:
+        """A :class:`~adapt_agent.harness.session.Session`: a conversation
+        with this agent that carries on from run to run."""
+        return Session(self, messages=messages)
 
     # -- what the loop reads ----------------------------------------------------
 
