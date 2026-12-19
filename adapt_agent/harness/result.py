@@ -1,0 +1,167 @@
+"""What one harness run returns: :class:`RunResult`."""
+
+from __future__ import annotations
+
+import dataclasses
+from typing import Any, ClassVar
+
+from adapt_agent.core.governance import ToolDecision
+from adapt_agent.core.messages import Message, messages_to_dicts
+from adapt_agent.harness.tools import to_jsonable
+from adapt_agent.optimization.extractors import Trajectory
+from adapt_agent.optimization.providers import TokenUsage
+
+#: Every value :attr:`RunResult.stop_reason` can take.
+RUN_STOP_REASONS = frozenset(
+    {
+        "end_turn",
+        "stop_sequence",
+        "refusal",
+        "pause_turn",
+        "max_turns",
+        "max_tool_calls",
+        "timeout",
+    }
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class GateVerdict:
+    """One gate verdict in a run, with where it was given and what came of it.
+
+    Attributes:
+        phase: ``"call"`` (before the tool ran) or ``"result"`` (before its
+            result reached the model).
+        tool_use_id: The call it concerns.
+        decision: The gate's :class:`~adapt_agent.core.governance.ToolDecision`.
+        approved: For a call the gate said needs approval: whether it was
+            approved. ``None`` otherwise.
+    """
+
+    phase: str
+    tool_use_id: str
+    decision: ToolDecision
+    approved: bool | None = None
+
+    @property
+    def tool_name(self) -> str:
+        return self.decision.tool_name
+
+    @property
+    def action(self) -> str:
+        """The gate's own verdict: ``"allow"``, ``"block"`` or ``"ask"``."""
+        return self.decision.action
+
+    @property
+    def threats(self) -> tuple[str, ...]:
+        return self.decision.threats
+
+    @property
+    def outcome(self) -> str:
+        """What happened: ``"allow"`` or ``"block"`` (an ask resolves to one of them)."""
+        if self.decision.needs_approval:
+            return "allow" if self.approved else "block"
+        return "block" if self.decision.blocked else "allow"
+
+    @property
+    def blocked(self) -> bool:
+        return self.outcome == "block"
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "phase": self.phase,
+            "tool_use_id": self.tool_use_id,
+            "tool_name": self.tool_name,
+            "action": self.action,
+            "outcome": self.outcome,
+            "threats": list(self.threats),
+            "report_only": self.decision.report_only,
+        }
+        if self.approved is not None:
+            out["approved"] = self.approved
+        return out
+
+
+@dataclasses.dataclass
+class RunResult:
+    """The outcome of :meth:`Agent.run <adapt_agent.harness.Agent.run>`.
+
+    The existing extractors read it directly: ``extract_output_text`` takes
+    :attr:`output`, ``extract_usage`` takes :attr:`usage` priced for
+    :attr:`model`, and ``extract_trajectory`` takes :attr:`trajectory`. So a
+    harness agent can be scored by every trajectory and budget metric with no
+    adapter.
+
+    Attributes:
+        output: The final assistant text. For a run that stopped at a limit,
+            the last text the model wrote (possibly ``""``).
+        messages: The full transcript, reusable as ``history=`` for the next
+            run.
+        trajectory: Every tool call the model asked for, in order, with its
+            result -- blocked and failed calls included, with the refusal or
+            error as their result. ``steps`` is the number of model calls.
+        decisions: Every gate verdict on a tool call or result, in order
+            (:class:`GateVerdict`).
+        usage: Token usage summed over the run's model calls.
+        cost_usd: What those calls cost, or ``None`` when no price is known
+            for the model -- never ``0.0`` for an unknown cost, so it cannot
+            look free to a budget.
+        stop_reason: ``"end_turn"``, ``"stop_sequence"``, ``"refusal"``, or a
+            limit: ``"max_turns"``, ``"max_tool_calls"``, ``"timeout"`` or
+            ``"pause_turn"`` (too many paused turns).
+        model: The model that answered.
+        run_id: A unique id for the run (also the trace id).
+        duration_s: Wall-clock seconds.
+        agent: The agent's name.
+    """
+
+    output: str
+    messages: list[Message]
+    trajectory: Trajectory
+    decisions: list[GateVerdict]
+    usage: TokenUsage
+    cost_usd: float | None
+    stop_reason: str
+    model: str
+    run_id: str
+    duration_s: float
+    agent: str = "agent"
+
+    #: Lets ``adapt_agent.optimization.extractors`` recognise a run result
+    #: without importing the harness. A plain dataclass would otherwise be read
+    #: as a declared structured output and come back whole.
+    _adapt_harness_result: ClassVar[bool] = True
+
+    def __str__(self) -> str:
+        return self.output
+
+    @property
+    def blocked(self) -> list[GateVerdict]:
+        """The verdicts that refused a call or withheld a result."""
+        return [verdict for verdict in self.decisions if verdict.blocked]
+
+    def to_record(self) -> dict[str, Any]:
+        """The run as JSON-safe data, for a JSONL log."""
+        return {
+            "run_id": self.run_id,
+            "agent": self.agent,
+            "model": self.model,
+            "output": self.output,
+            "stop_reason": self.stop_reason,
+            "duration_s": round(self.duration_s, 6),
+            "usage": {
+                "input_tokens": self.usage.input_tokens,
+                "output_tokens": self.usage.output_tokens,
+                "calls": self.usage.calls,
+            },
+            "cost_usd": self.cost_usd,
+            "trajectory": {
+                "steps": self.trajectory.steps,
+                "tool_calls": [to_jsonable(call.to_dict()) for call in self.trajectory.tool_calls],
+            },
+            "decisions": [verdict.to_dict() for verdict in self.decisions],
+            "messages": messages_to_dicts(self.messages),
+        }
+
+
+__all__ = ["RUN_STOP_REASONS", "GateVerdict", "RunResult"]

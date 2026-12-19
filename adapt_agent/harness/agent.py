@@ -1,0 +1,407 @@
+"""The harness agent: configuration, declared parameters, ``run()`` / ``arun()``."""
+
+from __future__ import annotations
+
+import asyncio
+import contextvars
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Literal, TypeVar
+
+from adapt_agent.core.governance import GovernanceGate, ToolDecision
+from adapt_agent.core.messages import Message, ToolUseBlock, messages_from_dicts
+from adapt_agent.harness import loop
+from adapt_agent.harness.result import RunResult
+from adapt_agent.harness.tools import Tool, as_tool
+from adapt_agent.optimization.introspection import tool_subset_candidates
+from adapt_agent.optimization.parameters import Parameter, ParameterKind
+from adapt_agent.optimization.providers import (
+    ModelProvider,
+    ToolCallingUnsupported,
+    get_provider,
+)
+
+_T = TypeVar("_T")
+
+#: ``approver(decision, call) -> bool`` (or a coroutine function). Return
+#: ``True`` to let the call run; anything else, an exception included, refuses it.
+Approver = Callable[[ToolDecision, ToolUseBlock], bool | Awaitable[bool]]
+
+
+class Agent:
+    """A governed tool-calling agent whose loop ADAPT-Agent owns.
+
+    The gate screens the input, every tool call, every tool result, every call
+    that needs a person's approval, and the final answer, at fixed points in
+    the loop (see :mod:`adapt_agent.harness.loop`). Each run returns a
+    :class:`~adapt_agent.harness.result.RunResult` the evaluation stack reads
+    directly, and :meth:`parameters` declares exactly what an optimizer may tune.
+
+    Args:
+        model: The provider to call: a
+            :class:`~adapt_agent.optimization.providers.ModelProvider` with
+            tool calling (:attr:`~ModelProvider.supports_tools`), or a provider
+            name for :func:`~adapt_agent.optimization.providers.get_provider`,
+            optionally with a model (``"anthropic:claude-opus-5-5"``).
+        name: The agent's name: its gate and trace label, and the prefix of its
+            parameter names.
+        system_prompt: The system prompt.
+        tools: :class:`~adapt_agent.harness.tools.Tool` objects or plain
+            functions (wrapped with :func:`~adapt_agent.harness.tools.tool`).
+            The agent keeps its own copies, so tuning one agent's tool
+            descriptions leaves another's alone.
+        gate: The :class:`~adapt_agent.core.governance.GovernanceGate`. Without
+            one, a gate with no controls is used: every checkpoint still runs,
+            and allows everything.
+        approve: What happens to a call the gate says needs approval: an
+            :data:`Approver`, ``True`` to approve every such call, or ``None`` /
+            ``False`` to refuse them (the default, failing closed).
+        observer: An :class:`~adapt_agent.observability.AgentObserver`; each
+            run gets an ``invoke_agent`` trace and each tool call an
+            ``execute_tool`` span.
+        settings: Request settings for every model call (``{"effort": "high"}``).
+        few_shot: Example turns placed before the conversation (messages, or
+            ``{"role", "content"}`` mappings), or a text block of examples
+            appended to the system prompt.
+        max_turns: Most model calls in one run.
+        max_tool_calls: Most tool calls handled in one run, refused and invalid
+            ones included (``None``: no limit).
+        max_seconds: Wall-clock budget for one run (``None``: no limit).
+        max_tool_result_chars: Longest tool result the model is shown; longer
+            ones are cut, with a note saying so, before they join the history.
+        max_pause_turns: Most paused turns (``stop_reason="pause_turn"``)
+            resumed in one run.
+        on_block: ``"continue"`` (the default) tells the model a call was
+            refused or a result withheld, and lets it choose another route;
+            ``"raise"`` ends the run with
+            :class:`~adapt_agent.exceptions.SecurityBlockedError` at the first
+            block.
+        model_candidates: Model ids the optimizer may try.
+        system_prompt_candidates: System prompts the optimizer may try.
+    """
+
+    #: Marks the class for :mod:`adapt_agent.optimization.introspection.harness`,
+    #: which recognises it without importing this package.
+    _adapt_harness_agent = True
+
+    def __init__(
+        self,
+        *,
+        model: ModelProvider | str,
+        name: str = "agent",
+        system_prompt: str = "",
+        tools: Iterable[Tool | Callable[..., Any]] = (),
+        gate: GovernanceGate | None = None,
+        approve: bool | Approver | None = None,
+        observer: Any = None,
+        settings: Mapping[str, Any] | None = None,
+        few_shot: str | Iterable[Message | Mapping[str, Any]] = (),
+        max_turns: int = 10,
+        max_tool_calls: int | None = None,
+        max_seconds: float | None = None,
+        max_tool_result_chars: int | None = None,
+        max_pause_turns: int = 5,
+        on_block: Literal["continue", "raise"] = "continue",
+        model_candidates: Sequence[str] | None = None,
+        system_prompt_candidates: Sequence[str] | None = None,
+    ):
+        provider = _provider(model)
+        if not provider.supports_tools:
+            raise ToolCallingUnsupported(
+                f"{type(provider).__name__} has no tool calling (respond), so it cannot drive "
+                "an Agent; use AnthropicProvider, OpenAIProvider or an OpenAI-compatible one"
+            )
+        if not isinstance(name, str) or not name:
+            raise ValueError("name must be a non-empty string")
+        if on_block not in ("continue", "raise"):
+            raise ValueError(f"on_block must be 'continue' or 'raise', not {on_block!r}")
+        _positive_int("max_turns", max_turns)
+        _positive_int("max_pause_turns", max_pause_turns, allow_zero=True)
+        if max_tool_calls is not None:
+            _positive_int("max_tool_calls", max_tool_calls, allow_zero=True)
+        if max_tool_result_chars is not None:
+            _positive_int("max_tool_result_chars", max_tool_result_chars)
+        if max_seconds is not None and (
+            isinstance(max_seconds, bool)
+            or not isinstance(max_seconds, (int, float))
+            or not max_seconds > 0
+        ):
+            raise ValueError(f"max_seconds must be a positive number, not {max_seconds!r}")
+
+        self.provider = provider
+        self.name = name
+        #: The model id sent with each call; tunable as ``<name>.model``.
+        self.model_id: str = provider.model
+        self.system_prompt = system_prompt
+        toolbox: dict[str, Tool] = {}
+        for item in tools:
+            copied = as_tool(item).copy()
+            if copied.name in toolbox:
+                raise ValueError(f"two tools are named {copied.name!r}")
+            toolbox[copied.name] = copied
+        #: Every tool the agent was given; :attr:`tools` is the active subset.
+        self.toolbox: dict[str, Tool] = toolbox
+        self.tools: list[Tool] = list(toolbox.values())
+        self.gate = gate if gate is not None else GovernanceGate(agent_id=name)
+        self.approve = approve
+        self.observer = observer
+        self.settings: dict[str, Any] = dict(settings or {})
+        self.few_shot: str | list[Message] = (
+            few_shot if isinstance(few_shot, str) else messages_from_dicts(few_shot)
+        )
+        self.max_turns = max_turns
+        self.max_tool_calls = max_tool_calls
+        self.max_seconds = max_seconds
+        self.max_tool_result_chars = max_tool_result_chars
+        self.max_pause_turns = max_pause_turns
+        self.on_block = on_block
+        self.model_candidates = list(model_candidates or [])
+        self.system_prompt_candidates = list(system_prompt_candidates or [])
+
+    def __repr__(self) -> str:
+        return (
+            f"Agent(name={self.name!r}, model={self.model_id!r}, "
+            f"tools={[t.name for t in self.tools]!r})"
+        )
+
+    # -- running ----------------------------------------------------------------
+
+    def run(
+        self, input_data: Any, *, history: Iterable[Message | Mapping[str, Any]] = ()
+    ) -> RunResult:
+        """Run the agent on ``input_data`` and wait for the result.
+
+        Model calls use the provider's synchronous client on a worker thread,
+        so repeated ``run()`` calls never share an async client between event
+        loops. From inside a running event loop (a notebook, an async web
+        handler) the run happens on a helper thread; prefer :meth:`arun` there.
+
+        Args:
+            input_data: The user's message. Anything other than a string is
+                sent to the model as JSON (and screened as given).
+            history: Earlier messages, typically a previous
+                :attr:`RunResult.messages <adapt_agent.harness.result.RunResult.messages>`.
+
+        Raises:
+            SecurityBlockedError: The gate blocked the input or the final
+                answer, or (with ``on_block="raise"``) a tool call or result.
+            TruncatedResponseError: A model turn was cut off at the token
+                limit; its tool calls were not run.
+        """
+        previous = messages_from_dicts(history)
+        return _run_to_completion(lambda: loop.run(self, input_data, previous, sync_model=True))
+
+    async def arun(
+        self, input_data: Any, *, history: Iterable[Message | Mapping[str, Any]] = ()
+    ) -> RunResult:
+        """Async twin of :meth:`run`, using the provider's async client."""
+        return await loop.run(self, input_data, messages_from_dicts(history), sync_model=False)
+
+    # -- what the loop reads ----------------------------------------------------
+
+    @property
+    def approver(self) -> Approver | None:
+        """The approver in force, or ``None`` when asks are refused."""
+        if self.approve is True:
+            return _approve_all
+        if self.approve is None or self.approve is False:
+            return None
+        return self.approve
+
+    def system_text(self) -> str | None:
+        """The system prompt sent, with a text block of examples appended."""
+        parts = [self.system_prompt] if self.system_prompt else []
+        if isinstance(self.few_shot, str) and self.few_shot.strip():
+            parts.append(self.few_shot)
+        return "\n\n".join(parts) or None
+
+    def example_messages(self) -> list[Message]:
+        """Example turns placed before a fresh conversation."""
+        return [] if isinstance(self.few_shot, str) else list(self.few_shot)
+
+    def request_settings(self) -> dict[str, Any]:
+        """The settings sent with each call (the model id too, when tuned away)."""
+        out = dict(self.settings)
+        if self.model_id and self.model_id != self.provider.model:
+            out["model"] = self.model_id
+        return out
+
+    # -- optimisation -------------------------------------------------------------
+
+    def parameters(self) -> list[Parameter]:
+        """The knobs an optimizer may turn, bound to this agent's own fields.
+
+        * ``<name>.system_prompt`` (prompt);
+        * ``<name>.model`` (model id);
+        * ``<name>.<setting>`` for each of the provider's
+          :meth:`~adapt_agent.optimization.providers.ModelProvider.tunable_settings`;
+        * ``<name>.max_turns``;
+        * ``<name>.tools``: tool names, searched by dropping one at a time and
+          never able to add a tool the agent was not given;
+        * ``<name>.tool.<tool>.description`` for each tool;
+        * ``<name>.few_shot``.
+
+        Changing the tools between runs is safe: each run is a fresh
+        conversation, and the tool set never changes within one.
+        """
+        name = self.name
+        params: list[Parameter] = [
+            _attr(
+                self,
+                "system_prompt",
+                f"{name}.system_prompt",
+                ParameterKind.PROMPT,
+                candidates=(
+                    _unique([self.system_prompt, *self.system_prompt_candidates])
+                    if self.system_prompt_candidates
+                    else None
+                ),
+            ),
+            _attr(
+                self,
+                "model_id",
+                f"{name}.model",
+                ParameterKind.MODEL,
+                candidates=(
+                    _unique([self.model_id, *self.model_candidates])
+                    if self.model_candidates
+                    else None
+                ),
+            ),
+        ]
+        for spec in self.provider.tunable_settings():
+            params.append(_setting(self, spec.name, f"{name}.{spec.name}", spec))
+        params.append(
+            _attr(
+                self,
+                "max_turns",
+                f"{name}.max_turns",
+                ParameterKind.HYPERPARAM,
+                bounds=(1, max(2 * self.max_turns, 2)),
+                step=1,
+            )
+        )
+        params.append(self._tools_parameter(f"{name}.tools"))
+        for tool_name, item in self.toolbox.items():
+            params.append(
+                _attr(
+                    item,
+                    "description",
+                    f"{name}.tool.{tool_name}.description",
+                    ParameterKind.PROMPT,
+                )
+            )
+        params.append(_attr(self, "few_shot", f"{name}.few_shot", ParameterKind.FEW_SHOT))
+        for param in params:
+            param.component = name
+            param.metadata.setdefault("framework", "adapt_harness")
+        return params
+
+    def _tools_parameter(self, label: str) -> Parameter:
+        names = list(self.toolbox)
+        subsets = tool_subset_candidates(names)
+
+        def _get() -> list[str]:
+            return [t.name for t in self.tools]
+
+        def _set(value: Any) -> None:
+            if not isinstance(value, (list, tuple)) or not all(isinstance(v, str) for v in value):
+                raise ValueError(f"{label} must be a list of tool names")
+            unknown = [v for v in value if v not in self.toolbox]
+            if unknown:
+                raise ValueError(
+                    f"{label} may only choose among the agent's own tools; unknown: {unknown!r}"
+                )
+            self.tools = [self.toolbox[v] for v in dict.fromkeys(value)]
+
+        return Parameter(
+            name=label,
+            kind=ParameterKind.TOOL,
+            value=_get(),
+            candidates=subsets or None,
+            getter=_get,
+            setter=_set,
+            metadata={"source": "attr:tools"},
+        )
+
+
+async def _approve_all(decision: ToolDecision, call: ToolUseBlock) -> bool:
+    return True
+
+
+def _provider(model: ModelProvider | str) -> ModelProvider:
+    if isinstance(model, ModelProvider):
+        return model
+    if isinstance(model, str) and model:
+        provider_name, _, model_id = model.partition(":")
+        kwargs = {"model": model_id} if model_id else {}
+        return get_provider(provider_name, **kwargs)
+    raise TypeError(f"model must be a ModelProvider or a provider name, not {type(model).__name__}")
+
+
+def _positive_int(label: str, value: Any, *, allow_zero: bool = False) -> None:
+    low = 0 if allow_zero else 1
+    if isinstance(value, bool) or not isinstance(value, int) or value < low:
+        raise ValueError(f"{label} must be an integer >= {low}, not {value!r}")
+
+
+def _unique(values: Iterable[Any]) -> list[Any]:
+    out: list[Any] = []
+    for value in values:
+        if value not in out:
+            out.append(value)
+    return out
+
+
+def _attr(obj: Any, attr: str, label: str, kind: ParameterKind, **kw: Any) -> Parameter:
+    return Parameter(
+        name=label,
+        kind=kind,
+        value=getattr(obj, attr),
+        getter=lambda: getattr(obj, attr),
+        setter=lambda value: setattr(obj, attr, value),
+        metadata={"source": f"attr:{attr}"},
+        **kw,
+    )
+
+
+def _setting(agent: Agent, key: str, label: str, spec: Any) -> Parameter:
+    def _get() -> Any:
+        return agent.settings.get(key)
+
+    def _set(value: Any) -> None:
+        if value is None:
+            agent.settings.pop(key, None)
+        else:
+            agent.settings[key] = value
+
+    return Parameter(
+        name=label,
+        kind=ParameterKind.HYPERPARAM,
+        value=_get(),
+        candidates=list(spec.candidates) if spec.candidates else None,
+        bounds=spec.bounds,
+        step=spec.step,
+        getter=_get,
+        setter=_set,
+        metadata={"source": f"settings[{key}]"},
+    )
+
+
+def _run_to_completion(make: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
+    """Run the coroutine ``make()`` returns, even from inside a running event loop.
+
+    Outside a loop it gets a fresh one. Inside one (where ``asyncio.run`` is
+    refused) it runs on a helper thread with its own loop, carrying the
+    caller's context variables across.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(make())
+    context = contextvars.copy_context()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(context.run, lambda: asyncio.run(make())).result()
+
+
+__all__ = ["Agent", "Approver"]
