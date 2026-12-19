@@ -1656,8 +1656,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-input-review",
         _HARNESS_LOOP,
-        "await self.gate.areview_input(",
-        "await " + _ANO_OP,
+        "await self.gate.areview_input(\n            _screened_input(",
+        "await " + _ANO_OP + "\n            _screened_input(",
         "the harness screens the input before the first model call",
         tests=_TESTS_HARNESS,
     ),
@@ -1802,6 +1802,22 @@ MUTANTS: tuple[Mutant, ...] = (
         "                self.emit(TextEvent(self.turns, output, final=True))\n"
         "            await self.gate.areview_output(output)\n",
         "a streamed final answer is shown only after the output screen passes it",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-summary-unscreened",
+        _HARNESS_LOOP,
+        "await self.gate.areview_input(text)",
+        "await " + _ANO_OP + "text)",
+        "a summary is screened by the input check before it replaces the conversation",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-skill-file-escapes",
+        "adapt_agent/skills/__init__.py",
+        "            if not target.is_file() or not target.is_relative_to(directory):",
+        "            if not target.is_file():",
+        "a skill hands over only files inside its own directory, not a link out of it",
         tests=_TESTS_HARNESS,
     ),
     Mutant(

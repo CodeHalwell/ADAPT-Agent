@@ -44,13 +44,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Sessions** (`Agent.session()`, `Session`): a conversation carried on
     from run to run, which moves on only when a run succeeds, refuses
     overlapping runs, and saves to and loads from JSON.
+  - **Context management** (`context=`). `Summarize` has the model summarise
+    the conversation once it passes a size, then carries on in a fresh
+    conversation that starts from the summary; the gate's input screen checks
+    the summary first, and `RunResult.summaries` keeps what each one replaced.
+    `ServerCompaction` and `ClearToolResults` turn on Anthropic's compaction
+    and context editing. None of them edits the history the harness sends.
+  - **Skills** (`skills=`). Skill directories in the `SKILL.md` format: their
+    names and descriptions go into the system prompt, and a `load_skill` tool,
+    checked and screened by the gate like any tool, reads a skill's
+    instructions and files. Which skills the agent has, and their
+    descriptions, are tunable parameters.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider` and `OpenAIProvider`.
   Provider blocks the harness does not interpret, such as thinking blocks, are
   sent back exactly as they arrived. `tunable_settings()` lists the request
   settings an optimiser may tune for the provider's model. Other providers
-  raise `ToolCallingUnsupported`.
+  raise `ToolCallingUnsupported`. `AnthropicProvider` sends a request with
+  `betas` through the SDK's beta Messages API, counts the tokens a server-side
+  compaction used, and treats a compaction pause as a paused turn.
+- `Skill.from_path()` and `find_skills()` load skills from any directory, such
+  as `.claude/skills`, listing only the skill's own files.
 - `adapt_agent.core.messages`: the provider-neutral message types these use.
 
 ### Changed

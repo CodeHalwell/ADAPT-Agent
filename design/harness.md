@@ -434,8 +434,8 @@ print(target.describe())        # exactly the declared parameters
 
 ### M2: longer runs
 
-*Status: hooks, concurrent execution, streaming and sessions are built
-(`docs/harness.md` describes them). Context management, skills and the extra
+*Status: hooks, concurrent execution, streaming, sessions, context
+management and skills are built (`docs/harness.md` describes them). The extra
 providers and tracing are next.*
 
 - **Streaming,** as an async iterator of events, with each turn's text screened

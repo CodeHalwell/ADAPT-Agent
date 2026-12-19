@@ -296,6 +296,7 @@ incomplete.
 | `messages` | The whole transcript. Pass it as `history=` to continue the conversation, or use a [session](#sessions). |
 | `trajectory` | Every tool call the model asked for, in order, refused and failed ones included, with what the model was told. `steps` is the number of model calls. |
 | `decisions` | Every gate verdict on a call or a result (`GateVerdict`: `phase`, `tool_name`, `action`, `outcome`, `threats`, `approved`). |
+| `summaries` | Each summary that replaced the conversation (see [context management](#context-management)). |
 | `usage`, `cost_usd` | Tokens summed over the run, and their cost. `cost_usd` is `None` when no price is known for the model, never `0.0`. |
 | `model`, `run_id`, `duration_s`, `agent` | As named. `run_id` is also the trace id. |
 
@@ -398,6 +399,7 @@ asyncio.run(main())
 | `TextWithheld(turn, threats)` | A turn's text that the output screen blocked. It is not shown. |
 | `ToolStarted(turn, call)` | The gate let a call through and the tool is about to run, with these arguments. |
 | `ToolFinished(turn, call, result)` | A call has been answered; `result` is what the model was shown. |
+| `Summarized(turn, summary)` | A summary has replaced the conversation (see [context management](#summarize)). |
 | `RunFinished(result)` | The run is over. |
 
 **Nothing the gate has not passed is ever yielded.** The final answer goes
@@ -450,6 +452,171 @@ session files where only your application can write them.
 
 ---
 
+## Context management
+
+A long run eventually outgrows the model's context window. Pass a policy as
+`context=`, or a list of them (one of each kind at most):
+
+| Policy | What happens | Providers |
+|---|---|---|
+| `Summarize(trigger_tokens)` | Once the conversation passes the size, the model writes a summary and the run carries on in a fresh conversation that starts from it. | Any |
+| `ServerCompaction(trigger_tokens=None, instructions=None)` | The provider summarises earlier turns itself, inside the request (Anthropic's compaction). | Anthropic |
+| `ClearToolResults(trigger_tokens=None, keep=None, clear_at_least=None, exclude_tools=(), clear_inputs=False)` | The provider drops old tool results itself, inside the request (Anthropic's context editing). | Anthropic |
+
+**None of them edits the history.** The harness never trims or rewrites the
+messages it has sent, which is what models with preserved thinking require:
+a thinking block is only valid while everything before it is unchanged.
+
+```python
+from adapt_agent.harness import Agent, ScriptedProvider, Summarize, tool
+from adapt_agent.harness.testing import reply, tool_calls
+
+
+@tool
+def read_log(day: str) -> str:
+    """The support log for a day."""
+    return f"{day}: " + "routine entry. " * 200
+
+
+model = ScriptedProvider(
+    [
+        tool_calls(("read_log", {"day": "Monday"})),
+        reply("<summary>The user asked about this week's logs. Monday's is routine.</summary>"),
+        reply("Monday's log is routine."),
+    ]
+)
+agent = Agent(model=model, tools=[read_log], context=Summarize(trigger_tokens=500))
+result = agent.run("Anything odd in the logs this week?")
+
+print(result.summaries[0].text)  # The user asked about this week's logs. ...
+print(len(model.requests[2].messages))  # 1: the run carried on from the summary
+```
+
+### Summarize
+
+Before each model call, and never part-way through a round of tool calls,
+the harness compares the conversation's size with `trigger_tokens`. The size
+is the larger of the last call's reported tokens and an estimate of one token
+per four characters, so prompt caching cannot hide a long conversation. Leave
+headroom below the model's window.
+
+Past the size, the model is sent the conversation once more with
+`instructions` added (`SUMMARY_PROMPT` by default), and the text inside its
+`<summary>` tags is used. The conversation is then replaced by one user
+message holding the summary, followed by the new user message verbatim if the
+run had just started (in a [session](#sessions), say) or by a note to carry
+on if it was mid-task. Few-shot examples stay ahead of it, and nothing older
+is replayed.
+
+- **The gate screens the summary** with its input check before it is used:
+  it is new text entering the model's context, and it may repeat what a tool
+  returned. A blocked summary is dropped and the run carries on with the
+  conversation it had (with `on_block="raise"`, it raises).
+- A summary that fails (empty, cut off, refused, answered with a tool call or
+  blocked) is not used, a warning is logged, and no further summary is tried
+  in that run.
+- Policy rules keep counting every tool call in the run: a summary replaces
+  the conversation, not the run's record.
+- The summary call is not a turn, but its tokens are in `result.usage`. Hooks
+  see it with `request.purpose == "summary"`, and a streamed run yields
+  `Summarized(turn, summary)` when it is used.
+
+`result.summaries` holds each `Summary(turn, text, replaced)`, where
+`replaced` is the conversation it stood in for, so nothing is lost from the
+record. `result.messages` is the conversation as it ended, starting from the
+last summary, which is what a session carries on from.
+
+### Server-side policies
+
+`ServerCompaction` and `ClearToolResults` only add request settings (a beta
+and a `context_management` edit); the provider changes its own copy of the
+conversation. What it returns, such as a `compaction` block, is kept verbatim
+and sent back with the history, as the API requires, and the compaction's own
+tokens are counted in the run's usage.
+
+```python
+from adapt_agent.harness import Agent, ClearToolResults, ServerCompaction
+from adapt_agent.optimization.providers import AnthropicProvider
+
+agent = Agent(
+    model=AnthropicProvider(),
+    context=[
+        ClearToolResults(trigger_tokens=100_000, keep=5),
+        ServerCompaction(trigger_tokens=150_000),
+    ],
+)
+print(agent.request_settings()["betas"])  # ['compact-2026-01-12', 'context-management-2025-06-27']
+```
+
+They need a provider whose API has them, and an agent built with one on any
+other provider raises `ValueError`. Clearing rewrites the cached conversation
+each time it runs, so keep its trigger high and clear in large batches
+(`clear_at_least`).
+
+---
+
+## Skills
+
+A skill is a directory holding a `SKILL.md` (YAML frontmatter with a `name`
+and a `description`, then the instructions) and any files the instructions
+refer to: the format Claude Code and other agents read.
+
+```text
+skills/
+  refunds/
+    SKILL.md
+    policy.md
+```
+
+```markdown
+---
+name: refunds
+description: Use when a customer asks for a refund.
+---
+
+Refund in full within 30 days of delivery; after that, offer store credit.
+The wording to use is in policy.md.
+```
+
+Give an agent skills with `skills=`: paths to a skill's directory or to a
+directory of skills (such as `.claude/skills`), or `Skill` objects
+(`Skill.from_path`, `find_skills`, or a bundled one from `get_skill`).
+
+```python
+from adapt_agent.harness import Agent, ScriptedProvider
+from adapt_agent.harness.testing import reply, tool_calls
+
+model = ScriptedProvider(
+    [
+        tool_calls(("load_skill", {"name": "refunds"})),
+        reply("You can have a full refund: it arrived 12 days ago."),
+    ]
+)
+agent = Agent(model=model, skills=["skills"])
+agent.run("My kettle arrived 12 days ago and leaks. Can I have my money back?")
+
+print(model.requests[0].system)  # ends "- refunds: Use when a customer asks for a refund."
+print(model.requests[1].messages[-1].tool_results[0].content)  # the instructions
+```
+
+Each skill's name and description go into the system prompt, after your own
+prompt, and the agent gets a `load_skill` tool. The model calls it with a
+skill's name to read the instructions, which end with a list of the skill's
+other files, and with `path=` to read one of those files.
+
+- **`load_skill` is a tool like any other.** The gate checks each call and
+  screens what it returns. A tool policy with an allow list must list
+  `load_skill`; the agent warns when it does not.
+- A skill hands over only its own files. They are listed once, when the agent
+  is built; hidden files, and links that lead outside the skill's directory,
+  are left out, and `path=` must name one of the listed files.
+- The model is asked to follow a skill's instructions, so **load skills only
+  from directories you control**, as you would a saved session.
+- Two skills with one name, a skill with no description, or a tool of your
+  own called `load_skill` raise `ValueError` when the agent is built.
+
+---
+
 ## Evaluation and optimisation
 
 A harness agent is evaluated like any other agent. The extractors read a
@@ -491,6 +658,8 @@ The agent declares its own tunable parameters, bound to its own fields, so
 | `<name>.max_turns` | hyperparameter | 1 to twice the current value. |
 | `<name>.tools` | tool | The tool set with one tool dropped at a time. An optimiser can only choose among the tools the agent was given, never add one. |
 | `<name>.tool.<tool>.description` | prompt | Proposed by the optimiser. |
+| `<name>.skills` | skill | The skill set with one skill dropped at a time. As with tools, an optimiser can only choose among the skills the agent was given. |
+| `<name>.skill.<skill>.description` | prompt | Proposed by the optimiser. |
 | `<name>.few_shot` | few-shot | Example turns, or a block of text appended to the system prompt. |
 
 Any optimiser works on it. Example 20 tunes the system prompt with
@@ -510,7 +679,7 @@ unchanged.
 
 ## Not yet available
 
-Planned, and listed in the design: context management that keeps the history
-append-only, skills, more providers (Gemini, the OpenAI Responses API) with a
-`chat` span for each model call, run logs that can be harvested into golden
-datasets, sub-agents, MCP tools and taint tracking of untrusted results.
+Planned, and listed in the design: more providers (Gemini, the OpenAI
+Responses API) with a `chat` span for each model call, run logs that can be
+harvested into golden datasets, sub-agents, MCP tools and taint tracking of
+untrusted results.
