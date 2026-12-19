@@ -28,6 +28,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Limits: `max_turns`, `max_tool_calls`, `max_seconds` and
     `max_tool_result_chars`. A turn cut off at the token limit raises
     `TruncatedResponseError` without running its tool calls.
+  - **Hooks** (`Hooks`): `before_model`, `after_model`, `before_tool` and
+    `after_tool`, sync or async, each able to replace what it is given. They
+    run before the gate's checks, so the gate checks the arguments a hook
+    returned and screens the value a hook returned: a hook can change what
+    happens but cannot get anything past the gate.
+  - **Concurrent tool calls.** Calls to `parallel_safe` tools that come one
+    after another in a turn run at the same time. Their checks still run in
+    call order, so a policy rule counting calls counts every one, and results
+    and verdicts come back in call order.
+  - **Streaming** (`Agent.astream()`): an async iterator of `TextEvent`,
+    `TextWithheld`, `ToolStarted`, `ToolFinished` and a final `RunFinished`.
+    Nothing is yielded before the gate has passed it: each turn's text, and
+    the final answer, go through the output screen first.
+  - **Sessions** (`Agent.session()`, `Session`): a conversation carried on
+    from run to run, which moves on only when a run succeeds, refuses
+    overlapping runs, and saves to and loads from JSON.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider` and `OpenAIProvider`.

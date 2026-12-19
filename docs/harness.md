@@ -117,6 +117,7 @@ Options:
 | `name=`, `description=` | Override the function name and docstring. Names are 1–64 letters, digits, `_` or `-`. |
 | `strict=True` | Sends a strict schema (every property required, optional ones nullable) for providers with strict decoding. Arguments are still validated leniently, so a model that leaves out an optional argument is not refused. |
 | `timeout=` | Seconds the call may take. A tool that runs over is reported to the model as timed out. |
+| `parallel_safe=True` | The tool only reads, so calls to it that come one after another in a turn may run at the same time (see [Running tools concurrently](#running-tools-concurrently)). |
 
 **Arguments are validated before anything else.** The model's arguments are
 checked against the schema, then converted to the annotated types (a dict
@@ -190,6 +191,80 @@ policy rule with `action="ask"`) goes to `approve`:
 Only a returned `True` approves. Anything else, including an approver that
 raises, refuses the call. An ask with no approver is refused.
 
+### Hooks
+
+Hooks put your own code at four points in the loop. Subclass `Hooks` and
+override what you need, or pass functions to `Hooks(...)`. Each method may be
+plain or `async`, and returns `None` to leave things as they are, or a
+replacement.
+
+| Hook | Runs | A replacement is |
+|---|---|---|
+| `before_model(ctx, request)` | before each model call | a `ModelResponse` used instead of calling the model |
+| `after_model(ctx, response)` | when each response arrives, before it is appended | a `ModelResponse` |
+| `before_tool(ctx, call)` | before the call is validated and checked | the arguments to run with |
+| `after_tool(ctx, call, value)` | when the tool returns, before its result is checked | the value the model is shown |
+
+```python
+from adapt_agent.harness import Agent, Hooks, ScriptedProvider, tool
+from adapt_agent.harness.testing import reply, tool_calls
+
+
+@tool
+def lookup_customer(customer_id: str) -> dict:
+    """A customer's record."""
+    return {"id": customer_id, "plan": "pro", "email": "someone@example.com"}
+
+
+class Redact(Hooks):
+    def after_tool(self, ctx, call, value):
+        if call.name == "lookup_customer":
+            return {**value, "email": "[redacted]"}
+        return None
+
+
+model = ScriptedProvider([tool_calls(("lookup_customer", {"customer_id": "c1"})), reply("Pro.")])
+agent = Agent(model=model, tools=[lookup_customer], hooks=[Redact()])
+agent.run("Which plan is c1 on?")
+assert "[redacted]" in model.requests[1].messages[-1].tool_results[0].content
+```
+
+**Hooks run before the gate's checks, never instead of them.** The gate checks
+the arguments `before_tool` returned, because those are what will run (and an
+approver is asked about them), and it screens the value `after_tool` returned,
+because that is what the model will see. A response from `after_model` is what
+gets appended, and its tool calls and final text go through the gate like any
+other. So a hook can change what happens, but it cannot get anything past the
+gate.
+
+The transcript keeps the call the model actually made even when `before_tool`
+changed its arguments, so the history stays append-only; the trajectory
+records the arguments that ran. Several hooks run in the order given, each
+seeing the one before's result, and the first `before_model` to return a
+response wins. A hook that raises ends the run, so a bug in one shows up
+rather than reaching the model as a tool error. `ctx` carries the agent's
+name, the run id, the turn and the conversation so far, read-only.
+
+### Running tools concurrently
+
+When the model calls `parallel_safe` tools one after another in a turn, those
+calls run at the same time. Any other call runs on its own, in order, so a
+tool that writes never overlaps another.
+
+Only the tools overlap; the checks do not. Each call's hooks, validation, gate
+check and approval wait for the call before it, so decisions are made in call
+order and a policy rule counting calls (`state['tool_call_count']`) counts
+every one. Results and verdicts come back in call order, exactly as if the
+calls had run one after another. If one call raises (a block with
+`on_block="raise"`, or a hook's own error), no later call in the group starts
+and the ones still running are cancelled. `max_tool_calls` and `max_seconds`
+cut a group short as they would any other calls.
+
+Mark a tool `parallel_safe` only if it has no side effects that another call
+in the same turn could depend on. A plain (non-`async`) tool runs on a worker
+thread, and a thread cannot be stopped, so a cancelled one runs to the end in
+the background.
+
 ---
 
 ## Stop reasons and limits
@@ -218,7 +293,7 @@ incomplete.
 | Field | Contents |
 |---|---|
 | `output` | The final text. |
-| `messages` | The whole transcript. Pass it as `history=` to continue the conversation. |
+| `messages` | The whole transcript. Pass it as `history=` to continue the conversation, or use a [session](#sessions). |
 | `trajectory` | Every tool call the model asked for, in order, refused and failed ones included, with what the model was told. `steps` is the number of model calls. |
 | `decisions` | Every gate verdict on a call or a result (`GateVerdict`: `phase`, `tool_name`, `action`, `outcome`, `threats`, `approved`). |
 | `usage`, `cost_usd` | Tokens summed over the run, and their cost. `cost_usd` is `None` when no price is known for the model, never `0.0`. |
@@ -264,6 +339,114 @@ assert model.requests[1].messages[-1].tool_results[0].content == "5"
 ```
 
 When the script runs out, `ScriptExhausted` is raised.
+
+---
+
+## Streaming
+
+`agent.astream(...)` runs the agent and yields events as the run goes. The
+last event is `RunFinished`, carrying the same `RunResult` that `arun` returns.
+
+```python
+import asyncio
+
+from adapt_agent.harness import (
+    Agent,
+    RunFinished,
+    ScriptedProvider,
+    TextEvent,
+    ToolFinished,
+    ToolStarted,
+    tool,
+)
+from adapt_agent.harness.testing import reply, tool_calls
+
+
+@tool
+def lookup_order(order_id: str) -> dict:
+    """The status of an order."""
+    return {"order_id": order_id, "status": "shipped"}
+
+
+model = ScriptedProvider(
+    [
+        tool_calls(("lookup_order", {"order_id": "1042"}), text="Let me check."),
+        reply("It has shipped."),
+    ]
+)
+agent = Agent(model=model, tools=[lookup_order])
+
+
+async def main() -> None:
+    async for event in agent.astream("Where is order 1042?"):
+        if isinstance(event, TextEvent):
+            print(event.text)
+        elif isinstance(event, ToolStarted):
+            print(f"  calling {event.call.name}")
+        elif isinstance(event, ToolFinished):
+            print(f"  {event.call.name} answered")
+        elif isinstance(event, RunFinished):
+            print(event.result.stop_reason)
+
+
+asyncio.run(main())
+```
+
+| Event | When |
+|---|---|
+| `TextEvent(turn, text, final)` | A turn's text, once the gate has screened it. `final` marks the answer the run ends with. |
+| `TextWithheld(turn, threats)` | A turn's text that the output screen blocked. It is not shown. |
+| `ToolStarted(turn, call)` | The gate let a call through and the tool is about to run, with these arguments. |
+| `ToolFinished(turn, call, result)` | A call has been answered; `result` is what the model was shown. |
+| `RunFinished(result)` | The run is over. |
+
+**Nothing the gate has not passed is ever yielded.** The final answer goes
+through the output screen before it is emitted, and so does the text the model
+writes between tool calls, which an unstreamed run shows nobody. That is why
+text arrives a turn at a time rather than token by token. Text the screen
+blocks becomes `TextWithheld` and the run carries on (with
+`on_block="raise"`, it raises).
+
+Every tool call gets exactly one `ToolFinished`: refused, failed and withheld
+ones included, and calls a limit or a refusal stopped from running. Errors are
+raised from the `async for`, as `arun` raises them. Leaving the loop early
+cancels the run; use `contextlib.aclosing` (or call `aclose()`) so that
+happens straight away.
+
+---
+
+## Sessions
+
+A `Session` is one conversation, carried on from run to run.
+
+```python
+from adapt_agent.harness import Agent, ScriptedProvider, Session
+from adapt_agent.harness.testing import reply
+
+agent = Agent(model=ScriptedProvider([reply("It has shipped."), reply("On Tuesday.")]))
+session = agent.session()
+session.run("Where is order 1042?")
+session.run("When will it arrive?")  # sees the first exchange
+session.save("support-1042.json")
+
+resumed = Session.load("support-1042.json", agent)
+print(len(resumed.messages))
+```
+
+`session.run`, `arun` and `astream` each pass the conversation so far as
+`history`, so everything that holds for a run holds here: the gate screens the
+whole history and the new message on the way in, and the history only grows.
+
+A session moves on only when a run succeeds. If the gate blocks the input or
+the answer, a turn is cut off, or a streamed run is left early, the
+conversation stays as it was. Starting a second run while one is going raises
+`SessionBusyError`.
+
+`save()` writes JSON. `load()` needs the agent to carry on with, since its
+tools are code; it may use a different model, and blocks from another
+provider are dropped when the history is sent. **A saved session is trusted
+input**: its messages go back to the model, provider blocks included, so keep
+session files where only your application can write them.
 
 ---
 
@@ -325,10 +508,9 @@ unchanged.
 
 ---
 
-## Not in 0.9.0
+## Not yet available
 
-Planned for later releases, and listed in the design: streaming, running
-`parallel_safe` tools concurrently, context management that keeps the history
-append-only, user hooks, skills, more providers (Gemini, the OpenAI Responses
-API), run logs that can be harvested into golden datasets, sub-agents, MCP
-tools and taint tracking of untrusted results.
+Planned, and listed in the design: context management that keeps the history
+append-only, skills, more providers (Gemini, the OpenAI Responses API) with a
+`chat` span for each model call, run logs that can be harvested into golden
+datasets, sub-agents, MCP tools and taint tracking of untrusted results.

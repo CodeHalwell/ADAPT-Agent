@@ -6,23 +6,36 @@ One run, in order::
     gate.review_input(history + input)          blocked -> SecurityBlockedError; nothing runs
     messages = few_shot + history + [user(input)]
     each turn:
+        before_model hooks                       may answer in place of the model
         response = model.respond(messages, tools, system, **settings)
+        after_model hooks                        may replace the response
         append the response verbatim
         act on its stop reason
+        (streamed: screen the turn's text with gate.review_output, then emit it)
         run each tool call (below); append one user message holding every result, in order
     gate.review_output(final text)               blocked -> SecurityBlockedError
+    (streamed: emit the final text only now)
 
 and for each tool call, inside an ``execute_tool`` span::
 
-    unknown tool, or arguments that fail the schema -> error result; not run
+    unknown tool                                    -> error result; not run
+    before_tool hooks                               may replace the arguments
+    arguments that fail the schema                  -> error result; not run
     gate.check_tool_call                            ask -> the approver, or block
     blocked                                         -> error result carrying decision.reason
     run the tool with its timeout                   exception -> error result
+    after_tool hooks                                may replace the value
     gate.check_tool_result                          blocked -> "[withheld by ADAPT-Agent: ...]"
 
+Calls to ``parallel_safe`` tools that come one after another run as a group:
+their tools overlap, but everything up to and including the approval still
+runs one call at a time, in call order.
+
 The order is fixed. The gate is not a hook: user code cannot reorder or skip
-it. A :class:`~adapt_agent.exceptions.SecurityBlockedError` raised inside a
-tool is never turned into a tool result; it ends the run.
+it, and every hook runs before the check it sits beside, so the gate always
+sees what will run and what the model will see. A
+:class:`~adapt_agent.exceptions.SecurityBlockedError` raised inside a tool is
+never turned into a tool result; it ends the run.
 """
 
 from __future__ import annotations
