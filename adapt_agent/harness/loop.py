@@ -33,7 +33,7 @@ import inspect
 import logging
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Coroutine, Sequence
 from typing import TYPE_CHECKING, Any
 
 from adapt_agent.core.governance import ALLOW, ASK, BLOCK, GovernanceGate, ToolDecision
@@ -73,6 +73,15 @@ WITHHELD = "[withheld by ADAPT-Agent: the result of {tool!r} was flagged: {threa
 OPERATION = "harness.run"
 
 _TIMEOUTS = (asyncio.TimeoutError, TimeoutError)
+
+_LIMIT_REASONS = {
+    "max_tool_calls": "the run's tool-call limit was reached",
+    "timeout": "the run's time limit was reached",
+}
+
+#: A handled call: the result block, the value for the trajectory, and the
+#: call as it ran.
+_Outcome = tuple[ToolResultBlock, Any, ToolUseBlock]
 
 
 class _NoSpan:
@@ -122,6 +131,10 @@ class _Run:
         self.processed = 0
         self.model = agent.model_id or self.provider.model
         self.deadline: float | None = None
+        # Calls in the running group whose checks are done; policy rules count
+        # them (see _state). Empty outside a group.
+        self._pending: list[ToolCall] = []
+        self._batch_failed = False
 
     # -- the run ------------------------------------------------------------------
 
@@ -246,49 +259,127 @@ class _Run:
     async def _run_calls(
         self, calls: Sequence[ToolUseBlock]
     ) -> tuple[list[ToolResultBlock], str | None]:
-        """Answer every call, in order. Returns the results and the limit hit, if any."""
-        agent = self.agent
+        """Answer every call, in order. Returns the results and the limit hit, if any.
+
+        Consecutive calls to ``parallel_safe`` tools run together (see
+        :meth:`_run_group`); every other call runs on its own, in order.
+        """
         results: list[ToolResultBlock] = []
         limit: str | None = None
-        for call in calls:
-            if (
-                limit is None
-                and agent.max_tool_calls is not None
-                and (self.processed >= agent.max_tool_calls)
-            ):
-                limit = "max_tool_calls"
-            if limit is None and self._expired():
-                limit = "timeout"
+        index = 0
+        while index < len(calls):
+            if limit is None:
+                limit = self._limit_reached()
             if limit is not None:
-                why = (
-                    "the run's tool-call limit was reached"
-                    if limit == "max_tool_calls"
-                    else "the run's time limit was reached"
-                )
-                results.append(self._unrun(call, why))
+                results.append(self._unrun(calls[index], _LIMIT_REASONS[limit]))
+                index += 1
                 continue
-            self.processed += 1
-            remaining = self._remaining()
-            try:
-                handled = self._handle(call)
-                block, value, ran = await (
-                    asyncio.wait_for(handled, remaining) if remaining is not None else handled
-                )
-            except _TIMEOUTS:
-                if not self._expired():
-                    raise
-                limit = "timeout"
-                results.append(self._unrun(call, "it did not finish within the run's time limit"))
-                continue
-            self.calls.append(ToolCall(ran.name, dict(ran.arguments), value, ran.id))
-            results.append(block)
+            group = self._group(calls, index)
+            index += len(group)
+            self.processed += len(group)
+            for call, outcome in zip(group, await self._run_group(group), strict=True):
+                if outcome is None:
+                    limit = "timeout"
+                    results.append(
+                        self._unrun(call, "it did not finish within the run's time limit")
+                    )
+                    continue
+                block, value, ran = outcome
+                self.calls.append(ToolCall(ran.name, dict(ran.arguments), value, ran.id))
+                results.append(block)
         return results, limit
 
-    async def _handle(self, call: ToolUseBlock) -> tuple[ToolResultBlock, Any, ToolUseBlock]:
+    def _limit_reached(self) -> str | None:
+        limit = self.agent.max_tool_calls
+        if limit is not None and self.processed >= limit:
+            return "max_tool_calls"
+        return "timeout" if self._expired() else None
+
+    def _group(self, calls: Sequence[ToolUseBlock], start: int) -> list[ToolUseBlock]:
+        """The calls from ``start`` that run together: a run of ``parallel_safe``
+        calls (as many as the tool-call limit leaves room for), or one call."""
+        group = [calls[start]]
+        if not self._parallel_safe(calls[start]):
+            return group
+        limit = self.agent.max_tool_calls
+        room = limit - self.processed if limit is not None else len(calls)
+        for call in calls[start + 1 :]:
+            if len(group) >= room or not self._parallel_safe(call):
+                break
+            group.append(call)
+        return group
+
+    def _parallel_safe(self, call: ToolUseBlock) -> bool:
+        tool = self.tools.get(call.name)
+        return tool is not None and tool.parallel_safe
+
+    async def _run_group(self, group: Sequence[ToolUseBlock]) -> list[_Outcome | None]:
+        """Run the calls; ``None`` for one the run's deadline cut off.
+
+        Several calls run concurrently, but their checks do not: each call's
+        ``before_tool`` hooks, validation, gate check and approval wait for the
+        call before it, so decisions are made in call order and a policy rule
+        counting calls counts every one. Only the tools themselves overlap.
+        The verdicts are then put back in call order, so the record reads as
+        if the calls had run one after another.
+
+        If one call raises (a :class:`SecurityBlockedError` under
+        ``on_block="raise"``, a hook's own error), no later call in the group
+        starts, those still running are cancelled, and the error is raised.
+        """
+        if len(group) == 1:
+            return [await self._bounded(self._handle(group[0]))]
+        first_verdict = len(self.decisions)
+        self._batch_failed = False
+        turns = [asyncio.Event() for _ in group]
+        tasks = [
+            asyncio.ensure_future(
+                self._bounded(self._handle(call, order=(turns[k - 1] if k else None, turns[k])))
+            )
+            for k, call in enumerate(group)
+        ]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._pending.clear()
+        for task in tasks:
+            if not task.cancelled() and task.exception() is not None:
+                raise task.exception()  # type: ignore[misc]
+        position = {call.id: k for k, call in enumerate(group)}
+        self.decisions[first_verdict:] = sorted(
+            self.decisions[first_verdict:], key=lambda v: position.get(v.tool_use_id, 0)
+        )
+        return [task.result() for task in tasks]
+
+    async def _bounded(self, handled: Coroutine[Any, Any, _Outcome]) -> _Outcome | None:
+        """``handled`` within the run's deadline; ``None`` if the deadline cut it off."""
+        remaining = self._remaining()
+        try:
+            return await (
+                asyncio.wait_for(handled, remaining) if remaining is not None else handled
+            )
+        except _TIMEOUTS:
+            if not self._expired():
+                raise
+            return None
+
+    async def _handle(
+        self,
+        call: ToolUseBlock,
+        order: tuple[asyncio.Event | None, asyncio.Event] | None = None,
+    ) -> _Outcome:
         """One tool call through every check. Returns the result block, the
         value recorded in the trajectory (the tool's return value after the
         ``after_tool`` hooks, or the error the model was shown) and the call as
-        it ran (with the arguments the ``before_tool`` hooks settled on)."""
+        it ran (with the arguments the ``before_tool`` hooks settled on).
+
+        ``order`` is ``(previous, mine)`` when the call runs alongside others:
+        its checks wait for ``previous`` and set ``mine`` when done.
+        """
         if self.observer is not None:
             spans: Any = self.observer.tool_span(
                 self.agent.name, call.name, parent_id=self.run_id, tool_call_id=call.id
@@ -296,39 +387,26 @@ class _Run:
         else:
             spans = contextlib.nullcontext(_NoSpan())
         with spans as span:
-            tool = self.tools.get(call.name)
-            if tool is None:
-                known = ", ".join(sorted(self.tools)) or "none"
-                return self._error(call, f"Unknown tool {call.name!r}. Available tools: {known}.")
-            if self.hooks:
-                # Before validation and the gate, so both see what will run.
-                call = await run_before_tool(self.hooks, self._ctx(), call)
-            kwargs, problems = tool.prepare(call.arguments)
-            if kwargs is None:
-                return self._error(
-                    call,
-                    f"Invalid arguments for {call.name!r}; the call was not run. "
-                    + "; ".join(problems),
-                )
-
-            decision = await self.gate.acheck_tool_call(
-                call.name, dict(call.arguments), state=self._state(self.turns, self.messages)
-            )
-            span.record(decision, "call")
-            action = decision.resolve(approvals_supported=self.agent.approver is not None)
-            refusal = decision.reason
-            approved: bool | None = None
-            if decision.needs_approval:
-                approved = action == ASK and await self._approved(decision, call)
-                action = ALLOW if approved else BLOCK
-                if not approved:
-                    found = ", ".join(decision.threats) or "approval required"
-                    refusal = f"Tool call {call.name!r} was not approved: {found}."
-            self.decisions.append(GateVerdict("call", call.id, decision, approved))
-            if action == BLOCK:
-                if self.agent.on_block == "raise":
-                    raise SecurityBlockedError(refusal, list(decision.threats))
-                return self._error(call, refusal)
+            if order is None:
+                decided = await self._decide(call, span)
+            else:
+                previous, mine = order
+                try:
+                    if previous is not None:
+                        await previous.wait()
+                    if self._batch_failed:
+                        raise asyncio.CancelledError
+                    decided = await self._decide(call, span)
+                except Exception:
+                    self._batch_failed = True
+                    raise
+                finally:
+                    mine.set()
+                ran = decided[2] if isinstance(decided[0], ToolResultBlock) else decided[0]
+                self._pending.append(ToolCall(ran.name, dict(ran.arguments), None, ran.id))
+            if isinstance(decided[0], ToolResultBlock):
+                return decided  # not run: unknown, invalid or refused
+            call, tool, kwargs = decided
 
             try:
                 value = await tool.ainvoke(kwargs)
@@ -346,7 +424,7 @@ class _Run:
                 value = await run_after_tool(self.hooks, self._ctx(), call, value)
             text, screened = render_result(value)
             verdict = await self.gate.acheck_tool_result(
-                call.name, screened, state=self._state(self.turns, self.messages)
+                call.name, screened, state=self._state(self.turns, self.messages, call.id)
             )
             self.decisions.append(GateVerdict("result", call.id, verdict))
             span.record(verdict, "result")
@@ -358,6 +436,47 @@ class _Run:
                 )
                 return ToolResultBlock(call.id, withheld, is_error=True), withheld, call
             return ToolResultBlock(call.id, self._capped(text)), value, call
+
+    async def _decide(
+        self, call: ToolUseBlock, span: Any
+    ) -> _Outcome | tuple[ToolUseBlock, Tool, dict[str, Any]]:
+        """Everything before a tool runs: the hooks, validation, the gate and
+        approval. Returns ``(call, tool, kwargs)`` to run, or the outcome of a
+        call that will not run."""
+        tool = self.tools.get(call.name)
+        if tool is None:
+            known = ", ".join(sorted(self.tools)) or "none"
+            return self._error(call, f"Unknown tool {call.name!r}. Available tools: {known}.")
+        if self.hooks:
+            # Before validation and the gate, so both see what will run.
+            call = await run_before_tool(self.hooks, self._ctx(), call)
+        kwargs, problems = tool.prepare(call.arguments)
+        if kwargs is None:
+            return self._error(
+                call,
+                f"Invalid arguments for {call.name!r}; the call was not run. "
+                + "; ".join(problems),
+            )
+
+        decision = await self.gate.acheck_tool_call(
+            call.name, dict(call.arguments), state=self._state(self.turns, self.messages, call.id)
+        )
+        span.record(decision, "call")
+        action = decision.resolve(approvals_supported=self.agent.approver is not None)
+        refusal = decision.reason
+        approved: bool | None = None
+        if decision.needs_approval:
+            approved = action == ASK and await self._approved(decision, call)
+            action = ALLOW if approved else BLOCK
+            if not approved:
+                found = ", ".join(decision.threats) or "approval required"
+                refusal = f"Tool call {call.name!r} was not approved: {found}."
+        self.decisions.append(GateVerdict("call", call.id, decision, approved))
+        if action == BLOCK:
+            if self.agent.on_block == "raise":
+                raise SecurityBlockedError(refusal, list(decision.threats))
+            return self._error(call, refusal)
+        return call, tool, kwargs
 
     async def _approved(self, decision: ToolDecision, call: ToolUseBlock) -> bool:
         """Ask the approver. Anything but ``True`` -- an exception included -- is a no."""
@@ -380,7 +499,7 @@ class _Run:
             return False
         return answer is True
 
-    def _error(self, call: ToolUseBlock, text: str) -> tuple[ToolResultBlock, Any, ToolUseBlock]:
+    def _error(self, call: ToolUseBlock, text: str) -> _Outcome:
         return ToolResultBlock(call.id, text, is_error=True), text, call
 
     def _unrun(self, call: ToolUseBlock, why: str) -> ToolResultBlock:
@@ -405,20 +524,25 @@ class _Run:
     def _ctx(self) -> HookContext:
         return HookContext(self.agent.name, self.run_id, self.turns, tuple(self.messages))
 
-    def _state(self, turn: int, messages: Sequence[Message]) -> dict[str, Any]:
+    def _state(
+        self, turn: int, messages: Sequence[Message], current: str | None = None
+    ) -> dict[str, Any]:
         """What policy rules see as ``state``.
 
-        ``tool_calls`` are the calls handled so far in this run, and
-        ``tool_call_count`` their number (policy conditions cannot call
-        ``len()``), so a rule can read ``state['tool_call_count'] > 10`` as
-        easily as ``tool['arguments']['amount'] > 500``.
+        ``tool_calls`` are the calls handled so far in this run, other than
+        ``current`` (the one being checked), and ``tool_call_count`` their
+        number (policy conditions cannot call ``len()``), so a rule can read
+        ``state['tool_call_count'] > 10`` as easily as
+        ``tool['arguments']['amount'] > 500``. Calls running alongside each
+        other count as soon as their own checks are done.
         """
+        handled = [*self.calls, *(c for c in self._pending if c.id != current)]
         return {
             "agent_id": self.agent.name,
             "turn": turn,
             "messages": [_plain(message) for message in messages],
-            "tool_calls": [{"name": c.name, "arguments": c.arguments} for c in self.calls],
-            "tool_call_count": len(self.calls),
+            "tool_calls": [{"name": c.name, "arguments": c.arguments} for c in handled],
+            "tool_call_count": len(handled),
         }
 
     def _remaining(self) -> float | None:

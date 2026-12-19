@@ -17,7 +17,8 @@ mix of turns breaks the guarantees the loop makes:
    with and screens the value the model is actually shown.
 
 Each call carries a unique ``n``, so the tools' own log says exactly which
-calls ran.
+calls ran. ``read`` and ``fetch`` are parallel-safe, so the scripts mix calls
+that run one at a time with groups that run concurrently.
 """
 
 from __future__ import annotations
@@ -68,13 +69,15 @@ def _tools(ran: list[tuple[str, int]]) -> list[Any]:
         with lock:
             ran.append((name, n))
 
-    @tool
+    # ``read`` and ``fetch`` are parallel-safe, so a turn calling them back to
+    # back runs them as a concurrent group: every invariant holds there too.
+    @tool(parallel_safe=True)
     def read(n: int) -> str:
         """Read."""
         log("read", n)
         return f"read {n}"
 
-    @tool
+    @tool(parallel_safe=True)
     def fetch(n: int) -> str:
         """Fetch."""
         log("fetch", n)

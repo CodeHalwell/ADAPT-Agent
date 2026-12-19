@@ -666,6 +666,81 @@ def test_policy_rules_see_the_run_state() -> None:
     assert "policy:one_lookup_only" in model.requests[1].messages[-1].tool_results[1].content
 
 
+# -- the loop: concurrent groups of parallel-safe calls ------------------------------------
+# The mechanics are in test_harness_parallel.py; these two are the safety
+# checks the mutation check relies on.
+
+
+def test_a_rule_counting_calls_counts_every_call_in_a_concurrent_group() -> None:
+    enforcer = PolicyEnforcer()
+    enforcer.add_rule(
+        "two_reads",
+        "At most two reads",
+        "tool['name'] == 'read' and state['tool_call_count'] >= 2",
+        action="block",
+    )
+    ran: list[str] = []
+
+    @tool(parallel_safe=True)
+    async def read(key: str) -> str:
+        """Read a key."""
+        await asyncio.sleep(0.01)
+        ran.append(key)
+        return key
+
+    agent, model = _agent(
+        [tool_calls(*(("read", {"key": k}) for k in "abcd")), reply("done")],
+        tools=[read],
+        gate=GovernanceGate(policy_enforcer=enforcer),
+    )
+    result = agent.run("go")
+    assert [v.outcome for v in result.decisions if v.phase == "call"] == [
+        "allow",
+        "allow",
+        "block",
+        "block",
+    ]
+    assert sorted(ran) == ["a", "b"]
+    answers = model.requests[1].messages[-1].tool_results
+    assert [a.is_error for a in answers] == [False, False, True, True]
+
+
+def test_a_raised_block_stops_the_rest_of_a_concurrent_group() -> None:
+    started: list[str] = []
+    enforcer = PolicyEnforcer()
+    enforcer.add_rule("no_b", "No key b", "tool['arguments']['key'] == 'b'", action="block")
+
+    class InstantGate(GovernanceGate):
+        """Decides without leaving the event loop.
+
+        The default gate checks on a worker thread, which happens to give the
+        group time to cancel the next call before it reaches its tool; a gate
+        like this one does not, so only the group's own stop protects it.
+        """
+
+        async def acheck_tool_call(
+            self, tool_name: str, arguments: Any = None, *, state: Any = None
+        ) -> Any:
+            return self.check_tool_call(tool_name, arguments, state=state)
+
+    @tool(parallel_safe=True)
+    async def read(key: str) -> str:
+        """Read a key."""
+        started.append(key)
+        await asyncio.sleep(0.05)
+        return key
+
+    agent, _ = _agent(
+        [tool_calls(*(("read", {"key": k}) for k in "abc")), reply("never")],
+        tools=[read],
+        gate=InstantGate(policy_enforcer=enforcer),
+        on_block="raise",
+    )
+    with pytest.raises(SecurityBlockedError):
+        agent.run("go")
+    assert started == ["a"]
+
+
 # -- the loop: stop reasons and limits ---------------------------------------------------
 
 
