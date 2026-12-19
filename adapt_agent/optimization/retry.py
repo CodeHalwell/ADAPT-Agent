@@ -330,9 +330,9 @@ def _parse_retry_after(value: Any, *, milliseconds: bool = False) -> float | Non
         if when is None:
             return None
         if when.tzinfo is None:
-            when = when.replace(tzinfo=datetime.timezone.utc)
+            when = when.replace(tzinfo=datetime.UTC)
         # A date already past means "now", not "never".
-        seconds = max(0.0, (when - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
+        seconds = max(0.0, (when - datetime.datetime.now(datetime.UTC)).total_seconds())
     else:
         if milliseconds:
             seconds /= 1000.0

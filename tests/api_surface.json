@@ -148,6 +148,15 @@
           "config_file"
         ]
       },
+      "tui": {
+        "flags": [
+          "--checkpoint",
+          "--plain"
+        ],
+        "positionals": [
+          "result"
+        ]
+      },
       "validate": {
         "flags": [
           "--json"

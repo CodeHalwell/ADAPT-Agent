@@ -18,7 +18,7 @@ import time
 import unicodedata
 from collections import deque
 from collections.abc import Callable, Iterator
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, NamedTuple
 from urllib.parse import unquote
 
@@ -4069,7 +4069,7 @@ class AdversarialDefense:
             "threats_detected": [threat],
             "advisories": [],
             "is_safe": False,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
             "details": [
                 {
                     "threat": threat,
@@ -4291,7 +4291,7 @@ class AdversarialDefense:
             "threats_detected": threats,
             "advisories": advisories,
             "is_safe": len(threats) == 0,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
             "details": [
                 {
                     "threat": f.threat,
@@ -4366,7 +4366,7 @@ class AdversarialDefense:
             "type": attack_type,
             "content": escape_for_log(content, _SNIPPET_LENGTH),  # Truncated and sanitized.
             "indicator": escape_for_log(indicator, _SNIPPET_LENGTH),  # Truncated and sanitized.
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
         }
         with self._lock:
             self._detected_attacks.append(attack)

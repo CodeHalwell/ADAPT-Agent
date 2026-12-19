@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections import OrderedDict, deque
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
 
@@ -44,7 +44,7 @@ class TaintSource:
         self.source_type = source_type
         self.level = level
         self.metadata = metadata or {}
-        self.timestamp = datetime.now(timezone.utc).isoformat()
+        self.timestamp = datetime.now(UTC).isoformat()
 
 
 class TaintTracker:
@@ -404,7 +404,7 @@ class TaintTracker:
                 "from": from_data_id,
                 "to": to_data_id,
                 "operation": operation,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "timestamp": datetime.now(UTC).isoformat(),
                 "sources": source_ids,
             }
         )

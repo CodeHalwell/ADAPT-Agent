@@ -142,7 +142,7 @@ jobs:
           esac
 
   # 2. Gate the release on exactly the checks that guard main (lint, the
-  #    3.10-3.14 test matrix, and a build smoke test) by reusing ci.yml.
+  #    3.11-3.14 test matrix, and a build smoke test) by reusing ci.yml.
   ci:
     name: CI
     needs: version
