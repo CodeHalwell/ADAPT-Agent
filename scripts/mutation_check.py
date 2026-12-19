@@ -78,6 +78,7 @@ _CLASSIFIER = "adapt_agent/adversarial/classifier.py"
 _OBSERVER = "adapt_agent/observability/__init__.py"
 _OTEL = "adapt_agent/observability/otel.py"
 _PATCHES = "adapt_agent/patches/__init__.py"
+_HARNESS_LOOP = "adapt_agent/harness/loop.py"
 _OPTIMIZERS = "adapt_agent/optimization/optimizers.py"
 _GOVERNED = "adapt_agent/adapters/_governed.py"
 
@@ -91,6 +92,17 @@ _NO_OP = "(lambda *a, **k: [])("
 _ALLOW_TOOL = (
     "(lambda name, *a, **k: __import__('adapt_agent.core.governance', fromlist=['_'])"
     ".ToolDecision('allow', name))("
+)
+
+
+#: The awaited twins of :data:`_NO_OP` and :data:`_ALLOW_TOOL`, for code that
+#: awaits the gate (``areview_input``, ``acheck_tool_call``, ...). The sync
+#: stand-ins would make the ``await`` itself fail, a crash any test notices,
+#: not the silent skip the mutant is meant to model.
+_ANO_OP = "(lambda *a, **k: __import__('asyncio').sleep(0))("
+_AALLOW_TOOL = (
+    "(lambda name, *a, **k: __import__('asyncio').sleep(0, "
+    "__import__('adapt_agent.core.governance', fromlist=['_']).ToolDecision('allow', name)))("
 )
 
 
@@ -200,6 +212,7 @@ def _binding_tests(framework: str, *extra: str) -> tuple[str, ...]:
 
 
 _TESTS_CLAUDE = _binding_tests("claude_agent", "claude_hooks_stubbed")
+_TESTS_HARNESS = _tests("harness", "harness_properties")
 _TESTS_LANGGRAPH = _binding_tests("langgraph")
 _TESTS_CREWAI = _binding_tests("crewai")
 _TESTS_OPENAI = _binding_tests("openai_agents", "openai_hooks_stubbed")
@@ -1639,6 +1652,79 @@ MUTANTS: tuple[Mutant, ...] = (
         "            decision = " + _ALLOW_TOOL + "tool_name, input_data, state=policy)",
         "can_use_tool screens the call before asking the approver",
         tests=_TESTS_CLAUDE,
+    ),
+    Mutant(
+        "harness-input-review",
+        _HARNESS_LOOP,
+        "await self.gate.areview_input(",
+        "await " + _ANO_OP,
+        "the harness screens the input before the first model call",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-tool-call",
+        _HARNESS_LOOP,
+        "decision = await self.gate.acheck_tool_call(",
+        "decision = await " + _AALLOW_TOOL,
+        "the harness screens every tool call before running it",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-approver-ignored",
+        _HARNESS_LOOP,
+        "approved = action == ASK and await self._approved(decision, call)",
+        "approved = action == ASK",
+        "a call that needs approval runs only when the approver says yes",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-ask-without-approver",
+        _HARNESS_LOOP,
+        "approvals_supported=self.agent.approver is not None",
+        "approvals_supported=True",
+        "an ask with nobody to approve it fails closed",
+        # Two guards fail closed on their own -- ``resolve`` turns the ask into
+        # a block, and ``_approved`` refuses without an approver -- so either
+        # alone is an equivalent mutant. The bug is losing both.
+        extra=(
+            (
+                "        if approver is None:\n            return False",
+                "        if approver is None:\n            return True",
+            ),
+        ),
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-approver-truthy",
+        _HARNESS_LOOP,
+        "return answer is True",
+        "return bool(answer)",
+        "only an approver's literal True approves",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-tool-result",
+        _HARNESS_LOOP,
+        "verdict = await self.gate.acheck_tool_result(",
+        "verdict = await " + _AALLOW_TOOL,
+        "the harness screens every tool result before the model sees it",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-withheld-leak",
+        _HARNESS_LOOP,
+        "return ToolResultBlock(call.id, withheld, is_error=True), withheld",
+        "return ToolResultBlock(call.id, text, is_error=True), withheld",
+        "a withheld result is replaced before it joins the history",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-output-review",
+        _HARNESS_LOOP,
+        "await self.gate.areview_output(output)",
+        "await " + _ANO_OP + "output)",
+        "the harness screens the final answer",
+        tests=_TESTS_HARNESS,
     ),
     Mutant(
         "hook-langgraph-model-input",
