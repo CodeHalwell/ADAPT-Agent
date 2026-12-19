@@ -17,6 +17,7 @@ No network is used: the transport answers in-process. Each SDK is
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import inspect
 import json
@@ -24,6 +25,7 @@ from typing import Any
 
 import pytest
 
+from adapt_agent.core.messages import Message, ToolResultBlock, ToolSpec
 from adapt_agent.optimization.providers import (
     ANTHROPIC_DEFAULT_MODEL,
     GEMINI_DEFAULT_MODEL,
@@ -32,6 +34,7 @@ from adapt_agent.optimization.providers import (
     GeminiProvider,
     GroqProvider,
     OpenAIProvider,
+    ProviderResponseError,
     RefusedResponseError,
     TruncatedResponseError,
     _model_rejects_sampling,
@@ -736,8 +739,6 @@ def test_gemini_finish_reason_allow_list_against_the_real_enum() -> None:
     pytest.importorskip("google.genai")
     from google.genai import types
 
-    from adapt_agent.optimization.providers import ProviderResponseError
-
     for reason in types.FinishReason:
         response = types.GenerateContentResponse(
             candidates=[
@@ -780,3 +781,322 @@ def test_gateway_provider_does_not_hand_the_openai_key_to_the_real_sdk(
     client = GroqProvider("some-model")._get_client()
     assert client.api_key == "gsk-groq"
     assert str(client.base_url).startswith("https://api.groq.com/")
+
+
+# -- tool calling: respond() / arespond() ---------------------------------------------
+#
+# The harness drives these. Two turns each: the model asks for a tool, then
+# answers once it has the result. The second request is the one that matters:
+# it must carry the first turn back exactly as the SDK expects it.
+
+_LOOKUP = ToolSpec(
+    "lookup",
+    "Look up an order.",
+    {
+        "type": "object",
+        "properties": {"order_id": {"type": "string"}},
+        "required": ["order_id"],
+        "additionalProperties": False,
+    },
+    strict=True,
+)
+
+
+def _turns(
+    sdk: Any, replies: list[dict[str, Any]], seen: list[dict[str, Any]], *, async_: bool
+) -> Any:
+    """A mock transport answering each request with the next reply."""
+    http = _http_module(sdk)
+    queue = list(replies)
+
+    def handler(request: Any) -> Any:
+        sent = json.loads(request.content)
+        seen.append(sent)
+        return http.Response(200, json={"model": sent["model"], **queue.pop(0)})
+
+    client = http.AsyncClient if async_ else http.Client
+    return client(transport=http.MockTransport(handler))
+
+
+def _anthropic_reply(content: list[dict[str, Any]], stop: str | None) -> dict[str, Any]:
+    return {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 11, "output_tokens": 7},
+        "content": content,
+        "stop_reason": stop,
+    }
+
+
+_ANTHROPIC_TOOL_TURN = [
+    {"type": "thinking", "thinking": "", "signature": "c2ln"},
+    {"type": "text", "text": "Let me look.", "citations": None},
+    {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"order_id": "1042"}},
+]
+
+
+def _anthropic_round_trip(provider: Any, respond: Any) -> tuple[Any, Any]:
+    messages = [Message.user("where is 1042?")]
+    first = respond(messages, tools=[_LOOKUP], system="be brief")
+    messages += [first.to_message(), Message("user", (ToolResultBlock("toolu_1", "shipped"),))]
+    second = respond(messages, tools=[_LOOKUP])
+    return first, second
+
+
+def _check_anthropic(first: Any, second: Any, seen: list[dict[str, Any]], model: str) -> None:
+    assert first.stop_reason == "tool_use" and first.provider == "anthropic"
+    (call,) = first.tool_calls
+    assert (call.id, call.name, call.arguments) == ("toolu_1", "lookup", {"order_id": "1042"})
+    assert first.usage is not None and first.usage.input_tokens == 11
+    assert (second.stop_reason, second.text) == ("end_turn", "Shipped.")
+
+    request = seen[0]
+    assert request["system"] == "be brief"
+    assert request["tools"] == [
+        {
+            "name": "lookup",
+            "description": "Look up an order.",
+            "input_schema": _LOOKUP.input_schema,
+            "strict": True,
+        }
+    ]
+    assert "tool_choice" not in request  # current models reject a forced choice
+    assert "temperature" not in request and "top_p" not in request
+    # The assistant turn goes back verbatim -- the thinking block and its
+    # signature included -- and the result answers the call by id.
+    assistant, result = seen[1]["messages"][1:]
+    assert assistant == {"role": "assistant", "content": _ANTHROPIC_TOOL_TURN}
+    assert result == {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "shipped"}],
+    }
+    assert seen[1]["model"] == model
+
+
+@pytest.mark.parametrize("model", ANTHROPIC_MODELS)
+def test_anthropic_respond_round_trips_a_tool_call_through_the_real_sdk(model: str) -> None:
+    sdk = pytest.importorskip("anthropic")
+    seen: list[dict[str, Any]] = []
+    replies = [
+        _anthropic_reply(_ANTHROPIC_TOOL_TURN, "tool_use"),
+        _anthropic_reply([{"type": "text", "text": "Shipped."}], "end_turn"),
+    ]
+    client = sdk.Anthropic(
+        api_key="test", max_retries=0, http_client=_turns(sdk, replies, seen, async_=False)
+    )
+    provider = AnthropicProvider(model, client=client)
+    kwargs, _ = provider._respond_request(
+        client.messages.create, [Message.user("q")], [_LOOKUP], "s", {"effort": "high"}
+    )
+    _bind(client.messages.create, kwargs)
+    first, second = _anthropic_round_trip(provider, provider.respond)
+    _check_anthropic(first, second, seen, model)
+
+
+def test_anthropic_arespond_uses_the_async_sdk_client() -> None:
+    sdk = pytest.importorskip("anthropic")
+    seen: list[dict[str, Any]] = []
+    replies = [
+        _anthropic_reply(_ANTHROPIC_TOOL_TURN, "tool_use"),
+        _anthropic_reply([{"type": "text", "text": "Shipped."}], "end_turn"),
+    ]
+    async_client = sdk.AsyncAnthropic(
+        api_key="test", max_retries=0, http_client=_turns(sdk, replies, seen, async_=True)
+    )
+    provider = AnthropicProvider("claude-opus-5-5", async_client=async_client)
+
+    def respond(messages: Any, **kw: Any) -> Any:
+        return asyncio.run(provider.arespond(messages, **kw))
+
+    first, second = _anthropic_round_trip(provider, respond)
+    _check_anthropic(first, second, seen, "claude-opus-5-5")
+
+
+def test_anthropic_effort_and_unknown_settings_reach_the_request() -> None:
+    sdk = pytest.importorskip("anthropic")
+    seen: list[dict[str, Any]] = []
+    replies = [_anthropic_reply([{"type": "text", "text": "ok"}], "end_turn")]
+    client = sdk.Anthropic(
+        api_key="test", max_retries=0, http_client=_turns(sdk, replies, seen, async_=False)
+    )
+    provider = AnthropicProvider("claude-opus-5-5", client=client)
+    assert [s.name for s in provider.tunable_settings()] == ["effort"]
+    provider.respond(
+        [Message.user("q")], effort="low", max_tokens=99, model="claude-sonnet-5-5", speed="fast"
+    )
+    sent = seen[0]
+    assert sent["output_config"] == {"effort": "low"}
+    assert (sent["max_tokens"], sent["model"], sent["speed"]) == (99, "claude-sonnet-5-5", "fast")
+
+
+@pytest.mark.parametrize(
+    ("stop", "content", "expected"),
+    [
+        ("end_turn", [{"type": "text", "text": "a"}], "end_turn"),
+        ("stop_sequence", [{"type": "text", "text": "a"}], "stop_sequence"),
+        ("pause_turn", [{"type": "text", "text": "a"}], "pause_turn"),
+        ("refusal", [], "refusal"),
+        ("max_tokens", [{"type": "text", "text": "a"}], "max_tokens"),
+        ("model_context_window_exceeded", [], "context_window_exceeded"),
+        (None, _ANTHROPIC_TOOL_TURN, "tool_use"),
+    ],
+)
+def test_anthropic_respond_stop_reasons(
+    stop: str | None, content: list[dict[str, Any]], expected: str
+) -> None:
+    sdk = pytest.importorskip("anthropic")
+    client = sdk.Anthropic(
+        api_key="test",
+        max_retries=0,
+        http_client=_turns(sdk, [_anthropic_reply(content, stop)], [], async_=False),
+    )
+    response = AnthropicProvider("claude-opus-5-5", client=client).respond([Message.user("q")])
+    # respond() reports a stop; the harness decides what it means. It never raises
+    # for a truncated or refused turn the way complete() does.
+    assert response.stop_reason == expected
+
+
+def test_anthropic_respond_rejects_an_unknown_stop_reason() -> None:
+    sdk = pytest.importorskip("anthropic")
+    reply = _anthropic_reply([{"type": "text", "text": "a"}], "something_new")
+    client = sdk.Anthropic(
+        api_key="test", max_retries=0, http_client=_turns(sdk, [reply], [], async_=False)
+    )
+    with pytest.raises(ProviderResponseError, match="something_new"):
+        AnthropicProvider("claude-opus-5-5", client=client).respond([Message.user("q")])
+
+
+def _openai_reply(message: dict[str, Any], finish: str | None) -> dict[str, Any]:
+    return {
+        "id": "c",
+        "object": "chat.completion",
+        "created": 1,
+        "choices": [
+            {"index": 0, "finish_reason": finish, "message": {"role": "assistant", **message}}
+        ],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+    }
+
+
+#: Arguments exactly as a model writes them -- the spacing must survive.
+_OPENAI_ARGS = '{"order_id":  "1042"}'
+_OPENAI_TOOL_TURN = {
+    "content": "Let me look.",
+    "tool_calls": [
+        {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "lookup", "arguments": _OPENAI_ARGS},
+        }
+    ],
+}
+
+
+def _check_openai(first: Any, second: Any, seen: list[dict[str, Any]]) -> None:
+    assert first.stop_reason == "tool_use" and first.provider == "openai"
+    (call,) = first.tool_calls
+    assert (call.id, call.name, call.arguments, call.raw) == (
+        "call_1",
+        "lookup",
+        {"order_id": "1042"},
+        _OPENAI_ARGS,
+    )
+    assert (second.stop_reason, second.text) == ("end_turn", "Shipped.")
+    assert seen[0]["tools"] == [
+        {
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "Look up an order.",
+                "parameters": _LOOKUP.input_schema,
+                "strict": True,
+            },
+        }
+    ]
+    system, user, assistant, tool = seen[1]["messages"]
+    assert system == {"role": "system", "content": "be brief"}
+    assert user == {"role": "user", "content": "where is 1042?"}
+    assert assistant["role"] == "assistant" and assistant["content"] == "Let me look."
+    assert assistant["tool_calls"] == _OPENAI_TOOL_TURN["tool_calls"]
+    assert tool == {"role": "tool", "tool_call_id": "call_1", "content": "shipped"}
+
+
+def _openai_round_trip(respond: Any) -> tuple[Any, Any]:
+    messages = [Message.user("where is 1042?")]
+    first = respond(messages, tools=[_LOOKUP], system="be brief")
+    messages += [first.to_message(), Message("user", (ToolResultBlock("call_1", "shipped"),))]
+    return first, respond(messages, tools=[_LOOKUP], system="be brief")
+
+
+def test_openai_respond_round_trips_a_tool_call_through_the_real_sdk() -> None:
+    sdk = pytest.importorskip("openai")
+    seen: list[dict[str, Any]] = []
+    replies = [
+        _openai_reply(_OPENAI_TOOL_TURN, "tool_calls"),
+        _openai_reply({"content": "Shipped."}, "stop"),
+    ]
+    client = sdk.OpenAI(
+        api_key="test", max_retries=0, http_client=_turns(sdk, replies, seen, async_=False)
+    )
+    provider = OpenAIProvider(client=client)
+    kwargs, _ = provider._respond_request(
+        client.chat.completions.create, [Message.user("q")], [_LOOKUP], "s", {}
+    )
+    _bind(client.chat.completions.create, kwargs)
+    first, second = _openai_round_trip(provider.respond)
+    _check_openai(first, second, seen)
+
+
+def test_openai_arespond_uses_the_async_sdk_client() -> None:
+    sdk = pytest.importorskip("openai")
+    seen: list[dict[str, Any]] = []
+    replies = [
+        _openai_reply(_OPENAI_TOOL_TURN, "tool_calls"),
+        _openai_reply({"content": "Shipped."}, "stop"),
+    ]
+    async_client = sdk.AsyncOpenAI(
+        api_key="test", max_retries=0, http_client=_turns(sdk, replies, seen, async_=True)
+    )
+    provider = OpenAIProvider(async_client=async_client)
+    first, second = _openai_round_trip(
+        lambda messages, **kw: asyncio.run(provider.arespond(messages, **kw))
+    )
+    _check_openai(first, second, seen)
+
+
+@pytest.mark.parametrize(
+    ("message", "finish", "expected"),
+    [
+        ({"content": "a"}, "stop", "end_turn"),
+        (_OPENAI_TOOL_TURN, "tool_calls", "tool_use"),
+        (_OPENAI_TOOL_TURN, "stop", "tool_use"),  # some servers say "stop" with calls
+        ({"content": "a"}, "length", "max_tokens"),
+        ({"content": None}, "content_filter", "refusal"),
+        ({"content": None, "refusal": "I can't help with that."}, "stop", "refusal"),
+    ],
+)
+def test_openai_respond_finish_reasons(message: dict[str, Any], finish: str, expected: str) -> None:
+    sdk = pytest.importorskip("openai")
+    client = sdk.OpenAI(
+        api_key="test",
+        max_retries=0,
+        http_client=_turns(sdk, [_openai_reply(message, finish)], [], async_=False),
+    )
+    response = OpenAIProvider(client=client).respond([Message.user("q")])
+    assert response.stop_reason == expected
+    if expected == "refusal" and message.get("refusal"):
+        assert response.text == "I can't help with that."
+
+
+def test_a_provider_without_tool_calling_says_so() -> None:
+    from adapt_agent.optimization.providers import EchoProvider, ToolCallingUnsupported
+
+    provider = EchoProvider()
+    assert not provider.supports_tools
+    with pytest.raises(ToolCallingUnsupported):
+        provider.respond([Message.user("q")])
+    with pytest.raises(ToolCallingUnsupported):
+        asyncio.run(provider.arespond([Message.user("q")]))
+    assert AnthropicProvider("claude-opus-5-5", client=object()).supports_tools

@@ -105,6 +105,21 @@ _ATTR_NAMES = (
 # -- built-in unwrappers -------------------------------------------------------
 
 
+def _is_harness_result(value: Any) -> bool:
+    """``adapt_agent.harness.RunResult``, marked by a class attribute.
+
+    Checked by marker rather than by import, so this module never loads the
+    harness. It has to be claimed explicitly: the result is a dataclass, and a
+    dataclass nobody claims is read as a declared structured output and
+    returned whole.
+    """
+    return getattr(type(value), "_adapt_harness_result", False) is True
+
+
+def _unwrap_harness_result(value: Any) -> Any:
+    return value.output
+
+
 def _is_pydantic_ai_result(value: Any) -> bool:
     """Pydantic AI ``AgentRunResult``: run output plus a message-history API."""
     if not (hasattr(value, "output") or hasattr(value, "data")):
@@ -577,6 +592,7 @@ def _parts_text(parts: Sequence[Any]) -> str | None:
 # Built-in entries, most-specific first. Each is (name, predicate, unwrap); an
 # unwrap returning ``None`` means "no extraction" and the next entry is tried.
 _BUILTIN_EXTRACTORS: list[tuple[str, ExtractorPredicate, ExtractorFn]] = [
+    ("adapt_harness_result", _is_harness_result, _unwrap_harness_result),
     ("pydantic_ai_result", _is_pydantic_ai_result, _unwrap_pydantic_ai_result),
     ("openai_agents_result", _is_openai_agents_result, _unwrap_openai_agents_result),
     ("openai_agents_item", _is_openai_agents_item, _unwrap_openai_agents_item),
@@ -1181,6 +1197,14 @@ def _walk_trajectory(value: Any, b: _TrajectoryBuilder, depth: int, seen: dict[i
         return
     seen[id(value)] = value
     nxt = depth - 1
+
+    # A result that already carries its trajectory (the ADAPT-Agent harness's
+    # RunResult): use it as recorded, blocked calls and step count included,
+    # rather than re-deriving it from the transcript.
+    recorded = None if isinstance(value, Mapping) else _get(value, "trajectory")
+    if isinstance(recorded, Trajectory):
+        _walk_trajectory(recorded, b, nxt, seen)
+        return
 
     if isinstance(value, Mapping):
         _walk_mapping(value, b, nxt, seen)
