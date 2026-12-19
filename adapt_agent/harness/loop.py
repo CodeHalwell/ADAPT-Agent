@@ -45,6 +45,14 @@ from adapt_agent.core.messages import (
     ToolUseBlock,
 )
 from adapt_agent.exceptions import SecurityBlockedError
+from adapt_agent.harness.hooks import (
+    HookContext,
+    ModelRequest,
+    run_after_model,
+    run_after_tool,
+    run_before_model,
+    run_before_tool,
+)
 from adapt_agent.harness.result import GateVerdict, RunResult
 from adapt_agent.harness.tools import Tool, render_result
 from adapt_agent.integrations._common import _end_trace_error, error_summary, gate_view
@@ -92,6 +100,7 @@ class _Run:
         self.provider = agent.provider
         self.sync_model = sync_model
         self.observer = agent.observer
+        self.hooks = agent.hooks
         # A view relabels the verdicts with this agent's name. It is built as a
         # plain GovernanceGate, so a subclass (with its own checks) is used as is.
         gate = agent.gate
@@ -208,17 +217,28 @@ class _Run:
                 return last_text, limit
 
     async def _call_model(self) -> ModelResponse:
-        kwargs: dict[str, Any] = {"tools": self.specs, "system": self.system, **self.settings}
-        snapshot = tuple(self.messages)
-        call: Any
-        if self.sync_model:
-            call = asyncio.to_thread(self.provider.respond, snapshot, **kwargs)
-        else:
-            call = self.provider.arespond(snapshot, **kwargs)
         remaining = self._remaining()
+        asked = self._ask_model()
         response: ModelResponse = await (
-            asyncio.wait_for(call, remaining) if remaining is not None else call
+            asyncio.wait_for(asked, remaining) if remaining is not None else asked
         )
+        return response
+
+    async def _ask_model(self) -> ModelResponse:
+        """One model turn, with the model hooks around it."""
+        snapshot = tuple(self.messages)
+        response: ModelResponse | None = None
+        if self.hooks:
+            request = ModelRequest(snapshot, self.specs, self.system, dict(self.settings))
+            response = await run_before_model(self.hooks, self._ctx(), request)
+        if response is None:
+            kwargs: dict[str, Any] = {"tools": self.specs, "system": self.system, **self.settings}
+            if self.sync_model:
+                response = await asyncio.to_thread(self.provider.respond, snapshot, **kwargs)
+            else:
+                response = await self.provider.arespond(snapshot, **kwargs)
+        if self.hooks:
+            response = await run_after_model(self.hooks, self._ctx(), response)
         return response
 
     # -- tool calls -----------------------------------------------------------------
@@ -251,7 +271,7 @@ class _Run:
             remaining = self._remaining()
             try:
                 handled = self._handle(call)
-                block, value = await (
+                block, value, ran = await (
                     asyncio.wait_for(handled, remaining) if remaining is not None else handled
                 )
             except _TIMEOUTS:
@@ -260,14 +280,15 @@ class _Run:
                 limit = "timeout"
                 results.append(self._unrun(call, "it did not finish within the run's time limit"))
                 continue
-            self.calls.append(ToolCall(call.name, dict(call.arguments), value, call.id))
+            self.calls.append(ToolCall(ran.name, dict(ran.arguments), value, ran.id))
             results.append(block)
         return results, limit
 
-    async def _handle(self, call: ToolUseBlock) -> tuple[ToolResultBlock, Any]:
-        """One tool call through every check. Returns the result block and the
-        value recorded in the trajectory (the tool's own return value, or the
-        error the model was shown)."""
+    async def _handle(self, call: ToolUseBlock) -> tuple[ToolResultBlock, Any, ToolUseBlock]:
+        """One tool call through every check. Returns the result block, the
+        value recorded in the trajectory (the tool's return value after the
+        ``after_tool`` hooks, or the error the model was shown) and the call as
+        it ran (with the arguments the ``before_tool`` hooks settled on)."""
         if self.observer is not None:
             spans: Any = self.observer.tool_span(
                 self.agent.name, call.name, parent_id=self.run_id, tool_call_id=call.id
@@ -279,6 +300,9 @@ class _Run:
             if tool is None:
                 known = ", ".join(sorted(self.tools)) or "none"
                 return self._error(call, f"Unknown tool {call.name!r}. Available tools: {known}.")
+            if self.hooks:
+                # Before validation and the gate, so both see what will run.
+                call = await run_before_tool(self.hooks, self._ctx(), call)
             kwargs, problems = tool.prepare(call.arguments)
             if kwargs is None:
                 return self._error(
@@ -317,6 +341,9 @@ class _Run:
             except Exception as exc:  # noqa: BLE001 - reported to the model, which can recover
                 return self._error(call, f"Tool {call.name!r} failed: {error_summary(exc)}")
 
+            if self.hooks:
+                # Before the result check, so the gate screens what the model sees.
+                value = await run_after_tool(self.hooks, self._ctx(), call, value)
             text, screened = render_result(value)
             verdict = await self.gate.acheck_tool_result(
                 call.name, screened, state=self._state(self.turns, self.messages)
@@ -329,8 +356,8 @@ class _Run:
                 withheld = WITHHELD.format(
                     tool=call.name, threats=", ".join(verdict.threats) or "blocked"
                 )
-                return ToolResultBlock(call.id, withheld, is_error=True), withheld
-            return ToolResultBlock(call.id, self._capped(text)), value
+                return ToolResultBlock(call.id, withheld, is_error=True), withheld, call
+            return ToolResultBlock(call.id, self._capped(text)), value, call
 
     async def _approved(self, decision: ToolDecision, call: ToolUseBlock) -> bool:
         """Ask the approver. Anything but ``True`` -- an exception included -- is a no."""
@@ -353,8 +380,8 @@ class _Run:
             return False
         return answer is True
 
-    def _error(self, call: ToolUseBlock, text: str) -> tuple[ToolResultBlock, Any]:
-        return ToolResultBlock(call.id, text, is_error=True), text
+    def _error(self, call: ToolUseBlock, text: str) -> tuple[ToolResultBlock, Any, ToolUseBlock]:
+        return ToolResultBlock(call.id, text, is_error=True), text, call
 
     def _unrun(self, call: ToolUseBlock, why: str) -> ToolResultBlock:
         text = f"Tool call {call.name!r} was not run: {why}."
@@ -374,6 +401,9 @@ class _Run:
         return f"{text[:limit]}\n[truncated: {limit} of {len(text)} characters shown]"
 
     # -- helpers ------------------------------------------------------------------
+
+    def _ctx(self) -> HookContext:
+        return HookContext(self.agent.name, self.run_id, self.turns, tuple(self.messages))
 
     def _state(self, turn: int, messages: Sequence[Message]) -> dict[str, Any]:
         """What policy rules see as ``state``.

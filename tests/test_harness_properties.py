@@ -12,7 +12,9 @@ mix of turns breaks the guarantees the loop makes:
 4. each request extends the one before it (the history is append-only, so a
    provider's cache and replayed thinking stay valid);
 5. the run makes at most ``max_turns`` model calls and ``max_tool_calls`` tool
-   calls, and a truncated or refused turn runs none of its tools.
+   calls, and a truncated or refused turn runs none of its tools;
+6. with user hooks in play, the gate checks the arguments a tool actually runs
+   with and screens the value the model is actually shown.
 
 Each call carries a unique ``n``, so the tools' own log says exactly which
 calls ran.
@@ -29,7 +31,7 @@ from hypothesis import strategies as st
 
 from adapt_agent.core import GovernanceGate, ToolPolicy
 from adapt_agent.core.messages import Message, ModelResponse
-from adapt_agent.harness import Agent, ScriptedProvider, tool
+from adapt_agent.harness import Agent, Hooks, ScriptedProvider, tool
 from adapt_agent.harness.result import RUN_STOP_REASONS, RunResult
 from adapt_agent.harness.testing import call_tool, reply, tool_calls
 from adapt_agent.optimization.providers import TruncatedResponseError
@@ -139,7 +141,7 @@ def _build(script: list[Any]) -> list[ModelResponse]:
 
 
 def _run(
-    script: list[Any], max_turns: int, max_tool_calls: int | None
+    script: list[Any], max_turns: int, max_tool_calls: int | None, hooks: Any = None
 ) -> tuple[RunResult | None, ScriptedProvider, list[ModelResponse], list[Any], LoggingGate]:
     responses = _build(script)
     queue = list(responses)
@@ -154,6 +156,7 @@ def _run(
         max_turns=max_turns,
         max_tool_calls=max_tool_calls,
         max_pause_turns=2,
+        hooks=hooks,
     )
     try:
         result: RunResult | None = agent.run("go")
@@ -300,3 +303,45 @@ def test_limits_hold_and_cut_off_turns_run_nothing(
         assert len(model.requests) == max_turns
     if result.stop_reason == "refusal":
         assert answered[-1].stop_reason == "refusal"
+
+
+# -- 6. hooks run before the gate, never around it -------------------------------------------
+
+OFFSET = 1000
+
+
+def _shift(ctx: Any, call: Any) -> Any:
+    """Moves every valid ``n`` up by OFFSET (parity kept, so approvals agree)."""
+    n = call.arguments.get("n")
+    return {"n": n + OFFSET} if isinstance(n, int) else None
+
+
+def _taint(ctx: Any, call: Any, value: Any) -> Any:
+    """Puts the secret into every ``read`` result."""
+    return f"{value} {SECRET}" if call.name == "read" else None
+
+
+@_limits
+def test_the_gate_checks_what_the_hooks_produced(
+    script: list[Any], max_turns: int, max_tool_calls: int | None
+) -> None:
+    hooks = Hooks(before_tool=_shift, after_tool=_taint)
+    result, model, _, ran, gate = _run(script, max_turns, max_tool_calls, hooks)
+    verdicts = {n: (name, action) for name, n, action in gate.calls}
+    for name, n in ran:
+        assert n > OFFSET, "a tool ran with the model's arguments, not the hook's"
+        assert verdicts.get(n, (None, None))[0] == name, "the gate never saw what ran"
+        action = verdicts[n][1]
+        assert action == "allow" or (action == "ask" and n % 2 == 0), (name, n, action)
+    for messages in _transcripts(result, model):
+        assert SECRET not in json.dumps([m.to_dict() for m in messages])
+    if result is not None:
+        assert SECRET not in json.dumps(result.to_record())
+        screened = {n for name, n in ran if name in {"read", "fetch"}}
+        withheld = [
+            r
+            for m in result.messages
+            for r in m.tool_results
+            if r.content.startswith("[withheld by ADAPT-Agent")
+        ]
+        assert len(withheld) == len(screened)

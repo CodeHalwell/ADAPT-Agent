@@ -34,6 +34,7 @@ same loop offline, from a script of model turns.
 
 from adapt_agent.core.messages import Message, ModelResponse, ToolSpec
 from adapt_agent.harness.agent import Agent, Approver
+from adapt_agent.harness.hooks import HookContext, Hooks, ModelRequest
 from adapt_agent.harness.loop import WITHHELD
 from adapt_agent.harness.result import GateVerdict, RunResult
 from adapt_agent.harness.testing import ScriptedProvider
@@ -44,7 +45,10 @@ __all__ = [
     "Agent",
     "Approver",
     "GateVerdict",
+    "HookContext",
+    "Hooks",
     "Message",
+    "ModelRequest",
     "ModelResponse",
     "RunResult",
     "ScriptedProvider",

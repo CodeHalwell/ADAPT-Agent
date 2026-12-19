@@ -11,6 +11,7 @@ from typing import Any, Literal, TypeVar
 from adapt_agent.core.governance import GovernanceGate, ToolDecision
 from adapt_agent.core.messages import Message, ToolUseBlock, messages_from_dicts
 from adapt_agent.harness import loop
+from adapt_agent.harness.hooks import Hooks, as_hooks
 from adapt_agent.harness.result import RunResult
 from adapt_agent.harness.tools import Tool, as_tool
 from adapt_agent.optimization.introspection import tool_subset_candidates
@@ -59,6 +60,10 @@ class Agent:
         observer: An :class:`~adapt_agent.observability.AgentObserver`; each
             run gets an ``invoke_agent`` trace and each tool call an
             ``execute_tool`` span.
+        hooks: :class:`~adapt_agent.harness.hooks.Hooks` (one or several, run
+            in order): your code before and after each model call and tool
+            call. They run ahead of the gate's checks, so the gate checks what
+            they produce (see :mod:`adapt_agent.harness.hooks`).
         settings: Request settings for every model call (``{"effort": "high"}``).
         few_shot: Example turns placed before the conversation (messages, or
             ``{"role", "content"}`` mappings), or a text block of examples
@@ -94,6 +99,7 @@ class Agent:
         gate: GovernanceGate | None = None,
         approve: bool | Approver | None = None,
         observer: Any = None,
+        hooks: Hooks | Iterable[Hooks] | None = None,
         settings: Mapping[str, Any] | None = None,
         few_shot: str | Iterable[Message | Mapping[str, Any]] = (),
         max_turns: int = 10,
@@ -145,6 +151,7 @@ class Agent:
         self.gate = gate if gate is not None else GovernanceGate(agent_id=name)
         self.approve = approve
         self.observer = observer
+        self.hooks: tuple[Hooks, ...] = as_hooks(hooks)
         self.settings: dict[str, Any] = dict(settings or {})
         self.few_shot: str | list[Message] = (
             few_shot if isinstance(few_shot, str) else messages_from_dicts(few_shot)

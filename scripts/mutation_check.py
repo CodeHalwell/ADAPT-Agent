@@ -1727,6 +1727,46 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_HARNESS,
     ),
     Mutant(
+        "harness-hook-after-call-check",
+        _HARNESS_LOOP,
+        "            if self.hooks:\n"
+        "                # Before validation and the gate, so both see what will run.\n"
+        "                call = await run_before_tool(self.hooks, self._ctx(), call)\n",
+        "",
+        "the gate checks the arguments a before_tool hook returned, not the model's",
+        # The hook still runs, but after the gate's check: the gate approves
+        # one call and the tool runs another.
+        extra=(
+            (
+                "            try:\n                value = await tool.ainvoke(kwargs)",
+                "            if self.hooks:\n"
+                "                call = await run_before_tool(self.hooks, self._ctx(), call)\n"
+                "                kwargs, problems = tool.prepare(call.arguments)\n"
+                "            try:\n                value = await tool.ainvoke(kwargs)",
+            ),
+        ),
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-hook-after-result-check",
+        _HARNESS_LOOP,
+        "            if self.hooks:\n"
+        "                # Before the result check, so the gate screens what the model sees.\n"
+        "                value = await run_after_tool(self.hooks, self._ctx(), call, value)\n",
+        "",
+        "the gate screens the value an after_tool hook returned, not the tool's",
+        extra=(
+            (
+                "            return ToolResultBlock(call.id, self._capped(text)), value, call",
+                "            if self.hooks:\n"
+                "                value = await run_after_tool(self.hooks, self._ctx(), call, value)\n"
+                "                text, _ = render_result(value)\n"
+                "            return ToolResultBlock(call.id, self._capped(text)), value, call",
+            ),
+        ),
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
         "hook-langgraph-model-input",
         "adapt_agent/integrations/langgraph.py",
         "threats = review_history(",

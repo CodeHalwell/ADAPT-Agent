@@ -1,0 +1,249 @@
+"""User hooks: your code at four points in the loop, always ahead of the gate.
+
+Subclass :class:`Hooks` and override the methods you need, or pass plain
+functions to its constructor::
+
+    from adapt_agent.harness import Agent, Hooks
+
+    class Redact(Hooks):
+        def after_tool(self, ctx, call, value):
+            if call.name == "lookup_customer":
+                return {**value, "email": "[redacted]"}
+            return None  # keep the value as it is
+
+    agent = Agent(model=..., tools=[lookup_customer], hooks=[Redact()])
+
+Each method may be a plain function or a coroutine function. Return ``None``
+to leave things as they are, or a replacement:
+
+========================  ==========================================  ================================
+Hook                      Runs                                        A replacement is
+========================  ==========================================  ================================
+``before_model``          before each model call                      a ``ModelResponse`` used in
+                                                                      place of calling the model
+``after_model``           when each response arrives, before it is    a ``ModelResponse``
+                          appended or acted on
+``before_tool``           before a call's arguments are validated     the arguments to run with
+                          and checked by the gate
+``after_tool``            when a tool returns, before the gate        the value the model is shown
+                          checks its result
+========================  ==========================================  ================================
+
+**Hooks run before the gate's checks, never instead of them.** The gate checks
+the arguments ``before_tool`` returned, because those are what will run, and
+screens the value ``after_tool`` returned, because that is what the model will
+see. A replacement response from ``after_model`` is what gets appended, and its
+tool calls and final text go through the gate like any other. So a hook can
+change what happens, but it cannot route anything around the gate.
+
+The history stays append-only: hooks see the conversation as a read-only
+tuple, and the assistant message in it keeps the call the model actually made,
+even when ``before_tool`` changed the arguments that ran. The trajectory
+records the arguments that ran.
+
+With several :class:`Hooks`, they run in the order given and each sees the
+previous one's result. The first ``before_model`` to return a response wins.
+
+A hook that raises ends the run: hooks are your code, so a bug in one should
+show up rather than be passed to the model as a tool error. Plain-function
+hooks run on the event loop, so keep them quick and make a hook ``async`` if it
+does I/O.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import inspect
+from collections.abc import Callable, Iterable, Mapping
+from typing import Any
+
+from adapt_agent.core.messages import Message, ModelResponse, ToolSpec, ToolUseBlock
+
+
+@dataclasses.dataclass(frozen=True)
+class HookContext:
+    """Where the run is when a hook is called.
+
+    Attributes:
+        agent: The agent's name.
+        run_id: The run's id, as in :attr:`RunResult.run_id
+            <adapt_agent.harness.result.RunResult.run_id>` and the trace.
+        turn: Model calls made so far in this run (the call about to be made
+            has not been counted yet in ``before_model``).
+        messages: The conversation so far, oldest first. Read-only: the
+            history is append-only.
+    """
+
+    agent: str
+    run_id: str
+    turn: int
+    messages: tuple[Message, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class ModelRequest:
+    """The model call ``before_model`` is about to let through.
+
+    Attributes:
+        messages: The conversation as it will be sent.
+        tools: The tools offered.
+        system: The system prompt.
+        settings: The other request settings (``effort``, ``model``, ...).
+    """
+
+    messages: tuple[Message, ...]
+    tools: tuple[ToolSpec, ...]
+    system: str | None
+    settings: Mapping[str, Any]
+
+
+class Hooks:
+    """Override any of the four methods, or pass them as functions.
+
+    Args:
+        before_model: ``before_model(ctx, request) -> ModelResponse | None``.
+        after_model: ``after_model(ctx, response) -> ModelResponse | None``.
+        before_tool: ``before_tool(ctx, call) -> Mapping | None``: replacement
+            arguments for the call.
+        after_tool: ``after_tool(ctx, call, value) -> Any``: a replacement for
+            the tool's return value (``None`` keeps it). ``call`` carries the
+            arguments that ran.
+    """
+
+    def __init__(
+        self,
+        *,
+        before_model: Callable[..., Any] | None = None,
+        after_model: Callable[..., Any] | None = None,
+        before_tool: Callable[..., Any] | None = None,
+        after_tool: Callable[..., Any] | None = None,
+    ):
+        given = {
+            "before_model": before_model,
+            "after_model": after_model,
+            "before_tool": before_tool,
+            "after_tool": after_tool,
+        }
+        for label, fn in given.items():
+            if fn is not None and not callable(fn):
+                raise TypeError(f"{label} must be callable, not {type(fn).__name__}")
+        self._fns = {label: fn for label, fn in given.items() if fn is not None}
+
+    def __repr__(self) -> str:
+        if type(self) is not Hooks:
+            return f"{type(self).__name__}()"
+        return f"Hooks({', '.join(self._fns)})"
+
+    def _fn(self, label: str) -> Callable[..., Any] | None:
+        # ``getattr`` with a default: a subclass that never called
+        # ``super().__init__()`` has no ``_fns``.
+        return getattr(self, "_fns", {}).get(label)
+
+    def before_model(self, ctx: HookContext, request: ModelRequest) -> Any:
+        """Called before each model call. Return a ``ModelResponse`` to use it
+        instead of calling the model."""
+        fn = self._fn("before_model")
+        return None if fn is None else fn(ctx, request)
+
+    def after_model(self, ctx: HookContext, response: ModelResponse) -> Any:
+        """Called with each response before the loop appends it or acts on it."""
+        fn = self._fn("after_model")
+        return None if fn is None else fn(ctx, response)
+
+    def before_tool(self, ctx: HookContext, call: ToolUseBlock) -> Any:
+        """Called before a call is validated and checked. Return the arguments
+        to run with instead."""
+        fn = self._fn("before_tool")
+        return None if fn is None else fn(ctx, call)
+
+    def after_tool(self, ctx: HookContext, call: ToolUseBlock, value: Any) -> Any:
+        """Called with a tool's return value before the gate checks it."""
+        fn = self._fn("after_tool")
+        return None if fn is None else fn(ctx, call, value)
+
+
+def as_hooks(value: Hooks | Iterable[Hooks] | None) -> tuple[Hooks, ...]:
+    """Normalise the ``hooks=`` argument to a tuple, checking each entry."""
+    if value is None:
+        return ()
+    items = (value,) if isinstance(value, Hooks) else tuple(value)
+    for item in items:
+        if not isinstance(item, Hooks):
+            raise TypeError(
+                f"hooks must be Hooks instances (subclass Hooks or use Hooks(before_tool=...)), "
+                f"not {type(item).__name__}"
+            )
+    return items
+
+
+async def _result(value: Any) -> Any:
+    return await value if inspect.isawaitable(value) else value
+
+
+async def run_before_model(
+    hooks: tuple[Hooks, ...], ctx: HookContext, request: ModelRequest
+) -> ModelResponse | None:
+    """The first response a ``before_model`` hook returns, or ``None``."""
+    for hook in hooks:
+        answer = await _result(hook.before_model(ctx, request))
+        if answer is None:
+            continue
+        if not isinstance(answer, ModelResponse):
+            raise TypeError(
+                f"{hook!r}.before_model must return a ModelResponse or None, "
+                f"not {type(answer).__name__}"
+            )
+        return answer
+    return None
+
+
+async def run_after_model(
+    hooks: tuple[Hooks, ...], ctx: HookContext, response: ModelResponse
+) -> ModelResponse:
+    """``response`` after every ``after_model`` hook has had its say."""
+    for hook in hooks:
+        answer = await _result(hook.after_model(ctx, response))
+        if answer is None:
+            continue
+        if not isinstance(answer, ModelResponse):
+            raise TypeError(
+                f"{hook!r}.after_model must return a ModelResponse or None, "
+                f"not {type(answer).__name__}"
+            )
+        response = answer
+    return response
+
+
+async def run_before_tool(
+    hooks: tuple[Hooks, ...], ctx: HookContext, call: ToolUseBlock
+) -> ToolUseBlock:
+    """``call`` with the arguments the ``before_tool`` hooks settled on.
+
+    The id and name never change, so the result still answers the call the
+    model made.
+    """
+    for hook in hooks:
+        answer = await _result(hook.before_tool(ctx, call))
+        if answer is None:
+            continue
+        if not isinstance(answer, Mapping):
+            raise TypeError(
+                f"{hook!r}.before_tool must return the arguments as a mapping, or None, "
+                f"not {type(answer).__name__}"
+            )
+        call = dataclasses.replace(call, arguments=dict(answer), raw=None)
+    return call
+
+
+async def run_after_tool(
+    hooks: tuple[Hooks, ...], ctx: HookContext, call: ToolUseBlock, value: Any
+) -> Any:
+    """``value`` after every ``after_tool`` hook has had its say."""
+    for hook in hooks:
+        answer = await _result(hook.after_tool(ctx, call, value))
+        if answer is not None:
+            value = answer
+    return value
+
+
+__all__ = ["HookContext", "Hooks", "ModelRequest", "as_hooks"]
