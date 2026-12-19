@@ -49,6 +49,7 @@ import asyncio
 import functools
 import importlib
 import inspect
+import json
 import logging
 import math
 import os
@@ -56,10 +57,20 @@ import re
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from adapt_agent.core.messages import (
+    Message,
+    ModelResponse,
+    RawBlock,
+    TextBlock,
+    ToolResultBlock,
+    ToolSpec,
+    ToolUseBlock,
+    parse_arguments,
+)
 from adapt_agent.optimization.pricing import usage_cost
 
 logger = logging.getLogger(__name__)
@@ -357,6 +368,35 @@ class StructuredOutputUnsupported(NotImplementedError):
     """
 
 
+class ToolCallingUnsupported(NotImplementedError):
+    """This provider has no tool calling, so :meth:`ModelProvider.respond` is unavailable.
+
+    Raised before any request is made. :attr:`ModelProvider.supports_tools`
+    says in advance whether a provider implements it.
+    """
+
+
+@dataclass(frozen=True)
+class SettingSpec:
+    """A request setting a provider accepts and that is worth searching over.
+
+    Returned by :meth:`ModelProvider.tunable_settings`, so an optimizer only
+    searches values the model will take.
+
+    Args:
+        name: The setting as :meth:`ModelProvider.respond` takes it
+            (``"effort"``, ``"temperature"``).
+        candidates: Discrete values to try, if the setting is a choice.
+        bounds: An inclusive ``(low, high)`` range, if it is numeric.
+        step: Grid step for ``bounds``.
+    """
+
+    name: str
+    candidates: tuple[Any, ...] | None = None
+    bounds: tuple[float, float] | None = None
+    step: float | None = None
+
+
 # -- token usage ----------------------------------------------------------------
 
 
@@ -482,7 +522,7 @@ class RateLimiter:
 
 
 def _rate_limited(fn: Callable[..., Any]) -> Callable[..., Any]:
-    """Wrap a provider's ``complete`` / ``complete_json`` with its rate limiter."""
+    """Wrap a provider's ``complete`` / ``complete_json`` / ``respond`` with its rate limiter."""
 
     @functools.wraps(fn)
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
@@ -570,7 +610,7 @@ class ModelProvider(ABC):
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
-        for method in ("complete", "complete_json"):
+        for method in ("complete", "complete_json", "respond"):
             fn = cls.__dict__.get(method)
             if callable(fn) and not getattr(fn, "_adapt_rate_limited", False):
                 setattr(cls, method, _rate_limited(fn))
@@ -691,6 +731,76 @@ class ModelProvider(ABC):
     def __call__(self, prompt: str, **overrides: Any) -> str:
         return self.complete(prompt, **overrides)
 
+    # -- tool calling ----------------------------------------------------------
+
+    def respond(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolSpec] = (),
+        system: str | None = None,
+        **settings: Any,
+    ) -> ModelResponse:
+        """One model turn over a conversation, with tools the model may call.
+
+        This is the call an agent loop makes. Unlike :meth:`complete` it does
+        not raise for a truncated or refused turn: every stop reason is
+        reported in :attr:`ModelResponse.stop_reason
+        <adapt_agent.core.messages.ModelResponse.stop_reason>`, and deciding
+        what it means is the caller's job. Transport and API errors still
+        raise, and so does a stop reason this module does not know
+        (:class:`ProviderResponseError`), rather than being guessed at.
+
+        Args:
+            messages: The conversation so far, oldest first
+                (:class:`~adapt_agent.core.messages.Message`). Blocks a
+                provider produced are sent back to it verbatim.
+            tools: The tools the model may call. The model is never forced to
+                call one.
+            system: The system prompt; this provider's ``system`` when omitted.
+            **settings: Request settings. ``model`` and ``max_tokens``
+                override this provider's for the call, and the settings named
+                by :meth:`tunable_settings` are understood. Anything else is
+                passed to the vendor API untouched.
+
+        Raises:
+            ToolCallingUnsupported: This provider has no tool calling (the
+                base implementation, before any request is made).
+        """
+        raise ToolCallingUnsupported(f"{type(self).__name__} has no tool calling (respond)")
+
+    async def arespond(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolSpec] = (),
+        system: str | None = None,
+        **settings: Any,
+    ) -> ModelResponse:
+        """Async twin of :meth:`respond`.
+
+        The base implementation runs :meth:`respond` on a worker thread.
+        Providers whose SDK has an async client override it.
+        """
+        if not self.supports_tools:
+            raise ToolCallingUnsupported(f"{type(self).__name__} has no tool calling (respond)")
+        return await asyncio.to_thread(
+            self.respond, messages, tools=tools, system=system, **settings
+        )
+
+    @property
+    def supports_tools(self) -> bool:
+        """Whether :meth:`respond` is implemented by this class."""
+        return type(self).respond is not ModelProvider.respond
+
+    def tunable_settings(self) -> list[SettingSpec]:
+        """The request settings worth searching over for this provider's model.
+
+        Only settings the model accepts are listed: no ``temperature`` for a
+        model that rejects sampling parameters, for example. Empty by default.
+        """
+        return []
+
     # -- helpers for subclasses ------------------------------------------------
 
     def _resolved(self, overrides: dict[str, Any]) -> dict[str, Any]:
@@ -700,7 +810,9 @@ class ModelProvider(ABC):
             "system": overrides.get("system", self.system),
         }
 
-    def _sampling(self, overrides: dict[str, Any], fn: Any = None) -> dict[str, Any]:
+    def _sampling(
+        self, overrides: Mapping[str, Any], fn: Any = None, *, model: str | None = None
+    ) -> dict[str, Any]:
         """Resolve sampling params (``temperature``/``top_p``) safely.
 
         Returns a dict containing only the sampling keys that should be sent to
@@ -716,7 +828,7 @@ class ModelProvider(ABC):
           ``top_p`` (if supplied) into ``[0, 1]``. A requested temperature above
           the maximum is logged and clamped rather than crashing the call.
         """
-        if self._sampling_rejected or _model_rejects_sampling(self.model):
+        if self._sampling_rejected or _model_rejects_sampling(model or self.model):
             return {}
 
         temperature = overrides.get("temperature", self.temperature)
@@ -796,10 +908,16 @@ class ModelProvider(ABC):
         self._token_key_override = replacement
         return replacement
 
-    def _record_usage(self, input_tokens: Any, output_tokens: Any) -> None:
-        """Record one call's token counts in ``last_usage`` and ``usage``."""
+    def _record_usage(
+        self, input_tokens: Any, output_tokens: Any, *, model: str | None = None
+    ) -> TokenUsage:
+        """Record one call's token counts in ``last_usage`` and ``usage``.
+
+        Returns this call's usage, priced for ``model`` (this provider's model
+        when omitted), so a caller need not read the shared ``last_usage``.
+        """
         current = TokenUsage(_int(input_tokens), _int(output_tokens), 1)
-        current.cost_usd = usage_cost(self.model, current)
+        current.cost_usd = usage_cost(model or self.model, current)
         mine = getattr(self._thread_local, "usage", None)
         self._thread_local.usage = current if mine is None else mine.plus(current)
         with self._usage_lock:
@@ -807,6 +925,7 @@ class ModelProvider(ABC):
             self.usage = self.usage.plus(current)
         if self.rate_limiter is not None:
             self.rate_limiter.record_tokens(current.total_tokens)
+        return current
 
     def _reset_thread_usage(self) -> None:
         """Forget the calling thread's accumulated usage (see :meth:`_thread_usage`)."""
@@ -1187,6 +1306,138 @@ class AnthropicProvider(ModelProvider):
             )
         return text
 
+    # -- tool calling ----------------------------------------------------------
+
+    def respond(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolSpec] = (),
+        system: str | None = None,
+        **settings: Any,
+    ) -> ModelResponse:
+        """One Messages API turn with client tools (see :meth:`ModelProvider.respond`).
+
+        ``effort`` is sent as ``output_config.effort``. The model is never
+        forced to call a tool: current models reject a forced ``tool_choice``.
+        """
+        create = self._get_client().messages.create
+        kwargs, model = self._respond_request(create, messages, tools, system, settings)
+        return self._parse_response(self._send(create, kwargs), model)
+
+    async def arespond(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolSpec] = (),
+        system: str | None = None,
+        **settings: Any,
+    ) -> ModelResponse:
+        client = self._get_async_client()
+        if client is None:
+            return await super().arespond(messages, tools=tools, system=system, **settings)
+        acreate = client.messages.create
+        kwargs, model = self._respond_request(acreate, messages, tools, system, settings)
+        try:
+            message = await self._acall_remembering(acreate, kwargs)
+        except ValueError as exc:
+            if "streaming is required" not in str(exc).lower():
+                raise
+            # The sync path streams; run it on a worker thread.
+            return await super().arespond(messages, tools=tools, system=system, **settings)
+        return self._parse_response(message, model)
+
+    def tunable_settings(self) -> list[SettingSpec]:
+        """``effort``, for the models that accept it.
+
+        Not ``temperature``: current Claude models reject sampling parameters,
+        and the newer API version rejects them on every model.
+        """
+        levels = _anthropic_effort_levels(self.model)
+        return [SettingSpec("effort", candidates=levels)] if levels else []
+
+    def _respond_request(
+        self,
+        create: Any,
+        messages: Sequence[Message],
+        tools: Sequence[ToolSpec],
+        system: str | None,
+        settings: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], str]:
+        rest = dict(settings)
+        model = rest.pop("model", None) or self.model
+        max_tokens = rest.pop("max_tokens", None)
+        effort = rest.pop("effort", None)
+        sampling: dict[str, Any] = {
+            key: rest.pop(key) for key in ("temperature", "top_p") if key in rest
+        }
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
+            "messages": _anthropic_messages(messages),
+            **self._sampling(sampling, create, model=model),
+        }
+        system = self.system if system is None else system
+        if system:
+            kwargs["system"] = system
+        if tools:
+            kwargs["tools"] = [_anthropic_tool(spec) for spec in tools]
+        if effort is not None:
+            config = rest.pop("output_config", None)
+            rest["output_config"] = {
+                **(dict(config) if isinstance(config, Mapping) else {}),
+                "effort": effort,
+            }
+        _pass_through(create, rest, kwargs)
+        return kwargs, model
+
+    def _parse_response(self, message: Any, model: str) -> ModelResponse:
+        """A Messages API response as a :class:`ModelResponse`, its usage recorded."""
+        usage = getattr(message, "usage", None)
+        recorded = None
+        if usage is not None:
+            recorded = self._record_usage(
+                getattr(usage, "input_tokens", 0), getattr(usage, "output_tokens", 0), model=model
+            )
+        blocks: list[Any] = []
+        for item in getattr(message, "content", None) or ():
+            payload = _block_json(item)
+            kind = payload.get("type")
+            if kind == "text" and isinstance(payload.get("text"), str):
+                blocks.append(TextBlock(payload["text"], raw=payload))
+            elif kind == "tool_use":
+                blocks.append(
+                    ToolUseBlock(
+                        id=str(payload.get("id", "")),
+                        name=str(payload.get("name", "")),
+                        arguments=parse_arguments(payload.get("input")),
+                        raw=payload,
+                    )
+                )
+            else:
+                blocks.append(RawBlock("anthropic", payload))
+        stop = getattr(message, "stop_reason", None)
+        if stop is None:
+            reason = "tool_use" if any(isinstance(b, ToolUseBlock) for b in blocks) else "end_turn"
+        else:
+            known = _ANTHROPIC_STOP_REASONS.get(stop) if isinstance(stop, str) else None
+            if known is None:
+                raise self._response_error(
+                    ProviderResponseError,
+                    f"stopped for a reason this version does not know (stop_reason={stop!r})",
+                    stop_reason=stop,
+                    partial_text=_join_text_blocks(getattr(message, "content", [])),
+                )
+            reason = known
+        answered = getattr(message, "model", None)
+        return ModelResponse(
+            tuple(blocks),
+            reason,
+            usage=recorded,
+            model=answered if isinstance(answered, str) and answered else model,
+            provider="anthropic",
+        )
+
 
 class OpenAIProvider(ModelProvider):
     """OpenAI Chat Completions provider (SDK imported lazily on first call).
@@ -1406,6 +1657,141 @@ class OpenAIProvider(ModelProvider):
                 EmptyResponseError, f"returned no text (finish_reason={finish})", stop_reason=finish
             )
         return content if isinstance(content, str) else str(content)
+
+    # -- tool calling ----------------------------------------------------------
+
+    def respond(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolSpec] = (),
+        system: str | None = None,
+        **settings: Any,
+    ) -> ModelResponse:
+        """One Chat Completions turn with function tools (see :meth:`ModelProvider.respond`).
+
+        Tool results go back as ``role: "tool"`` messages. A ``refusal`` on
+        the message, or ``finish_reason="content_filter"``, is a ``refusal``
+        stop.
+        """
+        create = self._get_client().chat.completions.create
+        kwargs, model = self._respond_request(create, messages, tools, system, settings)
+        response = self._call_remembering(
+            create, kwargs, token_keys=("max_completion_tokens", "max_tokens")
+        )
+        return self._parse_response(response, model)
+
+    async def arespond(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolSpec] = (),
+        system: str | None = None,
+        **settings: Any,
+    ) -> ModelResponse:
+        client = self._get_async_client()
+        if client is None:
+            return await super().arespond(messages, tools=tools, system=system, **settings)
+        acreate = client.chat.completions.create
+        kwargs, model = self._respond_request(acreate, messages, tools, system, settings)
+        response = await self._acall_remembering(
+            acreate, kwargs, token_keys=("max_completion_tokens", "max_tokens")
+        )
+        return self._parse_response(response, model)
+
+    def tunable_settings(self) -> list[SettingSpec]:
+        """``temperature``, unless the model rejects sampling parameters."""
+        if self._sampling_rejected or _model_rejects_sampling(self.model):
+            return []
+        return [SettingSpec("temperature", bounds=(0.0, min(1.0, self.max_temperature)))]
+
+    def _respond_request(
+        self,
+        create: Any,
+        messages: Sequence[Message],
+        tools: Sequence[ToolSpec],
+        system: str | None,
+        settings: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], str]:
+        rest = dict(settings)
+        model = rest.pop("model", None) or self.model
+        max_tokens = rest.pop("max_tokens", None)
+        sampling: dict[str, Any] = {
+            key: rest.pop(key) for key in ("temperature", "top_p") if key in rest
+        }
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": _openai_messages(messages, self.system if system is None else system),
+            self._token_key(create): self.max_tokens if max_tokens is None else max_tokens,
+            **self._sampling(sampling, create, model=model),
+        }
+        if tools:
+            kwargs["tools"] = [_openai_tool(spec) for spec in tools]
+        _pass_through(create, rest, kwargs)
+        return kwargs, model
+
+    def _parse_response(self, response: Any, model: str) -> ModelResponse:
+        """A Chat Completions response as a :class:`ModelResponse`, its usage recorded."""
+        usage = getattr(response, "usage", None)
+        recorded = None
+        if usage is not None:
+            recorded = self._record_usage(
+                getattr(usage, "prompt_tokens", 0),
+                getattr(usage, "completion_tokens", 0),
+                model=model,
+            )
+        choices = getattr(response, "choices", None) or []
+        if not choices:
+            raise self._response_error(ProviderResponseError, "returned no choices")
+        choice = choices[0]
+        finish = getattr(choice, "finish_reason", None)
+        message = getattr(choice, "message", None)
+        content = getattr(message, "content", None)
+        refusal = getattr(message, "refusal", None)
+        blocks: list[Any] = []
+        if isinstance(content, str) and content:
+            blocks.append(TextBlock(content))
+        elif isinstance(refusal, str) and refusal:
+            blocks.append(TextBlock(refusal))
+        for call in getattr(message, "tool_calls", None) or ():
+            function = getattr(call, "function", None) or getattr(call, "custom", None)
+            raw = getattr(function, "arguments", None)
+            if raw is None:
+                raw = getattr(function, "input", None)
+            blocks.append(
+                ToolUseBlock(
+                    id=str(getattr(call, "id", "")),
+                    name=str(getattr(function, "name", "")),
+                    arguments=parse_arguments(raw),
+                    raw=raw if isinstance(raw, str) else None,
+                )
+            )
+        has_calls = any(isinstance(block, ToolUseBlock) for block in blocks)
+        if isinstance(refusal, str) and refusal:
+            reason = "refusal"
+        elif has_calls and finish in (None, "stop"):
+            # Some OpenAI-compatible gateways report "stop" with tool calls.
+            reason = "tool_use"
+        elif finish is None:
+            reason = "end_turn"
+        else:
+            known = _OPENAI_FINISH_REASONS.get(finish) if isinstance(finish, str) else None
+            if known is None:
+                raise self._response_error(
+                    ProviderResponseError,
+                    f"stopped for a reason this version does not know (finish_reason={finish!r})",
+                    stop_reason=finish,
+                    partial_text=content if isinstance(content, str) else "",
+                )
+            reason = known
+        answered = getattr(response, "model", None)
+        return ModelResponse(
+            tuple(blocks),
+            reason,
+            usage=recorded,
+            model=answered if isinstance(answered, str) and answered else model,
+            provider="openai",
+        )
 
 
 class AzureOpenAIProvider(OpenAIProvider):
@@ -2208,6 +2594,204 @@ def _join_text_blocks(content: Any) -> str:
     return str(content)
 
 
+# -- tool-calling wire formats ----------------------------------------------------
+
+#: Anthropic stop reasons, normalised (see ``adapt_agent.core.messages.StopReason``).
+_ANTHROPIC_STOP_REASONS: dict[str, str] = {
+    "end_turn": "end_turn",
+    "tool_use": "tool_use",
+    "pause_turn": "pause_turn",
+    "max_tokens": "max_tokens",
+    "model_context_window_exceeded": "context_window_exceeded",
+    "refusal": "refusal",
+    "stop_sequence": "stop_sequence",
+}
+
+#: Chat Completions finish reasons, normalised. ``eos`` and ``end_turn`` are
+#: what some OpenAI-compatible gateways report for a normal stop.
+_OPENAI_FINISH_REASONS: dict[str, str] = {
+    "stop": "end_turn",
+    "eos": "end_turn",
+    "end_turn": "end_turn",
+    "tool_calls": "tool_use",
+    "function_call": "tool_use",
+    "length": "max_tokens",
+    "max_tokens": "max_tokens",
+    "content_filter": "refusal",
+}
+
+_ALL_EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+
+
+def _anthropic_effort_levels(model: str | None) -> tuple[str, ...]:
+    """The ``effort`` values ``model`` accepts; empty when it takes none.
+
+    Opus 4.5 takes three levels and the 4.6 models four; ``xhigh`` arrived with
+    Opus 4.7. Earlier models, Sonnet 4.5 and Haiku 4.5 reject the setting, and
+    a model this list does not know gets none rather than a guess.
+    """
+    lowered = (model or "").lower()
+    if "opus-4-5" in lowered:
+        return ("low", "medium", "high")
+    if "opus-4-6" in lowered or "sonnet-4-6" in lowered:
+        return ("low", "medium", "high", "max")
+    current = ("opus-4-7", "opus-4-8", "opus-5", "sonnet-5", "haiku-5", "fable-5", "mythos")
+    if any(marker in lowered for marker in current):
+        return _ALL_EFFORT_LEVELS
+    return ()
+
+
+def _block_json(block: Any) -> dict[str, Any]:
+    """A response content block as the JSON the API sent for it.
+
+    SDK models are dumped with ``exclude_unset``, which leaves exactly the keys
+    the API returned: sending that back is sending the block back unchanged,
+    which thinking blocks require.
+    """
+    if isinstance(block, Mapping):
+        return dict(block)
+    dump = getattr(block, "model_dump", None)
+    if callable(dump):
+        try:
+            dumped = dump(mode="json", exclude_unset=True)
+        except TypeError:
+            dumped = dump()
+        if isinstance(dumped, dict):
+            return dumped
+    if hasattr(block, "__dict__"):
+        return {k: v for k, v in vars(block).items() if not k.startswith("_")}
+    return {"type": getattr(block, "type", None)}
+
+
+def _anthropic_messages(messages: Sequence[Message]) -> list[dict[str, Any]]:
+    """Messages in the Anthropic wire format.
+
+    Blocks Anthropic produced go back verbatim (their ``raw``). Anything else
+    is rebuilt from its neutral fields, and another provider's raw blocks are
+    dropped: they mean nothing here.
+    """
+    out: list[dict[str, Any]] = []
+    for message in messages:
+        native = message.provider == "anthropic"
+        content: list[Any] = []
+        for block in message.content:
+            if isinstance(block, TextBlock):
+                if native and isinstance(block.raw, Mapping):
+                    content.append(dict(block.raw))
+                elif block.text:
+                    content.append({"type": "text", "text": block.text})
+            elif isinstance(block, ToolUseBlock):
+                if native and isinstance(block.raw, Mapping):
+                    content.append(dict(block.raw))
+                else:
+                    content.append(
+                        {
+                            "type": "tool_use",
+                            "id": block.id,
+                            "name": block.name,
+                            "input": dict(block.arguments),
+                        }
+                    )
+            elif isinstance(block, ToolResultBlock):
+                result: dict[str, Any] = {
+                    "type": "tool_result",
+                    "tool_use_id": block.tool_use_id,
+                    "content": block.content,
+                }
+                if block.is_error:
+                    result["is_error"] = True
+                content.append(result)
+            elif isinstance(block, RawBlock) and block.provider == "anthropic":
+                content.append(block.payload)
+        if content:
+            out.append({"role": message.role, "content": content})
+    return out
+
+
+def _anthropic_tool(spec: ToolSpec) -> dict[str, Any]:
+    tool: dict[str, Any] = {
+        "name": spec.name,
+        "description": spec.description,
+        "input_schema": dict(spec.input_schema),
+    }
+    if spec.strict:
+        tool["strict"] = True
+    return tool
+
+
+def _openai_messages(messages: Sequence[Message], system: str | None) -> list[dict[str, Any]]:
+    """Messages in the Chat Completions wire format.
+
+    An assistant turn's tool calls become ``tool_calls`` (arguments exactly as
+    the model sent them, where known), and each tool result its own
+    ``role: "tool"`` message, ahead of any user text in the same turn.
+    """
+    out: list[dict[str, Any]] = []
+    if system:
+        out.append({"role": "system", "content": system})
+    for message in messages:
+        native = message.provider == "openai"
+        if message.role == "assistant":
+            calls = [
+                {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.name,
+                        "arguments": (
+                            call.raw
+                            if native and isinstance(call.raw, str)
+                            else json.dumps(dict(call.arguments), ensure_ascii=False)
+                        ),
+                    },
+                }
+                for call in message.tool_calls
+            ]
+            text = message.text
+            item: dict[str, Any] = {"role": "assistant", "content": text or (None if calls else "")}
+            if calls:
+                item["tool_calls"] = calls
+            out.append(item)
+            continue
+        for result in message.tool_results:
+            out.append(
+                {"role": "tool", "tool_call_id": result.tool_use_id, "content": result.content}
+            )
+        text = message.text
+        if text:
+            out.append({"role": "user", "content": text})
+    return out
+
+
+def _openai_tool(spec: ToolSpec) -> dict[str, Any]:
+    function: dict[str, Any] = {
+        "name": spec.name,
+        "description": spec.description,
+        "parameters": dict(spec.input_schema),
+    }
+    if spec.strict:
+        function["strict"] = True
+    return {"type": "function", "function": function}
+
+
+def _pass_through(create: Any, settings: Mapping[str, Any], kwargs: dict[str, Any]) -> None:
+    """Add ``settings`` to ``kwargs`` unchanged.
+
+    A setting the SDK method takes goes in as a keyword; one it does not (a
+    newer API field than the installed SDK knows) goes in ``extra_body``, so
+    it still reaches the API rather than failing locally.
+    """
+    extra: dict[str, Any] = {}
+    for key, value in settings.items():
+        if key != "extra_body" and _accepts_keyword(create, key):
+            kwargs[key] = value
+        elif key != "extra_body":
+            extra[key] = value
+    given = settings.get("extra_body")
+    if isinstance(given, Mapping) or extra:
+        kwargs["extra_body"] = {**(dict(given) if isinstance(given, Mapping) else {}), **extra}
+
+
 __all__ = [
     "ModelProvider",
     "CallableProvider",
@@ -2219,6 +2803,8 @@ __all__ = [
     "RefusedResponseError",
     "EmptyResponseError",
     "StructuredOutputUnsupported",
+    "ToolCallingUnsupported",
+    "SettingSpec",
     "TokenUsage",
     "RateLimiter",
     "DEFAULT_MODELS",

@@ -66,6 +66,17 @@ def test_the_optimization_example_saves_and_reloads_its_winner():
     assert "Reloaded from the file, answer for Japan: Tokyo" in out
 
 
+def test_the_harness_example_governs_every_crossing_and_tunes():
+    out = _run(REPO_ROOT / "examples" / "20_harness_offline.py").stdout
+    assert "result read_notes    block" in out
+    assert "the result of 'read_notes' was flagged: prompt_injection" in out
+    assert "call   refund        block (approved: False)" in out
+    assert "call   close_account block" in out
+    assert "call   refund        allow (approved: True)" in out
+    assert "best score 0.00 -> 1.00" in out
+    assert "tuned agent: Order 1045 is lost." in out
+
+
 def _cli(*args: str, cwd: Path) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(REPO_ROOT), env.get("PYTHONPATH")]))

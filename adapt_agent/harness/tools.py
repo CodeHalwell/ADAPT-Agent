@@ -1,0 +1,946 @@
+"""Tools for the harness: ``@tool``, JSON Schema from type hints, argument checks.
+
+A tool is a plain function (or ``async def``) whose signature is its contract::
+
+    @tool
+    def get_weather(city: str, unit: Literal["c", "f"] = "c") -> str:
+        \"\"\"Current weather for a city. Call this when the user asks about the weather now.
+
+        Args:
+            city: The city name, e.g. "Leeds".
+            unit: Temperature unit.
+        \"\"\"
+
+The schema the model sees is built from the parameters' type hints, and the
+descriptions from the docstring (its summary, and a Google-style ``Args:``
+section). Supported types: ``str``, ``int``, ``float``, ``bool``, ``None``,
+``list[T]`` and other sequences, ``tuple``, ``set``, ``dict[str, T]``,
+``Literal``, ``Enum``, ``Optional`` / unions, ``Annotated[T, "description"]``,
+dataclasses, ``TypedDict``, and anything with ``model_json_schema()`` (a
+Pydantic model, detected by that method so Pydantic is never imported).
+
+**Arguments are checked before anything else.** Both Anthropic and OpenAI warn
+that a model can produce invalid or incomplete arguments, so a call whose
+arguments do not match the schema is not run: the model gets an error result
+naming the bad fields and can try again. Valid arguments are then converted to
+the annotated types (a dict to a dataclass, a value to an ``Enum``) before the
+function is called.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import collections.abc as abc
+import dataclasses
+import enum
+import inspect
+import json
+import math
+import re
+import types
+import typing
+from collections.abc import Callable, Mapping
+from typing import Any, Literal, TypeVar, Union, get_args, get_origin, overload
+
+from adapt_agent.core.messages import ToolSpec
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+#: Names both Anthropic and OpenAI accept for a tool.
+_TOOL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+#: Most argument errors reported for one call; the rest are summarised.
+_MAX_ERRORS = 8
+
+_UNION_TYPES: tuple[Any, ...] = (Union,)
+if hasattr(types, "UnionType"):  # Python 3.10+: ``int | None``
+    _UNION_TYPES = (Union, types.UnionType)
+
+_SEQUENCE_ORIGINS = (
+    list,
+    abc.Sequence,
+    abc.MutableSequence,
+    abc.Iterable,
+    abc.Collection,
+)
+_SET_ORIGINS = (set, frozenset, abc.Set, abc.MutableSet)
+_MAPPING_ORIGINS = (dict, abc.Mapping, abc.MutableMapping)
+
+_ANNOTATED = getattr(typing, "Annotated", None)
+
+
+class ToolDefinitionError(TypeError):
+    """A function cannot be turned into a tool (an unsupported type hint, say)."""
+
+
+@dataclasses.dataclass(eq=False)
+class Tool:
+    """A function the model may call.
+
+    Usually made with :func:`tool`; construct one directly to supply your own
+    ``input_schema``. Calling the ``Tool`` calls the function, so a decorated
+    function is still usable (and testable) as itself.
+
+    Args:
+        fn: The function. ``async def`` functions are awaited; plain ones run
+            on a worker thread so a slow tool does not stall the loop.
+        name: The name the model calls it by (letters, digits, ``_`` and
+            ``-``; at most 64 characters).
+        description: What the tool does and when to call it. Tunable: the
+            harness exposes it as a prompt parameter.
+        input_schema: A JSON Schema object for the arguments.
+        strict: Ask the provider to guarantee arguments that match the schema.
+            The schema is then built in the form strict mode requires (every
+            property listed as required, optional ones nullable).
+        parallel_safe: The tool only reads, so it may run concurrently with
+            others. Recorded now; used once concurrent execution arrives.
+        timeout: Seconds the call may take before it is abandoned and the model
+            is told it timed out. A plain function keeps running on its worker
+            thread after that (Python cannot stop a thread), so a tool that must
+            stop should enforce its own deadline.
+        untrusted: Mark the tool's results as a taint source (reserved; the
+            gate screens every result regardless).
+    """
+
+    fn: Callable[..., Any]
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+    strict: bool = False
+    parallel_safe: bool = False
+    timeout: float | None = None
+    untrusted: bool = False
+    #: The schema arguments are checked against, when it differs from
+    #: ``input_schema`` (a strict tool accepts omitted optional arguments).
+    validation_schema: dict[str, Any] | None = dataclasses.field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not _TOOL_NAME.match(self.name):
+            raise ToolDefinitionError(
+                f"tool name {self.name!r} must be 1-64 letters, digits, '_' or '-'"
+            )
+        if self.timeout is not None and (
+            isinstance(self.timeout, bool)
+            or not isinstance(self.timeout, (int, float))
+            or not self.timeout > 0
+        ):
+            raise ToolDefinitionError(f"timeout must be a positive number, not {self.timeout!r}")
+        if not isinstance(self.input_schema, Mapping):
+            raise ToolDefinitionError("input_schema must be a JSON Schema object (a mapping)")
+        self.input_schema = dict(self.input_schema)
+        self._params = _signature_params(self.fn)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self.fn(*args, **kwargs)
+
+    def __repr__(self) -> str:
+        return f"Tool(name={self.name!r})"
+
+    def spec(self) -> ToolSpec:
+        """The tool as the model is told about it."""
+        return ToolSpec(self.name, self.description, self.input_schema, self.strict)
+
+    def copy(self) -> Tool:
+        """A copy, so tuning one agent's description leaves another's alone."""
+        return dataclasses.replace(
+            self,
+            input_schema=dict(self.input_schema),
+            validation_schema=(
+                None if self.validation_schema is None else dict(self.validation_schema)
+            ),
+        )
+
+    def prepare(self, arguments: Mapping[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
+        """Check ``arguments`` against the schema and convert them for the call.
+
+        Returns ``(kwargs, [])`` when the call may go ahead, or ``(None,
+        errors)``, each error naming a field and what was wrong with it (never
+        the value itself).
+        """
+        if "_raw" in arguments and len(arguments) == 1 and "_raw" not in self._params:
+            return None, ["the arguments were not a JSON object"]
+        errors = validate(self.validation_schema or self.input_schema, dict(arguments))
+        if errors:
+            return None, errors
+        kwargs: dict[str, Any] = {}
+        for key, value in arguments.items():
+            param = self._params.get(key)
+            if param is None:
+                kwargs[key] = value  # accepted by **kwargs or by a hand-written schema
+                continue
+            if (
+                value is None
+                and param.default is not inspect.Parameter.empty
+                and not _accepts_none(param.annotation)
+            ):
+                continue  # strict mode's "null" for an optional argument: use the default
+            try:
+                kwargs[key] = _coerce(param.annotation, value)
+            except Exception as exc:  # noqa: BLE001 - reported to the model, not raised
+                return None, [f"{key}: {_short_error(exc)}"]
+        return kwargs, []
+
+    async def ainvoke(self, kwargs: Mapping[str, Any]) -> Any:
+        """Run the tool with prepared arguments, honouring ``timeout``.
+
+        Raises:
+            asyncio.TimeoutError: The call took longer than ``timeout``.
+        """
+        call: Any
+        if _is_async_callable(self.fn):
+            call = self.fn(**kwargs)
+        else:
+            call = asyncio.to_thread(self.fn, **kwargs)
+        result = await (asyncio.wait_for(call, self.timeout) if self.timeout else call)
+        if inspect.isawaitable(result):  # a plain function that returned a coroutine
+            result = await (asyncio.wait_for(result, self.timeout) if self.timeout else result)
+        return result
+
+
+@overload
+def tool(fn: _F, /) -> Tool: ...
+
+
+@overload
+def tool(
+    *,
+    name: str | None = None,
+    description: str | None = None,
+    strict: bool = False,
+    parallel_safe: bool = False,
+    timeout: float | None = None,
+    untrusted: bool = False,
+) -> Callable[[_F], Tool]: ...
+
+
+def tool(
+    fn: Callable[..., Any] | None = None,
+    /,
+    *,
+    name: str | None = None,
+    description: str | None = None,
+    strict: bool = False,
+    parallel_safe: bool = False,
+    timeout: float | None = None,
+    untrusted: bool = False,
+) -> Tool | Callable[[Callable[..., Any]], Tool]:
+    """Turn a function into a :class:`Tool`, as ``@tool`` or ``@tool(...)``.
+
+    Args:
+        name: Defaults to the function's name.
+        description: Defaults to the docstring's text before its ``Args:``
+            section. A tool with neither is refused: the description is how
+            the model knows when to call it.
+        strict: See :class:`Tool`.
+        parallel_safe: See :class:`Tool`.
+        timeout: See :class:`Tool`.
+        untrusted: See :class:`Tool`.
+
+    Raises:
+        ToolDefinitionError: A parameter's type hint has no JSON Schema form,
+            the function takes ``*args``, or there is no description.
+    """
+
+    def build(func: Callable[..., Any]) -> Tool:
+        summary, arg_docs = _parse_docstring(inspect.getdoc(func) or "")
+        text = description if description is not None else summary
+        if not text or not text.strip():
+            raise ToolDefinitionError(
+                f"tool {getattr(func, '__name__', func)!r} needs a description: write a "
+                "docstring or pass description="
+            )
+        return Tool(
+            fn=func,
+            name=name or getattr(func, "__name__", ""),
+            description=text.strip(),
+            input_schema=function_schema(func, strict=strict, arg_docs=arg_docs),
+            validation_schema=(
+                function_schema(func, strict=True, arg_docs=arg_docs, lenient=True)
+                if strict
+                else None
+            ),
+            strict=strict,
+            parallel_safe=parallel_safe,
+            timeout=timeout,
+            untrusted=untrusted,
+        )
+
+    return build(fn) if fn is not None else build
+
+
+def as_tool(value: Tool | Callable[..., Any]) -> Tool:
+    """``value`` if it is a :class:`Tool`, else ``tool(value)``."""
+    return value if isinstance(value, Tool) else tool(value)
+
+
+# -- schema generation ------------------------------------------------------------
+
+
+def function_schema(
+    fn: Callable[..., Any],
+    *,
+    strict: bool = False,
+    arg_docs: Mapping[str, str] | None = None,
+    lenient: bool = False,
+) -> dict[str, Any]:
+    """The JSON Schema for ``fn``'s parameters.
+
+    Parameters without a default are required. In ``strict`` form every
+    parameter is listed as required and the optional ones also accept
+    ``null``, which the call turns back into the default. ``lenient`` is the
+    form strict-mode arguments are *checked* against: optional parameters
+    accept ``null`` but may also be left out, as a model without strict
+    decoding may do.
+    """
+    mode = "lenient" if lenient else "strict" if strict else "plain"
+    params = _signature_params(fn)
+    if arg_docs is None:
+        arg_docs = _parse_docstring(inspect.getdoc(fn) or "")[1]
+    defs: dict[str, Any] = {}
+    properties: dict[str, Any] = {}
+    required: list[str] = []
+    extra: Any = False
+    for param in inspect.signature(fn).parameters.values():
+        if param.kind is inspect.Parameter.VAR_POSITIONAL:
+            raise ToolDefinitionError(
+                f"tool {getattr(fn, '__name__', fn)!r} takes *{param.name}; a tool's "
+                "arguments arrive by name, so use named parameters"
+            )
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            annotation = params.get(f"**{param.name}")
+            extra = (
+                True
+                if annotation is None or annotation.annotation is inspect.Parameter.empty
+                else _schema(annotation.annotation, defs, mode, set())
+            )
+            continue
+        if param.kind is inspect.Parameter.POSITIONAL_ONLY:
+            raise ToolDefinitionError(
+                f"tool {getattr(fn, '__name__', fn)!r} has the positional-only parameter "
+                f"{param.name!r}; a tool's arguments arrive by name"
+            )
+    for key, param in params.items():
+        if key.startswith("**"):
+            continue
+        schema = _schema(param.annotation, defs, mode, set())
+        doc = arg_docs.get(key)
+        if doc and "description" not in schema:
+            schema = {**schema, "description": doc}
+        optional = param.default is not inspect.Parameter.empty
+        if optional and mode != "plain":
+            schema = _nullable(schema)
+        properties[key] = schema
+        if not optional or mode == "strict":
+            required.append(key)
+    out: dict[str, Any] = {"type": "object", "properties": properties}
+    if required:
+        out["required"] = required
+    out["additionalProperties"] = extra
+    if defs:
+        out["$defs"] = defs
+    return out
+
+
+def _schema(tp: Any, defs: dict[str, Any], mode: str, seen: set[int]) -> dict[str, Any]:
+    if tp is inspect.Parameter.empty or tp is Any or tp is object:
+        return {}
+    if tp is None or tp is type(None):
+        return {"type": "null"}
+    if isinstance(tp, str):
+        raise ToolDefinitionError(
+            f"cannot resolve the type hint {tp!r}: a string annotation (or one under "
+            "'from __future__ import annotations') must name a type the tool's module "
+            "can import, not one defined inside a function"
+        )
+    origin = get_origin(tp)
+    args = get_args(tp)
+    if _ANNOTATED is not None and origin is _ANNOTATED:
+        schema = _schema(args[0], defs, mode, seen)
+        notes = [meta for meta in args[1:] if isinstance(meta, str)]
+        return {**schema, "description": " ".join(notes)} if notes else schema
+    if origin in _UNION_TYPES:
+        members = [arg for arg in args if arg is not type(None)]
+        schemas = [_schema(arg, defs, mode, seen) for arg in members]
+        if len(members) < len(args):
+            schemas.append({"type": "null"})
+        return schemas[0] if len(schemas) == 1 else {"anyOf": schemas}
+    if origin is Literal:
+        values = list(args)
+        literal: dict[str, Any] = {"enum": values}
+        kinds = {_json_type(value) for value in values}
+        if len(kinds) == 1 and None not in kinds:
+            literal["type"] = kinds.pop()
+        return literal
+    if tp is bool:
+        return {"type": "boolean"}
+    if tp is int:
+        return {"type": "integer"}
+    if tp is float:
+        return {"type": "number"}
+    if tp is str:
+        return {"type": "string"}
+    if tp in (list, abc.Sequence, abc.Iterable) or (
+        origin in _SEQUENCE_ORIGINS and origin is not None
+    ):
+        item = _schema(args[0], defs, mode, seen) if args else {}
+        return {"type": "array", "items": item} if item else {"type": "array"}
+    if tp is tuple or origin is tuple:
+        if not args:
+            return {"type": "array"}
+        if len(args) == 2 and args[1] is Ellipsis:
+            return {"type": "array", "items": _schema(args[0], defs, mode, seen)}
+        return {
+            "type": "array",
+            "prefixItems": [_schema(arg, defs, mode, seen) for arg in args],
+            "minItems": len(args),
+            "maxItems": len(args),
+        }
+    if tp in (set, frozenset) or origin in _SET_ORIGINS:
+        schema = {"type": "array", "uniqueItems": True}
+        if args:
+            schema["items"] = _schema(args[0], defs, mode, seen)
+        return schema
+    if tp in (dict, abc.Mapping) or origin in _MAPPING_ORIGINS:
+        schema = {"type": "object"}
+        if len(args) == 2:
+            if args[0] is not str:
+                raise ToolDefinitionError(f"{tp!r}: JSON object keys are strings")
+            value = _schema(args[1], defs, mode, seen)
+            schema["additionalProperties"] = value if value else True
+        return schema
+    if isinstance(tp, type) and issubclass(tp, enum.Enum):
+        values = [member.value for member in tp]
+        schema = {"enum": values}
+        kinds = {_json_type(value) for value in values}
+        if len(kinds) == 1 and None not in kinds:
+            schema["type"] = kinds.pop()
+        return schema
+    if id(tp) in seen:
+        raise ToolDefinitionError(f"{tp!r} refers to itself; recursive types are not supported")
+    if isinstance(tp, type) and dataclasses.is_dataclass(tp):
+        hints = _hints(tp)
+        properties: dict[str, Any] = {}
+        required: list[str] = []
+        for field in dataclasses.fields(tp):
+            if not field.init:
+                continue
+            prop = _schema(hints.get(field.name, Any), defs, mode, seen | {id(tp)})
+            has_default = (
+                field.default is not dataclasses.MISSING
+                or field.default_factory is not dataclasses.MISSING
+            )
+            if has_default and mode != "plain":
+                prop = _nullable(prop)
+            properties[field.name] = prop
+            if not has_default or mode == "strict":
+                required.append(field.name)
+        return _object(properties, required, tp)
+    if _is_typeddict(tp):
+        hints = _hints(tp)
+        required_keys = set(getattr(tp, "__required_keys__", hints))
+        properties = {}
+        required = []
+        for key, hint in hints.items():
+            prop = _schema(hint, defs, mode, seen | {id(tp)})
+            if key not in required_keys and mode != "plain":
+                prop = _nullable(prop)
+            properties[key] = prop
+            if key in required_keys or mode == "strict":
+                required.append(key)
+        return _object(properties, required, tp)
+    model_schema = getattr(tp, "model_json_schema", None)
+    if callable(model_schema):
+        schema = dict(model_schema())
+        nested = schema.pop("$defs", None)
+        if isinstance(nested, Mapping):
+            defs.update(nested)
+        return schema
+    raise ToolDefinitionError(f"no JSON Schema form for the type hint {tp!r}")
+
+
+def _object(properties: dict[str, Any], required: list[str], tp: Any) -> dict[str, Any]:
+    schema: dict[str, Any] = {"type": "object", "properties": properties}
+    if required:
+        schema["required"] = required
+    schema["additionalProperties"] = False
+    doc = inspect.getdoc(tp)
+    generated = (
+        dataclasses.is_dataclass(tp)
+        and doc is not None
+        and doc.startswith(f"{getattr(tp, '__name__', '')}(")
+    )
+    if doc and not generated and doc != inspect.getdoc(dict):
+        schema["description"] = _parse_docstring(doc)[0]
+    return schema
+
+
+def _nullable(schema: dict[str, Any]) -> dict[str, Any]:
+    """``schema`` that also accepts ``null``."""
+    if not schema or _allows_null(schema):
+        return schema
+    note = schema.get("description")
+    inner = {k: v for k, v in schema.items() if k != "description"}
+    out: dict[str, Any] = {"anyOf": [inner, {"type": "null"}]}
+    if note:
+        out["description"] = note
+    return out
+
+
+def _allows_null(schema: Mapping[str, Any]) -> bool:
+    kind = schema.get("type")
+    if kind == "null" or (isinstance(kind, list) and "null" in kind):
+        return True
+    return any(
+        isinstance(option, Mapping) and _allows_null(option) for option in schema.get("anyOf", ())
+    )
+
+
+def _json_type(value: Any) -> str | None:
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    return None
+
+
+def _is_typeddict(tp: Any) -> bool:
+    return (
+        isinstance(tp, type)
+        and issubclass(tp, dict)
+        and hasattr(tp, "__required_keys__")
+        and hasattr(tp, "__annotations__")
+    )
+
+
+def _hints(obj: Any) -> dict[str, Any]:
+    try:
+        return typing.get_type_hints(obj, include_extras=True)
+    except Exception as exc:  # noqa: BLE001 - an unresolvable forward reference
+        raise ToolDefinitionError(f"cannot resolve the type hints of {obj!r}: {exc}") from exc
+
+
+def _signature_params(fn: Callable[..., Any]) -> dict[str, inspect.Parameter]:
+    """Named parameters with their *resolved* annotations (``**kw`` as ``"**kw"``)."""
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return {}
+    target = fn if inspect.isfunction(fn) or inspect.ismethod(fn) else type(fn).__call__
+    try:
+        hints = typing.get_type_hints(target, include_extras=True)
+    except Exception:  # noqa: BLE001 - fall back to the raw annotations
+        hints = {}
+    out: dict[str, inspect.Parameter] = {}
+    for param in signature.parameters.values():
+        if param.kind is inspect.Parameter.VAR_POSITIONAL:
+            continue
+        annotation = hints.get(param.name, param.annotation)
+        key = f"**{param.name}" if param.kind is inspect.Parameter.VAR_KEYWORD else param.name
+        out[key] = param.replace(annotation=annotation)
+    return out
+
+
+_SECTION = re.compile(
+    r"^(Args|Arguments|Parameters|Params|Keyword Args|Returns?|Yields?|Raises|Examples?|"
+    r"Notes?|Attributes|See Also|Warnings?|References)\s*:\s*$",
+    re.IGNORECASE,
+)
+_ARG_LINE = re.compile(r"^(\s+)\*{0,2}([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*:\s*(.*)$")
+
+
+def _parse_docstring(doc: str) -> tuple[str, dict[str, str]]:
+    """``(summary, {argument: description})`` from a Google-style docstring."""
+    summary: list[str] = []
+    arguments: dict[str, str] = {}
+    section: str | None = None
+    current: str | None = None
+    indent: int | None = None
+    for line in doc.splitlines():
+        heading = _SECTION.match(line)
+        if heading and not line[:1].isspace():
+            section = heading.group(1).lower()
+            current, indent = None, None
+            continue
+        if section is None:
+            summary.append(line)
+            continue
+        if section not in ("args", "arguments", "parameters", "params", "keyword args"):
+            continue
+        match = _ARG_LINE.match(line)
+        if match and (indent is None or len(match.group(1)) <= indent):
+            indent = len(match.group(1))
+            current = match.group(2)
+            arguments[current] = match.group(3).strip()
+        elif current is not None and line.strip():
+            arguments[current] = f"{arguments[current]} {line.strip()}".strip()
+    return "\n".join(summary).strip(), arguments
+
+
+# -- validation -----------------------------------------------------------------
+
+
+def validate(schema: Mapping[str, Any], value: Any) -> list[str]:
+    """Check ``value`` against a JSON Schema; return the problems found.
+
+    Covers what tool schemas use: ``type``, ``enum``, ``const``,
+    ``properties``, ``required``, ``additionalProperties``, ``items``,
+    ``prefixItems``, ``minItems``/``maxItems``, ``uniqueItems``,
+    ``minLength``/``maxLength``, ``pattern``, the numeric bounds, ``anyOf``,
+    ``oneOf`` (as ``anyOf``), ``allOf`` and local ``$ref``. Unknown keywords
+    are ignored. Messages name the field and the expected form, never the value.
+    """
+    errors: list[str] = []
+    _check(schema, value, "", schema, errors, 0)
+    if len(errors) > _MAX_ERRORS:
+        errors = [*errors[:_MAX_ERRORS], f"... and {len(errors) - _MAX_ERRORS} more"]
+    return errors
+
+
+def _check(
+    schema: Any, value: Any, path: str, root: Mapping[str, Any], errors: list[str], depth: int
+) -> None:
+    if not isinstance(schema, Mapping) or not schema:
+        return
+    if depth > 64:
+        errors.append(f"{_label(path)}: nested too deeply to check")
+        return
+    ref = schema.get("$ref")
+    if isinstance(ref, str):
+        target = _resolve(root, ref)
+        if target is None:
+            errors.append(f"{_label(path)}: the schema refers to {ref!r}, which is not defined")
+            return
+        _check(target, value, path, root, errors, depth + 1)
+        return
+    options = schema.get("anyOf") or schema.get("oneOf")
+    if isinstance(options, list) and options:
+        if not any(not _problems(option, value, root, depth) for option in options):
+            errors.append(f"{_label(path)}: matches none of the allowed forms")
+            return
+    for part in schema.get("allOf", ()) or ():
+        _check(part, value, path, root, errors, depth + 1)
+    if "enum" in schema and not any(_same(value, allowed) for allowed in schema["enum"]):
+        errors.append(f"{_label(path)}: must be one of {_short(schema['enum'])}")
+        return
+    if "const" in schema and not _same(value, schema["const"]):
+        errors.append(f"{_label(path)}: must be {_short(schema['const'])}")
+        return
+    kind = schema.get("type")
+    if kind is not None:
+        kinds = [kind] if isinstance(kind, str) else list(kind)
+        if not any(_is_type(value, k) for k in kinds):
+            errors.append(f"{_label(path)}: expected {' or '.join(kinds)}, got {_type_name(value)}")
+            return
+    if isinstance(value, Mapping):
+        properties = schema.get("properties") or {}
+        for key in schema.get("required", ()) or ():
+            if key not in value:
+                errors.append(f"{_join(path, key)}: missing (required)")
+        extra = schema.get("additionalProperties", True)
+        for key, item in value.items():
+            if key in properties:
+                _check(properties[key], item, _join(path, key), root, errors, depth + 1)
+            elif extra is False:
+                errors.append(f"{_join(path, str(key))}: not an accepted field")
+            elif isinstance(extra, Mapping):
+                _check(extra, item, _join(path, str(key)), root, errors, depth + 1)
+    elif isinstance(value, (list, tuple)):
+        _check_array(schema, value, path, root, errors, depth)
+    elif isinstance(value, str):
+        _check_string(schema, value, path, errors)
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        _check_number(schema, value, path, errors)
+
+
+def _check_array(
+    schema: Mapping[str, Any],
+    value: list[Any] | tuple[Any, ...],
+    path: str,
+    root: Mapping[str, Any],
+    errors: list[str],
+    depth: int,
+) -> None:
+    low, high = schema.get("minItems"), schema.get("maxItems")
+    if isinstance(low, int) and len(value) < low:
+        errors.append(f"{_label(path)}: needs at least {low} items, got {len(value)}")
+    if isinstance(high, int) and len(value) > high:
+        errors.append(f"{_label(path)}: takes at most {high} items, got {len(value)}")
+    if schema.get("uniqueItems"):
+        seen: list[Any] = []
+        for item in value:
+            if any(_same(item, other) for other in seen):
+                errors.append(f"{_label(path)}: items must be unique")
+                break
+            seen.append(item)
+    prefix = schema.get("prefixItems")
+    items = schema.get("items")
+    for index, item in enumerate(value):
+        if isinstance(prefix, list) and index < len(prefix):
+            part = prefix[index]
+        else:
+            part = items
+        if isinstance(part, Mapping):
+            _check(part, item, f"{path}[{index}]", root, errors, depth + 1)
+
+
+def _check_string(schema: Mapping[str, Any], value: str, path: str, errors: list[str]) -> None:
+    low, high = schema.get("minLength"), schema.get("maxLength")
+    if isinstance(low, int) and len(value) < low:
+        errors.append(f"{_label(path)}: must be at least {low} characters")
+    if isinstance(high, int) and len(value) > high:
+        errors.append(f"{_label(path)}: must be at most {high} characters")
+    pattern = schema.get("pattern")
+    if isinstance(pattern, str):
+        try:
+            matched = re.search(pattern, value) is not None
+        except re.error:
+            matched = True  # a pattern Python cannot read is not the model's fault
+        if not matched:
+            errors.append(f"{_label(path)}: does not match the required pattern")
+
+
+def _check_number(schema: Mapping[str, Any], value: float, path: str, errors: list[str]) -> None:
+    for key, test, word in (
+        ("minimum", lambda v, b: v >= b, "at least"),
+        ("maximum", lambda v, b: v <= b, "at most"),
+        ("exclusiveMinimum", lambda v, b: v > b, "greater than"),
+        ("exclusiveMaximum", lambda v, b: v < b, "less than"),
+    ):
+        bound = schema.get(key)
+        if (
+            isinstance(bound, (int, float))
+            and not isinstance(bound, bool)
+            and not test(value, bound)
+        ):
+            errors.append(f"{_label(path)}: must be {word} {bound}")
+
+
+def _problems(schema: Any, value: Any, root: Mapping[str, Any], depth: int) -> list[str]:
+    found: list[str] = []
+    _check(schema, value, "", root, found, depth + 1)
+    return found
+
+
+def _resolve(root: Mapping[str, Any], ref: str) -> Any:
+    if not ref.startswith("#"):
+        return None
+    node: Any = root
+    for part in ref.lstrip("#").split("/"):
+        if not part:
+            continue
+        part = part.replace("~1", "/").replace("~0", "~")
+        if not isinstance(node, Mapping) or part not in node:
+            return None
+        node = node[part]
+    return node
+
+
+def _is_type(value: Any, kind: str) -> bool:
+    if kind == "string":
+        return isinstance(value, str)
+    if kind == "boolean":
+        return isinstance(value, bool)
+    if kind == "null":
+        return value is None
+    if kind == "integer":
+        if isinstance(value, bool):
+            return False
+        return isinstance(value, int) or (
+            isinstance(value, float) and math.isfinite(value) and value.is_integer()
+        )
+    if kind == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if kind == "array":
+        return isinstance(value, (list, tuple))
+    if kind == "object":
+        return isinstance(value, Mapping)
+    return True  # an unknown type keyword constrains nothing
+
+
+def _type_name(value: Any) -> str:
+    if value is None:
+        return "null"
+    return _json_type(value) or (
+        "array"
+        if isinstance(value, (list, tuple))
+        else "object" if isinstance(value, Mapping) else type(value).__name__
+    )
+
+
+def _same(a: Any, b: Any) -> bool:
+    """JSON equality: ``True`` is not ``1``."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a == b
+    try:
+        return bool(a == b)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _label(path: str) -> str:
+    return path or "arguments"
+
+
+def _join(path: str, key: str) -> str:
+    return f"{path}.{key}" if path else key
+
+
+def _short(value: Any, limit: int = 120) -> str:
+    text = json.dumps(value, ensure_ascii=False, default=str)
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _short_error(exc: BaseException, limit: int = 200) -> str:
+    text = f"{type(exc).__name__}: {exc}".strip()
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+# -- converting validated arguments ----------------------------------------------
+
+
+def _coerce(tp: Any, value: Any) -> Any:
+    """``value`` (valid JSON for ``tp``'s schema) converted to ``tp``."""
+    if value is None or tp is inspect.Parameter.empty or tp is Any or isinstance(tp, str):
+        return value
+    origin = get_origin(tp)
+    args = get_args(tp)
+    if _ANNOTATED is not None and origin is _ANNOTATED:
+        return _coerce(args[0], value)
+    if origin in _UNION_TYPES:
+        members = [arg for arg in args if arg is not type(None)]
+        if len(members) == 1:
+            return _coerce(members[0], value)
+        for member in members:
+            if not validate(_schema(member, {}, "plain", set()), value):
+                return _coerce(member, value)
+        return value
+    if tp is int and isinstance(value, float):
+        return int(value)
+    if tp is float and isinstance(value, int) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(tp, type) and issubclass(tp, enum.Enum):
+        return tp(value)
+    if isinstance(value, list):
+        item = args[0] if args else Any
+        if tp is tuple or origin is tuple:
+            if len(args) == 2 and args[1] is Ellipsis:
+                return tuple(_coerce(args[0], v) for v in value)
+            if args:
+                return tuple(_coerce(a, v) for a, v in zip(args, value, strict=False))
+            return tuple(value)
+        if tp in (set, frozenset) or origin in _SET_ORIGINS:
+            kind = frozenset if (tp is frozenset or origin is frozenset) else set
+            return kind(_coerce(item, v) for v in value)
+        return [_coerce(item, v) for v in value]
+    if isinstance(value, dict):
+        if isinstance(tp, type) and dataclasses.is_dataclass(tp):
+            hints = _hints(tp)
+            fields = {f.name for f in dataclasses.fields(tp) if f.init}
+            built = {
+                key: _coerce(hints.get(key, Any), item)
+                for key, item in value.items()
+                if key in fields and not (item is None and _has_default(tp, key))
+            }
+            return tp(**built)
+        validator = getattr(tp, "model_validate", None)
+        if callable(validator):
+            return validator(value)
+        if (tp in (dict, abc.Mapping) or origin in _MAPPING_ORIGINS) and len(args) == 2:
+            return {key: _coerce(args[1], item) for key, item in value.items()}
+        if _is_typeddict(tp):
+            hints = _hints(tp)
+            return {key: _coerce(hints.get(key, Any), item) for key, item in value.items()}
+    return value
+
+
+def _accepts_none(tp: Any) -> bool:
+    """Whether ``None`` is a value of the annotation itself (``int | None``, ``Any``)."""
+    if tp is inspect.Parameter.empty or tp is Any or tp is None or tp is type(None):
+        return True
+    origin = get_origin(tp)
+    args = get_args(tp)
+    if _ANNOTATED is not None and origin is _ANNOTATED:
+        return _accepts_none(args[0])
+    if origin in _UNION_TYPES:
+        return any(_accepts_none(arg) for arg in args)
+    if origin is Literal:
+        return None in args
+    return False
+
+
+def _has_default(tp: Any, name: str) -> bool:
+    for item in dataclasses.fields(tp):
+        if item.name == name:
+            return (
+                item.default is not dataclasses.MISSING
+                or item.default_factory is not dataclasses.MISSING
+            )
+    return False
+
+
+def _is_async_callable(fn: Any) -> bool:
+    return inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(
+        getattr(fn, "__call__", None)  # noqa: B004 - an instance's async __call__
+    )
+
+
+# -- results ----------------------------------------------------------------------
+
+
+def render_result(value: Any) -> tuple[str, Any]:
+    """``(text the model is shown, JSON-safe form)`` for a tool's return value.
+
+    A string is sent as it is. Anything else is sent as JSON: dataclasses and
+    objects with ``model_dump()`` are converted first, and what JSON cannot hold
+    becomes text.
+    """
+    if isinstance(value, str):
+        return value, value
+    safe = to_jsonable(value)
+    return json.dumps(safe, ensure_ascii=False, default=str), safe
+
+
+def to_jsonable(value: Any, _depth: int = 0) -> Any:
+    """``value`` as plain JSON data (dicts, lists, strings, numbers, booleans, ``None``)."""
+    if _depth > 32:
+        return str(value)
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, enum.Enum):
+        return to_jsonable(value.value, _depth + 1)
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", "replace")
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {
+            f.name: to_jsonable(getattr(value, f.name), _depth + 1)
+            for f in dataclasses.fields(value)
+        }
+    dump = getattr(value, "model_dump", None)
+    if callable(dump) and not isinstance(value, type):
+        try:
+            return to_jsonable(dump(mode="json"), _depth + 1)
+        except Exception:  # noqa: BLE001 - fall through to str()
+            pass
+    if isinstance(value, Mapping):
+        return {str(k): to_jsonable(v, _depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [to_jsonable(v, _depth + 1) for v in value]
+    return str(value)
+
+
+__all__ = [
+    "Tool",
+    "ToolDefinitionError",
+    "as_tool",
+    "function_schema",
+    "render_result",
+    "to_jsonable",
+    "tool",
+    "validate",
+]

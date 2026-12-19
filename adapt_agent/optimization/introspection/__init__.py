@@ -55,6 +55,7 @@ _FRAMEWORK_MODULES = (
     "adapt_agent.optimization.introspection.microsoft_agent_framework",
     "adapt_agent.optimization.introspection.google_adk",
     "adapt_agent.optimization.introspection.claude_agent",
+    "adapt_agent.optimization.introspection.harness",
 )
 _loaded = False
 

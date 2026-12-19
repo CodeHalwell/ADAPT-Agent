@@ -60,6 +60,20 @@ def build(kind):
     return builder.build(), editor
 
 
+def reply(kind, editor_text):
+    """What the workflow answers once the editor says ``editor_text``.
+
+    A concurrent workflow answers with both agents' messages, and its text is
+    ``AgentResponse.text``, which joins them: with nothing before
+    agent-framework-core 1.28 and with a newline from then on. The installed
+    release is asked rather than assumed.
+    """
+    if kind != "concurrent":
+        return editor_text
+    messages = [af.Message("assistant", [text]) for text in ("notes", editor_text)]
+    return af.AgentResponse(messages=messages).text
+
+
 @pytest.mark.parametrize("wrapped", [True, False])
 @pytest.mark.parametrize("kind", ["chain", "group", "sequential", "concurrent"])
 def test_workflow_changes_reach_the_model_and_replay_on_a_new_graph(kind, wrapped, tmp_path):
@@ -74,25 +88,24 @@ def test_workflow_changes_reach_the_model_and_replay_on_a_new_graph(kind, wrappe
     prompt = prompts["editor"]
     prompt.candidates = ["draft", "final"]
     baseline = target.snapshot()
-    prefix = "notes" if kind == "concurrent" else ""
     harness = EvaluationHarness(exact_match(), output_extractor=extract_output_text)
     rows = GoldenDataset.from_list(
-        [{"input": f"row{i}", "expected": prefix + "final"} for i in range(6)]
+        [{"input": f"row{i}", "expected": reply(kind, "final")} for i in range(6)]
     )
     result = GridSearchOptimizer(harness, max_evals=2, repeats=1).optimize(target, rows)
     assert result.best_config == {prompt.name: "final"}
     assert (result.baseline_score, result.best_score) == (0.0, 1.0)
     assert editor.default_options["instructions"] == "final"
-    assert framework_runner(obj)("next") == prefix + "final"
+    assert framework_runner(obj)("next") == reply(kind, "final")
     assert all(sum(m.role == "user" for m in call) == 1 for call in editor.client.calls)
     target.restore(baseline)
-    assert framework_runner(obj)("restored") == prefix + "draft"
+    assert framework_runner(obj)("restored") == reply(kind, "draft")
     path = tmp_path / "winner.json"
     result.to_config(path)
     fresh, _ = build(kind)
     replay = OptimizableAgent.from_agent(fresh.as_agent() if wrapped else fresh)
     replay.apply(load_tuned_config(path, agent=replay))
-    assert extract_output_text(replay.run("replay")) == prefix + "final"
+    assert extract_output_text(replay.run("replay")) == reply(kind, "final")
 
 
 def test_parallel_rows_are_isolated_and_live_conversation_is_preserved():

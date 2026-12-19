@@ -1,0 +1,55 @@
+"""A governed agent harness: a tool-calling loop ADAPT-Agent owns.
+
+**Experimental.** This package is outside the recorded public API while it
+settles, so it may change in any release.
+
+The seven framework integrations govern a loop someone else wrote. Here the
+loop is ADAPT-Agent's own, so the gate sits at every crossing -- the input,
+each tool call, each tool result, each call that needs approval, and the final
+answer -- at fixed points user code cannot skip. Every run returns a
+:class:`RunResult` that the evaluation stack scores directly, and the agent
+declares its tunable parameters, so the same object is run, evaluated and
+optimised::
+
+    from adapt_agent.core import GovernanceGate, ToolPolicy
+    from adapt_agent.harness import Agent, tool
+
+    @tool
+    def lookup_order(order_id: str) -> dict:
+        \"\"\"The status of an order. Call this before discussing any order.\"\"\"
+        return {"order_id": order_id, "status": "shipped"}
+
+    agent = Agent(
+        model="anthropic",
+        system_prompt="You are a concise support agent.",
+        tools=[lookup_order],
+        gate=GovernanceGate(tool_policy=ToolPolicy(allow=["lookup_order"])),
+    )
+    result = agent.run("Where is order 1042?")
+    result.output, result.trajectory.tool_names, result.cost_usd
+
+:class:`ScriptedProvider` (in :mod:`adapt_agent.harness.testing`) runs the
+same loop offline, from a script of model turns.
+"""
+
+from adapt_agent.core.messages import Message, ModelResponse, ToolSpec
+from adapt_agent.harness.agent import Agent, Approver
+from adapt_agent.harness.loop import WITHHELD
+from adapt_agent.harness.result import GateVerdict, RunResult
+from adapt_agent.harness.testing import ScriptedProvider
+from adapt_agent.harness.tools import Tool, ToolDefinitionError, tool
+
+__all__ = [
+    "WITHHELD",
+    "Agent",
+    "Approver",
+    "GateVerdict",
+    "Message",
+    "ModelResponse",
+    "RunResult",
+    "ScriptedProvider",
+    "Tool",
+    "ToolDefinitionError",
+    "ToolSpec",
+    "tool",
+]
