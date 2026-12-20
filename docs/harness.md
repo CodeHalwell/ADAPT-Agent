@@ -744,5 +744,7 @@ all with the GenAI semantic conventions' attributes (Gemini's calls are
 
 ## Not yet available
 
-Planned, and listed in the design: run logs that can be harvested into golden
-datasets, sub-agents, MCP tools and taint tracking of untrusted results.
+Planned, and listed in the design's roadmap: typed output, injected
+dependencies and token or cost budgets; run logs and a built-in optimisation
+loop; MCP tools, sub-agents and taint tracking of untrusted results; runs that
+pause for approval and resume; and governed composition of several agents.
