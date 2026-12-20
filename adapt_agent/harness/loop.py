@@ -6,46 +6,95 @@ One run, in order::
     gate.review_input(history + input)          blocked -> SecurityBlockedError; nothing runs
     messages = few_shot + history + [user(input)]
     each turn:
+        (Summarize policy, once the conversation is long enough: the model
+         summarises it; gate.review_input(summary, state), and when streamed
+         gate.review_output(summary); passed -> the conversation becomes one
+         user message holding the summary)
+        before_model hooks                       may answer in place of the model
         response = model.respond(messages, tools, system, **settings)
+        after_model hooks                        may replace the response
         append the response verbatim
         act on its stop reason
+        (streamed: screen the turn's text with gate.review_output, then emit it)
         run each tool call (below); append one user message holding every result, in order
     gate.review_output(final text)               blocked -> SecurityBlockedError
+    (streamed: emit the final text only now)
 
 and for each tool call, inside an ``execute_tool`` span::
 
-    unknown tool, or arguments that fail the schema -> error result; not run
+    unknown tool                                    -> error result; not run
+    before_tool hooks                               may replace the arguments
+    arguments that fail the schema                  -> error result; not run
     gate.check_tool_call                            ask -> the approver, or block
     blocked                                         -> error result carrying decision.reason
     run the tool with its timeout                   exception -> error result
+    after_tool hooks                                may replace the value
     gate.check_tool_result                          blocked -> "[withheld by ADAPT-Agent: ...]"
 
+Calls to ``parallel_safe`` tools that come one after another run as a group:
+their tools overlap, but everything up to and including the approval still
+runs one call at a time, in call order.
+
 The order is fixed. The gate is not a hook: user code cannot reorder or skip
-it. A :class:`~adapt_agent.exceptions.SecurityBlockedError` raised inside a
-tool is never turned into a tool result; it ends the run.
+it, and every hook runs before the check it sits beside, so the gate always
+sees what will run and what the model will see. A
+:class:`~adapt_agent.exceptions.SecurityBlockedError` raised inside a tool is
+never turned into a tool result; it ends the run.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
+import dataclasses
 import inspect
 import logging
 import time
 import uuid
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from collections.abc import AsyncGenerator, Callable, Coroutine, Sequence
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from adapt_agent.core.governance import ALLOW, ASK, BLOCK, GovernanceGate, ToolDecision
 from adapt_agent.core.messages import (
     TRUNCATED_STOP_REASONS,
+    Block,
     Message,
     ModelResponse,
+    TextBlock,
     ToolResultBlock,
     ToolUseBlock,
 )
 from adapt_agent.exceptions import SecurityBlockedError
-from adapt_agent.harness.result import GateVerdict, RunResult
+from adapt_agent.harness._redaction import hide_call, hide_text, public_messages
+from adapt_agent.harness.context import (
+    CONTINUE,
+    SUMMARY_FRAME,
+    estimate_tokens,
+    summarizer,
+    summary_request,
+    summary_text,
+)
+from adapt_agent.harness.events import (
+    Event,
+    RunFinished,
+    Summarized,
+    TextEvent,
+    TextWithheld,
+    ToolFinished,
+    ToolStarted,
+)
+from adapt_agent.harness.hooks import (
+    POINTS,
+    HookContext,
+    ModelRequest,
+    hooks_at,
+    run_after_model,
+    run_after_tool,
+    run_before_model,
+    run_before_tool,
+)
+from adapt_agent.harness.result import GateVerdict, RunResult, Summary
 from adapt_agent.harness.tools import Tool, render_result
 from adapt_agent.integrations._common import _end_trace_error, error_summary, gate_view
 from adapt_agent.optimization.extractors import ToolCall, Trajectory
@@ -55,6 +104,8 @@ if TYPE_CHECKING:
     from adapt_agent.harness.agent import Agent
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 #: What the model is shown in place of a result the gate withheld. ``{tool}``
 #: is the tool's name and ``{threats}`` the gate's threat labels -- never any of
@@ -67,11 +118,48 @@ OPERATION = "harness.run"
 _TIMEOUTS = (asyncio.TimeoutError, TimeoutError)
 
 
+class _DeadlineReached(Exception):
+    """The run's time limit cut off what was running (see ``_Run._by_deadline``)."""
+
+
+#: ``gen_ai.provider.name`` for each built-in provider the GenAI semantic
+#: conventions name; a chat span for any other leaves it out.
+_GENAI_PROVIDERS = {
+    "anthropic": "anthropic",
+    "openai": "openai",
+    "openai_responses": "openai",
+    "azure_openai": "azure.ai.openai",
+    "gemini": "gcp.gemini",
+    "bedrock": "aws.bedrock",
+    "groq": "groq",
+    "mistral": "mistral_ai",
+    "cohere": "cohere",
+}
+
+_LIMIT_REASONS = {
+    "max_tool_calls": "the run's tool-call limit was reached",
+    "timeout": "the run's time limit was reached",
+}
+
+#: A handled call: the result block, the value for the trajectory, the call as
+#: it ran, and whether it ran (the gate passed its arguments and the tool was
+#: called) or was answered without running.
+_Outcome = tuple[ToolResultBlock, Any, ToolUseBlock, bool]
+
+
 class _NoSpan:
     """Stands in for an observer's tool span when there is no observer."""
 
     def record(self, decision: Any, phase: str = "call") -> None:
         pass
+
+
+#: Stop reasons whose final turn's text has not been emitted yet when the
+#: turns end: the run ends on that turn. Every other way of ending (a limit, a
+#: pause) returns text an earlier turn already emitted.
+_ENDS_ON_ITS_TEXT = frozenset({"end_turn", "stop_sequence", "refusal"})
+
+_DONE = object()
 
 
 async def run(
@@ -86,12 +174,49 @@ async def run(
     return await _Run(agent, sync_model).execute(input_data, history)
 
 
+async def stream(
+    agent: Agent,
+    input_data: Any,
+    history: Sequence[Message],
+    *,
+    keep: Callable[[RunResult], object] | None = None,
+) -> AsyncGenerator[Event, None]:
+    """Run ``agent`` once, yielding events as it goes (see
+    :mod:`adapt_agent.harness.events`). Leaving the loop early cancels the run.
+
+    :class:`RunFinished` carries the result without what the gate kept from
+    view (see :meth:`_Run.public`). ``keep``, if given, is called with the full
+    result, the replay record, just before it is yielded: a session keeps that.
+    """
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    run = _Run(agent, sync_model=False, emit=queue.put_nowait)
+    task = asyncio.ensure_future(run.execute(input_data, history))
+    task.add_done_callback(lambda _: queue.put_nowait(_DONE))
+    try:
+        while (item := await queue.get()) is not _DONE:
+            yield item
+        result = task.result()  # raises the run's own error, if it failed
+        if keep is not None:
+            keep(result)
+        yield RunFinished(run.public(result))
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+
 class _Run:
-    def __init__(self, agent: Agent, sync_model: bool):
+    def __init__(self, agent: Agent, sync_model: bool, emit: Callable[[Event], None] | None = None):
         self.agent = agent
         self.provider = agent.provider
         self.sync_model = sync_model
+        #: Where events go when the run is streamed; ``None`` otherwise.
+        self.emit = emit
         self.observer = agent.observer
+        # The hooks at each point: a point with none skips building what a
+        # hook would be given.
+        self.hooks = {point: hooks_at(agent.hooks, point) for point in POINTS}
         # A view relabels the verdicts with this agent's name. It is built as a
         # plain GovernanceGate, so a subclass (with its own checks) is used as is.
         gate = agent.gate
@@ -101,18 +226,39 @@ class _Run:
             else gate
         )
         self.run_id = uuid.uuid4().hex
-        self.tools: dict[str, Tool] = {t.name: t for t in agent.tools}
-        self.specs = tuple(t.spec() for t in agent.tools)
+        offered = agent.run_tools()
+        self.tools: dict[str, Tool] = {t.name: t for t in offered}
+        self.specs = tuple(t.spec() for t in offered)
         self.system = agent.system_text()
         self.settings = agent.request_settings()
         self.messages: list[Message] = []
         self.calls: list[ToolCall] = []
+        # The places in ``calls`` of the calls that did not run.
+        self._unran: set[int] = set()
         self.decisions: list[GateVerdict] = []
         self.usage = TokenUsage()
         self.turns = 0
         self.processed = 0
-        self.model = agent.model_id or self.provider.model
+        # A model in the settings is what each call asks for (request_settings
+        # puts a tuned model_id there).
+        self.model = self.settings.get("model") or agent.model_id or self.provider.model
+        #: The model asked for; ``model`` becomes the one that answered.
+        self.requested_model = self.model
         self.deadline: float | None = None
+        # Calls in the running group whose checks are done; policy rules count
+        # them (see _state). Empty outside a group.
+        self._pending: list[ToolCall] = []
+        self._batch_failed = False
+        # In a concurrent group: each verdict's call, by its place in the group
+        # (ids can repeat, or be empty), to put the verdicts back in call order.
+        self._places: dict[int, int] = {}
+        self.summarize = summarizer(agent.context)
+        self.summaries: list[Summary] = []
+        self._summary_failed = False
+        # Leading messages a summary never replaces: the agent's examples.
+        self._kept = 0
+        # The last turn's reported size (input plus output tokens).
+        self._reported = 0
 
     # -- the run ------------------------------------------------------------------
 
@@ -131,6 +277,9 @@ class _Run:
         try:
             output, stop = await self._turns(input_data, history)
             await self.gate.areview_output(output)
+            if self.emit is not None and output and stop in _ENDS_ON_ITS_TEXT:
+                # Only now: the final answer is emitted after the output screen.
+                self.emit(TextEvent(self.turns, output, final=True))
         except BaseException as exc:  # CancelledError derives from BaseException
             if observer is not None:
                 _end_trace_error(observer, self.run_id, exc)
@@ -149,6 +298,7 @@ class _Run:
             run_id=self.run_id,
             duration_s=time.monotonic() - started,
             agent=self.agent.name,
+            summaries=list(self.summaries),
         )
 
     async def _turns(self, input_data: Any, history: Sequence[Message]) -> tuple[str, str]:
@@ -157,7 +307,14 @@ class _Run:
         await self.gate.areview_input(
             _screened_input(history, input_data), state=self._state(0, history)
         )
-        self.messages = [*([] if history else agent.example_messages()), *history, user]
+        examples = agent.example_messages()
+        if history:
+            # A session's history already starts with the examples, if it has them.
+            self._kept = len(examples) if list(history[: len(examples)]) == examples else 0
+            examples = []
+        else:
+            self._kept = len(examples)
+        self.messages = [*examples, *history, user]
         last_text = ""
         pauses = 0
         while True:
@@ -166,7 +323,11 @@ class _Run:
             if self._expired():
                 return last_text, "timeout"
             try:
+                if self.summarize is not None:
+                    await self._maybe_summarize()
                 response = await self._call_model()
+            except _DeadlineReached:
+                return last_text, "timeout"
             except _TIMEOUTS:
                 if self._expired():
                     return last_text, "timeout"
@@ -174,10 +335,12 @@ class _Run:
             self.turns += 1
             if response.usage is not None:
                 self.usage = self.usage.plus(response.usage)
+                self._reported = response.usage.input_tokens + response.usage.output_tokens
             if response.model:
                 self.model = response.model
-            self.messages.append(response.to_message())
-            calls = response.tool_calls
+            message = response.to_message()
+            self.messages.append(message)
+            calls = message.tool_calls
             if response.text:
                 last_text = response.text
             reason = response.stop_reason
@@ -193,81 +356,285 @@ class _Run:
                 )
             if reason == "refusal":
                 if calls:
-                    self._answer_unrun(calls, "the model's turn ended in a refusal")
+                    self._answer_unrun(message, "the model's turn ended in a refusal")
                 return response.text, "refusal"
             if not calls:
                 if reason == "pause_turn":
+                    await self._show(message)
                     pauses += 1
                     if pauses > agent.max_pause_turns:
                         return last_text, "pause_turn"
                     continue  # send the history back unchanged; the model resumes
                 return response.text, "stop_sequence" if reason == "stop_sequence" else "end_turn"
-            results, limit = await self._run_calls(calls)
+            await self._show(message)
+            results, limit = await self._run_calls(message)
             self.messages.append(Message("user", tuple(results)))
             if limit is not None:
                 return last_text, limit
 
-    async def _call_model(self) -> ModelResponse:
-        kwargs: dict[str, Any] = {"tools": self.specs, "system": self.system, **self.settings}
-        snapshot = tuple(self.messages)
-        call: Any
-        if self.sync_model:
-            call = asyncio.to_thread(self.provider.respond, snapshot, **kwargs)
-        else:
-            call = self.provider.arespond(snapshot, **kwargs)
+    async def _call_model(
+        self, messages: Sequence[Message] | None = None, purpose: str = "turn"
+    ) -> ModelResponse:
+        return await self._by_deadline(self._ask_model(messages, purpose))
+
+    async def _by_deadline(self, work: Coroutine[Any, Any, _T]) -> _T:
+        """``work``'s result, within the run's time limit.
+
+        Raises :class:`_DeadlineReached` if the limit cut it off. The limit's
+        own timeout says so: reading the clock afterwards would not do, as
+        asyncio runs a timer up to one clock tick early (about 16 ms on
+        Windows) and the clock can still read just short of the limit.
+        """
         remaining = self._remaining()
-        response: ModelResponse = await (
-            asyncio.wait_for(call, remaining) if remaining is not None else call
-        )
+        if remaining is None:
+            return await work
+        scope = asyncio.timeout(remaining)
+        try:
+            async with scope:
+                return await work
+        except TimeoutError as exc:
+            if scope.expired():
+                raise _DeadlineReached from exc
+            raise
+
+    async def _ask_model(
+        self, messages: Sequence[Message] | None = None, purpose: str = "turn"
+    ) -> ModelResponse:
+        """One model call (the conversation, unless ``messages`` is given),
+        with the model hooks around it."""
+        snapshot = tuple(self.messages if messages is None else messages)
+        response: ModelResponse | None = None
+        if self.hooks["before_model"]:
+            request = ModelRequest(snapshot, self.specs, self.system, self.settings, purpose)
+            response = await run_before_model(self.hooks["before_model"], self._ctx(), request)
+        if response is None:
+            if self.observer is None:
+                response = await self._provider_call(snapshot)
+            else:
+                name = self.provider.name
+                with self.observer.chat_span(
+                    self.agent.name,
+                    self.requested_model,
+                    provider=_GENAI_PROVIDERS.get(name),
+                    operation="generate_content" if name == "gemini" else "chat",
+                    parent_id=self.run_id,
+                    purpose=purpose,
+                ) as span:
+                    response = await self._provider_call(snapshot)
+                    span.record(response)
+        if self.hooks["after_model"]:
+            response = await run_after_model(self.hooks["after_model"], self._ctx(), response)
         return response
+
+    async def _provider_call(self, snapshot: tuple[Message, ...]) -> ModelResponse:
+        kwargs: dict[str, Any] = {"tools": self.specs, "system": self.system, **self.settings}
+        if self.sync_model:
+            return await asyncio.to_thread(self.provider.respond, snapshot, **kwargs)
+        return await self.provider.arespond(snapshot, **kwargs)
+
+    async def _maybe_summarize(self) -> None:
+        """Replace the conversation with a summary once it has grown past the
+        policy's size (see :class:`~adapt_agent.harness.context.Summarize`).
+
+        Only between turns, never part-way through one: the last message is
+        the user's, so every tool call so far has its result. The summary is
+        screened by the gate's input check, with the run's state, before it is
+        used, and in a streamed run, which shows it, by the output check too;
+        a failed or blocked summary leaves the conversation as it was.
+        """
+        policy = self.summarize
+        if policy is None or self._summary_failed:
+            return
+        last = self.messages[-1]
+        if last.role != "user":
+            return  # a paused turn: it carries on as it is
+        size = max(self._reported, estimate_tokens(self.messages, self.system, self.specs))
+        if size < policy.trigger_tokens:
+            return
+        tail: tuple[Block, ...]
+        if last.tool_results:
+            source, tail = list(self.messages), (TextBlock(CONTINUE),)
+        else:
+            # A new user turn: summarise what came before it and keep it verbatim.
+            source, tail = self.messages[:-1], last.content
+        if not any(message.role == "assistant" for message in source[self._kept :]):
+            return  # nothing has happened yet for a summary to stand in for
+        response = await self._call_model(
+            summary_request(source, policy.instructions), purpose="summary"
+        )
+        if response.usage is not None:
+            self.usage = self.usage.plus(response.usage)
+        text = summary_text(response.text)
+        failure: str | None = None
+        if response.stop_reason not in _SUMMARY_FINISHED:
+            # Cut off, refused, or paused part-way: not a finished summary.
+            failure = f"the summary call stopped with {response.stop_reason}"
+        elif response.tool_calls:
+            # Its text is a preamble to the calls, not a summary; the calls are not run.
+            failure = "the model called a tool instead of writing a summary"
+        elif not text:
+            failure = "the summary was empty"
+        else:
+            try:
+                await self.gate.areview_input(text, state=self._state(self.turns, self.messages))
+                if self.emit is not None:
+                    # A streamed run shows the summary, so the output screen sees it too.
+                    await self.gate.areview_output(text)
+            except SecurityBlockedError as exc:
+                if self.agent.on_block == "raise":
+                    raise
+                failure = f"the gate blocked the summary ({', '.join(exc.threats) or 'blocked'})"
+        if failure is not None:
+            self._summary_failed = True
+            logger.warning("%s: %s; carrying on without one", self.agent.name, failure)
+            return
+        summary = Summary(self.turns, text, tuple(self.messages))
+        opening = Message("user", (TextBlock(SUMMARY_FRAME.format(summary=text)), *tail))
+        self.messages = [*self.messages[: self._kept], opening]
+        self.summaries.append(summary)
+        self._reported = 0
+        if self.emit is not None:
+            self.emit(Summarized(self.turns, _public_summary(summary)))
 
     # -- tool calls -----------------------------------------------------------------
 
-    async def _run_calls(
-        self, calls: Sequence[ToolUseBlock]
-    ) -> tuple[list[ToolResultBlock], str | None]:
-        """Answer every call, in order. Returns the results and the limit hit, if any."""
-        agent = self.agent
+    async def _run_calls(self, message: Message) -> tuple[list[ToolResultBlock], str | None]:
+        """Answer every call in ``message``, in order. Returns the results and
+        the limit hit, if any.
+
+        Consecutive calls to ``parallel_safe`` tools run together (see
+        :meth:`_run_group`); every other call runs on its own, in order.
+        """
+        calls = message.tool_calls
         results: list[ToolResultBlock] = []
         limit: str | None = None
-        for call in calls:
-            if (
-                limit is None
-                and agent.max_tool_calls is not None
-                and (self.processed >= agent.max_tool_calls)
-            ):
-                limit = "max_tool_calls"
-            if limit is None and self._expired():
-                limit = "timeout"
+        index = 0
+        while index < len(calls):
+            if limit is None:
+                limit = self._limit_reached()
             if limit is not None:
-                why = (
-                    "the run's tool-call limit was reached"
-                    if limit == "max_tool_calls"
-                    else "the run's time limit was reached"
-                )
-                results.append(self._unrun(call, why))
+                results.append(self._unrun(message, calls[index], _LIMIT_REASONS[limit]))
+                index += 1
                 continue
-            self.processed += 1
-            remaining = self._remaining()
-            try:
-                handled = self._handle(call)
-                block, value = await (
-                    asyncio.wait_for(handled, remaining) if remaining is not None else handled
-                )
-            except _TIMEOUTS:
-                if not self._expired():
-                    raise
-                limit = "timeout"
-                results.append(self._unrun(call, "it did not finish within the run's time limit"))
-                continue
-            self.calls.append(ToolCall(call.name, dict(call.arguments), value, call.id))
-            results.append(block)
+            group = self._group(calls, index)
+            index += len(group)
+            self.processed += len(group)
+            for call, outcome in zip(group, await self._run_group(group), strict=True):
+                if outcome is None:
+                    limit = "timeout"
+                    results.append(
+                        self._unrun(message, call, "it did not finish within the run's time limit")
+                    )
+                    continue
+                block, value, ran, did_run = outcome
+                if not did_run:
+                    self._unran.add(len(self.calls))
+                self.calls.append(ToolCall(ran.name, dict(ran.arguments), value, ran.id))
+                if not did_run or ran.arguments != call.arguments:
+                    hide_call(message, call)  # the gate never passed what the model wrote
+                results.append(block)
         return results, limit
 
-    async def _handle(self, call: ToolUseBlock) -> tuple[ToolResultBlock, Any]:
-        """One tool call through every check. Returns the result block and the
-        value recorded in the trajectory (the tool's own return value, or the
-        error the model was shown)."""
+    def _limit_reached(self) -> str | None:
+        limit = self.agent.max_tool_calls
+        if limit is not None and self.processed >= limit:
+            return "max_tool_calls"
+        return "timeout" if self._expired() else None
+
+    def _group(self, calls: Sequence[ToolUseBlock], start: int) -> list[ToolUseBlock]:
+        """The calls from ``start`` that run together: a run of ``parallel_safe``
+        calls (as many as the tool-call limit leaves room for), or one call."""
+        group = [calls[start]]
+        if not self._parallel_safe(calls[start]):
+            return group
+        limit = self.agent.max_tool_calls
+        room = limit - self.processed if limit is not None else len(calls)
+        for call in calls[start + 1 :]:
+            if len(group) >= room or not self._parallel_safe(call):
+                break
+            group.append(call)
+        return group
+
+    def _parallel_safe(self, call: ToolUseBlock) -> bool:
+        tool = self.tools.get(call.name)
+        return tool is not None and tool.parallel_safe
+
+    async def _run_group(self, group: Sequence[ToolUseBlock]) -> list[_Outcome | None]:
+        """Run the calls; ``None`` for one the run's deadline cut off.
+
+        Several calls run concurrently, but their checks do not: each call's
+        ``before_tool`` hooks, validation, gate check and approval wait for the
+        call before it, so decisions are made in call order and a policy rule
+        counting calls counts every one. Only the tools themselves overlap.
+        The verdicts are then put back in call order, so the record reads as
+        if the calls had run one after another.
+
+        If one call raises (a :class:`SecurityBlockedError` under
+        ``on_block="raise"``, a hook's own error), no later call in the group
+        starts, those still running are cancelled, and the error is raised.
+        """
+        if len(group) == 1:
+            return [await self._bounded(self._handle(group[0]))]
+        first_verdict = len(self.decisions)
+        self._batch_failed = False
+        self._places.clear()
+        turns = [asyncio.Event() for _ in group]
+        tasks = [
+            asyncio.ensure_future(
+                self._bounded(
+                    self._handle(call, order=(turns[k - 1] if k else None, turns[k]), place=k)
+                )
+            )
+            for k, call in enumerate(group)
+        ]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._pending.clear()
+        for task in tasks:
+            if not task.cancelled() and task.exception() is not None:
+                raise task.exception()  # type: ignore[misc]
+        self.decisions[first_verdict:] = sorted(
+            self.decisions[first_verdict:], key=lambda v: self._places.get(id(v), 0)
+        )
+        self._places.clear()
+        return [task.result() for task in tasks]
+
+    async def _bounded(self, handled: Coroutine[Any, Any, _Outcome]) -> _Outcome | None:
+        """``handled`` within the run's deadline; ``None`` if the deadline cut it off."""
+        try:
+            outcome = await self._by_deadline(handled)
+        except _DeadlineReached:
+            return None
+        except _TIMEOUTS:
+            if not self._expired():
+                raise
+            return None
+        if self.emit is not None:
+            block, _, ran, did_run = outcome
+            shown = copy.deepcopy(ran) if did_run else _name_only(ran)  # not the live call
+            self.emit(ToolFinished(self.turns, shown, block))
+        return outcome
+
+    async def _handle(
+        self,
+        call: ToolUseBlock,
+        order: tuple[asyncio.Event | None, asyncio.Event] | None = None,
+        place: int | None = None,
+    ) -> _Outcome:
+        """One tool call through every check. Returns the result block, the
+        value recorded in the trajectory (the tool's return value after the
+        ``after_tool`` hooks, or the error the model was shown) and the call as
+        it ran (with the arguments the ``before_tool`` hooks settled on).
+
+        ``order`` is ``(previous, mine)`` when the call runs alongside others:
+        its checks wait for ``previous`` and set ``mine`` when done, and
+        ``place`` is its place in the group, recorded with its verdicts.
+        """
         if self.observer is not None:
             spans: Any = self.observer.tool_span(
                 self.agent.name, call.name, parent_id=self.run_id, tool_call_id=call.id
@@ -275,68 +642,152 @@ class _Run:
         else:
             spans = contextlib.nullcontext(_NoSpan())
         with spans as span:
-            tool = self.tools.get(call.name)
-            if tool is None:
-                known = ", ".join(sorted(self.tools)) or "none"
-                return self._error(call, f"Unknown tool {call.name!r}. Available tools: {known}.")
-            kwargs, problems = tool.prepare(call.arguments)
-            if kwargs is None:
-                return self._error(
-                    call,
-                    f"Invalid arguments for {call.name!r}; the call was not run. "
-                    + "; ".join(problems),
-                )
-
-            decision = await self.gate.acheck_tool_call(
-                call.name, dict(call.arguments), state=self._state(self.turns, self.messages)
-            )
-            span.record(decision, "call")
-            action = decision.resolve(approvals_supported=self.agent.approver is not None)
-            refusal = decision.reason
-            approved: bool | None = None
-            if decision.needs_approval:
-                approved = action == ASK and await self._approved(decision, call)
-                action = ALLOW if approved else BLOCK
-                if not approved:
-                    found = ", ".join(decision.threats) or "approval required"
-                    refusal = f"Tool call {call.name!r} was not approved: {found}."
-            self.decisions.append(GateVerdict("call", call.id, decision, approved))
-            if action == BLOCK:
-                if self.agent.on_block == "raise":
-                    raise SecurityBlockedError(refusal, list(decision.threats))
-                return self._error(call, refusal)
-
+            pending: ToolCall | None = None
+            if order is None:
+                decided = await self._decide(call, span, place)
+            else:
+                previous, mine = order
+                try:
+                    if previous is not None:
+                        await previous.wait()
+                    if self._batch_failed:
+                        raise asyncio.CancelledError
+                    decided = await self._decide(call, span, place)
+                except Exception:
+                    self._batch_failed = True
+                    raise
+                finally:
+                    mine.set()
+                ran = decided[2] if isinstance(decided[0], ToolResultBlock) else decided[0]
+                pending = ToolCall(ran.name, dict(ran.arguments), None, ran.id)
+                self._pending.append(pending)
+            if isinstance(decided[0], ToolResultBlock):
+                return decided  # not run: unknown, invalid or refused
+            call, tool, kwargs = decided
             try:
-                value = await tool.ainvoke(kwargs)
-            except SecurityBlockedError:
+                return await self._run(call, tool, kwargs, span, pending, place)
+            except Exception:
+                if order is not None:
+                    self._batch_failed = True  # no later call in the group starts
                 raise
-            except _TIMEOUTS as exc:
-                if tool.timeout is None:
-                    return self._error(call, f"Tool {call.name!r} failed: {error_summary(exc)}")
-                return self._error(call, f"Tool {call.name!r} timed out after {tool.timeout:g}s.")
-            except Exception as exc:  # noqa: BLE001 - reported to the model, which can recover
-                return self._error(call, f"Tool {call.name!r} failed: {error_summary(exc)}")
 
-            text, screened = render_result(value)
-            verdict = await self.gate.acheck_tool_result(
-                call.name, screened, state=self._state(self.turns, self.messages)
-            )
-            self.decisions.append(GateVerdict("result", call.id, verdict))
-            span.record(verdict, "result")
-            if verdict.blocked:
-                if self.agent.on_block == "raise":
-                    raise SecurityBlockedError(verdict.reason, list(verdict.threats))
-                withheld = WITHHELD.format(
-                    tool=call.name, threats=", ".join(verdict.threats) or "blocked"
+    async def _run(
+        self,
+        call: ToolUseBlock,
+        tool: Tool,
+        kwargs: dict[str, Any],
+        span: Any,
+        pending: ToolCall | None,
+        place: int | None = None,
+    ) -> _Outcome:
+        """Run a call that passed its checks: the tool, the ``after_tool`` hooks
+        and the result check.
+
+        ``pending`` is the call's entry among the group's calls when it runs
+        alongside others. If another call in the group has already failed, it
+        does not start: its checks can finish after that failure, before the
+        group is cancelled.
+        """
+        if pending is not None and self._batch_failed:
+            raise asyncio.CancelledError
+        if self.emit is not None:
+            self.emit(ToolStarted(self.turns, copy.deepcopy(call)))  # not the live call
+        try:
+            value = await tool.ainvoke(kwargs)
+        except SecurityBlockedError:
+            raise
+        except _TIMEOUTS as exc:
+            if tool.timeout is None:
+                return self._error(
+                    call, f"Tool {call.name!r} failed: {error_summary(exc)}", ran=True
                 )
-                return ToolResultBlock(call.id, withheld, is_error=True), withheld
-            return ToolResultBlock(call.id, self._capped(text)), value
+            return self._error(
+                call, f"Tool {call.name!r} timed out after {tool.timeout:g}s.", ran=True
+            )
+        except Exception as exc:  # noqa: BLE001 - reported to the model, which can recover
+            return self._error(call, f"Tool {call.name!r} failed: {error_summary(exc)}", ran=True)
+
+        if self.hooks["after_tool"]:
+            # Before the result check, so the gate screens what the model sees.
+            value = await run_after_tool(self.hooks["after_tool"], self._ctx(), call, value)
+        text, screened = render_result(value)
+        verdict = await self.gate.acheck_tool_result(
+            call.name, screened, state=self._state(self.turns, self.messages, pending)
+        )
+        self._record(GateVerdict("result", call.id, verdict), place)
+        span.record(verdict, "result")
+        if verdict.blocked:
+            if self.agent.on_block == "raise":
+                raise SecurityBlockedError(verdict.reason, list(verdict.threats))
+            withheld = WITHHELD.format(
+                tool=call.name, threats=", ".join(verdict.threats) or "blocked"
+            )
+            return ToolResultBlock(call.id, withheld, is_error=True), withheld, call, True
+        return ToolResultBlock(call.id, self._capped(text)), value, call, True
+
+    def _record(self, verdict: GateVerdict, place: int | None) -> None:
+        """Add ``verdict`` to the run's decisions, with its call's place in a group."""
+        self.decisions.append(verdict)
+        if place is not None:
+            self._places[id(verdict)] = place
+
+    async def _decide(
+        self, call: ToolUseBlock, span: Any, place: int | None = None
+    ) -> _Outcome | tuple[ToolUseBlock, Tool, dict[str, Any]]:
+        """Everything before a tool runs: the hooks, validation, the gate and
+        approval. Returns ``(call, tool, kwargs)`` to run, or the outcome of a
+        call that will not run."""
+        tool = self.tools.get(call.name)
+        if tool is None:
+            known = ", ".join(sorted(self.tools)) or "none"
+            return self._error(
+                call, f"Unknown tool {call.name!r}. Available tools: {known}.", ran=False
+            )
+        if self.hooks["before_tool"]:
+            # Before validation and the gate, so both see what will run.
+            call = await run_before_tool(self.hooks["before_tool"], self._ctx(), call)
+        kwargs, problems = tool.prepare(call.arguments)
+        if kwargs is None:
+            return self._error(
+                call,
+                f"Invalid arguments for {call.name!r}; the call was not run. "
+                + "; ".join(problems),
+                ran=False,
+            )
+
+        decision = await self.gate.acheck_tool_call(
+            # This call is not pending yet, so every pending call counts.
+            call.name,
+            dict(call.arguments),
+            state=self._state(self.turns, self.messages),
+        )
+        span.record(decision, "call")
+        action = decision.resolve(approvals_supported=self.agent.approver is not None)
+        refusal = decision.reason
+        approved: bool | None = None
+        if decision.needs_approval:
+            approved = action == ASK and await self._approved(decision, call)
+            action = ALLOW if approved else BLOCK
+            if not approved:
+                found = ", ".join(decision.threats) or "approval required"
+                refusal = f"Tool call {call.name!r} was not approved: {found}."
+        self._record(GateVerdict("call", call.id, decision, approved), place)
+        if action == BLOCK:
+            if self.agent.on_block == "raise":
+                raise SecurityBlockedError(refusal, list(decision.threats))
+            return self._error(call, refusal, ran=False)
+        return call, tool, kwargs
 
     async def _approved(self, decision: ToolDecision, call: ToolUseBlock) -> bool:
-        """Ask the approver. Anything but ``True`` -- an exception included -- is a no."""
+        """Ask the approver. Anything but ``True`` -- an exception included -- is a no.
+
+        It is given a copy of the call: the gate has checked the arguments, so
+        changing them in place must not change what runs or what is recorded.
+        """
         approver = self.agent.approver
         if approver is None:
             return False
+        call = copy.deepcopy(call)
         try:
             if inspect.iscoroutinefunction(approver):
                 answer = await approver(decision, call)
@@ -353,17 +804,47 @@ class _Run:
             return False
         return answer is True
 
-    def _error(self, call: ToolUseBlock, text: str) -> tuple[ToolResultBlock, Any]:
-        return ToolResultBlock(call.id, text, is_error=True), text
+    def _error(self, call: ToolUseBlock, text: str, *, ran: bool) -> _Outcome:
+        return ToolResultBlock(call.id, text, is_error=True), text, call, ran
 
-    def _unrun(self, call: ToolUseBlock, why: str) -> ToolResultBlock:
+    def _unrun(self, message: Message, call: ToolUseBlock, why: str) -> ToolResultBlock:
+        """Answer ``call``, one of ``message``'s, without running it."""
         text = f"Tool call {call.name!r} was not run: {why}."
+        self._unran.add(len(self.calls))
         self.calls.append(ToolCall(call.name, dict(call.arguments), text, call.id))
-        return ToolResultBlock(call.id, text, is_error=True)
+        hide_call(message, call)
+        block = ToolResultBlock(call.id, text, is_error=True)
+        if self.emit is not None:
+            self.emit(ToolFinished(self.turns, _name_only(call), block))
+        return block
 
-    def _answer_unrun(self, calls: Sequence[ToolUseBlock], why: str) -> None:
-        """Answer calls that will not run, so the transcript stays valid as history."""
-        self.messages.append(Message("user", tuple(self._unrun(call, why) for call in calls)))
+    async def _show(self, message: Message) -> None:
+        """Emit a turn's text, once the gate's output screen has passed it.
+
+        Only a streamed run shows text between tool calls, so only a streamed
+        run screens it. A blocked text is replaced by :class:`TextWithheld`
+        and the run carries on, unless ``on_block="raise"``; the turn keeps its
+        text, which the model reads again, but no copy a stream yields shows it.
+        """
+        text = message.text
+        if self.emit is None or not text:
+            return
+        try:
+            await self.gate.areview_output(text)
+        except SecurityBlockedError as exc:
+            if self.agent.on_block == "raise":
+                raise
+            hide_text(message)
+            self.emit(TextWithheld(self.turns, tuple(exc.threats)))
+            return
+        self.emit(TextEvent(self.turns, text))
+
+    def _answer_unrun(self, message: Message, why: str) -> None:
+        """Answer ``message``'s calls without running them, so the transcript
+        stays valid as history."""
+        self.messages.append(
+            Message("user", tuple(self._unrun(message, call, why) for call in message.tool_calls))
+        )
 
     def _capped(self, text: str) -> str:
         limit = self.agent.max_tool_result_chars
@@ -373,22 +854,63 @@ class _Run:
             return text
         return f"{text[:limit]}\n[truncated: {limit} of {len(text)} characters shown]"
 
+    # -- what a stream shows -------------------------------------------------------
+
+    def public(self, result: RunResult) -> RunResult:
+        """``result`` as a stream yields it, without what the gate kept from view.
+
+        The text of a turn the output screen withheld, and the arguments of the
+        calls the gate never passed as the model wrote them, are left out of
+        the messages, the summaries and the trajectory (see
+        :mod:`~adapt_agent.harness._redaction`). ``result`` itself, the replay
+        record, keeps them, and is returned as it is if nothing is left out.
+        """
+        messages = public_messages(result.messages)
+        summaries = [_public_summary(summary) for summary in result.summaries]
+        changed_summaries = any(
+            a is not b for a, b in zip(summaries, result.summaries, strict=True)
+        )
+        if messages is None and not changed_summaries and not self._unran:
+            return result
+        calls = [
+            ToolCall(c.name, {}, c.result, c.id) if place in self._unran else c
+            for place, c in enumerate(result.trajectory.tool_calls)
+        ]
+        return dataclasses.replace(
+            result,
+            messages=result.messages if messages is None else messages,
+            trajectory=Trajectory(calls, result.trajectory.steps),
+            summaries=summaries,
+        )
+
     # -- helpers ------------------------------------------------------------------
 
-    def _state(self, turn: int, messages: Sequence[Message]) -> dict[str, Any]:
+    def _ctx(self) -> HookContext:
+        # A copy: a hook that changes it in place must change nothing in the run.
+        return HookContext(
+            self.agent.name, self.run_id, self.turns, copy.deepcopy(tuple(self.messages))
+        )
+
+    def _state(
+        self, turn: int, messages: Sequence[Message], current: ToolCall | None = None
+    ) -> dict[str, Any]:
         """What policy rules see as ``state``.
 
-        ``tool_calls`` are the calls handled so far in this run, and
-        ``tool_call_count`` their number (policy conditions cannot call
-        ``len()``), so a rule can read ``state['tool_call_count'] > 10`` as
-        easily as ``tool['arguments']['amount'] > 500``.
+        ``tool_calls`` are the calls handled so far in this run, other than
+        ``current`` (the pending entry of the call being checked, matched by
+        identity: ids can repeat, or be missing), and ``tool_call_count``
+        their number (policy conditions cannot call ``len()``), so a rule can
+        read ``state['tool_call_count'] > 10`` as easily as
+        ``tool['arguments']['amount'] > 500``. Calls running alongside each
+        other count as soon as their own checks are done.
         """
+        handled = [*self.calls, *(c for c in self._pending if c is not current)]
         return {
             "agent_id": self.agent.name,
             "turn": turn,
             "messages": [_plain(message) for message in messages],
-            "tool_calls": [{"name": c.name, "arguments": c.arguments} for c in self.calls],
-            "tool_call_count": len(self.calls),
+            "tool_calls": [{"name": c.name, "arguments": c.arguments} for c in handled],
+            "tool_call_count": len(handled),
         }
 
     def _remaining(self) -> float | None:
@@ -398,6 +920,17 @@ class _Run:
 
     def _expired(self) -> bool:
         return self.deadline is not None and time.monotonic() >= self.deadline
+
+
+def _name_only(call: ToolUseBlock) -> ToolUseBlock:
+    """``call`` by its name and id only, for a call the gate never passed."""
+    return ToolUseBlock(call.id, call.name)
+
+
+def _public_summary(summary: Summary) -> Summary:
+    """``summary`` with the messages it replaced as a stream shows them."""
+    shown = public_messages(summary.replaced)
+    return summary if shown is None else dataclasses.replace(summary, replaced=tuple(shown))
 
 
 def _as_text(value: Any) -> str:
@@ -417,11 +950,31 @@ def _plain(message: Message) -> dict[str, Any]:
     return {"role": message.role, "content": message.text}
 
 
+#: The stop reasons a summary call may end with: it finished (a tool call is
+#: refused separately). ``pause_turn`` means it has not.
+_SUMMARY_FINISHED = frozenset({"end_turn", "stop_sequence", "tool_use"})
+
+
 def _screened_input(history: Sequence[Message], input_data: Any) -> Any:
-    """What ``review_input`` screens: the history, if any, and the new input as given."""
+    """What ``review_input`` screens: the history, if any, and the new input as given.
+
+    The history's tool calls are screened with their arguments, since the model
+    reads them back. Provider payloads (``raw``, thinking) are sent as they
+    came: a history is the caller's, and a saved session is trusted input.
+    """
     if not history:
         return input_data
-    return [*(_plain(message) for message in history), {"role": "user", "content": input_data}]
+    return [*(_screened(message) for message in history), {"role": "user", "content": input_data}]
 
 
-__all__ = ["OPERATION", "WITHHELD", "run"]
+def _screened(message: Message) -> dict[str, Any]:
+    """:func:`_plain`, with the message's tool calls."""
+    plain = _plain(message)
+    if message.tool_calls:
+        plain["tool_calls"] = [
+            {"name": call.name, "arguments": dict(call.arguments)} for call in message.tool_calls
+        ]
+    return plain
+
+
+__all__ = ["OPERATION", "WITHHELD", "run", "stream"]

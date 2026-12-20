@@ -402,3 +402,78 @@ def test_a_tool_span_whose_block_raises_is_closed_as_an_error():
             raise KeyError("missing")
     rec = obs.get_tool_decisions()[0]
     assert rec["status"] == "error" and rec["error_type"] == "KeyError"
+
+
+# -- model calls ---------------------------------------------------------------
+
+
+class _Usage:
+    def __init__(self, input_tokens, output_tokens):
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+
+
+class _Response:
+    def __init__(self, model="", stop_reason="end_turn", usage=None):
+        self.model = model
+        self.stop_reason = stop_reason
+        self.usage = usage
+
+
+def test_chat_span_records_the_model_tokens_and_stop_reason_and_logs_it_on_the_parent():
+    obs = AgentObserver()
+    obs.start_trace("run", "billing", "execute")
+    with obs.chat_span(
+        "billing", "model-a", provider="anthropic", parent_id="run", purpose="summary"
+    ) as span:
+        span.record(_Response("model-a-1", "max_tokens", _Usage(30, 7)))
+    rec = obs.get_model_calls()[0]
+    assert rec["agent_id"] == "billing" and rec["parent_id"] == "run"
+    assert rec["model"] == "model-a" and rec["response_model"] == "model-a-1"
+    assert rec["provider"] == "anthropic" and rec["operation"] == "chat"
+    assert rec["purpose"] == "summary" and rec["stop_reason"] == "max_tokens"
+    assert (rec["input_tokens"], rec["output_tokens"]) == (30, 7)
+    assert rec["status"] == "completed" and rec["error_type"] is None
+    assert rec["duration_ms"] >= 0
+    event = obs.get_traces()[0]["events"][0]
+    assert event["event_type"] == "model_call"
+    assert event["metadata"]["input_tokens"] == 30
+    assert event["metadata"]["span_id"] == rec["span_id"]
+    assert obs.get_stats()["model_calls_recorded"] == 1
+    assert obs.get_model_calls(agent_id="nobody") == []
+
+
+def test_chat_span_leaves_out_what_the_response_did_not_report():
+    obs = AgentObserver()
+    with obs.chat_span("a", "m") as span:
+        span.record(_Response(model="", stop_reason=None, usage=None))
+    with obs.chat_span("a", "m") as span:
+        span.record(_Response(usage=_Usage(-1, True)))
+    with obs.chat_span("a", "m"):
+        pass  # nothing recorded at all
+    first, second, third = obs.get_model_calls()
+    assert first["response_model"] is None and first["stop_reason"] is None
+    assert first["input_tokens"] is None and first["output_tokens"] is None
+    assert second["input_tokens"] is None and second["output_tokens"] is None
+    assert third["status"] == "completed" and third["provider"] is None
+    assert obs.get_model_calls(limit=1) == [third]
+    assert obs.get_model_calls(limit=0) == []
+
+
+def test_a_chat_span_whose_block_raises_is_closed_as_an_error():
+    obs = AgentObserver()
+    with pytest.raises(TimeoutError):
+        with obs.chat_span("a", "m"):
+            raise TimeoutError
+    rec = obs.get_model_calls()[0]
+    assert rec["status"] == "error" and rec["error_type"] == "TimeoutError"
+
+
+def test_chat_span_text_is_escaped():
+    obs = AgentObserver()
+    with obs.chat_span("a\nb", "model\x1b[2K") as span:
+        span.record(_Response("answer\u2028model"))
+    rec = obs.get_model_calls()[0]
+    assert rec["agent_id"] == "a\\nb"
+    assert rec["model"] == "model\\x1b[2K"
+    assert rec["response_model"] == "answer\\u2028model"

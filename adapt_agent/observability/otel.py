@@ -36,10 +36,17 @@ GEN_AI_AGENT_ID = "gen_ai.agent.id"
 GEN_AI_AGENT_NAME = "gen_ai.agent.name"
 GEN_AI_TOOL_NAME = "gen_ai.tool.name"
 GEN_AI_TOOL_CALL_ID = "gen_ai.tool.call.id"
+GEN_AI_REQUEST_MODEL = "gen_ai.request.model"
+GEN_AI_RESPONSE_MODEL = "gen_ai.response.model"
+GEN_AI_RESPONSE_FINISH_REASONS = "gen_ai.response.finish_reasons"
+GEN_AI_USAGE_INPUT_TOKENS = "gen_ai.usage.input_tokens"
+GEN_AI_USAGE_OUTPUT_TOKENS = "gen_ai.usage.output_tokens"
 ERROR_TYPE = "error.type"
 #: ``gen_ai.operation.name`` values (``GenAiOperationNameValues``).
 OPERATION_INVOKE_AGENT = "invoke_agent"
 OPERATION_EXECUTE_TOOL = "execute_tool"
+OPERATION_CHAT = "chat"
+OPERATION_GENERATE_CONTENT = "generate_content"
 #: The convention's fallback ``error.type`` when no more specific type is known.
 ERROR_TYPE_OTHER = "_OTHER"
 
@@ -54,6 +61,9 @@ ADAPT_THREATS = "adapt_agent.threats"
 ADAPT_POLICY_RULES = "adapt_agent.policy.rules"
 ADAPT_REPORT_ONLY = "adapt_agent.report_only"
 ADAPT_DESCRIPTION = "adapt_agent.description"
+#: Why the harness called the model: ``"turn"``, or ``"summary"`` for the
+#: call that summarises a long conversation.
+ADAPT_PURPOSE = "adapt_agent.purpose"
 #: Span event added when a trace or tool span closes carrying threat labels.
 EVENT_THREAT_DETECTED = "adapt_agent.threat_detected"
 
@@ -353,6 +363,7 @@ __all__ = [
     "ADAPT_DESCRIPTION",
     "ADAPT_OPERATION",
     "ADAPT_POLICY_RULES",
+    "ADAPT_PURPOSE",
     "ADAPT_REPORT_ONLY",
     "ADAPT_STAGE",
     "ADAPT_STATUS",
@@ -366,9 +377,16 @@ __all__ = [
     "GEN_AI_AGENT_NAME",
     "GEN_AI_OPERATION_NAME",
     "GEN_AI_PROVIDER_NAME",
+    "GEN_AI_REQUEST_MODEL",
+    "GEN_AI_RESPONSE_FINISH_REASONS",
+    "GEN_AI_RESPONSE_MODEL",
     "GEN_AI_TOOL_CALL_ID",
     "GEN_AI_TOOL_NAME",
+    "GEN_AI_USAGE_INPUT_TOKENS",
+    "GEN_AI_USAGE_OUTPUT_TOKENS",
+    "OPERATION_CHAT",
     "OPERATION_EXECUTE_TOOL",
+    "OPERATION_GENERATE_CONTENT",
     "OPERATION_INVOKE_AGENT",
     "OTelBridge",
     "SpanHandle",

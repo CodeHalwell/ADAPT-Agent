@@ -141,7 +141,16 @@ validate_skill(skill)                        # [] when the skill is well-formed
 ```
 
 Files are read through `importlib.resources`, so this works from a wheel, an
-editable checkout, or a zipped distribution. Nothing in `adapt_agent.skills`
+editable checkout, or a zipped distribution.
+
+Skills of your own load the same way from disk: `Skill.from_path(path)` reads
+one skill's directory, and `find_skills(path)` reads every skill in a
+directory such as `.claude/skills`, leaving out a skill folder that is a link
+leading outside it (load that one with `from_path` if you mean to). A skill loaded from disk lists its files
+once, leaving out hidden files and links that lead outside its directory, and
+`read()` reads only those, checking again as it opens one. A `SKILL.md` that
+is itself a link leading outside is refused. The [harness](harness.md#skills) gives skills like
+these to an agent. Nothing in `adapt_agent.skills`
 imports an agent framework or an LLM SDK.
 
 ## Both console scripts

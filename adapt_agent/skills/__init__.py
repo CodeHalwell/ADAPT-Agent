@@ -14,6 +14,9 @@ also delivers the instructions an agent needs to use it:
     pip install adapt-agent      # or: uv add adapt-agent
     adapt install skill          # copies the skill into ./.claude/skills/
 
+Skills you wrote yourself load from any directory with :meth:`Skill.from_path`
+or :func:`find_skills`; the agent harness takes them as ``Agent(skills=...)``.
+
 This module is the programmatic half of that flow:
 
 .. code-block:: python
@@ -33,11 +36,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import tempfile
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path
@@ -91,6 +95,8 @@ class Skill:
         metadata: Any remaining frontmatter fields (``license``, ``metadata``…).
         declared_name: The ``name`` the frontmatter claims. Conventionally equal
             to :attr:`name`; :func:`validate_skill` reports a mismatch.
+        root: The directory holding the skill's directory, for a skill loaded
+            with :meth:`from_path`; ``None`` for a bundled skill.
     """
 
     name: str
@@ -98,11 +104,51 @@ class Skill:
     files: tuple[str, ...]
     metadata: dict[str, Any]
     declared_name: str = ""
+    root: Any = field(default=None, compare=False, repr=False)
+
+    @classmethod
+    def from_path(cls, path: str | os.PathLike[str]) -> Skill:
+        """Load a skill from a directory holding a ``SKILL.md``.
+
+        Files are listed once, here, and :meth:`read` reads only those. Hidden
+        files and directories (a leading ``.``) are left out, symlinked
+        directories are not followed, and a symlink that leads outside the
+        skill's directory is left out, so a skill can only ever hand over its
+        own files. :meth:`read` checks again when it opens one.
+
+        Raises:
+            SkillError: There is no ``SKILL.md`` in ``path``, or it is a
+                symlink that leads outside the skill's directory.
+        """
+        directory = Path(path)
+        if not (directory / SKILL_FILE).is_file():
+            raise SkillError(f"{directory} has no {SKILL_FILE}")
+        resolved = directory.resolve()
+        header = _inside(resolved, SKILL_FILE)
+        if header is None:
+            raise SkillError(f"{directory}'s {SKILL_FILE} leads outside the skill's directory")
+        frontmatter = parse_frontmatter(header.read_text(encoding="utf-8"))
+        declared_name = str(frontmatter.pop("name", "") or "")
+        description = str(frontmatter.pop("description", "") or "")
+        return cls(
+            name=resolved.name,
+            description=description,
+            files=tuple(_files_on_disk(resolved)),
+            metadata=frontmatter,
+            declared_name=declared_name,
+            root=resolved.parent,
+        )
 
     @property
     def source(self) -> Traversable:
-        """The packaged skill directory (a :mod:`importlib.resources` handle)."""
-        return _skills_root() / self.name
+        """The skill's directory: an :mod:`importlib.resources` handle for a
+        bundled skill, a :class:`~pathlib.Path` for one loaded from disk."""
+        return (self.root if self.root is not None else _skills_root()) / self.name
+
+    @property
+    def body(self) -> str:
+        """``SKILL.md`` without its frontmatter: the instructions themselves."""
+        return _FRONTMATTER_RE.sub("", self.read(), count=1).strip()
 
     def read(self, relative: str = SKILL_FILE) -> str:
         """Return the text of a file inside the skill.
@@ -115,6 +161,15 @@ class Skill:
             raise SkillError(
                 f"Skill {self.name!r} has no file {relative!r}. Available: {list(self.files)}"
             )
+        if self.root is not None:
+            # Checked again now: the file, or a folder above it, may have been
+            # swapped for a symlink since the skill was loaded.
+            target = _inside(Path(self.root) / self.name, relative)
+            if target is None:
+                raise SkillError(
+                    f"Skill {self.name!r}'s file {relative!r} now leads outside its directory"
+                )
+            return target.read_text(encoding="utf-8")
         node = self.source
         for part in relative.split("/"):
             node = node / part
@@ -302,6 +357,65 @@ def _load_skill(directory: Traversable) -> Skill:
         metadata=frontmatter,
         declared_name=declared_name,
     )
+
+
+def find_skills(path: str | os.PathLike[str]) -> list[Skill]:
+    """The skills in a directory, sorted by name.
+
+    ``path`` may be a skill's own directory (holding a ``SKILL.md``) or a
+    directory of them, such as ``.claude/skills``. In a directory of them,
+    hidden folders and folders that are links leading outside ``path`` are
+    left out, as a skill's own files are; :meth:`Skill.from_path` loads such
+    a skill on purpose.
+
+    Raises:
+        SkillError: ``path`` is neither.
+    """
+    directory = Path(path)
+    if (directory / SKILL_FILE).is_file():
+        return [Skill.from_path(directory)]
+    if not directory.is_dir():
+        raise SkillError(f"{directory} is not a directory")
+    root = directory.resolve()
+    found = [
+        Skill.from_path(entry)
+        for entry in sorted(directory.iterdir())
+        if entry.is_dir()
+        and not entry.name.startswith(".")
+        and (entry / SKILL_FILE).is_file()
+        and entry.resolve().is_relative_to(root)
+    ]
+    if not found:
+        raise SkillError(f"{directory} holds no skills (no {SKILL_FILE} in it or its folders)")
+    return sorted(found, key=lambda skill: skill.name)
+
+
+def _inside(directory: Path, relative: str) -> Path | None:
+    """Where ``relative`` really is, if that is a file inside ``directory``
+    (a resolved path); ``None`` if it is not a file or a symlink leads it out."""
+    try:
+        target = (directory / relative).resolve()
+    except OSError:  # pragma: no cover - a broken or looping link
+        return None
+    if not target.is_file() or not target.is_relative_to(directory):
+        return None
+    return target
+
+
+def _files_on_disk(directory: Path) -> list[str]:
+    """A skill directory's files, as :meth:`Skill.from_path` lists them."""
+    found: list[str] = []
+    for current, dirnames, filenames in os.walk(directory, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        base = Path(current)
+        for filename in filenames:
+            if filename.startswith("."):
+                continue
+            relative = (base / filename).relative_to(directory).as_posix()
+            if _inside(directory, relative) is not None:
+                found.append(relative)
+    found.sort(key=lambda relative: (relative != SKILL_FILE, relative))
+    return found
 
 
 def _relative_files(directory: Traversable, prefix: str = "") -> list[str]:
@@ -677,6 +791,7 @@ __all__ = [
     "SkillStatus",
     "available_skills",
     "default_destination",
+    "find_skills",
     "get_skill",
     "install_all",
     "install_skill",

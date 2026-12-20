@@ -215,6 +215,68 @@ def test_tool_spans_follow_the_genai_conventions(otel):
     assert [e.name for e in run.events] == ["tool_decision", "tool_decision"]
 
 
+def test_chat_spans_follow_the_genai_conventions(otel):
+    from adapt_agent.core.messages import ModelResponse, TextBlock
+    from adapt_agent.optimization.providers import TokenUsage
+
+    observer, _framework, exporter = otel
+    observer.start_trace("run", "billing", "execute")
+    with observer.chat_span(
+        "billing", "model-a", provider="anthropic", parent_id="run", purpose="turn"
+    ) as span:
+        span.record(
+            ModelResponse((TextBlock("hi"),), "end_turn", TokenUsage(12, 5), model="model-a-2026")
+        )
+    with pytest.raises(RuntimeError):
+        with observer.chat_span(
+            "billing",
+            "model-g",
+            provider="gcp.gemini",
+            operation="generate_content",
+            parent_id="run",
+        ):
+            raise RuntimeError("overloaded: prompt was 'my card is 4111 1111 1111 1111'")
+    observer.end_trace("run")
+
+    spans = _by_name(exporter)
+    run = spans["invoke_agent billing"]
+    chat = spans["chat model-a"]
+    failed = spans["generate_content model-g"]
+    assert chat.parent.span_id == run.context.span_id
+    assert chat.attributes[sc.GEN_AI_OPERATION_NAME] == "chat"
+    assert chat.attributes[sc.GEN_AI_PROVIDER_NAME] == "anthropic"
+    assert chat.attributes[sc.GEN_AI_REQUEST_MODEL] == "model-a"
+    assert chat.attributes[sc.GEN_AI_RESPONSE_MODEL] == "model-a-2026"
+    assert chat.attributes[sc.GEN_AI_USAGE_INPUT_TOKENS] == 12
+    assert chat.attributes[sc.GEN_AI_USAGE_OUTPUT_TOKENS] == 5
+    assert tuple(chat.attributes[sc.GEN_AI_RESPONSE_FINISH_REASONS]) == ("end_turn",)
+    assert chat.attributes[sc.GEN_AI_AGENT_NAME] == "billing"
+    assert chat.attributes[sc.ADAPT_PURPOSE] == "turn"
+    assert chat.status.status_code is StatusCode.UNSET
+    assert failed.parent.span_id == run.context.span_id
+    assert failed.attributes[sc.GEN_AI_OPERATION_NAME] == "generate_content"
+    assert failed.attributes[sc.ERROR_TYPE] == "RuntimeError"
+    assert failed.status.status_code is StatusCode.ERROR
+    # A provider's error can quote the prompt: only its class leaves the process.
+    assert failed.status.description == "RuntimeError"
+    assert sc.GEN_AI_RESPONSE_MODEL not in failed.attributes
+    assert sc.GEN_AI_USAGE_INPUT_TOKENS not in failed.attributes
+    assert [e.name for e in run.events] == ["model_call", "model_call"]
+    # Nothing from the conversation is put on the span.
+    assert "hi" not in str(dict(chat.attributes))
+
+
+def test_a_chat_span_gives_the_error_message_only_when_asked_to(otel):
+    observer, _framework, exporter = otel
+    observer.record_error_messages = True
+    with pytest.raises(RuntimeError):
+        with observer.chat_span("billing", "model-a"):
+            raise RuntimeError("overloaded\n" + "x" * 5000)
+    (span,) = exporter.get_finished_spans()
+    assert span.status.description.startswith("overloaded\\n")
+    assert len(span.status.description) <= observer.max_error_length
+
+
 def test_span_content_is_escaped_and_capped(otel):
     observer, _framework, exporter = otel
     observer.start_trace("t", "a\nb", "op")
@@ -355,8 +417,16 @@ def test_attribute_names_match_the_installed_semantic_conventions():
     assert sc.GEN_AI_AGENT_NAME == gen_ai.GEN_AI_AGENT_NAME
     assert sc.GEN_AI_TOOL_NAME == gen_ai.GEN_AI_TOOL_NAME
     assert sc.GEN_AI_TOOL_CALL_ID == gen_ai.GEN_AI_TOOL_CALL_ID
+    assert sc.GEN_AI_PROVIDER_NAME == gen_ai.GEN_AI_PROVIDER_NAME
+    assert sc.GEN_AI_REQUEST_MODEL == gen_ai.GEN_AI_REQUEST_MODEL
+    assert sc.GEN_AI_RESPONSE_MODEL == gen_ai.GEN_AI_RESPONSE_MODEL
+    assert sc.GEN_AI_RESPONSE_FINISH_REASONS == gen_ai.GEN_AI_RESPONSE_FINISH_REASONS
+    assert sc.GEN_AI_USAGE_INPUT_TOKENS == gen_ai.GEN_AI_USAGE_INPUT_TOKENS
+    assert sc.GEN_AI_USAGE_OUTPUT_TOKENS == gen_ai.GEN_AI_USAGE_OUTPUT_TOKENS
     assert sc.ERROR_TYPE == errors.ERROR_TYPE
     ops = gen_ai.GenAiOperationNameValues
     assert sc.OPERATION_INVOKE_AGENT == ops.INVOKE_AGENT.value
     assert sc.OPERATION_EXECUTE_TOOL == ops.EXECUTE_TOOL.value
+    assert sc.OPERATION_CHAT == ops.CHAT.value
+    assert sc.OPERATION_GENERATE_CONTENT == ops.GENERATE_CONTENT.value
     assert sc.ERROR_TYPE_OTHER == errors.ErrorTypeValues.OTHER.value

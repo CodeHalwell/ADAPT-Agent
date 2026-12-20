@@ -1,10 +1,11 @@
 # Design: `adapt_agent.harness`, a governed and measurable agent loop
 
-**Status:** draft for discussion · **Date:** 18 December 2026 · **Target:** 0.9.0, marked experimental
+**Status:** M1 and M2 built; M3 onwards for discussion · **Date:** 18 December 2026, roadmap added 20 December 2026 · **Target:** 0.9.0, marked experimental
 
-This is a proposal, not documentation. Nothing described here exists yet, and
-names may change. It lives outside `docs/` on purpose: the docs tests resolve
-every `adapt_agent` import in a snippet, and these modules are not written.
+M1 and M2 are built, and `docs/harness.md` documents them. Everything from M3
+on is a proposal, not documentation, and names may change. It lives outside
+`docs/` on purpose: the docs tests resolve every `adapt_agent` import in a
+snippet, and the later modules are not written.
 
 ## Summary
 
@@ -50,8 +51,9 @@ Together these allow a loop that no framework closes for you:
 
 ## Non-goals
 
-- **Matching LangGraph, Pydantic AI or the Claude Agent SDK feature for
-  feature.** No graph DSL, no built-in file or shell tools, no UI.
+- **Matching other frameworks feature for feature.** The roadmap takes the
+  best idea from each (see "Learning from other harnesses"), but there is no
+  graph DSL, no built-in file or shell tools and no UI.
 - **A sandbox.** Tools are the user's own functions, and isolating them is the
   user's job.
 - **Replacing the framework integrations.** They stay, and stay supported.
@@ -200,7 +202,7 @@ def get_weather(city: str, unit: Literal["c", "f"] = "c") -> str:
   - `parallel_safe`: a read-only tool that may run concurrently (default
     `False`);
   - `timeout`;
-  - `untrusted`: mark the tool's results as a taint source (M3).
+  - `untrusted`: mark the tool's results as a taint source (M5).
 - **Results.** Plain functions and `async def` functions both work. A result
   that isn't a string is sent to the model as JSON, and the original value is
   kept in the trajectory.
@@ -329,8 +331,11 @@ Claude models, the earlier thinking blocks too.
 
 Each run gets one `invoke_agent` trace and each tool call one `execute_tool`
 span, through `AgentObserver.start_trace` and `tool_span` exactly as the
-bindings use them, so the OpenTelemetry bridge works unchanged. A `chat` span
-for each model call comes in M2.
+bindings use them, so the OpenTelemetry bridge works unchanged. Each call to
+the provider gets a `chat` span (`generate_content` for Gemini, as the GenAI
+conventions name it) through `AgentObserver.chat_span`, with the requested and
+answering model, token usage and finish reason; a call a `before_model` hook
+answered gets none.
 
 ## Using it
 
@@ -412,6 +417,85 @@ print(target.describe())        # exactly the declared parameters
 - **Docs and example.** A new `docs/harness.md`, added to the mkdocs nav, and
   `examples/20_harness_offline.py`.
 
+## Learning from other harnesses
+
+*Added 20 December 2026. I compared the harness at the M2 head with Google's
+Agent Development Kit (ADK), Microsoft Agent Framework (MAF), Pydantic AI and
+the Claude Agent SDK, reading each project's own documentation. ADAPT's status
+comes from reading its code.*
+
+The aim is to take the best idea each framework has and fit it to ADAPT's
+three properties: governed, measurable and tunable by construction. An idea
+that can't keep all three waits, or is left out (see "Not taken" below).
+
+### Where the harness stands
+
+| Capability | Best seen in | ADAPT now | Milestone |
+| --- | --- | --- | --- |
+| Governed tool calls, approvals and policy rules | Claude Agent SDK (`can_use_tool`, permission modes) | Stronger: the gate at five fixed checkpoints | Built |
+| Trajectory evaluation | ADK (`tool_trajectory_avg_score`) | Stronger: comparisons are significance-tested | Built |
+| OpenTelemetry tracing | MAF (GenAI conventions) | Matches | Built |
+| Tools from signatures, test models, hooks, skills, compaction | Pydantic AI, Claude Agent SDK | Matches | Built |
+| Typed output, with validators that ask for a retry | Pydantic AI (`output_type`) | Missing | M3 |
+| Dependencies injected into tools | Pydantic AI (`deps_type`, `RunContext`) | Missing | M3 |
+| Token and cost budgets | Pydantic AI (usage limits), Claude Agent SDK (`max_budget_usd`) | Turn, call and time limits only | M3 |
+| Middleware that wraps a call; fallback models | MAF (`call_next`), Pydantic AI | Hooks replace values but can't wrap | M3 |
+| Tuning the agent's own settings from its runs | None of the four | Declared parameters; tuning by hand | M4 |
+| MCP tools | All four | Missing; `ToolPolicy` globs already match `mcp__server__tool` | M5 |
+| Sub-agents as tools | ADK (`AgentTool`), Claude Agent SDK (`AgentDefinition`) | Missing | M5 |
+| Hook matchers | Claude Agent SDK (`HookMatcher`) | Hooks filter by tool name in code | M5 |
+| Pause for approval, resume later | ADK tool confirmation, MAF `request_info`, Pydantic AI deferred tools | In-process approver only | M6 |
+| Checkpoints, session stores, forking | MAF checkpoints, ADK session services, Claude Agent SDK `fork_session` | JSON save and load | M6 |
+| Sequential, parallel, loop and handoff composition | ADK workflow agents, MAF orchestrations | For tuning only (`AgentWorkflow`) | M7 |
+| Memory and context providers | ADK memory service, MAF context providers | Missing | M7 |
+
+The row that matters most is the one none of them has. Each of the four can
+evaluate a run. None of them turns runs into tuned settings that come back at
+the next start. That's ADAPT's reason to have a harness, so it gets its own
+milestone (M4), and every other milestone feeds it.
+
+### What the library already has
+
+Much of this exists elsewhere in ADAPT and only needs wiring in:
+
+| Library code | Today | Where it lands |
+| --- | --- | --- |
+| `ModelProvider.complete_json` | Asks each provider for JSON, but the loop doesn't use it | M3: typed output |
+| `pricing.usage_cost` | Prices a run after it finishes | M3: cost budgets |
+| `RetryPolicy`, `is_transient_error` | Used by evaluation only | M3: retrying model calls |
+| `make_default_optimizer`, `to_config`, `load_tuned_config` | Called by hand | M4: `agent.optimize`, `Agent(tuned=...)` |
+| `LLMToolProposer` | Suggests new tools, advisory only | M4: suggestions in the report, and a tool pool the search can draw on |
+| `AgentOptimizer` | Not fed by harness runs | M4: fed from run logs |
+| Mistral, Cohere, Bedrock and Hugging Face providers | No `respond()`, so they can't drive an Agent | M4: any of them can be a model candidate |
+| `TaintTracker` | `Tool.untrusted` is reserved | M5: taint in the policy rules' `state` |
+| `TrustManager` | Not in the run state | M5, if it earns its place: a sub-agent's trust score in `state` |
+| `MemorySystem` | Not used by the harness | M7: the first context provider |
+| `core/middleware.py` | A separate pipeline | Not adopted: M3's around-hooks are the one way to wrap a call |
+
+### What "built-in optimisation" means
+
+1. **Every feature declares its settings.** A milestone isn't finished until
+   its settings appear in `parameters()`, with candidates or bounds, so
+   `OptimizableAgent.from_agent()` stays exact.
+2. **Runs become data.** A run log records each run as the evaluator reads it.
+3. **One call tunes.** `agent.optimize(...)` runs the existing optimisers
+   against a dataset, within a cost limit and the constraints given.
+4. **The result comes back at start.** `Agent(tuned="tuned.yaml")` loads the
+   config and warns if it no longer fits the agent.
+5. **Nothing changes without evidence.** Only significance-tested changes are
+   kept, and the harness never changes its own settings while serving. A tuned
+   config is a file that a person reviews.
+
+What each milestone adds to the search space:
+
+| Milestone | New parameters |
+| --- | --- |
+| M3 | `<name>.output_retries` |
+| M4 | `<name>.model` across providers (`"anthropic:…"`, `"gemini:…"`); `<name>.tools` drawn from a pool, so a tool can be added as well as dropped; `<name>.context.*` (the `Summarize` trigger and `max_tool_result_chars`) |
+| M5 | `<name>.agent.<child>.*`, a sub-agent's own parameters under its parent's name; MCP tools in `<name>.tools`, with descriptions tuned like any other tool's |
+| M6 | None: state, not behaviour |
+| M7 | Parameters named by step (`<step>.system_prompt`) through `AgentWorkflow`; `max_iterations` for loops; handoff descriptions |
+
 ## Milestones
 
 ### M1: a loop you can evaluate and optimise (0.9.0, experimental)
@@ -434,6 +518,8 @@ print(target.describe())        # exactly the declared parameters
 
 ### M2: longer runs
 
+*Status: built. `docs/harness.md` describes all of it.*
+
 - **Streaming,** as an async iterator of events, with each turn's text screened
   before it is emitted.
 - **Concurrent execution** of `parallel_safe` tools.
@@ -452,21 +538,224 @@ print(target.describe())        # exactly the declared parameters
 - **More providers and tracing:** Gemini, the OpenAI Responses API, and a
   `chat` span for each model call.
 
-### M3: closing the loop
+### Order and dependencies
 
-- **Run logs and harvesting.**
-  - A `RunLog` sink writes JSONL from `to_record()`.
-  - `adapt harvest runs.jsonl` turns those runs into golden-row candidates:
-    `expected_tools` comes from the trajectory and `forbidden_tools` from
+```text
+M3 typed, injected, budgeted ──► M4 optimisation loop
+        │                              ▲
+        ▼                              │ (every milestone adds parameters)
+M5 tools from anywhere ──► M6 pause and resume ──► M7 composition
+```
+
+- **M3 comes first:** it's small and gives the biggest gain in day-to-day use.
+  Budgets are also a precondition for sub-agents and composition, whose spend
+  has to roll up somewhere.
+- **M4 is the harness's reason to exist.** Typed output from M3 makes its
+  metrics sharper, because exact-match scoring on a field beats scoring free
+  text.
+- **M5 before M6:** MCP and sub-agents are more often asked for. A sub-agent
+  in M5 uses its parent's live approver, and M6 extends deferral through nested
+  runs.
+- **M7 comes last:** it needs M3's budgets, M5's nested traces and M6's
+  checkpoints, since a loop that runs for an hour has to survive a restart.
+
+Each milestone is one pull request or a few, behind the experimental marker.
+Each also follows M1's rules: offline tests, provider contract tests where a
+request shape changes, and a mutant in `scripts/mutation_check.py` for every
+new governance seam.
+
+### M3: typed, injected and budgeted runs
+
+*Typed output and dependencies from Pydantic AI. Budgets from Pydantic AI and
+the Claude Agent SDK. Wrapping from MAF.*
+
+- **Typed output.** `Agent(output_type=Invoice)` accepts anything that
+  `function_schema` can describe, plus Pydantic models when Pydantic is
+  installed. Pydantic stays optional.
+  - `RunResult.data` holds the validated object. `RunResult.output` stays the
+    text, so `extract_output_text` and every existing metric work unchanged.
+  - An output validator can raise `RetryOutput("why")`. The reason goes back to
+    the model as a user message, up to `output_retries` times.
+  - How the model is asked depends on the provider. Where a provider can return
+    structured output alongside tools, its native setting is used (for example
+    Anthropic's `output_config.format`, which `complete_json` already sends).
+    Otherwise a `final_result` tool is offered. The newest Claude models refuse
+    forced tool choice, so the tool is offered with automatic choice, and a
+    plain-text answer gets one nudge.
+  - The gate's final-output check sees the JSON text before it is parsed, so
+    typed output can't get round output screening.
+- **Dependencies.** `agent.run(input, deps=...)`.
+  - A tool, hook or callable system prompt that declares a `RunContext`
+    parameter receives `ctx.deps`, `ctx.usage` and `ctx.turn`. The parameter is
+    left out of the tool's schema.
+  - Dependencies are the user's own objects (clients, connections), so they
+    are passed by reference. They are the one exception to "hooks are given
+    copies".
+  - Dependencies never enter the transcript, `to_record()` or a saved session.
+- **Budgets.** `Agent(budget=Budget(tokens=..., cost=...))`, checked after
+  every model call. A run that crosses the line stops with
+  `stop_reason="budget"`.
+  - The name avoids `max_tokens`, which is already a provider setting.
+  - Cost comes from `pricing.usage_cost`. An agent with a cost budget and a
+    model with no known price raises at construction, so the budget fails
+    closed.
+- **Retry and fallback.**
+  - Transient provider errors are retried with `RetryPolicy` and
+    `is_transient_error`.
+  - `fallbacks=[provider, ...]` are tried in order once retries run out.
+  - A fallback to another vendor can't be sent the first vendor's native
+    blocks (thinking, compaction), so it carries on with less context. The
+    docs recommend a fallback from the same vendor.
+- **Around-hooks.** `around_model` and `around_tool` receive a `call_next` that
+  takes no arguments. So they can time, retry, cache or cut short a call, but
+  can't change what runs. The gate still checks the call before it runs and
+  the result after.
+
+**Done when:** each feature has offline tests. There are mutants for a typed
+answer that skips the final-output check, a missing budget check, and
+dependencies leaking into `to_record()`. Contract tests cover each provider's
+structured-output request.
+
+### M4: the optimisation loop, built in
+
+*ADAPT's own. None of the four frameworks closes this loop.*
+
+- **Run logs.** `RunLog("runs.jsonl")` is a sink on an Agent or a Session. It
+  writes `to_record()` for each run: the trajectory, the gate's verdicts,
+  usage, cost and latency.
+  - It writes the public copy, so a log never holds text the gate withheld.
+  - It is off by default, because records hold user content.
+- **Harvesting.** `adapt harvest runs.jsonl` writes golden-row candidates.
+  - `expected_tools` comes from the trajectory and `forbidden_tools` from
     blocked calls.
   - `expected` is left for a person to fill in, because an answer from
     production is not ground truth.
-- **Sub-agents:** `agent.as_tool()`, each sub-agent with its own `gate_view`
-  label.
-- **MCP tools:** tools from MCP servers become `Tool`s. Names such as
-  `mcp__server__tool` already work with `ToolPolicy` globs.
-- **Taint tracking:** results from `untrusted` tools feed the `TaintTracker`,
-  and policy rules can read the taint level from `state`.
+  - Runs can be filtered by stop reason or verdict, and sampled.
+- **One call to tune.** For example,
+  `agent.optimize(dataset, max_cost=5.0, constraints={"cost": ("<=", 1.0)})`
+  means "no dearer than now".
+  - It wraps `OptimizableAgent.from_agent`, `make_default_optimizer` and
+    `to_config`, imported lazily so `Agent` stays light.
+  - It returns the report and writes `tuned.yaml`.
+- **Loaded at start.** `Agent(..., tuned="tuned.yaml")` goes through
+  `load_tuned_config(path, agent=...)`. A config that no longer fits the agent
+  raises a warning; it is never applied silently.
+- **A wider search.**
+  - Models from any provider, as one `MODEL` parameter. This needs `respond()`
+    on the remaining providers that support tool calls.
+  - A tool pool: tools declared with `enabled=False`, which the subset search
+    may switch on. `LLMToolProposer`'s suggestions go into the report, where a
+    person can write the tool and add it to the pool.
+  - The context settings and M3's `output_retries`.
+- **Run metrics.** `AgentOptimizer` is fed from the run log, so its latency and
+  token suggestions appear in the same report.
+
+**Done when:** an offline example goes from a scripted run log to harvested
+rows, then a tuned config, then an Agent that loads it. Tests show that a
+change without significance is not kept, and that a drifted config warns.
+
+### M5: tools from anywhere
+
+*MCP from all four. Sub-agents from ADK and the Claude Agent SDK. Hook matchers
+from the Claude Agent SDK.*
+
+- **MCP toolsets.** `MCPServer.stdio(...)` and `MCPServer.http(...)`. Each
+  tool is named `mcp__<server>__<tool>`, so existing `ToolPolicy` globs apply.
+  - The tool list is read once when a run starts and stays fixed for the run.
+  - `tools=[...]` limits what a server exposes.
+  - A server's descriptions are untrusted input. The gate's input check
+    screens them when they load, and results are tainted by default.
+  - The MCP SDK is an optional extra, imported lazily.
+- **Sub-agents.** `agent.as_tool(name=..., description=...)` turns an agent
+  into a tool.
+  - The child run has its own `gate_view` label. Its `invoke_agent` span sits
+    under the parent's `execute_tool` span.
+  - Its usage and cost count against the parent's budget and appear in the
+    parent's `RunResult`.
+  - Its final output is the tool result, so it passes the parent's
+    result check.
+- **Taint tracking.** Results from `untrusted` tools (and MCP tools, by
+  default) are registered as taint sources in `TaintTracker`. The taint level
+  goes into the policy rules' `state`. So a rule can require approval for
+  `send_email` once the run has read untrusted web content.
+- **Hook matchers.** `Hooks(tools="mcp__github__*", before_tool=...)`.
+
+**Done when:** an offline stdio MCP server fixture drives the tests. There are
+mutants for an untrusted result that skips the tracker, and for a sub-agent's
+spend that isn't counted.
+
+### M6: pause, resume and lasting state
+
+*Confirmation from ADK, `request_info` and checkpoints from MAF, deferred tools
+from Pydantic AI, and forking from the Claude Agent SDK.*
+
+- **Waiting for approval.** This is opt-in with `approve=DEFER`. Without it, a
+  gate `ask` with no approver is still refused.
+  - The run ends with `stop_reason="awaiting_approval"` and `result.pending`.
+  - `agent.resume(result, decisions={call_id: True, ...})` carries on.
+    Decisions must name exactly the pending calls; anything else raises.
+  - A tool marked `deferred=True` (a person, or a job elsewhere) ends the run
+    the same way. It resumes with the result, which passes the gate's result
+    check like any other.
+- **Checkpoints.** After each turn, a checkpoint goes to a store: the
+  messages, hidden marks, counters and budget spent. `agent.resume(checkpoint)`
+  carries on after a crash.
+  - A checkpoint is written only at a turn boundary where every tool call has
+    its answer, so the append-only rule holds.
+- **Session stores.**
+  - `FileStore` and `SQLiteStore`, using the standard library's `sqlite3`.
+  - `session.fork(at=...)`.
+  - A `state` dict, saved with the session and readable by policy rules.
+
+**Done when:** crash-and-resume tests pass, and a decision for a call that
+isn't pending raises. There is a mutant for a resume that skips the result
+check.
+
+### M7: governed composition
+
+*Workflow agents from ADK and orchestrations from MAF. Memory from ADK's memory
+service and MAF's context providers.*
+
+- **Runners.** `sequence(a, b)`, `parallel(a, b, join=...)`,
+  `loop(a, until=..., max_iterations=...)` and `handoff(a, to=[b, c])`, over
+  harness Agents.
+  - They share one record of gate decisions, one nested trace and one budget.
+  - Each step keeps its own `gate_view` label.
+- **Handoffs and loop exits are tool calls** (`transfer_to_<agent>`,
+  `exit_loop`). So `ToolPolicy` can allow or deny them, and they show in the
+  trajectory.
+- **Tunable as a whole.** Each composition is an `OptimizableAgent` through
+  `AgentWorkflow`, with parameters named by step. (Checked: `a.system_prompt`,
+  `b.system_prompt`.)
+- **Run-level hooks and context providers** (`before_run`, `after_run`).
+  - `MemorySystem` is the first provider, with a `remember` and `recall` tool
+    pair.
+  - Recalled memory may hold injected text from an earlier run, so it is
+    treated as untrusted and tainted.
+- **No graph DSL.** More complex shapes use `AgentWorkflow.graph`.
+
+**Done when:** an offline example with three agents shows one trace, one budget
+and a handoff that a policy denies.
+
+### Later
+
+- **A run viewer:** `adapt tui` reads run logs.
+- **Serving adapters** for A2A and AG-UI.
+- **Durable execution adapters** (Temporal, DBOS), built on M6's checkpoints.
+- **Declarative agent files,** in the same format as a tuned config.
+- **A dry-run mode,** after the Claude Agent SDK's plan mode: the gate records
+  what would run, and nothing runs.
+
+### Not taken
+
+- **Built-in file, shell and web tools** (Claude Agent SDK). Isolating tools
+  is the user's job.
+- **A dev UI and deploy commands** (ADK).
+- **Adding tools mid-run** (MAF). The tool set stays fixed for a run, for the
+  prompt cache and for thinking blocks.
+- **A second middleware pipeline.** Around-hooks are the one way to wrap a
+  call.
+- **Self-tuning while serving.** Tuning stays offline and reviewed.
 
 ## Risks
 
@@ -489,6 +778,23 @@ print(target.describe())        # exactly the declared parameters
   - the harness gives the evaluation and optimisation features a reference
     target to test against, which may let some framework-specific tests shrink.
 
+- **Scope creep, now that the roadmap borrows from four frameworks.**
+  Mitigation:
+  - each milestone must make runs more governed, more measurable or more
+    tunable, and must declare its parameters;
+  - the "Not taken" list is part of the design, not an afterthought.
+- **New ways for private data to leak:** dependencies, run logs and memory.
+  Mitigation:
+  - tests that dependencies never reach a record or a saved session;
+  - run logs write the public copy and are off by default;
+  - recalled memory is tainted.
+- **MCP servers as an injection channel.** Mitigation: descriptions are
+  screened when they load, results are tainted, and `tools=[...]` limits what a
+  server exposes.
+- **Fallbacks across vendors lose native blocks mid-run.** Mitigation:
+  recommend a fallback from the same vendor, and record which provider answered
+  each turn.
+
 ## Open questions
 
 1. **Name.** `Agent` reads naturally, but it sits beside `core.types.Agent` (a
@@ -501,3 +807,13 @@ print(target.describe())        # exactly the declared parameters
    metrics (proposed)?
 5. **Where `core/messages.py` lives.** Is `core` the right home, or should the
    provider layer move out of `optimization` first?
+6. **Typed output for each provider.** Native structured output or a
+   final-answer tool? Contract tests should decide for each provider, but
+   which is the default where both work?
+7. **Budget scope.** Per run only (proposed), or per session too?
+8. **`agent.optimize`: a method or a function?** A method reads well
+   (proposed, with lazy imports). A function (`optimize_agent(agent, ...)`)
+   keeps `Agent` smaller.
+9. **Deferred approvals.** Is `approve=DEFER` the right spelling, and should a
+   deferred run expire?
+10. **Run logs by default.** Off (proposed), because records hold user content?

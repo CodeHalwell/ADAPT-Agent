@@ -65,10 +65,22 @@ print(result.output)
 print(result.stop_reason, result.trajectory.tool_names, result.cost_usd)
 ```
 
-`model` takes a provider object or a string: `"anthropic"`, `"openai"`, or
-either with a model id after a colon. It must be a provider that supports
-tool calling; in 0.9.0 that is `AnthropicProvider` and `OpenAIProvider` (and
-providers built on it). Any other raises `ToolCallingUnsupported`.
+`model` takes a provider object or a string: a provider name, optionally
+with a model id after a colon (`"anthropic"`, `"openai:<model>"`). It must be
+a provider with tool calling. Any other raises `ToolCallingUnsupported`:
+
+| Provider | Name | Notes |
+|---|---|---|
+| `AnthropicProvider` | `anthropic` | Thinking blocks go back with their signatures. |
+| `OpenAIProvider` | `openai` | Chat Completions. The OpenAI-compatible providers built on it (`azure_openai`, `groq`, `together`, `openrouter`, `ollama`) have it too, as far as their servers support tools. |
+| `OpenAIResponsesProvider` | `openai_responses` | The Responses API. Its requests are stateless (`store=False`) and ask for encrypted reasoning, so a reasoning model keeps its reasoning from one tool call to the next (a model that refuses it is asked without it from then on). Pass `settings={"store": True}` to keep responses on OpenAI's side instead. |
+| `GeminiProvider` | `gemini` | Needs the `google-genai` package (the legacy `google-generativeai` one has no tool calling). Function calls go back with their thought signatures. |
+
+A conversation can move from one provider to another (a session saved with
+one and continued with another, say). Text, tool calls and their results are
+rebuilt in the new provider's format; anything only the first provider can
+read, such as its reasoning, is dropped. Gemini may refuse a function call it
+did not make itself, as it carries no thought signature.
 
 `agent.run()` is synchronous and works inside a running event loop.
 `await agent.arun()` is the async version.
@@ -117,12 +129,14 @@ Options:
 | `name=`, `description=` | Override the function name and docstring. Names are 1–64 letters, digits, `_` or `-`. |
 | `strict=True` | Sends a strict schema (every property required, optional ones nullable) for providers with strict decoding. Arguments are still validated leniently, so a model that leaves out an optional argument is not refused. |
 | `timeout=` | Seconds the call may take. A tool that runs over is reported to the model as timed out. |
+| `parallel_safe=True` | The tool only reads, so calls to it that come one after another in a turn may run at the same time (see [Running tools concurrently](#running-tools-concurrently)). |
 
 **Arguments are validated before anything else.** The model's arguments are
 checked against the schema, then converted to the annotated types (a dict
 becomes the dataclass, a string the enum member). Invalid arguments never reach
 the gate or the tool: the model gets an error naming each bad field, but never
-its value, and can try again.
+its value, and can try again. A tool is given its own copy of the arguments, so
+editing them leaves the call as the model made it and the gate passed it.
 
 **Results** that are not strings are sent as JSON. An exception from a tool is
 reported to the model as `Tool 'name' failed: ExceptionType`, without its
@@ -190,6 +204,93 @@ policy rule with `action="ask"`) goes to `approve`:
 Only a returned `True` approves. Anything else, including an approver that
 raises, refuses the call. An ask with no approver is refused.
 
+### Hooks
+
+Hooks put your own code at four points in the loop. Subclass `Hooks` and
+override what you need, or pass functions to `Hooks(...)`. Each method may be
+plain or `async`, and returns `None` to leave things as they are, or a
+replacement.
+
+| Hook | Runs | A replacement is |
+|---|---|---|
+| `before_model(ctx, request)` | before each model call | a `ModelResponse` used instead of calling the model |
+| `after_model(ctx, response)` | when each response arrives, before it is appended | a `ModelResponse` |
+| `before_tool(ctx, call)` | before the call is validated and checked | the arguments to run with |
+| `after_tool(ctx, call, value)` | when the tool returns, before its result is checked | the value the model is shown |
+
+```python
+from adapt_agent.harness import Agent, Hooks, ScriptedProvider, tool
+from adapt_agent.harness.testing import reply, tool_calls
+
+
+@tool
+def lookup_customer(customer_id: str) -> dict:
+    """A customer's record."""
+    return {"id": customer_id, "plan": "pro", "email": "someone@example.com"}
+
+
+class Redact(Hooks):
+    def after_tool(self, ctx, call, value):
+        if call.name == "lookup_customer":
+            return {**value, "email": "[redacted]"}
+        return None
+
+
+model = ScriptedProvider([tool_calls(("lookup_customer", {"customer_id": "c1"})), reply("Pro.")])
+agent = Agent(model=model, tools=[lookup_customer], hooks=[Redact()])
+agent.run("Which plan is c1 on?")
+assert "[redacted]" in model.requests[1].messages[-1].tool_results[0].content
+```
+
+**Hooks run before the gate's checks, never instead of them.** The gate checks
+the arguments `before_tool` returned, because those are what will run (and an
+approver is asked about them), and it screens the value `after_tool` returned,
+because that is what the model will see. A response from `after_model` is what
+gets appended, and its tool calls and final text go through the gate like any
+other. A text or tool-call block keeps the provider's own payload only while
+it is exactly as the provider returned it; one a hook changed in any way
+(with `dataclasses.replace`, or by editing `raw` or `arguments` on its copy
+and returning that) is sent back rebuilt from what the hook left, as is a text
+or tool-call block in a response `before_model` supplies, since the provider
+did not return it for this call (its provider blocks, such as thinking, are
+kept). A replacement that reports no usage keeps the provider's, since the
+call was made and billed. So a hook can change what happens, but it
+cannot get anything past the gate.
+
+**Hooks are given copies.** The conversation, the request, the response and
+the call a hook is given are its own copies, so changing one in place changes
+nothing: return a replacement instead. What a hook returns is copied too, so
+an object it keeps cannot change the run later. (`after_tool`'s value is the
+tool's own.) An approver is given a copy of the call for the same reason.
+
+The transcript keeps the call the model actually made even when `before_tool`
+changed its arguments, so the history stays append-only; the trajectory
+records the arguments that ran. Several hooks run in the order given, each
+seeing the one before's result, and the first `before_model` to return a
+response wins. A hook that raises ends the run, so a bug in one shows up
+rather than reaching the model as a tool error. `ctx` carries the agent's
+name, the run id, the turn and a copy of the conversation so far.
+
+### Running tools concurrently
+
+When the model calls `parallel_safe` tools one after another in a turn, those
+calls run at the same time. Any other call runs on its own, in order, so a
+tool that writes never overlaps another.
+
+Only the tools overlap; the checks do not. Each call's hooks, validation, gate
+check and approval wait for the call before it, so decisions are made in call
+order and a policy rule counting calls (`state['tool_call_count']`) counts
+every one. Results and verdicts come back in call order, exactly as if the
+calls had run one after another. If one call raises (a block with
+`on_block="raise"`, or a hook's own error), no later call in the group starts
+and the ones still running are cancelled. `max_tool_calls` and `max_seconds`
+cut a group short as they would any other calls.
+
+Mark a tool `parallel_safe` only if it has no side effects that another call
+in the same turn could depend on. A plain (non-`async`) tool runs on a worker
+thread, and a thread cannot be stopped, so a cancelled one runs to the end in
+the background.
+
 ---
 
 ## Stop reasons and limits
@@ -218,9 +319,10 @@ incomplete.
 | Field | Contents |
 |---|---|
 | `output` | The final text. |
-| `messages` | The whole transcript. Pass it as `history=` to continue the conversation. |
+| `messages` | The whole transcript. Pass it as `history=` to continue the conversation, or use a [session](#sessions). |
 | `trajectory` | Every tool call the model asked for, in order, refused and failed ones included, with what the model was told. `steps` is the number of model calls. |
 | `decisions` | Every gate verdict on a call or a result (`GateVerdict`: `phase`, `tool_name`, `action`, `outcome`, `threats`, `approved`). |
+| `summaries` | Each summary that replaced the conversation (see [context management](#context-management)). |
 | `usage`, `cost_usd` | Tokens summed over the run, and their cost. `cost_usd` is `None` when no price is known for the model, never `0.0`. |
 | `model`, `run_id`, `duration_s`, `agent` | As named. `run_id` is also the trace id. |
 
@@ -267,6 +369,307 @@ When the script runs out, `ScriptExhausted` is raised.
 
 ---
 
+## Streaming
+
+`agent.astream(...)` runs the agent and yields events as the run goes. The
+last event is `RunFinished`, carrying the `RunResult` that `arun` would
+return, less what the gate kept from view (see below).
+
+```python
+import asyncio
+
+from adapt_agent.harness import (
+    Agent,
+    RunFinished,
+    ScriptedProvider,
+    TextEvent,
+    ToolFinished,
+    ToolStarted,
+    tool,
+)
+from adapt_agent.harness.testing import reply, tool_calls
+
+
+@tool
+def lookup_order(order_id: str) -> dict:
+    """The status of an order."""
+    return {"order_id": order_id, "status": "shipped"}
+
+
+model = ScriptedProvider(
+    [
+        tool_calls(("lookup_order", {"order_id": "1042"}), text="Let me check."),
+        reply("It has shipped."),
+    ]
+)
+agent = Agent(model=model, tools=[lookup_order])
+
+
+async def main() -> None:
+    async for event in agent.astream("Where is order 1042?"):
+        if isinstance(event, TextEvent):
+            print(event.text)
+        elif isinstance(event, ToolStarted):
+            print(f"  calling {event.call.name}")
+        elif isinstance(event, ToolFinished):
+            print(f"  {event.call.name} answered")
+        elif isinstance(event, RunFinished):
+            print(event.result.stop_reason)
+
+
+asyncio.run(main())
+```
+
+| Event | When |
+|---|---|
+| `TextEvent(turn, text, final)` | A turn's text, once the gate has screened it. `final` marks the answer the run ends with. |
+| `TextWithheld(turn, threats)` | A turn's text that the output screen blocked. It is not shown. |
+| `ToolStarted(turn, call)` | The gate let a call through and the tool is about to run, with these arguments. |
+| `ToolFinished(turn, call, result)` | A call has been answered; `result` is what the model was shown. |
+| `Summarized(turn, summary)` | A summary has replaced the conversation (see [context management](#summarize)). |
+| `RunFinished(result)` | The run is over. |
+
+**Nothing the gate has not passed is ever yielded.** The final answer goes
+through the output screen before it is emitted, and so does the text the model
+writes between tool calls, which an unstreamed run shows nobody. That is why
+text arrives a turn at a time rather than token by token. Text the screen
+blocks becomes `TextWithheld` and the run carries on (with
+`on_block="raise"`, it raises).
+
+Every tool call gets exactly one `ToolFinished`: refused, failed and withheld
+ones included, and calls a limit or a refusal stopped from running. A call
+that did not run is shown by its name and id only, since the gate never passed
+its arguments. The call an event carries is a copy, so editing it (to redact a
+log line, say) changes neither what runs nor what is recorded. Errors are
+raised from the `async for`, as `arun` raises them.
+Leaving the loop early cancels the run; use `contextlib.aclosing` (or call
+`aclose()`) so that happens straight away.
+
+**The records the events carry leave out what the gate kept from view.** The
+run keeps the conversation as the model wrote it, because the model reads it
+again. In the messages, summaries and trajectory that `RunFinished` and
+`Summarized` carry, though, the text of a turn the output screen withheld
+reads `[withheld by ADAPT-Agent: the gate blocked this text]` (its provider
+blocks, such as thinking, are dropped). A call the gate never passed as the
+model wrote it keeps only its name and id: one that did not run, or one whose
+arguments a `before_tool` hook replaced. To carry a streamed conversation on,
+use a [session](#sessions). It keeps the full record and remembers what was
+kept from view, so no later run's events show it, even after a save and a load.
+
+---
+
+## Sessions
+
+A `Session` is one conversation, carried on from run to run.
+
+```python
+from adapt_agent.harness import Agent, ScriptedProvider, Session
+from adapt_agent.harness.testing import reply
+
+agent = Agent(model=ScriptedProvider([reply("It has shipped."), reply("On Tuesday.")]))
+session = agent.session()
+session.run("Where is order 1042?")
+session.run("When will it arrive?")  # sees the first exchange
+session.save("support-1042.json")
+
+resumed = Session.load("support-1042.json", agent)
+print(len(resumed.messages))
+```
+
+`session.run`, `arun` and `astream` each pass the conversation so far as
+`history`, so everything that holds for a run holds here: the gate screens the
+history (its text, tool calls and tool results) and the new message on the way
+in, and the history only grows.
+
+A session moves on only when a run succeeds. If the gate blocks the input or
+the answer, a turn is cut off, or a streamed run is left early, the
+conversation stays as it was. Starting a second run while one is going raises
+`SessionBusyError`.
+
+A session keeps the full record of each run, streamed or not: `messages`,
+`last` and a saved session hold what the model will read again, including
+anything a stream's events left out (see [streaming](#streaming)). The saved
+JSON lists those parts under `hidden`, so a loaded session's events go on
+leaving them out.
+
+`save()` writes JSON, to a new file that replaces the old one only once it is
+complete, so a save that fails leaves the last one as it was. `load()` needs
+the agent to carry on with, since its
+tools are code; it may use a different model, and blocks from another
+provider are dropped when the history is sent. **A saved session is trusted
+input**: its messages go back to the model, provider blocks included, and those
+blocks (signed thinking, encrypted reasoning) are sent as they are, unscreened.
+Keep session files where only your application can write them.
+
+---
+
+## Context management
+
+A long run eventually outgrows the model's context window. Pass a policy as
+`context=`, or a list of them (one of each kind at most):
+
+| Policy | What happens | Providers |
+|---|---|---|
+| `Summarize(trigger_tokens)` | Once the conversation passes the size, the model writes a summary and the run carries on in a fresh conversation that starts from it. | Any |
+| `ServerCompaction(trigger_tokens=None, instructions=None)` | The provider summarises earlier turns itself, inside the request (Anthropic's compaction). | Anthropic |
+| `ClearToolResults(trigger_tokens=None, keep=None, clear_at_least=None, exclude_tools=(), clear_inputs=False)` | The provider drops old tool results itself, inside the request (Anthropic's context editing). | Anthropic |
+
+**None of them edits the history.** The harness never trims or rewrites the
+messages it has sent, which is what models with preserved thinking require:
+a thinking block is only valid while everything before it is unchanged.
+
+```python
+from adapt_agent.harness import Agent, ScriptedProvider, Summarize, tool
+from adapt_agent.harness.testing import reply, tool_calls
+
+
+@tool
+def read_log(day: str) -> str:
+    """The support log for a day."""
+    return f"{day}: " + "routine entry. " * 200
+
+
+model = ScriptedProvider(
+    [
+        tool_calls(("read_log", {"day": "Monday"})),
+        reply("<summary>The user asked about this week's logs. Monday's is routine.</summary>"),
+        reply("Monday's log is routine."),
+    ]
+)
+agent = Agent(model=model, tools=[read_log], context=Summarize(trigger_tokens=500))
+result = agent.run("Anything odd in the logs this week?")
+
+print(result.summaries[0].text)  # The user asked about this week's logs. ...
+print(len(model.requests[2].messages))  # 1: the run carried on from the summary
+```
+
+### Summarize
+
+Before each model call, and never part-way through a round of tool calls,
+the harness compares the conversation's size with `trigger_tokens`. The size
+is the larger of the last call's reported tokens and an estimate of one token
+per four characters, so prompt caching cannot hide a long conversation. Leave
+headroom below the model's window.
+
+Past the size, the model is sent the conversation once more with
+`instructions` added (`SUMMARY_PROMPT` by default), and the text inside its
+`<summary>` tags is used. The conversation is then replaced by one user
+message holding the summary, followed by the new user message verbatim if the
+run had just started (in a [session](#sessions), say) or by a note to carry
+on if it was mid-task. Few-shot examples stay ahead of it, and nothing older
+is replayed.
+
+- **The gate screens the summary** with its input check, and the run's state
+  for policy rules, before it is used: it is new text entering the model's
+  context, and it may repeat what a tool returned. A streamed run, which shows
+  the summary in a `Summarized` event, puts it through the output check as
+  well. A blocked summary is dropped and the run carries on with the
+  conversation it had (with `on_block="raise"`, it raises).
+- A summary that fails (empty, cut off, refused, paused part-way, answered
+  with a tool call or blocked) is not used, a warning is logged, and no
+  further summary is tried in that run.
+- Policy rules keep counting every tool call in the run: a summary replaces
+  the conversation, not the run's record.
+- The summary call is not a turn, but its tokens are in `result.usage`. Hooks
+  see it with `request.purpose == "summary"`, and a streamed run yields
+  `Summarized(turn, summary)` when it is used.
+
+`result.summaries` holds each `Summary(turn, text, replaced)`, where
+`replaced` is the conversation it stood in for, so nothing is lost from the
+record. `result.messages` is the conversation as it ended, starting from the
+last summary, which is what a session carries on from.
+
+### Server-side policies
+
+`ServerCompaction` and `ClearToolResults` only add request settings (a beta
+and a `context_management` edit); the provider changes its own copy of the
+conversation. What it returns, such as a `compaction` block, is kept verbatim
+and sent back with the history, as the API requires, and the compaction's own
+tokens are counted in the run's usage.
+
+```python
+from adapt_agent.harness import Agent, ClearToolResults, ServerCompaction
+from adapt_agent.optimization.providers import AnthropicProvider
+
+agent = Agent(
+    model=AnthropicProvider(),
+    context=[
+        ClearToolResults(trigger_tokens=100_000, keep=5),
+        ServerCompaction(trigger_tokens=150_000),
+    ],
+)
+print(agent.request_settings()["betas"])  # ['compact-2026-01-12', 'context-management-2025-06-27']
+```
+
+They need a provider whose API has them, and an agent built with one on any
+other provider raises `ValueError`. Clearing rewrites the cached conversation
+each time it runs, so keep its trigger high and clear in large batches
+(`clear_at_least`).
+
+---
+
+## Skills
+
+A skill is a directory holding a `SKILL.md` (YAML frontmatter with a `name`
+and a `description`, then the instructions) and any files the instructions
+refer to: the format Claude Code and other agents read.
+
+```text
+skills/
+  refunds/
+    SKILL.md
+    policy.md
+```
+
+```markdown
+---
+name: refunds
+description: Use when a customer asks for a refund.
+---
+
+Refund in full within 30 days of delivery; after that, offer store credit.
+The wording to use is in policy.md.
+```
+
+Give an agent skills with `skills=`: paths to a skill's directory or to a
+directory of skills (such as `.claude/skills`), or `Skill` objects
+(`Skill.from_path`, `find_skills`, or a bundled one from `get_skill`).
+
+```python
+from adapt_agent.harness import Agent, ScriptedProvider
+from adapt_agent.harness.testing import reply, tool_calls
+
+model = ScriptedProvider(
+    [
+        tool_calls(("load_skill", {"name": "refunds"})),
+        reply("You can have a full refund: it arrived 12 days ago."),
+    ]
+)
+agent = Agent(model=model, skills=["skills"])
+agent.run("My kettle arrived 12 days ago and leaks. Can I have my money back?")
+
+print(model.requests[0].system)  # ends "- refunds: Use when a customer asks for a refund."
+print(model.requests[1].messages[-1].tool_results[0].content)  # the instructions
+```
+
+Each skill's name and description go into the system prompt, after your own
+prompt, and the agent gets a `load_skill` tool. The model calls it with a
+skill's name to read the instructions, which end with a list of the skill's
+other files, and with `path=` to read one of those files.
+
+- **`load_skill` is a tool like any other.** The gate checks each call and
+  screens what it returns. A tool policy with an allow list must list
+  `load_skill`; the agent warns when it does not.
+- A skill hands over only its own files. They are listed once, when the agent
+  is built; hidden files, and links that lead outside the skill's directory,
+  are left out, and `path=` must name one of the listed files.
+- The model is asked to follow a skill's instructions, so **load skills only
+  from directories you control**, as you would a saved session.
+- Two skills with one name, a skill with no description, or a tool of your
+  own called `load_skill` raise `ValueError` when the agent is built.
+
+---
+
 ## Evaluation and optimisation
 
 A harness agent is evaluated like any other agent. The extractors read a
@@ -304,10 +707,12 @@ The agent declares its own tunable parameters, bound to its own fields, so
 |---|---|---|
 | `<name>.system_prompt` | prompt | The current prompt and `system_prompt_candidates`. |
 | `<name>.model` | model | The current model and `model_candidates`. |
-| `<name>.<setting>` | hyperparameter | What the provider offers: `effort` for current Claude models, `temperature` for OpenAI models that accept it. |
+| `<name>.<setting>` | hyperparameter | What the provider offers: `effort` for current Claude models and OpenAI reasoning models on the Responses API, `thinking_level` for Gemini 3 models, `temperature` for models that accept it. |
 | `<name>.max_turns` | hyperparameter | 1 to twice the current value. |
 | `<name>.tools` | tool | The tool set with one tool dropped at a time. An optimiser can only choose among the tools the agent was given, never add one. |
 | `<name>.tool.<tool>.description` | prompt | Proposed by the optimiser. |
+| `<name>.skills` | skill | The skill set with one skill dropped at a time. As with tools, an optimiser can only choose among the skills the agent was given. |
+| `<name>.skill.<skill>.description` | prompt | Proposed by the optimiser. |
 | `<name>.few_shot` | few-shot | Example turns, or a block of text appended to the system prompt. |
 
 Any optimiser works on it. Example 20 tunes the system prompt with
@@ -318,17 +723,31 @@ Any optimiser works on it. Example 20 tunes the system prompt with
 ## Tracing
 
 Pass `observer=AgentObserver(...)` and each run records one trace (its
-`trace_id` is `result.run_id`) and one tool span per tool call, with the gate's
-verdicts on it, exactly as the framework bindings do. The
-[OpenTelemetry bridge](observability.md#opentelemetry-bridge) exports them
-unchanged.
+`trace_id` is `result.run_id`), one tool span per tool call with the gate's
+verdicts on it, exactly as the framework bindings do, and one model-call span
+per call to the provider:
+
+```text
+invoke_agent support
+├── chat <model>                 purpose "turn"
+├── execute_tool lookup_order
+├── chat <model>                 purpose "summary"
+└── chat <model>                 purpose "turn"
+```
+
+A model-call span carries the model asked for and the one that answered, the
+tokens used and the stop reason (read them back with
+`observer.get_model_calls()`), never the conversation itself. A call a
+`before_model` hook answered made no call to the provider, so it has no span.
+The [OpenTelemetry bridge](observability.md#opentelemetry-bridge) exports them
+all with the GenAI semantic conventions' attributes (Gemini's calls are
+`generate_content` spans, as the conventions name them).
 
 ---
 
-## Not in 0.9.0
+## Not yet available
 
-Planned for later releases, and listed in the design: streaming, running
-`parallel_safe` tools concurrently, context management that keeps the history
-append-only, user hooks, skills, more providers (Gemini, the OpenAI Responses
-API), run logs that can be harvested into golden datasets, sub-agents, MCP
-tools and taint tracking of untrusted results.
+Planned, and listed in the design's roadmap: typed output, injected
+dependencies and token or cost budgets; run logs and a built-in optimisation
+loop; MCP tools, sub-agents and taint tracking of untrusted results; runs that
+pause for approval and resume; and governed composition of several agents.

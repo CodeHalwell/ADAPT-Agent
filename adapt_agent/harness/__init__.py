@@ -34,8 +34,20 @@ same loop offline, from a script of model turns.
 
 from adapt_agent.core.messages import Message, ModelResponse, ToolSpec
 from adapt_agent.harness.agent import Agent, Approver
+from adapt_agent.harness.context import ClearToolResults, ServerCompaction, Summarize
+from adapt_agent.harness.events import (
+    Event,
+    RunFinished,
+    Summarized,
+    TextEvent,
+    TextWithheld,
+    ToolFinished,
+    ToolStarted,
+)
+from adapt_agent.harness.hooks import HookContext, Hooks, ModelRequest
 from adapt_agent.harness.loop import WITHHELD
-from adapt_agent.harness.result import GateVerdict, RunResult
+from adapt_agent.harness.result import GateVerdict, RunResult, Summary
+from adapt_agent.harness.session import Session, SessionBusyError
 from adapt_agent.harness.testing import ScriptedProvider
 from adapt_agent.harness.tools import Tool, ToolDefinitionError, tool
 
@@ -43,13 +55,29 @@ __all__ = [
     "WITHHELD",
     "Agent",
     "Approver",
+    "ClearToolResults",
+    "Event",
     "GateVerdict",
+    "HookContext",
+    "Hooks",
     "Message",
+    "ModelRequest",
     "ModelResponse",
+    "RunFinished",
     "RunResult",
     "ScriptedProvider",
+    "ServerCompaction",
+    "Session",
+    "SessionBusyError",
+    "Summarize",
+    "Summarized",
+    "Summary",
+    "TextEvent",
+    "TextWithheld",
     "Tool",
     "ToolDefinitionError",
+    "ToolFinished",
     "ToolSpec",
+    "ToolStarted",
     "tool",
 ]

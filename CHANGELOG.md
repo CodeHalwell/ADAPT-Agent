@@ -28,13 +28,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Limits: `max_turns`, `max_tool_calls`, `max_seconds` and
     `max_tool_result_chars`. A turn cut off at the token limit raises
     `TruncatedResponseError` without running its tool calls.
+  - **Hooks** (`Hooks`): `before_model`, `after_model`, `before_tool` and
+    `after_tool`, sync or async, each able to replace what it is given. They
+    run before the gate's checks, so the gate checks the arguments a hook
+    returned and screens the value a hook returned: a hook can change what
+    happens but cannot get anything past the gate. Hooks are given copies, so
+    changing one in place changes nothing.
+  - **Concurrent tool calls.** Calls to `parallel_safe` tools that come one
+    after another in a turn run at the same time. Their checks still run in
+    call order, so a policy rule counting calls counts every one, and results
+    and verdicts come back in call order.
+  - **Streaming** (`Agent.astream()`): an async iterator of `TextEvent`,
+    `TextWithheld`, `ToolStarted`, `ToolFinished` and a final `RunFinished`.
+    Nothing is yielded before the gate has passed it: each turn's text, and
+    the final answer, go through the output screen first. The records the
+    events carry leave out a withheld turn's text and the arguments of calls
+    the gate never passed; a session keeps the full record. The calls events
+    carry are copies, and so are the arguments a tool is given, so editing
+    either changes neither what runs nor what is recorded.
+  - **Sessions** (`Agent.session()`, `Session`): a conversation carried on
+    from run to run, which moves on only when a run succeeds, refuses
+    overlapping runs, and saves to and loads from JSON.
+  - **Context management** (`context=`). `Summarize` has the model summarise
+    the conversation once it passes a size, then carries on in a fresh
+    conversation that starts from the summary; the gate's input screen checks
+    the summary first, and `RunResult.summaries` keeps what each one replaced.
+    `ServerCompaction` and `ClearToolResults` turn on Anthropic's compaction
+    and context editing. None of them edits the history the harness sends.
+  - **Skills** (`skills=`). Skill directories in the `SKILL.md` format: their
+    names and descriptions go into the system prompt, and a `load_skill` tool,
+    checked and screened by the gate like any tool, reads a skill's
+    instructions and files. Which skills the agent has, and their
+    descriptions, are tunable parameters.
+  - **Model-call spans.** With an observer, each call to the provider is
+    recorded with the model asked for and the one that answered, the tokens
+    used and the stop reason, and exported as a GenAI `chat` span (Gemini's
+    as `generate_content`).
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
-  `ModelResponse`, implemented for `AnthropicProvider` and `OpenAIProvider`.
-  Provider blocks the harness does not interpret, such as thinking blocks, are
-  sent back exactly as they arrived. `tunable_settings()` lists the request
+  `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,
+  `GeminiProvider` (with the `google-genai` package) and the new
+  `OpenAIResponsesProvider`. Provider blocks the harness does not interpret,
+  such as thinking blocks, reasoning items and thought signatures, are sent
+  back exactly as they arrived; another provider's turns are rebuilt from
+  their text, tool calls and results. `tunable_settings()` lists the request
   settings an optimiser may tune for the provider's model. Other providers
-  raise `ToolCallingUnsupported`.
+  raise `ToolCallingUnsupported`. `AnthropicProvider` sends a request with
+  `betas` through the SDK's beta Messages API, counts the tokens a server-side
+  compaction used, and treats a compaction pause as a paused turn.
+- **`OpenAIResponsesProvider`** (`"openai_responses"`): the OpenAI Responses
+  API, for completion, structured output and tool calling. Requests are
+  stateless (`store=False`) and ask for encrypted reasoning, so a reasoning
+  model keeps its reasoning across tool calls without anything stored on
+  OpenAI's side.
+- `AgentObserver.chat_span()` and `get_model_calls()` record model calls; the
+  OpenTelemetry bridge exports them with the GenAI request and response model,
+  token usage and finish reason attributes.
+- `Skill.from_path()` and `find_skills()` load skills from any directory, such
+  as `.claude/skills`, listing only the skill's own files and reading nothing
+  a link leads to outside the skill's directory.
 - `adapt_agent.core.messages`: the provider-neutral message types these use.
 
 ### Changed

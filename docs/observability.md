@@ -157,6 +157,29 @@ ended as an error with the threat labels when a block is raised as an exception
 (some bindings also write the verdict to `observer.log`). Query them with
 `get_traces(...)`, not `get_tool_decisions(...)`.
 
+### Model calls
+
+An agent loop that calls the model itself records each call with
+`chat_span` (the [harness](harness.md#tracing) does this for every call it
+makes):
+
+```python
+with obs.chat_span(agent_id, model, provider="anthropic", parent_id=trace_id) as span:
+    response = provider.respond(messages, tools=specs)
+    span.record(response)
+```
+
+`response` is duck-typed: anything with `model`, `stop_reason` and `usage`
+(`input_tokens`, `output_tokens`), such as a `ModelResponse`; what it does not
+report is left out. The record keeps the model asked for and the one that
+answered, the provider, the operation (`"chat"`, or what `operation=` says),
+the `purpose` given, the token counts, the stop reason, `duration_ms` and a
+`status` of `"completed"` or `"error"` (the block raised). With a known
+`parent_id` the call is also logged as a `model_call` event on that trace.
+Read them back with `obs.get_model_calls(agent_id=..., limit=...)`. Nothing
+from the conversation is recorded, and a call that raised gives its span the
+same status text as `end_trace(error=exc)` (see *Exception text* below).
+
 ### Logs
 
 Logs are independent of traces.
@@ -234,6 +257,8 @@ largely attacker-influenced (prompts, model output, exception text). So:
   whatever the model wrote), and a `MissingDependencyError` keeps its
   message. This is `adapt_agent.observability.describe_error(exc)`, exported
   for code that ends traces itself.
+  The same goes for a `chat_span` whose block raised: its span status says
+  `describe_error(exc)`.
   `AgentObserver(record_error_messages=True)` restores the pre-0.7.0
   behaviour (any exception's message, redacted, escaped and capped at
   `max_error_length`). A `result=` you pass yourself is stored as given.
@@ -254,7 +279,7 @@ uncontended cost is about 0.3 µs per `record_metric` and 7 µs per
 `obs.get_stats()` reports what the observer dropped, replaced or failed to export:
 `traces_evicted`, `active_traces_evicted`, `duplicate_trace_ids`,
 `end_trace_unknown`, `logs_evicted`, `refusals_recorded`,
-`tool_decisions_recorded`, `otel_errors`, and current sizes (`traces_stored`,
+`tool_decisions_recorded`, `model_calls_recorded`, `otel_errors`, and current sizes (`traces_stored`,
 `traces_active`, `logs_stored`, `metric_names_stored`). `active_traces_evicted`
 and `end_trace_unknown` should stay at zero; if they do not, `max_traces` is
 smaller than the number of concurrently running traces, or a caller never ends
@@ -310,8 +335,10 @@ Spans follow the OpenTelemetry **GenAI semantic conventions**:
 |---|---|---|
 | trace / refusal | `invoke_agent {agent_id}` | `gen_ai.operation.name="invoke_agent"`, `gen_ai.agent.id`, `gen_ai.agent.name` |
 | tool decision | `execute_tool {tool_name}` | `gen_ai.operation.name="execute_tool"`, `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.agent.id` |
+| model call | `{operation} {model}` (`chat ...`, `generate_content ...`) | `gen_ai.operation.name`, `gen_ai.provider.name` (when given), `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.response.finish_reasons` (the normalised stop reason), `gen_ai.agent.id`, `gen_ai.agent.name`, `adapt_agent.purpose` |
 
-On a failed, blocked or refused run (or a blocked tool call) the span status is
+On a failed, blocked or refused run (or a blocked tool call, or a model call
+that raised) the span status is
 `ERROR` and `error.type` is the exception class, `"blocked"`, or the
 convention's fallback `"_OTHER"`; on success the status is left `UNSET`.
 Governance attributes use the `adapt_agent.*` namespace:

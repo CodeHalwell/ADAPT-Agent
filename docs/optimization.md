@@ -353,9 +353,10 @@ from adapt_agent.optimization import LLMJudge, CallableProvider
 judge = LLMJudge(CallableProvider(lambda prompt: "...your model call..."))
 ```
 
-Built-in providers: `anthropic`, `openai`, `azure_openai`, `gemini`, `mistral`,
-`cohere`, `groq`, `together`, `openrouter`, `ollama`, `bedrock`, `huggingface`
-(each imports its SDK lazily), plus `callable` and `echo` for offline use.
+Built-in providers: `anthropic`, `openai`, `openai_responses` (the OpenAI
+Responses API), `azure_openai`, `gemini`, `mistral`, `cohere`, `groq`,
+`together`, `openrouter`, `ollama`, `bedrock`, `huggingface` (each imports its
+SDK lazily), plus `callable` and `echo` for offline use.
 Register your own with `register_provider(name, MyProvider)`.
 
 **Give your callable a `system` parameter.** Every judge call sends the

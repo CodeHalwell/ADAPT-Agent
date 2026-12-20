@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import collections.abc as abc
+import copy
 import dataclasses
 import enum
 import inspect
@@ -155,8 +156,10 @@ class Tool:
 
         Returns ``(kwargs, [])`` when the call may go ahead, or ``(None,
         errors)``, each error naming a field and what was wrong with it (never
-        the value itself).
+        the value itself). ``kwargs`` shares nothing with ``arguments``, so a
+        tool that edits what it is given leaves the call as it was recorded.
         """
+        arguments = copy.deepcopy(dict(arguments))
         if "_raw" in arguments and len(arguments) == 1 and "_raw" not in self._params:
             return None, ["the arguments were not a JSON object"]
         errors = validate(self.validation_schema or self.input_schema, dict(arguments))

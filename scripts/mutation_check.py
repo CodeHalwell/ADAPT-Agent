@@ -78,6 +78,8 @@ _CLASSIFIER = "adapt_agent/adversarial/classifier.py"
 _OBSERVER = "adapt_agent/observability/__init__.py"
 _OTEL = "adapt_agent/observability/otel.py"
 _PATCHES = "adapt_agent/patches/__init__.py"
+_HARNESS_LOOP = "adapt_agent/harness/loop.py"
+_PROVIDERS = "adapt_agent/optimization/providers.py"
 _OPTIMIZERS = "adapt_agent/optimization/optimizers.py"
 _GOVERNED = "adapt_agent/adapters/_governed.py"
 
@@ -91,6 +93,17 @@ _NO_OP = "(lambda *a, **k: [])("
 _ALLOW_TOOL = (
     "(lambda name, *a, **k: __import__('adapt_agent.core.governance', fromlist=['_'])"
     ".ToolDecision('allow', name))("
+)
+
+
+#: The awaited twins of :data:`_NO_OP` and :data:`_ALLOW_TOOL`, for code that
+#: awaits the gate (``areview_input``, ``acheck_tool_call``, ...). The sync
+#: stand-ins would make the ``await`` itself fail, a crash any test notices,
+#: not the silent skip the mutant is meant to model.
+_ANO_OP = "(lambda *a, **k: __import__('asyncio').sleep(0))("
+_AALLOW_TOOL = (
+    "(lambda name, *a, **k: __import__('asyncio').sleep(0, "
+    "__import__('adapt_agent.core.governance', fromlist=['_']).ToolDecision('allow', name)))("
 )
 
 
@@ -200,6 +213,8 @@ def _binding_tests(framework: str, *extra: str) -> tuple[str, ...]:
 
 
 _TESTS_CLAUDE = _binding_tests("claude_agent", "claude_hooks_stubbed")
+_TESTS_HARNESS = _tests("harness", "harness_properties")
+_TESTS_PROVIDER_CONTRACTS = _tests("provider_sdk_contracts", "optimize_providers")
 _TESTS_LANGGRAPH = _binding_tests("langgraph")
 _TESTS_CREWAI = _binding_tests("crewai")
 _TESTS_OPENAI = _binding_tests("openai_agents", "openai_hooks_stubbed")
@@ -817,8 +832,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "observer-foreign-error-text-recorded",
         _OBSERVER,
-        "                    if self.record_error_messages\n",
-        "                    if True\n",
+        "exc if self.record_error_messages else describe_error(",
+        "exc if True else describe_error(",
         "a foreign exception's message is not recorded unless asked for",
         tests=_TESTS_OBSERVER,
     ),
@@ -1639,6 +1654,381 @@ MUTANTS: tuple[Mutant, ...] = (
         "            decision = " + _ALLOW_TOOL + "tool_name, input_data, state=policy)",
         "can_use_tool screens the call before asking the approver",
         tests=_TESTS_CLAUDE,
+    ),
+    Mutant(
+        "harness-input-review",
+        _HARNESS_LOOP,
+        "await self.gate.areview_input(\n            _screened_input(",
+        "await " + _ANO_OP + "\n            _screened_input(",
+        "the harness screens the input before the first model call",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-tool-call",
+        _HARNESS_LOOP,
+        "decision = await self.gate.acheck_tool_call(",
+        "decision = await " + _AALLOW_TOOL,
+        "the harness screens every tool call before running it",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-approver-ignored",
+        _HARNESS_LOOP,
+        "approved = action == ASK and await self._approved(decision, call)",
+        "approved = action == ASK",
+        "a call that needs approval runs only when the approver says yes",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-ask-without-approver",
+        _HARNESS_LOOP,
+        "approvals_supported=self.agent.approver is not None",
+        "approvals_supported=True",
+        "an ask with nobody to approve it fails closed",
+        # Two guards fail closed on their own -- ``resolve`` turns the ask into
+        # a block, and ``_approved`` refuses without an approver -- so either
+        # alone is an equivalent mutant. The bug is losing both.
+        extra=(
+            (
+                "        if approver is None:\n            return False",
+                "        if approver is None:\n            return True",
+            ),
+        ),
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-approver-truthy",
+        _HARNESS_LOOP,
+        "return answer is True",
+        "return bool(answer)",
+        "only an approver's literal True approves",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-tool-result",
+        _HARNESS_LOOP,
+        "verdict = await self.gate.acheck_tool_result(",
+        "verdict = await " + _AALLOW_TOOL,
+        "the harness screens every tool result before the model sees it",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-withheld-leak",
+        _HARNESS_LOOP,
+        "return ToolResultBlock(call.id, withheld, is_error=True), withheld",
+        "return ToolResultBlock(call.id, text, is_error=True), withheld",
+        "a withheld result is replaced before it joins the history",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-output-review",
+        _HARNESS_LOOP,
+        "await self.gate.areview_output(output)",
+        "await " + _ANO_OP + "output)",
+        "the harness screens the final answer",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-hook-after-call-check",
+        _HARNESS_LOOP,
+        '        if self.hooks["before_tool"]:\n'
+        "            # Before validation and the gate, so both see what will run.\n"
+        '            call = await run_before_tool(self.hooks["before_tool"], self._ctx(), call)\n',
+        "",
+        "the gate checks the arguments a before_tool hook returned, not the model's",
+        # The hook still runs, but after the gate's check: the gate approves
+        # one call and the tool runs another.
+        extra=(
+            (
+                "        return call, tool, kwargs\n",
+                '        if self.hooks["before_tool"]:\n'
+                '            call = await run_before_tool(self.hooks["before_tool"], self._ctx(), call)\n'
+                "            kwargs, problems = tool.prepare(call.arguments)\n"
+                "        return call, tool, kwargs\n",
+            ),
+        ),
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-hook-after-result-check",
+        _HARNESS_LOOP,
+        '        if self.hooks["after_tool"]:\n'
+        "            # Before the result check, so the gate screens what the model sees.\n"
+        '            value = await run_after_tool(self.hooks["after_tool"], self._ctx(), call, value)\n',
+        "",
+        "the gate screens the value an after_tool hook returned, not the tool's",
+        extra=(
+            (
+                "        return ToolResultBlock(call.id, self._capped(text)), value, call",
+                '        if self.hooks["after_tool"]:\n'
+                '            value = await run_after_tool(self.hooks["after_tool"], self._ctx(), call, value)\n'
+                "            text, _ = render_result(value)\n"
+                "        return ToolResultBlock(call.id, self._capped(text)), value, call",
+            ),
+        ),
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-group-uncounted",
+        _HARNESS_LOOP,
+        "handled = [*self.calls, *(c for c in self._pending if c is not current)]",
+        "handled = list(self.calls)",
+        "a policy rule counting calls counts every call in a concurrent group",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-group-runs-on-after-raise",
+        _HARNESS_LOOP,
+        "                    if self._batch_failed:\n"
+        "                        raise asyncio.CancelledError\n",
+        "",
+        "after a raised block, no later call in a concurrent group is checked or started",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-group-runs-on-after-late-failure",
+        _HARNESS_LOOP,
+        "                    self._batch_failed = True  # no later call in the group starts\n",
+        "                    pass\n",
+        "after a call in a group fails past its checks, no later call starts its tool",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-hook-stale-raw",
+        "adapt_agent/harness/hooks.py",
+        "                block = dataclasses.replace(block, raw=None)\n",
+        "                pass\n",
+        "a block a hook changed is not sent back to the provider as it was before",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-history-tool-calls-unscreened",
+        _HARNESS_LOOP,
+        "    return [*(_screened(message) for message in history), ",
+        "    return [*(_plain(message) for message in history), ",
+        "the tool calls in a history are screened on the way in",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-hook-raw-edited-in-place",
+        "adapt_agent/harness/hooks.py",
+        '    return was != block or getattr(was, "raw", None) != getattr(block, "raw", None)\n',
+        "    return was != block\n",
+        "a payload an after_model hook edited in place is not sent to the provider",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-before-model-payload-kept",
+        "adapt_agent/harness/hooks.py",
+        "        return _settled(answer, copy.deepcopy(answer), returned=())\n",
+        "        return copy.deepcopy(answer)\n",
+        "a response a before_model hook supplies goes back rebuilt from its fields",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-hook-request-shared",
+        "adapt_agent/harness/hooks.py",
+        "hook.before_model(ctx, copy.deepcopy(request))",
+        "hook.before_model(ctx, request)",
+        "a before_model hook is given a copy of the request",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-hook-context-shared",
+        _HARNESS_LOOP,
+        "self.agent.name, self.run_id, self.turns, copy.deepcopy(tuple(self.messages))",
+        "self.agent.name, self.run_id, self.turns, tuple(self.messages)",
+        "a hook is given a copy of the conversation",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-hook-call-shared",
+        "adapt_agent/harness/hooks.py",
+        "hook.before_tool(ctx, copy.deepcopy(call))",
+        "hook.before_tool(ctx, call)",
+        "a before_tool hook is given a copy of the call",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-approver-call-shared",
+        _HARNESS_LOOP,
+        "        call = copy.deepcopy(call)\n        try:\n",
+        "        try:\n",
+        "an approver is given a copy of the call",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-stream-started-call-shared",
+        _HARNESS_LOOP,
+        "ToolStarted(self.turns, copy.deepcopy(call))",
+        "ToolStarted(self.turns, call)",
+        "a stream is shown a copy of a call about to run, not the live call",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-stream-finished-call-shared",
+        _HARNESS_LOOP,
+        "shown = copy.deepcopy(ran) if did_run",
+        "shown = ran if did_run",
+        "a stream is shown a copy of a call that ran, not the live call",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-tool-arguments-shared",
+        "adapt_agent/harness/tools.py",
+        "        arguments = copy.deepcopy(dict(arguments))\n",
+        "",
+        "a tool is given its own copy of the arguments",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-withheld-text-yielded",
+        _HARNESS_LOOP,
+        "            hide_text(message)\n",
+        "",
+        "a turn the gate withheld is left out of what a stream yields",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-session-forgets-hidden",
+        "adapt_agent/harness/session.py",
+        '        restore(restored, data.get("hidden", []))\n',
+        "",
+        "a loaded session's stream goes on leaving out what the gate withheld",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-unrun-call-arguments-yielded",
+        _HARNESS_LOOP,
+        "shown = copy.deepcopy(ran) if did_run else _name_only(ran)",
+        "shown = copy.deepcopy(ran)",
+        "a call that did not run is shown by its name and id only",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-limit-call-arguments-yielded",
+        _HARNESS_LOOP,
+        "self.emit(ToolFinished(self.turns, _name_only(call), block))",
+        "self.emit(ToolFinished(self.turns, call, block))",
+        "a call a limit stopped is shown by its name and id only",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-hook-replaced-call-yielded",
+        _HARNESS_LOOP,
+        "if not did_run or ran.arguments != call.arguments:",
+        "if not did_run:",
+        "a call whose arguments a hook replaced is shown by name and id in a stream's messages",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-unrun-trajectory-yielded",
+        _HARNESS_LOOP,
+        "ToolCall(c.name, {}, c.result, c.id) if place in self._unran else c",
+        "c",
+        "a stream's trajectory leaves out the arguments of calls that did not run",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-stream-unscreened",
+        _HARNESS_LOOP,
+        "        try:\n            await self.gate.areview_output(text)\n",
+        "        try:\n            await " + _ANO_OP + "text)\n",
+        "a streamed turn's text is screened before it is shown",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-stream-final-before-screen",
+        _HARNESS_LOOP,
+        "            await self.gate.areview_output(output)\n"
+        "            if self.emit is not None and output and stop in _ENDS_ON_ITS_TEXT:\n"
+        "                # Only now: the final answer is emitted after the output screen.\n"
+        "                self.emit(TextEvent(self.turns, output, final=True))\n",
+        "            if self.emit is not None and output and stop in _ENDS_ON_ITS_TEXT:\n"
+        "                self.emit(TextEvent(self.turns, output, final=True))\n"
+        "            await self.gate.areview_output(output)\n",
+        "a streamed final answer is shown only after the output screen passes it",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-summary-unscreened",
+        _HARNESS_LOOP,
+        "await self.gate.areview_input(text, state=self._state(self.turns, self.messages))",
+        "await " + _ANO_OP + "text)",
+        "a summary is screened by the input check before it replaces the conversation",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-summary-stateless",
+        _HARNESS_LOOP,
+        "await self.gate.areview_input(text, state=self._state(self.turns, self.messages))",
+        "await self.gate.areview_input(text)",
+        "a summary's input check sees the run's state, so policy rules on it apply",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-summary-shown-unscreened",
+        _HARNESS_LOOP,
+        "                    await self.gate.areview_output(text)\n",
+        "                    await " + _ANO_OP + "text)\n",
+        "a streamed run screens a summary with the output check before showing it",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-responses-stored",
+        _PROVIDERS,
+        '"store": bool(rest.pop("store", False)),',
+        '"store": bool(rest.pop("store", True)),',
+        "a Responses API request is not stored on OpenAI's side unless asked",
+        tests=_TESTS_PROVIDER_CONTRACTS,
+    ),
+    Mutant(
+        "harness-responses-foreign-raw",
+        _PROVIDERS,
+        'native = message.provider == "openai_responses"',
+        "native = True",
+        "another provider's blocks are rebuilt for the Responses API, never sent as they are",
+        tests=_TESTS_PROVIDER_CONTRACTS,
+    ),
+    Mutant(
+        "harness-gemini-foreign-raw",
+        _PROVIDERS,
+        'elif isinstance(block, RawBlock) and block.provider == "gemini":',
+        "elif isinstance(block, RawBlock):",
+        "another provider's raw blocks are dropped before a Gemini request, never sent",
+        tests=_TESTS_PROVIDER_CONTRACTS,
+    ),
+    Mutant(
+        "harness-skill-file-escapes",
+        "adapt_agent/skills/__init__.py",
+        "    if not target.is_file() or not target.is_relative_to(directory):",
+        "    if not target.is_file():",
+        "a skill hands over only files inside its own directory, not a link out of it",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-skill-folder-escapes",
+        "adapt_agent/skills/__init__.py",
+        "        and entry.resolve().is_relative_to(root)\n",
+        "        and True\n",
+        "a skill folder that links outside a directory of skills is left out of it",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-skill-header-escapes",
+        "adapt_agent/skills/__init__.py",
+        "        header = _inside(resolved, SKILL_FILE)\n",
+        "        header = resolved / SKILL_FILE\n",
+        "a SKILL.md that links outside its skill is refused before its frontmatter is read",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-skill-read-unchecked",
+        "adapt_agent/skills/__init__.py",
+        "            target = _inside(Path(self.root) / self.name, relative)\n",
+        "            target = Path(self.root) / self.name / relative\n",
+        "a skill file swapped for a link out after loading is not read",
+        tests=_TESTS_HARNESS,
     ),
     Mutant(
         "hook-langgraph-model-input",
