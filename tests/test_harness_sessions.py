@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -256,6 +258,31 @@ def test_a_save_that_fails_leaves_the_last_one_intact(tmp_path: Path) -> None:
         session.save(path)
     assert path.read_text() == saved
     assert [p.name for p in tmp_path.iterdir()] == ["session.json"]
+
+
+def test_a_bare_file_name_is_saved_through_a_file_beside_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The temp folder can be on another disk, where os.replace cannot reach.
+    here, elsewhere = tmp_path / "here", tmp_path / "elsewhere"
+    here.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.chdir(here)
+    monkeypatch.setattr(tempfile, "tempdir", str(elsewhere))
+    folders: list[Path] = []
+    replace = os.replace
+
+    def spy(source: str, target: str) -> None:
+        folders.append(Path(source).resolve().parent)
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", spy)
+    agent, _ = _agent([reply("first answer")])
+    session = agent.session()
+    session.run("hello")
+    session.save("session.json")
+    assert folders == [here.resolve()]
+    assert Session.load("session.json", agent).messages == session.messages
 
 
 @pytest.mark.parametrize(

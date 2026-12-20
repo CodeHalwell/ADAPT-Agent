@@ -177,7 +177,7 @@ class Session:
         handle, temporary = tempfile.mkstemp(
             prefix=f".{os.path.basename(target)}.",
             suffix=".tmp",
-            dir=os.path.dirname(target) or None,
+            dir=os.path.dirname(target) or os.curdir,  # beside it, never in the temp folder
         )
         try:
             with os.fdopen(handle, "w", encoding="utf-8") as file:
