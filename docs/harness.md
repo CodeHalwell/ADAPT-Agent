@@ -120,7 +120,9 @@ Supported types: `str`, `int`, `float`, `bool`, `None`, `list`/`tuple`/`set`,
 `dict[str, ...]`, `Literal`, `Enum`, unions and `Optional`, dataclasses,
 `TypedDict`, `Annotated[T, "description"]`, and Pydantic models (anything with
 `model_json_schema`). `*args`, positional-only parameters and recursive types
-are refused. Type hints must be importable from the tool's module.
+are refused. Type hints must be importable from the tool's module. A
+parameter annotated `RunContext` is not an argument: the harness fills it in
+(see [Dependencies and the run context](#dependencies-and-the-run-context)).
 
 Options:
 
@@ -269,7 +271,9 @@ records the arguments that ran. Several hooks run in the order given, each
 seeing the one before's result, and the first `before_model` to return a
 response wins. A hook that raises ends the run, so a bug in one shows up
 rather than reaching the model as a tool error. `ctx` carries the agent's
-name, the run id, the turn and a copy of the conversation so far.
+name, the run id, the turn, a copy of the conversation so far, and the run's
+`deps`, which are passed by reference (see
+[Dependencies and the run context](#dependencies-and-the-run-context)).
 
 ### Running tools concurrently
 
@@ -290,6 +294,102 @@ Mark a tool `parallel_safe` only if it has no side effects that another call
 in the same turn could depend on. A plain (non-`async`) tool runs on a worker
 thread, and a thread cannot be stopped, so a cancelled one runs to the end in
 the background.
+
+---
+
+## Dependencies and the run context
+
+Tools often need things the model must neither see nor choose: a database
+connection, an HTTP client, the signed-in user. Pass them as `deps=` to `run`,
+`arun` or `astream` (or to a session's `run`, `arun` and `astream`), and a tool
+that declares a parameter annotated `RunContext`, under any name, is given
+them:
+
+```python
+import dataclasses
+
+from adapt_agent.harness import Agent, RunContext, ScriptedProvider, tool
+from adapt_agent.harness.testing import reply, tool_calls
+
+
+@dataclasses.dataclass
+class Deps:
+    user_id: str
+    orders: dict[str, list[str]]
+
+
+@tool
+def my_orders(ctx: RunContext[Deps]) -> list[str]:
+    """The signed-in user's orders."""
+    return ctx.deps.orders.get(ctx.deps.user_id, [])
+
+
+def instructions(ctx: RunContext[Deps]) -> str:
+    return f"The signed-in user is {ctx.deps.user_id}."
+
+
+model = ScriptedProvider([tool_calls(("my_orders", {})), reply("You have one order: 1042.")])
+agent = Agent(
+    model=model,
+    system_prompt="You are a concise support agent.",
+    instructions=instructions,
+    tools=[my_orders],
+)
+agent.run("What have I ordered?", deps=Deps("u1", {"u1": ["1042"]}))
+
+print(model.requests[0].tools[0].input_schema["properties"])  # {}
+print(model.requests[0].system)  # ends "The signed-in user is u1."
+```
+
+`RunContext` is frozen, and holds:
+
+| Field | Contents |
+|---|---|
+| `deps` | The `deps=` given to the run (`None` if none were), by reference. |
+| `run_id` | The run's id, as in `RunResult.run_id` and the trace. |
+| `agent` | The agent's name. |
+| `turn` | Model calls made so far: `0` for the instructions; for a tool, the call that asked for it. |
+| `usage` | The tokens used so far: a copy, so changing it changes nothing. |
+| `cost_usd` | What they cost so far, or `None` when no price is known for the model. |
+
+- **The model never sees or sets the context.** The parameter is left out of
+  the tool's schema and its argument checks, and an argument the model sends
+  under its name is refused like any other invalid argument, even by a tool
+  that takes `**kwargs`. `RunContext` can only annotate a parameter of its
+  own: inside a union, a list or a dataclass field it would become an
+  argument the model could fill in, so the tool is refused when it is
+  defined. `RunContext[Deps]` is for type checkers; the harness does not check
+  the type of `deps`.
+- **Hooks** find the same objects in `ctx.deps`.
+- **Deps are passed by reference.** They are your own clients and
+  connections, so the harness never copies them: the one exception to "hooks
+  are given copies". A plain (non-`async`) tool uses them from a worker
+  thread, and tools running concurrently use them at the same time, so give
+  `parallel_safe` tools deps that are safe to share between threads.
+- **Deps are never recorded.** They stay out of the transcript, the
+  `RunResult` and `to_record()`, the events a stream yields, a saved session,
+  the state the gate's policy rules read, and the trace. What a tool returns
+  is another matter: the model is shown it and the run records it, so a tool
+  should not return a secret it found in its deps.
+
+### Instructions
+
+`instructions=` takes a function of the `RunContext`, plain or `async`, that
+returns text or `None`. It is called once at the start of each run, after the
+gate has passed the input, and its text is added to the end of the system
+prompt for that run: after your `system_prompt`, the skills section and any
+few-shot text, so the part that stays the same from run to run comes first.
+
+- **The gate screens the text** with its input check, and the run's state,
+  before the model sees it: it is new text, and it may come from your data. A
+  blocked instruction raises `SecurityBlockedError` whatever `on_block` says,
+  since carrying on without it would be running a different agent. No model
+  call is made.
+- A plain function runs on the event loop, as a hook does, so make it `async`
+  if it does I/O. If it raises, the run ends with its error.
+- It is code, so it is not tuned: `system_prompt` stays a plain string and
+  stays the tunable `<name>.system_prompt` parameter. Put fixed text there; a
+  string passed as `instructions` raises `TypeError`.
 
 ---
 

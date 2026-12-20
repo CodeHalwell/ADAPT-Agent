@@ -4,6 +4,9 @@ One run, in order::
 
     start an invoke_agent trace
     gate.review_input(history + input)          blocked -> SecurityBlockedError; nothing runs
+    the agent's instructions(run context)       their text: gate.review_input; blocked ->
+                                                SecurityBlockedError; passed -> added to the
+                                                end of this run's system prompt
     messages = few_shot + history + [user(input)]
     each turn:
         (Summarize policy, once the conversation is long enough: the model
@@ -32,7 +35,8 @@ and for each tool call, inside an ``execute_tool`` span::
     arguments that fail the schema                  -> error result; not run
     gate.check_tool_call                            ask -> the approver, or block
     blocked                                         -> error result carrying decision.reason
-    run the tool with its timeout                   exception -> error result
+    run the tool with its timeout                   (a RunContext parameter gets the run's
+                                                    context); exception -> error result
     after_tool hooks                                may replace the value
     gate.check_tool_result                          blocked -> "[withheld by ADAPT-Agent: ...]"
 
@@ -110,6 +114,7 @@ from adapt_agent.harness.output import (
     run_validators,
 )
 from adapt_agent.harness.result import GateVerdict, RunResult, Summary
+from adapt_agent.harness.run_context import RunContext
 from adapt_agent.harness.tools import Tool, render_result
 from adapt_agent.integrations._common import _end_trace_error, error_summary, gate_view
 from adapt_agent.optimization.extractors import ToolCall, Trajectory
@@ -188,10 +193,12 @@ async def run(
     history: Sequence[Message],
     *,
     sync_model: bool,
+    deps: Any = None,
 ) -> RunResult:
     """Run ``agent`` once. ``sync_model`` calls ``respond`` on a worker thread
-    instead of ``arespond`` (see :meth:`Agent.run <adapt_agent.harness.Agent.run>`)."""
-    return await _Run(agent, sync_model).execute(input_data, history)
+    instead of ``arespond`` (see :meth:`Agent.run <adapt_agent.harness.Agent.run>`).
+    ``deps`` are the caller's dependencies (see :mod:`~adapt_agent.harness.run_context`)."""
+    return await _Run(agent, sync_model, deps=deps).execute(input_data, history)
 
 
 async def stream(
@@ -200,6 +207,7 @@ async def stream(
     history: Sequence[Message],
     *,
     keep: Callable[[RunResult], object] | None = None,
+    deps: Any = None,
 ) -> AsyncGenerator[Event, None]:
     """Run ``agent`` once, yielding events as it goes (see
     :mod:`adapt_agent.harness.events`). Leaving the loop early cancels the run.
@@ -209,7 +217,7 @@ async def stream(
     result, the replay record, just before it is yielded: a session keeps that.
     """
     queue: asyncio.Queue[Any] = asyncio.Queue()
-    run = _Run(agent, sync_model=False, emit=queue.put_nowait)
+    run = _Run(agent, sync_model=False, emit=queue.put_nowait, deps=deps)
     task = asyncio.ensure_future(run.execute(input_data, history))
     task.add_done_callback(lambda _: queue.put_nowait(_DONE))
     try:
@@ -227,8 +235,17 @@ async def stream(
 
 
 class _Run:
-    def __init__(self, agent: Agent, sync_model: bool, emit: Callable[[Event], None] | None = None):
+    def __init__(
+        self,
+        agent: Agent,
+        sync_model: bool,
+        emit: Callable[[Event], None] | None = None,
+        deps: Any = None,
+    ):
         self.agent = agent
+        #: The caller's dependencies: held by reference, given to tools, hooks
+        #: and the instructions, and never recorded.
+        self.deps = deps
         self.provider = agent.provider
         self.sync_model = sync_model
         #: Where events go when the run is streamed; ``None`` otherwise.
@@ -343,6 +360,7 @@ class _Run:
         await self.gate.areview_input(
             _screened_input(history, input_data), state=self._state(0, history)
         )
+        await self._instruct(history)
         examples = agent.example_messages()
         if history:
             # A session's history already starts with the examples, if it has them.
@@ -417,6 +435,33 @@ class _Run:
             self.messages.append(Message("user", tuple(results)))
             if limit is not None:
                 return last_text, limit
+
+    async def _instruct(self, history: Sequence[Message]) -> None:
+        """Add the agent's instructions for this run to the end of the system prompt.
+
+        The function is called with the run's context, after the input has
+        passed (so a blocked input runs none of it). Its text is new to the
+        model, and may come from the dependencies, so the gate's input check
+        screens it first; a block raises whatever ``on_block`` says, since
+        carrying on without the instructions would be a different agent.
+        """
+        instructions = self.agent.instructions
+        if instructions is None:
+            return
+        text = instructions(self._run_context())
+        if inspect.isawaitable(text):
+            text = await text
+        if text is None:
+            return
+        if not isinstance(text, str):
+            raise TypeError(
+                f"{self.agent.name!r}: instructions must return text or None, "
+                f"not {type(text).__name__}"
+            )
+        if not text.strip():
+            return
+        await self.gate.areview_input(text, state=self._state(0, history))
+        self.system = f"{self.system}\n\n{text}" if self.system else text
 
     async def _call_model(
         self, messages: Sequence[Message] | None = None, purpose: str = "turn"
@@ -804,7 +849,7 @@ class _Run:
         if self.emit is not None:
             self.emit(ToolStarted(self.turns, copy.deepcopy(call)))  # not the live call
         try:
-            value = await tool.ainvoke(kwargs)
+            value = await tool.ainvoke(kwargs, self._run_context())
         except SecurityBlockedError:
             raise
         except _TIMEOUTS as exc:
@@ -998,8 +1043,22 @@ class _Run:
 
     def _ctx(self) -> HookContext:
         # A copy: a hook that changes it in place must change nothing in the run.
-        return HookContext(
+        context = HookContext(
             self.agent.name, self.run_id, self.turns, copy.deepcopy(tuple(self.messages))
+        )
+        # The deps are the exception: the caller's own objects, by reference.
+        return dataclasses.replace(context, deps=self.deps)
+
+    def _run_context(self) -> RunContext[Any]:
+        """Where the run is, for a tool or the instructions: the deps by
+        reference, and a copy of the usage, so changing it changes nothing."""
+        return RunContext(
+            deps=self.deps,
+            run_id=self.run_id,
+            agent=self.agent.name,
+            turn=self.turns,
+            usage=copy.copy(self.usage),
+            cost_usd=self.usage.cost_usd,
         )
 
     def _state(

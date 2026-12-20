@@ -46,7 +46,9 @@ the call a hook is given are its own copies, so changing one in place changes
 nothing in the run: return a replacement instead. What a hook returns is
 copied too, so an object it keeps cannot change the run later. (The value
 ``after_tool`` is given is the tool's own, since only the hook and the result
-check see it.) So the history stays append-only: the assistant message keeps
+check see it. :attr:`HookContext.deps` is the one exception: the run's
+dependencies are your own clients and connections, so they are passed by
+reference.) So the history stays append-only: the assistant message keeps
 the call the model actually made, even when ``before_tool`` changed the
 arguments that ran, and the trajectory records the arguments that ran.
 
@@ -89,12 +91,16 @@ class HookContext:
             has not been counted yet in ``before_model``).
         messages: The conversation so far, oldest first: a copy, since the
             history is append-only.
+        deps: The ``deps=`` given to the run (``None`` if none were). Passed
+            by reference, not copied: they are your own clients and
+            connections, the one exception to hooks being given copies.
     """
 
     agent: str
     run_id: str
     turn: int
     messages: tuple[Message, ...]
+    deps: Any = dataclasses.field(default=None, repr=False)
 
 
 @dataclasses.dataclass(frozen=True)

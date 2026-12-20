@@ -19,6 +19,11 @@ section). Supported types: ``str``, ``int``, ``float``, ``bool``, ``None``,
 dataclasses, ``TypedDict``, and anything with ``model_json_schema()`` (a
 Pydantic model, detected by that method so Pydantic is never imported).
 
+A parameter annotated :class:`~adapt_agent.harness.run_context.RunContext`
+(under any name) is not an argument: the harness fills it in with the run's
+context, so it is left out of the schema and the argument checks, and an
+argument the model sends under its name is refused.
+
 **Arguments are checked before anything else.** Both Anthropic and OpenAI warn
 that a model can produce invalid or incomplete arguments, so a call whose
 arguments do not match the schema is not run: the model gets an error result
@@ -44,6 +49,7 @@ from collections.abc import Callable, Mapping
 from typing import Any, Literal, TypeVar, Union, get_args, get_origin, overload
 
 from adapt_agent.core.messages import ToolSpec
+from adapt_agent.harness.run_context import RunContext, is_run_context
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
@@ -129,13 +135,32 @@ class Tool:
         if not isinstance(self.input_schema, Mapping):
             raise ToolDefinitionError("input_schema must be a JSON Schema object (a mapping)")
         self.input_schema = dict(self.input_schema)
-        self._params = _signature_params(self.fn)
+        params = _signature_params(self.fn)
+        #: The parameters the run's context fills in; never arguments.
+        self._context = tuple(
+            key
+            for key, param in params.items()
+            if not key.startswith("**") and is_run_context(param.annotation)
+        )
+        self._params = {key: p for key, p in params.items() if key not in self._context}
+        for schema in (self.input_schema, self.validation_schema or {}):
+            listed = [key for key in self._context if key in (schema.get("properties") or {})]
+            if listed:
+                raise ToolDefinitionError(
+                    f"tool {self.name!r}: {listed[0]!r} is filled in with the run's context, "
+                    "so it cannot also be an argument in the schema"
+                )
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         return self.fn(*args, **kwargs)
 
     def __repr__(self) -> str:
         return f"Tool(name={self.name!r})"
+
+    @property
+    def takes_context(self) -> bool:
+        """Whether the function has a parameter annotated ``RunContext``."""
+        return bool(self._context)
 
     def spec(self) -> ToolSpec:
         """The tool as the model is told about it."""
@@ -162,6 +187,11 @@ class Tool:
         arguments = copy.deepcopy(dict(arguments))
         if "_raw" in arguments and len(arguments) == 1 and "_raw" not in self._params:
             return None, ["the arguments were not a JSON object"]
+        # The run's context is the harness's to give, never the model's, even
+        # to a tool whose **kwargs or hand-written schema would accept the name.
+        forged = [key for key in arguments if key in self._context]
+        if forged:
+            return None, [f"{key}: not an accepted field" for key in forged]
         errors = validate(self.validation_schema or self.input_schema, dict(arguments))
         if errors:
             return None, errors
@@ -183,12 +213,18 @@ class Tool:
                 return None, [f"{key}: {_short_error(exc)}"]
         return kwargs, []
 
-    async def ainvoke(self, kwargs: Mapping[str, Any]) -> Any:
+    async def ainvoke(
+        self, kwargs: Mapping[str, Any], context: RunContext[Any] | None = None
+    ) -> Any:
         """Run the tool with prepared arguments, honouring ``timeout``.
+
+        ``context`` is given to each parameter annotated ``RunContext``.
 
         Raises:
             asyncio.TimeoutError: The call took longer than ``timeout``.
         """
+        if self._context and context is not None:
+            kwargs = {**kwargs, **dict.fromkeys(self._context, context)}
         call: Any
         if _is_async_callable(self.fn):
             call = self.fn(**kwargs)
@@ -293,7 +329,7 @@ def function_schema(
     ``null``, which the call turns back into the default. ``lenient`` is the
     form strict-mode arguments are *checked* against: optional parameters
     accept ``null`` but may also be left out, as a model without strict
-    decoding may do.
+    decoding may do. A parameter annotated ``RunContext`` is left out.
     """
     mode = "lenient" if lenient else "strict" if strict else "plain"
     params = _signature_params(fn)
@@ -323,8 +359,8 @@ def function_schema(
                 f"{param.name!r}; a tool's arguments arrive by name"
             )
     for key, param in params.items():
-        if key.startswith("**"):
-            continue
+        if key.startswith("**") or is_run_context(param.annotation):
+            continue  # the run's context is filled in by the harness, not the model
         schema = _schema(param.annotation, defs, mode, set())
         doc = arg_docs.get(key)
         if doc and "description" not in schema:
@@ -349,6 +385,13 @@ def _schema(tp: Any, defs: dict[str, Any], mode: str, seen: set[int]) -> dict[st
         return {}
     if tp is None or tp is type(None):
         return {"type": "null"}
+    if is_run_context(tp):
+        # Anywhere but a parameter of its own (in a union, a list, a field), it
+        # would become an argument, and the model could forge a context.
+        raise ToolDefinitionError(
+            "RunContext can only annotate a parameter of its own, not part of one "
+            "(a union, a list or a field)"
+        )
     if isinstance(tp, str):
         raise ToolDefinitionError(
             f"cannot resolve the type hint {tp!r}: a string annotation (or one under "

@@ -27,6 +27,7 @@ from adapt_agent.harness.events import Event
 from adapt_agent.harness.hooks import Hooks, as_hooks
 from adapt_agent.harness.output import FINAL_RESULT, OutputValidator, as_validators, output_schema
 from adapt_agent.harness.result import RunResult
+from adapt_agent.harness.run_context import RunContext
 from adapt_agent.harness.session import Session
 from adapt_agent.harness.skills import LOAD_SKILL, SkillSource, as_skills, skill_tool, skills_prompt
 from adapt_agent.harness.tools import Tool, as_tool
@@ -46,6 +47,11 @@ _T = TypeVar("_T")
 #: changes nothing.
 Approver = Callable[[ToolDecision, ToolUseBlock], bool | Awaitable[bool]]
 
+#: ``instructions(ctx) -> str | None`` (or a coroutine function): text added to
+#: the end of the system prompt for one run, given the run's
+#: :class:`~adapt_agent.harness.run_context.RunContext`.
+Instructions = Callable[[RunContext[Any]], str | None | Awaitable[str | None]]
+
 
 class Agent:
     """A governed tool-calling agent whose loop ADAPT-Agent owns.
@@ -64,7 +70,14 @@ class Agent:
             optionally with a model (``"anthropic:claude-opus-5-5"``).
         name: The agent's name: its gate and trace label, and the prefix of its
             parameter names.
-        system_prompt: The system prompt.
+        system_prompt: The system prompt: fixed text, and tunable.
+        instructions: A function of the run's
+            :class:`~adapt_agent.harness.run_context.RunContext` (plain or
+            ``async``) returning text or ``None``, called at the start of each
+            run, once the input has passed the gate. Its text goes through the
+            gate's input check, then is added to the end of the system prompt
+            for that run. It is code, so it is not tuned: :attr:`system_prompt`
+            stays the tunable text.
         tools: :class:`~adapt_agent.harness.tools.Tool` objects or plain
             functions (wrapped with :func:`~adapt_agent.harness.tools.tool`).
             The agent keeps its own copies, so tuning one agent's tool
@@ -139,6 +152,7 @@ class Agent:
         model: ModelProvider | str,
         name: str = "agent",
         system_prompt: str = "",
+        instructions: Instructions | None = None,
         tools: Iterable[Tool | Callable[..., Any]] = (),
         skills: Iterable[SkillSource] = (),
         gate: GovernanceGate | None = None,
@@ -171,6 +185,11 @@ class Agent:
             raise ValueError("name must be a non-empty string")
         if on_block not in ("continue", "raise"):
             raise ValueError(f"on_block must be 'continue' or 'raise', not {on_block!r}")
+        if instructions is not None and not callable(instructions):
+            raise TypeError(
+                "instructions must be a function of the run's context, not "
+                f"{type(instructions).__name__}; put fixed text in system_prompt"
+            )
         _positive_int("max_turns", max_turns)
         _positive_int("max_pause_turns", max_pause_turns, allow_zero=True)
         if max_tool_calls is not None:
@@ -195,6 +214,8 @@ class Agent:
         #: The model id sent with each call; tunable as ``<name>.model``.
         self.model_id: str = provider.model
         self.system_prompt = system_prompt
+        #: Called at the start of each run for text to add to the system prompt.
+        self.instructions = instructions
         toolbox: dict[str, Tool] = {}
         for item in tools:
             copied = as_tool(item).copy()
@@ -257,7 +278,11 @@ class Agent:
     # -- running ----------------------------------------------------------------
 
     def run(
-        self, input_data: Any, *, history: Iterable[Message | Mapping[str, Any]] = ()
+        self,
+        input_data: Any,
+        *,
+        history: Iterable[Message | Mapping[str, Any]] = (),
+        deps: Any = None,
     ) -> RunResult:
         """Run the agent on ``input_data`` and wait for the result.
 
@@ -271,6 +296,11 @@ class Agent:
                 sent to the model as JSON (and screened as given).
             history: Earlier messages, typically a previous
                 :attr:`RunResult.messages <adapt_agent.harness.result.RunResult.messages>`.
+            deps: Your own objects for this run (clients, connections, the
+                user's account), given by reference to tools that take a
+                :class:`~adapt_agent.harness.run_context.RunContext`, to hooks
+                and to the ``instructions``. They are never copied and never
+                recorded.
 
         Raises:
             SecurityBlockedError: The gate blocked the input or the final
@@ -279,16 +309,28 @@ class Agent:
                 limit; its tool calls were not run.
         """
         previous = messages_from_dicts(history)
-        return _run_to_completion(lambda: loop.run(self, input_data, previous, sync_model=True))
+        return _run_to_completion(
+            lambda: loop.run(self, input_data, previous, sync_model=True, deps=deps)
+        )
 
     async def arun(
-        self, input_data: Any, *, history: Iterable[Message | Mapping[str, Any]] = ()
+        self,
+        input_data: Any,
+        *,
+        history: Iterable[Message | Mapping[str, Any]] = (),
+        deps: Any = None,
     ) -> RunResult:
         """Async twin of :meth:`run`, using the provider's async client."""
-        return await loop.run(self, input_data, messages_from_dicts(history), sync_model=False)
+        return await loop.run(
+            self, input_data, messages_from_dicts(history), sync_model=False, deps=deps
+        )
 
     def astream(
-        self, input_data: Any, *, history: Iterable[Message | Mapping[str, Any]] = ()
+        self,
+        input_data: Any,
+        *,
+        history: Iterable[Message | Mapping[str, Any]] = (),
+        deps: Any = None,
     ) -> AsyncGenerator[Event, None]:
         """Run the agent, yielding events as the run goes::
 
@@ -302,9 +344,9 @@ class Agent:
         :class:`~adapt_agent.harness.result.RunResult`, less what the gate
         kept from view (a session keeps the full record). Leaving the loop early
         cancels the run. Errors are raised from the loop, as :meth:`arun`
-        raises them.
+        raises them. ``history`` and ``deps`` are as for :meth:`run`.
         """
-        return loop.stream(self, input_data, messages_from_dicts(history))
+        return loop.stream(self, input_data, messages_from_dicts(history), deps=deps)
 
     def session(self, *, messages: Iterable[Message | Mapping[str, Any]] = ()) -> Session:
         """A :class:`~adapt_agent.harness.session.Session`: a conversation
@@ -329,7 +371,8 @@ class Agent:
 
     def system_text(self) -> str | None:
         """The system prompt sent: :attr:`system_prompt`, the skills section,
-        and a text block of examples."""
+        and a text block of examples. A run adds the text :attr:`instructions`
+        returns for it after all of these."""
         parts = [self.system_prompt] if self.system_prompt else []
         if self.skills:
             parts.append(skills_prompt(self.skills))
@@ -617,4 +660,4 @@ def _run_to_completion(make: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
         return pool.submit(context.run, lambda: asyncio.run(make())).result()
 
 
-__all__ = ["Agent", "Approver"]
+__all__ = ["Agent", "Approver", "Instructions"]
