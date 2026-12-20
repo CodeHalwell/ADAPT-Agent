@@ -51,6 +51,7 @@ from adapt_agent.harness.mcp import MCPServer, MCPServerError
 from adapt_agent.harness.output import RetryOutput
 from adapt_agent.harness.result import GateVerdict, RunResult, Summary
 from adapt_agent.harness.run_context import RunContext
+from adapt_agent.harness.runlog import RunLog
 from adapt_agent.harness.session import Session, SessionBusyError
 from adapt_agent.harness.testing import ScriptedProvider
 from adapt_agent.harness.tools import Tool, ToolDefinitionError, tool
@@ -70,9 +71,10 @@ __all__ = [
     "Message",
     "ModelRequest",
     "ModelResponse",
+    "RetryOutput",
     "RunContext",
     "RunFinished",
-    "RetryOutput",
+    "RunLog",
     "RunResult",
     "ScriptedProvider",
     "ServerCompaction",

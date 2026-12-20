@@ -30,6 +30,7 @@ from adapt_agent.harness.mcp import MCPServer
 from adapt_agent.harness.output import FINAL_RESULT, OutputValidator, as_validators, output_schema
 from adapt_agent.harness.result import RunResult
 from adapt_agent.harness.run_context import RunContext
+from adapt_agent.harness.runlog import RunLog
 from adapt_agent.harness.session import Session
 from adapt_agent.harness.skills import LOAD_SKILL, SkillSource, as_skills, skill_tool, skills_prompt
 from adapt_agent.harness.tools import Tool, as_tool
@@ -101,6 +102,10 @@ class Agent:
         observer: An :class:`~adapt_agent.observability.AgentObserver`; each
             run gets an ``invoke_agent`` trace and each tool call an
             ``execute_tool`` span.
+        run_log: A :class:`~adapt_agent.harness.runlog.RunLog` that each run
+            appends its public record to (``None``, the default: no log, as
+            records hold user content). A logged run's text is screened as a
+            streamed run's is (see :mod:`adapt_agent.harness.runlog`).
         hooks: :class:`~adapt_agent.harness.hooks.Hooks` (one or several, run
             in order): your code before, after and around each model call and
             tool call. They run ahead of the gate's checks, so the gate checks
@@ -179,6 +184,7 @@ class Agent:
         gate: GovernanceGate | None = None,
         approve: bool | Approver | None = None,
         observer: Any = None,
+        run_log: RunLog | None = None,
         hooks: Hooks | Iterable[Hooks] | None = None,
         retry: RetryPolicy | None = None,
         fallbacks: Iterable[ModelProvider | str] = (),
@@ -213,6 +219,8 @@ class Agent:
                 "instructions must be a function of the run's context, not "
                 f"{type(instructions).__name__}; put fixed text in system_prompt"
             )
+        if run_log is not None and not isinstance(run_log, RunLog):
+            raise TypeError(f"run_log must be a RunLog, not {type(run_log).__name__}")
         _positive_int("max_turns", max_turns)
         _positive_int("max_pause_turns", max_pause_turns, allow_zero=True)
         if max_tool_calls is not None:
@@ -278,6 +286,8 @@ class Agent:
             _warn_if_refused(self.gate, LOAD_SKILL)
         self.approve = approve
         self.observer = observer
+        #: Where each run's record goes (:class:`RunLog`), or ``None``.
+        self.run_log = run_log
         self.hooks: tuple[Hooks, ...] = as_hooks(hooks)
         self.settings: dict[str, Any] = dict(settings or {})
         #: The context policies (:mod:`adapt_agent.harness.context`).

@@ -50,6 +50,18 @@
           "target"
         ]
       },
+      "harvest": {
+        "flags": [
+          "--blocked",
+          "--out",
+          "--sample",
+          "--seed",
+          "--stop-reason"
+        ],
+        "positionals": [
+          "run_log"
+        ]
+      },
       "info": {
         "flags": [],
         "positionals": []
