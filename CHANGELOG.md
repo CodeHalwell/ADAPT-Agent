@@ -76,6 +76,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   raise `ToolCallingUnsupported`. `AnthropicProvider` sends a request with
   `betas` through the SDK's beta Messages API, counts the tokens a server-side
   compaction used, and treats a compaction pause as a paused turn.
+- **Tool calling on `BedrockProvider` and `HuggingFaceProvider`**, so either
+  can drive an agent and be a model candidate. Bedrock uses the Converse API's
+  `toolConfig` (on a worker thread under `arespond()`, as boto3 has no async
+  client) and sends reasoning blocks back exactly as they arrived, redacted
+  ones included; a setting that is not a Converse request field raises before
+  any request. Hugging Face uses `InferenceClient.chat_completion` and
+  `AsyncInferenceClient`, offers tools with `tool_choice="auto"`, and gives a
+  call with a missing or repeated id a fresh one. Its clients are now built
+  without a model, so the model a request names is the one that answers.
 - **`OpenAIResponsesProvider`** (`"openai_responses"`): the OpenAI Responses
   API, for completion, structured output and tool calling. Requests are
   stateless (`store=False`) and ask for encrypted reasoning, so a reasoning

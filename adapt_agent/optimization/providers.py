@@ -46,6 +46,7 @@ Examples::
 from __future__ import annotations
 
 import asyncio
+import base64
 import functools
 import importlib
 import inspect
@@ -2805,13 +2806,16 @@ class BedrockProvider(ModelProvider):
     """AWS Bedrock provider via the Converse API (uses ``boto3``, imported lazily).
 
     ``boto3`` is not a test dependency, so the request shape is the documented
-    Converse one and is exercised only against stubs. The response's
-    ``stopReason`` is read: ``max_tokens`` / ``model_context_window_exceeded``
-    raise :class:`TruncatedResponseError`, ``content_filtered`` /
-    ``guardrail_intervened`` raise :class:`RefusedResponseError`,
-    ``malformed_model_output`` / ``malformed_tool_use`` raise
-    :class:`ProviderResponseError`, and blank text raises
-    :class:`EmptyResponseError`.
+    Converse one, checked against botocore's service model where boto3 is
+    installed. The response's ``stopReason`` is read: ``max_tokens`` /
+    ``model_context_window_exceeded`` raise :class:`TruncatedResponseError`,
+    ``content_filtered`` / ``guardrail_intervened`` raise
+    :class:`RefusedResponseError`, ``malformed_model_output`` /
+    ``malformed_tool_use`` raise :class:`ProviderResponseError`, and blank text
+    raises :class:`EmptyResponseError`.
+
+    :meth:`respond` sends tools in ``toolConfig``. boto3 has no async client,
+    so :meth:`arespond` runs :meth:`respond` on a worker thread.
 
     Args:
         sdk_max_retries: Retries botocore itself makes (default ``0``, so its
@@ -2890,21 +2894,7 @@ class BedrockProvider(ModelProvider):
         if cfg["system"]:
             kwargs["system"] = [{"text": cfg["system"]}]
 
-        def _converse(**call_kwargs: Any) -> Any:
-            # Bedrock nests sampling under inferenceConfig; on a sampling-related
-            # 400 strip those keys (keeping maxTokens) and retry once.
-            try:
-                return client.converse(**call_kwargs)
-            except Exception as exc:  # noqa: BLE001
-                if not _sampling_error(exc):
-                    raise
-                cfg_only = {"maxTokens": call_kwargs["inferenceConfig"].get("maxTokens")}
-                logger.warning("Bedrock rejected sampling params (%s); retrying without them.", exc)
-                self._sampling_rejected = True
-                retry = {**call_kwargs, "inferenceConfig": cfg_only}
-                return client.converse(**retry)
-
-        response = _converse(**kwargs)
+        response = self._converse(client, kwargs)
         usage = response.get("usage") if isinstance(response, dict) else None
         if isinstance(usage, dict):
             self._record_usage(usage.get("inputTokens", 0), usage.get("outputTokens", 0))
@@ -2919,6 +2909,194 @@ class BedrockProvider(ModelProvider):
             failed=("malformed_model_output", "malformed_tool_use"),
         )
 
+    def _converse(self, client: Any, kwargs: dict[str, Any]) -> Any:
+        """Call ``client.converse``, recovering once from rejected sampling.
+
+        Bedrock nests sampling under ``inferenceConfig``. On a sampling-related
+        400, ``temperature`` and ``topP`` are taken out (everything else in it
+        stays), the rejection is remembered for this instance, and the call is
+        made again. Anything else propagates unchanged.
+        """
+        try:
+            return client.converse(**kwargs)
+        except Exception as exc:  # noqa: BLE001 - re-raised unless it is a sampling error
+            inference = kwargs.get("inferenceConfig")
+            if not isinstance(inference, Mapping):
+                raise
+            if not (
+                any(key in inference for key in _BEDROCK_SAMPLING_KEYS) and _sampling_error(exc)
+            ):
+                raise
+            logger.warning("Bedrock rejected sampling params (%s); retrying without them.", exc)
+            self._sampling_rejected = True
+            kept = {k: v for k, v in inference.items() if k not in _BEDROCK_SAMPLING_KEYS}
+            return client.converse(**{**kwargs, "inferenceConfig": kept})
+
+    # -- tool calling ----------------------------------------------------------
+
+    def respond(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolSpec] = (),
+        system: str | None = None,
+        **settings: Any,
+    ) -> ModelResponse:
+        """One Converse turn with client tools (see :meth:`ModelProvider.respond`).
+
+        Tools go in ``toolConfig`` with no ``toolChoice``, so the model decides
+        whether to call one. Each result goes back as a ``toolResult`` block;
+        a failed or refused call is marked ``status: "error"`` for the models
+        Bedrock documents that field for (Claude and Nova). For the rest only
+        the result's text can say so, as the harness's own error results do.
+
+        The blocks Bedrock returned, reasoning included, go back exactly as
+        they arrived; another provider's turns are rebuilt from their text,
+        tool calls and results, and its raw blocks are dropped. Consecutive
+        messages with the same role go as one message, since Converse requires
+        the roles to alternate.
+
+        ``max_tokens``, ``temperature`` and ``top_p`` are sent in
+        ``inferenceConfig`` (merged into one given as a setting), and
+        ``effort`` as ``outputConfig.effort``. Any other setting must be a
+        Converse request field, such as ``additionalModelRequestFields`` for a
+        model's own parameters, and goes in as given. A setting that is not
+        one, or one this method builds itself (``modelId``, ``toolConfig``),
+        raises ``ValueError`` before any request is made.
+
+        A stop reason that means the call itself went wrong
+        (``malformed_model_output``, ``malformed_tool_use``) raises
+        :class:`ProviderResponseError`.
+        """
+        client = self._get_client()
+        kwargs, model = self._respond_request(client, messages, tools, system, settings)
+        return self._parse_response(self._converse(client, kwargs), model)
+
+    def tunable_settings(self) -> list[SettingSpec]:
+        """``effort`` for the Claude models that accept it, else ``temperature``.
+
+        Bedrock caps ``effort`` at ``high`` while extended thinking is off, so
+        only the levels up to ``high`` are offered: a higher one could not be
+        told apart from it. ``temperature`` only for a model that accepts
+        sampling parameters.
+        """
+        levels = _bedrock_effort_levels(self.model)
+        if levels:
+            return [SettingSpec("effort", candidates=levels)]
+        if self._sampling_rejected or _model_rejects_sampling(self.model):
+            return []
+        return [SettingSpec("temperature", bounds=(0.0, self.max_temperature))]
+
+    def _respond_request(
+        self,
+        client: Any,
+        messages: Sequence[Message],
+        tools: Sequence[ToolSpec],
+        system: str | None,
+        settings: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], str]:
+        rest = dict(settings)
+        own = sorted(key for key in rest if key in _BEDROCK_OWN_FIELDS)
+        if own:
+            raise ValueError(
+                f"BedrockProvider.respond builds {', '.join(own)} itself; pass the model as "
+                "model= and the tools as tools="
+            )
+        model = rest.pop("model", None) or self.model
+        max_tokens = rest.pop("max_tokens", None)
+        effort = rest.pop("effort", None)
+        sampling: dict[str, Any] = {
+            key: rest.pop(key) for key in ("temperature", "top_p") if key in rest
+        }
+        given = rest.pop("inferenceConfig", None)
+        inference: dict[str, Any] = dict(given) if isinstance(given, Mapping) else {}
+        if max_tokens is not None or "maxTokens" not in inference:
+            inference["maxTokens"] = self.max_tokens if max_tokens is None else max_tokens
+        chosen = self._sampling(sampling, model=model)
+        if "temperature" in chosen:
+            inference["temperature"] = chosen["temperature"]
+        if "top_p" in chosen:
+            inference["topP"] = chosen["top_p"]
+        kwargs: dict[str, Any] = {
+            "modelId": model,
+            "messages": _bedrock_messages(messages, model),
+            "inferenceConfig": inference,
+        }
+        system = self.system if system is None else system
+        if system:
+            kwargs["system"] = [{"text": system}]
+        if tools:
+            kwargs["toolConfig"] = {"tools": [_bedrock_tool(spec) for spec in tools]}
+        if effort is not None:
+            config = rest.pop("outputConfig", None)
+            rest["outputConfig"] = {
+                **(dict(config) if isinstance(config, Mapping) else {}),
+                "effort": effort,
+            }
+        known = _bedrock_request_fields(client)
+        unknown = sorted(key for key in rest if known is not None and key not in known)
+        if unknown:
+            raise ValueError(
+                f"BedrockProvider.respond got settings that are not Converse request fields: "
+                f"{', '.join(unknown)} (a model's own parameters go in "
+                "additionalModelRequestFields)"
+            )
+        kwargs.update(rest)
+        return kwargs, model
+
+    def _parse_response(self, response: Any, model: str) -> ModelResponse:
+        """A Converse response as a :class:`ModelResponse`, its usage recorded."""
+        if not isinstance(response, Mapping):
+            raise self._response_error(ProviderResponseError, "returned no response")
+        usage = response.get("usage")
+        recorded = None
+        if isinstance(usage, Mapping):
+            recorded = self._record_usage(
+                usage.get("inputTokens", 0), usage.get("outputTokens", 0), model=model
+            )
+        output = response.get("output")
+        message = output.get("message") if isinstance(output, Mapping) else None
+        content = message.get("content") if isinstance(message, Mapping) else None
+        blocks: list[Any] = []
+        for item in content or ():
+            if not isinstance(item, Mapping):
+                continue
+            payload = _bedrock_json(item)
+            use = payload.get("toolUse")
+            if isinstance(payload.get("text"), str):
+                blocks.append(TextBlock(payload["text"], raw=payload))
+            elif isinstance(use, Mapping) and use.get("type") is None:
+                blocks.append(
+                    ToolUseBlock(
+                        id=str(use.get("toolUseId", "")),
+                        name=str(use.get("name", "")),
+                        arguments=parse_arguments(use.get("input")),
+                        raw=payload,
+                    )
+                )
+            else:
+                # Reasoning, server-tool calls and their results: kept, never shown.
+                blocks.append(RawBlock("bedrock", payload))
+        stop = response.get("stopReason")
+        if stop is None:
+            reason = "tool_use" if any(isinstance(b, ToolUseBlock) for b in blocks) else "end_turn"
+        else:
+            known = _BEDROCK_STOP_REASONS.get(stop) if isinstance(stop, str) else None
+            if known is None:
+                detail = (
+                    "did not produce a usable turn"
+                    if stop in ("malformed_model_output", "malformed_tool_use")
+                    else "stopped for a reason this version does not know"
+                )
+                raise self._response_error(
+                    ProviderResponseError,
+                    f"{detail} (stopReason={stop!r})",
+                    stop_reason=stop,
+                    partial_text="".join(b.text for b in blocks if isinstance(b, TextBlock)),
+                )
+            reason = known
+        return ModelResponse(tuple(blocks), reason, usage=recorded, model=model, provider="bedrock")
+
 
 class HuggingFaceProvider(ModelProvider):
     """Hugging Face Inference provider (uses ``huggingface_hub``, imported lazily).
@@ -2927,6 +3105,18 @@ class HuggingFaceProvider(ModelProvider):
     :class:`TruncatedResponseError`, ``content_filter`` raises
     :class:`RefusedResponseError`, and blank text raises
     :class:`EmptyResponseError`.
+
+    :meth:`respond` sends chat completion requests with function tools, as far
+    as the model and the inference provider serving it support them;
+    :meth:`arespond` uses ``AsyncInferenceClient``. The clients are built
+    without a model, and each request names its own, so a model chosen per
+    call (a tuned ``<name>.model``, say) is the one that answers.
+
+    Args:
+        async_client: A pre-built ``AsyncInferenceClient`` for
+            :meth:`arespond`. When only ``client`` is injected there is nothing
+            to build an async twin from, so :meth:`arespond` runs
+            :meth:`respond` on a worker thread.
     """
 
     name = "huggingface"
@@ -2937,6 +3127,7 @@ class HuggingFaceProvider(ModelProvider):
         *,
         api_key: str | None = None,
         client: Any = None,
+        async_client: Any = None,
         **kw: Any,
     ):
         hint = "pass a Hub model id your inference provider serves as model="
@@ -2945,6 +3136,16 @@ class HuggingFaceProvider(ModelProvider):
             api_key or os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACEHUB_API_TOKEN")
         )
         self._client = client
+        self._client_injected = client is not None
+        self._async_client = async_client
+
+    def _client_kwargs(self) -> dict[str, Any]:
+        # No ``model``: a client bound to one sends it in place of the model a
+        # request names.
+        kwargs: dict[str, Any] = {"token": self._api_key}
+        if self.timeout is not None:
+            kwargs["timeout"] = self.timeout
+        return kwargs
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -2952,11 +3153,18 @@ class HuggingFaceProvider(ModelProvider):
                 from huggingface_hub import InferenceClient  # lazy
             except ImportError as exc:  # pragma: no cover
                 raise ImportError("HuggingFaceProvider requires 'huggingface_hub'") from exc
-            client_kwargs: dict[str, Any] = {"model": self.model, "token": self._api_key}
-            if self.timeout is not None:
-                client_kwargs["timeout"] = self.timeout
-            self._client = InferenceClient(**client_kwargs)
+            self._client = InferenceClient(**self._client_kwargs())
         return self._client
+
+    def _get_async_client(self) -> Any:
+        """The SDK's async client, or ``None`` when one cannot be derived."""
+        if self._async_client is None and not self._client_injected:
+            try:
+                from huggingface_hub import AsyncInferenceClient  # lazy
+            except ImportError as exc:  # pragma: no cover
+                raise ImportError("HuggingFaceProvider requires 'huggingface_hub'") from exc
+            self._async_client = AsyncInferenceClient(**self._client_kwargs())
+        return self._async_client
 
     def complete(self, prompt: str, **overrides: Any) -> str:
         cfg = self._resolved(overrides)
@@ -2981,6 +3189,144 @@ class HuggingFaceProvider(ModelProvider):
             getattr(choice, "finish_reason", None),
             truncated=("length",),
             refused=("content_filter",),
+        )
+
+    # -- tool calling ----------------------------------------------------------
+
+    def respond(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolSpec] = (),
+        system: str | None = None,
+        **settings: Any,
+    ) -> ModelResponse:
+        """One chat completion turn with function tools (see :meth:`ModelProvider.respond`).
+
+        The request is in the Chat Completions format: tool results go back
+        as ``role: "tool"`` messages, and tools are offered with
+        ``tool_choice="auto"`` unless a ``tool_choice`` setting says
+        otherwise, so the model is not made to call one (some servers force a
+        call when no choice is given). A call that arrives with no id, or with
+        the id of an earlier call in the same turn, is given a fresh one, so
+        each result answers exactly one call.
+
+        Settings ``chat_completion`` does not take go in ``extra_body``. A
+        ``finish_reason`` this module does not know raises
+        :class:`ProviderResponseError`.
+        """
+        create = self._get_client().chat_completion
+        kwargs, model = self._respond_request(create, messages, tools, system, settings)
+        return self._parse_response(self._call_remembering(create, kwargs), model)
+
+    async def arespond(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolSpec] = (),
+        system: str | None = None,
+        **settings: Any,
+    ) -> ModelResponse:
+        client = self._get_async_client()
+        if client is None:
+            return await super().arespond(messages, tools=tools, system=system, **settings)
+        acreate = client.chat_completion
+        kwargs, model = self._respond_request(acreate, messages, tools, system, settings)
+        return self._parse_response(await self._acall_remembering(acreate, kwargs), model)
+
+    def tunable_settings(self) -> list[SettingSpec]:
+        """``temperature``, unless the model rejects sampling parameters."""
+        if self._sampling_rejected or _model_rejects_sampling(self.model):
+            return []
+        return [SettingSpec("temperature", bounds=(0.0, min(1.0, self.max_temperature)))]
+
+    def _respond_request(
+        self,
+        create: Any,
+        messages: Sequence[Message],
+        tools: Sequence[ToolSpec],
+        system: str | None,
+        settings: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], str]:
+        rest = dict(settings)
+        model = rest.pop("model", None) or self.model
+        max_tokens = rest.pop("max_tokens", None)
+        sampling: dict[str, Any] = {
+            key: rest.pop(key) for key in ("temperature", "top_p") if key in rest
+        }
+        system = self.system if system is None else system
+        kwargs: dict[str, Any] = {
+            "messages": _openai_messages(messages, system, wire="huggingface"),
+            "model": model,
+            "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
+            **self._sampling(sampling, create, model=model),
+        }
+        if tools:
+            kwargs["tools"] = [_openai_tool(spec) for spec in tools]
+            kwargs["tool_choice"] = rest.pop("tool_choice", "auto")
+        _pass_through(create, rest, kwargs)
+        return kwargs, model
+
+    def _parse_response(self, response: Any, model: str) -> ModelResponse:
+        """A chat completion response as a :class:`ModelResponse`, its usage recorded."""
+        usage = getattr(response, "usage", None)
+        recorded = None
+        if usage is not None:
+            recorded = self._record_usage(
+                getattr(usage, "prompt_tokens", 0),
+                getattr(usage, "completion_tokens", 0),
+                model=model,
+            )
+        choices = getattr(response, "choices", None) or []
+        if not choices:
+            raise self._response_error(ProviderResponseError, "returned no choices")
+        choice = choices[0]
+        finish = getattr(choice, "finish_reason", None)
+        message = getattr(choice, "message", None)
+        content = getattr(message, "content", None)
+        blocks: list[Any] = []
+        if isinstance(content, str) and content:
+            blocks.append(TextBlock(content))
+        seen: set[str] = set()
+        for call in getattr(message, "tool_calls", None) or ():
+            function = getattr(call, "function", None)
+            raw = getattr(function, "arguments", None)
+            call_id = getattr(call, "id", None)
+            if not isinstance(call_id, str) or not call_id or call_id in seen:
+                call_id = f"hf_call_{uuid.uuid4().hex[:16]}"
+            seen.add(call_id)
+            blocks.append(
+                ToolUseBlock(
+                    id=call_id,
+                    name=str(getattr(function, "name", "") or ""),
+                    # Some servers send the arguments as an object, not JSON text.
+                    arguments=parse_arguments(raw),
+                    raw=raw if isinstance(raw, str) else None,
+                )
+            )
+        has_calls = any(isinstance(block, ToolUseBlock) for block in blocks)
+        known = _HUGGINGFACE_FINISH_REASONS.get(finish) if isinstance(finish, str) else None
+        if finish is None:
+            reason = "tool_use" if has_calls else "end_turn"
+        elif known is None:
+            raise self._response_error(
+                ProviderResponseError,
+                f"stopped for a reason this version does not know (finish_reason={finish!r})",
+                stop_reason=finish,
+                partial_text=content if isinstance(content, str) else "",
+            )
+        elif has_calls and known == "end_turn":
+            # Text Generation Inference reports "eos_token" (or "stop") with tool calls.
+            reason = "tool_use"
+        else:
+            reason = known
+        answered = getattr(response, "model", None)
+        return ModelResponse(
+            tuple(blocks),
+            reason,
+            usage=recorded,
+            model=answered if isinstance(answered, str) and answered else model,
+            provider="huggingface",
         )
 
 
@@ -3288,6 +3634,183 @@ def _gemini_contents(messages: Sequence[Message]) -> list[dict[str, Any]]:
     return out
 
 
+#: Converse ``stopReason`` values, normalised. ``malformed_model_output`` and
+#: ``malformed_tool_use`` are left out on purpose: they mean the call went
+#: wrong, and :meth:`BedrockProvider.respond` raises for them.
+_BEDROCK_STOP_REASONS: dict[str, str] = {
+    "end_turn": "end_turn",
+    "tool_use": "tool_use",
+    "max_tokens": "max_tokens",
+    "stop_sequence": "stop_sequence",
+    "model_context_window_exceeded": "context_window_exceeded",
+    "content_filtered": "refusal",
+    "guardrail_intervened": "refusal",
+}
+
+#: Sampling keys inside a Converse ``inferenceConfig``.
+_BEDROCK_SAMPLING_KEYS: tuple[str, ...] = ("temperature", "topP")
+
+#: Converse request fields :meth:`BedrockProvider.respond` builds from its own
+#: arguments (``messages`` and ``system`` cannot be settings at all).
+_BEDROCK_OWN_FIELDS: frozenset[str] = frozenset({"modelId", "toolConfig"})
+
+#: Keys whose value in a Converse content block is binary (a blob).
+_BEDROCK_BLOB_KEYS: frozenset[str] = frozenset({"bytes", "redactedContent"})
+
+#: Keys whose value in a Converse content block is a JSON document written by
+#: the model or a tool: carried as it is, never read for blobs.
+_BEDROCK_DOCUMENT_KEYS: frozenset[str] = frozenset({"input", "json"})
+
+#: Chat completion finish reasons, normalised: the OpenAI ones, plus what Text
+#: Generation Inference reports (``eos_token``, ``stop_sequence``).
+_HUGGINGFACE_FINISH_REASONS: dict[str, str] = {
+    "stop": "end_turn",
+    "eos": "end_turn",
+    "eos_token": "end_turn",
+    "end_turn": "end_turn",
+    "tool_calls": "tool_use",
+    "function_call": "tool_use",
+    "length": "max_tokens",
+    "max_tokens": "max_tokens",
+    "stop_sequence": "stop_sequence",
+    "content_filter": "refusal",
+}
+
+
+def _bedrock_json(value: Any) -> Any:
+    """A Converse content block as JSON-safe data: binary values as base64 text.
+
+    boto3 returns blobs (a redacted reasoning block's ``redactedContent``) as
+    ``bytes``, which a transcript cannot hold. :func:`_bedrock_wire` turns
+    them back.
+    """
+    if isinstance(value, (bytes, bytearray)):
+        return base64.b64encode(bytes(value)).decode("ascii")
+    if isinstance(value, Mapping):
+        return {str(key): _bedrock_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_bedrock_json(item) for item in value]
+    return value
+
+
+def _bedrock_wire(value: Any) -> Any:
+    """A block :func:`_bedrock_json` made, as boto3 takes it: blobs as ``bytes``.
+
+    Only the blob keys outside a JSON document are decoded, so a tool's
+    arguments that happen to hold a ``bytes`` key go back unchanged.
+    """
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            if key in _BEDROCK_DOCUMENT_KEYS:
+                out[key] = item
+            elif key in _BEDROCK_BLOB_KEYS and isinstance(item, str):
+                out[key] = base64.b64decode(item)
+            else:
+                out[key] = _bedrock_wire(item)
+        return out
+    if isinstance(value, list):
+        return [_bedrock_wire(item) for item in value]
+    return value
+
+
+def _bedrock_tool(spec: ToolSpec) -> dict[str, Any]:
+    tool: dict[str, Any] = {"name": spec.name, "inputSchema": {"json": dict(spec.input_schema)}}
+    if spec.description:
+        # Converse refuses an empty description.
+        tool["description"] = spec.description
+    if spec.strict:
+        tool["strict"] = True
+    return {"toolSpec": tool}
+
+
+def _bedrock_result_status(model: str | None) -> bool:
+    """Whether Converse takes a tool result's ``status`` for ``model``: Bedrock
+    documents it for the Claude and Nova models only."""
+    lowered = (model or "").lower()
+    return "anthropic." in lowered or "amazon.nova" in lowered
+
+
+def _bedrock_effort_levels(model: str | None) -> tuple[str, ...]:
+    """The ``effort`` levels worth searching for ``model`` on Bedrock.
+
+    Claude models only, at the levels Anthropic's API takes for them, up to
+    ``high``: Bedrock caps the setting there while extended thinking is off.
+    """
+    lowered = (model or "").lower()
+    if "anthropic.claude" not in lowered:
+        return ()
+    return tuple(level for level in _anthropic_effort_levels(lowered) if level in _BEDROCK_EFFORT)
+
+
+#: The ``effort`` levels Bedrock honours without extended thinking.
+_BEDROCK_EFFORT: tuple[str, ...] = ("low", "medium", "high")
+
+
+def _bedrock_request_fields(client: Any) -> frozenset[str] | None:
+    """The Converse request fields botocore knows, or ``None`` for a client
+    without a service model (a stand-in)."""
+    try:
+        shape = client.meta.service_model.operation_model("Converse").input_shape
+        return frozenset(shape.members)
+    except Exception:  # noqa: BLE001 - anything without botocore's model
+        return None
+
+
+def _bedrock_messages(messages: Sequence[Message], model: str | None) -> list[dict[str, Any]]:
+    """Messages as Converse ``messages``.
+
+    The blocks Bedrock produced go back verbatim (their ``raw``), reasoning
+    and its signature included. Anything else is rebuilt from its neutral
+    fields, and another provider's raw blocks are dropped. A tool result
+    becomes a ``toolResult`` block. Neighbouring messages with the same role
+    are joined, since Converse requires the roles to alternate.
+    """
+    with_status = _bedrock_result_status(model)
+    out: list[dict[str, Any]] = []
+    for message in messages:
+        native = message.provider == "bedrock"
+        content: list[Any] = []
+        for block in message.content:
+            if (
+                isinstance(block, (TextBlock, ToolUseBlock))
+                and native
+                and isinstance(block.raw, Mapping)
+            ):
+                content.append(_bedrock_wire(block.raw))
+            elif isinstance(block, TextBlock):
+                if block.text:
+                    content.append({"text": block.text})
+            elif isinstance(block, ToolUseBlock):
+                content.append(
+                    {
+                        "toolUse": {
+                            "toolUseId": block.id,
+                            "name": block.name,
+                            "input": dict(block.arguments),
+                        }
+                    }
+                )
+            elif isinstance(block, ToolResultBlock):
+                result: dict[str, Any] = {
+                    "toolUseId": block.tool_use_id,
+                    "content": [{"text": block.content}],
+                }
+                if block.is_error and with_status:
+                    result["status"] = "error"
+                content.append({"toolResult": result})
+            elif isinstance(block, RawBlock) and block.provider == "bedrock":
+                if isinstance(block.payload, Mapping):
+                    content.append(_bedrock_wire(block.payload))
+        if not content:
+            continue
+        if out and out[-1]["role"] == message.role:
+            out[-1]["content"].extend(content)
+        else:
+            out.append({"role": message.role, "content": content})
+    return out
+
+
 def _anthropic_messages(messages: Sequence[Message]) -> list[dict[str, Any]]:
     """Messages in the Anthropic wire format.
 
@@ -3344,18 +3867,21 @@ def _anthropic_tool(spec: ToolSpec) -> dict[str, Any]:
     return tool
 
 
-def _openai_messages(messages: Sequence[Message], system: str | None) -> list[dict[str, Any]]:
+def _openai_messages(
+    messages: Sequence[Message], system: str | None, *, wire: str = "openai"
+) -> list[dict[str, Any]]:
     """Messages in the Chat Completions wire format.
 
     An assistant turn's tool calls become ``tool_calls`` (arguments exactly as
-    the model sent them, where known), and each tool result its own
-    ``role: "tool"`` message, ahead of any user text in the same turn.
+    the model sent them, where known: in a message ``wire`` produced), and each
+    tool result its own ``role: "tool"`` message, ahead of any user text in the
+    same turn.
     """
     out: list[dict[str, Any]] = []
     if system:
         out.append({"role": "system", "content": system})
     for message in messages:
-        native = message.provider == "openai"
+        native = message.provider == wire
         if message.role == "assistant":
             calls = [
                 {
