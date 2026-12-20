@@ -1752,18 +1752,18 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-hook-after-result-check",
         _HARNESS_LOOP,
-        "            if self.hooks:\n"
-        "                # Before the result check, so the gate screens what the model sees.\n"
-        "                value = await run_after_tool(self.hooks, self._ctx(), call, value)\n",
+        "        if self.hooks:\n"
+        "            # Before the result check, so the gate screens what the model sees.\n"
+        "            value = await run_after_tool(self.hooks, self._ctx(), call, value)\n",
         "",
         "the gate screens the value an after_tool hook returned, not the tool's",
         extra=(
             (
-                "            return ToolResultBlock(call.id, self._capped(text)), value, call",
-                "            if self.hooks:\n"
-                "                value = await run_after_tool(self.hooks, self._ctx(), call, value)\n"
-                "                text, _ = render_result(value)\n"
-                "            return ToolResultBlock(call.id, self._capped(text)), value, call",
+                "        return ToolResultBlock(call.id, self._capped(text)), value, call",
+                "        if self.hooks:\n"
+                "            value = await run_after_tool(self.hooks, self._ctx(), call, value)\n"
+                "            text, _ = render_result(value)\n"
+                "        return ToolResultBlock(call.id, self._capped(text)), value, call",
             ),
         ),
         tests=_TESTS_HARNESS,
@@ -1771,7 +1771,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-group-uncounted",
         _HARNESS_LOOP,
-        "handled = [*self.calls, *(c for c in self._pending if c.id != current)]",
+        "handled = [*self.calls, *(c for c in self._pending if c is not current)]",
         "handled = list(self.calls)",
         "a policy rule counting calls counts every call in a concurrent group",
         tests=_TESTS_HARNESS,
@@ -1782,7 +1782,15 @@ MUTANTS: tuple[Mutant, ...] = (
         "                    if self._batch_failed:\n"
         "                        raise asyncio.CancelledError\n",
         "",
-        "after a raised block, no later call in a concurrent group starts",
+        "after a raised block, no later call in a concurrent group is checked or started",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-group-runs-on-after-late-failure",
+        _HARNESS_LOOP,
+        "                    self._batch_failed = True  # no later call in the group starts\n",
+        "                    pass\n",
+        "after a call in a group fails past its checks, no later call starts its tool",
         tests=_TESTS_HARNESS,
     ),
     Mutant(

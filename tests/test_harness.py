@@ -667,8 +667,8 @@ def test_policy_rules_see_the_run_state() -> None:
 
 
 # -- the loop: concurrent groups of parallel-safe calls ------------------------------------
-# The mechanics are in test_harness_parallel.py; these two are the safety
-# checks the mutation check relies on.
+# The mechanics are in test_harness_parallel.py; these are the safety checks
+# the mutation check relies on.
 
 
 def test_a_rule_counting_calls_counts_every_call_in_a_concurrent_group() -> None:
@@ -707,6 +707,7 @@ def test_a_rule_counting_calls_counts_every_call_in_a_concurrent_group() -> None
 
 def test_a_raised_block_stops_the_rest_of_a_concurrent_group() -> None:
     started: list[str] = []
+    checked: list[str] = []
     enforcer = PolicyEnforcer()
     enforcer.add_rule("no_b", "No key b", "tool['arguments']['key'] == 'b'", action="block")
 
@@ -721,6 +722,7 @@ def test_a_raised_block_stops_the_rest_of_a_concurrent_group() -> None:
         async def acheck_tool_call(
             self, tool_name: str, arguments: Any = None, *, state: Any = None
         ) -> Any:
+            checked.append(arguments["key"])
             return self.check_tool_call(tool_name, arguments, state=state)
 
     @tool(parallel_safe=True)
@@ -737,6 +739,52 @@ def test_a_raised_block_stops_the_rest_of_a_concurrent_group() -> None:
         on_block="raise",
     )
     with pytest.raises(SecurityBlockedError):
+        agent.run("go")
+    assert started == ["a"]
+    assert checked == ["a", "b"]  # nor is a later call checked (or put to an approver)
+
+
+@pytest.mark.parametrize("failure", ["after_tool hook raises", "tool raises a block"])
+def test_no_later_call_starts_once_an_earlier_one_has_failed(failure: str) -> None:
+    """A failure after a call's checks stops the group at once: a later call
+    whose approval comes back just after it never starts its tool."""
+    started: list[str] = []
+    asking = asyncio.Event()
+    failed = asyncio.Event()
+
+    async def fail() -> None:
+        await asking.wait()  # the second call is waiting on its approver
+        failed.set()  # its approval comes back before the group is cancelled
+        if failure == "tool raises a block":
+            raise SecurityBlockedError("nested gate refused", ["nested"])
+        raise RuntimeError("hook failed")
+
+    @tool(parallel_safe=True)
+    async def read(key: str) -> str:
+        """Read a key."""
+        started.append(key)
+        if key == "a" and failure == "tool raises a block":
+            await fail()
+        return key
+
+    async def after_tool(ctx: Any, call: ToolUseBlock, value: Any) -> None:
+        if call.arguments["key"] == "a" and failure == "after_tool hook raises":
+            await fail()
+
+    async def approve(decision: Any, call: ToolUseBlock) -> bool:
+        if call.arguments["key"] != "a":
+            asking.set()
+            await failed.wait()
+        return True
+
+    agent, _ = _agent(
+        [tool_calls(("read", {"key": "a"}), ("read", {"key": "b"})), reply("never")],
+        tools=[read],
+        gate=GovernanceGate(tool_policy=ToolPolicy(require_approval=["read"])),
+        approve=approve,
+        hooks=Hooks(after_tool=after_tool),
+    )
+    with pytest.raises((RuntimeError, SecurityBlockedError)):
         agent.run("go")
     assert started == ["a"]
 

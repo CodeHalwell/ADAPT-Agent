@@ -4,8 +4,8 @@ The tools overlap; the checks do not. Each call's hooks, validation, gate
 check and approval wait for the call before it, results and verdicts come
 back in call order, and a raised block stops the group. The invariants over
 random scripts (with two parallel-safe tools) are in
-``test_harness_properties.py``, and the two checks the mutation check relies on
--- a rule counting calls counts every call in a group, and a raised block stops
+``test_harness_properties.py``, and the checks the mutation check relies on
+-- a rule counting calls counts every call in a group, and a failure stops
 the group -- are in ``test_harness.py``.
 """
 
@@ -18,8 +18,8 @@ from typing import Any
 
 import pytest
 
-from adapt_agent.core import GovernanceGate, ToolPolicy
-from adapt_agent.core.messages import ToolUseBlock
+from adapt_agent.core import GovernanceGate, PolicyEnforcer, ToolPolicy
+from adapt_agent.core.messages import ModelResponse, ToolUseBlock
 from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.harness import Agent, ScriptedProvider, tool
 from adapt_agent.harness.testing import reply, tool_calls
@@ -192,6 +192,30 @@ def test_a_security_block_inside_one_tool_cancels_its_siblings() -> None:
     with pytest.raises(SecurityBlockedError, match="nested gate refused"):
         agent.run("go")
     assert finished == []
+
+
+def test_calls_that_share_an_id_are_each_counted_by_policy_rules() -> None:
+    """A repeated (or missing) call id must not hide earlier calls in the group
+    from a rule that counts them."""
+    enforcer = PolicyEnforcer()
+    enforcer.add_rule(
+        "two_reads",
+        "At most two reads",
+        "tool['name'] == 'read' and state['tool_call_count'] >= 2",
+        action="block",
+    )
+    same = ModelResponse(tuple(ToolUseBlock("", "read", {"key": k}) for k in "abc"), "tool_use")
+    agent, _ = _agent(
+        [same, reply("done")],
+        tools=Overlap().tools(pause=0),
+        gate=GovernanceGate(policy_enforcer=enforcer),
+    )
+    result = agent.run("go")
+    assert [v.outcome for v in result.decisions if v.phase == "call"] == [
+        "allow",
+        "allow",
+        "block",
+    ]
 
 
 def test_the_tool_call_limit_cuts_a_group_short() -> None:

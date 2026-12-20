@@ -599,6 +599,7 @@ class _Run:
         else:
             spans = contextlib.nullcontext(_NoSpan())
         with spans as span:
+            pending: ToolCall | None = None
             if order is None:
                 decided = await self._decide(call, span)
             else:
@@ -615,41 +616,66 @@ class _Run:
                 finally:
                     mine.set()
                 ran = decided[2] if isinstance(decided[0], ToolResultBlock) else decided[0]
-                self._pending.append(ToolCall(ran.name, dict(ran.arguments), None, ran.id))
+                pending = ToolCall(ran.name, dict(ran.arguments), None, ran.id)
+                self._pending.append(pending)
             if isinstance(decided[0], ToolResultBlock):
                 return decided  # not run: unknown, invalid or refused
             call, tool, kwargs = decided
-
-            if self.emit is not None:
-                self.emit(ToolStarted(self.turns, call))
             try:
-                value = await tool.ainvoke(kwargs)
-            except SecurityBlockedError:
+                return await self._run(call, tool, kwargs, span, pending)
+            except Exception:
+                if order is not None:
+                    self._batch_failed = True  # no later call in the group starts
                 raise
-            except _TIMEOUTS as exc:
-                if tool.timeout is None:
-                    return self._error(call, f"Tool {call.name!r} failed: {error_summary(exc)}")
-                return self._error(call, f"Tool {call.name!r} timed out after {tool.timeout:g}s.")
-            except Exception as exc:  # noqa: BLE001 - reported to the model, which can recover
-                return self._error(call, f"Tool {call.name!r} failed: {error_summary(exc)}")
 
-            if self.hooks:
-                # Before the result check, so the gate screens what the model sees.
-                value = await run_after_tool(self.hooks, self._ctx(), call, value)
-            text, screened = render_result(value)
-            verdict = await self.gate.acheck_tool_result(
-                call.name, screened, state=self._state(self.turns, self.messages, call.id)
+    async def _run(
+        self,
+        call: ToolUseBlock,
+        tool: Tool,
+        kwargs: dict[str, Any],
+        span: Any,
+        pending: ToolCall | None,
+    ) -> _Outcome:
+        """Run a call that passed its checks: the tool, the ``after_tool`` hooks
+        and the result check.
+
+        ``pending`` is the call's entry among the group's calls when it runs
+        alongside others. If another call in the group has already failed, it
+        does not start: its checks can finish after that failure, before the
+        group is cancelled.
+        """
+        if pending is not None and self._batch_failed:
+            raise asyncio.CancelledError
+        if self.emit is not None:
+            self.emit(ToolStarted(self.turns, call))
+        try:
+            value = await tool.ainvoke(kwargs)
+        except SecurityBlockedError:
+            raise
+        except _TIMEOUTS as exc:
+            if tool.timeout is None:
+                return self._error(call, f"Tool {call.name!r} failed: {error_summary(exc)}")
+            return self._error(call, f"Tool {call.name!r} timed out after {tool.timeout:g}s.")
+        except Exception as exc:  # noqa: BLE001 - reported to the model, which can recover
+            return self._error(call, f"Tool {call.name!r} failed: {error_summary(exc)}")
+
+        if self.hooks:
+            # Before the result check, so the gate screens what the model sees.
+            value = await run_after_tool(self.hooks, self._ctx(), call, value)
+        text, screened = render_result(value)
+        verdict = await self.gate.acheck_tool_result(
+            call.name, screened, state=self._state(self.turns, self.messages, pending)
+        )
+        self.decisions.append(GateVerdict("result", call.id, verdict))
+        span.record(verdict, "result")
+        if verdict.blocked:
+            if self.agent.on_block == "raise":
+                raise SecurityBlockedError(verdict.reason, list(verdict.threats))
+            withheld = WITHHELD.format(
+                tool=call.name, threats=", ".join(verdict.threats) or "blocked"
             )
-            self.decisions.append(GateVerdict("result", call.id, verdict))
-            span.record(verdict, "result")
-            if verdict.blocked:
-                if self.agent.on_block == "raise":
-                    raise SecurityBlockedError(verdict.reason, list(verdict.threats))
-                withheld = WITHHELD.format(
-                    tool=call.name, threats=", ".join(verdict.threats) or "blocked"
-                )
-                return ToolResultBlock(call.id, withheld, is_error=True), withheld, call
-            return ToolResultBlock(call.id, self._capped(text)), value, call
+            return ToolResultBlock(call.id, withheld, is_error=True), withheld, call
+        return ToolResultBlock(call.id, self._capped(text)), value, call
 
     async def _decide(
         self, call: ToolUseBlock, span: Any
@@ -673,7 +699,10 @@ class _Run:
             )
 
         decision = await self.gate.acheck_tool_call(
-            call.name, dict(call.arguments), state=self._state(self.turns, self.messages, call.id)
+            # This call is not pending yet, so every pending call counts.
+            call.name,
+            dict(call.arguments),
+            state=self._state(self.turns, self.messages),
         )
         span.record(decision, "call")
         action = decision.resolve(approvals_supported=self.agent.approver is not None)
@@ -760,18 +789,19 @@ class _Run:
         return HookContext(self.agent.name, self.run_id, self.turns, tuple(self.messages))
 
     def _state(
-        self, turn: int, messages: Sequence[Message], current: str | None = None
+        self, turn: int, messages: Sequence[Message], current: ToolCall | None = None
     ) -> dict[str, Any]:
         """What policy rules see as ``state``.
 
         ``tool_calls`` are the calls handled so far in this run, other than
-        ``current`` (the one being checked), and ``tool_call_count`` their
-        number (policy conditions cannot call ``len()``), so a rule can read
-        ``state['tool_call_count'] > 10`` as easily as
+        ``current`` (the pending entry of the call being checked, matched by
+        identity: ids can repeat, or be missing), and ``tool_call_count``
+        their number (policy conditions cannot call ``len()``), so a rule can
+        read ``state['tool_call_count'] > 10`` as easily as
         ``tool['arguments']['amount'] > 500``. Calls running alongside each
         other count as soon as their own checks are done.
         """
-        handled = [*self.calls, *(c for c in self._pending if c.id != current)]
+        handled = [*self.calls, *(c for c in self._pending if c is not current)]
         return {
             "agent_id": self.agent.name,
             "turn": turn,
