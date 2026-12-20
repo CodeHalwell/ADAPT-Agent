@@ -15,7 +15,10 @@ One run, in order::
          gate.review_output(summary); passed -> the conversation becomes one
          user message holding the summary)
         before_model hooks                       may answer in place of the model
-        response = model.respond(messages, tools, system, **settings)
+        around_model hooks, wrapping:            may time, retry, cache or cut it short
+            response = model.respond(messages, tools, system, **settings)
+                                                 transient error -> retried (retry=), then
+                                                 each of the fallbacks= in turn
         after_model hooks                        may replace the response
         add its tokens and cost to the run's spend
         append the response verbatim
@@ -38,7 +41,8 @@ and for each tool call, inside an ``execute_tool`` span::
     arguments that fail the schema                  -> error result; not run
     gate.check_tool_call                            ask -> the approver, or block
     blocked                                         -> error result carrying decision.reason
-    run the tool with its timeout                   (a RunContext parameter gets the run's
+    around_tool hooks, wrapping:                    may time, retry, cache or cut it short
+        run the tool with its timeout               (a RunContext parameter gets the run's
                                                     context); exception -> error result
     after_tool hooks                                may replace the value
     gate.check_tool_result                          blocked -> "[withheld by ADAPT-Agent: ...]"
@@ -49,7 +53,8 @@ runs one call at a time, in call order.
 
 The order is fixed. The gate is not a hook: user code cannot reorder or skip
 it, and every hook runs before the check it sits beside, so the gate always
-sees what will run and what the model will see. A
+sees what will run and what the model will see. The around-hooks' ``call_next``
+takes no arguments, so a wrapper cannot change what is sent or what runs. A
 :class:`~adapt_agent.exceptions.SecurityBlockedError` raised inside a tool is
 never turned into a tool result; it ends the run.
 """
@@ -101,9 +106,12 @@ from adapt_agent.harness.hooks import (
     POINTS,
     HookContext,
     ModelRequest,
+    for_tool,
     hooks_at,
     run_after_model,
     run_after_tool,
+    run_around_model,
+    run_around_tool,
     run_before_model,
     run_before_tool,
 )
@@ -123,7 +131,8 @@ from adapt_agent.harness.tools import Tool, render_result
 from adapt_agent.integrations._common import _end_trace_error, error_summary, gate_view
 from adapt_agent.optimization.extractors import ToolCall, Trajectory
 from adapt_agent.optimization.pricing import usage_cost
-from adapt_agent.optimization.providers import TokenUsage, TruncatedResponseError
+from adapt_agent.optimization.providers import ModelProvider, TokenUsage, TruncatedResponseError
+from adapt_agent.optimization.retry import RetryPolicy
 
 if TYPE_CHECKING:
     from adapt_agent.harness.agent import Agent
@@ -149,6 +158,31 @@ class _DeadlineReached(Exception):
 
 class _BudgetReached(Exception):
     """The run's budget was spent before a model call (see ``_Run._call_model``)."""
+
+
+class _WrapperFailed(Exception):
+    """An ``around_tool`` hook raised an error of its own, not the tool's: it
+    ends the run, rather than reaching the model as the tool's failure."""
+
+    def __init__(self, error: Exception):
+        super().__init__(str(error))
+        self.error = error
+
+
+#: Without ``retry=``: one try per provider. Its classifier still says which
+#: errors move on to a fallback.
+_ONE_TRY = RetryPolicy(attempts=1)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Link:
+    """One provider in the chain a model call goes down: the agent's own,
+    then each fallback."""
+
+    provider: ModelProvider
+    settings: dict[str, Any]
+    #: The model it is asked for.
+    model: str
 
 
 #: ``gen_ai.provider.name`` for each built-in provider the GenAI semantic
@@ -299,6 +333,17 @@ class _Run:
         # call and before a reply's tools run. A sub-agent's run is to add its
         # own spend here too (Spend.add), so this run's budget counts it.
         self.spend = Spend()
+        #: The providers a model call tries, in order.
+        self.chain = (
+            _Link(self.provider, self.settings, self.requested_model),
+            *(_Link(fb, agent.request_settings(fb), fb.model) for fb in agent.fallbacks),
+        )
+        #: The name of the provider that answered the last turn.
+        self.answered_by = self.provider.name
+        # The provider that answered the model call in progress, once one has.
+        self._answered: ModelProvider | None = None
+        #: Model calls a fallback answered.
+        self.fallback_calls = 0
         self.deadline: float | None = None
         # Calls in the running group whose checks are done; policy rules count
         # them (see _state). Empty outside a group.
@@ -370,6 +415,8 @@ class _Run:
             agent=self.agent.name,
             summaries=list(self.summaries),
             data=self.data,
+            provider=self.answered_by,
+            fallback_calls=self.fallback_calls,
         )
 
     async def _turns(self, input_data: Any, history: Sequence[Message]) -> tuple[str, str]:
@@ -412,6 +459,8 @@ class _Run:
                 self._reported = response.usage.input_tokens + response.usage.output_tokens
             if response.model:
                 self.model = response.model
+            if self._answered is not None:
+                self.answered_by = self._answered.name
             message = response.to_message()
             self.messages.append(message)
             calls = message.tool_calls
@@ -420,10 +469,10 @@ class _Run:
             reason = response.stop_reason
             if reason in TRUNCATED_STOP_REASONS:
                 raise TruncatedResponseError(
-                    f"{self.provider.name} model {self.model!r} stopped at its token limit "
+                    f"{self.answered_by} model {self.model!r} stopped at its token limit "
                     f"(stop_reason={reason}) before finishing; its tool calls were not run. "
                     "Raise max_tokens.",
-                    provider=self.provider.name,
+                    provider=self.answered_by,
                     model=self.model,
                     stop_reason=reason,
                     partial_text=response.text,
@@ -536,34 +585,117 @@ class _Run:
         """One model call (the conversation, unless ``messages`` is given),
         with the model hooks around it."""
         snapshot = tuple(self.messages if messages is None else messages)
+        self._answered = None
         response: ModelResponse | None = None
         if self.hooks["before_model"]:
             request = ModelRequest(snapshot, self.specs, self.system, self.settings, purpose)
             response = await run_before_model(self.hooks["before_model"], self._ctx(), request)
         if response is None:
-            if self.observer is None:
-                response = await self._provider_call(snapshot)
+            if self.hooks["around_model"]:
+                request = ModelRequest(snapshot, self.specs, self.system, self.settings, purpose)
+                response = await run_around_model(
+                    self.hooks["around_model"],
+                    self._ctx(),
+                    request,
+                    lambda: self._model_call(snapshot, purpose),
+                )
             else:
-                name = self.provider.name
-                with self.observer.chat_span(
-                    self.agent.name,
-                    self.requested_model,
-                    provider=_GENAI_PROVIDERS.get(name),
-                    operation="generate_content" if name == "gemini" else "chat",
-                    parent_id=self.run_id,
-                    purpose=purpose,
-                ) as span:
-                    response = await self._provider_call(snapshot)
-                    span.record(response)
+                response = await self._model_call(snapshot, purpose)
         if self.hooks["after_model"]:
             response = await run_after_model(self.hooks["after_model"], self._ctx(), response)
         return response
 
-    async def _provider_call(self, snapshot: tuple[Message, ...]) -> ModelResponse:
-        kwargs: dict[str, Any] = {"tools": self.specs, "system": self.system, **self.settings}
+    async def _model_call(self, snapshot: tuple[Message, ...], purpose: str) -> ModelResponse:
+        """The call to the model: the agent's provider, retried while the
+        retry policy allows, then each fallback the same way.
+
+        Only an error the policy calls transient moves on to the next
+        provider; any other is raised at once, since sending the same request
+        elsewhere would hide it. Each try is its own chat span.
+        """
+        policy = self.agent.retry or _ONE_TRY
+        failure: Exception | None = None
+        for index, link in enumerate(self.chain):
+            began = time.monotonic()
+            attempt = 1
+            while True:
+                try:
+                    response = await self._attempt(link, snapshot, purpose)
+                except Exception as exc:
+                    elapsed = time.monotonic() - began
+                    if policy.should_retry(exc, attempt, elapsed=elapsed):
+                        delay = policy.delay_for(exc, attempt, elapsed=elapsed)
+                        logger.info(
+                            "%s: %s failed with %s; retrying in %.2fs",
+                            self.agent.name,
+                            link.provider.name,
+                            type(exc).__name__,
+                            delay,
+                        )
+                        await asyncio.sleep(delay)
+                        attempt += 1
+                        continue
+                    if index + 1 < len(self.chain) and policy.should_retry(exc, 0):
+                        failure = exc
+                        break  # on to the next provider
+                    raise
+                if index:
+                    self._fell_back(link, self.chain[index - 1], failure)
+                self._answered = link.provider
+                return response
+        raise AssertionError("unreachable: the last provider's error is raised")  # pragma: no cover
+
+    async def _attempt(
+        self, link: _Link, snapshot: tuple[Message, ...], purpose: str
+    ) -> ModelResponse:
+        """One try at one provider, inside a chat span when there is an observer."""
+        if self.observer is None:
+            return await self._provider_call(link, snapshot)
+        name = link.provider.name
+        with self.observer.chat_span(
+            self.agent.name,
+            link.model,
+            provider=_GENAI_PROVIDERS.get(name),
+            operation="generate_content" if name == "gemini" else "chat",
+            parent_id=self.run_id,
+            purpose=purpose,
+        ) as span:
+            response = await self._provider_call(link, snapshot)
+            span.record(response)
+        return response
+
+    async def _provider_call(self, link: _Link, snapshot: tuple[Message, ...]) -> ModelResponse:
+        kwargs: dict[str, Any] = {"tools": self.specs, "system": self.system, **link.settings}
         if self.sync_model:
-            return await asyncio.to_thread(self.provider.respond, snapshot, **kwargs)
-        return await self.provider.arespond(snapshot, **kwargs)
+            return await asyncio.to_thread(link.provider.respond, snapshot, **kwargs)
+        return await link.provider.arespond(snapshot, **kwargs)
+
+    def _fell_back(self, link: _Link, before: _Link, failure: Exception | None) -> None:
+        """Note that ``link``, a fallback, answered once ``before`` failed with
+        ``failure``: counted in the result and logged on the trace (the error's
+        type only, never its message)."""
+        self.fallback_calls += 1
+        error = type(failure).__name__ if failure is not None else "an error"
+        after = before.provider.name
+        logger.warning(
+            "%s: fallback %s answered after %s failed with %s",
+            self.agent.name,
+            link.provider.name,
+            after,
+            error,
+        )
+        if self.observer is not None:
+            self.observer.log_event(
+                self.run_id,
+                "model_fallback",
+                f"{link.provider.name} ({link.model}) answered after {after} failed with {error}",
+                metadata={
+                    "provider": link.provider.name,
+                    "model": link.model,
+                    "after": after,
+                    "error_type": error,
+                },
+            )
 
     async def _maybe_summarize(self) -> None:
         """Replace the conversation with a summary once it has grown past the
@@ -890,9 +1022,11 @@ class _Run:
         if self.emit is not None:
             self.emit(ToolStarted(self.turns, copy.deepcopy(call)))  # not the live call
         try:
-            value = await tool.ainvoke(kwargs, self._run_context())
+            value = await self._invoke(call, tool, kwargs)
         except SecurityBlockedError:
             raise
+        except _WrapperFailed as failed:
+            raise failed.error  # noqa: B904 - the wrapper's own error, as it raised it
         except _TIMEOUTS as exc:
             if tool.timeout is None:
                 return self._error(
@@ -921,6 +1055,38 @@ class _Run:
             )
             return ToolResultBlock(call.id, withheld, is_error=True), withheld, call, True
         return ToolResultBlock(call.id, self._capped(text)), value, call, True
+
+    async def _invoke(self, call: ToolUseBlock, tool: Tool, kwargs: dict[str, Any]) -> Any:
+        """Run the tool, inside the ``around_tool`` hooks whose matchers take it.
+
+        Each run a wrapper asks for gets its own copy of the arguments the gate
+        passed. An error the tool raised and a wrapper let through comes out
+        as it is, to be reported as the tool's failure; any other error from
+        a wrapper comes out as :class:`_WrapperFailed`, to end the run. A
+        :class:`SecurityBlockedError` from the tool ends the run even if a
+        wrapper caught it.
+        """
+        wrappers = for_tool(self.hooks["around_tool"], call.name)
+        if not wrappers:
+            return await tool.ainvoke(kwargs, self._run_context())
+        raised: list[Exception] = []
+
+        async def run_tool() -> Any:
+            try:
+                return await tool.ainvoke(copy.deepcopy(kwargs), self._run_context())
+            except Exception as exc:
+                raised.append(exc)
+                raise
+
+        try:
+            value = await run_around_tool(wrappers, self._ctx(), call, run_tool)
+        except Exception as exc:
+            _raise_any_block(raised)
+            if any(exc is error for error in raised):
+                raise
+            raise _WrapperFailed(exc) from exc
+        _raise_any_block(raised)
+        return value
 
     def _record(self, verdict: GateVerdict, place: int | None) -> None:
         """Add ``verdict`` to the run's decisions, with its call's place in a group."""
@@ -1136,6 +1302,13 @@ class _Run:
 
     def _expired(self) -> bool:
         return self.deadline is not None and time.monotonic() >= self.deadline
+
+
+def _raise_any_block(errors: Sequence[Exception]) -> None:
+    """Raise the first :class:`SecurityBlockedError` in ``errors``, if any."""
+    for error in errors:
+        if isinstance(error, SecurityBlockedError):
+            raise error
 
 
 def _name_only(call: ToolUseBlock) -> ToolUseBlock:

@@ -208,10 +208,10 @@ raises, refuses the call. An ask with no approver is refused.
 
 ### Hooks
 
-Hooks put your own code at four points in the loop. Subclass `Hooks` and
+Hooks put your own code at six points in the loop. Subclass `Hooks` and
 override what you need, or pass functions to `Hooks(...)`. Each method may be
-plain or `async`, and returns `None` to leave things as they are, or a
-replacement.
+plain or `async`. The four below return `None` to leave things as they are, or
+a replacement; the two [around-hooks](#around-hooks) wrap a call instead.
 
 | Hook | Runs | A replacement is |
 |---|---|---|
@@ -274,6 +274,73 @@ rather than reaching the model as a tool error. `ctx` carries the agent's
 name, the run id, the turn, a copy of the conversation so far, and the run's
 `deps`, which are passed by reference (see
 [Dependencies and the run context](#dependencies-and-the-run-context)).
+
+#### Around-hooks
+
+`around_model(ctx, request, call_next)` and `around_tool(ctx, call, call_next)`
+wrap a call rather than replace what goes into it or comes out of it.
+`call_next` takes no arguments, so a wrapper can time, retry, cache or cut
+short a call, but cannot change what runs: the request and the tool's
+arguments are settled before the wrapper is called.
+
+| Hook | Wraps | Returns |
+|---|---|---|
+| `around_model` | the call to the model, after `before_model` and before `after_model`, with its [retries and fallbacks](#retries-and-fallbacks) inside | a `ModelResponse` |
+| `around_tool` | the tool itself, after the gate has checked the call (and any approval) and before `after_tool` | the value |
+
+```python
+import time
+
+from adapt_agent.harness import Hooks
+
+
+class Timing(Hooks):
+    def around_tool(self, ctx, call, call_next):
+        started = time.perf_counter()
+        try:
+            return call_next()
+        finally:
+            print(f"{call.name} took {time.perf_counter() - started:.3f}s")
+```
+
+In a plain function `call_next()` returns the answer; in an `async` one, await
+it. A plain-function wrapper runs on a thread of its own while it waits, so it
+never blocks the event loop. With several `Hooks`, the first given is the
+outermost.
+
+What a wrapper returns carries on as if the call had returned it: a response
+goes through the `after_model` hooks, then the gate checks its tool calls and
+screens its final text; a value goes through the `after_tool` hooks and the
+gate's result check. So the gate still checks a call before it runs and
+screens the result after, whatever the wrapper does. A response a wrapper made
+up, or kept from an earlier call, is sent back to the provider rebuilt from its
+fields, as a `before_model` answer is, and the usage counted is that of the
+calls `call_next` made: a cached answer costs nothing, and a call made twice is
+counted twice.
+
+Wrappers are given copies, as the other hooks are, and each run of the tool
+that `around_tool` asks for gets its own copy of the arguments the gate passed.
+An exception the tool raised that the wrapper lets through is reported to the
+model as the tool's failure, as without a wrapper; any other exception from a
+wrapper ends the run. A `SecurityBlockedError` from the tool ends the run even
+if the wrapper catches it.
+
+#### Matchers
+
+`Hooks(tools="mcp__github__*", ...)`, or a list of such globs, runs that
+object's `before_tool`, `around_tool` and `after_tool` only for the tools whose
+names match. Matching is case-sensitive, with the glob rules of `fnmatch`, as in
+`ToolPolicy`. A subclass can set `tools` as a class attribute instead. The
+model hooks run for every model call either way.
+
+```python
+class GitHubAudit(Hooks):
+    tools = ["mcp__github__*"]
+
+    def after_tool(self, ctx, call, value):
+        print("github", call.name)
+        return None
+```
 
 ### Running tools concurrently
 
@@ -473,6 +540,51 @@ parameters.
 
 ---
 
+## Retries and fallbacks
+
+By default each model call is made once, and an error from the provider ends
+the run. `retry=` takes the same `RetryPolicy` evaluation uses, and retries the
+errors it calls transient (rate limits, overloaded or unreachable servers),
+with its backoff and any `Retry-After` the server sent. `fallbacks=` lists
+providers to try in order once a call still fails with a transient error after
+its retries; each fallback gets the same retries.
+
+```python
+from adapt_agent.harness import Agent
+from adapt_agent.optimization.retry import RetryPolicy
+
+agent = Agent(
+    model="anthropic:claude-opus-5-5",
+    retry=RetryPolicy(attempts=3),
+    fallbacks=["anthropic:claude-sonnet-5-5"],
+    tools=[lookup_order],
+)
+```
+
+- An error that is not transient (a rejected request, a missing key) is raised
+  at once: sending the same request elsewhere would only hide it.
+- Each model call starts again with the agent's own provider.
+- A fallback must have tool calling; this is checked when the agent is built.
+  It is sent the same conversation, tools, system prompt and settings, less the
+  model id, since it answers with its own model. A server-side context policy
+  applies to a fallback only if its API has one.
+- Waiting to retry counts against `max_seconds`.
+- A retried or fallen-back call is still one turn: the gate checks its answer
+  like any other.
+
+**A fallback from another vendor carries on with less context.** Each provider
+is sent back only its own native blocks, such as thinking blocks, compaction
+blocks and encrypted reasoning. Another vendor gets the conversation rebuilt
+from its text, tool calls and results. Prefer a fallback from the same vendor.
+
+`result.provider` names the provider that answered the last turn, and
+`result.fallback_calls` counts the calls a fallback answered. With an observer,
+each try is its own model-call span (a failed one ends as an error with its
+type), and a fallback that answers adds a `model_fallback` event to the run's
+trace.
+
+---
+
 ## The result
 
 `RunResult` holds:
@@ -486,7 +598,9 @@ parameters.
 | `summaries` | Each summary that replaced the conversation (see [context management](#context-management)). |
 | `data` | The typed answer, for an agent with an `output_type` (see [typed output](#typed-output)); `None` otherwise. |
 | `usage`, `cost_usd` | Tokens summed over the run, and their cost. `cost_usd` is `None` when no price is known for the model, never `0.0`. |
-| `model`, `run_id`, `duration_s`, `agent` | As named. `run_id` is also the trace id. |
+| `model`, `provider` | The model and the provider that answered the last turn (a fallback's, if one did). |
+| `fallback_calls` | Model calls a [fallback](#retries-and-fallbacks) answered; `0` when the agent's own provider answered every one. |
+| `run_id`, `duration_s`, `agent` | As named. `run_id` is also the trace id. |
 
 `result.to_record()` gives the same as JSON-safe data, for logging.
 
@@ -991,7 +1105,10 @@ invoke_agent support
 A model-call span carries the model asked for and the one that answered, the
 tokens used and the stop reason (read them back with
 `observer.get_model_calls()`), never the conversation itself. A call a
-`before_model` hook answered made no call to the provider, so it has no span.
+`before_model` or `around_model` hook answered made no call to the provider, so
+it has no span. A retried call has a span for each try, and a call a
+[fallback](#retries-and-fallbacks) answered has the fallback's model on its
+span and a `model_fallback` event on the trace.
 The [OpenTelemetry bridge](observability.md#opentelemetry-bridge) exports them
 all with the GenAI semantic conventions' attributes (Gemini's calls are
 `generate_content` spans, as the conventions name them).
