@@ -276,8 +276,9 @@ records the arguments that ran. Several hooks run in the order given, each
 seeing the one before's result, and the first `before_model` to return a
 response wins. A hook that raises ends the run, so a bug in one shows up
 rather than reaching the model as a tool error. `ctx` carries the agent's
-name, the run id, the turn, a copy of the conversation so far, and the run's
-`deps`, which are passed by reference (see
+name, the run id, the turn, a copy of the conversation so far, copies of the
+run's `usage` and `cost_usd` so far, and the run's `deps`, which are passed by
+reference (see
 [Dependencies and the run context](#dependencies-and-the-run-context)).
 
 #### Around-hooks
@@ -424,7 +425,7 @@ print(model.requests[0].system)  # ends "The signed-in user is u1."
 | `run_id` | The run's id, as in `RunResult.run_id` and the trace. |
 | `agent` | The agent's name. |
 | `turn` | Model calls made so far: `0` for the instructions; for a tool, the call that asked for it. |
-| `usage` | The tokens used so far, as the [budget](#budgets) counts them: a copy, so changing it changes nothing. |
+| `usage` | The tokens used so far, as the [budget](#budgets) counts them, [sub-agents'](#sub-agents) included: a copy, so changing it changes nothing. |
 | `cost_usd` | What they cost so far, each call priced for the model that answered it, or `None` when a price is not known. |
 
 - **The model never sees or sets the context.** The parameter is left out of
@@ -542,7 +543,8 @@ print(result.trajectory.tool_calls[-1].result)  # Tool call 'search' was not run
   [`around_model` hook](#around-hooks) makes with `call_next`, and calls made
   before a run ended with an error or a timeout. A try that failed sent no
   usage back, so a retried call counts once. Once the spend reaches the
-  budget, `call_next` raises rather than call the model again.
+  budget, `call_next` raises rather than call the model again. A
+  [sub-agent's](#sub-agents) calls count as they are made, however it ends.
   `RunContext.usage` and `RunContext.cost_usd` are the same spend.
 - **How cost is priced.** With `adapt_agent.optimization.pricing` (see
   [latency, tokens and cost](evals.md#latency-tokens-and-cost)), for the model
@@ -551,7 +553,8 @@ print(result.trajectory.tool_calls[-1].result)  # Tool call 'search' was not run
   prices, so a cost budget needs one registered for each model, or a `"*"`
   default.
 - **It fails closed.** An agent with a cost budget and no known price for its
-  model, or for any of its fallbacks' models, raises `ValueError` when it is
+  model, for any of its fallbacks' models, or for any model a sub-agent below
+  it can answer with, raises `ValueError` when it is
   built, and so does a run that starts without one: a tuned config can change
   `<name>.model` after the agent was built. If a call's cost is unknown all
   the same (its price was removed part-way through a run), the run stops as if
@@ -1149,6 +1152,102 @@ own tools.
 
 ---
 
+## Sub-agents
+
+`agent.as_tool()` turns a harness agent into a tool another agent can use. The
+model calls it with one argument, `input`: the task, as text. The sub-agent
+starts a fresh conversation from it, so the task must carry everything it
+needs. The tool result is the sub-agent's final output: the text of its
+answer, or for an agent with an `output_type`, the JSON text of its typed
+answer.
+
+```python
+from adapt_agent.harness import Agent, ScriptedProvider, tool
+from adapt_agent.harness.testing import call_tool, reply, tool_calls
+
+
+@tool
+def search(query: str) -> str:
+    """Search the knowledge base."""
+    return "Refunds take five working days."
+
+
+researcher = Agent(
+    name="researcher",
+    model=ScriptedProvider(
+        [tool_calls(("search", {"query": "refund time"})), reply("Five working days.")]
+    ),
+    system_prompt="Find the facts and report them briefly.",
+    tools=[search],
+)
+writer_model = ScriptedProvider(
+    [
+        tool_calls(call_tool("researcher", {"input": "How long do refunds take?"})),
+        reply("Your refund will arrive within five working days."),
+    ]
+)
+writer = Agent(
+    name="writer",
+    model=writer_model,
+    tools=[researcher.as_tool(description="Finds facts in the knowledge base.")],
+)
+result = writer.run("When will I get my money back?")
+
+print(result.output)  # Your refund will arrive within five working days.
+print(writer_model.requests[1].messages[-1].tool_results[0].content)  # Five working days.
+print(result.usage.calls)  # 4: the writer's two model calls and the researcher's two
+```
+
+`as_tool(name=..., description=...)` names the tool (by default the agent's
+name, which must then be a valid tool name) and says what it is for; the
+default description only names the agent. Pass the tool, not the agent:
+`tools=[researcher]` is refused.
+
+The two runs are governed and measured as one:
+
+- **The gate.** The sub-agent's answer is the parent's tool result, so the
+  parent's gate checks it like any other before the parent's model sees it.
+  Inside, the sub-agent's run passes its own gate at every checkpoint, under
+  its own name, so a verdict (and its reason, as the models see it) says
+  which agent decided. A sub-agent built without a gate runs under its
+  parent's, so it cannot get round its parent's policy by having none.
+- **Approvals.** A gate `ask` inside the sub-agent goes to its own approver,
+  or to its parent's when it was given none. `approve=False` keeps it
+  refusing.
+- **Spend.** The sub-agent's tokens and cost are added to the parent's as they
+  are spent, so they count against the parent's [budget](#budgets) and show
+  in the parent's `RunResult` and `RunContext`, whether the sub-agent
+  finishes, stops early or fails. The parent's remaining budget, and the
+  budgets above it, bound the sub-agent, and so does the parent's
+  `max_seconds`. A cost budget needs a price for every model a sub-agent can
+  answer with.
+- **Endings.** A sub-agent that does not finish normally (a limit, a refusal,
+  no typed answer its validators accept) comes back as an error result that
+  says how it ended, with none of its text. One that raises comes back as a
+  tool error, as any tool's failure does. One whose own gate blocked its input
+  or its answer comes back as an error naming the threats, or, when the
+  parent runs with `on_block="raise"`, ends the parent's run.
+- **Deps** are passed down unchanged. An observer is too, when the sub-agent
+  has none of its own: the sub-agent's run gets its own trace, under the
+  parent's `execute_tool` span for the call. Hooks and run logs are not
+  passed down.
+- **Records.** The parent's `RunResult` records the call and its result like
+  any other tool's; the sub-agent's own trajectory and verdicts are in its
+  trace, not in the parent's result.
+
+A sub-agent's parameters appear among its parent's as
+`<name>.agent.<child>.*` (for example `writer.agent.researcher.system_prompt`),
+bound to the sub-agent's own fields, so one search tunes both. The tool's
+description is the parent's `<name>.tool.<tool>.description`, like any tool's.
+An agent that would be its own sub-agent, directly or through others, is
+refused when the agent or the tool is built, and so are two different
+sub-agents of one agent with the same name. A cycle made later, by changing an
+agent's tools after it was built, is stopped at run time: sub-agents nest at
+most five deep (`adapt_agent.harness.subagents.MAX_DEPTH`), and a call past
+that is answered as not run.
+
+---
+
 ## Run logs
 
 A run log keeps a record of every run, to measure the agent in use and to
@@ -1294,6 +1393,7 @@ The agent declares its own tunable parameters, bound to its own fields, so
 | `<name>.skill.<skill>.description` | prompt | Proposed by the optimiser. |
 | `<name>.few_shot` | few-shot | Example turns, or a block of text appended to the system prompt. |
 | `<name>.output_retries` | hyperparameter | 0 to 3, for an agent with an `output_type`. |
+| `<name>.agent.<child>.*` | (the child's) | Each [sub-agent's](#sub-agents) own parameters, bound to the child's fields. |
 
 Any optimiser works on it. Example 20 tunes the system prompt with
 `GridSearchOptimizer`.
@@ -1322,6 +1422,8 @@ tokens used and the stop reason (read them back with
 it has no span. A retried call has a span for each try, and a call a
 [fallback](#retries-and-fallbacks) answered has the fallback's model on its
 span and a `model_fallback` event on the trace.
+A [sub-agent's](#sub-agents) run has its own `invoke_agent` trace, under the
+`execute_tool` span of the call that ran it.
 The [OpenTelemetry bridge](observability.md#opentelemetry-bridge) exports them
 all with the GenAI semantic conventions' attributes (Gemini's calls are
 `generate_content` spans, as the conventions name them).

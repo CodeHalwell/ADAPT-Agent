@@ -49,6 +49,10 @@ and for each tool call, inside an ``execute_tool`` span::
     around_tool hooks, wrapping:                    may time, retry, cache or cut it short
         run the tool with its timeout               (a RunContext parameter gets the run's
                                                     context); exception -> error result
+                                                    (an agent tool: a nested run of its agent,
+                                                    spending against this run's budget; its
+                                                    output is the value; not finished ->
+                                                    error result)
     after_tool hooks                                may replace the value
     gate.check_tool_result                          blocked -> "[withheld by ADAPT-Agent: ...]"
 
@@ -89,7 +93,7 @@ from adapt_agent.core.messages import (
 )
 from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.harness._redaction import hide_call, hide_text, public_messages
-from adapt_agent.harness.budget import Spend, require_price
+from adapt_agent.harness.budget import Budget, Spend, require_price
 from adapt_agent.harness.context import (
     CONTINUE,
     SUMMARY_FRAME,
@@ -135,6 +139,14 @@ from adapt_agent.harness.output import (
 from adapt_agent.harness.result import GateVerdict, RunResult, Summary
 from adapt_agent.harness.run_context import RunContext
 from adapt_agent.harness.runlog import error_record
+from adapt_agent.harness.subagents import (
+    MAX_DEPTH,
+    AgentTool,
+    ParentRun,
+    SubAgentStopped,
+    models_below,
+)
+from adapt_agent.harness.subagents import answer as sub_answer
 from adapt_agent.harness.tools import Tool, render_result
 from adapt_agent.integrations._common import _end_trace_error, error_summary, gate_view
 from adapt_agent.optimization.extractors import ToolCall, Trajectory
@@ -293,6 +305,7 @@ class _Run:
         sync_model: bool,
         emit: Callable[[Event], None] | None = None,
         deps: Any = None,
+        parent: ParentRun | None = None,
     ):
         self.agent = agent
         #: The caller's dependencies: held by reference, given to tools, hooks
@@ -302,6 +315,11 @@ class _Run:
         self.sync_model = sync_model
         #: Where events go when the run is streamed; ``None`` otherwise.
         self.emit = emit
+        #: For a sub-agent's run, what it takes from the run whose tool it is
+        #: (see :mod:`adapt_agent.harness.subagents`); ``None`` at the top.
+        self.parent = parent
+        #: How deep the run is: 0 at the top, 1 for a sub-agent's run, and so on.
+        self.depth = 0 if parent is None else parent.depth + 1
         #: The run log this run writes to, fixed when it starts.
         self.log = agent.run_log
         #: Whether the run's text is shown as it goes: to a stream's consumer,
@@ -309,17 +327,30 @@ class _Run:
         #: passes it first (see _show and _maybe_summarize).
         self.shown = emit is not None or self.log is not None
         self.observer = agent.observer
+        if self.observer is None and parent is not None:
+            self.observer = parent.observer  # one trace for the whole run
         # The hooks at each point: a point with none skips building what a
         # hook would be given.
         self.hooks = {point: hooks_at(agent.hooks, point) for point in POINTS}
+        gate = agent.gate
+        if parent is not None and gate is agent._default_gate:
+            # A sub-agent given no gate runs under its parent's, never under none.
+            gate = parent.gate
+        #: The gate as given, before it is relabelled: a sub-agent of this run
+        #: given no gate of its own uses it.
+        self.base_gate = gate
         # A view relabels the verdicts with this agent's name. It is built as a
         # plain GovernanceGate, so a subclass (with its own checks) is used as is.
-        gate = agent.gate
         self.gate = (
-            gate_view(gate, agent_id=agent.name, observer=agent.observer)
+            gate_view(gate, agent_id=agent.name, observer=self.observer)
             if type(gate) is GovernanceGate
             else gate
         )
+        #: The approver in force: the agent's own, or for a sub-agent left at
+        #: ``approve=None``, its parent's (``approve=False`` keeps refusing).
+        self.approver = agent.approver
+        if self.approver is None and parent is not None and agent.approve is None:
+            self.approver = parent.approver
         self.run_id = uuid.uuid4().hex
         offered = agent.run_tools()
         self.tools: dict[str, Tool] = {t.name: t for t in offered}
@@ -346,9 +377,22 @@ class _Run:
             require_price(self.budget, fallback.model, agent=agent.name)
         # The run's spend, kept in this one place. Every model call is added
         # (see _count) and the budget is checked against it before each model
-        # call and before a reply's tools run. A sub-agent's run is to add its
-        # own spend here too (Spend.add), so this run's budget counts it.
-        self.spend = Spend()
+        # call and before a reply's tools run. A sub-agent's run adds to its
+        # parent's spend as it goes (its Spend's parent), so the budgets above
+        # it count its calls too, however it ends.
+        self.spend = Spend(parent=None if parent is None else parent.spend)
+        #: The budgets of the runs above a sub-agent's run, each with the spend
+        #: it is checked against: they bound this run as its own budget does.
+        self.above: tuple[tuple[Spend, Budget], ...] = () if parent is None else parent.limits
+        for _, limit in self.above:
+            require_price(limit, self.requested_model, agent=agent.name)
+            for fallback in agent.fallbacks:
+                require_price(limit, fallback.model, agent=agent.name)
+        # A sub-agent's calls are priced for this run's budget and those above
+        # it, so a cost budget fails closed on a sub-agent's model as well.
+        for each in (self.budget, *(above for _, above in self.above)):
+            for model in models_below(offered):
+                require_price(each, model, agent=agent.name)
         #: The providers a model call tries, in order.
         self.chain = (
             _Link(self.provider, self.settings, self.requested_model),
@@ -399,13 +443,24 @@ class _Run:
         started = time.monotonic()
         if self.agent.max_seconds is not None:
             self.deadline = started + self.agent.max_seconds
+        parent = self.parent
+        if parent is not None and parent.deadline is not None:
+            # A sub-agent's run ends when its parent's time is up, if not before.
+            self.deadline = (
+                parent.deadline if self.deadline is None else min(self.deadline, parent.deadline)
+            )
         observer = self.observer
         if observer is not None:
+            # A sub-agent's trace sits under its parent's execute_tool span.
+            nested = (
+                {} if parent is None or parent.span_id is None else {"parent_id": parent.span_id}
+            )
             observer.start_trace(
                 self.run_id,
                 self.agent.name,
                 OPERATION,
                 {"model": self.model, "tools": list(self.tools)},
+                **nested,
             )
         try:
             async with mcp_connections(self.agent.name) as connections:
@@ -630,8 +685,11 @@ class _Run:
         self.spend.add(response.usage, cost)
 
     def _budget_reached(self) -> bool:
-        """Whether the run's spend has reached its budget."""
+        """Whether the run's spend has reached its budget, or (for a
+        sub-agent's run) the spend of a run above it has reached that run's."""
         reached = self.spend.reached(self.budget)
+        for spend, budget in self.above:
+            reached = reached or spend.reached(budget)
         if reached is not None:
             logger.info("%s: the run's budget is spent (%s)", self.agent.name, reached)
         return reached is not None
@@ -691,14 +749,21 @@ class _Run:
         the hook instead).
         """
         if self._made:
-            spent = Spend()
-            spent.add(self.spend.usage, self.spend.cost)
-            spent.unpriced = self.spend.unpriced
-            for model, usage in self._made:
-                spent.add(usage, usage_cost(model, usage))
+            spent = self._with_made(self.spend)
             if spent.reached(self.budget) is not None:
                 raise _BudgetReached
+            for above, budget in self.above:  # and no run above it may go past its own
+                if self._with_made(above).reached(budget) is not None:
+                    raise _BudgetReached
         return await self._model_call(snapshot, purpose)
+
+    def _with_made(self, spend: Spend) -> Spend:
+        """A copy of ``spend`` with the calls made so far for the model call in
+        progress added, each priced for the model that answered it."""
+        spent = spend.copy()
+        for model, usage in self._made:
+            spent.add(usage, usage_cost(model, usage))
+        return spent
 
     async def _model_call(self, snapshot: tuple[Message, ...], purpose: str) -> ModelResponse:
         """The call to the model: the agent's provider, retried while the
@@ -1124,11 +1189,13 @@ class _Run:
         if self.emit is not None:
             self.emit(ToolStarted(self.turns, copy.deepcopy(call)))  # not the live call
         try:
-            value = await self._invoke(call, tool, kwargs)
+            value = await self._invoke(call, tool, kwargs, span)
         except SecurityBlockedError:
             raise
         except _WrapperFailed as failed:
             raise failed.error  # noqa: B904 - the wrapper's own error, as it raised it
+        except SubAgentStopped as stopped:  # the harness's own words, none of the child's
+            return self._error(call, str(stopped), ran=True)
         except _TIMEOUTS as exc:
             if tool.timeout is None:
                 return self._error(
@@ -1158,7 +1225,9 @@ class _Run:
             return ToolResultBlock(call.id, withheld, is_error=True), withheld, call, True
         return ToolResultBlock(call.id, self._capped(text)), value, call, True
 
-    async def _invoke(self, call: ToolUseBlock, tool: Tool, kwargs: dict[str, Any]) -> Any:
+    async def _invoke(
+        self, call: ToolUseBlock, tool: Tool, kwargs: dict[str, Any], span: Any
+    ) -> Any:
         """Run the tool, inside the ``around_tool`` hooks whose matchers take it.
 
         Each run a wrapper asks for gets its own copy of the arguments the gate
@@ -1170,12 +1239,12 @@ class _Run:
         """
         wrappers = for_tool(self.hooks["around_tool"], call.name)
         if not wrappers:
-            return await tool.ainvoke(kwargs, self._run_context())
+            return await self._start(call, tool, kwargs, span)
         raised: list[Exception] = []
 
         async def run_tool() -> Any:
             try:
-                return await tool.ainvoke(copy.deepcopy(kwargs), self._run_context())
+                return await self._start(call, tool, copy.deepcopy(kwargs), span)
             except Exception as exc:
                 raised.append(exc)
                 raise
@@ -1189,6 +1258,76 @@ class _Run:
             raise _WrapperFailed(exc) from exc
         _raise_any_block(raised)
         return value
+
+    def _start(
+        self, call: ToolUseBlock, tool: Tool, kwargs: dict[str, Any], span: Any
+    ) -> Coroutine[Any, Any, Any]:
+        """The tool's run: an agent tool's agent runs as a sub-agent of this
+        run (see :meth:`_sub_run`); any other tool is called with the run's
+        context."""
+        if isinstance(tool, AgentTool):
+            return self._sub_run(call, tool, kwargs, span)
+        return tool.ainvoke(kwargs, self._run_context())
+
+    async def _sub_run(
+        self, call: ToolUseBlock, tool: AgentTool, kwargs: dict[str, Any], span: Any
+    ) -> str:
+        """Run an agent tool's agent as a sub-agent of this run, on the
+        ``input`` the gate passed, and return its final output: the tool's
+        value, which goes through the ``after_tool`` hooks and the result check
+        like any other.
+
+        The child's run is given this run's deps, its remaining budget and
+        time, its observer and approver when the child has none of its own,
+        and its gate when the child was given none (see
+        :class:`~adapt_agent.harness.subagents.ParentRun`). Its spend is added
+        to this run's as it goes. A child that did not finish raises
+        :class:`~adapt_agent.harness.subagents.SubAgentStopped`, answered as an
+        error result, and so does one whose gate blocked it, unless this run
+        raises on a block; any other error is the tool's failure.
+        """
+        if self.depth >= MAX_DEPTH:
+            raise SubAgentStopped(
+                f"Tool call {call.name!r} was not run: sub-agents nest at most {MAX_DEPTH} deep."
+            )
+        child = _Run(tool.agent, self.sync_model, deps=self.deps, parent=self._as_parent(span))
+        try:
+            result = await child.execute(kwargs["input"], ())
+        except SecurityBlockedError as exc:
+            if self.agent.on_block == "raise":
+                raise
+            found = ", ".join(exc.threats) or "blocked"
+            raise SubAgentStopped(
+                f"Tool {call.name!r} (a sub-agent) was stopped by its gate: {found}."
+            ) from None
+        finally:
+            self._absorb(child)
+        return sub_answer(call.name, result)
+
+    def _as_parent(self, span: Any) -> ParentRun:
+        """This run as a sub-agent's run sees it, for the call ``span`` times."""
+        own = ((self.spend, self.budget),) if self.budget is not None else ()
+        return ParentRun(
+            agent=self.agent.name,
+            run_id=self.run_id,
+            depth=self.depth,
+            spend=self.spend,
+            limits=(*own, *self.above),
+            deadline=self.deadline,
+            approver=self.approver,
+            gate=self.base_gate,
+            observer=self.observer,
+            span_id=getattr(span, "span_id", None),
+        )
+
+    def _absorb(self, child: _Run) -> None:
+        """Take in what a sub-agent's run leaves behind, however it ended.
+
+        Its spend needs nothing here: the child's :class:`Spend` has added to
+        this run's as it went. This is the seam for taint tracking: once runs
+        track taint, the child's level is to raise this run's here, since the
+        child's answer (this run's tool result) may carry what it read.
+        """
 
     def _record(self, verdict: GateVerdict, place: int | None) -> None:
         """Add ``verdict`` to the run's decisions, with its call's place in a group."""
@@ -1227,7 +1366,7 @@ class _Run:
             state=self._state(self.turns, self.messages),
         )
         span.record(decision, "call")
-        action = decision.resolve(approvals_supported=self.agent.approver is not None)
+        action = decision.resolve(approvals_supported=self.approver is not None)
         refusal = decision.reason
         approved: bool | None = None
         if decision.needs_approval:
@@ -1249,7 +1388,7 @@ class _Run:
         It is given a copy of the call: the gate has checked the arguments, so
         changing them in place must not change what runs or what is recorded.
         """
-        approver = self.agent.approver
+        approver = self.approver
         if approver is None:
             return False
         call = copy.deepcopy(call)
@@ -1399,6 +1538,10 @@ class _Run:
         # A copy: a hook that changes it in place must change nothing in the run.
         context = HookContext(
             self.agent.name, self.run_id, self.turns, copy.deepcopy(tuple(self.messages))
+        )
+        # The spend so far, sub-agents' included: a copy, as the rest is.
+        context = dataclasses.replace(
+            context, usage=copy.copy(self.usage), cost_usd=self.spend.cost
         )
         # The deps are the exception: the caller's own objects, by reference.
         return dataclasses.replace(context, deps=self.deps)

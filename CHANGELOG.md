@@ -128,6 +128,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     candidates: the input, `expected_tools` from the calls the gate let
     through, `forbidden_tools` from those it refused, and `expected` left for
     a person to fill in.
+  - **Sub-agents** (`agent.as_tool()`): one harness agent as a tool of
+    another, called with a single `input` string. The sub-agent's answer is
+    the tool result, so the parent's gate checks it like any other; inside,
+    the sub-agent passes its own gate under its own name, or its parent's
+    when it has none, and a gate `ask` goes to the parent's approver when it
+    has no approver of its own. Its tokens and cost count against the
+    parent's budget as they are spent, however it ends, and show in the
+    parent's `RunResult`, `RunContext` and `HookContext` (which now carries
+    `usage` and `cost_usd`); the parent's remaining budget and time bound it.
+    A sub-agent that does not finish comes back as an error result saying
+    how it ended. Its parameters appear among the parent's as
+    `<name>.agent.<child>.*`. A cycle is refused when the agents are built,
+    and sub-agents nest at most five deep at run time.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,

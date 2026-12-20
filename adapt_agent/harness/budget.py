@@ -21,6 +21,10 @@ to be built, and refuses to start a run if its model has changed since (a
 tuned config can change ``<name>.model``). If a call's cost is unknown all the
 same (its price was removed part-way through a run), the run stops as if the
 budget were spent: an unknown cost is never taken for a cost of zero.
+
+A sub-agent's calls (see :mod:`adapt_agent.harness.subagents`) count against
+the budget of every run above it, as they are made, and a cost budget needs a
+price for every model that can answer below it too.
 """
 
 from __future__ import annotations
@@ -91,15 +95,24 @@ class Spend:
 
     Internal. This is the one place a run keeps its spend: the loop adds every
     model call to it, and checks the budget against it before each model call
-    and before running the tools a reply asked for. A sub-agent's run (a later
-    milestone) is to add its own spend to its parent's with :meth:`add`, so the
-    parent's budget and its :class:`~adapt_agent.harness.result.RunResult` count
-    it too; the parent's next model call is then checked against the total.
-    Adding is thread-safe, as tools that run concurrently may add at once.
+    and before running the tools a reply asked for. A sub-agent's run (see
+    :mod:`adapt_agent.harness.subagents`) keeps a spend whose ``parent`` is the
+    spend of the run that called it: whatever is added to the child's is added
+    to the parent's as it happens, so the parent's budget, its
+    :class:`~adapt_agent.harness.result.RunResult` and the budgets of the runs
+    above it count the child's calls too, whether the child finishes, stops
+    early or fails. Adding is thread-safe, as tools that run concurrently may
+    add at once.
+
+    Args:
+        parent: The spend of the run that called this one as a sub-agent, or
+            ``None`` for a top-level run.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, parent: Spend | None = None) -> None:
         self._lock = threading.Lock()
+        #: Where everything added here is added too (see the class docstring).
+        self.parent = parent
         #: Tokens and calls summed over everything added; ``cost_usd`` is the
         #: cost, ``None`` while nothing added had a known price.
         self.usage = TokenUsage()
@@ -108,11 +121,20 @@ class Spend:
 
     def add(self, usage: TokenUsage, cost: float | None) -> None:
         """Add ``usage`` (one call's, or a child run's total) and what it cost,
-        ``None`` when that is unknown."""
+        ``None`` when that is unknown, here and to the :attr:`parent` spend."""
         with self._lock:
             self.usage = self.usage.plus(dataclasses.replace(usage, cost_usd=cost))
             if cost is None:
                 self.unpriced = True
+        if self.parent is not None:  # outside the lock: each spend takes only its own
+            self.parent.add(usage, cost)
+
+    def copy(self) -> Spend:
+        """A detached copy (no parent), to work out what a call would bring it to."""
+        out = Spend()
+        with self._lock:
+            out.usage, out.unpriced = self.usage, self.unpriced
+        return out
 
     @property
     def tokens(self) -> int:
