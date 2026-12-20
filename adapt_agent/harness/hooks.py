@@ -34,8 +34,8 @@ the arguments ``before_tool`` returned, because those are what will run, and
 screens the value ``after_tool`` returned, because that is what the model will
 see. A replacement response from ``after_model`` is what gets appended, and its
 tool calls and final text go through the gate like any other. A block it
-changed, by replacing it or editing it in place, goes back to the provider
-rebuilt from what the hook left, never as the provider's own copy. So a hook can change what happens,
+changed, however it changed it, goes back to the provider rebuilt from what
+the hook left, never as the provider's own copy. So a hook can change what happens,
 but it cannot route anything around the gate.
 
 The history stays append-only: hooks see the conversation as a read-only
@@ -57,7 +57,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import inspect
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
 from adapt_agent.core.messages import (
@@ -216,9 +216,9 @@ async def run_after_model(
 ) -> ModelResponse:
     """``response`` after every ``after_model`` hook has had its say."""
     original = response
-    # What each native block said before the hooks ran, to catch one edited
-    # in place: the payload is a mutable dict the provider is sent verbatim.
-    before = {id(block): copy.deepcopy(block) for block in _native(original.content)}
+    # The provider's own blocks as they came, copied: a hook may edit a
+    # payload (a mutable dict the provider is sent verbatim) in place.
+    returned = [copy.deepcopy(block) for block in _native(original.content)]
     for hook in hooks:
         answer = await _result(hook.after_model(ctx, response))
         if answer is None:
@@ -229,7 +229,7 @@ async def run_after_model(
                 f"not {type(answer).__name__}"
             )
         response = answer
-    return _settled(original, response, before)
+    return _settled(original, response, returned)
 
 
 def _native(content: Iterable[Block]) -> Iterator[TextBlock | ToolUseBlock]:
@@ -246,30 +246,24 @@ def _differs(was: Block, block: Block) -> bool:
 
 
 def _settled(
-    original: ModelResponse, response: ModelResponse, before: Mapping[int, Block]
+    original: ModelResponse, response: ModelResponse, returned: Sequence[Block]
 ) -> ModelResponse:
     """A hook's replacement for ``original``, made safe to append.
 
-    A provider is sent a block's ``raw`` back verbatim, so a block whose
-    payload came from ``original`` but no longer matches what that block said
-    before the hooks ran (``before``) drops it: a hook changed the block, with
-    :func:`dataclasses.replace` or in place, and otherwise the gate would
-    screen one thing while the model read another. It is rebuilt from what the
-    hook left. A block that still says what its payload says keeps it,
-    signatures and all. The call was made and billed whatever a hook returns,
-    so a replacement that reports no usage keeps the provider's.
+    A provider is sent a block's ``raw`` back verbatim, so a text or tool-call
+    block keeps its payload only while it is exactly one the provider returned
+    (``returned``, as it was before the hooks ran), payload and all. Any other
+    -- changed with :func:`dataclasses.replace`, copied and then changed,
+    edited in place, or given a payload by a hook -- is rebuilt from its
+    fields, which are what the gate checks: otherwise the gate would screen one
+    thing while the model read another. The call was made and billed whatever
+    a hook returns, so a replacement that reports no usage keeps the provider's.
     """
-    sources = {id(block.raw): block for block in _native(original.content)}
     content: list[Block] = []
     changed = response is not original
     for block in response.content:
         if isinstance(block, (TextBlock, ToolUseBlock)) and block.raw is not None:
-            source = sources.get(id(block.raw))
-            if (
-                source is not None
-                and source.raw is block.raw
-                and _differs(before[id(source)], block)
-            ):
+            if all(_differs(was, block) for was in returned):
                 block = dataclasses.replace(block, raw=None)
                 changed = True
         content.append(block)

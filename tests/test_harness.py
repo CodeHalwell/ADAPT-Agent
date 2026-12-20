@@ -9,6 +9,7 @@ in ``test_harness_properties.py``.
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import enum
 import json
@@ -1109,9 +1110,11 @@ class _Native(ScriptedProvider):
         return dataclasses.replace(super().respond(messages, **kw), provider="anthropic")
 
 
-def test_a_block_a_hook_changed_drops_the_native_payload_it_came_from() -> None:
+@pytest.mark.parametrize("copied", [False, True], ids=["replaced", "copied, then replaced"])
+def test_a_block_a_hook_changed_drops_the_native_payload_it_came_from(copied: bool) -> None:
     """The provider is sent ``raw`` verbatim, so a changed block must not keep
-    the old one: the gate would screen the new text while the model read the old."""
+    the old one, even a copy of it: the gate would screen the new text while
+    the model read the old."""
     from adapt_agent.optimization.providers import _anthropic_messages
 
     thinking = RawBlock("anthropic", {"type": "thinking", "thinking": "", "signature": "sig"})
@@ -1120,10 +1123,18 @@ def test_a_block_a_hook_changed_drops_the_native_payload_it_came_from() -> None:
         "t1",
         "lookup_order",
         {"order_id": "1"},
-        raw={"type": "tool_use", "id": "t1", "name": "lookup_order", "input": {"order_id": "1"}},
+        raw={
+            "type": "tool_use",
+            "id": "t1",
+            "name": "lookup_order",
+            "input": {"order_id": "1"},
+            "caller": {"type": "direct"},  # only the provider's own copy has this
+        },
     )
 
     def redact(ctx: Any, response: ModelResponse) -> ModelResponse:
+        if copied:
+            response = copy.deepcopy(response)
         return dataclasses.replace(
             response,
             content=tuple(

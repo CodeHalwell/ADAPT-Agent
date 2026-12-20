@@ -246,9 +246,10 @@ the arguments `before_tool` returned, because those are what will run (and an
 approver is asked about them), and it screens the value `after_tool` returned,
 because that is what the model will see. A response from `after_model` is what
 gets appended, and its tool calls and final text go through the gate like any
-other. A block it changed, with `dataclasses.replace` or by editing its `raw`
-or `arguments` in place, is sent back to the provider rebuilt from what the
-hook left, not as the provider's own copy of the old block, and a replacement that reports no usage keeps the provider's,
+other. A text or tool-call block keeps the provider's own payload only while
+it is exactly as the provider returned it; one a hook changed in any way
+(with `dataclasses.replace`, on a copy, or by editing `raw` or `arguments` in
+place) is sent back rebuilt from what the hook left, and a replacement that reports no usage keeps the provider's,
 since the call was made and billed. So a hook can change what happens, but it
 cannot get anything past the gate.
 
