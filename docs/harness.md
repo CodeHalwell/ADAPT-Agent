@@ -135,7 +135,8 @@ Options:
 checked against the schema, then converted to the annotated types (a dict
 becomes the dataclass, a string the enum member). Invalid arguments never reach
 the gate or the tool: the model gets an error naming each bad field, but never
-its value, and can try again.
+its value, and can try again. A tool is given its own copy of the arguments, so
+editing them leaves the call as the model made it and the gate passed it.
 
 **Results** that are not strings are sent as JSON. An exception from a tool is
 reported to the model as `Tool 'name' failed: ExceptionType`, without its
@@ -438,7 +439,9 @@ blocks becomes `TextWithheld` and the run carries on (with
 Every tool call gets exactly one `ToolFinished`: refused, failed and withheld
 ones included, and calls a limit or a refusal stopped from running. A call
 that did not run is shown by its name and id only, since the gate never passed
-its arguments. Errors are raised from the `async for`, as `arun` raises them.
+its arguments. The call an event carries is a copy, so editing it (to redact a
+log line, say) changes neither what runs nor what is recorded. Errors are
+raised from the `async for`, as `arun` raises them.
 Leaving the loop early cancels the run; use `contextlib.aclosing` (or call
 `aclose()`) so that happens straight away.
 

@@ -43,7 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     Nothing is yielded before the gate has passed it: each turn's text, and
     the final answer, go through the output screen first. The records the
     events carry leave out a withheld turn's text and the arguments of calls
-    the gate never passed; a session keeps the full record.
+    the gate never passed; a session keeps the full record. The calls events
+    carry are copies, and so are the arguments a tool is given, so editing
+    either changes neither what runs nor what is recorded.
   - **Sessions** (`Agent.session()`, `Session`): a conversation carried on
     from run to run, which moves on only when a run succeeds, refuses
     overlapping runs, and saves to and loads from JSON.

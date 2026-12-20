@@ -616,7 +616,8 @@ class _Run:
             return None
         if self.emit is not None:
             block, _, ran, did_run = outcome
-            self.emit(ToolFinished(self.turns, ran if did_run else _name_only(ran), block))
+            shown = copy.deepcopy(ran) if did_run else _name_only(ran)  # not the live call
+            self.emit(ToolFinished(self.turns, shown, block))
         return outcome
 
     async def _handle(
@@ -690,7 +691,7 @@ class _Run:
         if pending is not None and self._batch_failed:
             raise asyncio.CancelledError
         if self.emit is not None:
-            self.emit(ToolStarted(self.turns, call))
+            self.emit(ToolStarted(self.turns, copy.deepcopy(call)))  # not the live call
         try:
             value = await tool.ainvoke(kwargs)
         except SecurityBlockedError:

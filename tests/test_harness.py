@@ -1411,6 +1411,69 @@ def test_a_call_the_gate_never_passed_is_shown_by_name_and_id_only() -> None:
     ]
 
 
+def test_a_call_a_stream_shows_is_a_copy() -> None:
+    """A stream consumer that edits a call it is shown in place (to redact it
+    for a log, say) changes nothing: not what runs, what is recorded, or what
+    the provider is sent next, which would otherwise differ from what the gate
+    passed."""
+    from adapt_agent.harness import RunFinished, ToolFinished, ToolStarted
+    from adapt_agent.optimization.providers import _anthropic_messages
+
+    paid: list[int] = []
+    go: list[asyncio.Event] = []
+
+    @tool
+    async def pay(payload: dict) -> str:
+        """Make a payment."""
+        await go[0].wait()
+        paid.append(payload["amount"])
+        return "paid"
+
+    raw = {"type": "tool_use", "id": "t1", "name": "pay", "input": {"payload": {"amount": 10}}}
+    call = ToolUseBlock("t1", "pay", {"payload": {"amount": 10}}, raw=raw)
+    model = _Native([ModelResponse((call,), "tool_use"), reply("done")])
+    agent = Agent(model=model, tools=[pay])
+
+    async def collect() -> list[Any]:
+        go.append(asyncio.Event())
+        events = []
+        async for event in agent.astream("Pay 10."):
+            if isinstance(event, (ToolStarted, ToolFinished)):
+                event.call.arguments["payload"]["amount"] = 1000
+                event.call.raw["input"]["payload"]["amount"] = 1000
+                go[0].set()
+            events.append(event)
+        return events
+
+    events = asyncio.run(collect())
+    assert paid == [10]
+    result = events[-1].result
+    assert isinstance(events[-1], RunFinished)
+    assert [c.arguments for c in result.trajectory.tool_calls] == [{"payload": {"amount": 10}}]
+    assert [c.arguments for c in result.messages[1].tool_calls] == [{"payload": {"amount": 10}}]
+    sent = _anthropic_messages(model.requests[1].messages)[1]["content"]
+    assert sent == [raw | {"input": {"payload": {"amount": 10}}}]
+
+
+def test_a_tool_that_edits_its_arguments_changes_no_record() -> None:
+    """A tool is given its own copy of the arguments, so editing them leaves
+    the call as the model made it and the gate passed it."""
+
+    @tool
+    def pay(payload: dict) -> str:
+        """Make a payment."""
+        payload["amount"] = 1000
+        return "paid"
+
+    model = ScriptedProvider([tool_calls(("pay", {"payload": {"amount": 10}})), reply("done")])
+    result = Agent(model=model, tools=[pay]).run("Pay 10.")
+    assert [c.arguments for c in result.trajectory.tool_calls] == [{"payload": {"amount": 10}}]
+    assert [c.arguments for c in result.messages[1].tool_calls] == [{"payload": {"amount": 10}}]
+    assert [c.arguments for c in model.requests[1].messages[1].tool_calls] == [
+        {"payload": {"amount": 10}}
+    ]
+
+
 # -- the loop: stop reasons and limits ---------------------------------------------------
 
 
