@@ -646,9 +646,8 @@ def _tool_provider(model: ModelProvider | str, *, label: str = "model") -> Model
     if not provider.supports_tools:
         raise ToolCallingUnsupported(
             f"{type(provider).__name__} has no tool calling (respond), so it cannot "
-            f"{'drive an Agent' if label == 'model' else 'be a fallback'}; use AnthropicProvider, "
-            "OpenAIProvider (or an OpenAI-compatible one), OpenAIResponsesProvider or "
-            "GeminiProvider"
+            f"{'drive an Agent' if label == 'model' else 'be a fallback'}; use a provider "
+            "whose supports_tools is True"
         )
     return provider
 

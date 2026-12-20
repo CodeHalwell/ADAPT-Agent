@@ -111,6 +111,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   raise `ToolCallingUnsupported`. `AnthropicProvider` sends a request with
   `betas` through the SDK's beta Messages API, counts the tokens a server-side
   compaction used, and treats a compaction pause as a paused turn.
+- **Tool calling for `MistralProvider` and `CohereProvider`.** Both implement
+  `respond()` and `arespond()` (with the SDKs' async clients), so either can
+  drive an `Agent` or be one of its model candidates. Each provider's own
+  reasoning, and Cohere's tool plan and citations, go back to it exactly as
+  they arrived; another provider's turns are rebuilt from their text, tool
+  calls and results, and its raw blocks are dropped. Tool-call ids another
+  provider wrote are rewritten in Mistral's own form (nine letters and
+  digits). `ToolCallingUnsupported` from `Agent` no longer lists providers.
 - **`OpenAIResponsesProvider`** (`"openai_responses"`): the OpenAI Responses
   API, for completion, structured output and tool calling. Requests are
   stateless (`store=False`) and ask for encrypted reasoning, so a reasoning
