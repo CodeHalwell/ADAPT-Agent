@@ -15,9 +15,14 @@ One run, in order::
         after_model hooks                        may replace the response
         append the response verbatim
         act on its stop reason
+        (typed output, a final_result call: gate.review_output(its JSON text), and
+         only then is it read into the output type and validated; the turn's other
+         calls are answered without running; rejected -> an error result answering
+         the call, and the model tries again, up to output_retries times)
         (streamed: screen the turn's text with gate.review_output, then emit it)
         run each tool call (below); append one user message holding every result, in order
     gate.review_output(final text)               blocked -> SecurityBlockedError
+                                                 (a typed answer was screened already)
     (streamed: emit the final text only now)
 
 and for each tool call, inside an ``execute_tool`` span::
@@ -94,6 +99,16 @@ from adapt_agent.harness.hooks import (
     run_before_model,
     run_before_tool,
 )
+from adapt_agent.harness.output import (
+    ACCEPTED,
+    FINAL_RESULT,
+    NUDGE,
+    REJECTED,
+    RetryOutput,
+    answer_text,
+    output_schema,
+    run_validators,
+)
 from adapt_agent.harness.result import GateVerdict, RunResult, Summary
 from adapt_agent.harness.tools import Tool, render_result
 from adapt_agent.integrations._common import _end_trace_error, error_summary, gate_view
@@ -141,6 +156,11 @@ _LIMIT_REASONS = {
     "timeout": "the run's time limit was reached",
 }
 
+#: Why a call made beside a typed answer (in the same turn) is not run.
+_BESIDE_THE_ANSWER = f"it was made in the same turn as the answer given through {FINAL_RESULT}"
+#: The answer to a further ``final_result`` call in the same turn as the first.
+_UNUSED_ANSWER = f"Only the first {FINAL_RESULT} call in a turn is read; this one was not."
+
 #: A handled call: the result block, the value for the trajectory, the call as
 #: it ran, and whether it ran (the gate passed its arguments and the tool was
 #: called) or was answered without running.
@@ -157,7 +177,7 @@ class _NoSpan:
 #: Stop reasons whose final turn's text has not been emitted yet when the
 #: turns end: the run ends on that turn. Every other way of ending (a limit, a
 #: pause) returns text an earlier turn already emitted.
-_ENDS_ON_ITS_TEXT = frozenset({"end_turn", "stop_sequence", "refusal"})
+_ENDS_ON_ITS_TEXT = frozenset({"end_turn", "stop_sequence", "refusal", "invalid_output"})
 
 _DONE = object()
 
@@ -259,6 +279,20 @@ class _Run:
         self._kept = 0
         # The last turn's reported size (input plus output tokens).
         self._reported = 0
+        #: How a typed answer is asked for and read, for an agent with an
+        #: output type (see :mod:`adapt_agent.harness.output`); else ``None``.
+        self.typed = output_schema(agent.output_type) if agent.output_type is not None else None
+        if self.typed is not None:
+            self.specs += (self.typed.spec(),)  # offered, but never run as a user tool
+        self.validators = agent.output_validators
+        self.retries = agent.output_retries
+        #: The accepted typed answer.
+        self.data: Any = None
+        self._output_failures = 0
+        self._nudged = False
+        # The run's output went through the output check in the loop: a typed
+        # answer is screened before it is read, so it is not screened twice.
+        self._output_screened = False
 
     # -- the run ------------------------------------------------------------------
 
@@ -276,7 +310,8 @@ class _Run:
             )
         try:
             output, stop = await self._turns(input_data, history)
-            await self.gate.areview_output(output)
+            if not self._output_screened:
+                await self.gate.areview_output(output)
             if self.emit is not None and output and stop in _ENDS_ON_ITS_TEXT:
                 # Only now: the final answer is emitted after the output screen.
                 self.emit(TextEvent(self.turns, output, final=True))
@@ -299,6 +334,7 @@ class _Run:
             duration_s=time.monotonic() - started,
             agent=self.agent.name,
             summaries=list(self.summaries),
+            data=self.data,
         )
 
     async def _turns(self, input_data: Any, history: Sequence[Message]) -> tuple[str, str]:
@@ -358,6 +394,11 @@ class _Run:
                 if calls:
                     self._answer_unrun(message, "the model's turn ended in a refusal")
                 return response.text, "refusal"
+            if self.typed is not None and any(call.name == FINAL_RESULT for call in calls):
+                answered = await self._final_result(message)
+                if answered is not None:
+                    return answered
+                continue  # the answer was rejected; the model tries again
             if not calls:
                 if reason == "pause_turn":
                     await self._show(message)
@@ -365,6 +406,11 @@ class _Run:
                     if pauses > agent.max_pause_turns:
                         return last_text, "pause_turn"
                     continue  # send the history back unchanged; the model resumes
+                if self.typed is not None:
+                    answered = await self._plain_answer(message)
+                    if answered is not None:
+                        return answered
+                    continue  # nudged to answer through the tool
                 return response.text, "stop_sequence" if reason == "stop_sequence" else "end_turn"
             await self._show(message)
             results, limit = await self._run_calls(message)
@@ -495,6 +541,71 @@ class _Run:
         self._reported = 0
         if self.emit is not None:
             self.emit(Summarized(self.turns, _public_summary(summary)))
+
+    # -- typed output ---------------------------------------------------------------
+
+    async def _final_result(self, message: Message) -> tuple[str, str] | None:
+        """A turn that gives a typed answer through ``final_result``.
+
+        The first such call's JSON text goes through the gate's output check
+        before anything reads it, exactly as a plain final answer does; then
+        it is read into the output type and each output validator has its say.
+        Every call in the turn is answered, in one user message and in order:
+        ``final_result`` with whether its answer was accepted, any further
+        ``final_result`` call as unused, and any other call as not run.
+        ``final_result`` is not a tool call: no hook, tool-call check, event or
+        trajectory entry.
+
+        Returns ``(output, stop reason)`` when the run ends, or ``None`` when
+        the answer was rejected and the model may try again.
+        """
+        typed = self.typed
+        assert typed is not None
+        final = next(call for call in message.tool_calls if call.name == FINAL_RESULT)
+        answer = answer_text(final)
+        await self.gate.areview_output(answer)  # before it is read or shown
+        try:
+            data = await run_validators(self.validators, typed.parse(answer))
+        except RetryOutput as exc:
+            why = str(exc) or "a validator asked for another answer"
+            verdict = ToolResultBlock(final.id, REJECTED.format(why=why), is_error=True)
+            accepted = False
+        else:
+            verdict = ToolResultBlock(final.id, ACCEPTED)
+            accepted = True
+        answers: list[ToolResultBlock] = []
+        for call in message.tool_calls:
+            if call is final:
+                answers.append(verdict)
+            elif call.name == FINAL_RESULT:
+                hide_call(message, call)  # never screened
+                answers.append(ToolResultBlock(call.id, _UNUSED_ANSWER, is_error=True))
+            else:
+                answers.append(self._unrun(message, call, _BESIDE_THE_ANSWER))
+        self.messages.append(Message("user", tuple(answers)))
+        if accepted:
+            self.data = data
+        elif self._output_failures < self.retries:
+            self._output_failures += 1
+            return None
+        self._output_screened = True
+        return answer, "end_turn" if accepted else "invalid_output"
+
+    async def _plain_answer(self, message: Message) -> tuple[str, str] | None:
+        """A plain-text answer from an agent with an output type.
+
+        It gets one nudge to answer through ``final_result``, which counts
+        against ``output_retries``; returns ``None`` then. Otherwise the run
+        ends with ``invalid_output`` and this text, which the output check
+        screens like any final text.
+        """
+        if self._nudged or self._output_failures >= self.retries:
+            return message.text, "invalid_output"
+        self._nudged = True
+        self._output_failures += 1
+        await self._show(message)
+        self.messages.append(Message.user(NUDGE))
+        return None
 
     # -- tool calls -----------------------------------------------------------------
 
