@@ -33,8 +33,10 @@ Hook                      Runs                                        A replacem
 the arguments ``before_tool`` returned, because those are what will run, and
 screens the value ``after_tool`` returned, because that is what the model will
 see. A replacement response from ``after_model`` is what gets appended, and its
-tool calls and final text go through the gate like any other. So a hook can
-change what happens, but it cannot route anything around the gate.
+tool calls and final text go through the gate like any other. A block it
+changed goes back to the provider rebuilt from what the hook left, never as
+the provider's own copy of the old block. So a hook can change what happens,
+but it cannot route anything around the gate.
 
 The history stays append-only: hooks see the conversation as a read-only
 tuple, and the assistant message in it keeps the call the model actually made,
@@ -57,7 +59,14 @@ import inspect
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
-from adapt_agent.core.messages import Message, ModelResponse, ToolSpec, ToolUseBlock
+from adapt_agent.core.messages import (
+    Block,
+    Message,
+    ModelResponse,
+    TextBlock,
+    ToolSpec,
+    ToolUseBlock,
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -205,6 +214,7 @@ async def run_after_model(
     hooks: tuple[Hooks, ...], ctx: HookContext, response: ModelResponse
 ) -> ModelResponse:
     """``response`` after every ``after_model`` hook has had its say."""
+    original = response
     for hook in hooks:
         answer = await _result(hook.after_model(ctx, response))
         if answer is None:
@@ -215,7 +225,35 @@ async def run_after_model(
                 f"not {type(answer).__name__}"
             )
         response = answer
-    return response
+    return _settled(original, response)
+
+
+def _settled(original: ModelResponse, response: ModelResponse) -> ModelResponse:
+    """A hook's replacement for ``original``, made safe to append.
+
+    A provider is sent a block's ``raw`` back verbatim, so a block a hook
+    changed (with :func:`dataclasses.replace`, say) drops the payload of the
+    block it came from: otherwise the gate would screen the new text while the
+    model read the old. A block that still says what its payload says keeps it,
+    signatures and all. The call was made and billed whatever a hook returns,
+    so a replacement that reports no usage keeps the provider's.
+    """
+    if response is original:
+        return response
+    sources = {
+        id(block.raw): block
+        for block in original.content
+        if isinstance(block, (TextBlock, ToolUseBlock)) and block.raw is not None
+    }
+    content: list[Block] = []
+    for block in response.content:
+        if isinstance(block, (TextBlock, ToolUseBlock)) and block.raw is not None:
+            source = sources.get(id(block.raw))
+            if source is not None and source.raw is block.raw and source != block:
+                block = dataclasses.replace(block, raw=None)
+        content.append(block)
+    usage = original.usage if response.usage is None else response.usage
+    return dataclasses.replace(response, content=tuple(content), usage=usage)
 
 
 async def run_before_tool(

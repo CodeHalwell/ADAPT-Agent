@@ -1786,6 +1786,14 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_HARNESS,
     ),
     Mutant(
+        "harness-hook-stale-raw",
+        "adapt_agent/harness/hooks.py",
+        "                block = dataclasses.replace(block, raw=None)\n",
+        "                pass\n",
+        "a block a hook changed is not sent back to the provider as it was before",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
         "harness-stream-unscreened",
         _HARNESS_LOOP,
         "        try:\n            await self.gate.areview_output(text)\n",

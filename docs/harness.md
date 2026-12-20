@@ -246,8 +246,11 @@ the arguments `before_tool` returned, because those are what will run (and an
 approver is asked about them), and it screens the value `after_tool` returned,
 because that is what the model will see. A response from `after_model` is what
 gets appended, and its tool calls and final text go through the gate like any
-other. So a hook can change what happens, but it cannot get anything past the
-gate.
+other. A block it changed (with `dataclasses.replace`, say) is sent back to the
+provider rebuilt from what the hook left, not as the provider's own copy of
+the old block, and a replacement that reports no usage keeps the provider's,
+since the call was made and billed. So a hook can change what happens, but it
+cannot get anything past the gate.
 
 The transcript keeps the call the model actually made even when `before_tool`
 changed its arguments, so the history stays append-only; the trajectory

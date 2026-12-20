@@ -29,7 +29,7 @@ from adapt_agent.core.messages import (
     parse_arguments,
 )
 from adapt_agent.exceptions import SecurityBlockedError
-from adapt_agent.harness import WITHHELD, Agent, ScriptedProvider, tool
+from adapt_agent.harness import WITHHELD, Agent, Hooks, ScriptedProvider, tool
 from adapt_agent.harness.testing import ScriptExhausted, call_tool, reply, tool_calls
 from adapt_agent.harness.tools import Tool, ToolDefinitionError, render_result, validate
 from adapt_agent.observability import AgentObserver
@@ -970,6 +970,51 @@ def test_a_streamed_final_answer_is_shown_only_after_the_output_screen() -> None
     with pytest.raises(SecurityBlockedError, match="Output blocked"):
         asyncio.run(_collect(agent, "go", events))
     assert not [e for e in events if isinstance(e, TextEvent)]
+
+
+# -- hooks: the gate sees what the model will see -----------------------------------------
+# The rest of hooks is in test_harness_hooks.py; this is the check the mutation
+# check relies on.
+
+
+def test_a_block_a_hook_changed_drops_the_native_payload_it_came_from() -> None:
+    """The provider is sent ``raw`` verbatim, so a changed block must not keep
+    the old one: the gate would screen the new text while the model read the old."""
+    from adapt_agent.optimization.providers import _anthropic_messages
+
+    thinking = RawBlock("anthropic", {"type": "thinking", "thinking": "", "signature": "sig"})
+    said = TextBlock("Ring 555-0100.", raw={"type": "text", "text": "Ring 555-0100."})
+    call = ToolUseBlock(
+        "t1",
+        "lookup_order",
+        {"order_id": "1"},
+        raw={"type": "tool_use", "id": "t1", "name": "lookup_order", "input": {"order_id": "1"}},
+    )
+
+    def redact(ctx: Any, response: ModelResponse) -> ModelResponse:
+        return dataclasses.replace(
+            response,
+            content=tuple(
+                (
+                    dataclasses.replace(b, text=b.text.replace("555-0100", "[redacted]"))
+                    if isinstance(b, TextBlock)
+                    else b
+                )
+                for b in response.content
+            ),
+        )
+
+    class Native(ScriptedProvider):
+        """Answers as Anthropic does, so its blocks' ``raw`` goes back verbatim."""
+
+        def respond(self, messages: Any, **kw: Any) -> ModelResponse:
+            return dataclasses.replace(super().respond(messages, **kw), provider="anthropic")
+
+    model = Native([ModelResponse((thinking, said, call), "tool_use"), reply("done")])
+    Agent(model=model, tools=[lookup_order], hooks=Hooks(after_model=redact)).run("go")
+    sent = _anthropic_messages(model.requests[1].messages)[1]["content"]
+    # The changed text is rebuilt from what the hook left; the rest goes back as it came.
+    assert sent == [thinking.payload, {"type": "text", "text": "Ring [redacted]."}, call.raw]
 
 
 # -- the loop: stop reasons and limits ---------------------------------------------------

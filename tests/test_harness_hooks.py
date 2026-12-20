@@ -2,11 +2,14 @@
 always checks what they produced.
 
 The order hooks-then-gate is also an invariant in
-``test_harness_properties.py``, which the mutation check relies on.
+``test_harness_properties.py``, which the mutation check relies on, as it does
+on the test in ``test_harness.py`` that a block a hook changed is not replayed
+as it was.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from typing import Any
 
@@ -260,6 +263,25 @@ def test_after_model_replaces_the_response_before_it_is_appended() -> None:
     result = agent.run("go")
     assert result.output == "ALL DONE"
     assert result.messages[-1].text == "ALL DONE"
+
+
+def test_a_replacement_response_keeps_the_usage_the_provider_reported() -> None:
+    """The call was made and billed whatever the hook returns."""
+
+    def tidy(ctx: HookContext, response: ModelResponse) -> ModelResponse:
+        return ModelResponse((TextBlock(response.text.upper()),), response.stop_reason)
+
+    def priced(ctx: HookContext, response: ModelResponse) -> ModelResponse:
+        return dataclasses.replace(response, usage=reply("", usage=(7, 3)).usage)
+
+    agent, _ = _agent([reply("all done", usage=(100, 20))], hooks=Hooks(after_model=tidy))
+    result = agent.run("go")
+    assert result.output == "ALL DONE"
+    assert (result.usage.input_tokens, result.usage.output_tokens) == (100, 20)
+    # A replacement that reports its own usage keeps it.
+    agent, _ = _agent([reply("all done", usage=(100, 20))], hooks=Hooks(after_model=priced))
+    result = agent.run("go")
+    assert (result.usage.input_tokens, result.usage.output_tokens) == (7, 3)
 
 
 def test_the_final_answer_screen_sees_what_after_model_produced() -> None:
