@@ -248,10 +248,17 @@ because that is what the model will see. A response from `after_model` is what
 gets appended, and its tool calls and final text go through the gate like any
 other. A text or tool-call block keeps the provider's own payload only while
 it is exactly as the provider returned it; one a hook changed in any way
-(with `dataclasses.replace`, on a copy, or by editing `raw` or `arguments` in
-place) is sent back rebuilt from what the hook left, and a replacement that reports no usage keeps the provider's,
-since the call was made and billed. So a hook can change what happens, but it
+(with `dataclasses.replace`, or by editing `raw` or `arguments` on its copy
+and returning that) is sent back rebuilt from what the hook left, and a
+replacement that reports no usage keeps the provider's, since the call was
+made and billed. So a hook can change what happens, but it
 cannot get anything past the gate.
+
+**Hooks are given copies.** The conversation, the request, the response and
+the call a hook is given are its own copies, so changing one in place changes
+nothing: return a replacement instead. What a hook returns is copied too, so
+an object it keeps cannot change the run later. (`after_tool`'s value is the
+tool's own.) An approver is given a copy of the call for the same reason.
 
 The transcript keeps the call the model actually made even when `before_tool`
 changed its arguments, so the history stays append-only; the trajectory
@@ -259,7 +266,7 @@ records the arguments that ran. Several hooks run in the order given, each
 seeing the one before's result, and the first `before_model` to return a
 response wins. A hook that raises ends the run, so a bug in one shows up
 rather than reaching the model as a tool error. `ctx` carries the agent's
-name, the run id, the turn and the conversation so far, read-only.
+name, the run id, the turn and a copy of the conversation so far.
 
 ### Running tools concurrently
 

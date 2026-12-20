@@ -32,7 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `after_tool`, sync or async, each able to replace what it is given. They
     run before the gate's checks, so the gate checks the arguments a hook
     returned and screens the value a hook returned: a hook can change what
-    happens but cannot get anything past the gate.
+    happens but cannot get anything past the gate. Hooks are given copies, so
+    changing one in place changes nothing.
   - **Concurrent tool calls.** Calls to `parallel_safe` tools that come one
     after another in a turn run at the same time. Their checks still run in
     call order, so a policy rule counting calls counts every one, and results

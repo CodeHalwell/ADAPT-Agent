@@ -38,10 +38,14 @@ changed, however it changed it, goes back to the provider rebuilt from what
 the hook left, never as the provider's own copy. So a hook can change what happens,
 but it cannot route anything around the gate.
 
-The history stays append-only: hooks see the conversation as a read-only
-tuple, and the assistant message in it keeps the call the model actually made,
-even when ``before_tool`` changed the arguments that ran. The trajectory
-records the arguments that ran.
+**Hooks are given copies.** The conversation, the request, the response and
+the call a hook is given are its own copies, so changing one in place changes
+nothing in the run: return a replacement instead. What a hook returns is
+copied too, so an object it keeps cannot change the run later. (The value
+``after_tool`` is given is the tool's own, since only the hook and the result
+check see it.) So the history stays append-only: the assistant message keeps
+the call the model actually made, even when ``before_tool`` changed the
+arguments that ran, and the trajectory records the arguments that ran.
 
 With several :class:`Hooks`, they run in the order given and each sees the
 previous one's result. The first ``before_model`` to return a response wins.
@@ -80,7 +84,7 @@ class HookContext:
             <adapt_agent.harness.result.RunResult.run_id>` and the trace.
         turn: Model calls made so far in this run (the call about to be made
             has not been counted yet in ``before_model``).
-        messages: The conversation so far, oldest first. Read-only: the
+        messages: The conversation so far, oldest first: a copy, since the
             history is append-only.
     """
 
@@ -92,7 +96,8 @@ class HookContext:
 
 @dataclasses.dataclass(frozen=True)
 class ModelRequest:
-    """The model call ``before_model`` is about to let through.
+    """The model call ``before_model`` is about to let through: a copy, so
+    changing it changes nothing; return a response to answer in the model's place.
 
     Attributes:
         messages: The conversation as it will be sent.
@@ -176,6 +181,25 @@ class Hooks:
         return None if fn is None else fn(ctx, call, value)
 
 
+#: Where hooks run, in the order of a turn.
+POINTS = ("before_model", "after_model", "before_tool", "after_tool")
+
+
+def hooks_at(hooks: tuple[Hooks, ...], point: str) -> tuple[Hooks, ...]:
+    """The hooks in ``hooks`` that do something at ``point``, one of :data:`POINTS`.
+
+    The loop calls only these, so a point no hook uses costs nothing, not even
+    the copies a hook is given.
+    """
+    return tuple(hook for hook in hooks if _acts_at(hook, point))
+
+
+def _acts_at(hook: Hooks, point: str) -> bool:
+    method = getattr(hook, point)
+    overridden = getattr(method, "__func__", None) is not getattr(Hooks, point)
+    return overridden or hook._fn(point) is not None
+
+
 def as_hooks(value: Hooks | Iterable[Hooks] | None) -> tuple[Hooks, ...]:
     """Normalise the ``hooks=`` argument to a tuple, checking each entry."""
     if value is None:
@@ -197,9 +221,12 @@ async def _result(value: Any) -> Any:
 async def run_before_model(
     hooks: tuple[Hooks, ...], ctx: HookContext, request: ModelRequest
 ) -> ModelResponse | None:
-    """The first response a ``before_model`` hook returns, or ``None``."""
+    """The first response a ``before_model`` hook returns, or ``None``.
+
+    Each hook is given its own copy of ``request``.
+    """
     for hook in hooks:
-        answer = await _result(hook.before_model(ctx, request))
+        answer = await _result(hook.before_model(ctx, copy.deepcopy(request)))
         if answer is None:
             continue
         if not isinstance(answer, ModelResponse):
@@ -207,20 +234,23 @@ async def run_before_model(
                 f"{hook!r}.before_model must return a ModelResponse or None, "
                 f"not {type(answer).__name__}"
             )
-        return answer
+        return copy.deepcopy(answer)
     return None
 
 
 async def run_after_model(
     hooks: tuple[Hooks, ...], ctx: HookContext, response: ModelResponse
 ) -> ModelResponse:
-    """``response`` after every ``after_model`` hook has had its say."""
+    """``response`` after every ``after_model`` hook has had its say.
+
+    Each hook is given its own copy of the response so far.
+    """
     original = response
-    # The provider's own blocks as they came, copied: a hook may edit a
-    # payload (a mutable dict the provider is sent verbatim) in place.
+    # The provider's own blocks as they came, copied: its payloads are mutable,
+    # and a hook may have kept a reference to one some other way.
     returned = [copy.deepcopy(block) for block in _native(original.content)]
     for hook in hooks:
-        answer = await _result(hook.after_model(ctx, response))
+        answer = await _result(hook.after_model(ctx, copy.deepcopy(response)))
         if answer is None:
             continue
         if not isinstance(answer, ModelResponse):
@@ -228,7 +258,7 @@ async def run_after_model(
                 f"{hook!r}.after_model must return a ModelResponse or None, "
                 f"not {type(answer).__name__}"
             )
-        response = answer
+        response = copy.deepcopy(answer)
     return _settled(original, response, returned)
 
 
@@ -279,10 +309,10 @@ async def run_before_tool(
     """``call`` with the arguments the ``before_tool`` hooks settled on.
 
     The id and name never change, so the result still answers the call the
-    model made.
+    model made. Each hook is given its own copy of the call.
     """
     for hook in hooks:
-        answer = await _result(hook.before_tool(ctx, call))
+        answer = await _result(hook.before_tool(ctx, copy.deepcopy(call)))
         if answer is None:
             continue
         if not isinstance(answer, Mapping):
@@ -290,16 +320,19 @@ async def run_before_tool(
                 f"{hook!r}.before_tool must return the arguments as a mapping, or None, "
                 f"not {type(answer).__name__}"
             )
-        call = dataclasses.replace(call, arguments=dict(answer), raw=None)
+        call = dataclasses.replace(call, arguments=copy.deepcopy(dict(answer)), raw=None)
     return call
 
 
 async def run_after_tool(
     hooks: tuple[Hooks, ...], ctx: HookContext, call: ToolUseBlock, value: Any
 ) -> Any:
-    """``value`` after every ``after_tool`` hook has had its say."""
+    """``value`` after every ``after_tool`` hook has had its say.
+
+    Each hook is given its own copy of the call.
+    """
     for hook in hooks:
-        answer = await _result(hook.after_tool(ctx, call, value))
+        answer = await _result(hook.after_tool(ctx, copy.deepcopy(call), value))
         if answer is not None:
             value = answer
     return value

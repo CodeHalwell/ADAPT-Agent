@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import inspect
 import logging
 import time
@@ -82,8 +83,10 @@ from adapt_agent.harness.events import (
     ToolStarted,
 )
 from adapt_agent.harness.hooks import (
+    POINTS,
     HookContext,
     ModelRequest,
+    hooks_at,
     run_after_model,
     run_after_tool,
     run_before_model,
@@ -197,7 +200,9 @@ class _Run:
         #: Where events go when the run is streamed; ``None`` otherwise.
         self.emit = emit
         self.observer = agent.observer
-        self.hooks = agent.hooks
+        # The hooks at each point: a point with none skips building what a
+        # hook would be given.
+        self.hooks = {point: hooks_at(agent.hooks, point) for point in POINTS}
         # A view relabels the verdicts with this agent's name. It is built as a
         # plain GovernanceGate, so a subclass (with its own checks) is used as is.
         gate = agent.gate
@@ -382,9 +387,9 @@ class _Run:
         with the model hooks around it."""
         snapshot = tuple(self.messages if messages is None else messages)
         response: ModelResponse | None = None
-        if self.hooks:
-            request = ModelRequest(snapshot, self.specs, self.system, dict(self.settings), purpose)
-            response = await run_before_model(self.hooks, self._ctx(), request)
+        if self.hooks["before_model"]:
+            request = ModelRequest(snapshot, self.specs, self.system, self.settings, purpose)
+            response = await run_before_model(self.hooks["before_model"], self._ctx(), request)
         if response is None:
             if self.observer is None:
                 response = await self._provider_call(snapshot)
@@ -400,8 +405,8 @@ class _Run:
                 ) as span:
                     response = await self._provider_call(snapshot)
                     span.record(response)
-        if self.hooks:
-            response = await run_after_model(self.hooks, self._ctx(), response)
+        if self.hooks["after_model"]:
+            response = await run_after_model(self.hooks["after_model"], self._ctx(), response)
         return response
 
     async def _provider_call(self, snapshot: tuple[Message, ...]) -> ModelResponse:
@@ -676,9 +681,9 @@ class _Run:
         except Exception as exc:  # noqa: BLE001 - reported to the model, which can recover
             return self._error(call, f"Tool {call.name!r} failed: {error_summary(exc)}")
 
-        if self.hooks:
+        if self.hooks["after_tool"]:
             # Before the result check, so the gate screens what the model sees.
-            value = await run_after_tool(self.hooks, self._ctx(), call, value)
+            value = await run_after_tool(self.hooks["after_tool"], self._ctx(), call, value)
         text, screened = render_result(value)
         verdict = await self.gate.acheck_tool_result(
             call.name, screened, state=self._state(self.turns, self.messages, pending)
@@ -710,9 +715,9 @@ class _Run:
         if tool is None:
             known = ", ".join(sorted(self.tools)) or "none"
             return self._error(call, f"Unknown tool {call.name!r}. Available tools: {known}.")
-        if self.hooks:
+        if self.hooks["before_tool"]:
             # Before validation and the gate, so both see what will run.
-            call = await run_before_tool(self.hooks, self._ctx(), call)
+            call = await run_before_tool(self.hooks["before_tool"], self._ctx(), call)
         kwargs, problems = tool.prepare(call.arguments)
         if kwargs is None:
             return self._error(
@@ -745,10 +750,15 @@ class _Run:
         return call, tool, kwargs
 
     async def _approved(self, decision: ToolDecision, call: ToolUseBlock) -> bool:
-        """Ask the approver. Anything but ``True`` -- an exception included -- is a no."""
+        """Ask the approver. Anything but ``True`` -- an exception included -- is a no.
+
+        It is given a copy of the call: the gate has checked the arguments, so
+        changing them in place must not change what runs or what is recorded.
+        """
         approver = self.agent.approver
         if approver is None:
             return False
+        call = copy.deepcopy(call)
         try:
             if inspect.iscoroutinefunction(approver):
                 answer = await approver(decision, call)
@@ -809,7 +819,10 @@ class _Run:
     # -- helpers ------------------------------------------------------------------
 
     def _ctx(self) -> HookContext:
-        return HookContext(self.agent.name, self.run_id, self.turns, tuple(self.messages))
+        # A copy: a hook that changes it in place must change nothing in the run.
+        return HookContext(
+            self.agent.name, self.run_id, self.turns, copy.deepcopy(tuple(self.messages))
+        )
 
     def _state(
         self, turn: int, messages: Sequence[Message], current: ToolCall | None = None

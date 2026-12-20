@@ -1731,9 +1731,9 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-hook-after-call-check",
         _HARNESS_LOOP,
-        "        if self.hooks:\n"
+        '        if self.hooks["before_tool"]:\n'
         "            # Before validation and the gate, so both see what will run.\n"
-        "            call = await run_before_tool(self.hooks, self._ctx(), call)\n",
+        '            call = await run_before_tool(self.hooks["before_tool"], self._ctx(), call)\n',
         "",
         "the gate checks the arguments a before_tool hook returned, not the model's",
         # The hook still runs, but after the gate's check: the gate approves
@@ -1741,8 +1741,8 @@ MUTANTS: tuple[Mutant, ...] = (
         extra=(
             (
                 "        return call, tool, kwargs\n",
-                "        if self.hooks:\n"
-                "            call = await run_before_tool(self.hooks, self._ctx(), call)\n"
+                '        if self.hooks["before_tool"]:\n'
+                '            call = await run_before_tool(self.hooks["before_tool"], self._ctx(), call)\n'
                 "            kwargs, problems = tool.prepare(call.arguments)\n"
                 "        return call, tool, kwargs\n",
             ),
@@ -1752,16 +1752,16 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-hook-after-result-check",
         _HARNESS_LOOP,
-        "        if self.hooks:\n"
+        '        if self.hooks["after_tool"]:\n'
         "            # Before the result check, so the gate screens what the model sees.\n"
-        "            value = await run_after_tool(self.hooks, self._ctx(), call, value)\n",
+        '            value = await run_after_tool(self.hooks["after_tool"], self._ctx(), call, value)\n',
         "",
         "the gate screens the value an after_tool hook returned, not the tool's",
         extra=(
             (
                 "        return ToolResultBlock(call.id, self._capped(text)), value, call",
-                "        if self.hooks:\n"
-                "            value = await run_after_tool(self.hooks, self._ctx(), call, value)\n"
+                '        if self.hooks["after_tool"]:\n'
+                '            value = await run_after_tool(self.hooks["after_tool"], self._ctx(), call, value)\n'
                 "            text, _ = render_result(value)\n"
                 "        return ToolResultBlock(call.id, self._capped(text)), value, call",
             ),
@@ -1815,6 +1815,38 @@ MUTANTS: tuple[Mutant, ...] = (
         '    return was != block or getattr(was, "raw", None) != getattr(block, "raw", None)\n',
         "    return was != block\n",
         "a payload an after_model hook edited in place is not sent to the provider",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-hook-request-shared",
+        "adapt_agent/harness/hooks.py",
+        "hook.before_model(ctx, copy.deepcopy(request))",
+        "hook.before_model(ctx, request)",
+        "a before_model hook is given a copy of the request",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-hook-context-shared",
+        _HARNESS_LOOP,
+        "self.agent.name, self.run_id, self.turns, copy.deepcopy(tuple(self.messages))",
+        "self.agent.name, self.run_id, self.turns, tuple(self.messages)",
+        "a hook is given a copy of the conversation",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-hook-call-shared",
+        "adapt_agent/harness/hooks.py",
+        "hook.before_tool(ctx, copy.deepcopy(call))",
+        "hook.before_tool(ctx, call)",
+        "a before_tool hook is given a copy of the call",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-approver-call-shared",
+        _HARNESS_LOOP,
+        "        call = copy.deepcopy(call)\n        try:\n",
+        "        try:\n",
+        "an approver is given a copy of the call",
         tests=_TESTS_HARNESS,
     ),
     Mutant(

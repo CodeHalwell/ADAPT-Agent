@@ -41,6 +41,8 @@ _T = TypeVar("_T")
 
 #: ``approver(decision, call) -> bool`` (or a coroutine function). Return
 #: ``True`` to let the call run; anything else, an exception included, refuses it.
+#: ``call`` is a copy: the gate has checked its arguments, and changing them
+#: changes nothing.
 Approver = Callable[[ToolDecision, ToolUseBlock], bool | Awaitable[bool]]
 
 
