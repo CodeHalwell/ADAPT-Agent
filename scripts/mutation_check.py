@@ -1818,6 +1818,14 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_HARNESS,
     ),
     Mutant(
+        "harness-before-model-payload-kept",
+        "adapt_agent/harness/hooks.py",
+        "        return _settled(answer, copy.deepcopy(answer), returned=())\n",
+        "        return copy.deepcopy(answer)\n",
+        "a response a before_model hook supplies goes back rebuilt from its fields",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
         "harness-hook-request-shared",
         "adapt_agent/harness/hooks.py",
         "hook.before_model(ctx, copy.deepcopy(request))",

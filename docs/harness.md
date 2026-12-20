@@ -249,9 +249,11 @@ gets appended, and its tool calls and final text go through the gate like any
 other. A text or tool-call block keeps the provider's own payload only while
 it is exactly as the provider returned it; one a hook changed in any way
 (with `dataclasses.replace`, or by editing `raw` or `arguments` on its copy
-and returning that) is sent back rebuilt from what the hook left, and a
-replacement that reports no usage keeps the provider's, since the call was
-made and billed. So a hook can change what happens, but it
+and returning that) is sent back rebuilt from what the hook left, as is a text
+or tool-call block in a response `before_model` supplies, since the provider
+did not return it for this call (its provider blocks, such as thinking, are
+kept). A replacement that reports no usage keeps the provider's, since the
+call was made and billed. So a hook can change what happens, but it
 cannot get anything past the gate.
 
 **Hooks are given copies.** The conversation, the request, the response and

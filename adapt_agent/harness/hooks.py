@@ -35,8 +35,11 @@ screens the value ``after_tool`` returned, because that is what the model will
 see. A replacement response from ``after_model`` is what gets appended, and its
 tool calls and final text go through the gate like any other. A block it
 changed, however it changed it, goes back to the provider rebuilt from what
-the hook left, never as the provider's own copy. So a hook can change what happens,
-but it cannot route anything around the gate.
+the hook left, never as the provider's own copy, and so does a text or tool-call
+block in a response ``before_model`` supplies, which the provider did not
+return for this call (its provider blocks, such as thinking, are kept as
+given). So a hook can change what happens, but it cannot route anything
+around the gate.
 
 **Hooks are given copies.** The conversation, the request, the response and
 the call a hook is given are its own copies, so changing one in place changes
@@ -234,7 +237,10 @@ async def run_before_model(
                 f"{hook!r}.before_model must return a ModelResponse or None, "
                 f"not {type(answer).__name__}"
             )
-        return copy.deepcopy(answer)
+        # Not the provider's answer to this call, so no payload in it is the
+        # provider's own: its text and tool-call blocks are rebuilt from their
+        # fields, which are what the gate checks.
+        return _settled(answer, copy.deepcopy(answer), returned=())
     return None
 
 

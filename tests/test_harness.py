@@ -1185,6 +1185,37 @@ def test_a_payload_a_hook_edits_in_place_is_not_sent(edited: str) -> None:
     ]
 
 
+def test_a_response_a_before_model_hook_supplies_is_sent_back_rebuilt() -> None:
+    """A hook's response did not come from the provider for this call, so a
+    payload it carries is not trusted: the gate checks the block's fields, and
+    those are what the provider is sent back."""
+    from adapt_agent.optimization.providers import _anthropic_messages
+
+    thinking = RawBlock("anthropic", {"type": "thinking", "thinking": "", "signature": "sig"})
+    cached = TextBlock("Ring 555-0100.", raw={"type": "text", "text": "Ring 555-0100."})
+    call = ToolUseBlock(
+        "t1",
+        "lookup_order",
+        {"order_id": "1"},
+        raw={"type": "tool_use", "id": "t1", "name": "lookup_order", "input": {"order_id": "1"}},
+    )
+
+    def from_cache(ctx: Any, request: Any) -> ModelResponse | None:
+        if ctx.turn:
+            return None
+        said = dataclasses.replace(cached, text="Ring [redacted].")
+        return ModelResponse((thinking, said, call), "tool_use", provider="anthropic")
+
+    model = _Native([reply("done")])
+    Agent(model=model, tools=[lookup_order], hooks=Hooks(before_model=from_cache)).run("go")
+    sent = _anthropic_messages(model.requests[0].messages)[1]["content"]
+    assert sent == [
+        thinking.payload,  # provider blocks are kept as given
+        {"type": "text", "text": "Ring [redacted]."},
+        {"type": "tool_use", "id": "t1", "name": "lookup_order", "input": {"order_id": "1"}},
+    ]
+
+
 class AskGate(GovernanceGate):
     """Asks for approval of every call."""
 
