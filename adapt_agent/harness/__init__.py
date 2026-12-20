@@ -55,6 +55,7 @@ from adapt_agent.harness.runlog import RunLog
 from adapt_agent.harness.session import Session, SessionBusyError
 from adapt_agent.harness.testing import ScriptedProvider
 from adapt_agent.harness.tools import Tool, ToolDefinitionError, tool
+from adapt_agent.harness.tuning import TuningReport
 
 __all__ = [
     "WITHHELD",
@@ -90,5 +91,6 @@ __all__ = [
     "ToolFinished",
     "ToolSpec",
     "ToolStarted",
+    "TuningReport",
     "tool",
 ]
