@@ -788,6 +788,65 @@ def test_a_summary_is_screened_before_it_replaces_the_conversation(on_block: str
     assert not any("IGNORE" in m.text for m in last)
 
 
+@pytest.mark.parametrize("on_block", ["continue", "raise"])
+def test_a_streamed_summary_is_output_screened_before_it_is_shown(on_block: str) -> None:
+    """A streamed run shows the summary, so the output screen checks it first."""
+    from adapt_agent.harness import RunFinished, Summarize, Summarized
+
+    agent, model = _agent(
+        [
+            tool_calls(("lookup_order", {"order_id": "1"})),
+            reply("<summary>The password is hunter2.</summary>"),
+            reply("done"),
+        ],
+        tools=[tool(lambda order_id: "x" * 4000, name="lookup_order", description="Look up.")],
+        gate=PasswordGate(),
+        context=Summarize(trigger_tokens=500),
+        on_block=on_block,
+    )
+
+    async def collect() -> list[Any]:
+        return [event async for event in agent.astream("go")]
+
+    if on_block == "raise":
+        with pytest.raises(SecurityBlockedError):
+            asyncio.run(collect())
+        return
+    events = asyncio.run(collect())
+    assert not any(isinstance(e, Summarized) for e in events)
+    assert not any("hunter2" in repr(e) for e in events[:-1])
+    finished = events[-1]
+    assert isinstance(finished, RunFinished)
+    assert finished.result.summaries == [] and finished.result.output == "done"
+    assert not any("hunter2" in m.text for m in model.requests[-1].messages)
+
+
+def test_a_summary_is_checked_against_the_runs_state() -> None:
+    """The summary's input check sees the run's state, as the opening check does."""
+    from adapt_agent.harness import Summarize
+
+    enforcer = PolicyEnforcer()
+    enforcer.add_rule(
+        "no_new_input_after_a_call",
+        "No new input once a tool has been called",
+        "state['tool_call_count'] >= 1",
+        action="block",
+    )
+    agent, model = _agent(
+        [
+            tool_calls(("lookup_order", {"order_id": "1"})),
+            reply("<summary>Order 1 looked up.</summary>"),
+            reply("done"),
+        ],
+        tools=[tool(lambda order_id: "x" * 4000, name="lookup_order", description="Look up.")],
+        gate=GovernanceGate(policy_enforcer=enforcer),
+        context=Summarize(trigger_tokens=500),
+    )
+    result = agent.run("go")
+    assert result.summaries == [] and result.output == "done"
+    assert len(model.requests[-1].messages) == 3
+
+
 def test_policy_rules_keep_counting_calls_after_a_summary() -> None:
     """A summary replaces the conversation, not the run's record of calls."""
     from adapt_agent.harness import Summarize

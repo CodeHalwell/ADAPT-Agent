@@ -520,9 +520,11 @@ run had just started (in a [session](#sessions), say) or by a note to carry
 on if it was mid-task. Few-shot examples stay ahead of it, and nothing older
 is replayed.
 
-- **The gate screens the summary** with its input check before it is used:
-  it is new text entering the model's context, and it may repeat what a tool
-  returned. A blocked summary is dropped and the run carries on with the
+- **The gate screens the summary** with its input check, and the run's state
+  for policy rules, before it is used: it is new text entering the model's
+  context, and it may repeat what a tool returned. A streamed run, which shows
+  the summary in a `Summarized` event, puts it through the output check as
+  well. A blocked summary is dropped and the run carries on with the
   conversation it had (with `on_block="raise"`, it raises).
 - A summary that fails (empty, cut off, refused, answered with a tool call or
   blocked) is not used, a warning is logged, and no further summary is tried

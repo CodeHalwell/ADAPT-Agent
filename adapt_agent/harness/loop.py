@@ -7,8 +7,9 @@ One run, in order::
     messages = few_shot + history + [user(input)]
     each turn:
         (Summarize policy, once the conversation is long enough: the model
-         summarises it; gate.review_input(summary); passed -> the conversation
-         becomes one user message holding the summary)
+         summarises it; gate.review_input(summary, state), and when streamed
+         gate.review_output(summary); passed -> the conversation becomes one
+         user message holding the summary)
         before_model hooks                       may answer in place of the model
         response = model.respond(messages, tools, system, **settings)
         after_model hooks                        may replace the response
@@ -405,8 +406,9 @@ class _Run:
 
         Only between turns, never part-way through one: the last message is
         the user's, so every tool call so far has its result. The summary is
-        screened by the gate's input check before it is used; a failed or
-        blocked summary leaves the conversation as it was.
+        screened by the gate's input check, with the run's state, before it is
+        used, and in a streamed run, which shows it, by the output check too;
+        a failed or blocked summary leaves the conversation as it was.
         """
         policy = self.summarize
         if policy is None or self._summary_failed:
@@ -441,7 +443,10 @@ class _Run:
             failure = "the summary was empty"
         else:
             try:
-                await self.gate.areview_input(text)
+                await self.gate.areview_input(text, state=self._state(self.turns, self.messages))
+                if self.emit is not None:
+                    # A streamed run shows the summary, so the output screen sees it too.
+                    await self.gate.areview_output(text)
             except SecurityBlockedError as exc:
                 if self.agent.on_block == "raise":
                     raise

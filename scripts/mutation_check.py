@@ -1788,8 +1788,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-stream-unscreened",
         _HARNESS_LOOP,
-        "            await self.gate.areview_output(text)\n",
-        "            await " + _ANO_OP + "text)\n",
+        "        try:\n            await self.gate.areview_output(text)\n",
+        "        try:\n            await " + _ANO_OP + "text)\n",
         "a streamed turn's text is screened before it is shown",
         tests=_TESTS_HARNESS,
     ),
@@ -1809,9 +1809,25 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-summary-unscreened",
         _HARNESS_LOOP,
-        "await self.gate.areview_input(text)",
+        "await self.gate.areview_input(text, state=self._state(self.turns, self.messages))",
         "await " + _ANO_OP + "text)",
         "a summary is screened by the input check before it replaces the conversation",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-summary-stateless",
+        _HARNESS_LOOP,
+        "await self.gate.areview_input(text, state=self._state(self.turns, self.messages))",
+        "await self.gate.areview_input(text)",
+        "a summary's input check sees the run's state, so policy rules on it apply",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-summary-shown-unscreened",
+        _HARNESS_LOOP,
+        "                    await self.gate.areview_output(text)\n",
+        "                    await " + _ANO_OP + "text)\n",
+        "a streamed run screens a summary with the output check before showing it",
         tests=_TESTS_HARNESS,
     ),
     Mutant(
