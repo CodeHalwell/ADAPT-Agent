@@ -452,7 +452,8 @@ print(len(resumed.messages))
 
 `session.run`, `arun` and `astream` each pass the conversation so far as
 `history`, so everything that holds for a run holds here: the gate screens the
-whole history and the new message on the way in, and the history only grows.
+history (its text, tool calls and tool results) and the new message on the way
+in, and the history only grows.
 
 A session moves on only when a run succeeds. If the gate blocks the input or
 the answer, a turn is cut off, or a streamed run is left early, the
@@ -464,8 +465,9 @@ complete, so a save that fails leaves the last one as it was. `load()` needs
 the agent to carry on with, since its
 tools are code; it may use a different model, and blocks from another
 provider are dropped when the history is sent. **A saved session is trusted
-input**: its messages go back to the model, provider blocks included, so keep
-session files where only your application can write them.
+input**: its messages go back to the model, provider blocks included, and those
+blocks (signed thinking, encrypted reasoning) are sent as they are, unscreened.
+Keep session files where only your application can write them.
 
 ---
 

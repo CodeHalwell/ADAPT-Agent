@@ -1802,6 +1802,14 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_HARNESS,
     ),
     Mutant(
+        "harness-history-tool-calls-unscreened",
+        _HARNESS_LOOP,
+        "    return [*(_screened(message) for message in history), ",
+        "    return [*(_plain(message) for message in history), ",
+        "the tool calls in a history are screened on the way in",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
         "harness-hook-raw-edited-in-place",
         "adapt_agent/harness/hooks.py",
         '    return was != block or getattr(was, "raw", None) != getattr(block, "raw", None)\n',

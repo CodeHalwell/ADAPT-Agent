@@ -844,10 +844,25 @@ def _plain(message: Message) -> dict[str, Any]:
 
 
 def _screened_input(history: Sequence[Message], input_data: Any) -> Any:
-    """What ``review_input`` screens: the history, if any, and the new input as given."""
+    """What ``review_input`` screens: the history, if any, and the new input as given.
+
+    The history's tool calls are screened with their arguments, since the model
+    reads them back. Provider payloads (``raw``, thinking) are sent as they
+    came: a history is the caller's, and a saved session is trusted input.
+    """
     if not history:
         return input_data
-    return [*(_plain(message) for message in history), {"role": "user", "content": input_data}]
+    return [*(_screened(message) for message in history), {"role": "user", "content": input_data}]
+
+
+def _screened(message: Message) -> dict[str, Any]:
+    """:func:`_plain`, with the message's tool calls."""
+    plain = _plain(message)
+    if message.tool_calls:
+        plain["tool_calls"] = [
+            {"name": call.name, "arguments": dict(call.arguments)} for call in message.tool_calls
+        ]
+    return plain
 
 
 __all__ = ["OPERATION", "WITHHELD", "run", "stream"]
