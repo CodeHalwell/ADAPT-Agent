@@ -1,7 +1,7 @@
 # Contributing to ADAPT-Agent
 
-Thanks for your interest in contributing to **ADAPT-Agent** (Adversarial Defense &
-Policy Training for LLM Agents). This guide covers how to set up a development
+Thanks for your interest in contributing to **ADAPT-Agent** (Agent Development,
+Assessment, Protection & Tuning). This guide covers how to set up a development
 environment, the tooling we use, and the conventions we expect for branches,
 commits, and pull requests.
 

@@ -5,8 +5,8 @@ This page teaches everything you need to use **ADAPT-Agent** with the
 you are new to *both*, so every parameter and concept is explained the first time
 it appears.
 
-ADAPT-Agent (**A**dversarial **D**efense & **P**olicy **T**raining) has two
-halves, both framework-agnostic and import-safe:
+ADAPT-Agent (**A**gent **D**evelopment, **A**ssessment, **P**rotection & **T**uning)
+has two halves, both framework-agnostic and import-safe:
 
 - **Guard (runtime).** Wrap any agent so every call runs a 6-step security and
   observability pipeline. Nothing here imports the OpenAI SDK at import time.

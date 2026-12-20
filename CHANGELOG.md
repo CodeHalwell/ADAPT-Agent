@@ -173,6 +173,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - ADAPT-Agent now requires Python 3.11 or later.
+- The name now stands for *Agent Development, Assessment, Protection & Tuning*,
+  which covers what the library does today: building agents, evaluating them,
+  guarding them and tuning them. It used to stand for *Adversarial Defense &
+  Policy Training*, from when the library was a guardrails toolkit.
 
 ## [0.8.0] - 2026-12-12
 

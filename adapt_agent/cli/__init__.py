@@ -825,7 +825,7 @@ def _cmd_info() -> int:
     print(f"  {prog} optimize module:agent --data golden.jsonl --metric exact_match \\")
     print("        --save-config tuned.yaml")
     print()
-    print("(The name stands for Adversarial Defense & Policy Training for LLM Agents.)")
+    print("(The name stands for Agent Development, Assessment, Protection & Tuning.)")
     print(f"Install the agent skill with: {prog} install skill")
     print("For more information, visit: https://github.com/CodeHalwell/ADAPT-Agent")
     return 0

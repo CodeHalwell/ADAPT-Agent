@@ -110,7 +110,7 @@ def test_help_and_info_lead_with_evaluation_and_optimisation(capsys):
     out = capsys.readouterr().out
     features = out.split("Features:")[1]
     assert features.index("Evals") < features.index("Guardrails")
-    assert "Adversarial Defense & Policy Training" in out  # still said, as a footnote
+    assert "Agent Development, Assessment, Protection & Tuning" in out  # said, as a footnote
 
 
 def test_monitor_help_does_not_claim_to_monitor(capsys):

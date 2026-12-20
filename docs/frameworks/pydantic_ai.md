@@ -5,8 +5,8 @@ This page is a complete, from-scratch guide to using
 new to *both*, so every concept and parameter is explained the first time it
 appears.
 
-ADAPT-Agent (**A**dversarial **D**efense & **P**olicy **T**raining for LLM
-agents) has two independent, framework-agnostic halves:
+ADAPT-Agent (**A**gent **D**evelopment, **A**ssessment, **P**rotection & **T**uning)
+has two independent, framework-agnostic halves:
 
 - **Guard (runtime).** Two bindings that compose. A Pydantic AI **capability**
   (`governance_capability`, §3) governs the run from inside: every model

@@ -16,7 +16,7 @@ ADAPT-Agent is a Python library for making an LLM agent measurably better and ke
 
 It works with agents built on LangGraph / LangChain, Pydantic AI, CrewAI, the OpenAI Agents SDK, the Claude Agent SDK, Google ADK and Microsoft Agent Framework — or any Python callable. Frameworks and model SDKs are imported lazily, so the core install is two small dependencies.
 
-> The name stands for *Adversarial Defense & Policy Training for LLM Agents*. The library began as a guardrails toolkit; evaluation and optimisation are now the larger half, and the guardrails are still here.
+> The name stands for *Agent Development, Assessment, Protection & Tuning*. The library began as a guardrails toolkit, when ADAPT stood for *Adversarial Defense & Policy Training*; evaluation and optimisation are now the larger half, and the guardrails are still here.
 
 ## Install
 
