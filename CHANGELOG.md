@@ -64,6 +64,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     recorded with the model asked for and the one that answered, the tokens
     used and the stop reason, and exported as a GenAI `chat` span (Gemini's
     as `generate_content`).
+  - **Budgets** (`budget=Budget(tokens=..., cost=...)`): the most tokens or
+    money one run may spend. The spend is counted after every model call,
+    summary calls included, and a run that reaches either limit stops with the
+    new stop reason `"budget"`, answering the tool calls in its last reply
+    without running them. Cost is priced with
+    `adapt_agent.optimization.pricing`, and a cost budget for a model with no
+    known price is refused when the agent is built and when a run starts.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,

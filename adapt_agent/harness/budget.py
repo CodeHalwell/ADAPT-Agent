@@ -1,0 +1,143 @@
+"""Budgets: a cap on what one run may spend, in tokens or in money.
+
+::
+
+    from adapt_agent.harness import Agent, Budget
+
+    agent = Agent(model="anthropic:claude-opus-5-5", budget=Budget(tokens=200_000, cost=0.50))
+
+The run's spend is counted after every model call, summary calls included.
+Once it reaches either limit, the run stops with ``stop_reason="budget"``
+instead of carrying on: the tool calls in the reply that reached it are
+answered as not run, so the history stays valid, and no further model call is
+made. A reply that ends the run anyway (a final answer, a refusal) ends it
+with its own stop reason. A call is never cut off part-way, so a run can go
+past a limit by what its last call spent.
+
+The cost is priced with :mod:`adapt_agent.optimization.pricing`, for the model
+the run asks for. ADAPT ships no prices, so a cost budget needs a price
+registered for that model, or a ``"*"`` default. Without one the agent refuses
+to be built, and refuses to start a run if its model has changed since (a
+tuned config can change ``<name>.model``). If a call's cost is unknown all the
+same (its price was removed part-way through a run), the run stops as if the
+budget were spent: an unknown cost is never taken for a cost of zero.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import math
+import threading
+
+from adapt_agent.optimization.pricing import model_price
+from adapt_agent.optimization.providers import TokenUsage
+
+
+@dataclasses.dataclass(frozen=True)
+class Budget:
+    """The most one run may spend: ``Agent(budget=Budget(tokens=..., cost=...))``.
+
+    The name is not ``max_tokens``, which is a provider setting for one reply.
+
+    Args:
+        tokens: Most tokens, input plus output, summed over the run's model
+            calls as they are billed (each call's input includes the
+            conversation so far). ``None``: no token limit.
+        cost: Most money, in USD, priced with
+            :func:`~adapt_agent.optimization.pricing.usage_cost` for the model
+            the run asks for. ``None``: no cost limit.
+
+    A budget is a limit, not a setting to tune, so it is not among the agent's
+    :meth:`~adapt_agent.harness.Agent.parameters`.
+    """
+
+    tokens: int | None = None
+    cost: float | None = None
+
+    def __post_init__(self) -> None:
+        tokens, cost = self.tokens, self.cost
+        if tokens is not None and (
+            isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 1
+        ):
+            raise ValueError(f"Budget tokens must be a positive integer, not {tokens!r}")
+        if cost is not None and (
+            isinstance(cost, bool)
+            or not isinstance(cost, (int, float))
+            or not math.isfinite(cost)
+            or cost <= 0
+        ):
+            raise ValueError(f"Budget cost must be a positive number of USD, not {cost!r}")
+        if tokens is None and cost is None:
+            raise ValueError("a Budget needs tokens, cost or both")
+
+
+def require_price(budget: Budget | None, model: str, *, agent: str) -> None:
+    """Refuse a cost budget when no price is known for ``model``.
+
+    Called when the agent is built and again when each run starts, with the
+    model the run will ask for: the budget fails closed.
+    """
+    if budget is None or budget.cost is None or model_price(model) is not None:
+        return
+    raise ValueError(
+        f"agent {agent!r} has a cost budget, but no price is known for model {model!r}, so the "
+        "budget could not be kept; register its price with "
+        "adapt_agent.optimization.pricing.set_model_prices"
+    )
+
+
+class Spend:
+    """What one run has spent so far: its tokens and their cost.
+
+    Internal. This is the one place a run keeps its spend: the loop adds every
+    model call to it, and checks the budget against it before each model call
+    and before running the tools a reply asked for. A sub-agent's run (a later
+    milestone) is to add its own spend to its parent's with :meth:`add`, so the
+    parent's budget and its :class:`~adapt_agent.harness.result.RunResult` count
+    it too; the parent's next model call is then checked against the total.
+    Adding is thread-safe, as tools that run concurrently may add at once.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        #: Tokens and calls summed over everything added; ``cost_usd`` is the
+        #: cost, ``None`` while nothing added had a known price.
+        self.usage = TokenUsage()
+        #: Whether anything was added whose cost is unknown.
+        self.unpriced = False
+
+    def add(self, usage: TokenUsage, cost: float | None) -> None:
+        """Add ``usage`` (one call's, or a child run's total) and what it cost,
+        ``None`` when that is unknown."""
+        with self._lock:
+            self.usage = self.usage.plus(dataclasses.replace(usage, cost_usd=cost))
+            if cost is None:
+                self.unpriced = True
+
+    @property
+    def tokens(self) -> int:
+        """Input plus output tokens spent."""
+        return self.usage.total_tokens
+
+    @property
+    def cost(self) -> float | None:
+        """USD spent, or ``None`` when no cost is known."""
+        return self.usage.cost_usd
+
+    def reached(self, budget: Budget | None) -> str | None:
+        """Which of ``budget``'s limits this spend has reached, in words, or
+        ``None`` if neither."""
+        if budget is None:
+            return None
+        if budget.tokens is not None and self.tokens >= budget.tokens:
+            return f"{self.tokens} tokens spent of a budget of {budget.tokens}"
+        if budget.cost is not None:
+            if self.unpriced:
+                return "the cost of a model call is unknown"
+            spent = self.cost or 0.0
+            if spent >= budget.cost:
+                return f"${spent:.6f} spent of a budget of ${budget.cost:g}"
+        return None
+
+
+__all__ = ["Budget", "Spend", "require_price"]
