@@ -121,6 +121,7 @@ from adapt_agent.core.messages import (
     ToolSpec,
     ToolUseBlock,
 )
+from adapt_agent.optimization.providers import TokenUsage
 
 
 @dataclasses.dataclass(frozen=True)
@@ -138,6 +139,9 @@ class HookContext:
         deps: The ``deps=`` given to the run (``None`` if none were). Passed
             by reference, not copied: they are your own clients and
             connections, the one exception to hooks being given copies.
+        usage: The tokens the run has spent so far, as its budget counts them
+            (its sub-agents' included): a copy, so changing it changes nothing.
+        cost_usd: What they cost so far, or ``None`` when a price is not known.
     """
 
     agent: str
@@ -145,6 +149,8 @@ class HookContext:
     turn: int
     messages: tuple[Message, ...]
     deps: Any = dataclasses.field(default=None, repr=False)
+    usage: TokenUsage = dataclasses.field(default_factory=TokenUsage)
+    cost_usd: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)

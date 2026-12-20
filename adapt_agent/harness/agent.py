@@ -35,6 +35,13 @@ from adapt_agent.harness.run_context import RunContext
 from adapt_agent.harness.runlog import RunLog
 from adapt_agent.harness.session import Session
 from adapt_agent.harness.skills import LOAD_SKILL, SkillSource, as_skills, skill_tool, skills_prompt
+from adapt_agent.harness.subagents import (
+    AgentTool,
+    agent_tool,
+    check_tree,
+    models_below,
+    sub_agents,
+)
 from adapt_agent.harness.tools import Tool, as_tool
 from adapt_agent.harness.tuning import TuningReport, apply_tuned
 from adapt_agent.harness.tuning import optimize as _optimize
@@ -103,7 +110,9 @@ class Agent:
             until ``<name>.tools`` switches it on (see :meth:`parameters`). An
             :class:`~adapt_agent.harness.mcp.MCPServer` here adds that
             server's tools, loaded at the start of each run (see
-            :mod:`adapt_agent.harness.mcp`).
+            :mod:`adapt_agent.harness.mcp`), and another agent's
+            :meth:`as_tool` adds that agent as a sub-agent (see
+            :mod:`adapt_agent.harness.subagents`).
         skills: Skills the model may read (see :mod:`adapt_agent.harness.skills`):
             :class:`~adapt_agent.skills.Skill` objects, or paths to a skill's
             directory or a directory of skills. Their descriptions go into the
@@ -128,10 +137,13 @@ class Agent:
             against this.
         gate: The :class:`~adapt_agent.core.governance.GovernanceGate`. Without
             one, a gate with no controls is used: every checkpoint still runs,
-            and allows everything.
+            and allows everything. Run as a sub-agent, an agent without one
+            uses its parent's gate.
         approve: What happens to a call the gate says needs approval: an
             :data:`Approver`, ``True`` to approve every such call, or ``None`` /
-            ``False`` to refuse them (the default, failing closed).
+            ``False`` to refuse them (the default, failing closed). Run as a
+            sub-agent, an agent left at ``None`` asks its parent's approver;
+            ``False`` keeps refusing.
         on_block: ``"continue"`` (the default) tells the model a call was
             refused or a result withheld, and lets it choose another route;
             ``"raise"`` ends the run with
@@ -143,7 +155,8 @@ class Agent:
             what they produce (see :mod:`adapt_agent.harness.hooks`).
         observer: An :class:`~adapt_agent.observability.AgentObserver`; each
             run gets an ``invoke_agent`` trace and each tool call an
-            ``execute_tool`` span.
+            ``execute_tool`` span. Run as a sub-agent, an agent without one
+            uses its parent's.
         run_log: A :class:`~adapt_agent.harness.runlog.RunLog` that each run
             appends its public record to (``None``, the default: no log, as
             records hold user content). A logged run's text is screened as a
@@ -305,6 +318,11 @@ class Agent:
                     raise ValueError(f"two MCP servers are named {item.name!r}")
                 servers[item.name] = item
                 continue
+            if isinstance(item, Agent):
+                raise TypeError(
+                    f"agent {item.name!r} is an Agent, not a tool; pass {item.name}.as_tool() "
+                    "to use it as a sub-agent"
+                )
             copied = as_tool(item).copy()
             if copied.name in toolbox:
                 raise ValueError(f"two tools are named {copied.name!r}")
@@ -320,6 +338,9 @@ class Agent:
                 f"a tool is named {FINAL_RESULT!r}, the name of the tool a typed answer is given "
                 "through"
             )
+        # Refuses a sub-agent that would be its own sub-agent, through any of
+        # these tools' agents, and two sub-agents with one name.
+        check_tree(self)
         #: The MCP servers whose tools each run loads at its start. A server
         #: given an allowlist is held here with the part of it that
         #: ``<name>.tools`` has chosen.
@@ -345,7 +366,10 @@ class Agent:
         #: Every skill the agent was given; :attr:`skills` is the active subset.
         self.skillbox = skillbox
         self.skills = list(skillbox.values())
-        self.gate = gate if gate is not None else GovernanceGate(agent_id=name)
+        # The gate made for an agent given none. A sub-agent's run still under
+        # it uses its parent's gate instead (see adapt_agent.harness.subagents).
+        self.gate: GovernanceGate = gate if gate is not None else GovernanceGate(agent_id=name)
+        self._default_gate = None if gate is not None else self.gate
         if skillbox:
             _warn_if_refused(self.gate, LOAD_SKILL)
         self.approve = approve
@@ -388,6 +412,8 @@ class Agent:
         self.model_candidates: list[str] = labels
         for label in labels:  # as for the fallbacks: any of them may answer a run
             require_price(budget, self._resolve_model(label)[1], agent=name)
+        for model in models_below(toolbox.values()):  # sub-agents spend against it too
+            require_price(budget, model, agent=name)
         self.max_tool_result_chars = max_tool_result_chars
         self.max_pause_turns = max_pause_turns
         self.on_block = on_block
@@ -493,6 +519,33 @@ class Agent:
         """A :class:`~adapt_agent.harness.session.Session`: a conversation
         with this agent that carries on from run to run."""
         return Session(self, messages=messages)
+
+    def as_tool(self, name: str | None = None, description: str | None = None) -> AgentTool:
+        """This agent as a tool another agent can use: a sub-agent.
+
+        The model calls it with one argument, ``input`` (the task, as text),
+        and this agent runs a fresh conversation from it. The tool result is
+        this agent's final output as its gate screened it: its answer's text,
+        or with an ``output_type`` its typed answer's JSON text. The calling
+        run's gate checks that result like any other, counts this agent's
+        spend against its budget, and bounds it by its remaining budget and
+        time; see :mod:`adapt_agent.harness.subagents`.
+
+        Args:
+            name: The tool's name (default: this agent's name, which must then
+                be a valid tool name).
+            description: What the agent does and when to hand it a task: how
+                the calling model chooses it. Tunable as the parent's
+                ``<name>.tool.<tool>.description``. The default only names the
+                agent.
+
+        Raises:
+            ValueError: This agent's sub-agents already include an agent that
+                would be its own sub-agent.
+            ToolDefinitionError: The name is not a valid tool name, or the
+                description is empty.
+        """
+        return agent_tool(self, name=name, description=description)
 
     # -- what the loop reads ----------------------------------------------------
 
@@ -724,13 +777,21 @@ class Agent:
           trigger to the trigger itself, when a
           :class:`~adapt_agent.harness.context.Summarize` policy is set;
         * ``<name>.context.max_tool_result_chars``, from a quarter of the
-          limit to twice it, when ``max_tool_result_chars`` is set.
+          limit to twice it, when ``max_tool_result_chars`` is set;
+        * ``<name>.agent.<child>.*`` for each sub-agent (see :meth:`as_tool`):
+          the child's own parameters, bound to the child's fields, so one
+          search tunes both.
 
         Nothing here connects to an MCP server: what is declared for one is
         what its allowlist names. Changing the tools between runs is safe:
         each run is a fresh conversation, and the tool set never changes
         within one.
+
+        Raises:
+            ValueError: A sub-agent would be its own sub-agent (a cycle made
+                after the agents were built).
         """
+        check_tree(self)  # a cycle would never end the recursion below
         name = self.name
         params: list[Parameter] = [
             _attr(
@@ -802,6 +863,8 @@ class Agent:
                     f"{name}.context.max_tool_result_chars", self.max_tool_result_chars
                 )
             )
+        for child in sub_agents(self.toolbox.values()):
+            params.extend(_child_parameters(child, f"{name}.agent.{child.name}"))
         for param in params:
             param.component = name
             param.metadata.setdefault("framework", "adapt_harness")
@@ -1056,6 +1119,21 @@ class Agent:
 
 async def _approve_all(decision: ToolDecision, call: ToolUseBlock) -> bool:
     return True
+
+
+def _child_parameters(child: Agent, prefix: str) -> list[Parameter]:
+    """``child``'s parameters renamed from ``<child>.*`` to ``<prefix>.*``,
+    still bound to the child's own fields."""
+    own = f"{child.name}."
+    out: list[Parameter] = []
+    for param in child.parameters():
+        suffix = param.name[len(own) :] if param.name.startswith(own) else param.name
+        out.append(
+            dataclasses.replace(
+                param, name=f"{prefix}.{suffix}", metadata={**param.metadata, "agent": child.name}
+            )
+        )
+    return out
 
 
 def _warn_if_refused(gate: Any, tool_name: str) -> None:
