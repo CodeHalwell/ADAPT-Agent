@@ -112,7 +112,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     server's tool descriptions are untrusted input: the gate's input check
     screens each one as it loads, and a tool it blocks is left out and
     recorded as a `phase="description"` verdict. Results are marked
-    `untrusted` (for taint tracking, still to come), and images, audio and
+    `untrusted`, so they taint the run, and images, audio and
     binary resources are described rather than sent. Hook matchers apply to
     MCP tool names like any other. `tools=[...]` on a server is an allowlist, and
     `MCPServer.list_tools()` lists what a run would be offered. Needs the new
@@ -128,6 +128,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     candidates: the input, `expected_tools` from the calls the gate let
     through, `forbidden_tools` from those it refused, and `expected` left for
     a person to fill in.
+  - **Taint tracking.** A result from a tool marked `untrusted=True` (every
+    MCP tool, unless its server is marked trusted) taints the run once the
+    gate's result check has passed it, and every check that is given the run
+    state sees `tainted`, `taint_level` and `taint_sources`. So a policy rule
+    such as `tool['name'] == 'send_email' and state['tainted']` can ask a
+    person before mail goes out once the run has read a web page. A withheld
+    result taints nothing. Taint is raised before the next tool call is
+    checked, so a call to an untrusted tool ends its group of concurrent
+    calls. A session carries its taint from run to run and into a saved
+    session, and a `history=` with no record of it is judged from the tool
+    results it holds, failing closed. `RunResult.taint_level` and
+    `taint_sources`, and the run record, report it by tool name only.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,

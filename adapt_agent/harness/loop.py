@@ -3,6 +3,7 @@
 One run, in order::
 
     start an invoke_agent trace
+    the history's taint: a session's, carried; else judged from what it holds
     gate.review_input(history + input)          blocked -> SecurityBlockedError; nothing runs
     messages = few_shot + history + [user(input)]
     the agent's instructions(run context)       their text: gate.review_input; blocked ->
@@ -51,10 +52,14 @@ and for each tool call, inside an ``execute_tool`` span::
                                                     context); exception -> error result
     after_tool hooks                                may replace the value
     gate.check_tool_result                          blocked -> "[withheld by ADAPT-Agent: ...]"
+    an untrusted tool's result, passed              -> the run is tainted (before any
+                                                    later call is checked)
 
 Calls to ``parallel_safe`` tools that come one after another run as a group:
 their tools overlap, but everything up to and including the approval still
-runs one call at a time, in call order.
+runs one call at a time, in call order. A call to an untrusted tool ends its
+group, so the calls after it are checked with its taint (see
+:mod:`~adapt_agent.harness.taint`).
 
 The order is fixed. The gate is not a hook: user code cannot reorder or skip
 it, and every hook runs before the check it sits beside, so the gate always
@@ -120,6 +125,7 @@ from adapt_agent.harness.hooks import (
     run_before_model,
     run_before_tool,
 )
+from adapt_agent.harness.mcp import PREFIX as MCP_PREFIX
 from adapt_agent.harness.mcp import connections as mcp_connections
 from adapt_agent.harness.mcp import open_toolsets
 from adapt_agent.harness.output import (
@@ -135,6 +141,7 @@ from adapt_agent.harness.output import (
 from adapt_agent.harness.result import GateVerdict, RunResult, Summary
 from adapt_agent.harness.run_context import RunContext
 from adapt_agent.harness.runlog import error_record
+from adapt_agent.harness.taint import Carried, Taint, from_history
 from adapt_agent.harness.tools import Tool, render_result
 from adapt_agent.integrations._common import _end_trace_error, error_summary, gate_view
 from adapt_agent.optimization.extractors import ToolCall, Trajectory
@@ -246,11 +253,14 @@ async def run(
     *,
     sync_model: bool,
     deps: Any = None,
+    taint: Carried | None = None,
 ) -> RunResult:
     """Run ``agent`` once. ``sync_model`` calls ``respond`` on a worker thread
     instead of ``arespond`` (see :meth:`Agent.run <adapt_agent.harness.Agent.run>`).
-    ``deps`` are the caller's dependencies (see :mod:`~adapt_agent.harness.run_context`)."""
-    return await _Run(agent, sync_model, deps=deps).execute(input_data, history)
+    ``deps`` are the caller's dependencies (see :mod:`~adapt_agent.harness.run_context`).
+    ``taint`` is the taint ``history`` carries, when that is known (a session's);
+    ``None`` judges it from what the history holds (see :mod:`~adapt_agent.harness.taint`)."""
+    return await _Run(agent, sync_model, deps=deps, taint=taint).execute(input_data, history)
 
 
 async def stream(
@@ -260,6 +270,7 @@ async def stream(
     *,
     keep: Callable[[RunResult], object] | None = None,
     deps: Any = None,
+    taint: Carried | None = None,
 ) -> AsyncGenerator[Event, None]:
     """Run ``agent`` once, yielding events as it goes (see
     :mod:`adapt_agent.harness.events`). Leaving the loop early cancels the run.
@@ -267,9 +278,10 @@ async def stream(
     :class:`RunFinished` carries the result without what the gate kept from
     view (see :meth:`_Run.public`). ``keep``, if given, is called with the full
     result, the replay record, just before it is yielded: a session keeps that.
+    ``taint`` is as for :func:`run`.
     """
     queue: asyncio.Queue[Any] = asyncio.Queue()
-    run = _Run(agent, sync_model=False, emit=queue.put_nowait, deps=deps)
+    run = _Run(agent, sync_model=False, emit=queue.put_nowait, deps=deps, taint=taint)
     task = asyncio.ensure_future(run.execute(input_data, history))
     task.add_done_callback(lambda _: queue.put_nowait(_DONE))
     try:
@@ -293,6 +305,7 @@ class _Run:
         sync_model: bool,
         emit: Callable[[Event], None] | None = None,
         deps: Any = None,
+        taint: Carried | None = None,
     ):
         self.agent = agent
         #: The caller's dependencies: held by reference, given to tools, hooks
@@ -349,6 +362,14 @@ class _Run:
         # call and before a reply's tools run. A sub-agent's run is to add its
         # own spend here too (Spend.add), so this run's budget counts it.
         self.spend = Spend()
+        # The run's taint, kept in this one place, as its spend is: each
+        # untrusted result the result check passes is recorded (see _run), and
+        # every check's state reads it (see _state). A sub-agent's run is to
+        # add its own taint here too (Taint.add), once its parent reads its
+        # result.
+        self.taint = Taint()
+        #: The taint the history carries, when known (a session's); see _carry.
+        self.carried = taint
         #: The providers a model call tries, in order.
         self.chain = (
             _Link(self.provider, self.settings, self.requested_model),
@@ -423,6 +444,7 @@ class _Run:
             raise
         if observer is not None:
             observer.end_trace(self.run_id, status="completed")
+        taint_level, taint_sources = self.taint.carried()
         result = RunResult(
             output=output,
             messages=list(self.messages),
@@ -439,6 +461,8 @@ class _Run:
             data=self.data,
             provider=self.answered_by,
             fallback_calls=self.fallback_calls,
+            taint_level=taint_level,
+            taint_sources=taint_sources,
         )
         self._log(lambda: self.public(result).to_record())
         return result
@@ -451,6 +475,8 @@ class _Run:
     ) -> tuple[str, str]:
         agent = self.agent
         user = Message.user(_as_text(input_data))
+        # Before any check, so that each one's state has what the history read.
+        self._carry(history)
         await self.gate.areview_input(
             _screened_input(history, input_data), state=self._state(0, history)
         )
@@ -545,6 +571,38 @@ class _Run:
             self.messages.append(Message("user", tuple(results)))
             if limit is not None:
                 return last_text, limit
+
+    def _carry(self, history: Sequence[Message]) -> None:
+        """Start the run's taint from what ``history`` has already shown the model.
+
+        A session says what its history read, and that is carried as it is.
+        Any other history has no record of it, so it is judged from what it
+        holds, failing closed (see :func:`~adapt_agent.harness.taint.from_history`);
+        the agent's example turns at its start are the agent's own, and are
+        not judged.
+        """
+        if self.carried is not None:
+            self.taint.add(*self.carried)
+            return
+        examples = self.agent.example_messages()
+        start = len(examples) if examples and list(history[: len(examples)]) == examples else 0
+        for source in from_history(history[start:], self._trusted):
+            self.taint.read(source)
+
+    def _trusted(self, name: str) -> bool:
+        """Whether a result of the tool ``name``, in a history whose
+        provenance is unknown, can be taken as trusted: only one from a tool
+        this agent has and does not mark untrusted (an MCP tool by its
+        server's mark), or the answer to the harness's own ``final_result``."""
+        tool = self.tools.get(name) or self.agent.toolbox.get(name)
+        if tool is not None:
+            return not tool.untrusted
+        if name == FINAL_RESULT:
+            return self.typed is not None
+        for server in self.agent.mcp_servers:
+            if name.startswith(f"{MCP_PREFIX}{server.name}__"):
+                return not server.untrusted
+        return False
 
     async def _instruct(self, history: Sequence[Message]) -> None:
         """Add the agent's instructions for this run to the end of the system prompt.
@@ -974,7 +1032,12 @@ class _Run:
 
     def _group(self, calls: Sequence[ToolUseBlock], start: int) -> list[ToolUseBlock]:
         """The calls from ``start`` that run together: a run of ``parallel_safe``
-        calls (as many as the tool-call limit leaves room for), or one call."""
+        calls (as many as the tool-call limit leaves room for), or one call.
+
+        A call to an untrusted tool ends the group: the calls after it wait
+        for its result, so their checks see the taint it raises, as if the
+        calls had run one after another.
+        """
         group = [calls[start]]
         if not self._parallel_safe(calls[start]):
             return group
@@ -983,8 +1046,14 @@ class _Run:
         for call in calls[start + 1 :]:
             if len(group) >= room or not self._parallel_safe(call):
                 break
+            if self._untrusted(group[-1]):
+                break  # its taint reaches every check after it
             group.append(call)
         return group
+
+    def _untrusted(self, call: ToolUseBlock) -> bool:
+        tool = self.tools.get(call.name)
+        return tool is not None and tool.untrusted
 
     def _parallel_safe(self, call: ToolUseBlock) -> bool:
         tool = self.tools.get(call.name)
@@ -1156,6 +1225,10 @@ class _Run:
                 tool=call.name, threats=", ".join(verdict.threats) or "blocked"
             )
             return ToolResultBlock(call.id, withheld, is_error=True), withheld, call, True
+        if tool.untrusted:
+            # Only now that the check has passed it, and before any later call
+            # is checked: the model will read this result.
+            self.taint.read(call.name)
         return ToolResultBlock(call.id, self._capped(text)), value, call, True
 
     async def _invoke(self, call: ToolUseBlock, tool: Tool, kwargs: dict[str, Any]) -> Any:
@@ -1427,6 +1500,9 @@ class _Run:
         read ``state['tool_call_count'] > 10`` as easily as
         ``tool['arguments']['amount'] > 500``. Calls running alongside each
         other count as soon as their own checks are done.
+
+        ``tainted``, ``taint_level`` and ``taint_sources`` say what untrusted
+        content the run has read so far (see :mod:`~adapt_agent.harness.taint`).
         """
         handled = [*self.calls, *(c for c in self._pending if c is not current)]
         return {
@@ -1435,6 +1511,7 @@ class _Run:
             "messages": [_plain(message) for message in messages],
             "tool_calls": [{"name": c.name, "arguments": c.arguments} for c in handled],
             "tool_call_count": len(handled),
+            **self.taint.state(),
         }
 
     def _remaining(self) -> float | None:
