@@ -247,7 +247,7 @@ def test_leaving_the_loop_early_cancels_the_run() -> None:
         async for event in stream:
             if isinstance(event, ToolStarted):
                 break
-        await stream.aclose()  # type: ignore[attr-defined]
+        await stream.aclose()
 
     asyncio.run(asyncio.wait_for(leave_early(), 2))
     assert cancelled == ["a"]

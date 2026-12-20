@@ -49,7 +49,7 @@ import inspect
 import logging
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
+from collections.abc import AsyncGenerator, Callable, Coroutine, Sequence
 from typing import TYPE_CHECKING, Any
 
 from adapt_agent.core.governance import ALLOW, ASK, BLOCK, GovernanceGate, ToolDecision
@@ -160,7 +160,9 @@ async def run(
     return await _Run(agent, sync_model).execute(input_data, history)
 
 
-async def stream(agent: Agent, input_data: Any, history: Sequence[Message]) -> AsyncIterator[Event]:
+async def stream(
+    agent: Agent, input_data: Any, history: Sequence[Message]
+) -> AsyncGenerator[Event, None]:
     """Run ``agent`` once, yielding events as it goes (see
     :mod:`adapt_agent.harness.events`). Leaving the loop early cancels the run."""
     queue: asyncio.Queue[Any] = asyncio.Queue()

@@ -29,10 +29,11 @@ checks the history on every run.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import threading
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncGenerator, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from adapt_agent.core.messages import Message, messages_from_dicts
@@ -99,16 +100,22 @@ class Session:
         with self._busy():
             return self._keep(await self.agent.arun(input_data, history=self._messages))
 
-    async def astream(self, input_data: Any) -> AsyncIterator[Event]:
+    async def astream(self, input_data: Any) -> AsyncGenerator[Event, None]:
         """Send ``input_data`` and yield the run's events; see
         :meth:`Agent.astream <adapt_agent.harness.Agent.astream>`. The
         conversation moves on when :class:`~adapt_agent.harness.events.RunFinished`
-        arrives."""
+        arrives. Closing the stream early cancels the run, and the session is
+        free again only once the run has stopped."""
         with self._busy():
-            async for event in self.agent.astream(input_data, history=self._messages):
-                if isinstance(event, RunFinished):
-                    self._keep(event.result)
-                yield event
+            # Closed here, inside the lock: left to the garbage collector, the
+            # run would carry on (its tools included) after the lock was free.
+            async with contextlib.aclosing(
+                self.agent.astream(input_data, history=self._messages)
+            ) as events:
+                async for event in events:
+                    if isinstance(event, RunFinished):
+                        self._keep(event.result)
+                    yield event
 
     def _busy(self) -> _Held:
         if not self._lock.acquire(blocking=False):

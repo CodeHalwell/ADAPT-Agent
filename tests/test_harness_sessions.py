@@ -172,9 +172,44 @@ def test_leaving_a_streamed_turn_early_keeps_the_old_conversation() -> None:
         async for event in stream:
             if isinstance(event, ToolStarted):
                 break
-        await stream.aclose()  # type: ignore[attr-defined]
+        await stream.aclose()
         assert session.messages == before
         assert (await session.arun("again")).output == "never"
+
+    asyncio.run(asyncio.wait_for(chat(), 5))
+
+
+def test_closing_a_streamed_turn_stops_the_run_before_the_session_is_free() -> None:
+    """The run is cancelled by the time ``aclose()`` returns: its tool cannot
+    carry on afterwards, alongside the session's next run."""
+    seen: list[str] = []
+
+    async def chat() -> None:
+        release = asyncio.Event()
+
+        @tool
+        async def pay() -> str:
+            """Pays once released."""
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                seen.append("cancelled")
+                raise
+            seen.append("paid")
+            return "paid"
+
+        agent, _ = _agent([tool_calls(("pay", {})), reply("never")], tools=[pay])
+        session = agent.session()
+        stream = session.astream("go")
+        async for event in stream:
+            if isinstance(event, ToolStarted):
+                break
+        await stream.aclose()
+        assert seen == ["cancelled"]
+        release.set()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert seen == ["cancelled"]
 
     asyncio.run(asyncio.wait_for(chat(), 5))
 

@@ -7,7 +7,7 @@ import contextvars
 import dataclasses
 import warnings
 from collections.abc import (
-    AsyncIterator,
+    AsyncGenerator,
     Awaitable,
     Callable,
     Coroutine,
@@ -249,7 +249,7 @@ class Agent:
 
     def astream(
         self, input_data: Any, *, history: Iterable[Message | Mapping[str, Any]] = ()
-    ) -> AsyncIterator[Event]:
+    ) -> AsyncGenerator[Event, None]:
         """Run the agent, yielding events as the run goes::
 
             async for event in agent.astream("Where is order 1042?"):
