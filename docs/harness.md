@@ -305,6 +305,7 @@ the background.
 | `max_tool_calls` | `max_tool_calls` tool calls were handled (refused and invalid ones count); the rest of that turn's calls were answered without running. |
 | `timeout` | `max_seconds` passed. A tool still running is answered as timed out. |
 | `pause_turn` | The provider paused more than `max_pause_turns` times in a row (default 5). Shorter pauses are resumed automatically. |
+| `error` | In a [run log](#run-logs) only: the run raised, so there is no `RunResult`. |
 
 A turn cut off by the token limit or the context window raises
 `TruncatedResponseError`, and its tool calls are not run: they may be
@@ -667,6 +668,106 @@ other files, and with `path=` to read one of those files.
   from directories you control**, as you would a saved session.
 - Two skills with one name, a skill with no description, or a tool of your
   own called `load_skill` raise `ValueError` when the agent is built.
+
+---
+
+## Run logs
+
+A run log keeps a record of every run, to measure the agent in use and to
+turn into golden rows (see [harvesting](#harvesting-golden-rows)). An agent has
+no log unless you give it one, because the records hold user content.
+
+```python
+from adapt_agent.harness import Agent, RunLog, ScriptedProvider, tool
+from adapt_agent.harness.testing import reply, tool_calls
+
+
+@tool
+def lookup_order(order_id: str) -> dict:
+    """The status of an order."""
+    return {"order_id": order_id, "status": "shipped"}
+
+
+model = ScriptedProvider(
+    [tool_calls(("lookup_order", {"order_id": "1042"})), reply("It has shipped.")]
+)
+agent = Agent(model=model, tools=[lookup_order], run_log=RunLog("runs.jsonl"))
+agent.run("Where is order 1042?")  # appends one line to runs.jsonl
+```
+
+Each run appends one line of JSON, whether it is streamed or not and whether
+it is part of a session or not. The line is `to_record()` of the copy of the
+result that a stream's `RunFinished` carries, so a log never holds a turn's
+text that the output screen withheld, or the arguments of a call the gate
+never passed (see [streaming](#streaming)).
+
+**A logged run is screened as a streamed run is.** A log shows the run to
+whoever reads it, so the text the model writes between tool calls, and any
+[summary](#summarize), go through the output screen before they are
+recorded, as they do before a stream shows them. Text the screen blocks reads
+`[withheld by ADAPT-Agent: the gate blocked this text]` in the log, and the
+run carries on (with `on_block="raise"`, it raises). The result the run
+returns keeps the text as the model wrote it. A run without a log is not
+screened this way, so giving an agent a log can add output-screen calls.
+
+- **A run that raises** (the gate blocked the input or the answer, a turn was
+  cut off, a stream was left early, a hook raised) writes a short record
+  instead: `run_id`, `agent`, `model`, `stop_reason` `"error"`, `error` (the
+  exception's type, never its message, which can quote the input),
+  `duration_s`, and the `usage` and `cost_usd` spent before it stopped.
+- **Runs can share a log.** Each line is written whole, under a lock, to a
+  file opened for appending, so runs on several threads or on one event loop
+  never interleave their lines. A new log file is readable by its owner only.
+- **A log never changes a run.** It is given its own copy of the record. One
+  that cannot be written is reported as a logged warning and the run's result
+  is returned as usual, and `duration_s` does not include the write. A run
+  writes to the log the agent had when the run started.
+- Each record holds the whole conversation, so in a session each record
+  repeats the turns before it.
+- Runs made while evaluating or tuning the agent are logged too. Give the
+  agent you evaluate or tune no log, or a separate one, so that those runs do
+  not come back as candidates.
+
+To send records somewhere else, subclass `RunLog` and override
+`write(record)`.
+
+### Harvesting golden rows
+
+`adapt harvest` turns a run log into rows that `GoldenDataset` loads, for a
+person to review and complete (see the [CLI reference](cli.md#adapt-harvest)):
+
+```bash
+adapt harvest runs.jsonl --out candidates.jsonl --blocked --sample 50 --seed 1
+```
+
+```json
+{"input": "Where is order 1042? Refund it.", "expected": null,
+ "expected_tools": [{"name": "lookup_order", "args": {"order_id": "1042"}}],
+ "forbidden_tools": ["refund"],
+ "metadata": {"harvested_from": {"run_id": "…", "agent": "support", "model": "…", "stop_reason": "end_turn"}}}
+```
+
+- `input` is the run's own input: the message it started from, not the
+  agent's example turns or the earlier conversation of a session.
+  `harvested_from.messages_before`, when present, counts the messages ahead of
+  it, as a row that came from the middle of a conversation may need them to
+  make sense.
+- `expected` is left empty for you to fill in. An answer from production is
+  not ground truth, so it is never copied in.
+- `expected_tools` lists each call the gate let through, in order, with the
+  arguments it ran with. Calls that never reached the gate (an unknown tool,
+  invalid arguments, a limit) and refused calls are left out.
+- `forbidden_tools` lists the tools whose calls the gate refused, unless the
+  same tool also ran in that run. It is left out when nothing was refused, so
+  `no_forbidden_tools` reports such a row rather than passing it unexamined.
+  As a trajectory metric counts every call the model asked for, a run that
+  tries a forbidden tool fails the row even when the gate refuses the call.
+- Error records, and records with no input to be found, give no row.
+
+`--stop-reason` (repeatable) and `--blocked` choose which runs are harvested,
+and `--sample N --seed S` picks a reproducible random N of the rows, in log
+order. From Python, `harvest()` and `write_rows()` in
+`adapt_agent.optimization.harvest` do the same.
 
 ---
 

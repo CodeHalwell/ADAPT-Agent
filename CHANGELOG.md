@@ -64,6 +64,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     recorded with the model asked for and the one that answered, the tokens
     used and the stop reason, and exported as a GenAI `chat` span (Gemini's
     as `generate_content`).
+  - **Run logs and harvesting.** `Agent(run_log=RunLog("runs.jsonl"))`
+    appends each run's public record to a JSONL file: what a stream's
+    `RunFinished` carries, so withheld text and the arguments of calls the
+    gate never passed stay out, and a logged run's text passes the output
+    screen as a streamed run's does. A run that raises leaves a short error
+    record with no conversation in it. Off by default, as records hold user
+    content. `adapt harvest runs.jsonl` (or
+    `adapt_agent.optimization.harvest`) turns a log into golden-row
+    candidates: the input, `expected_tools` from the calls the gate let
+    through, `forbidden_tools` from those it refused, and `expected` left for
+    a person to fill in.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,

@@ -47,6 +47,7 @@ from adapt_agent.harness.events import (
 from adapt_agent.harness.hooks import HookContext, Hooks, ModelRequest
 from adapt_agent.harness.loop import WITHHELD
 from adapt_agent.harness.result import GateVerdict, RunResult, Summary
+from adapt_agent.harness.runlog import RunLog
 from adapt_agent.harness.session import Session, SessionBusyError
 from adapt_agent.harness.testing import ScriptedProvider
 from adapt_agent.harness.tools import Tool, ToolDefinitionError, tool
@@ -64,6 +65,7 @@ __all__ = [
     "ModelRequest",
     "ModelResponse",
     "RunFinished",
+    "RunLog",
     "RunResult",
     "ScriptedProvider",
     "ServerCompaction",

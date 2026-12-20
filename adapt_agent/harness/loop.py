@@ -8,17 +8,18 @@ One run, in order::
     each turn:
         (Summarize policy, once the conversation is long enough: the model
          summarises it; gate.review_input(summary, state), and when streamed
-         gate.review_output(summary); passed -> the conversation becomes one
-         user message holding the summary)
+         or logged gate.review_output(summary); passed -> the conversation
+         becomes one user message holding the summary)
         before_model hooks                       may answer in place of the model
         response = model.respond(messages, tools, system, **settings)
         after_model hooks                        may replace the response
         append the response verbatim
         act on its stop reason
-        (streamed: screen the turn's text with gate.review_output, then emit it)
+        (streamed or logged: screen the turn's text with gate.review_output, then emit it)
         run each tool call (below); append one user message holding every result, in order
     gate.review_output(final text)               blocked -> SecurityBlockedError
     (streamed: emit the final text only now)
+    (logged: append the public record, or an error record if the run raised)
 
 and for each tool call, inside an ``execute_tool`` span::
 
@@ -95,6 +96,7 @@ from adapt_agent.harness.hooks import (
     run_before_tool,
 )
 from adapt_agent.harness.result import GateVerdict, RunResult, Summary
+from adapt_agent.harness.runlog import error_record
 from adapt_agent.harness.tools import Tool, render_result
 from adapt_agent.integrations._common import _end_trace_error, error_summary, gate_view
 from adapt_agent.optimization.extractors import ToolCall, Trajectory
@@ -213,6 +215,12 @@ class _Run:
         self.sync_model = sync_model
         #: Where events go when the run is streamed; ``None`` otherwise.
         self.emit = emit
+        #: The run log this run writes to, fixed when it starts.
+        self.log = agent.run_log
+        #: Whether the run's text is shown as it goes: to a stream's consumer,
+        #: or to whoever reads the run log. Either way the output screen
+        #: passes it first (see _show and _maybe_summarize).
+        self.shown = emit is not None or self.log is not None
         self.observer = agent.observer
         # The hooks at each point: a point with none skips building what a
         # hook would be given.
@@ -283,10 +291,11 @@ class _Run:
         except BaseException as exc:  # CancelledError derives from BaseException
             if observer is not None:
                 _end_trace_error(observer, self.run_id, exc)
+            self._log_failure(exc, time.monotonic() - started)
             raise
         if observer is not None:
             observer.end_trace(self.run_id, status="completed")
-        return RunResult(
+        result = RunResult(
             output=output,
             messages=list(self.messages),
             trajectory=Trajectory(list(self.calls), self.turns),
@@ -300,6 +309,8 @@ class _Run:
             agent=self.agent.name,
             summaries=list(self.summaries),
         )
+        self._log(lambda: self.public(result).to_record())
+        return result
 
     async def _turns(self, input_data: Any, history: Sequence[Message]) -> tuple[str, str]:
         agent = self.agent
@@ -439,8 +450,9 @@ class _Run:
         Only between turns, never part-way through one: the last message is
         the user's, so every tool call so far has its result. The summary is
         screened by the gate's input check, with the run's state, before it is
-        used, and in a streamed run, which shows it, by the output check too;
-        a failed or blocked summary leaves the conversation as it was.
+        used, and in a streamed or logged run, which shows it, by the output
+        check too; a failed or blocked summary leaves the conversation as it
+        was.
         """
         policy = self.summarize
         if policy is None or self._summary_failed:
@@ -477,8 +489,9 @@ class _Run:
         else:
             try:
                 await self.gate.areview_input(text, state=self._state(self.turns, self.messages))
-                if self.emit is not None:
-                    # A streamed run shows the summary, so the output screen sees it too.
+                if self.shown:
+                    # A streamed or logged run shows the summary, so the output
+                    # screen sees it too.
                     await self.gate.areview_output(text)
             except SecurityBlockedError as exc:
                 if self.agent.on_block == "raise":
@@ -821,13 +834,14 @@ class _Run:
     async def _show(self, message: Message) -> None:
         """Emit a turn's text, once the gate's output screen has passed it.
 
-        Only a streamed run shows text between tool calls, so only a streamed
-        run screens it. A blocked text is replaced by :class:`TextWithheld`
-        and the run carries on, unless ``on_block="raise"``; the turn keeps its
-        text, which the model reads again, but no copy a stream yields shows it.
+        Only a streamed run, or one with a run log, shows text between tool
+        calls, so only those screen it. A blocked text is replaced by
+        :class:`TextWithheld` and the run carries on, unless
+        ``on_block="raise"``; the turn keeps its text, which the model reads
+        again, but no copy a stream yields or a log records shows it.
         """
         text = message.text
-        if self.emit is None or not text:
+        if not self.shown or not text:
             return
         try:
             await self.gate.areview_output(text)
@@ -835,9 +849,11 @@ class _Run:
             if self.agent.on_block == "raise":
                 raise
             hide_text(message)
-            self.emit(TextWithheld(self.turns, tuple(exc.threats)))
+            if self.emit is not None:
+                self.emit(TextWithheld(self.turns, tuple(exc.threats)))
             return
-        self.emit(TextEvent(self.turns, text))
+        if self.emit is not None:
+            self.emit(TextEvent(self.turns, text))
 
     def _answer_unrun(self, message: Message, why: str) -> None:
         """Answer ``message``'s calls without running them, so the transcript
@@ -853,6 +869,43 @@ class _Run:
         if limit is None or len(text) <= limit:
             return text
         return f"{text[:limit]}\n[truncated: {limit} of {len(text)} characters shown]"
+
+    # -- the run log ----------------------------------------------------------------
+
+    def _log(self, record: Callable[[], dict[str, Any]]) -> None:
+        """Append the record ``record()`` builds to the run log, if there is one.
+
+        The log is given its own copy, so it cannot change the run's record (a
+        provider's payloads are shared otherwise). A record that cannot be
+        built or written is reported, and the run carries on as if it had no
+        log.
+        """
+        log = self.log
+        if log is None:
+            return
+        try:
+            log.write(copy.deepcopy(record()))
+        except Exception as exc:  # noqa: BLE001 - a log never changes the run's outcome
+            logger.warning(
+                "%s: run %s was not written to %r: %s",
+                self.agent.name,
+                self.run_id,
+                log,
+                type(exc).__name__,
+            )
+
+    def _log_failure(self, exc: BaseException, duration_s: float) -> None:
+        """Record a run that raised: who, when and what, but nothing it said."""
+        self._log(
+            lambda: error_record(
+                run_id=self.run_id,
+                agent=self.agent.name,
+                model=self.model,
+                error=exc,
+                duration_s=duration_s,
+                usage=self.usage,
+            )
+        )
 
     # -- what a stream shows -------------------------------------------------------
 
