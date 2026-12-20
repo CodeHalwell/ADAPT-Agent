@@ -296,6 +296,21 @@ def test_examples_stay_ahead_of_the_summary() -> None:
     assert len(after) == 3 and after[2].text.startswith("[The conversation so far")
 
 
+def test_a_resumed_session_keeps_its_examples_ahead_of_a_summary() -> None:
+    examples = [{"role": "user", "content": "Q?"}, {"role": "assistant", "content": "A."}]
+    agent, model = _agent(
+        ["first", tool_calls(("lookup", {"order_id": "1"})), "<summary>s</summary>", "done"],
+        few_shot=examples,
+        context=Summarize(trigger_tokens=500),
+    )
+    session = agent.session()
+    session.run("hi")
+    session.run("and now?")  # the history the run resumes from starts with the examples
+    after = model.requests[-1].messages
+    assert [m.text for m in after[:2]] == ["Q?", "A."]
+    assert len(after) == 3 and after[2].text.startswith("[The conversation so far")
+
+
 def test_hooks_see_the_summary_call_and_may_answer_it() -> None:
     purposes: list[str] = []
 

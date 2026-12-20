@@ -32,6 +32,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import tempfile
 import threading
 from collections.abc import AsyncGenerator, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
@@ -164,9 +165,30 @@ class Session:
         return cls(agent, messages=[Message.from_dict(item) for item in messages])
 
     def save(self, path: str | os.PathLike[str]) -> None:
-        """Write the session to ``path`` as JSON."""
-        with open(path, "w", encoding="utf-8") as handle:
-            json.dump(self.to_dict(), handle, ensure_ascii=False, indent=1)
+        """Write the session to ``path`` as JSON.
+
+        The JSON is written in full to a new file beside ``path``, which then
+        replaces it, so a save that fails part-way leaves the last one intact.
+        A new file is readable by its owner only: a conversation can hold
+        personal data.
+        """
+        text = json.dumps(self.to_dict(), ensure_ascii=False, indent=1)
+        target = os.fspath(path)
+        handle, temporary = tempfile.mkstemp(
+            prefix=f".{os.path.basename(target)}.",
+            suffix=".tmp",
+            dir=os.path.dirname(target) or None,
+        )
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as file:
+                file.write(text)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary)
+            raise
 
     @classmethod
     def load(cls, path: str | os.PathLike[str], agent: Agent) -> Session:

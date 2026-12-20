@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from adapt_agent.core import GovernanceGate
-from adapt_agent.core.messages import Message, RawBlock, TextBlock
+from adapt_agent.core.messages import Message, ModelResponse, RawBlock, TextBlock
 from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.harness import (
     Agent,
@@ -240,6 +240,22 @@ def test_a_saved_session_resumes_where_it_left_off(tmp_path: Path) -> None:
     assert resumed.messages == session.messages
     assert resumed.run("and again").output == "second answer"
     assert model2.requests[0].messages[: len(session.messages)] == tuple(session.messages)
+
+
+def test_a_save_that_fails_leaves_the_last_one_intact(tmp_path: Path) -> None:
+    agent, _ = _agent(
+        [reply("first answer"), ModelResponse((TextBlock("x", raw={"sig": b"\\x00"}),), "end_turn")]
+    )
+    session = agent.session()
+    session.run("hello")
+    path = tmp_path / "session.json"
+    session.save(path)
+    saved = path.read_text()
+    session.run("again")  # its reply carries a payload JSON cannot hold
+    with pytest.raises(TypeError):
+        session.save(path)
+    assert path.read_text() == saved
+    assert [p.name for p in tmp_path.iterdir()] == ["session.json"]
 
 
 @pytest.mark.parametrize(

@@ -283,9 +283,14 @@ class _Run:
         await self.gate.areview_input(
             _screened_input(history, input_data), state=self._state(0, history)
         )
-        examples = [] if history else agent.example_messages()
+        examples = agent.example_messages()
+        if history:
+            # A session's history already starts with the examples, if it has them.
+            self._kept = len(examples) if list(history[: len(examples)]) == examples else 0
+            examples = []
+        else:
+            self._kept = len(examples)
         self.messages = [*examples, *history, user]
-        self._kept = len(examples)
         last_text = ""
         pauses = 0
         while True:

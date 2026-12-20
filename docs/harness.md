@@ -459,7 +459,9 @@ the answer, a turn is cut off, or a streamed run is left early, the
 conversation stays as it was. Starting a second run while one is going raises
 `SessionBusyError`.
 
-`save()` writes JSON. `load()` needs the agent to carry on with, since its
+`save()` writes JSON, to a new file that replaces the old one only once it is
+complete, so a save that fails leaves the last one as it was. `load()` needs
+the agent to carry on with, since its
 tools are code; it may use a different model, and blocks from another
 provider are dropped when the history is sent. **A saved session is trusted
 input**: its messages go back to the model, provider blocks included, so keep
