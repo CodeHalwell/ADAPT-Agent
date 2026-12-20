@@ -54,6 +54,7 @@ from adapt_agent.optimization.providers import (
     OpenAIProvider,
     ToolCallingUnsupported,
 )
+from tests.mcp_support import mcp_available, require_mcp
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "mcp_server.py"
 
@@ -578,7 +579,7 @@ def test_parameters_never_reach_an_mcp_server(monkeypatch: pytest.MonkeyPatch) -
     listed, connect = _server(tools=["read", "write"])
     unlisted, other = _server(name="tickets")
     servers: list[Any] = [listed, unlisted]
-    if importlib.util.find_spec("mcp") is not None:
+    if mcp_available():
         servers.append(MCPServer.stdio("no-such-command-anywhere", name="stdio", tools=["echo"]))
         servers.append(MCPServer.http("https://mcp.invalid/mcp", name="web", tools=["search"]))
     agent = Agent(model=ScriptedProvider(), tools=servers)
@@ -712,7 +713,7 @@ def test_mcp_tools_are_in_the_traces_tool_list() -> None:
 
 
 def test_a_stdio_servers_allowlist_and_descriptions_are_tuned(tmp_path: Path) -> None:
-    pytest.importorskip("mcp")
+    require_mcp()
     log = tmp_path / "calls.log"
     server = MCPServer.stdio(
         sys.executable,

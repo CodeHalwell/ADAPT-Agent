@@ -646,6 +646,7 @@ def _real_bedrock(monkeypatch: pytest.MonkeyPatch, model: str, **kw: Any) -> Any
 def test_bedrock_respond_validates_against_the_service_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    pytest.importorskip("botocore")
     from botocore.stub import Stubber
 
     model = "global.anthropic.claude-opus-5-5"
@@ -724,6 +725,7 @@ def test_bedrock_respond_validates_against_the_service_model(
 
 
 def test_bedrock_arespond_through_the_real_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("botocore")
     from botocore.stub import Stubber
 
     provider = _real_bedrock(monkeypatch, "amazon.nova-pro-v1:0", temperature=0.2)
@@ -745,6 +747,7 @@ def test_bedrock_arespond_through_the_real_client(monkeypatch: pytest.MonkeyPatc
 def test_bedrock_settings_are_checked_against_the_real_service_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    pytest.importorskip("botocore")
     from botocore.stub import Stubber
 
     provider = _real_bedrock(monkeypatch, "amazon.nova-pro-v1:0")

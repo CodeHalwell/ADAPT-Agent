@@ -55,6 +55,7 @@ import contextlib
 import copy
 import dataclasses
 import importlib
+import importlib.metadata
 import json
 import logging
 import os
@@ -105,6 +106,24 @@ def _import(module: str) -> Any:
         raise ImportError(
             'MCPServer needs the MCP SDK, the "mcp" package: pip install "adapt-agent[mcp]"'
         ) from exc
+
+
+def _sdk() -> Any:
+    """The MCP SDK's top-level module, checked to be a version the harness
+    works with: 2 or later, as the ``mcp`` extra asks (``mcp.Client`` arrived
+    in 2.0). Another package can bring an older one into the environment, and
+    without this check it would surface as a failed connection."""
+    mcp = _import("mcp")
+    if not hasattr(mcp, "Client"):
+        try:
+            installed = f"version {importlib.metadata.version('mcp')} is"
+        except importlib.metadata.PackageNotFoundError:
+            installed = "an older version is"
+        raise ImportError(
+            'MCPServer needs version 2 or later of the MCP SDK, the "mcp" package, but '
+            f'{installed} installed: pip install "adapt-agent[mcp]"'
+        )
+    return mcp
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -191,14 +210,15 @@ class MCPServer:
             untrusted: See :class:`MCPServer`.
 
         Raises:
-            ImportError: The MCP SDK is not installed.
+            ImportError: The MCP SDK is not installed, or is older than
+                version 2.
         """
-        _import("mcp")
+        _sdk()
         argv = [str(arg) for arg in args]
         environment = None if env is None else {str(k): str(v) for k, v in env.items()}
 
         def connect() -> AbstractAsyncContextManager[Any]:
-            mcp = _import("mcp")
+            mcp = _sdk()
             stdio = _import("mcp.client.stdio")
             params = mcp.StdioServerParameters(command=command, args=argv, env=environment, cwd=cwd)
             return mcp.Client(stdio.stdio_client(params), cache=None)  # type: ignore[no-any-return]
@@ -236,16 +256,17 @@ class MCPServer:
             untrusted: See :class:`MCPServer`.
 
         Raises:
-            ImportError: The MCP SDK is not installed.
+            ImportError: The MCP SDK is not installed, or is older than
+                version 2.
         """
-        _import("mcp")
+        _sdk()
         if not isinstance(url, str) or not url:
             raise ValueError("url must be a non-empty string")
         sent = {str(k): str(v) for k, v in (headers or {}).items()}
 
         @contextlib.asynccontextmanager
         async def connect() -> AsyncIterator[Any]:
-            mcp = _import("mcp")
+            mcp = _sdk()
             httpx2 = _import("httpx2")
             transport = _import("mcp.client.streamable_http")
             timeouts = httpx2.Timeout(_HTTP_TIMEOUT, read=_HTTP_READ_TIMEOUT)
