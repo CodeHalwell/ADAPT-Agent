@@ -50,7 +50,7 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncGenerator, Callable, Coroutine, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from adapt_agent.core.governance import ALLOW, ASK, BLOCK, GovernanceGate, ToolDecision
 from adapt_agent.core.messages import (
@@ -99,6 +99,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_T = TypeVar("_T")
+
 #: What the model is shown in place of a result the gate withheld. ``{tool}``
 #: is the tool's name and ``{threats}`` the gate's threat labels -- never any of
 #: the result itself.
@@ -108,6 +110,11 @@ WITHHELD = "[withheld by ADAPT-Agent: the result of {tool!r} was flagged: {threa
 OPERATION = "harness.run"
 
 _TIMEOUTS = (asyncio.TimeoutError, TimeoutError)
+
+
+class _DeadlineReached(Exception):
+    """The run's time limit cut off what was running (see ``_Run._by_deadline``)."""
+
 
 #: ``gen_ai.provider.name`` for each built-in provider the GenAI semantic
 #: conventions name; a chat span for any other leaves it out.
@@ -287,6 +294,8 @@ class _Run:
                 if self.summarize is not None:
                     await self._maybe_summarize()
                 response = await self._call_model()
+            except _DeadlineReached:
+                return last_text, "timeout"
             except _TIMEOUTS:
                 if self._expired():
                     return last_text, "timeout"
@@ -333,12 +342,27 @@ class _Run:
     async def _call_model(
         self, messages: Sequence[Message] | None = None, purpose: str = "turn"
     ) -> ModelResponse:
+        return await self._by_deadline(self._ask_model(messages, purpose))
+
+    async def _by_deadline(self, work: Coroutine[Any, Any, _T]) -> _T:
+        """``work``'s result, within the run's time limit.
+
+        Raises :class:`_DeadlineReached` if the limit cut it off. The limit's
+        own timeout says so: reading the clock afterwards would not do, as
+        asyncio runs a timer up to one clock tick early (about 16 ms on
+        Windows) and the clock can still read just short of the limit.
+        """
         remaining = self._remaining()
-        asked = self._ask_model(messages, purpose)
-        response: ModelResponse = await (
-            asyncio.wait_for(asked, remaining) if remaining is not None else asked
-        )
-        return response
+        if remaining is None:
+            return await work
+        scope = asyncio.timeout(remaining)
+        try:
+            async with scope:
+                return await work
+        except TimeoutError as exc:
+            if scope.expired():
+                raise _DeadlineReached from exc
+            raise
 
     async def _ask_model(
         self, messages: Sequence[Message] | None = None, purpose: str = "turn"
@@ -537,11 +561,10 @@ class _Run:
 
     async def _bounded(self, handled: Coroutine[Any, Any, _Outcome]) -> _Outcome | None:
         """``handled`` within the run's deadline; ``None`` if the deadline cut it off."""
-        remaining = self._remaining()
         try:
-            outcome = await (
-                asyncio.wait_for(handled, remaining) if remaining is not None else handled
-            )
+            outcome = await self._by_deadline(handled)
+        except _DeadlineReached:
+            return None
         except _TIMEOUTS:
             if not self._expired():
                 raise

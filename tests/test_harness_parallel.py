@@ -224,6 +224,32 @@ def test_the_run_deadline_cuts_off_slow_calls_in_a_group() -> None:
     assert answers[1].is_error and "time limit" in answers[1].content
 
 
+@pytest.mark.parametrize("keys", [("quick", "slow"), ("slow",)])
+def test_the_deadline_cuts_off_calls_while_the_clock_still_reads_just_short_of_it(
+    monkeypatch: pytest.MonkeyPatch, keys: tuple[str, ...]
+) -> None:
+    """asyncio runs a timer up to one clock tick early (about 16 ms on
+    Windows), so the clock can still read just short of the deadline when the
+    deadline has cut a call off. That is the deadline, not an error."""
+    from adapt_agent.harness import loop as harness_loop
+
+    monkeypatch.setattr(harness_loop._Run, "_expired", lambda self: False)
+
+    @tool(parallel_safe=True)
+    async def read(key: str) -> str:
+        """Read a key."""
+        await asyncio.sleep(0 if key == "quick" else 5)
+        return key
+
+    agent, _ = _agent([_reads(*keys), reply("never")], tools=[read], max_seconds=0.3)
+    started = time.monotonic()
+    result = agent.run("go")
+    assert time.monotonic() - started < 2
+    assert result.stop_reason == "timeout"
+    answers = result.messages[-1].tool_results
+    assert answers[-1].is_error and "time limit" in answers[-1].content
+
+
 def test_a_single_parallel_safe_call_runs_like_any_other() -> None:
     overlap = Overlap()
     agent, model = _agent([_reads("a"), reply("done")], tools=overlap.tools())

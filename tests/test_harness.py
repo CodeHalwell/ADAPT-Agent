@@ -995,6 +995,29 @@ def test_max_seconds() -> None:
     assert result.messages[-1].tool_results[0].is_error
 
 
+@pytest.mark.parametrize("clock_behind", [False, True])
+def test_max_seconds_cuts_off_a_slow_model_call(
+    monkeypatch: pytest.MonkeyPatch, clock_behind: bool
+) -> None:
+    """Also when the clock still reads just short of the deadline as it fires
+    (asyncio runs a timer up to one clock tick early: about 16 ms on Windows)."""
+    if clock_behind:
+        from adapt_agent.harness import loop as harness_loop
+
+        monkeypatch.setattr(harness_loop._Run, "_expired", lambda self: False)
+
+    def slow(request: Any) -> Any:
+        time.sleep(0.4)
+        return reply("too late")
+
+    agent, _ = _agent(slow, max_seconds=0.1)
+    started = time.monotonic()
+    result = agent.run("go")
+    assert result.stop_reason == "timeout"
+    assert result.output == "" and result.trajectory.steps == 0
+    assert time.monotonic() - started < 2
+
+
 def test_long_results_are_cut_before_they_join_the_history() -> None:
     agent, model = _agent(
         [tool_calls(("act", {"target": "x"})), reply("ok")],
