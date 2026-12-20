@@ -55,15 +55,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     checked and screened by the gate like any tool, reads a skill's
     instructions and files. Which skills the agent has, and their
     descriptions, are tunable parameters.
+  - **Model-call spans.** With an observer, each call to the provider is
+    recorded with the model asked for and the one that answered, the tokens
+    used and the stop reason, and exported as a GenAI `chat` span (Gemini's
+    as `generate_content`).
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
-  `ModelResponse`, implemented for `AnthropicProvider` and `OpenAIProvider`.
-  Provider blocks the harness does not interpret, such as thinking blocks, are
-  sent back exactly as they arrived. `tunable_settings()` lists the request
+  `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,
+  `GeminiProvider` (with the `google-genai` package) and the new
+  `OpenAIResponsesProvider`. Provider blocks the harness does not interpret,
+  such as thinking blocks, reasoning items and thought signatures, are sent
+  back exactly as they arrived; another provider's turns are rebuilt from
+  their text, tool calls and results. `tunable_settings()` lists the request
   settings an optimiser may tune for the provider's model. Other providers
   raise `ToolCallingUnsupported`. `AnthropicProvider` sends a request with
   `betas` through the SDK's beta Messages API, counts the tokens a server-side
   compaction used, and treats a compaction pause as a paused turn.
+- **`OpenAIResponsesProvider`** (`"openai_responses"`): the OpenAI Responses
+  API, for completion, structured output and tool calling. Requests are
+  stateless (`store=False`) and ask for encrypted reasoning, so a reasoning
+  model keeps its reasoning across tool calls without anything stored on
+  OpenAI's side.
+- `AgentObserver.chat_span()` and `get_model_calls()` record model calls; the
+  OpenTelemetry bridge exports them with the GenAI request and response model,
+  token usage and finish reason attributes.
 - `Skill.from_path()` and `find_skills()` load skills from any directory, such
   as `.claude/skills`, listing only the skill's own files.
 - `adapt_agent.core.messages`: the provider-neutral message types these use.

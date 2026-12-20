@@ -448,7 +448,7 @@ order, with their arguments. See [Running Evals](evals.md#trajectory-tool-call-e
 
 `AgentObserver(max_logs=1000, max_traces=1000, max_metrics=1000, max_events_per_trace=1000, max_metric_names=1000, *, max_text_length=10000, max_error_length=200, redactor=None, otel=False, record_error_messages=False)`
 
-Records traces, events, logs, metrics, refusals and tool verdicts with bounded
+Records traces, events, logs, metrics, refusals, tool verdicts and model calls with bounded
 storage and log-poisoning defenses. `otel=True` (or a `Tracer`, or an
 `OTelBridge`) mirrors them into OpenTelemetry spans; it needs the `otel` extra.
 See [Observability](observability.md#agentobserver).
@@ -465,6 +465,9 @@ Key methods:
 - `record_tool_decision(agent_id, decision, *, phase="call", parent_id=None, tool_call_id=None, metadata=None) -> dict`
   — one `ToolDecision` as a zero-length tool span; read them back with
   `get_tool_decisions(agent_id=None, tool_name=None, limit=None)`.
+- `chat_span(agent_id, model, *, provider=None, operation="chat", parent_id=None, purpose=None, metadata=None)`
+  — context manager timing one model call; `span.record(response)`; read them
+  back with `get_model_calls(agent_id=None, limit=None)`.
 - `log_event(trace_id, event_type, description, metadata=None)`
 - `log(level, message, agent_id=None, metadata=None)`
 - `record_metric(metric_name, value)` — rejects NaN and infinity

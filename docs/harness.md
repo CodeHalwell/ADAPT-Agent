@@ -65,10 +65,22 @@ print(result.output)
 print(result.stop_reason, result.trajectory.tool_names, result.cost_usd)
 ```
 
-`model` takes a provider object or a string: `"anthropic"`, `"openai"`, or
-either with a model id after a colon. It must be a provider that supports
-tool calling; in 0.9.0 that is `AnthropicProvider` and `OpenAIProvider` (and
-providers built on it). Any other raises `ToolCallingUnsupported`.
+`model` takes a provider object or a string: a provider name, optionally
+with a model id after a colon (`"anthropic"`, `"openai:<model>"`). It must be
+a provider with tool calling. Any other raises `ToolCallingUnsupported`:
+
+| Provider | Name | Notes |
+|---|---|---|
+| `AnthropicProvider` | `anthropic` | Thinking blocks go back with their signatures. |
+| `OpenAIProvider` | `openai` | Chat Completions. The OpenAI-compatible providers built on it (`azure_openai`, `groq`, `together`, `openrouter`, `ollama`) have it too, as far as their servers support tools. |
+| `OpenAIResponsesProvider` | `openai_responses` | The Responses API. Its requests are stateless (`store=False`) and ask for encrypted reasoning, so a reasoning model keeps its reasoning from one tool call to the next. Pass `settings={"store": True}` to keep responses on OpenAI's side instead. |
+| `GeminiProvider` | `gemini` | Needs the `google-genai` package (the legacy `google-generativeai` one has no tool calling). Function calls go back with their thought signatures. |
+
+A conversation can move from one provider to another (a session saved with
+one and continued with another, say). Text, tool calls and their results are
+rebuilt in the new provider's format; anything only the first provider can
+read, such as its reasoning, is dropped. Gemini may refuse a function call it
+did not make itself, as it carries no thought signature.
 
 `agent.run()` is synchronous and works inside a running event loop.
 `await agent.arun()` is the async version.
@@ -654,7 +666,7 @@ The agent declares its own tunable parameters, bound to its own fields, so
 |---|---|---|
 | `<name>.system_prompt` | prompt | The current prompt and `system_prompt_candidates`. |
 | `<name>.model` | model | The current model and `model_candidates`. |
-| `<name>.<setting>` | hyperparameter | What the provider offers: `effort` for current Claude models, `temperature` for OpenAI models that accept it. |
+| `<name>.<setting>` | hyperparameter | What the provider offers: `effort` for current Claude models and OpenAI reasoning models on the Responses API, `thinking_level` for Gemini 3 models, `temperature` for models that accept it. |
 | `<name>.max_turns` | hyperparameter | 1 to twice the current value. |
 | `<name>.tools` | tool | The tool set with one tool dropped at a time. An optimiser can only choose among the tools the agent was given, never add one. |
 | `<name>.tool.<tool>.description` | prompt | Proposed by the optimiser. |
@@ -670,16 +682,29 @@ Any optimiser works on it. Example 20 tunes the system prompt with
 ## Tracing
 
 Pass `observer=AgentObserver(...)` and each run records one trace (its
-`trace_id` is `result.run_id`) and one tool span per tool call, with the gate's
-verdicts on it, exactly as the framework bindings do. The
-[OpenTelemetry bridge](observability.md#opentelemetry-bridge) exports them
-unchanged.
+`trace_id` is `result.run_id`), one tool span per tool call with the gate's
+verdicts on it, exactly as the framework bindings do, and one model-call span
+per call to the provider:
+
+```text
+invoke_agent support
+├── chat <model>                 purpose "turn"
+├── execute_tool lookup_order
+├── chat <model>                 purpose "summary"
+└── chat <model>                 purpose "turn"
+```
+
+A model-call span carries the model asked for and the one that answered, the
+tokens used and the stop reason (read them back with
+`observer.get_model_calls()`), never the conversation itself. A call a
+`before_model` hook answered made no call to the provider, so it has no span.
+The [OpenTelemetry bridge](observability.md#opentelemetry-bridge) exports them
+all with the GenAI semantic conventions' attributes (Gemini's calls are
+`generate_content` spans, as the conventions name them).
 
 ---
 
 ## Not yet available
 
-Planned, and listed in the design: more providers (Gemini, the OpenAI
-Responses API) with a `chat` span for each model call, run logs that can be
-harvested into golden datasets, sub-agents, MCP tools and taint tracking of
-untrusted results.
+Planned, and listed in the design: run logs that can be harvested into golden
+datasets, sub-agents, MCP tools and taint tracking of untrusted results.

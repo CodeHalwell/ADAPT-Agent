@@ -329,8 +329,11 @@ Claude models, the earlier thinking blocks too.
 
 Each run gets one `invoke_agent` trace and each tool call one `execute_tool`
 span, through `AgentObserver.start_trace` and `tool_span` exactly as the
-bindings use them, so the OpenTelemetry bridge works unchanged. A `chat` span
-for each model call comes in M2.
+bindings use them, so the OpenTelemetry bridge works unchanged. Each call to
+the provider gets a `chat` span (`generate_content` for Gemini, as the GenAI
+conventions name it) through `AgentObserver.chat_span`, with the requested and
+answering model, token usage and finish reason; a call a `before_model` hook
+answered gets none.
 
 ## Using it
 
@@ -434,9 +437,7 @@ print(target.describe())        # exactly the declared parameters
 
 ### M2: longer runs
 
-*Status: hooks, concurrent execution, streaming, sessions, context
-management and skills are built (`docs/harness.md` describes them). The extra
-providers and tracing are next.*
+*Status: built. `docs/harness.md` describes all of it.*
 
 - **Streaming,** as an async iterator of events, with each turn's text screened
   before it is emitted.
