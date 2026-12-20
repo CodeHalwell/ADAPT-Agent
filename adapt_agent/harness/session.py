@@ -100,18 +100,19 @@ class Session:
 
     # -- running ----------------------------------------------------------------
 
-    def run(self, input_data: Any) -> RunResult:
+    def run(self, input_data: Any, *, deps: Any = None) -> RunResult:
         """Send ``input_data`` and wait for the answer; see :meth:`Agent.run
-        <adapt_agent.harness.Agent.run>`."""
+        <adapt_agent.harness.Agent.run>`. ``deps`` are this run's own: a
+        session never keeps or saves them."""
         with self._busy():
-            return self._keep(self.agent.run(input_data, history=self._messages))
+            return self._keep(self.agent.run(input_data, history=self._messages, deps=deps))
 
-    async def arun(self, input_data: Any) -> RunResult:
+    async def arun(self, input_data: Any, *, deps: Any = None) -> RunResult:
         """Async twin of :meth:`run`."""
         with self._busy():
-            return self._keep(await self.agent.arun(input_data, history=self._messages))
+            return self._keep(await self.agent.arun(input_data, history=self._messages, deps=deps))
 
-    async def astream(self, input_data: Any) -> AsyncGenerator[Event, None]:
+    async def astream(self, input_data: Any, *, deps: Any = None) -> AsyncGenerator[Event, None]:
         """Send ``input_data`` and yield the run's events; see
         :meth:`Agent.astream <adapt_agent.harness.Agent.astream>`. The
         conversation moves on when :class:`~adapt_agent.harness.events.RunFinished`
@@ -122,7 +123,7 @@ class Session:
             # Closed here, inside the lock: left to the garbage collector, the
             # run would carry on (its tools included) after the lock was free.
             async with contextlib.aclosing(
-                loop.stream(self.agent, input_data, self._messages, keep=self._keep)
+                loop.stream(self.agent, input_data, self._messages, keep=self._keep, deps=deps)
             ) as events:
                 async for event in events:
                     yield event

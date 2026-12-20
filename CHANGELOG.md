@@ -64,6 +64,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     recorded with the model asked for and the one that answered, the tokens
     used and the stop reason, and exported as a GenAI `chat` span (Gemini's
     as `generate_content`).
+  - **Dependencies** (`deps=` on `run`, `arun`, `astream` and a session's
+    runs). A tool parameter annotated `RunContext` is given the run's deps,
+    id, turn, and usage and cost so far; it is left out of the tool's schema,
+    and the model cannot set it. Hooks find the deps in `HookContext.deps`.
+    Deps are passed by reference and never recorded.
+    `Agent(instructions=...)` takes a function of the `RunContext`, whose text
+    is added to the end of that run's system prompt once the gate's input
+    check has passed it.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,
