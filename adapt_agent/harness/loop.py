@@ -9,7 +9,8 @@ One run, in order::
                                                 SecurityBlockedError; passed -> added to the
                                                 end of this run's system prompt
     (MCP servers: connect, list each server's tools once, and
-     gate.review_input(each tool's name, description and schema); blocked -> left out)
+     gate.review_input(each tool's name, description and schema); blocked -> left out;
+     passed -> offered, with the agent's own description for it if it has one)
     each turn:
         (before each model call, a summary's included: budget spent -> stop)
         (Summarize policy, once the conversation is long enough: the model
@@ -322,8 +323,16 @@ class _Run:
         )
         self.run_id = uuid.uuid4().hex
         offered = agent.run_tools()
+        # Only what is offered: a call to any other name (a pooled tool not
+        # switched on, say) is answered as a call to an unknown tool.
         self.tools: dict[str, Tool] = {t.name: t for t in offered}
         self.specs = tuple(t.spec() for t in offered)
+        # The MCP servers this run connects to, and the descriptions it offers
+        # in place of theirs, fixed when it starts.
+        self.servers = agent.run_servers()
+        self.mcp_descriptions = dict(agent.mcp_descriptions)
+        # The tools the run may offer, as known before any server is reached.
+        self.declared_tools = agent.run_tool_names()
         self.system = agent.system_text()
         self.settings = agent.request_settings()
         self.messages: list[Message] = []
@@ -401,12 +410,10 @@ class _Run:
             self.deadline = started + self.agent.max_seconds
         observer = self.observer
         if observer is not None:
-            observer.start_trace(
-                self.run_id,
-                self.agent.name,
-                OPERATION,
-                {"model": self.model, "tools": list(self.tools)},
-            )
+            metadata: dict[str, Any] = {"model": self.model, "tools": list(self.declared_tools)}
+            if self.servers:
+                metadata["mcp_servers"] = [server.name for server in self.servers]
+            observer.start_trace(self.run_id, self.agent.name, OPERATION, metadata)
         try:
             async with mcp_connections(self.agent.name) as connections:
                 # The MCP connections the run opens close as its turns end, however they end.
@@ -467,7 +474,7 @@ class _Run:
         self.messages = [*examples, *history, user]
         try:
             await self._by_deadline(self._instruct(history))
-            if agent.mcp_servers:
+            if self.servers:
                 await self._by_deadline(self._open_mcp(connections))
         except _DeadlineReached:
             return "", "timeout"
@@ -577,11 +584,14 @@ class _Run:
         """Load the agent's MCP tools (see :mod:`adapt_agent.harness.mcp`).
 
         The servers' connections join ``connections``. Each tool is screened
-        by the gate's input check before it is offered; the verdicts that found
-        something open the run's decisions. The tool set is fixed from here on.
+        by the gate's input check, on what the server sent, before it is
+        offered; the verdicts that found something open the run's decisions.
+        A tool that passes is then offered with the agent's own description
+        for it, if it has one (your text, as your own tools' descriptions are).
+        The tool set is fixed from here on, and the trace notes it.
         """
         tools, verdicts = await open_toolsets(
-            self.agent.mcp_servers,
+            self.servers,
             connections,
             self.gate,
             taken=self.tools,
@@ -589,8 +599,19 @@ class _Run:
         )
         self.decisions.extend(verdicts)
         for item in tools:
+            text = self.mcp_descriptions.get(item.name)
+            if text:
+                item.description = text
             self.tools[item.name] = item
         self.specs = (*self.specs, *(item.spec() for item in tools))
+        if self.observer is not None:
+            names = [item.name for item in tools]
+            self.observer.log_event(
+                self.run_id,
+                "mcp_tools",
+                f"{len(names)} MCP tool(s) loaded",
+                metadata={"tools": names},
+            )
 
     async def _call_model(
         self, messages: Sequence[Message] | None = None, purpose: str = "turn"
