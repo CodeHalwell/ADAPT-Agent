@@ -216,6 +216,7 @@ _TESTS_CLAUDE = _binding_tests("claude_agent", "claude_hooks_stubbed")
 _TESTS_HARNESS = _tests("harness", "harness_properties")
 _TESTS_HARNESS_MCP = _tests("harness_mcp")
 _TESTS_HARNESS_OPTIMIZE = _tests("harness_optimize")
+_TESTS_HARNESS_TAINT = _tests("harness_taint")
 _TESTS_PROVIDER_CONTRACTS = _tests("provider_sdk_contracts", "optimize_providers")
 _TESTS_LANGGRAPH = _binding_tests("langgraph")
 _TESTS_CREWAI = _binding_tests("crewai")
@@ -2738,6 +2739,91 @@ MUTANTS: tuple[Mutant, ...] = (
         "context, usage=self.usage, cost_usd=self.spend.cost",
         "a hook is given a copy of the run's usage, never the run's own",
         tests=("tests/test_harness_subagents.py",),
+    ),
+    Mutant(
+        "harness-taint-result-untracked",
+        _HARNESS_LOOP,
+        "            self.taint.read(call.name)\n",
+        "            pass\n",
+        "a result from an untrusted tool that the gate passed taints the run",
+        tests=_TESTS_HARNESS_TAINT,
+    ),
+    Mutant(
+        "harness-taint-not-in-state",
+        _HARNESS_LOOP,
+        "            **self.taint.state(),\n",
+        "",
+        "the run's taint level and sources reach the state policy rules see",
+        tests=_TESTS_HARNESS_TAINT,
+    ),
+    Mutant(
+        "harness-taint-withheld-result-taints",
+        _HARNESS_LOOP,
+        "        if tool.untrusted:\n"
+        "            # Only now that the check has passed it, and before any later call\n"
+        "            # is checked: the model will read this result.\n"
+        "            self.taint.read(call.name)\n",
+        "",
+        "only a result the gate's result check passed taints the run; a withheld one does not",
+        extra=(
+            (
+                '        self._record(GateVerdict("result", call.id, verdict), place)\n',
+                '        self._record(GateVerdict("result", call.id, verdict), place)\n'
+                "        if tool.untrusted:\n"
+                "            self.taint.read(call.name)\n",
+            ),
+        ),
+        tests=_TESTS_HARNESS_TAINT,
+    ),
+    Mutant(
+        "harness-taint-group-past-untrusted",
+        _HARNESS_LOOP,
+        "            if self._untrusted(group[-1]):\n"
+        "                break  # its taint reaches every check after it\n",
+        "",
+        "a call after an untrusted call in a parallel group is checked with its taint",
+        tests=_TESTS_HARNESS_TAINT,
+    ),
+    Mutant(
+        "harness-taint-history-unjudged",
+        _HARNESS_LOOP,
+        "        for source in from_history(history[start:], self._trusted):\n"
+        "            self.taint.read(source)\n",
+        "",
+        "untrusted content in a history of unknown provenance taints the run",
+        tests=_TESTS_HARNESS_TAINT,
+    ),
+    Mutant(
+        "harness-taint-history-unknown-tool-trusted",
+        _HARNESS_LOOP,
+        "                return not server.untrusted\n        return False\n",
+        "                return not server.untrusted\n        return True\n",
+        "a history result from a tool the agent does not have counts as untrusted",
+        tests=_TESTS_HARNESS_TAINT,
+    ),
+    Mutant(
+        "harness-taint-carried-ignored",
+        _HARNESS_LOOP,
+        "            self.taint.add(*self.carried)\n",
+        "",
+        "a run starts with the taint its session carries",
+        tests=_TESTS_HARNESS_TAINT,
+    ),
+    Mutant(
+        "harness-taint-session-forgets",
+        "adapt_agent/harness/session.py",
+        "        self._taint = (result.taint_level, tuple(result.taint_sources))\n",
+        "",
+        "a session keeps each run's taint for the next run",
+        tests=_TESTS_HARNESS_TAINT,
+    ),
+    Mutant(
+        "harness-taint-saved-session-drops",
+        "adapt_agent/harness/session.py",
+        '            session._taint = from_data(data["taint"])\n',
+        "            pass\n",
+        "a loaded session carries the taint it was saved with",
+        tests=_TESTS_HARNESS_TAINT,
     ),
     Mutant(
         "hook-langgraph-model-input",

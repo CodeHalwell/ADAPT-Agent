@@ -10,6 +10,7 @@ from adapt_agent.core.messages import Message, messages_to_dicts
 from adapt_agent.harness.tools import to_jsonable
 from adapt_agent.optimization.extractors import Trajectory
 from adapt_agent.optimization.providers import TokenUsage
+from adapt_agent.security.taint_tracker import TaintLevel
 
 #: Every value :attr:`RunResult.stop_reason` can take.
 RUN_STOP_REASONS = frozenset(
@@ -150,6 +151,12 @@ class RunResult:
             agent's own, or one of its fallbacks.
         fallback_calls: Model calls a fallback answered, summaries included
             (``0`` when the agent's own provider answered every one).
+        taint_level: How tainted the conversation is by untrusted content
+            (see :mod:`~adapt_agent.harness.taint`): ``UNTAINTED`` unless the
+            model has read a result from an untrusted tool, in this run or one
+            its history came from.
+        taint_sources: The names of the tools whose results tainted it, in
+            the order they first did; never any of the content.
     """
 
     output: str
@@ -167,6 +174,8 @@ class RunResult:
     data: Any = None
     provider: str = ""
     fallback_calls: int = 0
+    taint_level: TaintLevel = TaintLevel.UNTAINTED
+    taint_sources: tuple[str, ...] = ()
 
     #: Lets ``adapt_agent.optimization.extractors`` recognise a run result
     #: without importing the harness. A plain dataclass would otherwise be read
@@ -180,6 +189,11 @@ class RunResult:
     def blocked(self) -> list[GateVerdict]:
         """The verdicts that refused a call or withheld a result."""
         return [verdict for verdict in self.decisions if verdict.blocked]
+
+    @property
+    def tainted(self) -> bool:
+        """Whether the model has read untrusted content (see :attr:`taint_level`)."""
+        return self.taint_level is not TaintLevel.UNTAINTED
 
     def to_record(self) -> dict[str, Any]:
         """The run as JSON-safe data, for a JSONL log."""
@@ -198,6 +212,8 @@ class RunResult:
                 "calls": self.usage.calls,
             },
             "cost_usd": self.cost_usd,
+            "taint_level": self.taint_level.name,
+            "taint_sources": list(self.taint_sources),
             "trajectory": {
                 "steps": self.trajectory.steps,
                 "tool_calls": [to_jsonable(call.to_dict()) for call in self.trajectory.tool_calls],

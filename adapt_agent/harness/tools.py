@@ -105,8 +105,11 @@ class Tool:
             is told it timed out. A plain function keeps running on its worker
             thread after that (Python cannot stop a thread), so a tool that must
             stop should enforce its own deadline.
-        untrusted: Mark the tool's results as a taint source (reserved; the
-            gate screens every result regardless).
+        untrusted: The tool's results are untrusted content (a web page, an
+            email): once one has passed the gate's result check, the run is
+            tainted, and policy rules see it in ``state`` (see
+            :mod:`adapt_agent.harness.taint`). The gate screens every result
+            regardless.
         enabled: Whether an agent given the tool offers it from the start.
             ``False`` puts it in the agent's tool pool: it is not offered to
             the model, and a call to it is refused as a call to an unknown
