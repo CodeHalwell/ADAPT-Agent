@@ -137,6 +137,7 @@ Options:
 | `strict=True` | Sends a strict schema (every property required, optional ones nullable) for providers with strict decoding. Arguments are still validated leniently, so a model that leaves out an optional argument is not refused. |
 | `timeout=` | Seconds the call may take. A tool that runs over is reported to the model as timed out. |
 | `parallel_safe=True` | The tool only reads, so calls to it that come one after another in a turn may run at the same time (see [Running tools concurrently](#running-tools-concurrently)). |
+| `enabled=False` | Puts the tool in the agent's pool: it is not offered until `<name>.tools` switches it on (see [The search space](#the-search-space)). |
 
 **Arguments are validated before anything else.** The model's arguments are
 checked against the schema, then converted to the annotated types (a dict
@@ -1144,8 +1145,21 @@ agent = Agent(
 
 `await server.list_tools(gate=agent.gate)` connects, lists and screens exactly
 as a run does, then disconnects, and returns the tools a run would be offered.
-The optimiser does not see MCP tools yet: `parameters()` covers the agent's
-own tools.
+
+**Tuning.** `parameters()` never connects to a server, so it knows a server's
+tools only by its allowlist. For a server given `tools=[...]`, the tools it
+names join `<name>.tools`, so an optimiser can switch them off, and each gets a
+`<name>.tool.mcp__<server>__<tool>.description` parameter:
+
+- A tool switched off is not offered, and a call to it is refused as a call to
+  an unknown tool. A server with none left is not connected to.
+- A description set this way (by you or by an optimiser) is offered in place
+  of the server's when the tools load. It is your text, as your own tools'
+  descriptions are. The server's own description is still screened by the
+  gate first, and a tool the gate blocks stays out whatever its description.
+- The parameter reads `None`, meaning the server's own description, until one
+  is set, and `None` sets it back.
+- A server without an allowlist adds no parameters.
 
 ---
 
@@ -1285,18 +1299,100 @@ The agent declares its own tunable parameters, bound to its own fields, so
 | Parameter | Kind | Candidates |
 |---|---|---|
 | `<name>.system_prompt` | prompt | The current prompt and `system_prompt_candidates`. |
-| `<name>.model` | model | The current model and `model_candidates`. |
+| `<name>.model` | model | The current model, the one the agent was built with, and `model_candidates`, which may be on other providers (see [The search space](#the-search-space)). |
 | `<name>.<setting>` | hyperparameter | What the provider offers: `effort` for current Claude models and OpenAI reasoning models on the Responses API, `thinking_level` for Gemini 3 models, `temperature` for models that accept it. |
 | `<name>.max_turns` | hyperparameter | 1 to twice the current value. |
-| `<name>.tools` | tool | The tool set with one tool dropped at a time. An optimiser can only choose among the tools the agent was given, never add one. |
-| `<name>.tool.<tool>.description` | prompt | Proposed by the optimiser. |
+| `<name>.tools` | tool | The tool set with one tool dropped at a time, and with each pooled tool added. An optimiser can only choose among the tools the agent was given (its pool, and the tools its MCP servers' allowlists name), never add one. |
+| `<name>.tool.<tool>.description` | prompt | Proposed by the optimiser. Pooled tools and [MCP tools](#mcp-tools) have one too. |
 | `<name>.skills` | skill | The skill set with one skill dropped at a time. As with tools, an optimiser can only choose among the skills the agent was given. |
 | `<name>.skill.<skill>.description` | prompt | Proposed by the optimiser. |
 | `<name>.few_shot` | few-shot | Example turns, or a block of text appended to the system prompt. |
 | `<name>.output_retries` | hyperparameter | 0 to 3, for an agent with an `output_type`. |
+| `<name>.context.summarize.trigger_tokens` | hyperparameter | A quarter of the current trigger up to the trigger itself, in steps of a quarter, for an agent with a `Summarize` policy. |
+| `<name>.context.max_tool_result_chars` | hyperparameter | A quarter of the current limit up to twice it, for an agent with `max_tool_result_chars`. |
 
 Any optimiser works on it. Example 20 tunes the system prompt with
 `GridSearchOptimizer`.
+
+### The search space
+
+Models from other providers, a pool of tools and the context settings widen
+what an optimiser can try. Each parameter is declared only when the agent uses
+the feature behind it.
+
+```python
+from adapt_agent.harness import Agent, ScriptedProvider, Summarize, tool
+from adapt_agent.optimization import OptimizableAgent
+
+
+@tool
+def lookup_order(order_id: str) -> str:
+    """The status of an order."""
+    return f"Order {order_id} shipped on Monday."
+
+
+@tool(enabled=False)
+def escalate(reason: str) -> str:
+    """Hand the conversation to a person."""
+    return "A person will reply within a day."
+
+
+agent = Agent(
+    model=ScriptedProvider(["Order 42 shipped on Monday."], model="small"),
+    settings={"effort": "low", "max_tokens": 2_000},
+    tools=[lookup_order, escalate],
+    context=Summarize(trigger_tokens=80_000),
+    max_tool_result_chars=8_000,
+    model_candidates=["large", "anthropic:claude-haiku-5-5"],
+)
+params = {p.name: p for p in agent.parameters()}
+print(params["agent.model"].candidates)  # ['small', 'large', 'anthropic:claude-haiku-5-5']
+print(params["agent.tools"].candidates)  # [['lookup_order'], ['lookup_order', 'escalate']]
+print(params["agent.context.summarize.trigger_tokens"].bounds)  # (20000, 80000)
+
+OptimizableAgent.from_agent(agent).apply(
+    {"agent.model": "anthropic:claude-haiku-5-5", "agent.tools": ["lookup_order", "escalate"]}
+)
+print(agent.provider.name, agent.request_settings())  # anthropic {'max_tokens': 2000}
+```
+
+**One model parameter across providers.** An entry in `model_candidates` is a
+model id of the agent's own provider, `"provider:model"` for any registered
+provider, or a provider object you configured. Choosing a candidate on another
+provider switches the provider each run uses: `agent.provider` changes, and
+`agent.home_provider` stays the one the agent was built with. Retries,
+fallbacks and the budget work as before, and a call is priced for the
+candidate's model.
+
+- **Checked when the agent is built.** Each candidate must have tool calling
+  (`ToolCallingUnsupported` otherwise), and with a cost budget each needs a
+  known price (`ValueError` otherwise), as fallbacks do. Candidates named by a
+  string are built lazily: nothing connects until a run uses one.
+- **Settings stay with their vendor.** `settings=` are written for the
+  provider the agent was built with, and its tunable settings (`<name>.effort`
+  and the like) are that provider's. A candidate from another vendor (another
+  provider `name`) is sent only `max_tokens`, which every provider reads the
+  same way, and a server-side context policy only if its API has one; anything
+  else it needs belongs on the provider object you pass. A candidate from the
+  same vendor is sent all of them.
+- **Only your code chooses a vendor.** A `"provider:model"` value that names a
+  provider not among the candidates is refused, so a tuned config cannot send
+  a run to a vendor the code did not name. A plain model id is always one of
+  the agent's own provider's models.
+- **A model id that contains `:`**, such as Ollama's `mistral:7b`, is written
+  with its provider's name first (`"ollama:mistral:7b"`), so it is not read as
+  Mistral's model `7b`.
+
+**A pool of tools.** A tool defined with `enabled=False` (on `@tool` or
+`Tool`) is in the agent's pool. It is not offered, and a call to it is refused
+as a call to an unknown tool, until `<name>.tools` switches it on. Once it is
+on, it passes the gate like any other tool. `agent.toolbox` holds every tool,
+pooled or not, and `agent.tools` the ones that are offered.
+
+**Context settings.** `<name>.context.summarize.trigger_tokens` never goes
+above the trigger you set, since that was chosen to leave room below the
+model's window. `<name>.context.max_tool_result_chars` may also go up, to
+twice the limit you set.
 
 ---
 
@@ -1322,6 +1418,10 @@ tokens used and the stop reason (read them back with
 it has no span. A retried call has a span for each try, and a call a
 [fallback](#retries-and-fallbacks) answered has the fallback's model on its
 span and a `model_fallback` event on the trace.
+The trace's metadata lists the tools the run may offer (`tools`, with MCP tools
+under the names their servers' allowlists give them) and its MCP servers
+(`mcp_servers`). Once the servers have been listed, an `mcp_tools` event names
+the MCP tools that were loaded.
 The [OpenTelemetry bridge](observability.md#opentelemetry-bridge) exports them
 all with the GenAI semantic conventions' attributes (Gemini's calls are
 `generate_content` spans, as the conventions name them).

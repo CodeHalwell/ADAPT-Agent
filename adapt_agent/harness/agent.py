@@ -22,11 +22,12 @@ from adapt_agent.core.governance import BLOCK, GovernanceGate, ToolDecision
 from adapt_agent.core.messages import Message, ToolUseBlock, messages_from_dicts
 from adapt_agent.harness import loop
 from adapt_agent.harness.budget import Budget, require_price
-from adapt_agent.harness.context import ContextPolicy, as_policies
+from adapt_agent.harness.context import ContextPolicy, as_policies, summarizer
 from adapt_agent.harness.context import request_settings as context_settings
 from adapt_agent.harness.events import Event
 from adapt_agent.harness.hooks import Hooks, as_hooks
-from adapt_agent.harness.mcp import MCPServer
+from adapt_agent.harness.mcp import MCPServer, usable_name
+from adapt_agent.harness.mcp import tool_name as mcp_tool_name
 from adapt_agent.harness.output import FINAL_RESULT, OutputValidator, as_validators, output_schema
 from adapt_agent.harness.result import RunResult
 from adapt_agent.harness.run_context import RunContext
@@ -39,11 +40,17 @@ from adapt_agent.optimization.parameters import Parameter, ParameterKind
 from adapt_agent.optimization.providers import (
     ModelProvider,
     ToolCallingUnsupported,
+    available_providers,
     get_provider,
 )
 from adapt_agent.optimization.retry import RetryPolicy
 
 _T = TypeVar("_T")
+
+#: The settings every provider's ``respond`` reads as its own, so the only
+#: ones of :attr:`Agent.settings` a provider from another vendor is sent once
+#: ``<name>.model`` has switched the run to it.
+PORTABLE_SETTINGS = ("max_tokens",)
 
 #: ``approver(decision, call) -> bool`` (or a coroutine function). Return
 #: ``True`` to let the call run; anything else, an exception included, refuses it.
@@ -88,7 +95,9 @@ class Agent:
         tools: :class:`~adapt_agent.harness.tools.Tool` objects or plain
             functions (wrapped with :func:`~adapt_agent.harness.tools.tool`).
             The agent keeps its own copies, so tuning one agent's tool
-            descriptions leaves another's alone. An
+            descriptions leaves another's alone. A tool made with
+            ``enabled=False`` goes in the agent's tool pool: it is not offered
+            until ``<name>.tools`` switches it on (see :meth:`parameters`). An
             :class:`~adapt_agent.harness.mcp.MCPServer` here adds that
             server's tools, loaded at the start of each run (see
             :mod:`adapt_agent.harness.mcp`).
@@ -148,7 +157,10 @@ class Agent:
             one from another vendor cannot be sent the first vendor's own
             blocks (thinking, compaction), so it carries on with less context.
             Its calls are priced for its own model.
-        settings: Request settings for every model call (``{"effort": "high"}``).
+        settings: Request settings for every model call (``{"effort": "high"}``),
+            written for ``model``'s API. A provider from another vendor that
+            ``<name>.model`` switches the run to is sent only
+            :data:`PORTABLE_SETTINGS`.
         context: How long runs stay inside the context window (see
             :mod:`adapt_agent.harness.context`): a
             :class:`~adapt_agent.harness.context.ServerCompaction`,
@@ -165,12 +177,22 @@ class Agent:
             fallbacks included; it is checked before each model call and before
             a reply's tools run. A run that reaches it stops with
             ``stop_reason="budget"``. A cost budget needs a known price for the
-            model and for each fallback, or the agent is not built.
+            model, for each fallback and for each of the ``model_candidates``,
+            or the agent is not built.
         max_tool_result_chars: Longest tool result the model is shown; longer
             ones are cut, with a note saying so, before they join the history.
         max_pause_turns: Most paused turns (``stop_reason="pause_turn"``)
             resumed in one run.
-        model_candidates: Model ids the optimizer may try.
+        model_candidates: Models the optimizer may try, as ``<name>.model``: a
+            model id for ``model``'s own provider (``"claude-haiku-5-5"``), a
+            provider name and model as ``model`` takes them
+            (``"gemini:gemini-3.8-flash"``), or a provider with tool calling,
+            configured as you want it. Choosing one from another provider
+            switches the provider each run uses. Each must have tool calling,
+            and a cost budget needs a price for each, or the agent is not
+            built. Text before the first ``:`` that names a registered
+            provider is read as one, so write an Ollama model such as
+            ``mistral:7b`` as ``"ollama:mistral:7b"``.
         system_prompt_candidates: System prompts the optimizer may try.
     """
 
@@ -207,7 +229,7 @@ class Agent:
         budget: Budget | None = None,
         max_tool_result_chars: int | None = None,
         max_pause_turns: int = 5,
-        model_candidates: Sequence[str] | None = None,
+        model_candidates: Sequence[str | ModelProvider] | None = None,
         system_prompt_candidates: Sequence[str] | None = None,
     ):
         provider = _tool_provider(model)
@@ -248,7 +270,13 @@ class Agent:
         if budget is not None and not isinstance(budget, Budget):
             raise TypeError(f"budget must be a Budget, not {type(budget).__name__}")
 
+        #: The provider each run calls: :attr:`home_provider` unless
+        #: ``<name>.model`` has switched to another of the ``model_candidates``.
         self.provider = provider
+        #: The provider the agent was built with (``model=``): :attr:`settings`
+        #: are written for its API, and a plain model id in ``<name>.model``
+        #: names one of its models.
+        self.home_provider = provider
         self.name = name
         #: The model id sent with each call; tunable as ``<name>.model``.
         self.model_id: str = provider.model
@@ -267,16 +295,36 @@ class Agent:
             if copied.name in toolbox:
                 raise ValueError(f"two tools are named {copied.name!r}")
             toolbox[copied.name] = copied
-        #: Every tool the agent was given; :attr:`tools` is the active subset.
+        #: Every tool the agent was given, its pool included; :attr:`tools` is
+        #: the subset each run offers.
         self.toolbox: dict[str, Tool] = toolbox
-        self.tools: list[Tool] = list(toolbox.values())
+        # A pooled tool (enabled=False) is not offered until <name>.tools
+        # switches it on.
+        self.tools: list[Tool] = [t for t in toolbox.values() if t.enabled]
         if output_type is not None and FINAL_RESULT in toolbox:
             raise ValueError(
                 f"a tool is named {FINAL_RESULT!r}, the name of the tool a typed answer is given "
                 "through"
             )
-        #: The MCP servers whose tools each run loads at its start.
+        #: The MCP servers whose tools each run loads at its start. A server
+        #: given an allowlist is held here with the part of it that
+        #: ``<name>.tools`` has chosen.
         self.mcp_servers: tuple[MCPServer, ...] = tuple(servers.values())
+        # The servers as given, whose allowlists bound what <name>.tools chooses.
+        self._declared_servers: dict[str, MCPServer] = dict(servers)
+        # Each allowlisted MCP tool, by the name a run offers it under:
+        # (server, the server's own name for it). Known without connecting.
+        self._mcp_tools = _allowlisted(servers.values(), taken=toolbox)
+        #: Descriptions a run offers in place of an MCP server's own, by the
+        #: tool's name in the run (``mcp__<server>__<tool>``); tunable as
+        #: ``<name>.tool.<tool>.description`` for allowlisted tools. Like your
+        #: own tools' descriptions they are your text, so the gate does not
+        #: screen them; it still screens what the server sent when the tool
+        #: loads, and a tool it blocks stays out.
+        self.mcp_descriptions: dict[str, str] = {}
+        # The order <name>.tools was last written in, so it reads back as
+        # written: own tools and MCP tools are held apart.
+        self._tool_order: list[str] = []
         skillbox = as_skills(skills)
         if skillbox and LOAD_SKILL in toolbox:
             raise ValueError(f"a tool is named {LOAD_SKILL!r}, the name of the skill tool")
@@ -318,6 +366,14 @@ class Agent:
         require_price(budget, self.settings.get("model") or self.model_id, agent=name)
         for fallback in backups:  # a fallback's calls are priced for its own model
             require_price(budget, fallback.model, agent=name)
+        labels, chosen = _model_candidates(model_candidates, provider)
+        # The providers behind the candidates on another provider, by label.
+        self._candidate_providers: dict[str, ModelProvider] = chosen
+        #: The models ``<name>.model`` may choose, as its values: a plain model
+        #: id is :attr:`home_provider`'s, ``"provider:model"`` another's.
+        self.model_candidates: list[str] = labels
+        for label in labels:  # as for the fallbacks: any of them may answer a run
+            require_price(budget, self._resolve_model(label)[1], agent=name)
         self.max_tool_result_chars = max_tool_result_chars
         self.max_pause_turns = max_pause_turns
         self.on_block = on_block
@@ -328,7 +384,6 @@ class Agent:
         #: Rejected typed answers sent back for another try; tunable as
         #: ``<name>.output_retries``.
         self.output_retries = output_retries
-        self.model_candidates = list(model_candidates or [])
         self.system_prompt_candidates = list(system_prompt_candidates or [])
 
     def __repr__(self) -> str:
@@ -429,10 +484,29 @@ class Agent:
         return self.approve
 
     def run_tools(self) -> list[Tool]:
-        """The tools offered in a run: :attr:`tools`, and ``load_skill`` when
-        the agent has skills. The tools of :attr:`mcp_servers` join them at
-        the run's start."""
+        """The tools offered in a run: :attr:`tools` (never a pooled tool not
+        switched on), and ``load_skill`` when the agent has skills. The tools
+        of :meth:`run_servers` join them at the run's start."""
         return [*self.tools, skill_tool(self.skills)] if self.skills else list(self.tools)
+
+    def run_servers(self) -> list[MCPServer]:
+        """The MCP servers a run connects to: :attr:`mcp_servers`, less any
+        whose allowlist is empty, as it would offer nothing."""
+        return [s for s in self.mcp_servers if s.tools is None or s.tools]
+
+    def run_tool_names(self) -> list[str]:
+        """The names of the tools a run may offer, as known before it starts:
+        those of :meth:`run_tools`, then each allowlisted MCP tool of
+        :meth:`run_servers`. A server with no allowlist adds its tools only
+        when they load."""
+        names = [t.name for t in self.run_tools()]
+        for server in self.run_servers():
+            names.extend(
+                name
+                for name in (mcp_tool_name(server.name, tool) for tool in server.tools or ())
+                if name in self._mcp_tools and name not in names
+            )
+        return names
 
     def system_text(self) -> str | None:
         """The system prompt sent: :attr:`system_prompt`, the skills section,
@@ -453,13 +527,25 @@ class Agent:
         """The settings sent with each call: :attr:`settings`, those the
         server-side context policies add, and the model id when tuned away.
 
+        :attr:`settings` are written for :attr:`home_provider`'s API. Once
+        ``<name>.model`` has switched the run to a provider from another
+        vendor (another :attr:`~ModelProvider.name`), that provider is sent
+        only :data:`PORTABLE_SETTINGS` of them, which every provider reads the
+        same way; it is otherwise configured as it was made.
+
         For one of the :attr:`fallbacks` (``provider``), the context policies'
         settings are that provider's, and no model id is sent: a fallback
         answers with its own model.
         """
         target = self.provider if provider is None else provider
         out = dict(self.settings)
-        if target is not self.provider:
+        if target is self.provider and target.name != self.home_provider.name:
+            # Another vendor's API: the rest of the settings would be sent to
+            # it untouched, and mean something else there or be refused.
+            out = {key: out[key] for key in PORTABLE_SETTINGS if key in out}
+        if target is not self.provider or target is not self.home_provider:
+            # A fallback, or a model candidate on a provider of its own,
+            # answers with its own model, whatever the settings pin.
             out.pop("model", None)
         server = self._context_settings(target)
         if server:
@@ -474,11 +560,12 @@ class Agent:
     def _context_settings(self, provider: ModelProvider) -> dict[str, Any]:
         """The settings the server-side context policies add for ``provider``.
 
-        The agent's own provider must have server-side context management for
-        such a policy (``ValueError`` otherwise); a fallback without it is sent
-        none, and carries on without the policy.
+        The provider the agent was built with must have server-side context
+        management for such a policy (``ValueError`` otherwise); a fallback or
+        a model candidate without it is sent none, and carries on without the
+        policy.
         """
-        if provider is self.provider:
+        if provider is self.home_provider:
             return context_settings(self.context, provider)
         try:
             return context_settings(self.context, provider)
@@ -491,22 +578,35 @@ class Agent:
         """The knobs an optimizer may turn, bound to this agent's own fields.
 
         * ``<name>.system_prompt`` (prompt);
-        * ``<name>.model`` (model id);
-        * ``<name>.<setting>`` for each of the provider's
+        * ``<name>.model``: a model id of :attr:`home_provider`, or one of the
+          ``model_candidates`` on another provider as ``"provider:model"``,
+          which switches the provider the run uses;
+        * ``<name>.<setting>`` for each of :attr:`home_provider`'s
           :meth:`~adapt_agent.optimization.providers.ModelProvider.tunable_settings`;
         * ``<name>.max_turns``;
         * ``<name>.tools``: tool names, searched by dropping one at a time and
-          never able to add a tool the agent was not given;
-        * ``<name>.tool.<tool>.description`` for each tool;
+          by switching on one pooled tool (``enabled=False``) at a time. It
+          covers the tools on each MCP server's allowlist too. It can never
+          add a tool the agent was not given, or one beyond an allowlist;
+        * ``<name>.tool.<tool>.description`` for each tool, pooled tools and
+          allowlisted MCP tools included (an MCP tool's reads ``None`` while
+          the server's own description is used);
         * ``<name>.skills``: skill names, searched the same way as the tools,
           and ``<name>.skill.<skill>.description`` for each skill, when the
           agent has skills;
         * ``<name>.few_shot``;
         * ``<name>.output_retries``, from 0 to 3, when the agent has an
-          ``output_type``.
+          ``output_type``;
+        * ``<name>.context.summarize.trigger_tokens``, from a quarter of the
+          trigger to the trigger itself, when a
+          :class:`~adapt_agent.harness.context.Summarize` policy is set;
+        * ``<name>.context.max_tool_result_chars``, from a quarter of the
+          limit to twice it, when ``max_tool_result_chars`` is set.
 
-        Changing the tools between runs is safe: each run is a fresh
-        conversation, and the tool set never changes within one.
+        Nothing here connects to an MCP server: what is declared for one is
+        what its allowlist names. Changing the tools between runs is safe:
+        each run is a fresh conversation, and the tool set never changes
+        within one.
         """
         name = self.name
         params: list[Parameter] = [
@@ -521,19 +621,10 @@ class Agent:
                     else None
                 ),
             ),
-            _attr(
-                self,
-                "model_id",
-                f"{name}.model",
-                ParameterKind.MODEL,
-                candidates=(
-                    _unique([self.model_id, *self.model_candidates])
-                    if self.model_candidates
-                    else None
-                ),
-            ),
+            self._model_parameter(f"{name}.model"),
         ]
-        for spec in self.provider.tunable_settings():
+        # The settings are written for the home provider's API (request_settings).
+        for spec in self.home_provider.tunable_settings():
             params.append(_setting(self, spec.name, f"{name}.{spec.name}", spec))
         params.append(
             _attr(
@@ -555,6 +646,8 @@ class Agent:
                     ParameterKind.PROMPT,
                 )
             )
+        for tool_name in self._mcp_tools:
+            params.append(self._mcp_description(tool_name, f"{name}.tool.{tool_name}.description"))
         if self.skillbox:
             params.append(self._skills_parameter(f"{name}.skills"))
             for skill_name in self.skillbox:
@@ -573,36 +666,222 @@ class Agent:
                     step=1,
                 )
             )
+        policy = summarizer(self.context)
+        if policy is not None:
+            params.append(
+                self._summary_trigger(
+                    f"{name}.context.summarize.trigger_tokens", policy.trigger_tokens
+                )
+            )
+        if self.max_tool_result_chars is not None:
+            params.append(
+                self._result_limit(
+                    f"{name}.context.max_tool_result_chars", self.max_tool_result_chars
+                )
+            )
         for param in params:
             param.component = name
             param.metadata.setdefault("framework", "adapt_harness")
         return params
 
+    # -- the model ----------------------------------------------------------------
+
+    def _model_parameter(self, label: str) -> Parameter:
+        current = self._model_label()
+        candidates = (
+            _unique(
+                [
+                    current,
+                    _home_label(
+                        self.home_provider, self.home_provider.model, self._candidate_providers
+                    ),
+                    *self.model_candidates,
+                ]
+            )
+            if self.model_candidates
+            else None
+        )
+
+        def _set(value: Any) -> None:
+            self.provider, self.model_id = self._resolve_model(value, label)
+
+        return Parameter(
+            name=label,
+            kind=ParameterKind.MODEL,
+            value=current,
+            candidates=candidates,
+            getter=self._model_label,
+            setter=_set,
+            metadata={"source": "attr:model_id"},
+        )
+
+    def _model_label(self) -> str:
+        """The value ``<name>.model`` reads: a plain model id on
+        :attr:`home_provider`, ``"provider:model"`` on another."""
+        provider = self.provider
+        if provider is self.home_provider:
+            return _home_label(self.home_provider, self.model_id, self._candidate_providers)
+        for label, candidate in self._candidate_providers.items():
+            if candidate is provider and self.model_id == candidate.model:
+                return label
+        return f"{provider.name}:{self.model_id}"
+
+    def _resolve_model(self, value: Any, label: str = "model") -> tuple[ModelProvider, str]:
+        """``(provider, model id)`` for a value of ``<name>.model``.
+
+        A ``"provider:model"`` value names one of the ``model_candidates``, or
+        a model of :attr:`home_provider`; anything else is a model id of
+        :attr:`home_provider`. A value naming any other provider is refused:
+        a run moves to another vendor only when the code names it, never
+        because a tuned config does.
+        """
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"{label} must be a model id or 'provider:model', not {value!r}")
+        chosen = self._candidate_providers.get(value)
+        if chosen is not None:
+            return chosen, chosen.model
+        home = self.home_provider
+        prefix, sep, rest = value.partition(":")
+        if sep and prefix.lower() == home.name.lower():
+            return home, rest or home.model
+        if sep and prefix.lower() in available_providers():
+            raise ValueError(
+                f"{label}: {value!r} names a provider that is not among the agent's "
+                "model_candidates; a run moves to another provider only when the code names it"
+            )
+        return home, value
+
+    # -- tools --------------------------------------------------------------------
+
     def _tools_parameter(self, label: str) -> Parameter:
-        names = list(self.toolbox)
-        subsets = tool_subset_candidates(names)
+        # What the agent offers as built: its enabled tools, then the MCP tools
+        # its servers' allowlists name. The pool is what may be switched on.
+        offered = [n for n, t in self.toolbox.items() if t.enabled] + list(self._mcp_tools)
+        pool = [n for n, t in self.toolbox.items() if not t.enabled]
+        subsets = tool_subset_candidates(offered)
+        candidates = [*(subsets[:1] or ([offered] if pool else []))]
+        candidates += [[*offered, extra] for extra in pool]
+        candidates += subsets[1:]
 
         def _get() -> list[str]:
-            return [t.name for t in self.tools]
+            names = [t.name for t in self.tools]
+            for server in self.mcp_servers:
+                if server.tools is not None:
+                    names.extend(
+                        tool
+                        for tool in (mcp_tool_name(server.name, item) for item in server.tools)
+                        if tool in self._mcp_tools
+                    )
+            if sorted(self._tool_order) == sorted(names):
+                return list(self._tool_order)
+            return names
 
         def _set(value: Any) -> None:
             if not isinstance(value, (list, tuple)) or not all(isinstance(v, str) for v in value):
                 raise ValueError(f"{label} must be a list of tool names")
-            unknown = [v for v in value if v not in self.toolbox]
+            chosen = list(dict.fromkeys(value))
+            unknown = [v for v in chosen if v not in self.toolbox and v not in self._mcp_tools]
             if unknown:
                 raise ValueError(
-                    f"{label} may only choose among the agent's own tools; unknown: {unknown!r}"
+                    f"{label} may only choose among the agent's own tools, its pool and the "
+                    f"tools its MCP servers' allowlists name; unknown: {unknown!r}"
                 )
-            self.tools = [self.toolbox[v] for v in dict.fromkeys(value)]
+            self.tools = [self.toolbox[v] for v in chosen if v in self.toolbox]
+            picked: dict[str, list[str]] = {}
+            for v in chosen:
+                if v in self._mcp_tools:
+                    server, item = self._mcp_tools[v]
+                    picked.setdefault(server, []).append(item)
+            self.mcp_servers = tuple(
+                (
+                    dataclasses.replace(server, tools=tuple(picked.get(server.name, ())))
+                    if server.tools is not None
+                    else server
+                )
+                for server in self._declared_servers.values()
+            )
+            self._tool_order = chosen
 
         return Parameter(
             name=label,
             kind=ParameterKind.TOOL,
             value=_get(),
-            candidates=subsets or None,
+            candidates=candidates or None,
             getter=_get,
             setter=_set,
             metadata={"source": "attr:tools"},
+        )
+
+    def _mcp_description(self, tool_name: str, label: str) -> Parameter:
+        def _get() -> str | None:
+            return self.mcp_descriptions.get(tool_name)
+
+        def _set(value: Any) -> None:
+            if value is None:
+                self.mcp_descriptions.pop(tool_name, None)
+                return
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(
+                    f"{label} must be non-empty text, or None for the server's own description"
+                )
+            self.mcp_descriptions[tool_name] = value
+
+        server, item = self._mcp_tools[tool_name]
+        return Parameter(
+            name=label,
+            kind=ParameterKind.PROMPT,
+            value=_get(),
+            getter=_get,
+            setter=_set,
+            metadata={"source": f"mcp:{server}.{item}.description"},
+        )
+
+    # -- context ------------------------------------------------------------------
+
+    def _summary_trigger(self, label: str, trigger: int) -> Parameter:
+        # Never above the trigger given: it is set below the model's context
+        # window, so the search only ever has the conversation summarised sooner.
+        quarter = max(1, trigger // 4)
+
+        def _get() -> int | None:
+            policy = summarizer(self.context)
+            return None if policy is None else policy.trigger_tokens
+
+        def _set(value: Any) -> None:
+            _positive_int(label, value)
+            policy = summarizer(self.context)
+            if policy is None:
+                raise ValueError(f"{label}: the agent has no Summarize policy")
+            changed = dataclasses.replace(policy, trigger_tokens=value)
+            self.context = tuple(changed if p is policy else p for p in self.context)
+
+        return Parameter(
+            name=label,
+            kind=ParameterKind.HYPERPARAM,
+            value=trigger,
+            bounds=(quarter, trigger),
+            step=quarter,
+            getter=_get,
+            setter=_set,
+            metadata={"source": "context:Summarize.trigger_tokens"},
+        )
+
+    def _result_limit(self, label: str, limit: int) -> Parameter:
+        quarter = max(1, limit // 4)
+
+        def _set(value: Any) -> None:
+            _positive_int(label, value)
+            self.max_tool_result_chars = value
+
+        return Parameter(
+            name=label,
+            kind=ParameterKind.HYPERPARAM,
+            value=limit,
+            bounds=(quarter, 2 * limit),
+            step=quarter,
+            getter=lambda: self.max_tool_result_chars,
+            setter=_set,
+            metadata={"source": "attr:max_tool_result_chars"},
         )
 
     def _skills_parameter(self, label: str) -> Parameter:
@@ -678,10 +957,91 @@ def _tool_provider(model: ModelProvider | str, *, label: str = "model") -> Model
     if not provider.supports_tools:
         raise ToolCallingUnsupported(
             f"{type(provider).__name__} has no tool calling (respond), so it cannot "
-            f"{'drive an Agent' if label == 'model' else 'be a fallback'}; use a provider "
+            f"{'drive an Agent' if label == 'model' else 'be a ' + label}; use a provider "
             "whose supports_tools is True"
         )
     return provider
+
+
+def _model_candidates(
+    values: Iterable[str | ModelProvider] | str | ModelProvider | None, home: ModelProvider
+) -> tuple[list[str], dict[str, ModelProvider]]:
+    """``model_candidates=`` as ``<name>.model`` values, and the providers
+    behind those on another provider, by value (``"provider:model"``).
+
+    A plain model id is ``home``'s, and so is ``"<home's name>:model"``. Text
+    before the first ``:`` that names a registered provider makes the rest a
+    model of that provider, which is built here: lazily, so nothing connects.
+    Each such provider must have tool calling.
+    """
+    if values is None:
+        return [], {}
+    if isinstance(values, (str, ModelProvider)):
+        values = (values,)
+    entries: list[tuple[str, ModelProvider | None]] = []
+    providers: dict[str, ModelProvider] = {}
+    given: dict[str, ModelProvider] = {}  # the providers passed as objects
+    for item in values:
+        if isinstance(item, ModelProvider):
+            if item is home:
+                entries.append((home.model, None))
+                continue
+        elif isinstance(item, str) and item:
+            prefix, sep, rest = item.partition(":")
+            if sep and prefix.lower() == home.name.lower():
+                entries.append((rest or home.model, None))
+                continue
+            if not (sep and prefix.lower() in available_providers()):
+                entries.append((item, None))  # a model id of the home provider
+                continue
+        else:
+            raise TypeError(
+                "model_candidates must hold model ids, 'provider:model' names or providers, "
+                f"not {type(item).__name__}"
+            )
+        provider = _tool_provider(item, label="model candidate")
+        label = f"{provider.name}:{provider.model}"
+        if isinstance(item, ModelProvider):
+            if given.get(label, item) is not item:
+                raise ValueError(f"two model candidates are both {label!r}")
+            given[label] = item
+            providers[label] = item  # a provider you configured wins over a name
+        else:
+            providers.setdefault(label, provider)
+        entries.append((label, providers[label]))
+    labels = [
+        _home_label(home, value, providers) if provider is None else value
+        for value, provider in entries
+    ]
+    return _unique(labels), providers
+
+
+def _home_label(home: ModelProvider, model: str, providers: Mapping[str, ModelProvider]) -> str:
+    """``model``, a model id of ``home``, as ``<name>.model`` names it: as it
+    is, unless it would read as another provider's (``providers`` are the
+    candidates on other providers, by value), when ``home``'s name goes first."""
+    prefix, sep, _ = model.partition(":")
+    if model in providers or (
+        sep and (prefix.lower() == home.name.lower() or prefix.lower() in available_providers())
+    ):
+        return f"{home.name}:{model}"
+    return model
+
+
+def _allowlisted(
+    servers: Iterable[MCPServer], *, taken: Mapping[str, Any]
+) -> dict[str, tuple[str, str]]:
+    """Each tool the servers' allowlists name, by the name a run would offer it
+    under, with ``(server, the server's own name for it)``. A name a run would
+    leave out (unusable, or taken by one of the agent's own tools or an
+    earlier entry) is left out here too."""
+    out: dict[str, tuple[str, str]] = {}
+    for server in servers:
+        for item in server.tools or ():
+            name = mcp_tool_name(server.name, item)
+            if usable_name(name) and name not in taken and name not in out:
+                out[name] = (server.name, item)
+    return out
 
 
 def _provider(model: ModelProvider | str) -> ModelProvider:

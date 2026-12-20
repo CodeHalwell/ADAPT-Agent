@@ -128,6 +128,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     candidates: the input, `expected_tools` from the calls the gate let
     through, `forbidden_tools` from those it refused, and `expected` left for
     a person to fill in.
+  - **A wider search space.** `model_candidates` may name models on other
+    providers (`"provider:model"` or a provider object), so `<name>.model`
+    can switch the provider a run uses. Each candidate must have tool calling
+    and, under a cost budget, a known price; a provider from another vendor is
+    sent only `max_tokens` of the agent's settings; and a tuned value naming a
+    provider the code did not list is refused. `@tool(enabled=False)` puts a
+    tool in a pool that `<name>.tools` can switch on; until then it is not
+    offered and a call to it is refused as unknown. The `Summarize` trigger
+    and `max_tool_result_chars` are parameters when the agent uses them. For
+    an MCP server with an allowlist, `<name>.tools` can switch its tools off
+    and each gets a description parameter, applied when the tools load and
+    after the gate has screened the server's own; `parameters()` never
+    connects. A run's trace now lists its MCP tools.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,

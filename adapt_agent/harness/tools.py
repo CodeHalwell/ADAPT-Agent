@@ -107,6 +107,10 @@ class Tool:
             stop should enforce its own deadline.
         untrusted: Mark the tool's results as a taint source (reserved; the
             gate screens every result regardless).
+        enabled: Whether an agent given the tool offers it from the start.
+            ``False`` puts it in the agent's tool pool: it is not offered to
+            the model, and a call to it is refused as a call to an unknown
+            tool, until the ``<name>.tools`` parameter switches it on.
     """
 
     fn: Callable[..., Any]
@@ -117,6 +121,7 @@ class Tool:
     parallel_safe: bool = False
     timeout: float | None = None
     untrusted: bool = False
+    enabled: bool = True
     #: The schema arguments are checked against, when it differs from
     #: ``input_schema`` (a strict tool accepts omitted optional arguments).
     validation_schema: dict[str, Any] | None = dataclasses.field(default=None, repr=False)
@@ -132,6 +137,8 @@ class Tool:
             or not self.timeout > 0
         ):
             raise ToolDefinitionError(f"timeout must be a positive number, not {self.timeout!r}")
+        if not isinstance(self.enabled, bool):
+            raise ToolDefinitionError(f"enabled must be True or False, not {self.enabled!r}")
         if not isinstance(self.input_schema, Mapping):
             raise ToolDefinitionError("input_schema must be a JSON Schema object (a mapping)")
         self.input_schema = dict(self.input_schema)
@@ -249,6 +256,7 @@ def tool(
     parallel_safe: bool = False,
     timeout: float | None = None,
     untrusted: bool = False,
+    enabled: bool = True,
 ) -> Callable[[_F], Tool]: ...
 
 
@@ -262,6 +270,7 @@ def tool(
     parallel_safe: bool = False,
     timeout: float | None = None,
     untrusted: bool = False,
+    enabled: bool = True,
 ) -> Tool | Callable[[Callable[..., Any]], Tool]:
     """Turn a function into a :class:`Tool`, as ``@tool`` or ``@tool(...)``.
 
@@ -274,6 +283,8 @@ def tool(
         parallel_safe: See :class:`Tool`.
         timeout: See :class:`Tool`.
         untrusted: See :class:`Tool`.
+        enabled: See :class:`Tool`. ``@tool(enabled=False)`` declares a tool
+            for an agent's tool pool.
 
     Raises:
         ToolDefinitionError: A parameter's type hint has no JSON Schema form,
@@ -302,6 +313,7 @@ def tool(
             parallel_safe=parallel_safe,
             timeout=timeout,
             untrusted=untrusted,
+            enabled=enabled,
         )
 
     return build(fn) if fn is not None else build

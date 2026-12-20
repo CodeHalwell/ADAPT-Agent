@@ -33,6 +33,13 @@ call: the arguments are validated against the server's schema and checked by
 the gate before they are sent, and the result is screened before the model
 sees it. MCP tools are marked ``untrusted=True`` by default.
 
+An agent's parameters never connect to a server, so they know its tools only by
+its allowlist. For a server given one, ``<name>.tools`` can switch off the tools
+it names (a tool switched off is not offered, and a call to it is refused as a
+call to an unknown tool), and ``<name>.tool.mcp__<server>__<tool>.description``
+sets the description offered for one. That text is applied when the tools load
+at a run's start, once the gate has screened the server's own.
+
 A result is shown to the model as text. Text blocks are passed on as they are;
 images, audio and binary resources are described by their type and size, never
 sent as data; an embedded text resource is shown with its URI; and a result the
@@ -350,6 +357,20 @@ async def open_toolsets(
     return tools, verdicts
 
 
+def tool_name(server: str, tool: str) -> str:
+    """The name a run offers ``server``'s tool ``tool`` under:
+    ``mcp__<server>__<tool>``, with each character a tool name cannot hold
+    made ``_``. Known without connecting, so an agent can name the tools on a
+    server's allowlist before any run."""
+    return PREFIX + server + "__" + re.sub(r"[^A-Za-z0-9_-]", "_", tool)
+
+
+def usable_name(name: str) -> bool:
+    """Whether ``name`` can be a tool's name (at most 64 letters, digits, ``_``
+    or ``-``); a run leaves out an MCP tool whose name cannot."""
+    return bool(_TOOL_NAME.match(name))
+
+
 class _Link:
     """A server's client for one run; ``None`` once the connection has closed."""
 
@@ -403,7 +424,7 @@ async def _load(
 ) -> tuple[Tool | None, GateVerdict | None]:
     """One listed tool: the :class:`Tool` to offer (``None`` to leave it out),
     and the gate's verdict on it when the screen found something."""
-    name = PREFIX + server.name + "__" + re.sub(r"[^A-Za-z0-9_-]", "_", mcp_name)
+    name = tool_name(server.name, mcp_name)
     why = ""
     schema = _field(item, "input_schema", "inputSchema")
     if not _TOOL_NAME.match(name):
@@ -558,4 +579,6 @@ __all__ = [
     "connections",
     "open_toolsets",
     "render_result",
+    "tool_name",
+    "usable_name",
 ]
