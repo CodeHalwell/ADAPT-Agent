@@ -39,11 +39,13 @@ from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 
 from adapt_agent.core.messages import ToolSpec, ToolUseBlock
+from adapt_agent.harness.run_context import RunContext, is_run_context
 from adapt_agent.harness.tools import (
     ToolDefinitionError,
     _coerce,
     _schema,
     _short_error,
+    _signature_params,
     render_result,
     validate,
 )
@@ -73,8 +75,10 @@ REJECTED = (
 #: plain-text one.
 NUDGE = f"Please give your final answer by calling the {FINAL_RESULT} tool, not as plain text."
 
-#: ``validator(data) -> replacement or None`` (or a coroutine function).
-OutputValidator = Callable[[Any], Any | Awaitable[Any]]
+#: ``validator(data) -> replacement or None``, or ``validator(ctx, data)`` when
+#: its first parameter is annotated :class:`~adapt_agent.harness.RunContext`
+#: (either may be a coroutine function).
+OutputValidator = Callable[..., Any | Awaitable[Any]]
 
 
 class RetryOutput(Exception):
@@ -183,18 +187,29 @@ def as_validators(validators: Iterable[OutputValidator]) -> tuple[OutputValidato
     return out
 
 
-async def run_validators(validators: Iterable[OutputValidator], data: Any) -> Any:
+def takes_context(validator: OutputValidator) -> bool:
+    """Whether ``validator``'s first parameter is annotated ``RunContext``, so it
+    is called as ``validator(ctx, data)`` rather than ``validator(data)``."""
+    params = [p for key, p in _signature_params(validator).items() if not key.startswith("**")]
+    return bool(params) and is_run_context(params[0].annotation)
+
+
+async def run_validators(
+    validators: Iterable[OutputValidator], data: Any, context: RunContext[Any] | None = None
+) -> Any:
     """``data`` after every validator has had its say, in order.
 
     Each validator is given what the one before returned. ``None`` keeps the
-    data as it is; anything else replaces it. A plain function runs on the
+    data as it is; anything else replaces it. A validator whose first
+    parameter is annotated ``RunContext`` is given ``context`` first (the
+    run's deps, turn, and usage and cost so far). A plain function runs on the
     event loop, so keep it quick; make it ``async`` if it does I/O.
 
     Raises:
         RetryOutput: A validator asked for another answer.
     """
     for validator in validators:
-        answer = validator(data)
+        answer = validator(context, data) if takes_context(validator) else validator(data)
         if inspect.isawaitable(answer):
             answer = await answer
         if answer is not None:
@@ -216,4 +231,5 @@ __all__ = [
     "as_validators",
     "output_schema",
     "run_validators",
+    "takes_context",
 ]

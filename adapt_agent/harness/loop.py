@@ -4,12 +4,12 @@ One run, in order::
 
     start an invoke_agent trace
     gate.review_input(history + input)          blocked -> SecurityBlockedError; nothing runs
+    messages = few_shot + history + [user(input)]
     the agent's instructions(run context)       their text: gate.review_input; blocked ->
                                                 SecurityBlockedError; passed -> added to the
                                                 end of this run's system prompt
     (MCP servers: connect, list each server's tools once, and
      gate.review_input(each tool's name, description and schema); blocked -> left out)
-    messages = few_shot + history + [user(input)]
     each turn:
         (before each model call, a summary's included: budget spent -> stop)
         (Summarize policy, once the conversation is long enough: the model
@@ -25,11 +25,12 @@ One run, in order::
         add its tokens and cost to the run's spend
         append the response verbatim
         act on its stop reason
-        (typed output, a final_result call: gate.review_output(its JSON text), and
-         only then is it read into the output type and validated; the turn's other
-         calls are answered without running; rejected -> an error result answering
-         the call, and the model tries again, up to output_retries times)
         (streamed or logged: screen the turn's text with gate.review_output, then emit it)
+        (typed output, a final_result call: gate.review_output(its JSON text), and
+         only then is it read into the output type and validated (validators may
+         take the run context); the turn's other calls are answered without
+         running; rejected -> an error result answering the call, and the model
+         tries again, up to output_retries times)
         (budget spent -> answer every call as not run; stop)
         run each tool call (below); append one user message holding every result, in order
     (MCP connections close, however the turns ended)
@@ -119,6 +120,8 @@ from adapt_agent.harness.hooks import (
     run_before_model,
     run_before_tool,
 )
+from adapt_agent.harness.mcp import connections as mcp_connections
+from adapt_agent.harness.mcp import open_toolsets
 from adapt_agent.harness.output import (
     ACCEPTED,
     FINAL_RESULT,
@@ -129,8 +132,6 @@ from adapt_agent.harness.output import (
     output_schema,
     run_validators,
 )
-from adapt_agent.harness.mcp import connections as mcp_connections
-from adapt_agent.harness.mcp import open_toolsets
 from adapt_agent.harness.result import GateVerdict, RunResult, Summary
 from adapt_agent.harness.run_context import RunContext
 from adapt_agent.harness.runlog import error_record
@@ -341,6 +342,8 @@ class _Run:
         # Checked again here, not only when the agent was built: its model may
         # have been tuned to one with no known price since.
         require_price(self.budget, self.requested_model, agent=agent.name)
+        for fallback in agent.fallbacks:
+            require_price(self.budget, fallback.model, agent=agent.name)
         # The run's spend, kept in this one place. Every model call is added
         # (see _count) and the budget is checked against it before each model
         # call and before a reply's tools run. A sub-agent's run is to add its
@@ -357,6 +360,9 @@ class _Run:
         self._answered: ModelProvider | None = None
         #: Model calls a fallback answered.
         self.fallback_calls = 0
+        # The provider calls made for the model call in progress, each with the
+        # model that answered it, for pricing (see _count).
+        self._made: list[tuple[str, TokenUsage]] = []
         self.deadline: float | None = None
         # Calls in the running group whose checks are done; policy rules count
         # them (see _state). Empty outside a group.
@@ -448,12 +454,6 @@ class _Run:
         await self.gate.areview_input(
             _screened_input(history, input_data), state=self._state(0, history)
         )
-        await self._instruct(history)
-        if agent.mcp_servers:
-            try:
-                await self._by_deadline(self._open_mcp(connections))
-            except _DeadlineReached:
-                return "", "timeout"
         examples = agent.example_messages()
         if history:
             # A session's history already starts with the examples, if it has them.
@@ -461,7 +461,16 @@ class _Run:
             examples = []
         else:
             self._kept = len(examples)
+        # Set before the instructions and the MCP tools, so a run the time
+        # limit cuts short while they load still returns its conversation (a
+        # session keeps it).
         self.messages = [*examples, *history, user]
+        try:
+            await self._by_deadline(self._instruct(history))
+            if agent.mcp_servers:
+                await self._by_deadline(self._open_mcp(connections))
+        except _DeadlineReached:
+            return "", "timeout"
         last_text = ""
         pauses = 0
         while True:
@@ -563,6 +572,7 @@ class _Run:
             return
         await self.gate.areview_input(text, state=self._state(0, history))
         self.system = f"{self.system}\n\n{text}" if self.system else text
+
     async def _open_mcp(self, connections: contextlib.AsyncExitStack) -> None:
         """Load the agent's MCP tools (see :mod:`adapt_agent.harness.mcp`).
 
@@ -590,13 +600,34 @@ class _Run:
         :class:`_BudgetReached` instead."""
         if self._budget_reached():
             raise _BudgetReached
-        return await self._by_deadline(self._ask_model(messages, purpose))
+        self._made = []
+        try:
+            return await self._by_deadline(self._ask_model(messages, purpose))
+        except BaseException:
+            # What the provider calls made for it spent before it failed, was
+            # cut off or stopped at the budget was spent all the same.
+            for model, usage in self._made:
+                self.spend.add(usage, usage_cost(model, usage))
+            raise
 
     def _count(self, response: ModelResponse) -> None:
-        """Add a model call's tokens, and their cost priced for the model the
-        run asks for, to the run's spend."""
-        if response.usage is not None:
-            self.spend.add(response.usage, usage_cost(self.requested_model, response.usage))
+        """Add a model call's tokens, and their cost, to the run's spend.
+
+        The cost is priced for the model that answered: the one the run asks
+        for, or a fallback's own. When an ``around_model`` hook's calls were
+        answered by different providers, each call is priced for its own
+        model.
+        """
+        if response.usage is None:
+            return
+        models = {model for model, _ in self._made}
+        if len(models) > 1:
+            costs = [usage_cost(model, usage) for model, usage in self._made]
+            cost = None if any(c is None for c in costs) else sum(c or 0.0 for c in costs)
+        else:
+            model = models.pop() if models else self.requested_model
+            cost = usage_cost(model, response.usage)
+        self.spend.add(response.usage, cost)
 
     def _budget_reached(self) -> bool:
         """Whether the run's spend has reached its budget."""
@@ -643,13 +674,31 @@ class _Run:
                     self.hooks["around_model"],
                     self._ctx(),
                     request,
-                    lambda: self._model_call(snapshot, purpose),
+                    lambda: self._next_model_call(snapshot, purpose),
                 )
             else:
                 response = await self._model_call(snapshot, purpose)
         if self.hooks["after_model"]:
             response = await run_after_model(self.hooks["after_model"], self._ctx(), response)
         return response
+
+    async def _next_model_call(self, snapshot: tuple[Message, ...], purpose: str) -> ModelResponse:
+        """A model call an ``around_model`` hook asks for with ``call_next``.
+
+        Its calls count against the budget as they are made: once what the run
+        had spent, with what this hook's earlier calls spent, reaches the
+        budget, no further call is made (:class:`_BudgetReached` is raised to
+        the hook instead).
+        """
+        if self._made:
+            spent = Spend()
+            spent.add(self.spend.usage, self.spend.cost)
+            spent.unpriced = self.spend.unpriced
+            for model, usage in self._made:
+                spent.add(usage, usage_cost(model, usage))
+            if spent.reached(self.budget) is not None:
+                raise _BudgetReached
+        return await self._model_call(snapshot, purpose)
 
     async def _model_call(self, snapshot: tuple[Message, ...], purpose: str) -> ModelResponse:
         """The call to the model: the agent's provider, retried while the
@@ -688,6 +737,8 @@ class _Run:
                 if index:
                     self._fell_back(link, self.chain[index - 1], failure)
                 self._answered = link.provider
+                if response.usage is not None:
+                    self._made.append((link.model, response.usage))
                 return response
         raise AssertionError("unreachable: the last provider's error is raised")  # pragma: no cover
 
@@ -827,11 +878,14 @@ class _Run:
         """
         typed = self.typed
         assert typed is not None
+        # Any text beside the answer is shown (when streamed or logged) as a
+        # tool-call turn's is: screened first.
+        await self._show(message)
         final = next(call for call in message.tool_calls if call.name == FINAL_RESULT)
         answer = answer_text(final)
         await self.gate.areview_output(answer)  # before it is read or shown
         try:
-            data = await run_validators(self.validators, typed.parse(answer))
+            data = await run_validators(self.validators, typed.parse(answer), self._run_context())
         except RetryOutput as exc:
             why = str(exc) or "a validator asked for another answer"
             verdict = ToolResultBlock(final.id, REJECTED.format(why=why), is_error=True)
@@ -1358,7 +1412,7 @@ class _Run:
             agent=self.agent.name,
             turn=self.turns,
             usage=copy.copy(self.usage),
-            cost_usd=self.usage.cost_usd,
+            cost_usd=self.spend.cost,
         )
 
     def _state(

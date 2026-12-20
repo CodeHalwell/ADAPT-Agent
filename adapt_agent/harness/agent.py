@@ -310,6 +310,8 @@ class Agent:
         self.budget = budget
         # Fails closed: a cost budget for a model with no known price is refused.
         require_price(budget, self.settings.get("model") or self.model_id, agent=name)
+        for fallback in backups:  # a fallback's calls are priced for its own model
+            require_price(budget, fallback.model, agent=name)
         self.max_tool_result_chars = max_tool_result_chars
         self.max_pause_turns = max_pause_turns
         self.on_block = on_block

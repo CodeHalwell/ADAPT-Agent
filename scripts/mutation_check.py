@@ -1742,9 +1742,9 @@ MUTANTS: tuple[Mutant, ...] = (
         _HARNESS_LOOP,
         "        await self.gate.areview_output(answer)  # before it is read or shown\n"
         "        try:\n"
-        "            data = await run_validators(self.validators, typed.parse(answer))\n",
+        "            data = await run_validators(self.validators, typed.parse(answer), self._run_context())\n",
         "        try:\n"
-        "            data = await run_validators(self.validators, typed.parse(answer))\n"
+        "            data = await run_validators(self.validators, typed.parse(answer), self._run_context())\n"
         "            await self.gate.areview_output(answer)\n",
         "a typed answer is screened before it is parsed or a validator sees it",
         tests=("tests/test_harness_output.py",),
