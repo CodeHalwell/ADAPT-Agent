@@ -36,6 +36,7 @@ from adapt_agent.optimization.providers import (
     ToolCallingUnsupported,
     get_provider,
 )
+from adapt_agent.optimization.retry import RetryPolicy
 
 _T = TypeVar("_T")
 
@@ -82,9 +83,20 @@ class Agent:
             run gets an ``invoke_agent`` trace and each tool call an
             ``execute_tool`` span.
         hooks: :class:`~adapt_agent.harness.hooks.Hooks` (one or several, run
-            in order): your code before and after each model call and tool
-            call. They run ahead of the gate's checks, so the gate checks what
-            they produce (see :mod:`adapt_agent.harness.hooks`).
+            in order): your code before, after and around each model call and
+            tool call. They run ahead of the gate's checks, so the gate checks
+            what they produce (see :mod:`adapt_agent.harness.hooks`).
+        retry: A :class:`~adapt_agent.optimization.retry.RetryPolicy` for model
+            calls: an error it calls transient (a rate limit, an overloaded or
+            unreachable server) is retried with its backoff. ``None`` (the
+            default) makes each call once.
+        fallbacks: Providers to try in order when a model call still fails
+            with a transient error once its retries are spent (each gets the
+            same retries): providers with tool calling, or provider names as
+            ``model`` takes. Another error is raised at once. A fallback is
+            sent the same conversation, tools and settings, less the model id;
+            one from another vendor cannot be sent the first vendor's own
+            blocks (thinking, compaction), so it carries on with less context.
         settings: Request settings for every model call (``{"effort": "high"}``).
         context: How long runs stay inside the context window (see
             :mod:`adapt_agent.harness.context`): a
@@ -128,6 +140,8 @@ class Agent:
         approve: bool | Approver | None = None,
         observer: Any = None,
         hooks: Hooks | Iterable[Hooks] | None = None,
+        retry: RetryPolicy | None = None,
+        fallbacks: Iterable[ModelProvider | str] = (),
         settings: Mapping[str, Any] | None = None,
         context: ContextPolicy | Iterable[ContextPolicy] | None = None,
         few_shot: str | Iterable[Message | Mapping[str, Any]] = (),
@@ -140,13 +154,12 @@ class Agent:
         model_candidates: Sequence[str] | None = None,
         system_prompt_candidates: Sequence[str] | None = None,
     ):
-        provider = _provider(model)
-        if not provider.supports_tools:
-            raise ToolCallingUnsupported(
-                f"{type(provider).__name__} has no tool calling (respond), so it cannot drive "
-                "an Agent; use AnthropicProvider, OpenAIProvider (or an OpenAI-compatible one), "
-                "OpenAIResponsesProvider or GeminiProvider"
-            )
+        provider = _tool_provider(model)
+        if retry is not None and not isinstance(retry, RetryPolicy):
+            raise TypeError(f"retry must be a RetryPolicy or None, not {type(retry).__name__}")
+        if isinstance(fallbacks, (str, ModelProvider)):
+            fallbacks = (fallbacks,)
+        backups = tuple(_tool_provider(item, label="fallback") for item in fallbacks)
         if not isinstance(name, str) or not name:
             raise ValueError("name must be a non-empty string")
         if on_block not in ("continue", "raise"):
@@ -165,6 +178,10 @@ class Agent:
             raise ValueError(f"max_seconds must be a positive number, not {max_seconds!r}")
 
         self.provider = provider
+        #: How model calls are retried (``None``: they are not).
+        self.retry = retry
+        #: Providers tried in order once the primary's retries are spent.
+        self.fallbacks: tuple[ModelProvider, ...] = backups
         self.name = name
         #: The model id sent with each call; tunable as ``<name>.model``.
         self.model_id: str = provider.model
@@ -193,7 +210,11 @@ class Agent:
         self.settings: dict[str, Any] = dict(settings or {})
         #: The context policies (:mod:`adapt_agent.harness.context`).
         self.context: tuple[ContextPolicy, ...] = as_policies(context)
-        if context_settings(self.context, provider) and "context_management" in self.settings:
+        # Raises if a server-side policy needs what the provider lacks.
+        server = self._context_settings(provider)
+        if "context_management" in self.settings and (
+            server or any(self._context_settings(each) for each in backups)
+        ):
             raise ValueError(
                 "context_management is set both in settings and by a context policy; use one"
             )
@@ -303,19 +324,41 @@ class Agent:
         """Example turns placed before a fresh conversation."""
         return [] if isinstance(self.few_shot, str) else list(self.few_shot)
 
-    def request_settings(self) -> dict[str, Any]:
+    def request_settings(self, provider: ModelProvider | None = None) -> dict[str, Any]:
         """The settings sent with each call: :attr:`settings`, those the
-        server-side context policies add, and the model id when tuned away."""
+        server-side context policies add, and the model id when tuned away.
+
+        For one of the :attr:`fallbacks` (``provider``), the context policies'
+        settings are that provider's, and no model id is sent: a fallback
+        answers with its own model.
+        """
+        target = self.provider if provider is None else provider
         out = dict(self.settings)
-        server = context_settings(self.context, self.provider)
+        if target is not self.provider:
+            out.pop("model", None)
+        server = self._context_settings(target)
         if server:
             given = out.get("betas") or ()
             betas = [given] if isinstance(given, str) else list(given)
             out["betas"] = list(dict.fromkeys([*betas, *server["betas"]]))
             out["context_management"] = server["context_management"]
-        if self.model_id and self.model_id != self.provider.model:
+        if target is self.provider and self.model_id and self.model_id != self.provider.model:
             out["model"] = self.model_id
         return out
+
+    def _context_settings(self, provider: ModelProvider) -> dict[str, Any]:
+        """The settings the server-side context policies add for ``provider``.
+
+        The agent's own provider must have server-side context management for
+        such a policy (``ValueError`` otherwise); a fallback without it is sent
+        none, and carries on without the policy.
+        """
+        if provider is self.provider:
+            return context_settings(self.context, provider)
+        try:
+            return context_settings(self.context, provider)
+        except ValueError:
+            return {}
 
     # -- optimisation -------------------------------------------------------------
 
@@ -489,6 +532,19 @@ def _warn_if_refused(gate: Any, tool_name: str) -> None:
             UserWarning,
             stacklevel=3,
         )
+
+
+def _tool_provider(model: ModelProvider | str, *, label: str = "model") -> ModelProvider:
+    """``model`` as a provider that can drive an Agent: one with tool calling."""
+    provider = _provider(model)
+    if not provider.supports_tools:
+        raise ToolCallingUnsupported(
+            f"{type(provider).__name__} has no tool calling (respond), so it cannot "
+            f"{'drive an Agent' if label == 'model' else 'be a fallback'}; use AnthropicProvider, "
+            "OpenAIProvider (or an OpenAI-compatible one), OpenAIResponsesProvider or "
+            "GeminiProvider"
+        )
+    return provider
 
 
 def _provider(model: ModelProvider | str) -> ModelProvider:

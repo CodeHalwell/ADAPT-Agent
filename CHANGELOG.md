@@ -64,6 +64,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     recorded with the model asked for and the one that answered, the tokens
     used and the stop reason, and exported as a GenAI `chat` span (Gemini's
     as `generate_content`).
+  - **Retries, fallbacks and around-hooks.** `retry=` retries transient
+    provider errors with a `RetryPolicy`, and `fallbacks=` tries other
+    providers in order once those retries are spent; `RunResult.provider` and
+    `fallback_calls` say who answered, and each try is its own model-call span.
+    `around_model` and `around_tool` hooks wrap a call with a `call_next` that
+    takes no arguments, so they can time, retry, cache or cut short a call but
+    not change what runs; the gate still checks the call before it runs and
+    the result after. `Hooks(tools="mcp__github__*")` limits a hook object's
+    tool hooks to the tools its globs match.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,

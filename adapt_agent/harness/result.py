@@ -129,13 +129,17 @@ class RunResult:
         stop_reason: ``"end_turn"``, ``"stop_sequence"``, ``"refusal"``, or a
             limit: ``"max_turns"``, ``"max_tool_calls"``, ``"timeout"`` or
             ``"pause_turn"`` (too many paused turns).
-        model: The model that answered.
+        model: The model that answered (the last turn).
         run_id: A unique id for the run (also the trace id).
         duration_s: Wall-clock seconds.
         agent: The agent's name.
         summaries: Each summary that replaced the conversation, in order
             (:class:`Summary`); empty unless the agent has a
             :class:`~adapt_agent.harness.context.Summarize` policy.
+        provider: The name of the provider that answered the last turn: the
+            agent's own, or one of its fallbacks.
+        fallback_calls: Model calls a fallback answered, summaries included
+            (``0`` when the agent's own provider answered every one).
     """
 
     output: str
@@ -150,6 +154,8 @@ class RunResult:
     duration_s: float
     agent: str = "agent"
     summaries: list[Summary] = dataclasses.field(default_factory=list)
+    provider: str = ""
+    fallback_calls: int = 0
 
     #: Lets ``adapt_agent.optimization.extractors`` recognise a run result
     #: without importing the harness. A plain dataclass would otherwise be read
@@ -170,6 +176,8 @@ class RunResult:
             "run_id": self.run_id,
             "agent": self.agent,
             "model": self.model,
+            "provider": self.provider,
+            "fallback_calls": self.fallback_calls,
             "output": self.output,
             "stop_reason": self.stop_reason,
             "duration_s": round(self.duration_s, 6),
