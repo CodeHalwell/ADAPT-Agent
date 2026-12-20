@@ -18,6 +18,7 @@ No network is used: the transport answers in-process. Each SDK is
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib
 import inspect
 import json
@@ -1500,9 +1501,18 @@ def test_gemini_respond_finish_reasons(reply: dict[str, Any], expected: str) -> 
     "finish", ["MALFORMED_FUNCTION_CALL", "MISSING_THOUGHT_SIGNATURE", "OTHER"]
 )
 def test_a_gemini_turn_that_went_wrong_raises(finish: str) -> None:
+    genai = pytest.importorskip("google.genai")
     reply = _gemini_reply([{"text": "partial"}], finish)
     provider = GeminiProvider(client=_gemini_client([reply], [], async_=False))
-    with pytest.raises(ProviderResponseError, match=finish) as caught:
+    # A reason newer than the installed SDK (MISSING_THOUGHT_SIGNATURE before
+    # google-genai knew it): the SDK warns and passes it on, and it still raises.
+    newer = finish not in genai.types.FinishReason.__members__
+    warns = (
+        pytest.warns(UserWarning, match="not a valid FinishReason")
+        if newer
+        else contextlib.nullcontext()
+    )
+    with warns, pytest.raises(ProviderResponseError, match=finish) as caught:
         provider.respond([Message.user("q")])
     assert caught.value.partial_text == "partial"
 
