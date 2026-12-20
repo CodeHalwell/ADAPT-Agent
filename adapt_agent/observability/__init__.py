@@ -311,7 +311,8 @@ class AgentObserver:
             routinely quotes the prompt, the model's output or a credential, so
             it is kept short by default.
         record_error_messages: What ``end_trace(error=exc)`` records as the
-            result when none is given. ``False`` (the default) records
+            result when none is given, and what a :meth:`chat_span` whose
+            block raised gives as its span status. ``False`` (the default) records
             :func:`describe_error` -- the message of the library's own errors,
             and only the class name of anything else. ``True`` records the
             exception's message whatever raised it (redacted, escaped and
@@ -655,12 +656,7 @@ class AgentObserver:
                 if isinstance(found, (list, tuple)):
                     threats = found
             if result is None:
-                described = (
-                    error
-                    if self.record_error_messages
-                    else describe_error(error, self.max_error_length)
-                )
-                result = self._clean(described, self.max_error_length)
+                result = self._error_text(error)
         labels = self._clean_threats(threats)
         if failed and isinstance(result, str):
             result = self._clean(result, self.max_error_length)
@@ -1182,10 +1178,18 @@ class AgentObserver:
                 sc.GEN_AI_USAGE_OUTPUT_TOKENS: span.output_tokens,
                 sc.ADAPT_STATUS: status,
             }
-            description = None if exc is None else self._clean(exc, self.max_error_length)
+            description = None if exc is None else self._error_text(exc)
             self._otel_call(
                 self.otel.end, handle, attrs, error_type=error_type, description=description
             )
+
+    def _error_text(self, exc: BaseException) -> str:
+        """What ``exc`` is recorded as: :func:`describe_error`, or with
+        ``record_error_messages`` its message; cleaned and capped either way."""
+        described = (
+            exc if self.record_error_messages else describe_error(exc, self.max_error_length)
+        )
+        return self._clean(described, self.max_error_length)
 
     def get_model_calls(
         self,

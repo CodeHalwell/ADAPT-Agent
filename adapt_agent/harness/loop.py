@@ -218,7 +218,9 @@ class _Run:
         self.usage = TokenUsage()
         self.turns = 0
         self.processed = 0
-        self.model = agent.model_id or self.provider.model
+        # A model in the settings is what each call asks for (request_settings
+        # puts a tuned model_id there).
+        self.model = self.settings.get("model") or agent.model_id or self.provider.model
         #: The model asked for; ``model`` becomes the one that answered.
         self.requested_model = self.model
         self.deadline: float | None = None

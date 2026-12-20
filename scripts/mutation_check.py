@@ -832,8 +832,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "observer-foreign-error-text-recorded",
         _OBSERVER,
-        "                    if self.record_error_messages\n",
-        "                    if True\n",
+        "exc if self.record_error_messages else describe_error(",
+        "exc if True else describe_error(",
         "a foreign exception's message is not recorded unless asked for",
         tests=_TESTS_OBSERVER,
     ),

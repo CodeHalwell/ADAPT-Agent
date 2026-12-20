@@ -177,7 +177,8 @@ the `purpose` given, the token counts, the stop reason, `duration_ms` and a
 `status` of `"completed"` or `"error"` (the block raised). With a known
 `parent_id` the call is also logged as a `model_call` event on that trace.
 Read them back with `obs.get_model_calls(agent_id=..., limit=...)`. Nothing
-from the conversation is recorded.
+from the conversation is recorded, and a call that raised gives its span the
+same status text as `end_trace(error=exc)` (see *Exception text* below).
 
 ### Logs
 
@@ -256,6 +257,8 @@ largely attacker-influenced (prompts, model output, exception text). So:
   whatever the model wrote), and a `MissingDependencyError` keeps its
   message. This is `adapt_agent.observability.describe_error(exc)`, exported
   for code that ends traces itself.
+  The same goes for a `chat_span` whose block raised: its span status says
+  `describe_error(exc)`.
   `AgentObserver(record_error_messages=True)` restores the pre-0.7.0
   behaviour (any exception's message, redacted, escaped and capped at
   `max_error_length`). A `result=` you pass yourself is stored as given.

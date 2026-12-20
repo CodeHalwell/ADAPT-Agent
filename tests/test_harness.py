@@ -1349,6 +1349,15 @@ def test_one_trace_per_run_and_one_span_per_tool_call() -> None:
     assert [t["tool_call_id"] for t in tools] == [c.id for c in result.messages[1].tool_calls]
 
 
+def test_the_chat_span_names_the_model_the_settings_ask_for() -> None:
+    observer = AgentObserver()
+    agent, model = _agent(["done"], settings={"model": "scripted-large"}, observer=observer)
+    agent.run("go")
+    assert model.requests[0].settings["model"] == "scripted-large"
+    (call,) = observer.get_model_calls()
+    assert call["model"] == "scripted-large"
+
+
 def test_one_chat_span_per_model_call_including_the_summary() -> None:
     from adapt_agent.harness import Summarize
 

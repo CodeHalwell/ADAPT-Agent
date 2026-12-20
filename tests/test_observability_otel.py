@@ -235,7 +235,7 @@ def test_chat_spans_follow_the_genai_conventions(otel):
             operation="generate_content",
             parent_id="run",
         ):
-            raise RuntimeError("overloaded")
+            raise RuntimeError("overloaded: prompt was 'my card is 4111 1111 1111 1111'")
     observer.end_trace("run")
 
     spans = _by_name(exporter)
@@ -257,11 +257,24 @@ def test_chat_spans_follow_the_genai_conventions(otel):
     assert failed.attributes[sc.GEN_AI_OPERATION_NAME] == "generate_content"
     assert failed.attributes[sc.ERROR_TYPE] == "RuntimeError"
     assert failed.status.status_code is StatusCode.ERROR
+    # A provider's error can quote the prompt: only its class leaves the process.
+    assert failed.status.description == "RuntimeError"
     assert sc.GEN_AI_RESPONSE_MODEL not in failed.attributes
     assert sc.GEN_AI_USAGE_INPUT_TOKENS not in failed.attributes
     assert [e.name for e in run.events] == ["model_call", "model_call"]
     # Nothing from the conversation is put on the span.
     assert "hi" not in str(dict(chat.attributes))
+
+
+def test_a_chat_span_gives_the_error_message_only_when_asked_to(otel):
+    observer, _framework, exporter = otel
+    observer.record_error_messages = True
+    with pytest.raises(RuntimeError):
+        with observer.chat_span("billing", "model-a"):
+            raise RuntimeError("overloaded\n" + "x" * 5000)
+    (span,) = exporter.get_finished_spans()
+    assert span.status.description.startswith("overloaded\\n")
+    assert len(span.status.description) <= observer.max_error_length
 
 
 def test_span_content_is_escaped_and_capped(otel):
