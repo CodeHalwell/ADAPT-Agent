@@ -7,6 +7,8 @@ One run, in order::
     the agent's instructions(run context)       their text: gate.review_input; blocked ->
                                                 SecurityBlockedError; passed -> added to the
                                                 end of this run's system prompt
+    (MCP servers: connect, list each server's tools once, and
+     gate.review_input(each tool's name, description and schema); blocked -> left out)
     messages = few_shot + history + [user(input)]
     each turn:
         (before each model call, a summary's included: budget spent -> stop)
@@ -30,6 +32,7 @@ One run, in order::
         (streamed: screen the turn's text with gate.review_output, then emit it)
         (budget spent -> answer every call as not run; stop)
         run each tool call (below); append one user message holding every result, in order
+    (MCP connections close, however the turns ended)
     gate.review_output(final text)               blocked -> SecurityBlockedError
                                                  (a typed answer was screened already)
     (streamed: emit the final text only now)
@@ -125,6 +128,8 @@ from adapt_agent.harness.output import (
     output_schema,
     run_validators,
 )
+from adapt_agent.harness.mcp import connections as mcp_connections
+from adapt_agent.harness.mcp import open_toolsets
 from adapt_agent.harness.result import GateVerdict, RunResult, Summary
 from adapt_agent.harness.run_context import RunContext
 from adapt_agent.harness.tools import Tool, render_result
@@ -389,7 +394,9 @@ class _Run:
                 {"model": self.model, "tools": list(self.tools)},
             )
         try:
-            output, stop = await self._turns(input_data, history)
+            async with mcp_connections(self.agent.name) as connections:
+                # The MCP connections the run opens close as its turns end, however they end.
+                output, stop = await self._turns(input_data, history, connections)
             if not self._output_screened:
                 await self.gate.areview_output(output)
             if self.emit is not None and output and stop in _ENDS_ON_ITS_TEXT:
@@ -419,13 +426,23 @@ class _Run:
             fallback_calls=self.fallback_calls,
         )
 
-    async def _turns(self, input_data: Any, history: Sequence[Message]) -> tuple[str, str]:
+    async def _turns(
+        self,
+        input_data: Any,
+        history: Sequence[Message],
+        connections: contextlib.AsyncExitStack,
+    ) -> tuple[str, str]:
         agent = self.agent
         user = Message.user(_as_text(input_data))
         await self.gate.areview_input(
             _screened_input(history, input_data), state=self._state(0, history)
         )
         await self._instruct(history)
+        if agent.mcp_servers:
+            try:
+                await self._by_deadline(self._open_mcp(connections))
+            except _DeadlineReached:
+                return "", "timeout"
         examples = agent.example_messages()
         if history:
             # A session's history already starts with the examples, if it has them.
@@ -535,6 +552,24 @@ class _Run:
             return
         await self.gate.areview_input(text, state=self._state(0, history))
         self.system = f"{self.system}\n\n{text}" if self.system else text
+    async def _open_mcp(self, connections: contextlib.AsyncExitStack) -> None:
+        """Load the agent's MCP tools (see :mod:`adapt_agent.harness.mcp`).
+
+        The servers' connections join ``connections``. Each tool is screened
+        by the gate's input check before it is offered; the verdicts that found
+        something open the run's decisions. The tool set is fixed from here on.
+        """
+        tools, verdicts = await open_toolsets(
+            self.agent.mcp_servers,
+            connections,
+            self.gate,
+            taken=self.tools,
+            on_block=self.agent.on_block,
+        )
+        self.decisions.extend(verdicts)
+        for item in tools:
+            self.tools[item.name] = item
+        self.specs = (*self.specs, *(item.spec() for item in tools))
 
     async def _call_model(
         self, messages: Sequence[Message] | None = None, purpose: str = "turn"
