@@ -436,14 +436,14 @@ that can't keep all three waits, or is left out (see "Not taken" below).
 | Trajectory evaluation | ADK (`tool_trajectory_avg_score`) | Stronger: comparisons are significance-tested | Built |
 | OpenTelemetry tracing | MAF (GenAI conventions) | Matches | Built |
 | Tools from signatures, test models, hooks, skills, compaction | Pydantic AI, Claude Agent SDK | Matches | Built |
-| Typed output, with validators that ask for a retry | Pydantic AI (`output_type`) | Missing | M3 |
-| Dependencies injected into tools | Pydantic AI (`deps_type`, `RunContext`) | Missing | M3 |
-| Token and cost budgets | Pydantic AI (usage limits), Claude Agent SDK (`max_budget_usd`) | Turn, call and time limits only | M3 |
-| Middleware that wraps a call; fallback models | MAF (`call_next`), Pydantic AI | Hooks replace values but can't wrap | M3 |
-| Tuning the agent's own settings from its runs | None of the four | Declared parameters; tuning by hand | M4 |
-| MCP tools | All four | Missing; `ToolPolicy` globs already match `mcp__server__tool` | M5 |
+| Typed output, with validators that ask for a retry | Pydantic AI (`output_type`) | Matches, through a `final_result` tool for every provider | Built (M3) |
+| Dependencies injected into tools | Pydantic AI (`deps_type`, `RunContext`) | Matches: tools, instructions and output validators | Built (M3) |
+| Token and cost budgets | Pydantic AI (usage limits), Claude Agent SDK (`max_budget_usd`) | Matches; retries, fallbacks and wrapped calls all count | Built (M3) |
+| Middleware that wraps a call; fallback models | MAF (`call_next`), Pydantic AI | Matches | Built (M3) |
+| Tuning the agent's own settings from its runs | None of the four | Run logs and harvesting built; tuning still by hand | M4 (in part) |
+| MCP tools | All four | Matches: stdio and HTTP, descriptions screened as they load | Built (M5) |
 | Sub-agents as tools | ADK (`AgentTool`), Claude Agent SDK (`AgentDefinition`) | Missing | M5 |
-| Hook matchers | Claude Agent SDK (`HookMatcher`) | Hooks filter by tool name in code | M5 |
+| Hook matchers | Claude Agent SDK (`HookMatcher`) | Matches: tool-name globs on a `Hooks` object | Built (M5) |
 | Pause for approval, resume later | ADK tool confirmation, MAF `request_info`, Pydantic AI deferred tools | In-process approver only | M6 |
 | Checkpoints, session stores, forking | MAF checkpoints, ADK session services, Claude Agent SDK `fork_session` | JSON save and load | M6 |
 | Sequential, parallel, loop and handoff composition | ADK workflow agents, MAF orchestrations | For tuning only (`AgentWorkflow`) | M7 |
@@ -460,13 +460,13 @@ Much of this exists elsewhere in ADAPT and only needs wiring in:
 
 | Library code | Today | Where it lands |
 | --- | --- | --- |
-| `ModelProvider.complete_json` | Asks each provider for JSON, but the loop doesn't use it | M3: typed output |
-| `pricing.usage_cost` | Prices a run after it finishes | M3: cost budgets |
-| `RetryPolicy`, `is_transient_error` | Used by evaluation only | M3: retrying model calls |
+| `ModelProvider.complete_json` | Asks each provider for JSON, but the loop doesn't use it | Still unused: M3's typed output goes through a `final_result` tool for every provider |
+| `pricing.usage_cost` | Prices a run after it finishes | M3 (built): prices each model call for a cost budget |
+| `RetryPolicy`, `is_transient_error` | Used by evaluation only | M3 (built): retrying model calls |
 | `make_default_optimizer`, `to_config`, `load_tuned_config` | Called by hand | M4: `agent.optimize`, `Agent(tuned=...)` |
 | `LLMToolProposer` | Suggests new tools, advisory only | M4: suggestions in the report, and a tool pool the search can draw on |
 | `AgentOptimizer` | Not fed by harness runs | M4: fed from run logs |
-| Mistral, Cohere, Bedrock and Hugging Face providers | No `respond()`, so they can't drive an Agent | M4: any of them can be a model candidate |
+| Mistral, Cohere, Bedrock and Hugging Face providers | No `respond()`, so they can't drive an Agent | M4 (built): each has `respond()`, so any of them can drive an Agent or be a model candidate |
 | `TaintTracker` | `Tool.untrusted` is reserved | M5: taint in the policy rules' `state` |
 | `TrustManager` | Not in the run state | M5, if it earns its place: a sub-agent's trust score in `state` |
 | `MemorySystem` | Not used by the harness | M7: the first context provider |
@@ -569,32 +569,45 @@ new governance seam.
 *Typed output and dependencies from Pydantic AI. Budgets from Pydantic AI and
 the Claude Agent SDK. Wrapping from MAF.*
 
+*Status: built. `docs/harness.md` describes all of it. Where the build differs
+from the plan below: a `RetryOutput` reason goes back as an error result
+answering the `final_result` call (the history is only added to), not as a
+user message; the `final_result` tool is used for every provider, and no
+provider's native structured-output setting is; hooks get `deps` on their
+context but not the usage so far, which tools, instructions and output
+validators get through `RunContext`; and there is no mutant for dependencies
+leaking into `to_record()`, as no code path copies them there to undo (tests
+check that they never appear).*
+
 - **Typed output.** `Agent(output_type=Invoice)` accepts anything that
   `function_schema` can describe, plus Pydantic models when Pydantic is
   installed. Pydantic stays optional.
   - `RunResult.data` holds the validated object. `RunResult.output` stays the
     text, so `extract_output_text` and every existing metric work unchanged.
   - An output validator can raise `RetryOutput("why")`. The reason goes back to
-    the model as a user message, up to `output_retries` times.
-  - How the model is asked depends on the provider. Where a provider can return
-    structured output alongside tools, its native setting is used (for example
-    Anthropic's `output_config.format`, which `complete_json` already sends).
-    Otherwise a `final_result` tool is offered. The newest Claude models refuse
-    forced tool choice, so the tool is offered with automatic choice, and a
-    plain-text answer gets one nudge.
+    the model as an error result answering its `final_result` call, up to
+    `output_retries` times.
+  - The model is offered a `final_result` tool built from the type, for every
+    provider. The newest Claude models refuse forced tool choice, so the tool
+    is offered with automatic choice, and a plain-text answer gets one nudge.
+    (A provider's native structured-output setting, such as Anthropic's
+    `output_config.format`, was planned where a provider can return it
+    alongside tools; it is not used.)
   - The gate's final-output check sees the JSON text before it is parsed, so
     typed output can't get round output screening.
 - **Dependencies.** `agent.run(input, deps=...)`.
-  - A tool, hook or callable system prompt that declares a `RunContext`
-    parameter receives `ctx.deps`, `ctx.usage` and `ctx.turn`. The parameter is
-    left out of the tool's schema.
+  - A tool, the agent's `instructions` or an output validator that declares a
+    `RunContext` parameter receives `ctx.deps`, `ctx.usage` and `ctx.turn`. The
+    parameter is left out of the tool's schema. Hooks find the deps on their
+    own context, `ctx.deps`.
   - Dependencies are the user's own objects (clients, connections), so they
     are passed by reference. They are the one exception to "hooks are given
     copies".
   - Dependencies never enter the transcript, `to_record()` or a saved session.
 - **Budgets.** `Agent(budget=Budget(tokens=..., cost=...))`, checked after
   every model call. A run that crosses the line stops with
-  `stop_reason="budget"`.
+  `stop_reason="budget"`. Every provider call counts: a fallback's, priced for
+  its own model, and each call an around-hook makes.
   - The name avoids `max_tokens`, which is already a provider setting.
   - Cost comes from `pricing.usage_cost`. An agent with a cost budget and a
     model with no known price raises at construction, so the budget fails
@@ -614,11 +627,20 @@ the Claude Agent SDK. Wrapping from MAF.*
 **Done when:** each feature has offline tests. There are mutants for a typed
 answer that skips the final-output check, a missing budget check, and
 dependencies leaking into `to_record()`. Contract tests cover each provider's
-structured-output request.
+structured-output request. (As built, `final_result` is an ordinary tool
+spec, so each provider's existing tool-calling contract tests cover how it is
+sent.)
 
 ### M4: the optimisation loop, built in
 
 *ADAPT's own. None of the four frameworks closes this loop.*
+
+*Status: in part. Built: run logs (on an Agent; a session's runs go to its
+agent's log), harvesting, and `respond()` on the remaining providers (Mistral,
+Cohere, Bedrock and Hugging Face), the first step of the wider search. Not
+built yet: `agent.optimize`, tuned configs loaded at start, models from any
+provider as one `MODEL` parameter, the tool pool, the context settings as
+parameters, and run metrics fed from the log.*
 
 - **Run logs.** `RunLog("runs.jsonl")` is a sink on an Agent or a Session. It
   writes `to_record()` for each run: the trajectory, the gate's verdicts,
@@ -658,6 +680,11 @@ change without significance is not kept, and that a drifted config warns.
 
 *MCP from all four. Sub-agents from ADK and the Claude Agent SDK. Hook matchers
 from the Claude Agent SDK.*
+
+*Status: in part. Built: MCP toolsets and hook matchers. A server's tools are
+marked `untrusted`, but nothing reads the mark until taint tracking is built.
+Not built yet: sub-agents, taint tracking, and MCP tools as tunable
+parameters (`parameters()` covers the agent's own tools).*
 
 - **MCP toolsets.** `MCPServer.stdio(...)` and `MCPServer.http(...)`. Each
   tool is named `mcp__<server>__<tool>`, so existing `ToolPolicy` globs apply.

@@ -2336,6 +2336,59 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=("tests/test_harness_budget.py",),
     ),
     Mutant(
+        "harness-budget-fallback-priced-as-primary",
+        _HARNESS_LOOP,
+        "            model = models.pop() if models else self.requested_model\n",
+        "            model = self.requested_model\n",
+        "a call a fallback answered is priced for the fallback's own model",
+        tests=("tests/test_harness_integration.py",),
+    ),
+    Mutant(
+        "harness-budget-fallback-unpriced-agent",
+        "adapt_agent/harness/agent.py",
+        "        for fallback in backups:  # a fallback's calls are priced for its own model\n"
+        "            require_price(budget, fallback.model, agent=name)\n",
+        "",
+        "an agent with a cost budget and no known price for a fallback's model is not built",
+        tests=("tests/test_harness_integration.py",),
+    ),
+    Mutant(
+        "harness-budget-fallback-unpriced-run",
+        _HARNESS_LOOP,
+        "        for fallback in agent.fallbacks:\n"
+        "            require_price(self.budget, fallback.model, agent=agent.name)\n",
+        "",
+        "a run under a cost budget does not start when a fallback's model has no known price",
+        tests=("tests/test_harness_integration.py",),
+    ),
+    Mutant(
+        "harness-budget-wrapper-calls-past-budget",
+        _HARNESS_LOOP,
+        "            if spent.reached(self.budget) is not None:\n"
+        "                raise _BudgetReached\n",
+        "",
+        "an around_model hook's call_next makes no call once the run's budget is spent",
+        tests=("tests/test_harness_integration.py",),
+    ),
+    Mutant(
+        "harness-budget-failed-call-uncounted",
+        _HARNESS_LOOP,
+        "            for model, usage in self._made:\n"
+        "                self.spend.add(usage, usage_cost(model, usage))\n"
+        "            raise\n",
+        "            raise\n",
+        "the calls a model call made before it failed count against the run's spend",
+        tests=("tests/test_harness_integration.py",),
+    ),
+    Mutant(
+        "harness-typed-answer-text-unscreened",
+        _HARNESS_LOOP,
+        "        # tool-call turn's is: screened first.\n        await self._show(message)\n",
+        "        # tool-call turn's is: screened first.\n",
+        "text beside a typed answer is screened before a stream or a run log shows it",
+        tests=("tests/test_harness_integration.py",),
+    ),
+    Mutant(
         "harness-mcp-description-unscreened",
         "adapt_agent/harness/mcp.py",
         "threats = await gate.areview_input(shown)",

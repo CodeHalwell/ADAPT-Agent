@@ -82,6 +82,9 @@ class Agent:
             gate's input check, then is added to the end of the system prompt
             for that run. It is code, so it is not tuned: :attr:`system_prompt`
             stays the tunable text.
+        few_shot: Example turns placed before the conversation (messages, or
+            ``{"role", "content"}`` mappings), or a text block of examples
+            appended to the system prompt.
         tools: :class:`~adapt_agent.harness.tools.Tool` objects or plain
             functions (wrapped with :func:`~adapt_agent.harness.tools.tool`).
             The agent keeps its own copies, so tuning one agent's tool
@@ -93,12 +96,39 @@ class Agent:
             :class:`~adapt_agent.skills.Skill` objects, or paths to a skill's
             directory or a directory of skills. Their descriptions go into the
             system prompt and the agent gets a ``load_skill`` tool.
+        output_type: The type of the answer (see
+            :mod:`adapt_agent.harness.output`): a dataclass, ``TypedDict``,
+            ``Enum``, plain type or Pydantic model. The model answers through
+            a ``final_result`` tool built from it, and
+            :attr:`RunResult.data <adapt_agent.harness.result.RunResult.data>`
+            holds the answer read into the type. ``None`` (the default): a
+            plain-text answer.
+        output_validators: Functions ``validator(data)``, or
+            ``validator(ctx, data)`` when the first parameter is annotated
+            :class:`~adapt_agent.harness.run_context.RunContext` (either may be
+            a coroutine function), run in order on the typed answer. Each
+            returns a replacement, or ``None`` to keep it, or raises
+            :class:`~adapt_agent.harness.output.RetryOutput` to have the model
+            answer again.
+        output_retries: How many times a rejected typed answer is sent back for
+            another try before the run ends with ``stop_reason="invalid_output"``.
+            A plain-text answer gets one nudge to use the tool, which counts
+            against this.
         gate: The :class:`~adapt_agent.core.governance.GovernanceGate`. Without
             one, a gate with no controls is used: every checkpoint still runs,
             and allows everything.
         approve: What happens to a call the gate says needs approval: an
             :data:`Approver`, ``True`` to approve every such call, or ``None`` /
             ``False`` to refuse them (the default, failing closed).
+        on_block: ``"continue"`` (the default) tells the model a call was
+            refused or a result withheld, and lets it choose another route;
+            ``"raise"`` ends the run with
+            :class:`~adapt_agent.exceptions.SecurityBlockedError` at the first
+            block.
+        hooks: :class:`~adapt_agent.harness.hooks.Hooks` (one or several, run
+            in order): your code before, after and around each model call and
+            tool call. They run ahead of the gate's checks, so the gate checks
+            what they produce (see :mod:`adapt_agent.harness.hooks`).
         observer: An :class:`~adapt_agent.observability.AgentObserver`; each
             run gets an ``invoke_agent`` trace and each tool call an
             ``execute_tool`` span.
@@ -106,10 +136,6 @@ class Agent:
             appends its public record to (``None``, the default: no log, as
             records hold user content). A logged run's text is screened as a
             streamed run's is (see :mod:`adapt_agent.harness.runlog`).
-        hooks: :class:`~adapt_agent.harness.hooks.Hooks` (one or several, run
-            in order): your code before, after and around each model call and
-            tool call. They run ahead of the gate's checks, so the gate checks
-            what they produce (see :mod:`adapt_agent.harness.hooks`).
         retry: A :class:`~adapt_agent.optimization.retry.RetryPolicy` for model
             calls: an error it calls transient (a rate limit, an overloaded or
             unreachable server) is retried with its backoff. ``None`` (the
@@ -121,6 +147,7 @@ class Agent:
             sent the same conversation, tools and settings, less the model id;
             one from another vendor cannot be sent the first vendor's own
             blocks (thinking, compaction), so it carries on with less context.
+            Its calls are priced for its own model.
         settings: Request settings for every model call (``{"effort": "high"}``).
         context: How long runs stay inside the context window (see
             :mod:`adapt_agent.harness.context`): a
@@ -128,42 +155,21 @@ class Agent:
             :class:`~adapt_agent.harness.context.ClearToolResults` or
             :class:`~adapt_agent.harness.context.Summarize` policy, or several
             of them. None of them edits the history.
-        few_shot: Example turns placed before the conversation (messages, or
-            ``{"role", "content"}`` mappings), or a text block of examples
-            appended to the system prompt.
         max_turns: Most model calls in one run.
         max_tool_calls: Most tool calls handled in one run, refused and invalid
             ones included (``None``: no limit).
-        max_seconds: Wall-clock budget for one run (``None``: no limit).
+        max_seconds: Wall-clock limit for one run, loading its instructions
+            and MCP tools included (``None``: no limit).
         budget: A :class:`~adapt_agent.harness.budget.Budget`: the most tokens
-            or money one run may spend, checked after every model call. A run
-            that reaches it stops with ``stop_reason="budget"``. A cost budget
-            needs a known price for the model, or the agent is not built.
+            or money one run may spend. Every provider call counts, retries and
+            fallbacks included; it is checked before each model call and before
+            a reply's tools run. A run that reaches it stops with
+            ``stop_reason="budget"``. A cost budget needs a known price for the
+            model and for each fallback, or the agent is not built.
         max_tool_result_chars: Longest tool result the model is shown; longer
             ones are cut, with a note saying so, before they join the history.
         max_pause_turns: Most paused turns (``stop_reason="pause_turn"``)
             resumed in one run.
-        on_block: ``"continue"`` (the default) tells the model a call was
-            refused or a result withheld, and lets it choose another route;
-            ``"raise"`` ends the run with
-            :class:`~adapt_agent.exceptions.SecurityBlockedError` at the first
-            block.
-        output_type: The type of the answer (see
-            :mod:`adapt_agent.harness.output`): a dataclass, ``TypedDict``,
-            ``Enum``, plain type or Pydantic model. The model answers through
-            a ``final_result`` tool built from it, and
-            :attr:`RunResult.data <adapt_agent.harness.result.RunResult.data>`
-            holds the answer read into the type. ``None`` (the default): a
-            plain-text answer.
-        output_validators: Functions ``validator(data)`` (or coroutine
-            functions), run in order on the typed answer. Each returns a
-            replacement, or ``None`` to keep it, or raises
-            :class:`~adapt_agent.harness.output.RetryOutput` to have the model
-            answer again.
-        output_retries: How many times a rejected typed answer is sent back for
-            another try before the run ends with ``stop_reason="invalid_output"``.
-            A plain-text answer gets one nudge to use the tool, which counts
-            against this.
         model_candidates: Model ids the optimizer may try.
         system_prompt_candidates: System prompts the optimizer may try.
     """
@@ -179,28 +185,28 @@ class Agent:
         name: str = "agent",
         system_prompt: str = "",
         instructions: Instructions | None = None,
+        few_shot: str | Iterable[Message | Mapping[str, Any]] = (),
         tools: Iterable[Tool | MCPServer | Callable[..., Any]] = (),
         skills: Iterable[SkillSource] = (),
+        output_type: Any = None,
+        output_validators: Iterable[OutputValidator] = (),
+        output_retries: int = 1,
         gate: GovernanceGate | None = None,
         approve: bool | Approver | None = None,
+        on_block: Literal["continue", "raise"] = "continue",
+        hooks: Hooks | Iterable[Hooks] | None = None,
         observer: Any = None,
         run_log: RunLog | None = None,
-        hooks: Hooks | Iterable[Hooks] | None = None,
         retry: RetryPolicy | None = None,
         fallbacks: Iterable[ModelProvider | str] = (),
         settings: Mapping[str, Any] | None = None,
         context: ContextPolicy | Iterable[ContextPolicy] | None = None,
-        few_shot: str | Iterable[Message | Mapping[str, Any]] = (),
         max_turns: int = 10,
         max_tool_calls: int | None = None,
         max_seconds: float | None = None,
         budget: Budget | None = None,
         max_tool_result_chars: int | None = None,
         max_pause_turns: int = 5,
-        on_block: Literal["continue", "raise"] = "continue",
-        output_type: Any = None,
-        output_validators: Iterable[OutputValidator] = (),
-        output_retries: int = 1,
         model_candidates: Sequence[str] | None = None,
         system_prompt_candidates: Sequence[str] | None = None,
     ):
@@ -243,10 +249,6 @@ class Agent:
             raise TypeError(f"budget must be a Budget, not {type(budget).__name__}")
 
         self.provider = provider
-        #: How model calls are retried (``None``: they are not).
-        self.retry = retry
-        #: Providers tried in order once the primary's retries are spent.
-        self.fallbacks: tuple[ModelProvider, ...] = backups
         self.name = name
         #: The model id sent with each call; tunable as ``<name>.model``.
         self.model_id: str = provider.model
@@ -289,6 +291,10 @@ class Agent:
         #: Where each run's record goes (:class:`RunLog`), or ``None``.
         self.run_log = run_log
         self.hooks: tuple[Hooks, ...] = as_hooks(hooks)
+        #: How model calls are retried (``None``: they are not).
+        self.retry = retry
+        #: Providers tried in order once the primary's retries are spent.
+        self.fallbacks: tuple[ModelProvider, ...] = backups
         self.settings: dict[str, Any] = dict(settings or {})
         #: The context policies (:mod:`adapt_agent.harness.context`).
         self.context: tuple[ContextPolicy, ...] = as_policies(context)

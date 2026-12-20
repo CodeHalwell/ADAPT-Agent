@@ -73,8 +73,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     shown, so typed output cannot get round output screening. A rejected
     answer, or a validator's `RetryOutput`, goes back to the model as an
     error result, up to `output_retries` times, after which the run ends
-    with the new stop reason `invalid_output`. `output_retries` is a tunable
-    parameter.
+    with the new stop reason `invalid_output`. A validator whose first
+    parameter is annotated `RunContext` is given the run context too.
+    `output_retries` is a tunable parameter.
   - **Dependencies** (`deps=` on `run`, `arun`, `astream` and a session's
     runs). A tool parameter annotated `RunContext` is given the run's deps,
     id, turn, and usage and cost so far; it is left out of the tool's schema,
@@ -82,14 +83,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     Deps are passed by reference and never recorded.
     `Agent(instructions=...)` takes a function of the `RunContext`, whose text
     is added to the end of that run's system prompt once the gate's input
-    check has passed it.
+    check has passed it. Loading the instructions and any MCP tools counts
+    against `max_seconds`.
   - **Budgets** (`budget=Budget(tokens=..., cost=...)`): the most tokens or
     money one run may spend. The spend is counted after every model call,
     summary calls included, and a run that reaches either limit stops with the
     new stop reason `"budget"`, answering the tool calls in its last reply
-    without running them. Cost is priced with
-    `adapt_agent.optimization.pricing`, and a cost budget for a model with no
-    known price is refused when the agent is built and when a run starts.
+    without running them. Every reply a provider sends counts: a fallback's,
+    and each call an `around_model` hook makes, whose `call_next` raises once
+    the budget is reached. Cost is priced with
+    `adapt_agent.optimization.pricing` for the model that answered, and a
+    cost budget for a model, or a fallback's model, with no known price is
+    refused when the agent is built and when a run starts. `RunContext` and
+    `RunResult` report the same spend.
   - **Retries, fallbacks and around-hooks.** `retry=` retries transient
     provider errors with a `RetryPolicy`, and `fallbacks=` tries other
     providers in order once those retries are spent; `RunResult.provider` and
@@ -106,8 +112,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     server's tool descriptions are untrusted input: the gate's input check
     screens each one as it loads, and a tool it blocks is left out and
     recorded as a `phase="description"` verdict. Results are marked
-    `untrusted`, and images, audio and binary resources are described rather
-    than sent. `tools=[...]` on a server is an allowlist, and
+    `untrusted` (for taint tracking, still to come), and images, audio and
+    binary resources are described rather than sent. Hook matchers apply to
+    MCP tool names like any other. `tools=[...]` on a server is an allowlist, and
     `MCPServer.list_tools()` lists what a run would be offered. Needs the new
     `mcp` extra.
   - **Run logs and harvesting.** `Agent(run_log=RunLog("runs.jsonl"))`
@@ -129,8 +136,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   such as thinking blocks, reasoning items and thought signatures, are sent
   back exactly as they arrived; another provider's turns are rebuilt from
   their text, tool calls and results. `tunable_settings()` lists the request
-  settings an optimiser may tune for the provider's model. Other providers
-  raise `ToolCallingUnsupported`. `AnthropicProvider` sends a request with
+  settings an optimiser may tune for the provider's model. A provider without
+  tool calling, such as `CallableProvider`, raises `ToolCallingUnsupported`. `AnthropicProvider` sends a request with
   `betas` through the SDK's beta Messages API, counts the tokens a server-side
   compaction used, and treats a compaction pause as a paused turn.
 - **Tool calling for `MistralProvider` and `CohereProvider`.** Both implement

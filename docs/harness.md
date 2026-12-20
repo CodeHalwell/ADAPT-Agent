@@ -11,8 +11,9 @@ so:
   verdicts already recorded, so it can be scored and tuned with the
   [evaluation and optimisation](optimization.md) tools with no adapter.
 
-It is a small loop, not another framework: one agent, your tools, one model
-provider. It is **experimental** in 0.9.0, and its API may change before it is
+It is a small loop, not another framework: one agent, your tools (your own
+functions, or an MCP server's), and a model provider, with fallbacks if you
+want them. It is **experimental** in 0.9.0, and its API may change before it is
 declared stable. The design, including what is planned next, is in
 [`design/harness.md`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/design/harness.md).
 
@@ -162,7 +163,7 @@ The gate runs at five fixed points:
 
 | Checkpoint | Gate call | When it blocks |
 |---|---|---|
-| The input (with any history) | `review_input` | `SecurityBlockedError`; no model call is made |
+| The input (with any history), then the [instructions](#instructions)' text and each [MCP tool](#mcp-tools)'s description | `review_input` | `SecurityBlockedError`; no model call is made (a blocked MCP tool is left out instead) |
 | Each tool call | `check_tool_call` | The call is refused; the model is told why |
 | An approval | `ToolDecision.resolve` and `approve` | The call is refused |
 | Each tool result | `check_tool_result` | The result is withheld; the model sees a placeholder |
@@ -320,7 +321,10 @@ screens the result after, whatever the wrapper does. A response a wrapper made
 up, or kept from an earlier call, is sent back to the provider rebuilt from its
 fields, as a `before_model` answer is, and the usage counted is that of the
 calls `call_next` made: a cached answer costs nothing, and a call made twice is
-counted twice.
+counted twice. Each call counts against the [budget](#budgets) as it is made:
+once the budget is reached, `call_next` raises instead of calling the model
+again, and if the wrapper lets that through the run stops with
+`stop_reason="budget"`.
 
 Wrappers are given copies, as the other hooks are, and each run of the tool
 that `around_tool` asks for gets its own copy of the arguments the gate passed.
@@ -420,8 +424,8 @@ print(model.requests[0].system)  # ends "The signed-in user is u1."
 | `run_id` | The run's id, as in `RunResult.run_id` and the trace. |
 | `agent` | The agent's name. |
 | `turn` | Model calls made so far: `0` for the instructions; for a tool, the call that asked for it. |
-| `usage` | The tokens used so far: a copy, so changing it changes nothing. |
-| `cost_usd` | What they cost so far, or `None` when no price is known for the model. |
+| `usage` | The tokens used so far, as the [budget](#budgets) counts them: a copy, so changing it changes nothing. |
+| `cost_usd` | What they cost so far, each call priced for the model that answered it, or `None` when a price is not known. |
 
 - **The model never sees or sets the context.** The parameter is left out of
   the tool's schema and its argument checks, and an argument the model sends
@@ -458,6 +462,11 @@ few-shot text, so the part that stays the same from run to run comes first.
   call is made.
 - A plain function runs on the event loop, as a hook does, so make it `async`
   if it does I/O. If it raises, the run ends with its error.
+- It counts against `max_seconds`, as do the gate's check of its text and
+  loading any [MCP tools](#mcp-tools): a run the limit cuts short there stops
+  with `stop_reason="timeout"` before any model call, and keeps its
+  conversation (a session keeps it too). Only an `async` function can be cut
+  short part-way.
 - It is code, so it is not tuned: `system_prompt` stays a plain string and
   stays the tunable `<name>.system_prompt` parameter. Put fixed text there; a
   string passed as `instructions` raises `TypeError`.
@@ -528,16 +537,25 @@ print(result.trajectory.tool_calls[-1].result)  # Tool call 'search' was not run
   valid. A reply that ends the run anyway, such as a final answer, keeps its
   own stop reason. A call is never cut off part-way, so a run can go past a
   limit by what its last call spent.
+- **What counts.** Every reply a provider sends counts: a call answered by a
+  [fallback](#retries-and-fallbacks), each call an
+  [`around_model` hook](#around-hooks) makes with `call_next`, and calls made
+  before a run ended with an error or a timeout. A try that failed sent no
+  usage back, so a retried call counts once. Once the spend reaches the
+  budget, `call_next` raises rather than call the model again.
+  `RunContext.usage` and `RunContext.cost_usd` are the same spend.
 - **How cost is priced.** With `adapt_agent.optimization.pricing` (see
   [latency, tokens and cost](evals.md#latency-tokens-and-cost)), for the model
-  the run asks for, from the tokens each reply reports (what `RunResult.usage`
-  records). ADAPT ships no prices, so a cost budget needs one registered for
-  the model, or a `"*"` default.
+  that answered (the one the run asks for, or a fallback's own), from the
+  tokens each reply reports (what `RunResult.usage` records). ADAPT ships no
+  prices, so a cost budget needs one registered for each model, or a `"*"`
+  default.
 - **It fails closed.** An agent with a cost budget and no known price for its
-  model raises `ValueError` when it is built, and so does a run that starts
-  without one: a tuned config can change `<name>.model` after the agent was
-  built. If a call's cost is unknown all the same (its price was removed
-  part-way through a run), the run stops as if the budget were spent.
+  model, or for any of its fallbacks' models, raises `ValueError` when it is
+  built, and so does a run that starts without one: a tuned config can change
+  `<name>.model` after the agent was built. If a call's cost is unknown all
+  the same (its price was removed part-way through a run), the run stops as if
+  the budget were spent.
 - **Each run has its own budget,** in a [session](#sessions) too.
 
 A budget is a limit, not a setting to tune, so it is not among the agent's
@@ -576,6 +594,9 @@ agent = Agent(
 - Waiting to retry counts against `max_seconds`.
 - A retried or fallen-back call is still one turn: the gate checks its answer
   like any other.
+- A call a fallback answers counts against the [budget](#budgets), priced for
+  the fallback's own model, so a cost budget needs a price for every fallback
+  too.
 
 **A fallback from another vendor carries on with less context.** Each provider
 is sent back only its own native blocks, such as thinking blocks, compaction
@@ -602,7 +623,7 @@ trace.
 | `decisions` | Every gate verdict on a call or a result (`GateVerdict`: `phase`, `tool_name`, `action`, `outcome`, `threats`, `approved`), after any verdict on an [MCP tool's description](#mcp-tools) that found something (`phase="description"`). |
 | `summaries` | Each summary that replaced the conversation (see [context management](#context-management)). |
 | `data` | The typed answer, for an agent with an `output_type` (see [typed output](#typed-output)); `None` otherwise. |
-| `usage`, `cost_usd` | Tokens summed over the run, and their cost. `cost_usd` is `None` when no price is known for the model, never `0.0`. |
+| `usage`, `cost_usd` | Tokens summed over the run, and their cost, each call priced for the model that answered it (the spend a [budget](#budgets) is checked against). `cost_usd` is `None` when a price is not known, never `0.0`. |
 | `model`, `provider` | The model and the provider that answered the last turn (a fallback's, if one did). |
 | `fallback_calls` | Model calls a [fallback](#retries-and-fallbacks) answered; `0` when the agent's own provider answered every one. |
 | `run_id`, `duration_s`, `agent` | As named. `run_id` is also the trace id. |
@@ -701,6 +722,10 @@ answer. Any other exception from a validator ends the run, as a hook's does.
   carried on as history (or in a [session](#sessions)) like any run's.
 - A validator's replacement becomes `data`; `output` stays the text the gate
   passed.
+- A validator whose first parameter is annotated `RunContext` is called as
+  `validator(ctx, data)`, with the run's [context](#dependencies-and-the-run-context):
+  its `deps`, the turn, and the tokens and cost spent so far. Any other is
+  called as `validator(data)`.
 - Plain validators run on the event loop, as hooks do; make one `async` if it
   does I/O. They are not cut short by `max_seconds`, though the limit is
   checked again before a retry.
@@ -1099,8 +1124,9 @@ agent = Agent(
 - **Calls and results pass the gate like any other tool's.** The arguments are
   validated against the server's schema, checked by `check_tool_call` and, if
   need be, approved before they are sent, and `check_tool_result` screens each
-  result. MCP tools are marked `untrusted=True`; pass `untrusted=False` to a
-  server you control.
+  result. MCP tools are marked `untrusted=True` (pass `untrusted=False` to a
+  server you control); the mark is kept for taint tracking, which is not built
+  yet, and changes nothing today.
 - **Results are text.** Text blocks are passed on as they are. Images, audio
   and binary resources are described, as in `[image: image/png, 2048 bytes,
   not shown]`, and never sent as data. An embedded text resource is shown with
@@ -1304,7 +1330,8 @@ all with the GenAI semantic conventions' attributes (Gemini's calls are
 
 ## Not yet available
 
-Planned, and listed in the design's roadmap: typed output, injected
-dependencies and token or cost budgets; run logs and a built-in optimisation
-loop; MCP tools, sub-agents and taint tracking of untrusted results; runs that
-pause for approval and resume; and governed composition of several agents.
+Planned, and listed in the design's roadmap: `agent.optimize()` and tuned
+configs loaded when an agent starts; a wider search space (models from any
+provider as one parameter, a pool of tools to add from, and the context
+settings); sub-agents; taint tracking of untrusted results; runs that pause
+for approval and resume; and governed composition of several agents.

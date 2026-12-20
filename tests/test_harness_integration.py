@@ -233,6 +233,18 @@ def test_a_cost_budget_needs_a_price_for_each_fallback(priced: None) -> None:
     Agent(model=ScriptedProvider(), fallbacks=[unpriced], budget=Budget(tokens=10))
 
 
+def test_a_run_under_a_cost_budget_does_not_start_once_a_fallbacks_price_is_gone(
+    priced: None,
+) -> None:
+    model = ScriptedProvider([reply("never sent")])
+    backup = Backup(model="backup-model")
+    agent = Agent(model=model, fallbacks=[backup], budget=Budget(cost=1.0))
+    set_model_prices({"scripted": (1.0, 2.0)}, replace=True)  # the backup's price is gone
+    with pytest.raises(ValueError, match="no price is known for model 'backup-model'"):
+        agent.run("go")
+    assert model.requests == []
+
+
 def test_a_retried_call_counts_once_and_a_failed_try_costs_nothing(priced: None) -> None:
     model = ScriptedProvider([overloaded, tool_calls(("act", {"target": "a"}), usage=(MTOK, 0))])
 
