@@ -657,6 +657,57 @@ def test_responses_requests_are_stateless_and_rebuild_another_providers_turn():
     ]
 
 
+def test_responses_completions_pass_their_overrides_on():
+    from types import SimpleNamespace
+
+    seen = []
+
+    def create(**kwargs):
+        seen.append(kwargs)
+        raise _Sent
+
+    provider = OpenAIResponsesProvider(
+        "gpt-5",
+        system="Be brief.",
+        client=SimpleNamespace(responses=SimpleNamespace(create=create)),
+    )
+    with pytest.raises(_Sent):
+        provider.complete("q", model="gpt-5-mini", effort="high", store=True)
+    with pytest.raises(_Sent):
+        provider.complete_json("q", {"type": "object"}, model="gpt-5-mini", max_tokens=99)
+    first, second = seen
+    assert (first["model"], first["store"], first["reasoning"]) == (
+        "gpt-5-mini",
+        True,
+        {"effort": "high"},
+    )
+    assert first["instructions"] == "Be brief." and "include" not in first  # stored
+    assert (second["model"], second["max_output_tokens"]) == ("gpt-5-mini", 99)
+    assert second["text"]["format"]["type"] == "json_schema"
+
+
+def test_responses_remembers_a_refusal_of_encrypted_reasoning_per_model():
+    from types import SimpleNamespace
+
+    from adapt_agent.core.messages import Message
+
+    seen = []
+
+    def create(**kwargs):
+        seen.append((kwargs["model"], "include" in kwargs))
+        if kwargs["model"] == "older" and "include" in kwargs:
+            raise RuntimeError("reasoning.encrypted_content is not supported with this model")
+        raise _Sent
+
+    provider = OpenAIResponsesProvider(
+        "gpt-5", client=SimpleNamespace(responses=SimpleNamespace(create=create))
+    )
+    for model in ("older", "newer", "older"):
+        with pytest.raises(_Sent):
+            provider.respond([Message.user("q")], model=model)
+    assert seen == [("older", True), ("older", False), ("newer", True), ("older", False)]
+
+
 def test_gemini_requests_drop_another_providers_raw_blocks():
     from types import SimpleNamespace
 

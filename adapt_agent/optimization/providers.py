@@ -1964,15 +1964,16 @@ class OpenAIResponsesProvider(OpenAIProvider):
     with their ``phase``, function calls -- comes back on the next request
     exactly as it arrived, and nothing has to be kept on OpenAI's side. Pass
     ``store=True`` as a setting to store responses instead. A model that
-    refuses encrypted reasoning is asked without it from then on.
+    refuses encrypted reasoning is asked without it from then on; other models
+    still get it.
     """
 
     name = "openai_responses"
 
     def __init__(self, model: str = OPENAI_DEFAULT_MODEL, **kw: Any):
         super().__init__(model, **kw)
-        #: Cleared once the API refused ``reasoning.encrypted_content``.
-        self._encrypted_reasoning = True
+        #: The models the API refused ``reasoning.encrypted_content`` for.
+        self._no_encrypted_reasoning: set[str] = set()
 
     # -- completion, through the same endpoint ---------------------------------
 
@@ -1994,13 +1995,11 @@ class OpenAIResponsesProvider(OpenAIProvider):
     def _prompt(
         self, prompt: str, overrides: Mapping[str, Any]
     ) -> tuple[list[Message], dict[str, Any]]:
-        cfg = self._resolved(dict(overrides))
-        kwargs: dict[str, Any] = {"system": cfg["system"], "max_tokens": cfg["max_tokens"]}
-        for key in ("temperature", "top_p"):
-            value = overrides.get(key, self.temperature if key == "temperature" else None)
-            if value is not None:
-                kwargs[key] = value
-        return [Message.user(prompt)], kwargs
+        """The prompt as a conversation, and the settings to send it with: every
+        override goes on to :meth:`respond` (``model``, ``effort``, ``store``...),
+        which falls back to the provider's own system prompt, token limit and
+        temperature where none is given."""
+        return [Message.user(prompt)], dict(overrides)
 
     def _text(self, response: ModelResponse) -> str:
         """The text of a completion, or the typed error its stop reason calls for."""
@@ -2080,14 +2079,15 @@ class OpenAIResponsesProvider(OpenAIProvider):
         return super().tunable_settings()
 
     def _drop_encrypted(self, kwargs: dict[str, Any], exc: Exception) -> bool:
-        """Whether ``exc`` refused encrypted reasoning; if so, ask without it from now on."""
+        """Whether ``exc`` refused encrypted reasoning; if so, ask that model
+        without it from now on."""
         include = kwargs.get("include")
         if not (isinstance(include, list) and _ENCRYPTED_REASONING in include):
             return False
         text = str(exc).lower()
         if _rejected_param(exc) != "include" and "encrypted_content" not in text:
             return False
-        self._encrypted_reasoning = False
+        self._no_encrypted_reasoning.add(kwargs["model"])
         remaining = [item for item in include if item != _ENCRYPTED_REASONING]
         if remaining:
             kwargs["include"] = remaining
@@ -2131,7 +2131,7 @@ class OpenAIResponsesProvider(OpenAIProvider):
         include = list(rest.pop("include", None) or ())
         if (
             not kwargs["store"]
-            and self._encrypted_reasoning
+            and model not in self._no_encrypted_reasoning
             and _ENCRYPTED_REASONING not in include
         ):
             include.append(_ENCRYPTED_REASONING)

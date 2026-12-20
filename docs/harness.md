@@ -73,7 +73,7 @@ a provider with tool calling. Any other raises `ToolCallingUnsupported`:
 |---|---|---|
 | `AnthropicProvider` | `anthropic` | Thinking blocks go back with their signatures. |
 | `OpenAIProvider` | `openai` | Chat Completions. The OpenAI-compatible providers built on it (`azure_openai`, `groq`, `together`, `openrouter`, `ollama`) have it too, as far as their servers support tools. |
-| `OpenAIResponsesProvider` | `openai_responses` | The Responses API. Its requests are stateless (`store=False`) and ask for encrypted reasoning, so a reasoning model keeps its reasoning from one tool call to the next. Pass `settings={"store": True}` to keep responses on OpenAI's side instead. |
+| `OpenAIResponsesProvider` | `openai_responses` | The Responses API. Its requests are stateless (`store=False`) and ask for encrypted reasoning, so a reasoning model keeps its reasoning from one tool call to the next (a model that refuses it is asked without it from then on). Pass `settings={"store": True}` to keep responses on OpenAI's side instead. |
 | `GeminiProvider` | `gemini` | Needs the `google-genai` package (the legacy `google-generativeai` one has no tool calling). Function calls go back with their thought signatures. |
 
 A conversation can move from one provider to another (a session saved with
