@@ -754,7 +754,8 @@
           "max_results",
           "failure_threshold",
           "concurrency",
-          "conversation_input"
+          "conversation_input",
+          "deps"
         ]
       },
       "exact_match": {
@@ -1785,7 +1786,8 @@
           "max_results",
           "failure_threshold",
           "concurrency",
-          "conversation_input"
+          "conversation_input",
+          "deps"
         ]
       },
       "exact_match": {

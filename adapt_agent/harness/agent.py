@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import dataclasses
+import os
 import warnings
 from collections.abc import (
     AsyncGenerator,
@@ -34,6 +35,8 @@ from adapt_agent.harness.runlog import RunLog
 from adapt_agent.harness.session import Session
 from adapt_agent.harness.skills import LOAD_SKILL, SkillSource, as_skills, skill_tool, skills_prompt
 from adapt_agent.harness.tools import Tool, as_tool
+from adapt_agent.harness.tuning import TuningReport, apply_tuned
+from adapt_agent.harness.tuning import optimize as _optimize
 from adapt_agent.optimization.introspection import tool_subset_candidates
 from adapt_agent.optimization.parameters import Parameter, ParameterKind
 from adapt_agent.optimization.providers import (
@@ -172,6 +175,16 @@ class Agent:
             resumed in one run.
         model_candidates: Model ids the optimizer may try.
         system_prompt_candidates: System prompts the optimizer may try.
+        tuned: A tuned config to apply as the agent is built: a file written by
+            :meth:`optimize` (``out=``) or
+            :meth:`~adapt_agent.optimization.optimizers.OptimizationResult.to_config`,
+            read with :func:`~adapt_agent.optimization.optimizers.load_tuned_config`.
+            A config tuned against other values than the agent now holds is
+            still applied, with a ``UserWarning`` naming them. A key that names
+            none of the agent's :meth:`parameters`, or a value outside a
+            parameter's bounds, raises
+            :class:`~adapt_agent.exceptions.ConfigApplyError` and the agent is
+            not built. ``None`` (the default): nothing is applied.
     """
 
     #: Marks the class for :mod:`adapt_agent.optimization.introspection.harness`,
@@ -209,6 +222,7 @@ class Agent:
         max_pause_turns: int = 5,
         model_candidates: Sequence[str] | None = None,
         system_prompt_candidates: Sequence[str] | None = None,
+        tuned: str | os.PathLike[str] | None = None,
     ):
         provider = _tool_provider(model)
         if retry is not None and not isinstance(retry, RetryPolicy):
@@ -330,6 +344,14 @@ class Agent:
         self.output_retries = output_retries
         self.model_candidates = list(model_candidates or [])
         self.system_prompt_candidates = list(system_prompt_candidates or [])
+        #: The tuned config applied when the agent was built (a
+        #: :class:`~adapt_agent.optimization.optimizers.TunedConfig`, with its
+        #: ``provenance``), or ``None``.
+        self.tuned_config: dict[str, Any] | None = None
+        if tuned is not None:
+            self.tuned_config = apply_tuned(self, tuned)
+            # A tuned model is priced like the one it replaced: the budget fails closed.
+            require_price(self.budget, self.settings.get("model") or self.model_id, agent=self.name)
 
     def __repr__(self) -> str:
         skills = f", skills={[s.name for s in self.skills]!r}" if self.skills else ""
@@ -486,6 +508,107 @@ class Agent:
             return {}
 
     # -- optimisation -------------------------------------------------------------
+
+    def optimize(
+        self,
+        dataset: Any,
+        *,
+        metrics: Any = None,
+        judge: Any = None,
+        primary_metric: str | None = None,
+        val_dataset: Any = None,
+        max_evals: int = 60,
+        max_cost: float | None = None,
+        constraints: Mapping[str, Any] | None = None,
+        allow_small_sample: bool = False,
+        out: str | os.PathLike[str] | None = None,
+        deps: Any = None,
+        run_log: RunLog | str | os.PathLike[str] | None = None,
+        **options: Any,
+    ) -> TuningReport:
+        """Tune this agent's :meth:`parameters` against ``dataset``::
+
+            report = agent.optimize(golden, metrics=["exact_match"], max_cost=5.0,
+                                    constraints={"cost": ("<=", 1.0)}, out="tuned.yaml")
+
+        Runs :func:`~adapt_agent.optimization.optimizers.make_default_optimizer`
+        (few-shot examples, then prompts, then models and settings, then tools)
+        on this agent. A change is kept only when its gain passes the paired
+        significance test; the agent is left with what was kept, and ``out``
+        gets it as a file for a person to review and for ``Agent(tuned=...)``
+        to load at the next start. The search's own runs are not written to
+        the agent's run log. Do not serve from the agent while it is tuned:
+        the search changes its settings as it goes.
+
+        Args:
+            dataset: The golden rows: a
+                :class:`~adapt_agent.optimization.dataset.GoldenDataset`, a list
+                of records (harvested rows, once their ``expected`` answers are
+                filled in) or a ``.json`` / ``.jsonl`` / ``.csv`` path.
+            metrics: What to score, as
+                :func:`~adapt_agent.optimization.evals.evaluate_agent` takes it.
+                ``None``: the judge alone when one is given, else the per-row
+                ``checks`` dispatcher.
+            judge: An :class:`~adapt_agent.optimization.judge.LLMJudge` (or a
+                provider name, or a completion function) that proposes prompt
+                rewrites and new tools. It scores only where ``metrics`` name
+                it (``"judge"``, or a ``checks`` row that asks for it), or when
+                ``metrics`` is ``None``.
+            primary_metric: The metric the search improves; the first one by
+                default.
+            val_dataset: Held-out rows for the final check, which the search
+                never sees.
+            max_evals: The most candidate evaluations.
+            max_cost: The most the search may spend, in USD: the agent's runs
+                and the judge's calls. It needs a known price for every model
+                the agent can answer with (its model, each model candidate and
+                each fallback), or it raises ``ValueError`` before anything
+                runs.
+            constraints: Limits a kept change must respect, ``{measure: (op,
+                limit)}``, relative to the untuned agent:
+                ``{"cost": ("<=", 1.0)}`` is "no dearer than now". A third
+                element ``"absolute"`` makes the limit a plain number. A cost
+                constraint needs known prices, as ``max_cost`` does.
+            allow_small_sample: Keep a change on its point estimate when the
+                rows are too few for any test to be significant. ``False`` (the
+                default) keeps only significant gains.
+            out: Where to write the tuned config (``.yaml``, or ``.json``). It
+                is written whether or not anything was kept, with the run's
+                scores in its header.
+            deps: Given to every run the search makes, as to :meth:`run`. They
+                are never recorded.
+            run_log: The run log whose records feed the run metrics
+                (:class:`~adapt_agent.optimization.performance.AgentOptimizer`):
+                a :class:`RunLog` or its path. ``None``: the agent's own log,
+                if it has one.
+            **options: Passed to ``make_default_optimizer``: ``alpha``,
+                ``repeats``, ``holdout_fraction``, ``max_seconds``,
+                ``max_tokens``, ``max_agent_calls``, ``proposer_judge``,
+                ``suggest_tools``, ``seed``, ``verbose``, ``checkpoint_path``,
+                ``on_trial``, ``agent_factory`` (it must build a harness Agent;
+                each copy is given ``deps``) and the rest.
+
+        Returns:
+            A :class:`~adapt_agent.harness.tuning.TuningReport`: the optimiser's
+            result, the config, the judge's tool suggestions and the run
+            metrics, in one place.
+        """
+        return _optimize(
+            self,
+            dataset,
+            metrics=metrics,
+            judge=judge,
+            primary_metric=primary_metric,
+            val_dataset=val_dataset,
+            max_evals=max_evals,
+            max_cost=max_cost,
+            constraints=constraints,
+            allow_small_sample=allow_small_sample,
+            out=out,
+            deps=deps,
+            run_log=run_log,
+            options=dict(options),
+        )
 
     def parameters(self) -> list[Parameter]:
         """The knobs an optimizer may turn, bound to this agent's own fields.

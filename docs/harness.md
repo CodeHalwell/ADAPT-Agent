@@ -441,9 +441,12 @@ print(model.requests[0].system)  # ends "The signed-in user is u1."
   are given copies". A plain (non-`async`) tool uses them from a worker
   thread, and tools running concurrently use them at the same time, so give
   `parallel_safe` tools deps that are safe to share between threads.
+- **Evaluations and tuning** pass them too: `evaluate_agent(agent, rows,
+  deps=...)` and `agent.optimize(rows, deps=...)` give them to every run.
 - **Deps are never recorded.** They stay out of the transcript, the
   `RunResult` and `to_record()`, the events a stream yields, a saved session,
-  the state the gate's policy rules read, and the trace. What a tool returns
+  the state the gate's policy rules read, the trace, and an evaluation's or a
+  tuning run's reports and files. What a tool returns
   is another matter: the model is shown it and the run records it, so a tool
   should not return a secret it found in its deps.
 
@@ -1202,9 +1205,11 @@ screened this way, so giving an agent a log can add output-screen calls.
   writes to the log the agent had when the run started.
 - Each record holds the whole conversation, so in a session each record
   repeats the turns before it.
-- Runs made while evaluating or tuning the agent are logged too. Give the
-  agent you evaluate or tune no log, or a separate one, so that those runs do
-  not come back as candidates.
+- Runs made while evaluating the agent, or tuning it with an optimiser of
+  your own, are logged too. Give such an agent no log, or a separate one, so
+  that those runs do not come back as candidates. `agent.optimize()` keeps
+  the runs of its search out of the log itself, and reads the log for its
+  [run metrics](#tuning-in-one-call).
 
 To send records somewhere else, subclass `RunLog` and override
 `write(record)`.
@@ -1296,7 +1301,141 @@ The agent declares its own tunable parameters, bound to its own fields, so
 | `<name>.output_retries` | hyperparameter | 0 to 3, for an agent with an `output_type`. |
 
 Any optimiser works on it. Example 20 tunes the system prompt with
-`GridSearchOptimizer`.
+`GridSearchOptimizer`; `agent.optimize()` (below) runs the default pipeline
+in one call. `evaluate_agent(agent, rows, deps=...)` gives
+[deps](#dependencies-and-the-run-context) to every run it makes, and never
+records them.
+
+### Tuning in one call
+
+`agent.optimize(dataset, ...)` searches the agent's own parameters against
+golden rows, keeps a change only when its gain passes the significance test,
+and writes what it kept to a file for a person to review. The next start
+loads it with `tuned=`:
+
+```python
+import json
+import re
+
+from adapt_agent.harness import Agent, ScriptedProvider, tool
+from adapt_agent.harness.testing import reply, tool_calls
+
+STATUS = {"1040": "shipped", "1041": "delayed", "1042": "delivered", "1043": "lost",
+          "1044": "packed", "1045": "returned", "1046": "shipped", "1047": "cancelled"}
+
+
+@tool
+def lookup_order(order_id: str) -> dict:
+    """The status of an order."""
+    return {"order_id": order_id, "status": STATUS[order_id]}
+
+
+def model(request):
+    """Looks the order up only when the system prompt says to."""
+    last = request.messages[-1]
+    if last.tool_results:
+        order = json.loads(last.tool_results[0].content)
+        return reply(f"Order {order['order_id']} is {order['status']}.")
+    order_id = re.search(r"\d+", last.text).group()
+    if "look the order up" in request.system:
+        return tool_calls(("lookup_order", {"order_id": order_id}))
+    return reply(f"Order {order_id} is on its way.")
+
+
+def build(**extra):
+    return Agent(
+        name="support",
+        model=ScriptedProvider(model),
+        system_prompt="You are a concise support agent.",
+        system_prompt_candidates=["You are a concise support agent. Always look the order up."],
+        tools=[lookup_order],
+        **extra,
+    )
+
+
+rows = [{"input": f"Where is order {n}?", "expected": f"Order {n} is {s}."} for n, s in STATUS.items()]
+report = build().optimize(rows, metrics=["exact_match"], out="tuned.yaml")
+print(report.best_config)  # {'support.system_prompt': '... Always look the order up.'}
+
+agent = build(tuned="tuned.yaml")  # the next start, once tuned.yaml has been reviewed
+print(agent.run("Where is order 1043?").output)  # Order 1043 is lost.
+```
+
+It runs `make_default_optimizer` (few-shot examples, then prompts, then models
+and settings, then tools) on `OptimizableAgent.from_agent(agent)`, and
+exports with `OptimizationResult.to_config`, all imported when it is called.
+[`examples/21_harness_tuning_loop.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/21_harness_tuning_loop.py)
+runs the whole loop offline: a run log, harvested rows with their expected
+answers filled in, `optimize`, and a restart with `tuned=`.
+
+- **Only significant changes are kept.** A change has to beat the untuned
+  agent under the paired significance test. Where the rows are too few for
+  any test to be significant (fewer than five at the default `alpha`), the
+  library's optimisers keep a change on its point estimate; `optimize` does
+  not, unless you pass `allow_small_sample=True`. The agent is left with what
+  was kept, and nothing else.
+- **`metrics`, `judge` and `primary_metric`** are read as `evaluate_agent`
+  reads them, with one difference: a judge given beside explicit `metrics`
+  scores only where they name it (`"judge"`, or a `checks` row that asks for
+  it), rather than grading every row of every candidate. The judge also
+  proposes prompt rewrites and new tools. `val_dataset=` gives held-out rows
+  for the final check.
+- **`max_cost=`** caps what the search spends, in USD: the agent's runs and
+  the judge's calls. **`constraints=`** are limits a kept change must
+  respect, relative to the untuned agent: `{"cost": ("<=", 1.0)}` means "no
+  dearer than now", and `{"latency_p95": ("<=", 1.2)}` "at most 20% slower".
+  A third element `"absolute"` makes a limit a plain number. Either one, when
+  it reads cost, needs a known price for every model that can answer (the
+  agent's model, each of its `model_candidates` and each fallback's model), or
+  `optimize` raises `ValueError` before any run: a run with no price reports
+  no cost, and a limit could not count it.
+- **`out=`** writes the config (YAML, or JSON for a `.json` path), whether or
+  not anything was kept, with the run's scores and significance in its
+  header. A tuned prompt was written by a machine, so read the diff before
+  you commit it.
+- **`deps=`** are given to every run the search makes, as to `run()`, and
+  never recorded.
+- **The search's runs are kept out of the agent's run log.** They run
+  candidate settings, not the agent in use; logged, they would come back from
+  harvesting as rows. The log is put back when the search ends, however it
+  ends. Do not serve from the agent while it is tuned: the search changes its
+  settings as it goes.
+- Any other keyword goes to `make_default_optimizer`: `alpha`, `repeats`,
+  `holdout_fraction`, `max_seconds`, `max_tokens`, `max_agent_calls`,
+  `proposer_judge`, `seed`, `verbose`, `checkpoint_path`, `on_trial`, and
+  `agent_factory` (which must build a harness agent; each copy is given the
+  deps, and logs nothing). An unknown one raises `TypeError`.
+
+It returns a `TuningReport`:
+
+| Field | Contents |
+|---|---|
+| `result` | The optimiser's `OptimizationResult`: scores, the significance test, what it kept (`best_config`) and any configuration it discarded (`rejected_config`). |
+| `config`, `path` | What was kept, as `{agent: {parameter: value}}`, and where it was written. |
+| `tool_suggestions` | New tools the judge suggested (`LLMToolProposer`, which runs when there is a judge), for a person to read. Advisory only: none is added to the agent. To try one, write it and give it to the agent. |
+| `run_metrics`, `performance_suggestions` | What the run log says about the agent in use, from `AgentOptimizer`: runs, mean latency and success rate (a run that ended with `end_turn` or `stop_sequence`), and its latency and token suggestions. |
+| `run_log` | The log those came from: `run_log=` (a `RunLog` or a path), or by default the agent's own log. Other agents' records in it are left out. |
+
+`report.improved`, `report.best_config` and `report.recommendations` read
+through to the result, and `print(report)` shows it all.
+
+### Loading a tuned config
+
+`Agent(..., tuned="tuned.yaml")` applies a config when the agent is built,
+through `load_tuned_config(path, agent=...)`, and keeps it as
+`agent.tuned_config` (with its `provenance`).
+
+- **A config that no longer fits warns.** The file records a fingerprint of
+  the values it was tuned against. If the agent now holds other values (its
+  model or prompt changed in code since), the config is still applied, with a
+  `UserWarning` naming them, because together they make a combination that
+  was never measured. Run with `-W error::UserWarning` to refuse it instead.
+- **Applying is strict.** A key that names none of the agent's parameters (a
+  misspelt one, a parameter renamed since, another agent's), or a value
+  outside a parameter's bounds, raises `ConfigApplyError`, nothing is
+  written, and the agent is not built.
+- A tuned model under a cost [budget](#budgets) needs a known price, as the
+  agent's own model does.
 
 ---
 

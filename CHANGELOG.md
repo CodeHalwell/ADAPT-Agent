@@ -128,6 +128,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     candidates: the input, `expected_tools` from the calls the gate let
     through, `forbidden_tools` from those it refused, and `expected` left for
     a person to fill in.
+  - **Tuning in one call.** `agent.optimize(rows, out="tuned.yaml")` runs
+    `make_default_optimizer` on the agent's own parameters and keeps a change
+    only when its gain is significant, on small datasets too. `max_cost=`
+    caps the search's spend and `constraints=` are relative to the untuned
+    agent (`{"cost": ("<=", 1.0)}` is "no dearer than now"); both refuse to
+    start unless every model that can answer has a price. The search's runs
+    stay out of the agent's run log, which in turn supplies latency and token
+    suggestions from `AgentOptimizer`; the judge's tool suggestions are
+    reported, never added. `Agent(tuned="tuned.yaml")` applies a reviewed
+    config at build: strictly (a misspelt key or an out-of-bounds value
+    raises), and with a warning when the agent has changed since it was
+    tuned. `deps=` reach every run of a tuning or of `evaluate_agent`, and
+    are never recorded. Example 21 runs the loop offline, from run log to
+    restart.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,

@@ -27,6 +27,7 @@ python examples/14_end_to_end_support_desk.py     # everything together
 | Identify the failing component and tune it first | [`18`](18_component_optimisation.py) and the [local model experiment](live_benchmark/README.md#tune-individual-components) |
 | Test a change that needs two agents to agree | [`19`](19_joint_optimisation.py) and the [joint search guide](live_benchmark/README.md#try-two-changes-together) |
 | Build the agent on ADAPT-Agent's own loop, governed at every step (experimental) | [`20`](20_harness_offline.py) and the [harness guide](../docs/harness.md) |
+| Turn a harness agent's logged runs into a tuned config it loads at the next start (experimental) | [`21`](21_harness_tuning_loop.py) and [tuning in one call](../docs/harness.md#tuning-in-one-call) |
 | Compare six workflows on seven SDKs with a local model | [Run the benchmark](live_benchmark/README.md) or [read the Qwen results](live_benchmark/RESULTS.md) |
 | Check whether a saved configuration improves unseen cases | [`16`](16_measure_performance.py) and the [experiment guide](performance/README.md) |
 | Do any of this from a shell, or gate CI on eval scores | [`15`](15_cli_tour.py) |
@@ -284,6 +285,18 @@ tool, and a small refund approved. The same agent is then scored with
 `EvaluationHarness` and tuned with `GridSearchOptimizer`, which finds the system
 prompt that makes it look orders up. A scripted model stands in for a real one,
 so it runs offline and prints the same thing every time. The harness is
+experimental.
+
+### `21_harness_tuning_loop.py`
+
+The tuning loop for a harness agent, from logged runs to a restart. A support
+agent serves eight questions with a run log; `harvest` turns the log into
+golden-row candidates, the expected answers are filled in, and
+`agent.optimize()` keeps the system prompt that makes it look orders up,
+because the gain is significant. The report also carries a token suggestion
+read from the run log. The tuned config is written to a file, and a new agent
+built with `tuned=` loads it and answers correctly. A scripted model stands in
+for a real one, so it runs offline in a temporary folder. The harness is
 experimental.
 
 ## Per-framework example ladders

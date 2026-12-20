@@ -215,6 +215,7 @@ def _binding_tests(framework: str, *extra: str) -> tuple[str, ...]:
 _TESTS_CLAUDE = _binding_tests("claude_agent", "claude_hooks_stubbed")
 _TESTS_HARNESS = _tests("harness", "harness_properties")
 _TESTS_HARNESS_MCP = _tests("harness_mcp")
+_TESTS_HARNESS_OPTIMIZE = _tests("harness_optimize")
 _TESTS_PROVIDER_CONTRACTS = _tests("provider_sdk_contracts", "optimize_providers")
 _TESTS_LANGGRAPH = _binding_tests("langgraph")
 _TESTS_CREWAI = _binding_tests("crewai")
@@ -2483,6 +2484,87 @@ MUTANTS: tuple[Mutant, ...] = (
         'if outcome in ("allow", "block"):',
         "a harvested row never expects a call the gate refused",
         tests=("tests/test_harness_runlog.py",),
+    ),
+    Mutant(
+        "harness-tuned-apply-lenient",
+        "adapt_agent/harness/tuning.py",
+        "    target.apply(dict(config))\n",
+        "    target.apply(dict(config), strict=False)\n",
+        "a tuned config with a key the agent does not have, or a value out of bounds, is refused",
+        tests=_TESTS_HARNESS_OPTIMIZE,
+    ),
+    Mutant(
+        "harness-tuned-drift-unchecked",
+        "adapt_agent/harness/tuning.py",
+        "config = load_tuned_config(os.fspath(path), agent=target)",
+        "config = load_tuned_config(os.fspath(path))",
+        "a tuned config that no longer fits the agent is applied with a warning, never silently",
+        tests=_TESTS_HARNESS_OPTIMIZE,
+    ),
+    Mutant(
+        "harness-tuned-unpriced-model",
+        "adapt_agent/harness/agent.py",
+        '            require_price(self.budget, self.settings.get("model") or self.model_id, '
+        "agent=self.name)\n",
+        "",
+        "an agent with a cost budget is not built when a tuned config gives it an unpriced model",
+        tests=_TESTS_HARNESS_OPTIMIZE,
+    ),
+    Mutant(
+        "harness-optimize-small-sample-kept",
+        "adapt_agent/harness/agent.py",
+        "        allow_small_sample: bool = False,\n",
+        "        allow_small_sample: bool = True,\n",
+        "agent.optimize keeps only significant changes, not a point estimate on too few rows",
+        tests=_TESTS_HARNESS_OPTIMIZE,
+    ),
+    Mutant(
+        "harness-optimize-unpriced-max-cost",
+        "adapt_agent/harness/tuning.py",
+        "    require_prices(agent, max_cost=max_cost, constraints=constraints)\n",
+        "",
+        "a search under max_cost or a cost constraint needs a price for every model that can answer",
+        tests=_TESTS_HARNESS_OPTIMIZE,
+    ),
+    Mutant(
+        "harness-optimize-search-logged",
+        "adapt_agent/harness/tuning.py",
+        "    agent.run_log = None\n    try:\n",
+        "    try:\n",
+        "the runs of a search are kept out of the agent's run log",
+        tests=_TESTS_HARNESS_OPTIMIZE,
+    ),
+    Mutant(
+        "harness-optimize-worker-logged",
+        "adapt_agent/harness/tuning.py",
+        "        copy.run_log = None\n",
+        "",
+        "the runs of an agent_factory copy are kept out of its run log",
+        tests=_TESTS_HARNESS_OPTIMIZE,
+    ),
+    Mutant(
+        "harness-optimize-deps-dropped",
+        "adapt_agent/harness/tuning.py",
+        "        return agent.run(input_data, deps=deps)\n",
+        "        return agent.run(input_data)\n",
+        "every run a search makes is given the deps",
+        tests=_TESTS_HARNESS_OPTIMIZE,
+    ),
+    Mutant(
+        "harness-optimize-worker-deps-dropped",
+        "adapt_agent/harness/tuning.py",
+        "        return tuning_target(copy, deps=deps)\n",
+        "        return tuning_target(copy)\n",
+        "every run of an agent_factory copy is given the deps",
+        tests=_TESTS_HARNESS_OPTIMIZE,
+    ),
+    Mutant(
+        "harness-evaluate-deps-dropped",
+        "adapt_agent/optimization/evals.py",
+        "    target = agent if deps is None else _with_deps(agent, deps)\n",
+        "    target = agent\n",
+        "every run evaluate_agent makes of a harness agent is given the deps",
+        tests=_TESTS_HARNESS_OPTIMIZE,
     ),
     Mutant(
         "hook-langgraph-model-input",
