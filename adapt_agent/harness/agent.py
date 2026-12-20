@@ -25,6 +25,7 @@ from adapt_agent.harness.context import ContextPolicy, as_policies
 from adapt_agent.harness.context import request_settings as context_settings
 from adapt_agent.harness.events import Event
 from adapt_agent.harness.hooks import Hooks, as_hooks
+from adapt_agent.harness.output import FINAL_RESULT, OutputValidator, as_validators, output_schema
 from adapt_agent.harness.result import RunResult
 from adapt_agent.harness.session import Session
 from adapt_agent.harness.skills import LOAD_SKILL, SkillSource, as_skills, skill_tool, skills_prompt
@@ -108,6 +109,22 @@ class Agent:
             ``"raise"`` ends the run with
             :class:`~adapt_agent.exceptions.SecurityBlockedError` at the first
             block.
+        output_type: The type of the answer (see
+            :mod:`adapt_agent.harness.output`): a dataclass, ``TypedDict``,
+            ``Enum``, plain type or Pydantic model. The model answers through
+            a ``final_result`` tool built from it, and
+            :attr:`RunResult.data <adapt_agent.harness.result.RunResult.data>`
+            holds the answer read into the type. ``None`` (the default): a
+            plain-text answer.
+        output_validators: Functions ``validator(data)`` (or coroutine
+            functions), run in order on the typed answer. Each returns a
+            replacement, or ``None`` to keep it, or raises
+            :class:`~adapt_agent.harness.output.RetryOutput` to have the model
+            answer again.
+        output_retries: How many times a rejected typed answer is sent back for
+            another try before the run ends with ``stop_reason="invalid_output"``.
+            A plain-text answer gets one nudge to use the tool, which counts
+            against this.
         model_candidates: Model ids the optimizer may try.
         system_prompt_candidates: System prompts the optimizer may try.
     """
@@ -137,6 +154,9 @@ class Agent:
         max_tool_result_chars: int | None = None,
         max_pause_turns: int = 5,
         on_block: Literal["continue", "raise"] = "continue",
+        output_type: Any = None,
+        output_validators: Iterable[OutputValidator] = (),
+        output_retries: int = 1,
         model_candidates: Sequence[str] | None = None,
         system_prompt_candidates: Sequence[str] | None = None,
     ):
@@ -163,6 +183,12 @@ class Agent:
             or not max_seconds > 0
         ):
             raise ValueError(f"max_seconds must be a positive number, not {max_seconds!r}")
+        _positive_int("output_retries", output_retries, allow_zero=True)
+        validators = as_validators(output_validators)
+        if output_type is None and validators:
+            raise ValueError("output_validators check a typed answer, so they need an output_type")
+        if output_type is not None:
+            output_schema(output_type)  # refuse a type with no schema now, not at the first run
 
         self.provider = provider
         self.name = name
@@ -178,6 +204,11 @@ class Agent:
         #: Every tool the agent was given; :attr:`tools` is the active subset.
         self.toolbox: dict[str, Tool] = toolbox
         self.tools: list[Tool] = list(toolbox.values())
+        if output_type is not None and FINAL_RESULT in toolbox:
+            raise ValueError(
+                f"a tool is named {FINAL_RESULT!r}, the name of the tool a typed answer is given "
+                "through"
+            )
         skillbox = as_skills(skills)
         if skillbox and LOAD_SKILL in toolbox:
             raise ValueError(f"a tool is named {LOAD_SKILL!r}, the name of the skill tool")
@@ -206,6 +237,13 @@ class Agent:
         self.max_tool_result_chars = max_tool_result_chars
         self.max_pause_turns = max_pause_turns
         self.on_block = on_block
+        #: The answer's type, or ``None`` for plain text (see
+        #: :mod:`adapt_agent.harness.output`).
+        self.output_type: Any = output_type
+        self.output_validators: tuple[OutputValidator, ...] = validators
+        #: Rejected typed answers sent back for another try; tunable as
+        #: ``<name>.output_retries``.
+        self.output_retries = output_retries
         self.model_candidates = list(model_candidates or [])
         self.system_prompt_candidates = list(system_prompt_candidates or [])
 
@@ -333,7 +371,9 @@ class Agent:
         * ``<name>.skills``: skill names, searched the same way as the tools,
           and ``<name>.skill.<skill>.description`` for each skill, when the
           agent has skills;
-        * ``<name>.few_shot``.
+        * ``<name>.few_shot``;
+        * ``<name>.output_retries``, from 0 to 3, when the agent has an
+          ``output_type``.
 
         Changing the tools between runs is safe: each run is a fresh
         conversation, and the tool set never changes within one.
@@ -392,6 +432,17 @@ class Agent:
                     self._skill_description(skill_name, f"{name}.skill.{skill_name}.description")
                 )
         params.append(_attr(self, "few_shot", f"{name}.few_shot", ParameterKind.FEW_SHOT))
+        if self.output_type is not None:
+            params.append(
+                _attr(
+                    self,
+                    "output_retries",
+                    f"{name}.output_retries",
+                    ParameterKind.HYPERPARAM,
+                    bounds=(0, max(3, self.output_retries)),
+                    step=1,
+                )
+            )
         for param in params:
             param.component = name
             param.metadata.setdefault("framework", "adapt_harness")

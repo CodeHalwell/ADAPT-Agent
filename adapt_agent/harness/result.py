@@ -21,6 +21,7 @@ RUN_STOP_REASONS = frozenset(
         "max_turns",
         "max_tool_calls",
         "timeout",
+        "invalid_output",
     }
 )
 
@@ -113,7 +114,9 @@ class RunResult:
 
     Attributes:
         output: The final assistant text. For a run that stopped at a limit,
-            the last text the model wrote (possibly ``""``).
+            the last text the model wrote (possibly ``""``). For an agent with
+            an ``output_type``, the JSON text of its typed answer, as the
+            gate's output check passed it.
         messages: The conversation as it stands at the end, reusable as
             ``history=`` for the next run. After a summary it starts from the
             summary, and the messages it replaced are in :attr:`summaries`.
@@ -128,7 +131,8 @@ class RunResult:
             look free to a budget.
         stop_reason: ``"end_turn"``, ``"stop_sequence"``, ``"refusal"``, or a
             limit: ``"max_turns"``, ``"max_tool_calls"``, ``"timeout"`` or
-            ``"pause_turn"`` (too many paused turns).
+            ``"pause_turn"`` (too many paused turns); ``"invalid_output"`` when
+            no typed answer was accepted within the agent's ``output_retries``.
         model: The model that answered.
         run_id: A unique id for the run (also the trace id).
         duration_s: Wall-clock seconds.
@@ -136,6 +140,9 @@ class RunResult:
         summaries: Each summary that replaced the conversation, in order
             (:class:`Summary`); empty unless the agent has a
             :class:`~adapt_agent.harness.context.Summarize` policy.
+        data: For an agent with an ``output_type``, the accepted answer read
+            into that type, after its output validators; ``None`` otherwise,
+            and whenever no answer was accepted.
     """
 
     output: str
@@ -150,6 +157,7 @@ class RunResult:
     duration_s: float
     agent: str = "agent"
     summaries: list[Summary] = dataclasses.field(default_factory=list)
+    data: Any = None
 
     #: Lets ``adapt_agent.optimization.extractors`` recognise a run result
     #: without importing the harness. A plain dataclass would otherwise be read
@@ -186,6 +194,7 @@ class RunResult:
             "decisions": [verdict.to_dict() for verdict in self.decisions],
             "messages": messages_to_dicts(self.messages),
             "summaries": [summary.to_dict() for summary in self.summaries],
+            "data": to_jsonable(self.data),
         }
 
 

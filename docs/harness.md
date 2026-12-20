@@ -160,7 +160,7 @@ The gate runs at five fixed points:
 | Each tool call | `check_tool_call` | The call is refused; the model is told why |
 | An approval | `ToolDecision.resolve` and `approve` | The call is refused |
 | Each tool result | `check_tool_result` | The result is withheld; the model sees a placeholder |
-| The final answer | `review_output` | `SecurityBlockedError` |
+| The final answer (a [typed answer](#typed-output)'s JSON, before it is read) | `review_output` | `SecurityBlockedError` |
 
 A withheld result is replaced by `[withheld by ADAPT-Agent: the result of
 'read_notes' was flagged: prompt_injection]`: the tool's name and the gate's
@@ -305,6 +305,7 @@ the background.
 | `max_tool_calls` | `max_tool_calls` tool calls were handled (refused and invalid ones count); the rest of that turn's calls were answered without running. |
 | `timeout` | `max_seconds` passed. A tool still running is answered as timed out. |
 | `pause_turn` | The provider paused more than `max_pause_turns` times in a row (default 5). Shorter pauses are resumed automatically. |
+| `invalid_output` | The agent has an `output_type`, and no answer was accepted within `output_retries` retries (see [typed output](#typed-output)). |
 
 A turn cut off by the token limit or the context window raises
 `TruncatedResponseError`, and its tool calls are not run: they may be
@@ -323,6 +324,7 @@ incomplete.
 | `trajectory` | Every tool call the model asked for, in order, refused and failed ones included, with what the model was told. `steps` is the number of model calls. |
 | `decisions` | Every gate verdict on a call or a result (`GateVerdict`: `phase`, `tool_name`, `action`, `outcome`, `threats`, `approved`). |
 | `summaries` | Each summary that replaced the conversation (see [context management](#context-management)). |
+| `data` | The typed answer, for an agent with an `output_type` (see [typed output](#typed-output)); `None` otherwise. |
 | `usage`, `cost_usd` | Tokens summed over the run, and their cost. `cost_usd` is `None` when no price is known for the model, never `0.0`. |
 | `model`, `run_id`, `duration_s`, `agent` | As named. `run_id` is also the trace id. |
 
@@ -337,6 +339,96 @@ first = agent.run("Hi")
 second = agent.run("Are you there?", history=first.messages)
 print(second.output, len(second.messages))
 ```
+
+---
+
+## Typed output
+
+Give an agent `output_type=` and it answers with a typed object rather than
+free text. `result.data` holds the object. `result.output` stays text, the
+answer's JSON, so `extract_output_text` and every text metric work as before.
+
+```python
+from dataclasses import dataclass
+
+from adapt_agent.harness import Agent, RetryOutput, ScriptedProvider
+from adapt_agent.harness.testing import tool_calls
+
+
+@dataclass
+class Refund:
+    """A refund to make."""
+
+    order_id: str
+    amount: float
+
+
+def within_limit(refund: Refund) -> None:
+    if refund.amount > 50:
+        raise RetryOutput("refunds over 50 need a person, so offer at most 50")
+
+
+model = ScriptedProvider(
+    [
+        tool_calls(("final_result", {"order_id": "1042", "amount": 80})),
+        tool_calls(("final_result", {"order_id": "1042", "amount": 50})),
+    ]
+)
+agent = Agent(model=model, output_type=Refund, output_validators=[within_limit])
+result = agent.run("Order 1042 arrived broken. It cost £80.")
+
+print(result.data)  # Refund(order_id='1042', amount=50.0)
+print(result.output)  # {"order_id": "1042", "amount": 50}
+```
+
+`output_type` takes any type a tool's parameter can have (see [tools](#tools)):
+a dataclass, a `TypedDict`, an `Enum`, `Literal`, plain types and their unions
+and containers, and Pydantic models, without making Pydantic a requirement. A
+type that is not an object with named fields, such as `int` or `list[str]`, is
+wrapped as the one field `response`.
+
+**How the model answers.** The agent offers one more tool, `final_result`,
+whose schema is the output type's. It is offered with automatic tool choice,
+for every provider, because the newest Claude models refuse a forced one; no
+provider's native structured-output setting is used. The loop handles
+`final_result` itself. It is never run as one of your tools, so it gets no
+hook, no tool-call check, no `ToolStarted` or `ToolFinished` event and no
+trajectory entry, and none of your tools may share its name.
+
+**The gate screens the answer before anything reads it.** The answer's JSON
+text goes through `review_output` exactly as a plain final answer does: before
+it is parsed, before any validator sees it, and before a stream shows it. A
+blocked answer raises `SecurityBlockedError`. So typed output cannot get round
+output screening.
+
+**Validation and retries.** The JSON is checked against the schema and read
+into the type, which runs a dataclass's `__post_init__` and a Pydantic model's
+own validators; then each of `output_validators` runs, in order. A validator
+returns a replacement, or `None` to keep the data, or raises
+`RetryOutput("why")`. When any of these steps refuses the answer, the reason
+goes back to the model as an error result answering its `final_result` call,
+since the history is only added to, and the model tries again, up to
+`output_retries` times (default 1). After that the run ends with
+`stop_reason="invalid_output"`, `data` is `None`, and `output` is the last
+answer. Any other exception from a validator ends the run, as a hook's does.
+
+- A plain-text answer gets one nudge to use the tool, which counts against
+  `output_retries`. Another plain-text answer ends the run with
+  `invalid_output`, and its text is screened like any final text.
+- Other calls the model makes in the same turn as `final_result` are answered
+  as not run, as a limit or a refusal answers them. Only the first
+  `final_result` in a turn is read.
+- Every call is answered, `final_result` included, so `result.messages` can be
+  carried on as history (or in a [session](#sessions)) like any run's.
+- A validator's replacement becomes `data`; `output` stays the text the gate
+  passed.
+- Plain validators run on the event loop, as hooks do; make one `async` if it
+  does I/O. They are not cut short by `max_seconds`, though the limit is
+  checked again before a retry.
+
+Streamed, the answer arrives as one final `TextEvent` carrying the screened
+JSON text, and `RunFinished.result.data` holds the object. `output_retries` is
+a tunable parameter (see [evaluation and optimisation](#evaluation-and-optimisation)).
 
 ---
 
@@ -714,6 +806,7 @@ The agent declares its own tunable parameters, bound to its own fields, so
 | `<name>.skills` | skill | The skill set with one skill dropped at a time. As with tools, an optimiser can only choose among the skills the agent was given. |
 | `<name>.skill.<skill>.description` | prompt | Proposed by the optimiser. |
 | `<name>.few_shot` | few-shot | Example turns, or a block of text appended to the system prompt. |
+| `<name>.output_retries` | hyperparameter | 0 to 3, for an agent with an `output_type`. |
 
 Any optimiser works on it. Example 20 tunes the system prompt with
 `GridSearchOptimizer`.

@@ -1729,6 +1729,58 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_HARNESS,
     ),
     Mutant(
+        "harness-typed-answer-unscreened",
+        _HARNESS_LOOP,
+        "await self.gate.areview_output(answer)  # before it is read or shown",
+        "await " + _ANO_OP + "answer)",
+        "a typed answer goes through the output check, as a plain final answer does",
+        tests=("tests/test_harness_output.py",),
+    ),
+    Mutant(
+        "harness-typed-answer-read-before-screen",
+        _HARNESS_LOOP,
+        "        await self.gate.areview_output(answer)  # before it is read or shown\n"
+        "        try:\n"
+        "            data = await run_validators(self.validators, typed.parse(answer))\n",
+        "        try:\n"
+        "            data = await run_validators(self.validators, typed.parse(answer))\n"
+        "            await self.gate.areview_output(answer)\n",
+        "a typed answer is screened before it is parsed or a validator sees it",
+        tests=("tests/test_harness_output.py",),
+    ),
+    Mutant(
+        "harness-typed-run-final-unscreened",
+        _HARNESS_LOOP,
+        "            if not self._output_screened:\n",
+        "            if self.typed is None:\n",
+        "text a typed run ends with outside final_result still goes through the output check",
+        tests=("tests/test_harness_output.py",),
+    ),
+    Mutant(
+        "harness-typed-answer-unanswered",
+        _HARNESS_LOOP,
+        '        self.messages.append(Message("user", tuple(answers)))\n',
+        "        pass\n",
+        "every call in a typed answer's turn, final_result included, gets one answer",
+        tests=("tests/test_harness_output.py",),
+    ),
+    Mutant(
+        "harness-typed-retries-unbounded",
+        _HARNESS_LOOP,
+        "        elif self._output_failures < self.retries:\n",
+        "        elif self._output_failures <= self.retries:\n",
+        "a rejected typed answer is retried at most output_retries times",
+        tests=("tests/test_harness_output.py",),
+    ),
+    Mutant(
+        "harness-typed-nudge-uncounted",
+        _HARNESS_LOOP,
+        "        self._nudged = True\n        self._output_failures += 1\n",
+        "        self._nudged = True\n",
+        "the nudge after a plain-text answer counts against output_retries",
+        tests=("tests/test_harness_output.py",),
+    ),
+    Mutant(
         "harness-hook-after-call-check",
         _HARNESS_LOOP,
         '        if self.hooks["before_tool"]:\n'
@@ -1940,13 +1992,15 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-stream-final-before-screen",
         _HARNESS_LOOP,
-        "            await self.gate.areview_output(output)\n"
+        "            if not self._output_screened:\n"
+        "                await self.gate.areview_output(output)\n"
         "            if self.emit is not None and output and stop in _ENDS_ON_ITS_TEXT:\n"
         "                # Only now: the final answer is emitted after the output screen.\n"
         "                self.emit(TextEvent(self.turns, output, final=True))\n",
         "            if self.emit is not None and output and stop in _ENDS_ON_ITS_TEXT:\n"
         "                self.emit(TextEvent(self.turns, output, final=True))\n"
-        "            await self.gate.areview_output(output)\n",
+        "            if not self._output_screened:\n"
+        "                await self.gate.areview_output(output)\n",
         "a streamed final answer is shown only after the output screen passes it",
         tests=_TESTS_HARNESS,
     ),

@@ -64,6 +64,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     recorded with the model asked for and the one that answered, the tokens
     used and the stop reason, and exported as a GenAI `chat` span (Gemini's
     as `generate_content`).
+  - **Typed output** (`output_type=`, `output_validators=`, `output_retries=`).
+    The model answers through a `final_result` tool built from the type (a
+    dataclass, `TypedDict`, enum, plain type or Pydantic model), offered with
+    automatic tool choice for every provider, and `RunResult.data` holds the
+    answer read into the type; `RunResult.output` stays the answer's JSON
+    text. The gate's output check screens that text before it is parsed or
+    shown, so typed output cannot get round output screening. A rejected
+    answer, or a validator's `RetryOutput`, goes back to the model as an
+    error result, up to `output_retries` times, after which the run ends
+    with the new stop reason `invalid_output`. `output_retries` is a tunable
+    parameter.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,
