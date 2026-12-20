@@ -22,6 +22,7 @@ from adapt_agent.optimization.providers import (
     ModelProvider,
     OllamaProvider,
     OpenAIProvider,
+    OpenAIResponsesProvider,
     OpenRouterProvider,
     TogetherProvider,
     _join_text_blocks,
@@ -589,6 +590,98 @@ def test_gemini_provider_sends_system_as_system_instruction():
     p.complete("prompt")
     assert client.models.last["contents"] == "prompt"
     assert client.models.last["config"]["system_instruction"] == "SYS"
+
+
+# -- what tool-calling requests send, without the SDKs ------------------------------
+
+
+class _Sent(Exception):
+    """Stops a fake client once it has recorded the request."""
+
+
+def _claude_turn_with_a_tool_result():
+    """A turn Anthropic produced, every block carrying its raw JSON, and its result."""
+    from adapt_agent.core.messages import (
+        Message,
+        RawBlock,
+        TextBlock,
+        ToolResultBlock,
+        ToolUseBlock,
+    )
+
+    turn = Message(
+        "assistant",
+        (
+            RawBlock("anthropic", {"type": "thinking", "thinking": "", "signature": "x"}),
+            TextBlock("Let me look.", raw={"type": "text", "text": "Let me look."}),
+            ToolUseBlock(
+                "toolu_1",
+                "lookup",
+                {"order_id": "1"},
+                raw={"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}},
+            ),
+        ),
+        provider="anthropic",
+    )
+    return [Message.user("q"), turn, Message("user", (ToolResultBlock("toolu_1", "shipped"),))]
+
+
+def test_responses_requests_are_stateless_and_rebuild_another_providers_turn():
+    from types import SimpleNamespace
+
+    seen = []
+
+    def create(**kwargs):
+        seen.append(kwargs)
+        raise _Sent
+
+    provider = OpenAIResponsesProvider(
+        client=SimpleNamespace(responses=SimpleNamespace(create=create))
+    )
+    with pytest.raises(_Sent):
+        provider.respond(_claude_turn_with_a_tool_result())
+    (request,) = seen
+    # Nothing is kept on OpenAI's side unless asked; reasoning comes back encrypted.
+    assert request["store"] is False
+    assert request["include"] == ["reasoning.encrypted_content"]
+    # Anthropic's blocks are rebuilt, never sent as they are.
+    assert request["input"][1:] == [
+        {"role": "assistant", "content": "Let me look."},
+        {
+            "type": "function_call",
+            "call_id": "toolu_1",
+            "name": "lookup",
+            "arguments": '{"order_id": "1"}',
+        },
+        {"type": "function_call_output", "call_id": "toolu_1", "output": "shipped"},
+    ]
+
+
+def test_gemini_requests_drop_another_providers_raw_blocks():
+    from types import SimpleNamespace
+
+    seen = []
+
+    def generate_content(model, **kwargs):
+        seen.append(kwargs)
+        raise _Sent
+
+    provider = GeminiProvider(
+        client=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
+    )
+    with pytest.raises(_Sent):
+        provider.respond(_claude_turn_with_a_tool_result())
+    (request,) = seen
+    assert request["contents"][1] == {
+        "role": "model",
+        "parts": [
+            {"text": "Let me look."},
+            {"function_call": {"id": "toolu_1", "name": "lookup", "args": {"order_id": "1"}}},
+        ],
+    }
+    assert request["contents"][2]["parts"][0]["function_response"]["response"] == {
+        "output": "shipped"
+    }
 
 
 def test_gemini_provider_none_text_raises_empty_response():
