@@ -1895,6 +1895,14 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_HARNESS,
     ),
     Mutant(
+        "harness-skill-folder-escapes",
+        "adapt_agent/skills/__init__.py",
+        "        and entry.resolve().is_relative_to(root)\n",
+        "        and True\n",
+        "a skill folder that links outside a directory of skills is left out of it",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
         "harness-skill-header-escapes",
         "adapt_agent/skills/__init__.py",
         "        header = _inside(resolved, SKILL_FILE)\n",

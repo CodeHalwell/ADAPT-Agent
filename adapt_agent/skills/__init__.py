@@ -363,7 +363,10 @@ def find_skills(path: str | os.PathLike[str]) -> list[Skill]:
     """The skills in a directory, sorted by name.
 
     ``path`` may be a skill's own directory (holding a ``SKILL.md``) or a
-    directory of them, such as ``.claude/skills``.
+    directory of them, such as ``.claude/skills``. In a directory of them,
+    hidden folders and folders that are links leading outside ``path`` are
+    left out, as a skill's own files are; :meth:`Skill.from_path` loads such
+    a skill on purpose.
 
     Raises:
         SkillError: ``path`` is neither.
@@ -373,10 +376,14 @@ def find_skills(path: str | os.PathLike[str]) -> list[Skill]:
         return [Skill.from_path(directory)]
     if not directory.is_dir():
         raise SkillError(f"{directory} is not a directory")
+    root = directory.resolve()
     found = [
         Skill.from_path(entry)
         for entry in sorted(directory.iterdir())
-        if entry.is_dir() and not entry.name.startswith(".") and (entry / SKILL_FILE).is_file()
+        if entry.is_dir()
+        and not entry.name.startswith(".")
+        and (entry / SKILL_FILE).is_file()
+        and entry.resolve().is_relative_to(root)
     ]
     if not found:
         raise SkillError(f"{directory} holds no skills (no {SKILL_FILE} in it or its folders)")
