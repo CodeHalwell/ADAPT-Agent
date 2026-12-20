@@ -228,6 +228,9 @@ class _Run:
         # them (see _state). Empty outside a group.
         self._pending: list[ToolCall] = []
         self._batch_failed = False
+        # In a concurrent group: each verdict's call, by its place in the group
+        # (ids can repeat, or be empty), to put the verdicts back in call order.
+        self._places: dict[int, int] = {}
         self.summarize = summarizer(agent.context)
         self.summaries: list[Summary] = []
         self._summary_failed = False
@@ -547,10 +550,13 @@ class _Run:
             return [await self._bounded(self._handle(group[0]))]
         first_verdict = len(self.decisions)
         self._batch_failed = False
+        self._places.clear()
         turns = [asyncio.Event() for _ in group]
         tasks = [
             asyncio.ensure_future(
-                self._bounded(self._handle(call, order=(turns[k - 1] if k else None, turns[k])))
+                self._bounded(
+                    self._handle(call, order=(turns[k - 1] if k else None, turns[k]), place=k)
+                )
             )
             for k, call in enumerate(group)
         ]
@@ -565,10 +571,10 @@ class _Run:
         for task in tasks:
             if not task.cancelled() and task.exception() is not None:
                 raise task.exception()  # type: ignore[misc]
-        position = {call.id: k for k, call in enumerate(group)}
         self.decisions[first_verdict:] = sorted(
-            self.decisions[first_verdict:], key=lambda v: position.get(v.tool_use_id, 0)
+            self.decisions[first_verdict:], key=lambda v: self._places.get(id(v), 0)
         )
+        self._places.clear()
         return [task.result() for task in tasks]
 
     async def _bounded(self, handled: Coroutine[Any, Any, _Outcome]) -> _Outcome | None:
@@ -590,6 +596,7 @@ class _Run:
         self,
         call: ToolUseBlock,
         order: tuple[asyncio.Event | None, asyncio.Event] | None = None,
+        place: int | None = None,
     ) -> _Outcome:
         """One tool call through every check. Returns the result block, the
         value recorded in the trajectory (the tool's return value after the
@@ -597,7 +604,8 @@ class _Run:
         it ran (with the arguments the ``before_tool`` hooks settled on).
 
         ``order`` is ``(previous, mine)`` when the call runs alongside others:
-        its checks wait for ``previous`` and set ``mine`` when done.
+        its checks wait for ``previous`` and set ``mine`` when done, and
+        ``place`` is its place in the group, recorded with its verdicts.
         """
         if self.observer is not None:
             spans: Any = self.observer.tool_span(
@@ -608,7 +616,7 @@ class _Run:
         with spans as span:
             pending: ToolCall | None = None
             if order is None:
-                decided = await self._decide(call, span)
+                decided = await self._decide(call, span, place)
             else:
                 previous, mine = order
                 try:
@@ -616,7 +624,7 @@ class _Run:
                         await previous.wait()
                     if self._batch_failed:
                         raise asyncio.CancelledError
-                    decided = await self._decide(call, span)
+                    decided = await self._decide(call, span, place)
                 except Exception:
                     self._batch_failed = True
                     raise
@@ -629,7 +637,7 @@ class _Run:
                 return decided  # not run: unknown, invalid or refused
             call, tool, kwargs = decided
             try:
-                return await self._run(call, tool, kwargs, span, pending)
+                return await self._run(call, tool, kwargs, span, pending, place)
             except Exception:
                 if order is not None:
                     self._batch_failed = True  # no later call in the group starts
@@ -642,6 +650,7 @@ class _Run:
         kwargs: dict[str, Any],
         span: Any,
         pending: ToolCall | None,
+        place: int | None = None,
     ) -> _Outcome:
         """Run a call that passed its checks: the tool, the ``after_tool`` hooks
         and the result check.
@@ -673,7 +682,7 @@ class _Run:
         verdict = await self.gate.acheck_tool_result(
             call.name, screened, state=self._state(self.turns, self.messages, pending)
         )
-        self.decisions.append(GateVerdict("result", call.id, verdict))
+        self._record(GateVerdict("result", call.id, verdict), place)
         span.record(verdict, "result")
         if verdict.blocked:
             if self.agent.on_block == "raise":
@@ -684,8 +693,14 @@ class _Run:
             return ToolResultBlock(call.id, withheld, is_error=True), withheld, call
         return ToolResultBlock(call.id, self._capped(text)), value, call
 
+    def _record(self, verdict: GateVerdict, place: int | None) -> None:
+        """Add ``verdict`` to the run's decisions, with its call's place in a group."""
+        self.decisions.append(verdict)
+        if place is not None:
+            self._places[id(verdict)] = place
+
     async def _decide(
-        self, call: ToolUseBlock, span: Any
+        self, call: ToolUseBlock, span: Any, place: int | None = None
     ) -> _Outcome | tuple[ToolUseBlock, Tool, dict[str, Any]]:
         """Everything before a tool runs: the hooks, validation, the gate and
         approval. Returns ``(call, tool, kwargs)`` to run, or the outcome of a
@@ -721,7 +736,7 @@ class _Run:
             if not approved:
                 found = ", ".join(decision.threats) or "approval required"
                 refusal = f"Tool call {call.name!r} was not approved: {found}."
-        self.decisions.append(GateVerdict("call", call.id, decision, approved))
+        self._record(GateVerdict("call", call.id, decision, approved), place)
         if action == BLOCK:
             if self.agent.on_block == "raise":
                 raise SecurityBlockedError(refusal, list(decision.threats))

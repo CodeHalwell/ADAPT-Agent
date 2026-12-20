@@ -154,6 +154,32 @@ def test_results_and_verdicts_keep_call_order_when_later_calls_finish_first() ->
     assert {d["tool_call_id"] for d in spans} == set(ids)
 
 
+def test_verdicts_keep_call_order_when_calls_share_an_id() -> None:
+    """Ids can repeat, or be empty, so the verdicts are kept with the call they
+    concern, not with its id."""
+
+    @tool(parallel_safe=True)
+    async def slow() -> str:
+        """Answer slowly."""
+        await asyncio.sleep(0.1)
+        return "slow"
+
+    @tool(parallel_safe=True)
+    async def fast() -> str:
+        """Answer at once."""
+        return "fast"
+
+    same = ModelResponse((ToolUseBlock("", "slow", {}), ToolUseBlock("", "fast", {})), "tool_use")
+    agent, _ = _agent([same, reply("done")], tools=[slow, fast])
+    result = agent.run("go")
+    assert [(v.phase, v.tool_name) for v in result.decisions] == [
+        ("call", "slow"),
+        ("result", "slow"),
+        ("call", "fast"),
+        ("result", "fast"),
+    ]
+
+
 def test_the_approver_is_asked_in_call_order() -> None:
     asked: list[str] = []
 
