@@ -275,6 +275,22 @@ def test_the_final_answer_screen_sees_what_after_model_produced() -> None:
         agent.run("go")
 
 
+def test_a_model_call_answered_by_a_hook_records_no_chat_span() -> None:
+    from adapt_agent.observability import AgentObserver
+
+    observer = AgentObserver()
+    script = iter([reply("from the cache")])
+    agent = Agent(
+        model=ScriptedProvider([reply("from the model")]),
+        hooks=Hooks(before_model=lambda ctx, request: next(script, None)),
+        observer=observer,
+    )
+    assert agent.run("a").output == "from the cache"
+    assert observer.get_model_calls() == []
+    assert agent.run("b").output == "from the model"
+    assert len(observer.get_model_calls()) == 1
+
+
 def test_after_model_runs_on_a_response_from_before_model() -> None:
     seen: list[str] = []
     agent, _ = _agent(

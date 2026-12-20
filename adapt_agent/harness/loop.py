@@ -109,6 +109,20 @@ OPERATION = "harness.run"
 
 _TIMEOUTS = (asyncio.TimeoutError, TimeoutError)
 
+#: ``gen_ai.provider.name`` for each built-in provider the GenAI semantic
+#: conventions name; a chat span for any other leaves it out.
+_GENAI_PROVIDERS = {
+    "anthropic": "anthropic",
+    "openai": "openai",
+    "openai_responses": "openai",
+    "azure_openai": "azure.ai.openai",
+    "gemini": "gcp.gemini",
+    "bedrock": "aws.bedrock",
+    "groq": "groq",
+    "mistral": "mistral_ai",
+    "cohere": "cohere",
+}
+
 _LIMIT_REASONS = {
     "max_tool_calls": "the run's tool-call limit was reached",
     "timeout": "the run's time limit was reached",
@@ -195,6 +209,8 @@ class _Run:
         self.turns = 0
         self.processed = 0
         self.model = agent.model_id or self.provider.model
+        #: The model asked for; ``model`` becomes the one that answered.
+        self.requested_model = self.model
         self.deadline: float | None = None
         # Calls in the running group whose checks are done; policy rules count
         # them (see _state). Empty outside a group.
@@ -333,14 +349,29 @@ class _Run:
             request = ModelRequest(snapshot, self.specs, self.system, dict(self.settings), purpose)
             response = await run_before_model(self.hooks, self._ctx(), request)
         if response is None:
-            kwargs: dict[str, Any] = {"tools": self.specs, "system": self.system, **self.settings}
-            if self.sync_model:
-                response = await asyncio.to_thread(self.provider.respond, snapshot, **kwargs)
+            if self.observer is None:
+                response = await self._provider_call(snapshot)
             else:
-                response = await self.provider.arespond(snapshot, **kwargs)
+                name = self.provider.name
+                with self.observer.chat_span(
+                    self.agent.name,
+                    self.requested_model,
+                    provider=_GENAI_PROVIDERS.get(name),
+                    operation="generate_content" if name == "gemini" else "chat",
+                    parent_id=self.run_id,
+                    purpose=purpose,
+                ) as span:
+                    response = await self._provider_call(snapshot)
+                    span.record(response)
         if self.hooks:
             response = await run_after_model(self.hooks, self._ctx(), response)
         return response
+
+    async def _provider_call(self, snapshot: tuple[Message, ...]) -> ModelResponse:
+        kwargs: dict[str, Any] = {"tools": self.specs, "system": self.system, **self.settings}
+        if self.sync_model:
+            return await asyncio.to_thread(self.provider.respond, snapshot, **kwargs)
+        return await self.provider.arespond(snapshot, **kwargs)
 
     async def _maybe_summarize(self) -> None:
         """Replace the conversation with a summary once it has grown past the

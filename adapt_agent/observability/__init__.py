@@ -210,6 +210,74 @@ class ToolSpan:
         self._decisions.append((phase, decision))
 
 
+class ChatSpan:
+    """Handle yielded by :meth:`AgentObserver.chat_span`.
+
+    Call :meth:`record` with the model's response once it has answered. The
+    span closes with the model that answered, the tokens it used and why it
+    stopped.
+    """
+
+    __slots__ = (
+        "agent_id",
+        "model",
+        "provider",
+        "operation",
+        "purpose",
+        "span_id",
+        "parent_id",
+        "response_model",
+        "input_tokens",
+        "output_tokens",
+        "stop_reason",
+    )
+
+    def __init__(
+        self,
+        agent_id: str,
+        model: str,
+        provider: str | None,
+        operation: str,
+        purpose: str | None,
+        span_id: str,
+        parent_id: str | None,
+    ) -> None:
+        self.agent_id = agent_id
+        self.model = model
+        self.provider = provider
+        self.operation = operation
+        self.purpose = purpose
+        self.span_id = span_id
+        self.parent_id = parent_id
+        self.response_model: str | None = None
+        self.input_tokens: int | None = None
+        self.output_tokens: int | None = None
+        self.stop_reason: str | None = None
+
+    def record(self, response: Any) -> None:
+        """Record what the model returned.
+
+        Duck-typed: anything with ``model``, ``stop_reason`` and ``usage``
+        (``input_tokens``, ``output_tokens``) works, such as a
+        :class:`~adapt_agent.core.messages.ModelResponse`; missing fields are
+        left out.
+        """
+        model = getattr(response, "model", None)
+        self.response_model = model if isinstance(model, str) and model else None
+        stop = getattr(response, "stop_reason", None)
+        self.stop_reason = stop if isinstance(stop, str) and stop else None
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            self.input_tokens = _count(getattr(usage, "input_tokens", None))
+            self.output_tokens = _count(getattr(usage, "output_tokens", None))
+
+
+def _count(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
 #: Severity order used to pick the verdict a tool span closes with.
 _ACTION_RANK = {"allow": 0, "ask": 1, "block": 2}
 
@@ -231,7 +299,8 @@ class AgentObserver:
         max_traces: Maximum number of traces to store in memory. Completed
             traces are evicted first; an active trace is evicted only when every
             stored trace is active, and that is counted in :meth:`get_stats`.
-            Refusals and tool decisions each keep their own buffer of this size.
+            Refusals, tool decisions and model calls each keep their own
+            buffer of this size.
         max_metrics: Maximum number of values stored per metric name.
         max_events_per_trace: Maximum number of events to store per trace.
         max_metric_names: Maximum number of metric names to store in memory.
@@ -312,6 +381,7 @@ class AgentObserver:
         self._metrics: dict[str, deque[float]] = {}
         self._refusals: deque[dict[str, Any]] = deque(maxlen=max_traces)
         self._tool_decisions: deque[dict[str, Any]] = deque(maxlen=max_traces)
+        self._model_calls: deque[dict[str, Any]] = deque(maxlen=max_traces)
         self._stats: dict[str, int] = {
             "traces_evicted": 0,
             "active_traces_evicted": 0,
@@ -320,6 +390,7 @@ class AgentObserver:
             "logs_evicted": 0,
             "refusals_recorded": 0,
             "tool_decisions_recorded": 0,
+            "model_calls_recorded": 0,
             "otel_errors": 0,
         }
 
@@ -968,6 +1039,165 @@ class AgentObserver:
                 self.otel.end, handle, attrs, error_type=error_type, description=description
             )
 
+    @contextlib.contextmanager
+    def chat_span(
+        self,
+        agent_id: str,
+        model: str,
+        *,
+        provider: str | None = None,
+        operation: str = "chat",
+        parent_id: str | None = None,
+        purpose: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> Iterator[ChatSpan]:
+        """Time one model call and record what it used.
+
+        Usage in an agent loop::
+
+            with observer.chat_span(agent_id, model, provider="anthropic",
+                                    parent_id=trace_id) as span:
+                response = provider.respond(messages, tools=specs)
+                span.record(response)
+
+        With the OpenTelemetry bridge this is a ``chat <model>`` span (or
+        ``generate_content <model>`` with ``operation="generate_content"``)
+        carrying the GenAI attributes for the requested and answering model,
+        token usage and finish reason. Nothing from the conversation is put on
+        it. The span ends as an ERROR when the block raised.
+
+        Args:
+            agent_id: The agent making the call.
+            model: The model asked for.
+            provider: ``gen_ai.provider.name``, in the conventions' terms
+                (``"anthropic"``, ``"openai"``, ``"gcp.gemini"``, ...).
+            operation: ``gen_ai.operation.name``.
+            parent_id: The id of the enclosing agent trace, if any; the call
+                is also logged as a ``model_call`` event on it.
+            purpose: Why the call was made (the harness says ``"turn"`` or
+                ``"summary"``).
+            metadata: Optional metadata for the in-memory record.
+        """
+        handle_span = ChatSpan(
+            self._clean_id(agent_id),
+            self._clean_id(model),
+            None if provider is None else self._clean_id(provider),
+            self._clean_id(operation),
+            None if purpose is None else self._clean_id(purpose),
+            _new_span_id(),
+            None if parent_id is None else self._clean_id(parent_id),
+        )
+        bridge = self.otel
+        handle = None
+        if bridge is not None:
+            from adapt_agent.observability import otel as sc
+
+            with self._lock:
+                parent = self._spans.get(parent_id) if parent_id is not None else None
+            attrs = {
+                sc.GEN_AI_OPERATION_NAME: handle_span.operation,
+                sc.GEN_AI_PROVIDER_NAME: handle_span.provider,
+                sc.GEN_AI_REQUEST_MODEL: handle_span.model,
+                sc.GEN_AI_AGENT_ID: handle_span.agent_id,
+                sc.GEN_AI_AGENT_NAME: handle_span.agent_id,
+                sc.ADAPT_PURPOSE: handle_span.purpose,
+            }
+            handle = self._otel_call(
+                bridge.start,
+                f"{handle_span.operation} {handle_span.model}",
+                attrs,
+                parent=parent,
+            )
+            ids = self._otel_call(bridge.ids, handle) if handle is not None else None
+            if ids is not None:
+                handle_span.span_id = ids[1]
+        started_at = _now()
+        start_ns = time.perf_counter_ns()
+        try:
+            yield handle_span
+        except BaseException as exc:  # CancelledError derives from BaseException
+            self._finish_chat(handle_span, handle, started_at, start_ns, metadata, exc)
+            raise
+        self._finish_chat(handle_span, handle, started_at, start_ns, metadata, None)
+
+    def _finish_chat(
+        self,
+        span: ChatSpan,
+        handle: Any,
+        started_at: str,
+        start_ns: int,
+        metadata: dict[str, Any] | None,
+        exc: BaseException | None,
+    ) -> None:
+        response_model = (
+            None if span.response_model is None else self._clean_id(span.response_model)
+        )
+        stop_reason = None if span.stop_reason is None else self._clean_id(span.stop_reason)
+        status, error_type = (
+            ("error", type(exc).__name__) if exc is not None else ("completed", None)
+        )
+        record: dict[str, Any] = {
+            "span_id": span.span_id,
+            "parent_id": span.parent_id,
+            "agent_id": span.agent_id,
+            "operation": span.operation,
+            "provider": span.provider,
+            "model": span.model,
+            "response_model": response_model,
+            "purpose": span.purpose,
+            "input_tokens": span.input_tokens,
+            "output_tokens": span.output_tokens,
+            "stop_reason": stop_reason,
+            "status": status,
+            "error_type": error_type,
+            "start_time": started_at,
+            "end_time": _now(),
+            "duration_ms": round((time.perf_counter_ns() - start_ns) / 1e6, 3),
+            "metadata": self._clean_metadata(metadata),
+        }
+        with self._lock:
+            self._model_calls.append(record)
+            self._stats["model_calls_recorded"] += 1
+
+        if span.parent_id is not None:
+            self.log_event(
+                span.parent_id,
+                "model_call",
+                f"{response_model or span.model}: {stop_reason or status}",
+                metadata={
+                    "input_tokens": span.input_tokens,
+                    "output_tokens": span.output_tokens,
+                    "status": status,
+                    "span_id": span.span_id,
+                },
+            )
+
+        if handle is not None and self.otel is not None:
+            from adapt_agent.observability import otel as sc
+
+            attrs = {
+                sc.GEN_AI_RESPONSE_MODEL: response_model,
+                sc.GEN_AI_RESPONSE_FINISH_REASONS: [stop_reason] if stop_reason else None,
+                sc.GEN_AI_USAGE_INPUT_TOKENS: span.input_tokens,
+                sc.GEN_AI_USAGE_OUTPUT_TOKENS: span.output_tokens,
+                sc.ADAPT_STATUS: status,
+            }
+            description = None if exc is None else self._clean(exc, self.max_error_length)
+            self._otel_call(
+                self.otel.end, handle, attrs, error_type=error_type, description=description
+            )
+
+    def get_model_calls(
+        self,
+        agent_id: str | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Model call records from :meth:`chat_span`, oldest first."""
+        records = self._select(self._model_calls, "agent_id", agent_id, None)
+        if limit is not None:
+            records = records[-limit:] if limit > 0 else []
+        return records
+
     def get_tool_decisions(
         self,
         agent_id: str | None = None,
@@ -1255,4 +1485,11 @@ class AgentObserver:
         return stats
 
 
-__all__ = ["AgentObserver", "ToolSpan", "describe_error", "escape_text", "redact_secrets"]
+__all__ = [
+    "AgentObserver",
+    "ChatSpan",
+    "ToolSpan",
+    "describe_error",
+    "escape_text",
+    "redact_secrets",
+]

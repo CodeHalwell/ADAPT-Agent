@@ -1131,6 +1131,52 @@ def test_one_trace_per_run_and_one_span_per_tool_call() -> None:
     assert [t["tool_call_id"] for t in tools] == [c.id for c in result.messages[1].tool_calls]
 
 
+def test_one_chat_span_per_model_call_including_the_summary() -> None:
+    from adapt_agent.harness import Summarize
+
+    observer = AgentObserver()
+    agent, model = _agent(
+        [
+            tool_calls(("lookup_order", {"order_id": "1"})),
+            reply("<summary>Order 1 looked up.</summary>"),
+            reply("done"),
+        ],
+        tools=[tool(lambda order_id: "x" * 4000, name="lookup_order", description="Look up.")],
+        context=Summarize(trigger_tokens=500),
+        observer=observer,
+        name="support",
+    )
+    result = agent.run("go")
+    assert len(result.summaries) == 1
+    calls = observer.get_model_calls()
+    assert [c["purpose"] for c in calls] == ["turn", "summary", "turn"]
+    assert len(calls) == len(model.requests)
+    assert {c["parent_id"] for c in calls} == {result.run_id}
+    assert {c["agent_id"] for c in calls} == {"support"}
+    assert {c["model"] for c in calls} == {"scripted"}
+    # The scripted provider has no name in the GenAI conventions.
+    assert {c["provider"] for c in calls} == {None}
+    assert [c["stop_reason"] for c in calls] == ["tool_use", "end_turn", "end_turn"]
+    assert all(c["status"] == "completed" for c in calls)
+    (trace,) = observer.get_traces()
+    events = [e["event_type"] for e in trace["events"]]
+    assert events.count("model_call") == 3
+
+
+def test_a_failed_model_call_closes_its_chat_span_as_an_error() -> None:
+    observer = AgentObserver()
+
+    def overloaded(request: Any) -> Any:
+        raise ConnectionError("overloaded")
+
+    agent, _ = _agent(overloaded, observer=observer)
+    with pytest.raises(ConnectionError):
+        agent.run("go")
+    (call,) = observer.get_model_calls()
+    assert call["status"] == "error" and call["error_type"] == "ConnectionError"
+    assert observer.get_traces()[0]["status"] == "error"
+
+
 def test_a_blocked_run_closes_its_trace_as_an_error() -> None:
     observer = AgentObserver()
 
