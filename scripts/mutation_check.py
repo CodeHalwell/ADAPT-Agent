@@ -79,6 +79,7 @@ _OBSERVER = "adapt_agent/observability/__init__.py"
 _OTEL = "adapt_agent/observability/otel.py"
 _PATCHES = "adapt_agent/patches/__init__.py"
 _HARNESS_LOOP = "adapt_agent/harness/loop.py"
+_PROVIDERS = "adapt_agent/optimization/providers.py"
 _OPTIMIZERS = "adapt_agent/optimization/optimizers.py"
 _GOVERNED = "adapt_agent/adapters/_governed.py"
 
@@ -213,6 +214,7 @@ def _binding_tests(framework: str, *extra: str) -> tuple[str, ...]:
 
 _TESTS_CLAUDE = _binding_tests("claude_agent", "claude_hooks_stubbed")
 _TESTS_HARNESS = _tests("harness", "harness_properties")
+_TESTS_PROVIDER_CONTRACTS = _tests("provider_sdk_contracts", "optimize_providers")
 _TESTS_LANGGRAPH = _binding_tests("langgraph")
 _TESTS_CREWAI = _binding_tests("crewai")
 _TESTS_OPENAI = _binding_tests("openai_agents", "openai_hooks_stubbed")
@@ -1811,6 +1813,30 @@ MUTANTS: tuple[Mutant, ...] = (
         "await " + _ANO_OP + "text)",
         "a summary is screened by the input check before it replaces the conversation",
         tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-responses-stored",
+        _PROVIDERS,
+        '"store": bool(rest.pop("store", False)),',
+        '"store": bool(rest.pop("store", True)),',
+        "a Responses API request is not stored on OpenAI's side unless asked",
+        tests=_TESTS_PROVIDER_CONTRACTS,
+    ),
+    Mutant(
+        "harness-responses-foreign-raw",
+        _PROVIDERS,
+        'native = message.provider == "openai_responses"',
+        "native = True",
+        "another provider's blocks are rebuilt for the Responses API, never sent as they are",
+        tests=_TESTS_PROVIDER_CONTRACTS,
+    ),
+    Mutant(
+        "harness-gemini-foreign-raw",
+        _PROVIDERS,
+        'elif isinstance(block, RawBlock) and block.provider == "gemini":',
+        "elif isinstance(block, RawBlock):",
+        "another provider's raw blocks are dropped before a Gemini request, never sent",
+        tests=_TESTS_PROVIDER_CONTRACTS,
     ),
     Mutant(
         "harness-skill-file-escapes",

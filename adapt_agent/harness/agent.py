@@ -142,7 +142,8 @@ class Agent:
         if not provider.supports_tools:
             raise ToolCallingUnsupported(
                 f"{type(provider).__name__} has no tool calling (respond), so it cannot drive "
-                "an Agent; use AnthropicProvider, OpenAIProvider or an OpenAI-compatible one"
+                "an Agent; use AnthropicProvider, OpenAIProvider (or an OpenAI-compatible one), "
+                "OpenAIResponsesProvider or GeminiProvider"
             )
         if not isinstance(name, str) or not name:
             raise ValueError("name must be a non-empty string")
