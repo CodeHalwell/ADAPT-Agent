@@ -1802,6 +1802,14 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_HARNESS,
     ),
     Mutant(
+        "harness-hook-raw-edited-in-place",
+        "adapt_agent/harness/hooks.py",
+        '    return was != block or getattr(was, "raw", None) != getattr(block, "raw", None)\n',
+        "    return was != block\n",
+        "a payload an after_model hook edited in place is not sent to the provider",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
         "harness-stream-unscreened",
         _HARNESS_LOOP,
         "        try:\n            await self.gate.areview_output(text)\n",
