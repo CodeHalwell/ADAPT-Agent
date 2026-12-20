@@ -255,9 +255,10 @@ def test_the_reported_size_counts_when_it_is_larger_than_the_estimate() -> None:
         reply("", stop_reason="end_turn"),
         reply("<summary>half", stop_reason="max_tokens"),
         reply("no", stop_reason="refusal"),
+        reply("<summary>half", stop_reason="pause_turn"),
         tool_calls(("lookup", {"order_id": "9"}), text="Let me check that first."),
     ],
-    ids=["empty", "cut-off", "refused", "tool-call"],
+    ids=["empty", "cut-off", "refused", "paused", "tool-call"],
 )
 def test_a_failed_summary_leaves_the_conversation_and_is_not_retried(
     bad_summary: ModelResponse, caplog: pytest.LogCaptureFixture

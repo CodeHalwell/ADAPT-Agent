@@ -444,7 +444,8 @@ class _Run:
             self.usage = self.usage.plus(response.usage)
         text = summary_text(response.text)
         failure: str | None = None
-        if response.stop_reason in TRUNCATED_STOP_REASONS or response.stop_reason == "refusal":
+        if response.stop_reason not in _SUMMARY_FINISHED:
+            # Cut off, refused, or paused part-way: not a finished summary.
             failure = f"the summary call stopped with {response.stop_reason}"
         elif response.tool_calls:
             # Its text is a preamble to the calls, not a summary; the calls are not run.
@@ -856,6 +857,11 @@ def _plain(message: Message) -> dict[str, Any]:
             "content": "\n".join(result.content for result in message.tool_results),
         }
     return {"role": message.role, "content": message.text}
+
+
+#: The stop reasons a summary call may end with: it finished (a tool call is
+#: refused separately). ``pause_turn`` means it has not.
+_SUMMARY_FINISHED = frozenset({"end_turn", "stop_sequence", "tool_use"})
 
 
 def _screened_input(history: Sequence[Message], input_data: Any) -> Any:

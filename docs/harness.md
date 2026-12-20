@@ -533,9 +533,9 @@ is replayed.
   the summary in a `Summarized` event, puts it through the output check as
   well. A blocked summary is dropped and the run carries on with the
   conversation it had (with `on_block="raise"`, it raises).
-- A summary that fails (empty, cut off, refused, answered with a tool call or
-  blocked) is not used, a warning is logged, and no further summary is tried
-  in that run.
+- A summary that fails (empty, cut off, refused, paused part-way, answered
+  with a tool call or blocked) is not used, a warning is logged, and no
+  further summary is tried in that run.
 - Policy rules keep counting every tool call in the run: a summary replaces
   the conversation, not the run's record.
 - The summary call is not a turn, but its tokens are in `result.usage`. Hooks
