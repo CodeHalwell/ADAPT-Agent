@@ -21,6 +21,7 @@ RUN_STOP_REASONS = frozenset(
         "max_turns",
         "max_tool_calls",
         "timeout",
+        "budget",
         "invalid_output",
     }
 )
@@ -130,9 +131,11 @@ class RunResult:
             for the model -- never ``0.0`` for an unknown cost, so it cannot
             look free to a budget.
         stop_reason: ``"end_turn"``, ``"stop_sequence"``, ``"refusal"``, or a
-            limit: ``"max_turns"``, ``"max_tool_calls"``, ``"timeout"`` or
-            ``"pause_turn"`` (too many paused turns); ``"invalid_output"`` when
-            no typed answer was accepted within the agent's ``output_retries``.
+            limit: ``"max_turns"``, ``"max_tool_calls"``, ``"timeout"``,
+            ``"budget"`` (the agent's :class:`~adapt_agent.harness.budget.Budget`
+            was spent) or ``"pause_turn"`` (too many paused turns);
+            ``"invalid_output"`` when no typed answer was accepted within the
+            agent's ``output_retries``.
         model: The model that answered.
         run_id: A unique id for the run (also the trace id).
         duration_s: Wall-clock seconds.

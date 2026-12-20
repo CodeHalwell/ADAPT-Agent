@@ -404,12 +404,72 @@ few-shot text, so the part that stays the same from run to run comes first.
 | `max_turns` | `max_turns` model calls were made (default 10). |
 | `max_tool_calls` | `max_tool_calls` tool calls were handled (refused and invalid ones count); the rest of that turn's calls were answered without running. |
 | `timeout` | `max_seconds` passed. A tool still running is answered as timed out. |
+| `budget` | The run spent its [budget](#budgets). The tool calls in the reply that spent it were answered without running. |
 | `pause_turn` | The provider paused more than `max_pause_turns` times in a row (default 5). Shorter pauses are resumed automatically. |
 | `invalid_output` | The agent has an `output_type`, and no answer was accepted within `output_retries` retries (see [typed output](#typed-output)). |
 
 A turn cut off by the token limit or the context window raises
 `TruncatedResponseError`, and its tool calls are not run: they may be
 incomplete.
+
+### Budgets
+
+`budget=Budget(tokens=..., cost=...)` caps what one run may spend. `tokens`
+counts input plus output tokens over the run's model calls, as they are billed
+(each call's input includes the conversation so far). `cost` is in USD. Give
+either or both. The name is not `max_tokens`, which is a provider setting for
+one reply.
+
+```python
+from adapt_agent.harness import Agent, Budget, ScriptedProvider, tool
+from adapt_agent.harness.testing import reply, tool_calls
+from adapt_agent.optimization.pricing import set_model_prices
+
+set_model_prices({"scripted": (1.00, 4.00)})  # USD per million tokens: the prices you pay
+
+
+@tool
+def search(query: str) -> str:
+    """Search the help centre."""
+    return f"Three articles about {query}."
+
+
+model = ScriptedProvider(
+    [
+        tool_calls(("search", {"query": "refunds"}), usage=(150_000, 2_000)),
+        tool_calls(("search", {"query": "returns"}), usage=(160_000, 2_000)),
+        reply("Refunds take five days."),  # never reached
+    ]
+)
+agent = Agent(model=model, tools=[search], budget=Budget(cost=0.25))
+result = agent.run("How do refunds work?")
+
+print(result.stop_reason, round(result.cost_usd, 3))  # budget 0.326
+print(result.trajectory.tool_calls[-1].result)  # Tool call 'search' was not run: ...
+```
+
+- **When it stops a run.** After every model call, summary calls included,
+  the call's tokens and their cost are added to the run's spend. Once the
+  spend reaches either limit, the run stops with `stop_reason="budget"` and
+  makes no further model call. The tool calls in the reply that reached it are
+  answered as not run, as the other limits answer them, so the history stays
+  valid. A reply that ends the run anyway, such as a final answer, keeps its
+  own stop reason. A call is never cut off part-way, so a run can go past a
+  limit by what its last call spent.
+- **How cost is priced.** With `adapt_agent.optimization.pricing` (see
+  [latency, tokens and cost](evals.md#latency-tokens-and-cost)), for the model
+  the run asks for, from the tokens each reply reports (what `RunResult.usage`
+  records). ADAPT ships no prices, so a cost budget needs one registered for
+  the model, or a `"*"` default.
+- **It fails closed.** An agent with a cost budget and no known price for its
+  model raises `ValueError` when it is built, and so does a run that starts
+  without one: a tuned config can change `<name>.model` after the agent was
+  built. If a call's cost is unknown all the same (its price was removed
+  part-way through a run), the run stops as if the budget were spent.
+- **Each run has its own budget,** in a [session](#sessions) too.
+
+A budget is a limit, not a setting to tune, so it is not among the agent's
+parameters.
 
 ---
 

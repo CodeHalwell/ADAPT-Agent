@@ -83,6 +83,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `Agent(instructions=...)` takes a function of the `RunContext`, whose text
     is added to the end of that run's system prompt once the gate's input
     check has passed it.
+  - **Budgets** (`budget=Budget(tokens=..., cost=...)`): the most tokens or
+    money one run may spend. The spend is counted after every model call,
+    summary calls included, and a run that reaches either limit stops with the
+    new stop reason `"budget"`, answering the tool calls in its last reply
+    without running them. Cost is priced with
+    `adapt_agent.optimization.pricing`, and a cost budget for a model with no
+    known price is refused when the agent is built and when a run starts.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,

@@ -9,6 +9,7 @@ One run, in order::
                                                 end of this run's system prompt
     messages = few_shot + history + [user(input)]
     each turn:
+        (before each model call, a summary's included: budget spent -> stop)
         (Summarize policy, once the conversation is long enough: the model
          summarises it; gate.review_input(summary, state), and when streamed
          gate.review_output(summary); passed -> the conversation becomes one
@@ -16,6 +17,7 @@ One run, in order::
         before_model hooks                       may answer in place of the model
         response = model.respond(messages, tools, system, **settings)
         after_model hooks                        may replace the response
+        add its tokens and cost to the run's spend
         append the response verbatim
         act on its stop reason
         (typed output, a final_result call: gate.review_output(its JSON text), and
@@ -23,6 +25,7 @@ One run, in order::
          calls are answered without running; rejected -> an error result answering
          the call, and the model tries again, up to output_retries times)
         (streamed: screen the turn's text with gate.review_output, then emit it)
+        (budget spent -> answer every call as not run; stop)
         run each tool call (below); append one user message holding every result, in order
     gate.review_output(final text)               blocked -> SecurityBlockedError
                                                  (a typed answer was screened already)
@@ -76,6 +79,7 @@ from adapt_agent.core.messages import (
 )
 from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.harness._redaction import hide_call, hide_text, public_messages
+from adapt_agent.harness.budget import Spend, require_price
 from adapt_agent.harness.context import (
     CONTINUE,
     SUMMARY_FRAME,
@@ -118,6 +122,7 @@ from adapt_agent.harness.run_context import RunContext
 from adapt_agent.harness.tools import Tool, render_result
 from adapt_agent.integrations._common import _end_trace_error, error_summary, gate_view
 from adapt_agent.optimization.extractors import ToolCall, Trajectory
+from adapt_agent.optimization.pricing import usage_cost
 from adapt_agent.optimization.providers import TokenUsage, TruncatedResponseError
 
 if TYPE_CHECKING:
@@ -142,6 +147,10 @@ class _DeadlineReached(Exception):
     """The run's time limit cut off what was running (see ``_Run._by_deadline``)."""
 
 
+class _BudgetReached(Exception):
+    """The run's budget was spent before a model call (see ``_Run._call_model``)."""
+
+
 #: ``gen_ai.provider.name`` for each built-in provider the GenAI semantic
 #: conventions name; a chat span for any other leaves it out.
 _GENAI_PROVIDERS = {
@@ -159,6 +168,7 @@ _GENAI_PROVIDERS = {
 _LIMIT_REASONS = {
     "max_tool_calls": "the run's tool-call limit was reached",
     "timeout": "the run's time limit was reached",
+    "budget": "the run's budget was spent",
 }
 
 #: Why a call made beside a typed answer (in the same turn) is not run.
@@ -273,7 +283,6 @@ class _Run:
         # The places in ``calls`` of the calls that did not run.
         self._unran: set[int] = set()
         self.decisions: list[GateVerdict] = []
-        self.usage = TokenUsage()
         self.turns = 0
         self.processed = 0
         # A model in the settings is what each call asks for (request_settings
@@ -281,6 +290,15 @@ class _Run:
         self.model = self.settings.get("model") or agent.model_id or self.provider.model
         #: The model asked for; ``model`` becomes the one that answered.
         self.requested_model = self.model
+        self.budget = agent.budget
+        # Checked again here, not only when the agent was built: its model may
+        # have been tuned to one with no known price since.
+        require_price(self.budget, self.requested_model, agent=agent.name)
+        # The run's spend, kept in this one place. Every model call is added
+        # (see _count) and the budget is checked against it before each model
+        # call and before a reply's tools run. A sub-agent's run is to add its
+        # own spend here too (Spend.add), so this run's budget counts it.
+        self.spend = Spend()
         self.deadline: float | None = None
         # Calls in the running group whose checks are done; policy rules count
         # them (see _state). Empty outside a group.
@@ -343,8 +361,8 @@ class _Run:
             messages=list(self.messages),
             trajectory=Trajectory(list(self.calls), self.turns),
             decisions=list(self.decisions),
-            usage=self.usage,
-            cost_usd=self.usage.cost_usd,
+            usage=self.spend.usage,
+            cost_usd=self.spend.cost,
             stop_reason=stop,
             model=self.model,
             run_id=self.run_id,
@@ -382,13 +400,15 @@ class _Run:
                 response = await self._call_model()
             except _DeadlineReached:
                 return last_text, "timeout"
+            except _BudgetReached:
+                return last_text, "budget"
             except _TIMEOUTS:
                 if self._expired():
                     return last_text, "timeout"
                 raise
             self.turns += 1
+            self._count(response)
             if response.usage is not None:
-                self.usage = self.usage.plus(response.usage)
                 self._reported = response.usage.input_tokens + response.usage.output_tokens
             if response.model:
                 self.model = response.model
@@ -431,6 +451,10 @@ class _Run:
                     continue  # nudged to answer through the tool
                 return response.text, "stop_sequence" if reason == "stop_sequence" else "end_turn"
             await self._show(message)
+            if self._budget_reached():
+                # Spent: no call runs, and each is answered so the history stays valid.
+                self._answer_unrun(message, _LIMIT_REASONS["budget"])
+                return last_text, "budget"
             results, limit = await self._run_calls(message)
             self.messages.append(Message("user", tuple(results)))
             if limit is not None:
@@ -466,7 +490,25 @@ class _Run:
     async def _call_model(
         self, messages: Sequence[Message] | None = None, purpose: str = "turn"
     ) -> ModelResponse:
+        """One model call, within the run's time limit. Every model call goes
+        through here, so none is made once the budget is spent: that raises
+        :class:`_BudgetReached` instead."""
+        if self._budget_reached():
+            raise _BudgetReached
         return await self._by_deadline(self._ask_model(messages, purpose))
+
+    def _count(self, response: ModelResponse) -> None:
+        """Add a model call's tokens, and their cost priced for the model the
+        run asks for, to the run's spend."""
+        if response.usage is not None:
+            self.spend.add(response.usage, usage_cost(self.requested_model, response.usage))
+
+    def _budget_reached(self) -> bool:
+        """Whether the run's spend has reached its budget."""
+        reached = self.spend.reached(self.budget)
+        if reached is not None:
+            logger.info("%s: the run's budget is spent (%s)", self.agent.name, reached)
+        return reached is not None
 
     async def _by_deadline(self, work: Coroutine[Any, Any, _T]) -> _T:
         """``work``'s result, within the run's time limit.
@@ -553,8 +595,7 @@ class _Run:
         response = await self._call_model(
             summary_request(source, policy.instructions), purpose="summary"
         )
-        if response.usage is not None:
-            self.usage = self.usage.plus(response.usage)
+        self._count(response)  # spent whether or not the summary is used
         text = summary_text(response.text)
         failure: str | None = None
         if response.stop_reason not in _SUMMARY_FINISHED:
@@ -1040,6 +1081,11 @@ class _Run:
         )
 
     # -- helpers ------------------------------------------------------------------
+
+    @property
+    def usage(self) -> TokenUsage:
+        """Tokens and cost spent so far (kept in :attr:`spend`)."""
+        return self.spend.usage
 
     def _ctx(self) -> HookContext:
         # A copy: a hook that changes it in place must change nothing in the run.

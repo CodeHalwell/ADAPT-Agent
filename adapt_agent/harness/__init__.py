@@ -34,6 +34,7 @@ same loop offline, from a script of model turns.
 
 from adapt_agent.core.messages import Message, ModelResponse, ToolSpec
 from adapt_agent.harness.agent import Agent, Approver
+from adapt_agent.harness.budget import Budget
 from adapt_agent.harness.context import ClearToolResults, ServerCompaction, Summarize
 from adapt_agent.harness.events import (
     Event,
@@ -57,6 +58,7 @@ __all__ = [
     "WITHHELD",
     "Agent",
     "Approver",
+    "Budget",
     "ClearToolResults",
     "Event",
     "GateVerdict",

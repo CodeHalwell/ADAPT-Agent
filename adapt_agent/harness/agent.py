@@ -21,6 +21,7 @@ from typing import Any, Literal, TypeVar
 from adapt_agent.core.governance import BLOCK, GovernanceGate, ToolDecision
 from adapt_agent.core.messages import Message, ToolUseBlock, messages_from_dicts
 from adapt_agent.harness import loop
+from adapt_agent.harness.budget import Budget, require_price
 from adapt_agent.harness.context import ContextPolicy, as_policies
 from adapt_agent.harness.context import request_settings as context_settings
 from adapt_agent.harness.events import Event
@@ -113,6 +114,10 @@ class Agent:
         max_tool_calls: Most tool calls handled in one run, refused and invalid
             ones included (``None``: no limit).
         max_seconds: Wall-clock budget for one run (``None``: no limit).
+        budget: A :class:`~adapt_agent.harness.budget.Budget`: the most tokens
+            or money one run may spend, checked after every model call. A run
+            that reaches it stops with ``stop_reason="budget"``. A cost budget
+            needs a known price for the model, or the agent is not built.
         max_tool_result_chars: Longest tool result the model is shown; longer
             ones are cut, with a note saying so, before they join the history.
         max_pause_turns: Most paused turns (``stop_reason="pause_turn"``)
@@ -165,6 +170,7 @@ class Agent:
         max_turns: int = 10,
         max_tool_calls: int | None = None,
         max_seconds: float | None = None,
+        budget: Budget | None = None,
         max_tool_result_chars: int | None = None,
         max_pause_turns: int = 5,
         on_block: Literal["continue", "raise"] = "continue",
@@ -208,6 +214,8 @@ class Agent:
             raise ValueError("output_validators check a typed answer, so they need an output_type")
         if output_type is not None:
             output_schema(output_type)  # refuse a type with no schema now, not at the first run
+        if budget is not None and not isinstance(budget, Budget):
+            raise TypeError(f"budget must be a Budget, not {type(budget).__name__}")
 
         self.provider = provider
         self.name = name
@@ -255,6 +263,10 @@ class Agent:
         self.max_turns = max_turns
         self.max_tool_calls = max_tool_calls
         self.max_seconds = max_seconds
+        #: The run budget (:class:`~adapt_agent.harness.budget.Budget`), or ``None``.
+        self.budget = budget
+        # Fails closed: a cost budget for a model with no known price is refused.
+        require_price(budget, self.settings.get("model") or self.model_id, agent=name)
         self.max_tool_result_chars = max_tool_result_chars
         self.max_pause_turns = max_pause_turns
         self.on_block = on_block
