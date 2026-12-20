@@ -34,7 +34,7 @@ from __future__ import annotations
 import json
 import os
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from adapt_agent.optimization.providers import TokenUsage
@@ -99,12 +99,16 @@ def error_record(
     error: BaseException,
     duration_s: float,
     usage: TokenUsage,
+    taint_level: str = "UNTAINTED",
+    taint_sources: Sequence[str] = (),
 ) -> dict[str, Any]:
     """What a run log records for a run that raised.
 
     Only what identifies and measures the run: its id, agent and model, the
     error's type (never its message, which can quote the input), how long it
-    ran and the tokens it had used, which were paid for all the same.
+    ran, the tokens it had used, which were paid for all the same, and what
+    untrusted content it had read by then (the ``TaintLevel`` name and the
+    names of the tools whose results tainted it, never their content).
     """
     return {
         "run_id": run_id,
@@ -119,6 +123,8 @@ def error_record(
             "calls": usage.calls,
         },
         "cost_usd": usage.cost_usd,
+        "taint_level": taint_level,
+        "taint_sources": list(taint_sources),
     }
 
 

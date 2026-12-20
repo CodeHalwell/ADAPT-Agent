@@ -34,7 +34,18 @@ from adapt_agent.optimization import GoldenDataset, no_forbidden_tools, tool_cal
 from adapt_agent.optimization.harvest import harvest, harvest_row, read_run_log, write_rows
 from adapt_agent.optimization.providers import TruncatedResponseError
 
-ERROR_KEYS = {"run_id", "agent", "model", "stop_reason", "error", "duration_s", "usage", "cost_usd"}
+ERROR_KEYS = {
+    "run_id",
+    "agent",
+    "model",
+    "stop_reason",
+    "error",
+    "duration_s",
+    "usage",
+    "cost_usd",
+    "taint_level",
+    "taint_sources",
+}
 
 
 @tool

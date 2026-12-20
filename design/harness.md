@@ -1,8 +1,8 @@
 # Design: `adapt_agent.harness`, a governed and measurable agent loop
 
-**Status:** M1 and M2 built; M3 onwards for discussion · **Date:** 18 December 2026, roadmap added 20 December 2026 · **Target:** 0.9.0, marked experimental
+**Status:** M1 to M5 built; M6 onwards for discussion · **Date:** 18 December 2026, roadmap added 20 December 2026 · **Target:** 0.9.0, marked experimental
 
-M1 and M2 are built, and `docs/harness.md` documents them. Everything from M3
+M1 to M5 are built, and `docs/harness.md` documents them. Everything from M6
 on is a proposal, not documentation, and names may change. It lives outside
 `docs/` on purpose: the docs tests resolve every `adapt_agent` import in a
 snippet, and the later modules are not written.
@@ -440,9 +440,9 @@ that can't keep all three waits, or is left out (see "Not taken" below).
 | Dependencies injected into tools | Pydantic AI (`deps_type`, `RunContext`) | Matches: tools, instructions and output validators | Built (M3) |
 | Token and cost budgets | Pydantic AI (usage limits), Claude Agent SDK (`max_budget_usd`) | Matches; retries, fallbacks and wrapped calls all count | Built (M3) |
 | Middleware that wraps a call; fallback models | MAF (`call_next`), Pydantic AI | Matches | Built (M3) |
-| Tuning the agent's own settings from its runs | None of the four | Run logs and harvesting built; tuning still by hand | M4 (in part) |
+| Tuning the agent's own settings from its runs | None of the four | Built in: run logs, harvesting, `agent.optimize` and tuned configs loaded at start | Built (M4) |
 | MCP tools | All four | Matches: stdio and HTTP, descriptions screened as they load | Built (M5) |
-| Sub-agents as tools | ADK (`AgentTool`), Claude Agent SDK (`AgentDefinition`) | Missing | M5 |
+| Sub-agents as tools | ADK (`AgentTool`), Claude Agent SDK (`AgentDefinition`) | Matches: `agent.as_tool()`, with spend, limits, approvals and taint rolled up to the parent | Built (M5) |
 | Hook matchers | Claude Agent SDK (`HookMatcher`) | Matches: tool-name globs on a `Hooks` object | Built (M5) |
 | Pause for approval, resume later | ADK tool confirmation, MAF `request_info`, Pydantic AI deferred tools | In-process approver only | M6 |
 | Checkpoints, session stores, forking | MAF checkpoints, ADK session services, Claude Agent SDK `fork_session` | JSON save and load | M6 |
@@ -463,12 +463,12 @@ Much of this exists elsewhere in ADAPT and only needs wiring in:
 | `ModelProvider.complete_json` | Asks each provider for JSON, but the loop doesn't use it | Still unused: M3's typed output goes through a `final_result` tool for every provider |
 | `pricing.usage_cost` | Prices a run after it finishes | M3 (built): prices each model call for a cost budget |
 | `RetryPolicy`, `is_transient_error` | Used by evaluation only | M3 (built): retrying model calls |
-| `make_default_optimizer`, `to_config`, `load_tuned_config` | Called by hand | M4: `agent.optimize`, `Agent(tuned=...)` |
-| `LLMToolProposer` | Suggests new tools, advisory only | M4: suggestions in the report, and a tool pool the search can draw on |
-| `AgentOptimizer` | Not fed by harness runs | M4: fed from run logs |
+| `make_default_optimizer`, `to_config`, `load_tuned_config` | Called by hand | M4 (built): `agent.optimize`, `Agent(tuned=...)` |
+| `LLMToolProposer` | Suggests new tools, advisory only | M4 (built): suggestions in the report, for a person to write and add to the tool pool the search draws on |
+| `AgentOptimizer` | Not fed by harness runs | M4 (built): fed from the run log, its suggestions in the report |
 | Mistral, Cohere, Bedrock and Hugging Face providers | No `respond()`, so they can't drive an Agent | M4 (built): each has `respond()`, so any of them can drive an Agent or be a model candidate |
-| `TaintTracker` | `Tool.untrusted` is reserved | M5: taint in the policy rules' `state` |
-| `TrustManager` | Not in the run state | M5, if it earns its place: a sub-agent's trust score in `state` |
+| `TaintTracker` | `Tool.untrusted` is reserved | M5 (built): one per run, its taint in the policy rules' `state` |
+| `TrustManager` | Not in the run state | Left out of M5: a run's taint describes what that run read, not how far an agent can be trusted from one run to the next |
 | `MemorySystem` | Not used by the harness | M7: the first context provider |
 | `core/middleware.py` | A separate pipeline | Not adopted: M3's around-hooks are the one way to wrap a call |
 
@@ -635,12 +635,25 @@ sent.)
 
 *ADAPT's own. None of the four frameworks closes this loop.*
 
-*Status: in part. Built: run logs (on an Agent; a session's runs go to its
-agent's log), harvesting, and `respond()` on the remaining providers (Mistral,
-Cohere, Bedrock and Hugging Face), the first step of the wider search. Not
-built yet: `agent.optimize`, tuned configs loaded at start, models from any
-provider as one `MODEL` parameter, the tool pool, the context settings as
-parameters, and run metrics fed from the log.*
+*Status: built. `docs/harness.md` describes all of it. Where the build differs
+from the plan below: a run log goes on an Agent, and a session's runs go to its
+agent's log; `agent.optimize` returns a `TuningReport` (the optimiser's
+result, the config and where it was written, the judge's tool suggestions and
+the run metrics), and writes the config only where `out=` says; it keeps a
+change only when the gain is significant, even where the rows are too few for
+any test (unless `allow_small_sample=True`); `max_cost` and a cost constraint
+refuse to start unless every model that can answer has a price; the search's
+own runs are kept out of the run logs of the agent and its sub-agents; a
+drifted config is applied with a `UserWarning`, and applying is strict (a key
+that names no parameter, or a value out of bounds, raises `ConfigApplyError`);
+a model candidate on another vendor's provider is sent only `max_tokens` of
+the agent's settings, and a tuned `"provider:model"` must name a provider the
+code listed; the `Summarize` trigger is tuned only downwards, from a quarter
+of the trigger to the trigger itself; and MCP tools joined `<name>.tools`,
+with their description parameters, here rather than in M5. Since
+`parameters()` never connects to a server, only a server's allowlisted tools
+are parameters, and a description parameter reads `None` (the server's own)
+until one is set.*
 
 - **Run logs.** `RunLog("runs.jsonl")` is a sink on an Agent or a Session. It
   writes `to_record()` for each run: the trajectory, the gate's verdicts,
@@ -681,10 +694,24 @@ change without significance is not kept, and that a drifted config warns.
 *MCP from all four. Sub-agents from ADK and the Claude Agent SDK. Hook matchers
 from the Claude Agent SDK.*
 
-*Status: in part. Built: MCP toolsets and hook matchers. A server's tools are
-marked `untrusted`, but nothing reads the mark until taint tracking is built.
-Not built yet: sub-agents, taint tracking, and MCP tools as tunable
-parameters (`parameters()` covers the agent's own tools).*
+*Status: built. `docs/harness.md` describes all of it. Where the build differs
+from the plan below: `as_tool()` returns an `AgentTool`, and an agent passed in
+`tools=` without it is refused; a sub-agent built without a gate runs under its
+parent's, and a gate `ask` with no approver of its own goes to its parent's;
+deps and the observer are passed down, hooks and run logs are not; a cycle,
+or two sub-agents of one agent with the same name, is refused when the agents
+are built, and sub-agents nest at most five deep at run time; a sub-agent
+that does not finish comes back as an error result with none of its text;
+and a cost budget needs a price for every model a sub-agent can answer with,
+its model candidates included. The taint goes into `state` as three keys
+(`tainted`, `taint_level` and `taint_sources`, by tool name), is raised only
+by a result the gate passed, ends a group of concurrent calls at an untrusted
+call, is carried by sessions, and is judged from a `history=` that has no
+record of it, failing closed. A sub-agent carries it both ways: it starts
+with its parent's taint, and the parent takes on the sub-agent's once its
+result check passes the answer. Run records, a failed run's included, hold
+the taint by tool name. `TrustManager` is not used. MCP tools as tunable
+parameters were built with M4's wider search.*
 
 - **MCP toolsets.** `MCPServer.stdio(...)` and `MCPServer.http(...)`. Each
   tool is named `mcp__<server>__<tool>`, so existing `ToolPolicy` globs apply.

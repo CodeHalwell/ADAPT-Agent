@@ -49,10 +49,17 @@ Across runs:
 * **A session carries it.** Each run of a
   :class:`~adapt_agent.harness.session.Session` starts with the taint of the
   run before it, and a saved session keeps it.
+* **A sub-agent carries it both ways.** Its run starts with its parent's
+  taint, since its task was written by a model that read what the parent
+  read. Its own taint, sources and all, passes to the parent once the
+  parent's result check passes its answer. A call to a sub-agent that can
+  read untrusted content (it, or an agent below it, has an untrusted tool or
+  MCP server) ends its group, as a call to an untrusted tool does.
 * **A history passed with** ``history=`` **has no record of what was read, so
   it is judged from what it holds, failing closed.** Every tool result in it
   counts as untrusted content unless the call it answers names a tool this
-  agent has and does not mark untrusted: a result from an untrusted tool, from
+  agent has and does not mark untrusted (a sub-agent that can read untrusted
+  content counts as untrusted): a result from an untrusted tool, from
   a tool the agent no longer has, or answering no call in the history
   (:data:`UNKNOWN`), taints the run. So does a summary the harness wrote
   (:data:`SUMMARY`), since the turns it replaced cannot be seen. The history

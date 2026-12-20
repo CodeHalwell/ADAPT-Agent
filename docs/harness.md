@@ -368,8 +368,9 @@ calls had run one after another. If one call raises (a block with
 `on_block="raise"`, or a hook's own error), no later call in the group starts
 and the ones still running are cancelled. `max_tool_calls` and `max_seconds`
 cut a group short as they would any other calls. A call to an
-[untrusted](#taint-tracking) tool ends its group: the calls after it wait for
-its result, so that their checks see the taint it raises.
+[untrusted](#taint-tracking) tool, or to a [sub-agent](#sub-agents) that can
+read untrusted content, ends its group: the calls after it wait for its
+result, so that their checks see the taint it raises.
 
 Mark a tool `parallel_safe` only if it has no side effects that another call
 in the same turn could depend on. A plain (non-`async`) tool runs on a worker
@@ -452,10 +453,21 @@ the run state sees three keys:
 - **A [session](#sessions) carries it.** Each run starts with the taint of the
   run before it, and a saved session keeps it. A run that raises leaves the
   session's taint as it was, along with its conversation.
+- **A [sub-agent](#sub-agents) carries it both ways.** It starts with its
+  parent's taint, since its task was written by a model that read what the
+  parent read. Its own taint, with the names of the tools whose results raised
+  it, passes to the parent once the parent's result check passes its answer,
+  since the answer may carry what it read. A withheld answer brings back
+  nothing, nor does a sub-agent that stopped early or failed, since the
+  harness wrote that answer. A sub-agent can read untrusted content when it,
+  or an agent below it, has an untrusted tool (pooled ones included) or an
+  untrusted MCP server; a call to such an agent tool ends its group of
+  concurrent calls, as a call to an untrusted tool does.
 - **A `history=` has no record of what was read, so it is judged from what it
   holds, failing closed.** A tool result in it counts as untrusted unless the
   call it answers names a tool this agent has and does not mark untrusted (an
-  MCP tool goes by its server's mark). So a result from an untrusted tool,
+  MCP tool goes by its server's mark, and a sub-agent counts as untrusted when
+  it can read untrusted content). So a result from an untrusted tool,
   from a tool the agent no longer has, or one that answers no call (reported
   as `"<unknown>"`) taints the run, and so does a summary the harness wrote
   (`"<summary>"`), since the turns it replaced cannot be seen. The history
@@ -465,7 +477,8 @@ the run state sees three keys:
   (`few_shot=`) at the start of a history are not judged.
 - **`RunResult.taint_level`, `taint_sources` and `tainted`** report the run's
   taint, and its record (`to_record()`, and so a [run log](#run-logs)) holds
-  `taint_level` and `taint_sources`: tool names, never any of the content.
+  `taint_level` and `taint_sources`: tool names, never any of the content. So
+  does the record a run log keeps of a run that raised.
 
 The taint is kept in a `TaintTracker`, one per run, and `taint_level` is one
 of its `TaintLevel`s (both from `adapt_agent.security`). `TrustManager` is not
@@ -1338,7 +1351,11 @@ The two runs are governed and measured as one:
   finishes, stops early or fails. The parent's remaining budget, and the
   budgets above it, bound the sub-agent, and so does the parent's
   `max_seconds`. A cost budget needs a price for every model a sub-agent can
-  answer with.
+  answer with, its `model_candidates` included.
+- **Taint.** The sub-agent starts with its parent's
+  [taint](#taint-tracking), and the parent takes on the sub-agent's once its
+  result check passes the answer, so the parent's policy rules see what its
+  sub-agents read. The parent's `taint_sources` name the tools that read it.
 - **Endings.** A sub-agent that does not finish normally (a limit, a refusal,
   no typed answer its validators accept) comes back as an error result that
   says how it ended, with none of its text. One that raises comes back as a
@@ -1409,7 +1426,9 @@ screened this way, so giving an agent a log can add output-screen calls.
   cut off, a stream was left early, a hook raised) writes a short record
   instead: `run_id`, `agent`, `model`, `stop_reason` `"error"`, `error` (the
   exception's type, never its message, which can quote the input),
-  `duration_s`, and the `usage` and `cost_usd` spent before it stopped.
+  `duration_s`, the `usage` and `cost_usd` spent before it stopped
+  ([sub-agents'](#sub-agents) included), and `taint_level` and
+  `taint_sources` (see [taint tracking](#taint-tracking)).
 - **Runs can share a log.** Each line is written whole, under a lock, to a
   file opened for appending, so runs on several threads or on one event loop
   never interleave their lines. A new log file is readable by its owner only.
@@ -1422,8 +1441,12 @@ screened this way, so giving an agent a log can add output-screen calls.
 - Runs made while evaluating the agent, or tuning it with an optimiser of
   your own, are logged too. Give such an agent no log, or a separate one, so
   that those runs do not come back as candidates. `agent.optimize()` keeps
-  the runs of its search out of the log itself, and reads the log for its
-  [run metrics](#tuning-in-one-call).
+  the runs of its search out of the log itself, and out of its sub-agents'
+  logs, and reads the log for its [run metrics](#tuning-in-one-call).
+- A sub-agent's runs go to its own log, if it has one, not its parent's. The
+  parent's record counts their spend in its `usage` and `cost_usd`, and their
+  taint in its `taint_level` and `taint_sources` once its result check passed
+  their answers.
 
 To send records somewhere else, subclass `RunLog` and override
 `write(record)`.
@@ -1603,25 +1626,27 @@ answers filled in, `optimize`, and a restart with `tuned=`.
   dearer than now", and `{"latency_p95": ("<=", 1.2)}` "at most 20% slower".
   A third element `"absolute"` makes a limit a plain number. Either one, when
   it reads cost, needs a known price for every model that can answer (the
-  agent's model, each of its `model_candidates` and each fallback's model), or
-  `optimize` raises `ValueError` before any run: a run with no price reports
-  no cost, and a limit could not count it.
+  agent's model, each of its `model_candidates`, each fallback's model, and
+  each model a [sub-agent](#sub-agents) can answer with), or `optimize`
+  raises `ValueError` before any run: a run with no price reports no cost,
+  and a limit could not count it.
 - **`out=`** writes the config (YAML, or JSON for a `.json` path), whether or
   not anything was kept, with the run's scores and significance in its
   header. A tuned prompt was written by a machine, so read the diff before
   you commit it.
 - **`deps=`** are given to every run the search makes, as to `run()`, and
   never recorded.
-- **The search's runs are kept out of the agent's run log.** They run
-  candidate settings, not the agent in use; logged, they would come back from
-  harvesting as rows. The log is put back when the search ends, however it
-  ends. Do not serve from the agent while it is tuned: the search changes its
+- **The search's runs are kept out of the agent's run log,** and out of its
+  sub-agents' logs. They run candidate settings, not the agent in use;
+  logged, they would come back from harvesting as rows. The logs are put back
+  when the search ends, however it ends. Do not serve from the agent while it is tuned: the search changes its
   settings as it goes.
 - Any other keyword goes to `make_default_optimizer`: `alpha`, `repeats`,
   `holdout_fraction`, `max_seconds`, `max_tokens`, `max_agent_calls`,
   `proposer_judge`, `seed`, `verbose`, `checkpoint_path`, `on_trial`, and
   `agent_factory` (which must build a harness agent; each copy is given the
-  deps, and logs nothing). An unknown one raises `TypeError`.
+  deps, and neither it nor its sub-agents log anything). An unknown one
+  raises `TypeError`.
 
 It returns a `TuningReport`:
 
@@ -1652,7 +1677,8 @@ through `load_tuned_config(path, agent=...)`, and keeps it as
   outside a parameter's bounds, raises `ConfigApplyError`, nothing is
   written, and the agent is not built.
 - A tuned model under a cost [budget](#budgets) needs a known price, as the
-  agent's own model does.
+  agent's own model does, and so does a sub-agent's
+  (`<name>.agent.<child>.model`).
 
 ### The search space
 
@@ -1772,8 +1798,6 @@ all with the GenAI semantic conventions' attributes (Gemini's calls are
 
 ## Not yet available
 
-Planned, and listed in the design's roadmap: `agent.optimize()` and tuned
-configs loaded when an agent starts; a wider search space (models from any
-provider as one parameter, a pool of tools to add from, and the context
-settings); sub-agents; taint tracking of untrusted results; runs that pause
-for approval and resume; and governed composition of several agents.
+Planned, and listed in the design's roadmap: runs that pause for approval and
+resume, with checkpoints and session stores (M6), and governed composition of
+several agents, with run-level hooks and memory (M7).

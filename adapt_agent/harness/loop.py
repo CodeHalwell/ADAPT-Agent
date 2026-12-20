@@ -3,7 +3,8 @@
 One run, in order::
 
     start an invoke_agent trace
-    the history's taint: a session's, carried; else judged from what it holds
+    the history's taint: a session's (or a sub-agent's parent's), carried; else
+                                                judged from what it holds
     gate.review_input(history + input)          blocked -> SecurityBlockedError; nothing runs
     messages = few_shot + history + [user(input)]
     the agent's instructions(run context)       their text: gate.review_input; blocked ->
@@ -52,13 +53,16 @@ and for each tool call, inside an ``execute_tool`` span::
         run the tool with its timeout               (a RunContext parameter gets the run's
                                                     context); exception -> error result
                                                     (an agent tool: a nested run of its agent,
+                                                    starting from this run's taint and
                                                     spending against this run's budget; its
                                                     output is the value; not finished ->
                                                     error result)
     after_tool hooks                                may replace the value
     gate.check_tool_result                          blocked -> "[withheld by ADAPT-Agent: ...]"
     an untrusted tool's result, passed              -> the run is tainted (before any
-                                                    later call is checked)
+                                                    later call is checked); an agent
+                                                    tool's answer, passed -> the run takes
+                                                    on what its agent's run read
 
 Calls to ``parallel_safe`` tools that come one after another run as a group:
 their tools overlap, but everything up to and including the approval still
@@ -152,6 +156,7 @@ from adapt_agent.harness.subagents import (
     ParentRun,
     SubAgentStopped,
     models_below,
+    reads_untrusted,
 )
 from adapt_agent.harness.subagents import answer as sub_answer
 from adapt_agent.harness.taint import Carried, Taint, from_history
@@ -417,12 +422,16 @@ class _Run:
                 require_price(each, model, agent=agent.name)
         # The run's taint, kept in this one place, as its spend is: each
         # untrusted result the result check passes is recorded (see _run), and
-        # every check's state reads it (see _state). A sub-agent's run is to
-        # add its own taint here too (Taint.add), once its parent reads its
-        # result.
+        # every check's state reads it (see _state). A sub-agent's run starts
+        # from this run's taint, and what it read is added here once the result
+        # check passes its answer (see _sub_run and _absorb).
         self.taint = Taint()
-        #: The taint the history carries, when known (a session's); see _carry.
+        #: The taint the history carries, when known (a session's, or for a
+        #: sub-agent's run, its parent's); see _carry.
         self.carried = taint
+        # What each sub-agent call's runs have read, by the call (its id), until
+        # the result check has passed or withheld the call's answer (see _run).
+        self._read_below: dict[int, Taint] = {}
         #: The providers a model call tries, in order.
         self.chain = (
             _Link(self.provider, self.settings, self.requested_model),
@@ -636,8 +645,9 @@ class _Run:
     def _carry(self, history: Sequence[Message]) -> None:
         """Start the run's taint from what ``history`` has already shown the model.
 
-        A session says what its history read, and that is carried as it is.
-        Any other history has no record of it, so it is judged from what it
+        A session says what its history read, and that is carried as it is; a
+        sub-agent's run carries its parent's taint, as the parent's model wrote
+        its task. Any other history has no record of it, so it is judged from what it
         holds, failing closed (see :func:`~adapt_agent.harness.taint.from_history`);
         the agent's example turns at its start are the agent's own, and are
         not judged.
@@ -654,10 +664,11 @@ class _Run:
         """Whether a result of the tool ``name``, in a history whose
         provenance is unknown, can be taken as trusted: only one from a tool
         this agent has and does not mark untrusted (an MCP tool by its
-        server's mark), or the answer to the harness's own ``final_result``."""
+        server's mark; an agent tool by whether its agent can read untrusted
+        content), or the answer to the harness's own ``final_result``."""
         tool = self.tools.get(name) or self.agent.toolbox.get(name)
         if tool is not None:
-            return not tool.untrusted
+            return not _taints(tool)
         if name == FINAL_RESULT:
             return self.typed is not None
         for server in self.agent.mcp_servers:
@@ -1138,7 +1149,7 @@ class _Run:
 
     def _untrusted(self, call: ToolUseBlock) -> bool:
         tool = self.tools.get(call.name)
-        return tool is not None and tool.untrusted
+        return tool is not None and _taints(tool)
 
     def _parallel_safe(self, call: ToolUseBlock) -> bool:
         tool = self.tools.get(call.name)
@@ -1295,6 +1306,10 @@ class _Run:
             )
         except Exception as exc:  # noqa: BLE001 - reported to the model, which can recover
             return self._error(call, f"Tool {call.name!r} failed: {error_summary(exc)}", ran=True)
+        finally:
+            # What the sub-agent runs of this call read, if it is an agent tool:
+            # it taints this run only if the result check below passes the answer.
+            read_below = self._read_below.pop(id(call), None)
 
         if self.hooks["after_tool"]:
             # Before the result check, so the gate screens what the model sees.
@@ -1316,6 +1331,9 @@ class _Run:
             # Only now that the check has passed it, and before any later call
             # is checked: the model will read this result.
             self.taint.read(call.name)
+        if read_below is not None:
+            # A sub-agent's answer may carry what it read: at least its level.
+            self.taint.add(*read_below.carried())
         return ToolResultBlock(call.id, self._capped(text)), value, call, True
 
     async def _invoke(
@@ -1373,8 +1391,11 @@ class _Run:
         The child's run is given this run's deps, its remaining budget and
         time, its observer and approver when the child has none of its own,
         and its gate when the child was given none (see
-        :class:`~adapt_agent.harness.subagents.ParentRun`). Its spend is added
-        to this run's as it goes. A child that did not finish raises
+        :class:`~adapt_agent.harness.subagents.ParentRun`). It starts from this
+        run's taint, since this run's model wrote its task. Its spend is added
+        to this run's as it goes; what it read is kept for :meth:`_run`, which
+        adds it to this run's taint if the result check passes the child's
+        answer. A child that did not finish raises
         :class:`~adapt_agent.harness.subagents.SubAgentStopped`, answered as an
         error result, and so does one whose gate blocked it, unless this run
         raises on a block; any other error is the tool's failure.
@@ -1383,7 +1404,13 @@ class _Run:
             raise SubAgentStopped(
                 f"Tool call {call.name!r} was not run: sub-agents nest at most {MAX_DEPTH} deep."
             )
-        child = _Run(tool.agent, self.sync_model, deps=self.deps, parent=self._as_parent(span))
+        child = _Run(
+            tool.agent,
+            self.sync_model,
+            deps=self.deps,
+            parent=self._as_parent(span),
+            taint=self.taint.carried(),  # its task was written by a model that read this
+        )
         try:
             result = await child.execute(kwargs["input"], ())
         except SecurityBlockedError as exc:
@@ -1394,7 +1421,7 @@ class _Run:
                 f"Tool {call.name!r} (a sub-agent) was stopped by its gate: {found}."
             ) from None
         finally:
-            self._absorb(child)
+            self._absorb(child, call)
         return sub_answer(call.name, result)
 
     def _as_parent(self, span: Any) -> ParentRun:
@@ -1413,14 +1440,18 @@ class _Run:
             span_id=getattr(span, "span_id", None),
         )
 
-    def _absorb(self, child: _Run) -> None:
-        """Take in what a sub-agent's run leaves behind, however it ended.
+    def _absorb(self, child: _Run, call: ToolUseBlock) -> None:
+        """Take in what a sub-agent's run for ``call`` leaves behind, however
+        it ended.
 
         Its spend needs nothing here: the child's :class:`Spend` has added to
-        this run's as it went. This is the seam for taint tracking: once runs
-        track taint, the child's level is to raise this run's here, since the
-        child's answer (this run's tool result) may carry what it read.
+        this run's as it went. Its taint is kept by the call, not added yet:
+        the child's answer (``call``'s result) may carry what it read, but it
+        reaches this run's model, and so taints this run, only once the result
+        check has passed it (see :meth:`_run`). An ``around_tool`` hook that
+        runs the child twice keeps what both runs read.
         """
+        self._read_below.setdefault(id(call), Taint()).add(*child.taint.carried())
 
     def _record(self, verdict: GateVerdict, place: int | None) -> None:
         """Add ``verdict`` to the run's decisions, with its call's place in a group."""
@@ -1580,6 +1611,7 @@ class _Run:
 
     def _log_failure(self, exc: BaseException, duration_s: float) -> None:
         """Record a run that raised: who, when and what, but nothing it said."""
+        level, sources = self.taint.carried()
         self._log(
             lambda: error_record(
                 run_id=self.run_id,
@@ -1588,6 +1620,8 @@ class _Run:
                 error=exc,
                 duration_s=duration_s,
                 usage=self.usage,
+                taint_level=level.name,
+                taint_sources=sources,
             )
         )
 
@@ -1684,6 +1718,13 @@ class _Run:
 
     def _expired(self) -> bool:
         return self.deadline is not None and time.monotonic() >= self.deadline
+
+
+def _taints(tool: Tool) -> bool:
+    """Whether a result of ``tool`` can carry untrusted content: a tool marked
+    ``untrusted``, or an agent tool whose agent can read some (see
+    :func:`~adapt_agent.harness.subagents.reads_untrusted`)."""
+    return tool.untrusted or (isinstance(tool, AgentTool) and reads_untrusted(tool.agent))
 
 
 def _raise_any_block(errors: Sequence[Exception]) -> None:

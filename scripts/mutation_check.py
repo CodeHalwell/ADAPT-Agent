@@ -217,6 +217,10 @@ _TESTS_HARNESS = _tests("harness", "harness_properties")
 _TESTS_HARNESS_MCP = _tests("harness_mcp")
 _TESTS_HARNESS_OPTIMIZE = _tests("harness_optimize")
 _TESTS_HARNESS_TAINT = _tests("harness_taint")
+# Where the harness features meet: sub-agents with taint, spend and tuning.
+_TESTS_HARNESS_MEET = _tests(
+    "harness_integration", "harness_subagents", "harness_taint", "harness_optimize"
+)
 _TESTS_PROVIDER_CONTRACTS = _tests("provider_sdk_contracts", "optimize_providers")
 _TESTS_LANGGRAPH = _binding_tests("langgraph")
 _TESTS_CREWAI = _binding_tests("crewai")
@@ -2594,8 +2598,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-optimize-search-logged",
         "adapt_agent/harness/tuning.py",
-        "    agent.run_log = None\n    try:\n",
-        "    try:\n",
+        "    agent.run_log = None\n    for child, _ in children:\n",
+        "    for child, _ in children:\n",
         "the runs of a search are kept out of the agent's run log",
         tests=_TESTS_HARNESS_OPTIMIZE,
     ),
@@ -2710,7 +2714,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-subagent-price-unchecked",
         "adapt_agent/harness/agent.py",
-        "        for model in models_below(toolbox.values()):  # sub-agents spend against it too\n"
+        "        for model in models_below(toolbox.values(), candidates=True):\n"
         "            require_price(budget, model, agent=name)\n",
         "",
         "a cost budget needs a price for every model that can answer in a sub-agent",
@@ -2824,6 +2828,98 @@ MUTANTS: tuple[Mutant, ...] = (
         "            pass\n",
         "a loaded session carries the taint it was saved with",
         tests=_TESTS_HARNESS_TAINT,
+    ),
+    Mutant(
+        "harness-subagent-taint-dropped",
+        _HARNESS_LOOP,
+        "            self.taint.add(*read_below.carried())\n",
+        "            pass\n",
+        "a sub-agent that read untrusted content taints the parent whose model reads its answer",
+        tests=_TESTS_HARNESS_MEET,
+    ),
+    Mutant(
+        "harness-subagent-taint-not-inherited",
+        _HARNESS_LOOP,
+        "            taint=self.taint.carried(),  # its task was written by a model that read this\n",
+        "            taint=None,\n",
+        "a sub-agent's run starts from its parent's taint, since the parent's model wrote its task",
+        tests=_TESTS_HARNESS_MEET,
+    ),
+    Mutant(
+        "harness-subagent-withheld-answer-taints",
+        _HARNESS_LOOP,
+        "        self._read_below.setdefault(id(call), Taint()).add(*child.taint.carried())\n",
+        "        self.taint.add(*child.taint.carried())\n",
+        "a sub-agent's answer the parent's result check withholds, or never gets, taints nothing",
+        tests=_TESTS_HARNESS_MEET,
+    ),
+    Mutant(
+        "harness-subagent-group-past-untrusted",
+        _HARNESS_LOOP,
+        "        return tool is not None and _taints(tool)\n",
+        "        return tool is not None and tool.untrusted\n",
+        "an agent tool whose agent can read untrusted content ends its group of concurrent calls",
+        tests=_TESTS_HARNESS_MEET,
+    ),
+    Mutant(
+        "harness-subagent-history-answer-trusted",
+        _HARNESS_LOOP,
+        "            return not _taints(tool)\n",
+        "            return not tool.untrusted\n",
+        "in a history of unknown provenance, an agent tool's answer taints if its agent can read "
+        "untrusted content",
+        tests=_TESTS_HARNESS_MEET,
+    ),
+    Mutant(
+        "harness-subagent-candidate-unpriced",
+        "adapt_agent/harness/agent.py",
+        "models_below(toolbox.values(), candidates=True)",
+        "models_below(toolbox.values())",
+        "a cost budget needs a price for every model a sub-agent may be tuned to",
+        tests=_TESTS_HARNESS_MEET,
+    ),
+    Mutant(
+        "harness-tuned-subagent-unpriced",
+        "adapt_agent/harness/agent.py",
+        "            for model in models_below(self.toolbox.values()):  # and so is a sub-agent's\n"
+        "                require_price(self.budget, model, agent=self.name)\n",
+        "",
+        "an agent with a cost budget is not built when a tuned config moves a sub-agent to an "
+        "unpriced model",
+        tests=_TESTS_HARNESS_MEET,
+    ),
+    Mutant(
+        "harness-optimize-subagent-search-logged",
+        "adapt_agent/harness/tuning.py",
+        "    for child, _ in children:\n        child.run_log = None\n    try:\n",
+        "    try:\n",
+        "a search keeps its sub-agents' runs out of their run logs",
+        tests=_TESTS_HARNESS_MEET,
+    ),
+    Mutant(
+        "harness-optimize-subagent-worker-logged",
+        "adapt_agent/harness/tuning.py",
+        "        for child in below(copy.toolbox.values()):  # its sub-agents' runs too\n"
+        "            child.run_log = None\n",
+        "",
+        "the sub-agents of an agent_factory copy log none of a search's runs",
+        tests=_TESTS_HARNESS_MEET,
+    ),
+    Mutant(
+        "harness-optimize-subagent-unpriced",
+        "adapt_agent/harness/tuning.py",
+        "    models.extend(models_below(agent.toolbox.values(), candidates=True))\n",
+        "",
+        "a search under max_cost needs a price for every model a sub-agent can answer with",
+        tests=_TESTS_HARNESS_MEET,
+    ),
+    Mutant(
+        "harness-runlog-error-taint-dropped",
+        "adapt_agent/harness/loop.py",
+        "                taint_level=level.name,\n",
+        "",
+        "a run that raises logs the taint it had reached, as a finished run's record does",
+        tests=_TESTS_HARNESS_MEET,
     ),
     Mutant(
         "hook-langgraph-model-input",

@@ -34,6 +34,13 @@ The two runs are governed and measured as one:
   :class:`~adapt_agent.harness.run_context.RunContext`, whether the child
   finishes, stops early or fails. The parent's remaining budget and its time
   limit bound the child.
+- **Taint.** The child starts with its parent's taint, since its task was
+  written by a model that read what the parent read. The child's taint passes
+  to the parent once the parent's result check passes the child's answer; a
+  withheld answer, or a child that did not finish, brings back none. A child
+  that can read untrusted content (:func:`reads_untrusted`) counts as an
+  untrusted tool when its call is grouped with others and when a history is
+  judged (see :mod:`~adapt_agent.harness.taint`).
 - **Endings.** A child that does not finish normally (a limit, a refusal, no
   accepted typed answer) comes back as an error result saying how it ended,
   with none of its text. A child that raises comes back as a tool error, as
@@ -266,17 +273,36 @@ def below(tools: Iterable[Tool]) -> Iterator[Agent]:
         stack.extend(reversed(_children(node)))
 
 
-def models_below(tools: Iterable[Tool]) -> list[str]:
+def models_below(tools: Iterable[Tool], *, candidates: bool = False) -> list[str]:
     """Every model that can answer in the sub-agents among ``tools``, at any
     depth: each one's model as a run asks for it, and its fallbacks' models.
-    A cost budget above them needs a price for each."""
+    With ``candidates``, each one's ``model_candidates`` too, which tuning its
+    ``<name>.model`` may switch it to. A cost budget above them needs a price
+    for each."""
     models: dict[str, None] = {}
     for agent in below(tools):
         asked = agent.request_settings().get("model") or agent.model_id or agent.provider.model
         models[asked] = None
         for fallback in agent.fallbacks:
             models[fallback.model] = None
+        if candidates:
+            for label in agent.model_candidates:
+                models[agent._resolve_model(label)[1]] = None
     return list(models)
+
+
+def reads_untrusted(agent: Agent) -> bool:
+    """Whether a run of ``agent`` can read untrusted content of its own: whether
+    it, or an agent below it, has a tool marked ``untrusted`` (its pool
+    included) or an MCP server whose tools are. Such an agent's answer can
+    carry what it read, so it taints the run that reads it (see
+    :mod:`adapt_agent.harness.taint`)."""
+    for each in (agent, *below(agent.toolbox.values())):
+        if any(item.untrusted for item in each.toolbox.values()):
+            return True
+        if any(server.untrusted for server in each.mcp_servers):
+            return True
+    return False
 
 
 def answer(tool_name: str, result: RunResult) -> str:

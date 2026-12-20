@@ -29,6 +29,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
 from adapt_agent.harness.runlog import RunLog
+from adapt_agent.harness.subagents import below, models_below
 from adapt_agent.optimization.pricing import model_price
 
 if TYPE_CHECKING:
@@ -288,7 +289,8 @@ def require_prices(
     no price reports none, so the search could spend past the limit; a
     ``"cost"`` constraint could not be checked. The models are the one the
     agent asks for, every candidate of its ``<name>.model`` parameter (the
-    search may switch to any of them) and each fallback's.
+    search may switch to any of them) and each fallback's, and the same for
+    each of its sub-agents, whose spend its runs count.
     """
     costed = sorted(name for name in (constraints or {}) if name in _COST_MEASURES)
     if max_cost is None and not costed:
@@ -309,6 +311,8 @@ def _answering_models(agent: Agent) -> list[str]:
         if param.name == f"{agent.name}.model":
             models.extend(str(m) for m in param.candidates or () if m is not None)
     models.extend(fallback.model for fallback in agent.fallbacks)
+    # Each sub-agent's, at any depth: its model, fallbacks and model candidates.
+    models.extend(models_below(agent.toolbox.values(), candidates=True))
     return list(dict.fromkeys(m for m in models if m))
 
 
@@ -381,6 +385,8 @@ def _worker_factory(factory: Any, deps: Any) -> Any:
         if not getattr(type(copy), "_adapt_harness_agent", False):
             raise TypeError(f"agent_factory must return a harness Agent, not {type(copy).__name__}")
         copy.run_log = None
+        for child in below(copy.toolbox.values()):  # its sub-agents' runs too
+            child.run_log = None
         return tuning_target(copy, deps=deps)
 
     return build
@@ -388,18 +394,24 @@ def _worker_factory(factory: Any, deps: Any) -> Any:
 
 @contextlib.contextmanager
 def _search_runs_unlogged(agent: Agent) -> Iterator[None]:
-    """Keep the search's runs out of the agent's run log.
+    """Keep the search's runs out of the agent's run log, and its sub-agents'
+    runs out of theirs.
 
     They run candidate settings, not the agent in use; logged, they would come
-    back from harvesting as rows, and skew the run metrics. The log is put back
-    when the search ends, however it ends.
+    back from harvesting as rows, and skew the run metrics. The logs are put
+    back when the search ends, however it ends.
     """
     log = agent.run_log
+    children = [(child, child.run_log) for child in below(agent.toolbox.values())]
     agent.run_log = None
+    for child, _ in children:
+        child.run_log = None
     try:
         yield
     finally:
         agent.run_log = log
+        for child, kept in children:
+            child.run_log = kept
 
 
 def _number(value: Any) -> float:

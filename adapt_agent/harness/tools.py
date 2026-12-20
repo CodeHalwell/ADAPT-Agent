@@ -99,8 +99,8 @@ class Tool:
         strict: Ask the provider to guarantee arguments that match the schema.
             The schema is then built in the form strict mode requires (every
             property listed as required, optional ones nullable).
-        parallel_safe: The tool only reads, so it may run concurrently with
-            others. Recorded now; used once concurrent execution arrives.
+        parallel_safe: The tool only reads, so calls to it that come one
+            after another in a turn may run at the same time.
         timeout: Seconds the call may take before it is abandoned and the model
             is told it timed out. A plain function keeps running on its worker
             thread after that (Python cannot stop a thread), so a tool that must

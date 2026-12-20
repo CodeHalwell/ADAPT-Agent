@@ -122,8 +122,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `RunFinished` carries, so withheld text and the arguments of calls the
     gate never passed stay out, and a logged run's text passes the output
     screen as a streamed run's does. A run that raises leaves a short error
-    record with no conversation in it. Off by default, as records hold user
-    content. `adapt harvest runs.jsonl` (or
+    record: what it spent, but no conversation. Off by default, as records
+    hold user content. `adapt harvest runs.jsonl` (or
     `adapt_agent.optimization.harvest`) turns a log into golden-row
     candidates: the input, `expected_tools` from the calls the gate let
     through, `forbidden_tools` from those it refused, and `expected` left for
@@ -146,8 +146,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     only when its gain is significant, on small datasets too. `max_cost=`
     caps the search's spend and `constraints=` are relative to the untuned
     agent (`{"cost": ("<=", 1.0)}` is "no dearer than now"); both refuse to
-    start unless every model that can answer has a price. The search's runs
-    stay out of the agent's run log, which in turn supplies latency and token
+    start unless every model that can answer, a sub-agent's included, has a
+    price. The search's runs stay out of the run logs of the agent and its
+    sub-agents; the agent's log in turn supplies latency and token
     suggestions from `AgentOptimizer`; the judge's tool suggestions are
     reported, never added. `Agent(tuned="tuned.yaml")` applies a reviewed
     config at build: strictly (a misspelt key or an out-of-bounds value
@@ -163,11 +164,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     has no approver of its own. Its tokens and cost count against the
     parent's budget as they are spent, however it ends, and show in the
     parent's `RunResult`, `RunContext` and `HookContext` (which now carries
-    `usage` and `cost_usd`); the parent's remaining budget and time bound it.
-    A sub-agent that does not finish comes back as an error result saying
-    how it ended. Its parameters appear among the parent's as
-    `<name>.agent.<child>.*`. A cycle is refused when the agents are built,
-    and sub-agents nest at most five deep at run time.
+    `usage` and `cost_usd`); the parent's remaining budget and time bound it,
+    and a cost budget needs a price for every model a sub-agent can answer
+    with, its model candidates included. A sub-agent that does not finish
+    comes back as an error result saying how it ended. Its parameters appear
+    among the parent's as `<name>.agent.<child>.*`, so one search tunes both,
+    and a tuned config can set them. A cycle is refused when the agents are
+    built, and sub-agents nest at most five deep at run time.
   - **Taint tracking.** A result from a tool marked `untrusted=True` (every
     MCP tool, unless its server is marked trusted) taints the run once the
     gate's result check has passed it, and every check that is given the run
@@ -178,8 +181,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     checked, so a call to an untrusted tool ends its group of concurrent
     calls. A session carries its taint from run to run and into a saved
     session, and a `history=` with no record of it is judged from the tool
-    results it holds, failing closed. `RunResult.taint_level` and
-    `taint_sources`, and the run record, report it by tool name only.
+    results it holds, failing closed. A sub-agent starts with its parent's
+    taint and passes its own back once the parent's gate passes its answer,
+    so the parent's rules see what its sub-agents read; a call to a
+    sub-agent that can read untrusted content ends its group as well.
+    `RunResult.taint_level` and `taint_sources`, and the run log's records
+    (a failed run's included), report it by tool name only.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,
@@ -189,9 +196,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   back exactly as they arrived; another provider's turns are rebuilt from
   their text, tool calls and results. `tunable_settings()` lists the request
   settings an optimiser may tune for the provider's model. A provider without
-  tool calling, such as `CallableProvider`, raises `ToolCallingUnsupported`. `AnthropicProvider` sends a request with
-  `betas` through the SDK's beta Messages API, counts the tokens a server-side
-  compaction used, and treats a compaction pause as a paused turn.
+  tool calling, such as `CallableProvider`, raises `ToolCallingUnsupported`.
+  `AnthropicProvider` sends a request with `betas` through the SDK's beta
+  Messages API, counts the tokens a server-side compaction used, and treats a
+  compaction pause as a paused turn.
 - **Tool calling for `MistralProvider` and `CohereProvider`.** Both implement
   `respond()` and `arespond()` (with the SDKs' async clients), so either can
   drive an `Agent` or be one of its model candidates. Each provider's own

@@ -193,8 +193,9 @@ class Agent:
             fallbacks included; it is checked before each model call and before
             a reply's tools run. A run that reaches it stops with
             ``stop_reason="budget"``. A cost budget needs a known price for the
-            model, for each fallback and for each of the ``model_candidates``,
-            or the agent is not built.
+            model, for each fallback, for each of the ``model_candidates`` and
+            for each model a sub-agent can answer with, or the agent is not
+            built. A sub-agent's spend counts against it.
         max_tool_result_chars: Longest tool result the model is shown; longer
             ones are cut, with a note saying so, before they join the history.
         max_pause_turns: Most paused turns (``stop_reason="pause_turn"``)
@@ -412,7 +413,9 @@ class Agent:
         self.model_candidates: list[str] = labels
         for label in labels:  # as for the fallbacks: any of them may answer a run
             require_price(budget, self._resolve_model(label)[1], agent=name)
-        for model in models_below(toolbox.values()):  # sub-agents spend against it too
+        # Sub-agents spend against it too, on any model they can answer with
+        # or be tuned to.
+        for model in models_below(toolbox.values(), candidates=True):
             require_price(budget, model, agent=name)
         self.max_tool_result_chars = max_tool_result_chars
         self.max_pause_turns = max_pause_turns
@@ -433,6 +436,8 @@ class Agent:
             self.tuned_config = apply_tuned(self, tuned)
             # A tuned model is priced like the one it replaced: the budget fails closed.
             require_price(self.budget, self.settings.get("model") or self.model_id, agent=self.name)
+            for model in models_below(self.toolbox.values()):  # and so is a sub-agent's
+                require_price(self.budget, model, agent=self.name)
 
     def __repr__(self) -> str:
         skills = f", skills={[s.name for s in self.skills]!r}" if self.skills else ""
@@ -677,8 +682,8 @@ class Agent:
         significance test; the agent is left with what was kept, and ``out``
         gets it as a file for a person to review and for ``Agent(tuned=...)``
         to load at the next start. The search's own runs are not written to
-        the agent's run log. Do not serve from the agent while it is tuned:
-        the search changes its settings as it goes.
+        the agent's run log, nor to its sub-agents'. Do not serve from the
+        agent while it is tuned: the search changes its settings as it goes.
 
         Args:
             dataset: The golden rows: a
@@ -701,9 +706,9 @@ class Agent:
             max_evals: The most candidate evaluations.
             max_cost: The most the search may spend, in USD: the agent's runs
                 and the judge's calls. It needs a known price for every model
-                the agent can answer with (its model, each model candidate and
-                each fallback), or it raises ``ValueError`` before anything
-                runs.
+                the agent can answer with (its model, each model candidate,
+                each fallback, and each model a sub-agent can answer with), or
+                it raises ``ValueError`` before anything runs.
             constraints: Limits a kept change must respect, ``{measure: (op,
                 limit)}``, relative to the untuned agent:
                 ``{"cost": ("<=", 1.0)}`` is "no dearer than now". A third
@@ -726,7 +731,8 @@ class Agent:
                 ``max_tokens``, ``max_agent_calls``, ``proposer_judge``,
                 ``suggest_tools``, ``seed``, ``verbose``, ``checkpoint_path``,
                 ``on_trial``, ``agent_factory`` (it must build a harness Agent;
-                each copy is given ``deps``) and the rest.
+                each copy is given ``deps``, and neither it nor its sub-agents
+                log their runs) and the rest.
 
         Returns:
             A :class:`~adapt_agent.harness.tuning.TuningReport`: the optimiser's
