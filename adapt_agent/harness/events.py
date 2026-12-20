@@ -1,8 +1,9 @@
 """What :meth:`Agent.astream <adapt_agent.harness.Agent.astream>` yields.
 
 A streamed run yields events as it goes and ends with :class:`RunFinished`,
-which carries the same :class:`~adapt_agent.harness.result.RunResult` that
-:meth:`~adapt_agent.harness.Agent.arun` returns::
+which carries the :class:`~adapt_agent.harness.result.RunResult` that
+:meth:`~adapt_agent.harness.Agent.arun` would return, less what the gate kept
+from view (below)::
 
     async for event in agent.astream("Where is order 1042?"):
         if isinstance(event, TextEvent):
@@ -23,13 +24,25 @@ yielded, which is why there are no token-by-token deltas.
 Every tool call the model makes gets exactly one :class:`ToolFinished`,
 carrying the result the model was shown: the tool's answer, an error, a
 refusal, or the ``[withheld by ADAPT-Agent ...]`` placeholder. A call the gate
-lets through also gets a :class:`ToolStarted` just before the tool runs.
+lets through also gets a :class:`ToolStarted` just before the tool runs. A
+call that did not run (an unknown tool, invalid arguments, a refusal, a limit)
+is shown by its name and id only: the gate never passed its arguments.
 Concurrent calls start and finish in whatever order they run; each event
 carries its call's id.
 
 When a :class:`~adapt_agent.harness.context.Summarize` policy replaces the
 conversation with a summary, the run yields :class:`Summarized`, after the
 gate's input screen has passed the summary.
+
+**The records an event carries leave out what the gate kept from view.** The
+run keeps the conversation as the model wrote it, since the model reads it
+again, but in the messages, summaries and trajectory that :class:`RunFinished`
+and :class:`Summarized` carry, the text of a turn the output screen withheld
+reads ``[withheld by ADAPT-Agent: the gate blocked this text]`` (its provider
+blocks dropped), and a call the gate never passed as the model wrote it (one
+that did not run, or whose arguments a ``before_tool`` hook replaced) keeps
+only its name and id. To carry a streamed conversation on, use a
+:class:`~adapt_agent.harness.session.Session`: it keeps the full record.
 """
 
 from __future__ import annotations
@@ -88,7 +101,8 @@ class ToolFinished:
 
     Attributes:
         turn: The model call that asked for it.
-        call: The call, with the arguments it ran with.
+        call: The call, with the arguments it ran with; for a call that did
+            not run, its name and id only.
         result: What the model was shown.
     """
 
@@ -104,7 +118,7 @@ class Summarized:
     Attributes:
         turn: Model calls made before it.
         summary: The :class:`~adapt_agent.harness.result.Summary`, with the
-            messages it replaced.
+            messages it replaced, less what the gate kept from view.
     """
 
     turn: int
@@ -117,7 +131,9 @@ class RunFinished:
 
     Attributes:
         result: The run's result, as :meth:`Agent.arun
-            <adapt_agent.harness.Agent.arun>` would have returned it.
+            <adapt_agent.harness.Agent.arun>` would have returned it, less
+            what the gate kept from view (see above). When nothing was kept
+            from view, it is the full result.
     """
 
     result: RunResult

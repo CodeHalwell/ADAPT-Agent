@@ -25,6 +25,14 @@ one is in progress raises :class:`SessionBusyError`.
 history, including provider blocks such as signed thinking, so keep session
 files where only your application can write them. The input screen still
 checks the history on every run.
+
+A session keeps the full record of every run, streamed or not: what
+:attr:`Session.messages`, :attr:`Session.last` and a saved session hold is
+what the model will read again. A streamed run's
+:class:`~adapt_agent.harness.events.RunFinished` carries a copy without what
+the gate kept from view (see :mod:`adapt_agent.harness.events`), and the
+session remembers those parts, through a save and a load too, so that no later
+run's copy shows them either.
 """
 
 from __future__ import annotations
@@ -38,7 +46,9 @@ from collections.abc import AsyncGenerator, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from adapt_agent.core.messages import Message, messages_from_dicts
-from adapt_agent.harness.events import Event, RunFinished
+from adapt_agent.harness import loop
+from adapt_agent.harness._redaction import restore, to_marks
+from adapt_agent.harness.events import Event
 from adapt_agent.harness.result import RunResult
 
 if TYPE_CHECKING:
@@ -105,17 +115,16 @@ class Session:
         """Send ``input_data`` and yield the run's events; see
         :meth:`Agent.astream <adapt_agent.harness.Agent.astream>`. The
         conversation moves on when :class:`~adapt_agent.harness.events.RunFinished`
-        arrives. Closing the stream early cancels the run, and the session is
-        free again only once the run has stopped."""
+        arrives, keeping the full record, not the copy the event carries.
+        Closing the stream early cancels the run, and the session is free
+        again only once the run has stopped."""
         with self._busy():
             # Closed here, inside the lock: left to the garbage collector, the
             # run would carry on (its tools included) after the lock was free.
             async with contextlib.aclosing(
-                self.agent.astream(input_data, history=self._messages)
+                loop.stream(self.agent, input_data, self._messages, keep=self._keep)
             ) as events:
                 async for event in events:
-                    if isinstance(event, RunFinished):
-                        self._keep(event.result)
                     yield event
 
     def _busy(self) -> _Held:
@@ -134,14 +143,22 @@ class Session:
     # -- saving -------------------------------------------------------------------
 
     def to_dict(self) -> dict[str, Any]:
-        """The session as JSON-safe data (see :meth:`from_dict`)."""
-        return {
+        """The session as JSON-safe data (see :meth:`from_dict`).
+
+        ``hidden`` lists, by place, what the gate kept from view, for a stream
+        to go on leaving out once the session is loaded again.
+        """
+        data: dict[str, Any] = {
             "format": SESSION_FORMAT,
             "version": SESSION_VERSION,
             "agent": self.agent.name,
             "model": self.agent.model_id,
             "messages": [message.to_dict() for message in self._messages],
         }
+        hidden = to_marks(self._messages)
+        if hidden:
+            data["hidden"] = hidden
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any], agent: Agent) -> Session:
@@ -162,7 +179,9 @@ class Session:
         messages = data.get("messages")
         if not isinstance(messages, list):
             raise ValueError("a saved session needs a list of messages")
-        return cls(agent, messages=[Message.from_dict(item) for item in messages])
+        restored = [Message.from_dict(item) for item in messages]
+        restore(restored, data.get("hidden", []))
+        return cls(agent, messages=restored)
 
     def save(self, path: str | os.PathLike[str]) -> None:
         """Write the session to ``path`` as JSON.

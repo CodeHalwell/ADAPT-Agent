@@ -1259,6 +1259,127 @@ def test_what_a_hook_is_given_is_a_copy(where: str) -> None:
     assert model.requests[1].tools[0].input_schema["properties"]
 
 
+def _streamed(session: Any, prompt: str) -> list[Any]:
+    async def collect() -> list[Any]:
+        return [event async for event in session.astream(prompt)]
+
+    return asyncio.run(collect())
+
+
+def test_what_a_stream_yields_leaves_out_text_the_gate_withheld() -> None:
+    """A withheld turn stays in the record the model reads again, but no
+    record a stream yields shows it: not this run's, not a later run's, and
+    not after the session has been saved and loaded."""
+    from adapt_agent.harness import RunFinished, Session, TextWithheld
+    from adapt_agent.harness._redaction import TEXT_WITHHELD
+
+    thinking = RawBlock("anthropic", {"type": "thinking", "thinking": "hunter2", "signature": "s"})
+    said = TextBlock(
+        "the password is hunter2", raw={"type": "text", "text": "the password is hunter2"}
+    )
+    call = ToolUseBlock("t1", "lookup_order", {"order_id": "1"})
+    model = _Native([ModelResponse((thinking, said, call), "tool_use"), reply("done"), reply("ok")])
+    agent = Agent(model=model, tools=[lookup_order], gate=PasswordGate())
+    session = agent.session()
+
+    events = _streamed(session, "Where is order 1?")
+    assert [type(e) for e in events].count(TextWithheld) == 1
+    shown = events[-1].result.messages[1]
+    assert shown == Message("assistant", (TextBlock(TEXT_WITHHELD), call), "anthropic")
+    assert shown.content[0].raw is None
+    # The session keeps the turn as the model wrote it.
+    assert session.messages[1].content == (thinking, said, call)
+    assert session.last is not None and session.last.messages[1].content[1].raw == said.raw
+
+    later = _streamed(session, "Thanks.")[-1]
+    assert isinstance(later, RunFinished) and later.result.messages[1] == shown
+
+    data = json.loads(json.dumps(session.to_dict()))
+    assert data["hidden"] == [{"message": 1, "text": True}]
+    resumed = Session.from_dict(data, Agent(model=ScriptedProvider([reply("bye")])))
+    after = _streamed(resumed, "Bye.")[-1]
+    assert after.result.messages[1] == shown
+    assert "hunter2" not in json.dumps([m.to_dict() for m in after.result.messages])
+    assert "hunter2" in json.dumps([m.to_dict() for m in resumed.messages])
+
+
+def test_a_streamed_summary_leaves_out_text_the_gate_withheld() -> None:
+    from adapt_agent.harness import Summarize, Summarized
+    from adapt_agent.harness._redaction import TEXT_WITHHELD
+
+    agent, _ = _agent(
+        [
+            tool_calls(("lookup_order", {"order_id": "1"}), text="the password is hunter2"),
+            reply("<summary>Order 1 looked up.</summary>"),
+            reply("done"),
+        ],
+        tools=[tool(lambda order_id: "x" * 4000, name="lookup_order", description="Look up.")],
+        gate=PasswordGate(),
+        context=Summarize(trigger_tokens=500),
+    )
+    events: list[Any] = []
+    asyncio.run(_collect(agent, "go", events))
+    (summarized,) = [e for e in events if isinstance(e, Summarized)]
+    for summary in (summarized.summary, events[-1].result.summaries[0]):
+        assert summary.replaced[1].text == TEXT_WITHHELD
+        assert "hunter2" not in repr(summary)
+
+
+def test_a_call_the_gate_never_passed_is_shown_by_name_and_id_only() -> None:
+    """The arguments of a call that did not run (unknown, invalid, refused,
+    stopped by a limit), or whose arguments a hook replaced, were never passed
+    by the gate: what a stream yields shows the call by name and id only,
+    while the record the session keeps has every argument."""
+    from adapt_agent.harness import ToolFinished
+
+    class RefusingGate(GovernanceGate):
+        def check_tool_call(self, tool_name: str, arguments: Any, *, state: Any = None) -> Any:
+            if "secret-d" in json.dumps(arguments):
+                return self._decision("block", tool_name, ["flagged"])
+            return super().check_tool_call(tool_name, arguments, state=state)
+
+    def rewrite(ctx: Any, call: ToolUseBlock) -> Any:
+        return {"order_id": "2"} if call.arguments.get("order_id") == "secret-a" else None
+
+    calls = [
+        ("lookup_order", {"order_id": "1"}),  # runs as the model wrote it
+        ("lookup_order", {"order_id": "secret-a"}),  # runs with what the hook wrote
+        ("nope", {"x": "secret-b"}),  # an unknown tool
+        ("lookup_order", {"order_id": ["secret-c"]}),  # invalid arguments
+        ("refund", {"order_id": "secret-d", "amount": 1}),  # refused by the gate
+        ("lookup_order", {"order_id": "secret-e"}),  # stopped by the tool-call limit
+    ]
+    agent, _ = _agent(
+        [tool_calls(*calls)],
+        gate=RefusingGate(),
+        hooks=Hooks(before_tool=rewrite),
+        max_tool_calls=5,
+    )
+    session = agent.session()
+    events = _streamed(session, "go")
+    finished = [e.call for e in events if isinstance(e, ToolFinished)]
+    assert [c.arguments for c in finished] == [{"order_id": "1"}, {"order_id": "2"}] + [{}] * 4
+    assert [(c.id, c.name) for c in finished] == [
+        (c.id, c.name) for c in session.messages[1].tool_calls
+    ]
+    assert all(c.raw is None for c in finished[2:])
+    result = events[-1].result
+    assert [c.arguments for c in result.messages[1].tool_calls] == [{"order_id": "1"}] + [{}] * 5
+    assert [c.arguments for c in result.trajectory.tool_calls] == [
+        {"order_id": "1"},
+        {"order_id": "2"},
+    ] + [{}] * 4
+    assert "secret" not in json.dumps(
+        [m.to_dict() for m in result.messages] + [result.trajectory.to_dict()]
+    )
+    # The full record has them all.
+    assert [c.arguments for c in session.messages[1].tool_calls] == [a for _, a in calls]
+    assert session.last is not None
+    assert [c.arguments for c in session.last.trajectory.tool_calls][2:] == [
+        a for _, a in calls[2:]
+    ]
+
+
 # -- the loop: stop reasons and limits ---------------------------------------------------
 
 

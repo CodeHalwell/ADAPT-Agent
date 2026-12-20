@@ -261,7 +261,8 @@ class Agent:
         is yielded only after the gate has screened it, every tool call gets a
         :class:`~adapt_agent.harness.events.ToolFinished`, and the last event
         is a :class:`~adapt_agent.harness.events.RunFinished` carrying the
-        :class:`~adapt_agent.harness.result.RunResult`. Leaving the loop early
+        :class:`~adapt_agent.harness.result.RunResult`, less what the gate
+        kept from view (a session keeps the full record). Leaving the loop early
         cancels the run. Errors are raised from the loop, as :meth:`arun`
         raises them.
         """

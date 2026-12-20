@@ -369,7 +369,8 @@ When the script runs out, `ScriptExhausted` is raised.
 ## Streaming
 
 `agent.astream(...)` runs the agent and yields events as the run goes. The
-last event is `RunFinished`, carrying the same `RunResult` that `arun` returns.
+last event is `RunFinished`, carrying the `RunResult` that `arun` would
+return, less what the gate kept from view (see below).
 
 ```python
 import asyncio
@@ -433,10 +434,22 @@ blocks becomes `TextWithheld` and the run carries on (with
 `on_block="raise"`, it raises).
 
 Every tool call gets exactly one `ToolFinished`: refused, failed and withheld
-ones included, and calls a limit or a refusal stopped from running. Errors are
-raised from the `async for`, as `arun` raises them. Leaving the loop early
-cancels the run; use `contextlib.aclosing` (or call `aclose()`) so that
-happens straight away.
+ones included, and calls a limit or a refusal stopped from running. A call
+that did not run is shown by its name and id only, since the gate never passed
+its arguments. Errors are raised from the `async for`, as `arun` raises them.
+Leaving the loop early cancels the run; use `contextlib.aclosing` (or call
+`aclose()`) so that happens straight away.
+
+**The records the events carry leave out what the gate kept from view.** The
+run keeps the conversation as the model wrote it, because the model reads it
+again. In the messages, summaries and trajectory that `RunFinished` and
+`Summarized` carry, though, the text of a turn the output screen withheld
+reads `[withheld by ADAPT-Agent: the gate blocked this text]` (its provider
+blocks, such as thinking, are dropped). A call the gate never passed as the
+model wrote it keeps only its name and id: one that did not run, or one whose
+arguments a `before_tool` hook replaced. To carry a streamed conversation on,
+use a [session](#sessions). It keeps the full record and remembers what was
+kept from view, so no later run's events show it, even after a save and a load.
 
 ---
 
@@ -467,6 +480,12 @@ A session moves on only when a run succeeds. If the gate blocks the input or
 the answer, a turn is cut off, or a streamed run is left early, the
 conversation stays as it was. Starting a second run while one is going raises
 `SessionBusyError`.
+
+A session keeps the full record of each run, streamed or not: `messages`,
+`last` and a saved session hold what the model will read again, including
+anything a stream's events left out (see [streaming](#streaming)). The saved
+JSON lists those parts under `hidden`, so a loaded session's events go on
+leaving them out.
 
 `save()` writes JSON, to a new file that replaces the old one only once it is
 complete, so a save that fails leaves the last one as it was. `load()` needs
