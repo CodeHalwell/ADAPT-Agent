@@ -321,7 +321,7 @@ incomplete.
 | `output` | The final text. |
 | `messages` | The whole transcript. Pass it as `history=` to continue the conversation, or use a [session](#sessions). |
 | `trajectory` | Every tool call the model asked for, in order, refused and failed ones included, with what the model was told. `steps` is the number of model calls. |
-| `decisions` | Every gate verdict on a call or a result (`GateVerdict`: `phase`, `tool_name`, `action`, `outcome`, `threats`, `approved`). |
+| `decisions` | Every gate verdict on a call or a result (`GateVerdict`: `phase`, `tool_name`, `action`, `outcome`, `threats`, `approved`), after any verdict on an [MCP tool's description](#mcp-tools) that found something (`phase="description"`). |
 | `summaries` | Each summary that replaced the conversation (see [context management](#context-management)). |
 | `usage`, `cost_usd` | Tokens summed over the run, and their cost. `cost_usd` is `None` when no price is known for the model, never `0.0`. |
 | `model`, `run_id`, `duration_s`, `agent` | As named. `run_id` is also the trace id. |
@@ -667,6 +667,88 @@ other files, and with `path=` to read one of those files.
   from directories you control**, as you would a saved session.
 - Two skills with one name, a skill with no description, or a tool of your
   own called `load_skill` raise `ValueError` when the agent is built.
+
+---
+
+## MCP tools
+
+Tools from a [Model Context Protocol](https://modelcontextprotocol.io) server
+join an agent's own when you put an `MCPServer` in `tools=`. The MCP SDK is an
+optional extra: `pip install "adapt-agent[mcp]"`.
+
+```python
+import os
+
+from adapt_agent.core import GovernanceGate, ToolPolicy
+from adapt_agent.harness import Agent, MCPServer
+
+files = MCPServer.stdio(
+    "npx",
+    ["-y", "@modelcontextprotocol/server-filesystem", "/srv/docs"],
+    name="files",
+    tools=["read_text_file", "list_directory"],
+)
+tickets = MCPServer.http(
+    "https://mcp.example.com/mcp",
+    headers={"Authorization": f"Bearer {os.environ['TICKETS_TOKEN']}"},
+    name="tickets",
+)
+agent = Agent(
+    model="anthropic",
+    tools=[files, tickets],
+    gate=GovernanceGate(
+        tool_policy=ToolPolicy(
+            allow=["mcp__files__*", "mcp__tickets__*"],
+            require_approval=["mcp__tickets__close_*"],
+        )
+    ),
+)
+```
+
+- **Names.** Each tool is offered as `mcp__<server>__<tool>`, so
+  `ToolPolicy` globs such as `"mcp__files__*"` apply, and so do the gate's
+  other checks. Characters a tool name cannot hold become `_`
+  (`files.read` is offered as `mcp__files__files_read`); a name longer than 64
+  characters, or one already taken by another tool in the run, is left out and
+  logged.
+- **When.** At the start of each run, after the gate has screened the input,
+  the harness connects to each server and lists its tools once. The tool set
+  is then fixed for the run. The connection closes when the run ends, however
+  it ends. Each run opens its own connection, and for `stdio` starts its own
+  server process.
+- **`tools=[...]` is an allowlist** of the server's own tool names. A name the
+  server does not have is logged.
+- **A server's descriptions are untrusted input.** Before a tool is offered,
+  the gate's input check (`review_input`) screens what the model would read
+  about it: its name, description and input schema. A tool it blocks is left
+  out of the run, logged, and recorded in `result.decisions` as a verdict with
+  `phase="description"`; with `on_block="raise"` the run raises
+  `SecurityBlockedError` instead. A report-only gate keeps the tool and
+  records what it found. The server's own instructions are not used.
+- **Calls and results pass the gate like any other tool's.** The arguments are
+  validated against the server's schema, checked by `check_tool_call` and, if
+  need be, approved before they are sent, and `check_tool_result` screens each
+  result. MCP tools are marked `untrusted=True`; pass `untrusted=False` to a
+  server you control.
+- **Results are text.** Text blocks are passed on as they are. Images, audio
+  and binary resources are described, as in `[image: image/png, 2048 bytes,
+  not shown]`, and never sent as data. An embedded text resource is shown with
+  its URI, and a result the server marks as an error starts with
+  `[the MCP tool reported an error]`. A failed request is reported like any
+  tool failure, by its exception's class.
+- **A server that cannot be reached** (or will not list its tools) raises
+  `MCPServerError` before the first model call.
+- `MCPServer.stdio(command, args, env, cwd=...)` passes the server the
+  environment variables in `env` and a few basics the MCP SDK adds (such as
+  `PATH` and `HOME`), not the rest of yours. `timeout=` bounds each call.
+  `MCPServer(name=..., connect=...)` connects any other way: `connect` returns
+  an async context manager that yields a connected client, such as an
+  `mcp.Client`.
+
+`await server.list_tools(gate=agent.gate)` connects, lists and screens exactly
+as a run does, then disconnects, and returns the tools a run would be offered.
+The optimiser does not see MCP tools yet: `parameters()` covers the agent's
+own tools.
 
 ---
 

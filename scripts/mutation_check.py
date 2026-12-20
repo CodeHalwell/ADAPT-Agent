@@ -214,6 +214,7 @@ def _binding_tests(framework: str, *extra: str) -> tuple[str, ...]:
 
 _TESTS_CLAUDE = _binding_tests("claude_agent", "claude_hooks_stubbed")
 _TESTS_HARNESS = _tests("harness", "harness_properties")
+_TESTS_HARNESS_MCP = _tests("harness_mcp")
 _TESTS_PROVIDER_CONTRACTS = _tests("provider_sdk_contracts", "optimize_providers")
 _TESTS_LANGGRAPH = _binding_tests("langgraph")
 _TESTS_CREWAI = _binding_tests("crewai")
@@ -2029,6 +2030,46 @@ MUTANTS: tuple[Mutant, ...] = (
         "            target = Path(self.root) / self.name / relative\n",
         "a skill file swapped for a link out after loading is not read",
         tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-mcp-description-unscreened",
+        "adapt_agent/harness/mcp.py",
+        "threats = await gate.areview_input(shown)",
+        "threats = await " + _ANO_OP + "shown)",
+        "an MCP tool's name, description and schema pass the input check before it is offered",
+        tests=_TESTS_HARNESS_MCP,
+    ),
+    Mutant(
+        "harness-mcp-results-trusted",
+        "adapt_agent/harness/mcp.py",
+        "        untrusted=server.untrusted,\n",
+        "        untrusted=False,\n",
+        "an MCP tool's results are marked untrusted unless the server is said to be trusted",
+        tests=_TESTS_HARNESS_MCP,
+    ),
+    Mutant(
+        "harness-mcp-allowlist-ignored",
+        "adapt_agent/harness/mcp.py",
+        "if server.tools is not None and mcp_name not in server.tools:",
+        "if False:",
+        "a server offers only the tools on its tools= allowlist",
+        tests=_TESTS_HARNESS_MCP,
+    ),
+    Mutant(
+        "harness-mcp-tool-shadowed",
+        "adapt_agent/harness/mcp.py",
+        "    elif name in names:\n",
+        "    elif False:\n",
+        "an MCP tool never replaces a tool already in the run under the same name",
+        tests=_TESTS_HARNESS_MCP,
+    ),
+    Mutant(
+        "harness-mcp-connection-left-open",
+        "adapt_agent/harness/mcp.py",
+        "client = await stack.enter_async_context(server.connect())",
+        "client = await server.connect().__aenter__()",
+        "an MCP connection closes when the run ends, errors included",
+        tests=_TESTS_HARNESS_MCP,
     ),
     Mutant(
         "hook-langgraph-model-input",

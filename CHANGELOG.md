@@ -64,6 +64,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     recorded with the model asked for and the one that answered, the tokens
     used and the stop reason, and exported as a GenAI `chat` span (Gemini's
     as `generate_content`).
+  - **MCP tools** (`MCPServer.stdio()`, `MCPServer.http()`, in `tools=`). At
+    the start of each run the harness connects to each server, lists its tools
+    once and offers them as `mcp__<server>__<tool>`, so tool policy globs
+    apply; the connection closes when the run ends, errors included. A
+    server's tool descriptions are untrusted input: the gate's input check
+    screens each one as it loads, and a tool it blocks is left out and
+    recorded as a `phase="description"` verdict. Results are marked
+    `untrusted`, and images, audio and binary resources are described rather
+    than sent. `tools=[...]` on a server is an allowlist, and
+    `MCPServer.list_tools()` lists what a run would be offered. Needs the new
+    `mcp` extra.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,

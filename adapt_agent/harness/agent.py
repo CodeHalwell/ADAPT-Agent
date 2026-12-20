@@ -25,6 +25,7 @@ from adapt_agent.harness.context import ContextPolicy, as_policies
 from adapt_agent.harness.context import request_settings as context_settings
 from adapt_agent.harness.events import Event
 from adapt_agent.harness.hooks import Hooks, as_hooks
+from adapt_agent.harness.mcp import MCPServer
 from adapt_agent.harness.result import RunResult
 from adapt_agent.harness.session import Session
 from adapt_agent.harness.skills import LOAD_SKILL, SkillSource, as_skills, skill_tool, skills_prompt
@@ -67,7 +68,10 @@ class Agent:
         tools: :class:`~adapt_agent.harness.tools.Tool` objects or plain
             functions (wrapped with :func:`~adapt_agent.harness.tools.tool`).
             The agent keeps its own copies, so tuning one agent's tool
-            descriptions leaves another's alone.
+            descriptions leaves another's alone. An
+            :class:`~adapt_agent.harness.mcp.MCPServer` here adds that
+            server's tools, loaded at the start of each run (see
+            :mod:`adapt_agent.harness.mcp`).
         skills: Skills the model may read (see :mod:`adapt_agent.harness.skills`):
             :class:`~adapt_agent.skills.Skill` objects, or paths to a skill's
             directory or a directory of skills. Their descriptions go into the
@@ -122,7 +126,7 @@ class Agent:
         model: ModelProvider | str,
         name: str = "agent",
         system_prompt: str = "",
-        tools: Iterable[Tool | Callable[..., Any]] = (),
+        tools: Iterable[Tool | MCPServer | Callable[..., Any]] = (),
         skills: Iterable[SkillSource] = (),
         gate: GovernanceGate | None = None,
         approve: bool | Approver | None = None,
@@ -170,7 +174,13 @@ class Agent:
         self.model_id: str = provider.model
         self.system_prompt = system_prompt
         toolbox: dict[str, Tool] = {}
+        servers: dict[str, MCPServer] = {}
         for item in tools:
+            if isinstance(item, MCPServer):
+                if item.name in servers:
+                    raise ValueError(f"two MCP servers are named {item.name!r}")
+                servers[item.name] = item
+                continue
             copied = as_tool(item).copy()
             if copied.name in toolbox:
                 raise ValueError(f"two tools are named {copied.name!r}")
@@ -178,6 +188,8 @@ class Agent:
         #: Every tool the agent was given; :attr:`tools` is the active subset.
         self.toolbox: dict[str, Tool] = toolbox
         self.tools: list[Tool] = list(toolbox.values())
+        #: The MCP servers whose tools each run loads at its start.
+        self.mcp_servers: tuple[MCPServer, ...] = tuple(servers.values())
         skillbox = as_skills(skills)
         if skillbox and LOAD_SKILL in toolbox:
             raise ValueError(f"a tool is named {LOAD_SKILL!r}, the name of the skill tool")
@@ -211,9 +223,10 @@ class Agent:
 
     def __repr__(self) -> str:
         skills = f", skills={[s.name for s in self.skills]!r}" if self.skills else ""
+        servers = f", mcp={[s.name for s in self.mcp_servers]!r}" if self.mcp_servers else ""
         return (
             f"Agent(name={self.name!r}, model={self.model_id!r}, "
-            f"tools={[t.name for t in self.tools]!r}{skills})"
+            f"tools={[t.name for t in self.tools]!r}{skills}{servers})"
         )
 
     # -- running ----------------------------------------------------------------
@@ -286,7 +299,8 @@ class Agent:
 
     def run_tools(self) -> list[Tool]:
         """The tools offered in a run: :attr:`tools`, and ``load_skill`` when
-        the agent has skills."""
+        the agent has skills. The tools of :attr:`mcp_servers` join them at
+        the run's start."""
         return [*self.tools, skill_tool(self.skills)] if self.skills else list(self.tools)
 
     def system_text(self) -> str | None:
