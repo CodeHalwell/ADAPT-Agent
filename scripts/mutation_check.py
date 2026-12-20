@@ -1873,9 +1873,25 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-skill-file-escapes",
         "adapt_agent/skills/__init__.py",
-        "            if not target.is_file() or not target.is_relative_to(directory):",
-        "            if not target.is_file():",
+        "    if not target.is_file() or not target.is_relative_to(directory):",
+        "    if not target.is_file():",
         "a skill hands over only files inside its own directory, not a link out of it",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-skill-header-escapes",
+        "adapt_agent/skills/__init__.py",
+        "        header = _inside(resolved, SKILL_FILE)\n",
+        "        header = resolved / SKILL_FILE\n",
+        "a SKILL.md that links outside its skill is refused before its frontmatter is read",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-skill-read-unchecked",
+        "adapt_agent/skills/__init__.py",
+        "            target = _inside(Path(self.root) / self.name, relative)\n",
+        "            target = Path(self.root) / self.name / relative\n",
+        "a skill file swapped for a link out after loading is not read",
         tests=_TESTS_HARNESS,
     ),
     Mutant(

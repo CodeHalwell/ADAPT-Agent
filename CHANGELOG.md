@@ -80,7 +80,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   OpenTelemetry bridge exports them with the GenAI request and response model,
   token usage and finish reason attributes.
 - `Skill.from_path()` and `find_skills()` load skills from any directory, such
-  as `.claude/skills`, listing only the skill's own files.
+  as `.claude/skills`, listing only the skill's own files and reading nothing
+  a link leads to outside the skill's directory.
 - `adapt_agent.core.messages`: the provider-neutral message types these use.
 
 ### Changed
