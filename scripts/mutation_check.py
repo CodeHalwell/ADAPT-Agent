@@ -609,7 +609,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "policy-depth-guard",
         _POLICY,
-        "if depth > 50:",
+        "if depth > MAX_EVAL_DEPTH:",
         "if depth > 10**9:",
         "condition evaluation depth is bounded",
         "2024-05-25 - AST Evaluation Depth Limit",
@@ -787,16 +787,16 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "policy-bool-passes-numeric-limit",
         _POLICY,
-        "                if op_type in _ORDERING_OPS and (",
-        "                if False and (",
+        "        if op_type in _ORDERING_OPS and (",
+        "        if False and (",
         "a bool is not a quantity: ordering one is an evaluation error",
         tests=_TESTS_POLICY,
     ),
     Mutant(
         "policy-strict-lookups-ignored",
         _POLICY,
-        "                if self.strict_lookups:",
-        "                if False:",
+        "            if self.strict_lookups:",
+        "            if False:",
         "under strict_lookups a missing key is an evaluation error",
         tests=_TESTS_POLICY,
     ),
@@ -1056,20 +1056,20 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "policy-boolop-returns-bool",
         _POLICY,
-        """                    if result:
-                        return result
-                return result""",
-        """                    if result:
-                        return True
-                return False""",
+        """                if result:
+                    return result
+            return result""",
+        """                if result:
+                    return True
+            return False""",
         "`or` yields its operand, as in Python",
         tests=_TESTS_POLICY,
     ),
     Mutant(
         "policy-missed-lookup-untracked",
         _POLICY,
-        "                context[_MISSED_LOOKUP] = True",
-        "                pass",
+        "            context[_MISSED_LOOKUP] = True",
+        "            pass",
         "a lookup of an absent key is counted as unresolved",
         tests=_TESTS_POLICY,
     ),
@@ -1205,40 +1205,28 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "policy-tool-rule-in-check-message",
         _POLICY,
-        '        context = {"message": message}\n'
-        "\n"
-        "        for rule_name, rule in tuple(self._rules.items()):\n"
-        "            if is_tool_rule(rule):\n"
-        "                continue",
-        '        context = {"message": message}\n'
-        "\n"
-        "        for rule_name, rule in tuple(self._rules.items()):\n"
-        "            if False:\n"
-        "                continue",
+        "        rules = self._scoped_rules(tool_rules=False)\n"
+        '        return self._apply_rules(rules, {"message": message}',
+        "        rules = list(self._rules.items())\n"
+        '        return self._apply_rules(rules, {"message": message}',
         "a tool-scoped rule is not evaluated by check_message",
         tests=_TESTS_TOOLS,
     ),
     Mutant(
         "policy-tool-rule-in-check-state",
         _POLICY,
-        '        context = {"state": state}\n'
-        "\n"
-        "        for rule_name, rule in tuple(self._rules.items()):\n"
-        "            if is_tool_rule(rule):\n"
-        "                continue",
-        '        context = {"state": state}\n'
-        "\n"
-        "        for rule_name, rule in tuple(self._rules.items()):\n"
-        "            if False:\n"
-        "                continue",
+        "        rules = self._scoped_rules(tool_rules=False)\n"
+        '        return self._apply_rules(rules, {"state": state}',
+        "        rules = list(self._rules.items())\n"
+        '        return self._apply_rules(rules, {"state": state}',
         "a tool-scoped rule is not evaluated by check_state",
         tests=_TESTS_TOOLS,
     ),
     Mutant(
         "policy-check-tool-runs-every-rule",
         _POLICY,
-        "            if not is_tool_rule(rule):\n                continue",
-        "            if False:\n                continue",
+        "self._apply_rules(self._scoped_rules(tool_rules=True), context",
+        "self._apply_rules(list(self._rules.items()), context",
         "check_tool evaluates only tool-scoped rules",
         tests=_TESTS_TOOLS,
     ),
@@ -1383,8 +1371,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "policy-nonfinite-compare",
         _POLICY,
-        "if (isinstance(left, float) and not math.isfinite(left)) or (",
-        "if False and (",
+        "if non_finite(left) or non_finite(right):",
+        "if False:",
         "a comparison with NaN or inf is unevaluable",
         tests=_TESTS_POLICY,
     ),
@@ -4252,8 +4240,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "policy-bool-equals-number",
         _POLICY,
-        "                    if bool_meets_number(left, right):",
-        "                    if False:",
+        "            if bool_meets_number(left, right):",
+        "            if False:",
         "a bool is not equal to a number in a rule",
         tests=_TESTS_POLICY,
     ),
