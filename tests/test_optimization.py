@@ -113,9 +113,7 @@ def test_max_suggestions_bounding():
     """Stored suggestions are bounded by max_suggestions, keeping newest."""
     optimizer = AgentOptimizer(max_suggestions=2)
 
-    # Each call produces 2 suggestions (slow + high tokens). Because suggestions
-    # are now stored per agent and replaced (not appended) on each call, the
-    # buffer for a single agent never grows past the latest 2.
+    # Each call makes 2 suggestions and replaces the agent's stored ones, so the buffer stays at 2.
     for _ in range(3):
         optimizer.analyze_performance("agent_a", execution_time=10.0, token_usage=5000)
         optimizer.suggest_optimizations("agent_a")
@@ -128,8 +126,7 @@ def test_suggestions_deduped_per_agent_not_appended():
     optimizer = AgentOptimizer()
     optimizer.analyze_performance("agent_a", execution_time=10.0, token_usage=5000)
 
-    # Call many times; the stored buffer should reflect only the latest set,
-    # not 10x duplicates.
+    # Called ten times, the buffer holds only the latest set, not ten copies of it.
     for _ in range(10):
         optimizer.suggest_optimizations("agent_a")
 

@@ -505,8 +505,7 @@ def test_default_rubric_reexported():
 
 
 def test_judges_import_with_nothing_installed():
-    # Re-importing the module must not require any vendor SDK; the import at the
-    # top of this file already proves it, but assert the public surface exists.
+    # No vendor SDK is needed to import it (this file's own import proves it); check its surface.
     import importlib
 
     mod = importlib.reload(J)
@@ -516,8 +515,6 @@ def test_judges_import_with_nothing_installed():
 
 
 def test_provider_judge_base_is_not_directly_constructible():
-    # The base ProviderJudge declares ``provider_cls`` annotation-only (concrete
-    # subclasses set it), so constructing the base directly fails with
-    # AttributeError -- it is not meant to be instantiated on its own.
+    # ``provider_cls`` is annotation-only on the base, so constructing it fails with AttributeError.
     with pytest.raises(AttributeError):
         ProviderJudge()

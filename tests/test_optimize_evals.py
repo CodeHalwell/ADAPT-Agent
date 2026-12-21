@@ -127,8 +127,7 @@ def test_evaluate_agent_across_framework_shapes(make_agent):
     assert isinstance(report, EvaluationReport)
     assert report.n == 2
     assert report.n_errors == 0
-    # Row 1 passes exact_match (the default check); row 2 passes numeric_close
-    # even though the produced text is "The answer is 42."
+    # Row 1 passes exact_match; row 2 passes numeric_close though the text is "The answer is 42."
     assert report.score == 1.0
     assert report.aggregate["checks"] == 1.0
 
@@ -362,8 +361,7 @@ def test_evaluate_agent_checks_metric_does_not_double_judge():
         metrics="checks",
         judge=counting_judge,
     )
-    # No auto-appended "judge" metric: checks routes the judge itself, so only
-    # the row that declared a judge check spent a judge call.
+    # No auto-appended "judge" metric: checks routes the judge, so only one row spent a call.
     assert set(report.aggregate) == {"checks"}
     assert len(calls) == 1
 
