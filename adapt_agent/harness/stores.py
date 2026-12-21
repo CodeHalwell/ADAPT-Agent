@@ -37,11 +37,12 @@ import json
 import math
 import os
 import re
+import sys
 import tempfile
 import threading
-import uuid
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+import time
+from collections.abc import Callable, Iterator, Mapping
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
 
 if TYPE_CHECKING:
     import sqlite3
@@ -159,10 +160,10 @@ def swap(store: Store, key: str, expected: Mapping[str, Any], record: Mapping[st
 
     * :class:`MemoryStore`: under its lock, so of two swaps from the same
       ``expected`` at once, one succeeds (it keeps records in one process only).
-    * :class:`FileStore`: the record is moved aside with an atomic rename
-      before it is compared and replaced, so of two swaps at once, in one
-      process or several on the same local file system, one succeeds. A
-      reader that looks while the record is aside finds none.
+    * :class:`FileStore`: under the store's write lock, which every write
+      takes, so of two swaps at once, in one process or several on the same
+      local file system, one succeeds, and a put or delete of the record
+      meanwhile waits for it.
     * :class:`SQLiteStore`: one ``UPDATE`` that matches the record kept, so of
       two swaps at once, in one process or several using the same database
       file, one succeeds.
@@ -244,11 +245,75 @@ _MAX_NAME = 255
 _NO_FOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
+#: Whether the system refuses to move, remove or open a file while another
+#: thread or process has it open, as Windows does. A reader holds a record
+#: only briefly, so there a store's file operations try again for a while.
+_SHARING_VIOLATIONS = sys.platform == "win32"
+#: How long, in seconds, a file operation tries again (see
+#: :data:`_SHARING_VIOLATIONS`).
+_PATIENCE = 5.0
+#: The file a :class:`FileStore` locks for each write, in its directory. No
+#: record's file has this name, since none starts with a dot.
+_LOCK = ".lock"
+
+_T = TypeVar("_T")
+
+
+def _patiently(action: Callable[..., _T], *args: Any) -> _T:
+    """``action(*args)``; where the system refuses it with ``PermissionError``
+    because another thread or process has the file open (Windows), tried
+    again for up to :data:`_PATIENCE` seconds."""
+    if not _SHARING_VIOLATIONS:
+        return action(*args)
+    delay = 0.001
+    deadline = time.monotonic() + _PATIENCE
+    while True:
+        try:
+            return action(*args)
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+        time.sleep(delay)
+        delay = min(delay * 2, 0.05)
+
+
+if sys.platform == "win32":
+    import errno
+    import msvcrt
+
+    def _lock(handle: int) -> None:
+        """Wait for the system's lock on the file ``handle`` is open on."""
+        delay = 0.001
+        while True:
+            try:
+                msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+                return
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EDEADLOCK):
+                    raise
+            time.sleep(delay)  # another handle holds it
+            delay = min(delay * 2, 0.05)
+
+    def _unlock(handle: int) -> None:
+        os.lseek(handle, 0, os.SEEK_SET)
+        msvcrt.locking(handle, msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    def _lock(handle: int) -> None:
+        """Wait for the system's lock on the file ``handle`` is open on."""
+        fcntl.flock(handle, fcntl.LOCK_EX)
+
+    def _unlock(handle: int) -> None:
+        fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 def _read(path: str) -> str | None:
     """The text of the file at ``path``, or ``None`` if there is none. A link
     is never followed (where the system can refuse one)."""
     try:
-        handle = os.open(path, os.O_RDONLY | _NO_FOLLOW | getattr(os, "O_BINARY", 0))
+        handle = _patiently(os.open, path, os.O_RDONLY | _NO_FOLLOW | getattr(os, "O_BINARY", 0))
     except (FileNotFoundError, NotADirectoryError):
         return None
     with os.fdopen(handle, encoding="utf-8") as file:
@@ -264,23 +329,11 @@ def _write(path: str, text: str) -> None:
             file.write(text)
             file.flush()
             os.fsync(file.fileno())
-        os.replace(temporary, path)
+        _patiently(os.replace, temporary, path)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(temporary)
         raise
-
-
-def _put_back(aside: str, path: str) -> None:
-    """Put a record a swap moved aside back at ``path``, unless another has
-    been written there since (that one is newer, and stays)."""
-    try:
-        os.link(aside, path)
-    except FileExistsError:
-        return
-    except OSError:  # no hard links here: move it back, if the place is still free
-        if not os.path.lexists(path):
-            os.replace(aside, path)
 
 
 def _is_junction(entry: os.DirEntry[str]) -> bool:
@@ -339,10 +392,17 @@ class FileStore:
     A record is written in full to a temporary file beside its own, flushed to
     disk and then moved into place, so a write that fails part-way leaves the
     record as it was, and a reader never sees half of one. :meth:`keys` lists
-    only the records the store wrote. Safe to use from several threads and
-    processes; when two write the same key at once, the last to finish wins.
-    :meth:`swap` replaces a record only if it is unchanged, atomically on a
-    local file system (rename is not atomic on every network file system).
+    only the records the store wrote.
+
+    Safe to use from several threads and processes. Every write (a put, a
+    delete or a swap) takes the store's write lock: the system's lock
+    (``flock``, or ``LockFile`` on Windows) on a ``.lock`` file in its
+    directory, which the system lets go of if the process ends. When two put
+    the same key at once, the last to finish wins; :meth:`swap` compares and
+    replaces under the lock, so it is atomic wherever those locks hold: on a
+    local file system, not on every network file system. On Windows, which
+    will not move or remove a file another thread or process has open, a
+    file operation that finds one open tries again for a few seconds.
     """
 
     def __init__(self, directory: str | os.PathLike[str]):
@@ -360,7 +420,8 @@ class FileStore:
         parent = os.path.dirname(path)
         self._make_directories(parent)
         self._check(key, path)  # again, now that its directories exist
-        _write(path, text)
+        with self._writing():
+            _write(path, text)
 
     def get(self, key: str) -> dict[str, Any] | None:
         text = _read(self._path(key))
@@ -368,39 +429,25 @@ class FileStore:
 
     def delete(self, key: str) -> None:
         path = self._path(key)
-        with contextlib.suppress(FileNotFoundError, NotADirectoryError):
-            os.unlink(path)
+        with self._writing(), contextlib.suppress(FileNotFoundError, NotADirectoryError):
+            _patiently(os.unlink, path)
 
     def swap(self, key: str, expected: Mapping[str, Any], record: Mapping[str, Any]) -> bool:
         """Replace the record under ``key`` with ``record`` only if it is still
         ``expected``; return whether it did (see :func:`swap`).
 
-        The record is first moved aside, by an atomic rename to a name no key
-        has, so of two swaps at once only one finds it; that one compares it,
-        writes ``record`` in its place, and removes it. A record that is not
-        ``expected`` is put back, unless another has been written in its place
-        meanwhile.
+        The record is compared and replaced under the store's write lock (see
+        the class docs), which every write takes, so nothing is written under
+        ``key`` between the two: of two swaps at once one succeeds, and a put
+        or delete meanwhile waits for it.
         """
         want, text = encode(expected), encode(record)
         path = self._path(key)
-        if _read(path) != want:
-            return False  # most refusals end here, the record never moved
-        aside = os.path.join(os.path.dirname(path), f".{uuid.uuid4().hex}.swap")
-        try:
-            os.rename(path, aside)
-        except (FileNotFoundError, NotADirectoryError):
-            return False  # another swap, or a delete, came first
-        swapped = False
-        try:
-            if _read(aside) == want:  # it may have changed since the first read
-                _write(path, text)
-                swapped = True
-        finally:
-            if not swapped:
-                _put_back(aside, path)
-            with contextlib.suppress(OSError):
-                os.unlink(aside)
-        return swapped
+        with self._writing():
+            if _read(path) != want:
+                return False
+            _write(path, text)
+        return True
 
     def keys(self, prefix: str = "") -> list[str]:
         head = prefix.rpartition("/")[0]
@@ -419,6 +466,27 @@ class FileStore:
         found: list[str] = []
         self._walk(start, parts, found)
         return sorted(key for key in found if key.startswith(prefix))
+
+    @contextlib.contextmanager
+    def _writing(self) -> Iterator[None]:
+        """Hold the store's write lock (see the class docs) while the block
+        runs. Each write opens the lock file afresh, so the system's lock
+        keeps threads of one process apart as well as processes."""
+        lock = os.path.join(self._root, _LOCK)
+        flags = os.O_RDWR | os.O_CREAT | _NO_FOLLOW | getattr(os, "O_BINARY", 0)
+        try:
+            handle = os.open(lock, flags, 0o600)
+        except FileNotFoundError:  # the store's directory has been removed: make it again
+            os.makedirs(self._root, mode=0o700, exist_ok=True)
+            handle = os.open(lock, flags, 0o600)
+        try:
+            _lock(handle)
+            try:
+                yield
+            finally:
+                _unlock(handle)
+        finally:
+            os.close(handle)
 
     # -- paths ------------------------------------------------------------------------
 

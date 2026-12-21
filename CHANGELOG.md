@@ -201,8 +201,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `RunResult.taint_level` and `taint_sources`, and the run log's records
     (a failed run's included), report it by tool name only.
   - **Session stores, state and forks.** `FileStore(directory)` (one JSON file
-    per key, written atomically, owner-only, refusing a key whose path passes
-    through a link) and `SQLiteStore(path)` (one table, standard library only)
+    per key, written atomically under the system's file lock, owner-only,
+    refusing a key whose path passes through a link) and `SQLiteStore(path)` (one table, standard library only)
     keep records as `MemoryStore` does. `agent.session(store=..., key=...)` and
     `Session.open()` open a session kept in a store, which saves it after each
     successful run; if that save fails the session does not move on and
@@ -244,7 +244,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     store does not keep, raises `ValueError`: of two at once, one goes ahead,
     across processes with a `FileStore` on a local file system or an
     `SQLiteStore`, within one process with a `MemoryStore`, through the
-    stores' new `swap()`. There is no lease. A session in a store takes its
+    stores' new `swap()` (a `FileStore` compares and replaces under a lock
+    every write takes, so a put or delete meanwhile waits for it). There is no lease. A session in a store takes its
     paused run up in its own record the same way, so two sessions opened
     from one record cannot both resume it, even when the agent keeps no
     checkpoints; and if its save after a resume fails, it lets go of the run
@@ -314,8 +315,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     with asks going to the composition's approver when it has none of its own;
     the control tools are checked by the gate like any call. Every step's
     spend counts against the composition's budget and time limit as it is
-    spent, a step that reads another's answer starts with its taint, and each
-    step's trace sits under the composition's. The result, a
+    spent (the time limit also cuts short an async `join` or `until`, and no
+    join runs once either limit is reached), a step that reads another's
+    answer starts with its taint, and each step's trace sits under the
+    composition's. The result, a
     `CompositionResult`, holds each step's own result and scores like any
     run's, and `parameters()` lists every step's parameters with the
     composition's own (`<name>.max_iterations`,

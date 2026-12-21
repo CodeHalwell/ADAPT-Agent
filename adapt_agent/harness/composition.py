@@ -742,9 +742,13 @@ class Parallel(Composition):
         if join is None:
             text = json.dumps(answers, ensure_ascii=False)
         else:
+            if run.limit() is not None:
+                return _Ending(results, results[-1])
             text = join(dict(answers))
             if inspect.isawaitable(text):
-                text = await text
+                text = await run.within(text)
+                if text is _LATE:
+                    return _Ending(results, results[-1])
             if not isinstance(text, str):
                 raise TypeError(f"{self.name!r}: join must return text, not {type(text).__name__}")
         # The composition's answer, new text no step's gate has seen: screened
@@ -810,8 +814,10 @@ class Loop(Composition):
             results.append(result)
             if result.stop_reason not in FINISHED or step.exit_requested:
                 break
-            if self.until is not None and await _holds(self.until, result.output):
-                break
+            if self.until is not None:
+                held = await run.within(_holds(self.until, result.output))
+                if held is _LATE or held:
+                    break
             # The next round reads this answer, which this round's model wrote.
             given, taint = result.output, _carried(result)
             rounds += 1
@@ -1025,7 +1031,8 @@ def parallel(
             * a function (or coroutine function) of the answers, a
               ``{agent name: answer}`` dict in the order the agents were
               given, returning text, which the composition's gate screens
-              with its output check;
+              with its output check (a coroutine function is cut short by
+              ``max_seconds``, and the composition stops with ``"timeout"``);
             * an :class:`~adapt_agent.harness.Agent`, run as a last step with
               that dict as its input (sent to the model as JSON, and screened
               by its gate's input check like any input), starting with the
@@ -1073,7 +1080,8 @@ def loop(
     The loop ends after a round once any of these holds:
 
     * ``until(answer)`` is true for the round's answer (``until`` may be a
-      coroutine function);
+      coroutine function, which ``max_seconds`` cuts short: the composition
+      then stops with ``"timeout"``);
     * the agent called ``exit_loop`` and the gate passed the call: it is
       answered, the round carries on to its answer, and no further round runs;
     * ``max_iterations`` rounds have run (required; tunable as
@@ -1168,6 +1176,10 @@ def handoff(
 
 
 # -- one run ------------------------------------------------------------------------
+
+
+#: What :meth:`_CompositionRun.within` returns when the deadline passed first.
+_LATE = object()
 
 
 @dataclasses.dataclass
@@ -1417,6 +1429,26 @@ class _CompositionRun:
             self.observer.log_event(self.trace_id, kind, description, metadata=metadata)
 
     # -- checkpoints ----------------------------------------------------------------
+
+    async def within(self, awaitable: Awaitable[Any]) -> Any:
+        """``awaitable``, a join function's or an ``until`` function's, awaited
+        within the run's deadline. If the deadline passes first it is
+        cancelled, the run stops with ``"timeout"`` and :data:`_LATE` is
+        returned. A plain function's work, done before it returns, cannot be
+        cut short."""
+        if self.deadline is None:
+            return await awaitable
+        task = asyncio.ensure_future(awaitable)
+        try:
+            done, _ = await asyncio.wait({task}, timeout=max(0.0, self.deadline - time.monotonic()))
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        if not done:
+            self.stopped = "timeout"
+            return _LATE
+        return task.result()
 
     def at(self, position: dict[str, Any]) -> None:
         """Note where the run is: the position of the step about to run, or

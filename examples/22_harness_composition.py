@@ -114,14 +114,14 @@ def print_trace(observer: AgentObserver, trace_id: str) -> None:
     items.sort(key=lambda item: item[:2])
     for i, (_, _, item) in enumerate(items):
         last = i == len(items) - 1
-        branch, indent = ("└── ", "    ") if last else ("├── ", "│   ")
+        branch, indent = ("`-- ", "    ") if last else ("|-- ", "|   ")
         if "trace_id" not in item:
             print(f"{branch}{item['event_type']}: {item['description']}")
             continue
         print(f"{branch}invoke_agent {item['agent_id']} ({item['status']})")
         spans = [e for e in item["events"] if e["event_type"] in ("model_call", "tool_decision")]
         for j, event in enumerate(spans):
-            twig = "└── " if j == len(spans) - 1 else "├── "
+            twig = "`-- " if j == len(spans) - 1 else "|-- "
             if event["event_type"] == "model_call":
                 tokens = event["metadata"]["input_tokens"] + event["metadata"]["output_tokens"]
                 print(f"{indent}{twig}chat {event['description'].split(':')[0]} ({tokens} tokens)")

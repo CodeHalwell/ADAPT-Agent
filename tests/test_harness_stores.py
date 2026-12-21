@@ -10,6 +10,7 @@ import stat
 import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -270,6 +271,7 @@ def test_a_file_store_names_its_files_apart_on_any_file_system(tmp_path: Path) -
         store.put(key, {})
     # Capitals, dots and colons are escaped; a device name is not used as it is.
     assert sorted(p.name for p in tmp_path.iterdir()) == [
+        ".lock",  # the store's write lock, never a record's name
         "desk.json",
         "ns~3ax~2ev2.json",
         "~44esk.json",
@@ -331,6 +333,80 @@ def test_a_write_that_fails_leaves_the_record_as_it_was(
     monkeypatch.undo()
     assert store.get("a/b") == {"v": 1}
     assert [p.name for p in (tmp_path / "a").iterdir()] == ["b.json"]  # no file left behind
+
+
+def test_a_file_stores_lock_is_never_listed_as_a_record(tmp_path: Path) -> None:
+    store = FileStore(tmp_path)
+    store.put("a", {"v": 1})
+    assert (tmp_path / ".lock").is_file() and store.keys() == ["a"]
+    if os.name != "nt":
+        assert stat.S_IMODE((tmp_path / ".lock").stat().st_mode) == 0o600
+
+
+def test_a_file_store_whose_directory_was_removed_still_answers(tmp_path: Path) -> None:
+    store = FileStore(tmp_path / "store")
+    store.put("a", {"v": 1})
+    for path in (tmp_path / "store").iterdir():
+        path.unlink()
+    (tmp_path / "store").rmdir()
+    assert store.get("a") is None
+    store.delete("a")
+    assert store.swap("a", {"v": 1}, {"v": 2}) is False
+    store.put("a", {"v": 3})
+    assert store.get("a") == {"v": 3}
+
+
+def test_where_an_open_file_cannot_be_moved_the_store_tries_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from adapt_agent.harness import stores
+
+    monkeypatch.setattr(stores, "_SHARING_VIOLATIONS", True)  # as on Windows
+    store = FileStore(tmp_path)
+    store.put("a", {"v": 1})
+    busy = {"replace": 2, "open": 2, "unlink": 2}
+    real = {name: getattr(os, name) for name in busy}
+
+    def held_open(name: str) -> Callable[..., Any]:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            record = args[1] if name == "replace" else args[0]
+            if str(record).endswith(".json") and busy[name]:
+                busy[name] -= 1
+                raise PermissionError(13, "The process cannot access the file")
+            return real[name](*args, **kwargs)
+
+        return call
+
+    for name in busy:
+        monkeypatch.setattr(os, name, held_open(name))
+    store.put("a", {"v": 2})
+    assert store.get("a") == {"v": 2}
+    store.delete("a")
+    assert busy == {"replace": 0, "open": 0, "unlink": 0}
+    assert store.get("a") is None
+
+
+def test_elsewhere_a_refused_file_operation_is_not_tried_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from adapt_agent.harness import stores
+
+    tries: list[str] = []
+
+    def refuse(path: str) -> None:
+        tries.append(path)
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(stores, "_SHARING_VIOLATIONS", False)
+    with pytest.raises(PermissionError):
+        stores._patiently(refuse, "a.json")
+    assert tries == ["a.json"]
+    # Where it is tried again, it is not tried for ever.
+    monkeypatch.setattr(stores, "_SHARING_VIOLATIONS", True)
+    monkeypatch.setattr(stores, "_PATIENCE", 0.05)
+    with pytest.raises(PermissionError):
+        stores._patiently(refuse, "a.json")
+    assert len(tries) > 2
 
 
 def test_keys_list_only_what_the_file_store_wrote(tmp_path: Path) -> None:

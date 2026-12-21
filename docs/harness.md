@@ -1161,7 +1161,11 @@ outside its store.
   delete, so a link cannot lead a key outside. Capitals, `.` and `:` are
   written as `~` and two hex digits (`Desk` is `~44esk.json`), so keys that
   differ only in case stay apart where the file system ignores case. `keys()`
-  lists only the records the store wrote.
+  lists only the records the store wrote. Every write (a put, a delete or a
+  swap) takes the store's write lock, the system's lock on a `.lock` file in
+  its directory, which is let go of if the process ends. On Windows, which
+  will not move or remove a file another thread or process has open, a file
+  operation that finds one open tries again for a few seconds.
 - **`SQLiteStore`** makes a new database file readable by its owner only, and
   keeps to its own table, so the database may hold yours too. One store is
   safe to use from several threads. Call `close()` when done, or use it in a
@@ -1571,7 +1575,7 @@ does not keep (one kept elsewhere, say). Nothing has run when it does.
 | Store | Of two resumes of one state at the same moment, only one goes ahead |
 |---|---|
 | `MemoryStore` | Within this process, the only one that sees its records. |
-| `FileStore` | Across threads and processes on one machine: the record is moved aside by an atomic rename before it is compared and replaced. Not on a network file system whose rename is not atomic. |
+| `FileStore` | Across threads and processes on one machine: every write takes the store's lock on a `.lock` file in its directory (`flock`, or `LockFile` on Windows), and a swap compares and replaces the record under it, so a put or delete meanwhile waits. Not on a network file system whose locks are unreliable. |
 | `SQLiteStore` | Across threads and processes using the same database file: one `UPDATE` matches the record kept. Not where SQLite's locks are unreliable, as on some network file systems. |
 | A store of your own | If it has `swap(key, expected, record)`, which replaces the record only if it is still `expected`, in one step, and returns `True` only if it did. Without one, the record is read, compared and written, so two resumes at the same moment may both go ahead. |
 
@@ -2535,8 +2539,9 @@ A composition's run is governed and measured as one, on the same footing as a
   are added to the composition's as they are spent. The composition's
   `budget=` and `max_seconds=` bound every step as it runs, on top of each
   agent's own, and the composition stops between steps once either is
-  reached. A cost budget needs a price for every model any step can answer
-  with.
+  reached. `max_seconds` also cuts short an async `join` or `until`, and the
+  composition stops with `"timeout"`; a plain function cannot be cut short.
+  A cost budget needs a price for every model any step can answer with.
 - **Taint.** A step that reads another step's answer starts with that step's
   [taint](#taint-tracking), since the model that wrote it read what that step
   read: the next step in a sequence, the next round of a loop, a parallel's

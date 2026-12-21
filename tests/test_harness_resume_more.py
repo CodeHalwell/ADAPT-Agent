@@ -39,7 +39,7 @@ from adapt_agent.harness import (
     tool,
 )
 from adapt_agent.harness.resume import checkpoint_key
-from adapt_agent.harness.stores import swap
+from adapt_agent.harness.stores import encode, swap
 from adapt_agent.harness.testing import ScriptedProvider, call_tool, reply, tool_calls
 
 # -- fixtures -------------------------------------------------------------------------
@@ -487,9 +487,43 @@ def test_of_swaps_from_one_record_at_once_exactly_one_succeeds(
         assert len(won) == 1
         assert store.get(key) == {"round": round, "by": won[0]}
     assert store.keys() == [key]
-    if isinstance(store, FileStore):  # nothing is left aside
+    if isinstance(store, FileStore):  # the record and the store's lock, nothing half-written
         names = [name for _, _, files in os.walk(tmp_path / "checkpoints") for name in files]
-        assert names == ["run.json"]
+        assert sorted(names) == [".lock", "run.json"]
+
+
+@pytest.mark.parametrize("meanwhile", ["put", "delete"])
+def test_a_write_while_a_file_swap_compares_waits_for_it(
+    meanwhile: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from adapt_agent.harness import stores
+
+    store = FileStore(str(tmp_path))
+    store.put("checkpoints/run", {"n": 0})
+    read = stores._read
+    writers: list[threading.Thread] = []
+    seen: list[str | None] = []
+
+    def write() -> None:
+        if meanwhile == "put":
+            store.put("checkpoints/run", {"n": "newer"})
+        else:
+            store.delete("checkpoints/run")
+
+    def racing(path: str) -> str | None:
+        if not writers:  # the swap compares the record: another writer goes now
+            writers.append(threading.Thread(target=write))
+            writers[0].start()
+            writers[0].join(0.3)  # it waits for the swap
+            seen.append(read(path))
+        return read(path)
+
+    monkeypatch.setattr(stores, "_read", racing)
+    assert swap(store, "checkpoints/run", {"n": 0}, {"n": 1}) is True
+    writers[0].join(10)
+    assert seen == [encode({"n": 0})]  # nothing was written while it compared
+    # The write went after the swap, so it is what is kept.
+    assert store.get("checkpoints/run") == ({"n": "newer"} if meanwhile == "put" else None)
 
 
 _SWAP = """

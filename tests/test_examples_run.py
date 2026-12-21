@@ -97,14 +97,14 @@ def test_the_composition_example_shows_one_trace_one_budget_and_a_denied_handoff
     trace = out.split("== 3. One trace ==\n")[1].split("\n\n")[0].splitlines()
     assert trace[0] == "harness.composition desk (completed)"
     assert [line for line in trace if "invoke_agent" in line] == [
-        "├── invoke_agent triage (completed)",
-        "├── invoke_agent orders (completed)",
-        "└── invoke_agent refunds (completed)",
+        "|-- invoke_agent triage (completed)",
+        "|-- invoke_agent orders (completed)",
+        "`-- invoke_agent refunds (completed)",
     ]
-    assert "│   ├── execute_tool transfer_to_refunds  block" in trace
+    assert "|   |-- execute_tool transfer_to_refunds  block" in trace
     assert [line for line in trace if "handoff" in line] == [
-        "├── handoff: triage handed the conversation to orders",
-        "├── handoff: orders handed the conversation to refunds",
+        "|-- handoff: triage handed the conversation to orders",
+        "|-- handoff: orders handed the conversation to refunds",
     ]
     # One budget, which every step's spend counts against.
     assert "spent 2,899 of 5,000 tokens in 6 model calls" in out

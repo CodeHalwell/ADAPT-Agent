@@ -387,6 +387,53 @@ def test_a_composition_stops_between_steps_once_its_time_is_up() -> None:
     assert result.stop_reason == "timeout" and b_model.requests == []
 
 
+def test_the_compositions_time_limit_cuts_short_an_async_join_or_until() -> None:
+    cancelled: list[str] = []
+
+    async def hang(name: str) -> Any:
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            cancelled.append(name)
+            raise
+        return "late"
+
+    async def join(answers: dict[str, str]) -> str:
+        return str(await hang("join"))
+
+    async def until(text: str) -> bool:
+        return bool(await hang("until"))
+
+    a, _ = _agent("pros", [reply("ship")])
+    b, _ = _agent("cons", [reply("wait")])
+    started = time.monotonic()
+    result = parallel(a, b, join=join, max_seconds=0.3).run("go")
+    assert time.monotonic() - started < 3
+    assert result.stop_reason == "timeout" and result.output == "wait"
+    assert [step.agent for step in result.steps] == ["pros", "cons"]
+
+    writer, model = _agent("writer", lambda r: reply("draft"))
+    started = time.monotonic()
+    result = loop(writer, max_iterations=5, until=until, max_seconds=0.3).run("write")
+    assert time.monotonic() - started < 3
+    assert result.stop_reason == "timeout" and len(model.requests) == 1
+    assert cancelled == ["join", "until"]
+
+
+def test_parallel_does_not_join_once_its_budget_is_spent() -> None:
+    joined: list[dict[str, str]] = []
+    a, _ = _agent("pros", [reply("ship", usage=(120, 0))])
+    result = parallel(
+        a, join=lambda answers: joined.append(answers) or "", budget=Budget(tokens=100)
+    ).run("go")
+    assert result.stop_reason == "budget" and result.output == "ship" and joined == []
+
+    a, _ = _agent("pros", [reply("ship", usage=(120, 0))])
+    judge, judge_model = _agent("judge", [reply("never")])
+    result = parallel(a, join=judge, budget=Budget(tokens=100)).run("go")
+    assert result.stop_reason == "budget" and judge_model.requests == []
+
+
 # -- tracing, deps and scoring -----------------------------------------------------------
 
 
