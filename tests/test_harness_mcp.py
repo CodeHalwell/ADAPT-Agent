@@ -25,6 +25,7 @@ import pytest
 from adapt_agent.core import GovernanceGate, ToolPolicy
 from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.harness import (
+    DEFER,
     Agent,
     MCPServer,
     MCPServerError,
@@ -324,6 +325,22 @@ def test_a_description_the_gate_blocks_leaves_the_tool_out(
     assert result.blocked[:2] == blocked
     assert "left out MCP tool 'mcp__fake__sneaky'" in caplog.text
     assert INJECTION not in caplog.text
+
+
+def test_a_run_that_left_a_tool_out_can_pause_and_be_resumed_from_its_record() -> None:
+    """Its verdict on the description is kept with the others."""
+    server, client = fake(listed("echo"), listed("sneaky", INJECTION))
+    gate = InjectionGate(tool_policy=ToolPolicy(require_approval=["mcp__fake__echo"]))
+    call = tool_calls(call_tool("mcp__fake__echo", {"text": "a"}, id="c1"))
+    agent, _ = make_agent([call], tools=[server], gate=gate, approve=DEFER)
+    paused = agent.run("go")
+    record = json.loads(json.dumps(paused.checkpoint.to_record()))
+
+    agent, _ = make_agent([reply("done")], tools=[server], gate=gate, approve=DEFER)
+    done = agent.resume(record, decisions={"c1": True})
+    assert client.calls == [("echo", {"text": "a"})]
+    assert done.decisions[0] == paused.decisions[0]
+    assert (done.decisions[0].phase, done.decisions[0].outcome) == ("description", "block")
 
 
 def test_on_block_raise_ends_the_run_at_a_blocked_description() -> None:

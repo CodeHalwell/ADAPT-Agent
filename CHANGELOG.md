@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A harness run whose gate had found something in an MCP tool's description
+  could not pause, and its checkpoint could not be read: `verdict` records with
+  `phase="description"` were refused with `ValueError`.
 - `get_judge("openai_responses")` and `evaluate_agent(judge="openai_responses")`
   raised `KeyError` although the provider exists.
 - `block_on_violation=False` beside a shared `gate=` that blocks was ignored

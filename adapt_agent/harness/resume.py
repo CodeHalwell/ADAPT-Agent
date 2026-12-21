@@ -954,8 +954,10 @@ def verdict_from_dict(data: Any) -> GateVerdict:
     if approved is not None and type(approved) is not bool:
         raise ValueError("a gate verdict's approval must be True, False or absent")
     phase = data["phase"]
-    if phase not in ("call", "result"):
-        raise ValueError(f"a gate verdict's phase must be call or result, not {phase!r}")
+    if phase not in ("call", "result", "description"):
+        raise ValueError(
+            f"a gate verdict's phase must be call, result or description, not {phase!r}"
+        )
     return GateVerdict(
         phase,
         text(data["tool_use_id"], "tool use id"),
