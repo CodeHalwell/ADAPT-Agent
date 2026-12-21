@@ -47,6 +47,7 @@ count and repeats recorded alongside it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import dataclasses
 import hashlib
@@ -60,7 +61,7 @@ import threading
 import time
 import types
 import warnings
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1633,34 +1634,34 @@ class Optimizer:
         inner = getattr(self, "_cv_inner", False)  # one search of a cross-validated run
         if self._wants_cv(nested, val_dataset):
             return self._optimize_cv(target, dataset)
-        if not nested and not inner:
+        owner = not nested and not inner
+        if owner:
             self._require_tunable(target)
-        # Re-seeded per call: the same instance and seed must propose the same
-        # trials on its second run as on its first.
+        # Re-seeded per call: a second run of one instance proposes the same trials as its first.
         self._rng = random.Random(self.seed)
-        if nested or inner:
-            train, holdout, auto = dataset, val_dataset, False
-            if inner:
-                self._demo_rows = {}
-        else:
+        if inner or not nested:
             self._demo_rows = {}
+        if owner:
             train, holdout, auto = self._resolve_holdout(dataset, val_dataset)
+        else:
+            train, holdout, auto = dataset, val_dataset, False
+        with self._owned_run(train, target, begin=not nested) as owns_run:
+            return self._search_and_verify(
+                target, train, holdout, auto, nested=nested, owner=owner, owns_run=owns_run
+            )
 
-        # Own a fresh evaluation cache for this run -- unless one was injected
-        # (a PipelineOptimizer sharing hits across its stages), which outlives
-        # this call and is left alone.
-        owns_cache = self.cache_evaluations and self._eval_cache is None
-        if owns_cache:
-            self._eval_cache = {}
-            self._cache_pins = {}
-        self._run_started_at = time.perf_counter()
-        try:
-            owns_run = self._begin_run(train, target) if not nested else False
-        except BaseException:
-            if owns_cache:
-                self._eval_cache = None
-                self._cache_pins = {}
-            raise
+    def _search_and_verify(
+        self,
+        target: OptimizableAgent,
+        train: GoldenDataset,
+        holdout: GoldenDataset | None,
+        auto: bool,
+        *,
+        nested: bool,
+        owner: bool,
+        owns_run: bool,
+    ) -> OptimizationResult:
+        """Measure the baseline, search, and reach the verdict (an owner's, not a stage's)."""
         baseline_snapshot: dict[str, Any] | None = None
         state: _SearchState | None = None
         baseline_score = 0.0
@@ -1668,19 +1669,9 @@ class Optimizer:
             baseline_snapshot = target.snapshot()
             if owns_run and self._budget is not None:
                 self._budget.reserve = lambda: self._verdict_reserve(train, holdout)
-            baseline_report = self._evaluate_baseline(target, train)
-            baseline_rows = row_scores(baseline_report)
-            if not nested:
-                self._constraint_base = self._constraint_baseline(baseline_report)
-            if not nested and not inner:
-                try:
-                    baseline_rows = self._detect_nondeterminism(
-                        target, train, baseline_report, baseline_rows
-                    )
-                except _BudgetStop as stop:
-                    # The baseline is measured; the budget ran out during its
-                    # re-run. Nothing can be searched, and that is the result.
-                    logger.warning("[%s] %s", self.strategy_name, stop)
+            baseline_report, baseline_rows = self._measure_baseline(
+                target, train, constraints=not nested, probe=owner
+            )
             baseline_score = baseline_report.score
             if self.verbose:
                 logger.info(
@@ -1689,12 +1680,9 @@ class Optimizer:
                     baseline_score,
                     self.max_evals,
                 )
-
-            # One shared sink threaded through every ProposalContext and read back
-            # after the search (proposers may append advisory suggestions to it).
+            # One sink for every ProposalContext, read back after the search.
             self._recommendations = []
             self._recommendations.extend(self._shared_judge_notes())
-
             state = _SearchState(
                 best_config={},
                 best_score=baseline_score,
@@ -1703,42 +1691,16 @@ class Optimizer:
                 history=[],
                 best_rows=baseline_rows,
             )
-            try:
-                self._search(target, train, state)
-            except _BudgetStop as stop:
-                # Mid-pass: the trial being measured is dropped, the search is
-                # over, and the best configuration so far goes to the check.
-                logger.warning("[%s] %s", self.strategy_name, stop)
-            if not nested and not inner and self._budget is not None:
-                self._budget.armed = False
-
-            # Apply the winning configuration permanently to the live agent.
-            target.restore(baseline_snapshot)
-            if state.best_config:
-                target.apply(state.best_config)
-
-            if nested or inner:
-                # The owning pipeline (or the cross-validated run this search
-                # is one fold of) judges the result once.
-                gate = _ValidationGate(assessed=False)
-            else:
-                gate = self._final_verdict(
-                    target, train, holdout, auto, baseline_snapshot, baseline_rows, state
-                )
-            if gate.discarded:
-                state.best_config = {}
-                state.best_score = baseline_score
-                state.best_report = baseline_report
-
-            untuned = self._untuned(self._tunable_names(target), state.history, baseline_snapshot)
-            recommendations = list(self._recommendations)
-            recommendations.extend(gate.notes)
-            if not nested:
-                recommendations.extend(self._run_notes())
-            if untuned and not nested:
-                recommendations.append(self._warn_untuned(untuned))
-            recommendations.extend(self._suggest_tools(target, state))
-
+            self._search_within_budget(target, train, state)
+            if owner:
+                self._disarm_budget()
+            apply_over(target, baseline_snapshot, state.best_config)
+            gate = self._conclude(
+                target, train, holdout, auto, baseline_report, baseline_rows, state, assess=owner
+            )
+            recommendations, untuned = self._remarks(
+                target, state, gate, self._recommendations, owner=not nested
+            )
             result = self._build_result(
                 state, baseline_score, baseline_snapshot, gate, recommendations, untuned
             )
@@ -1748,12 +1710,118 @@ class Optimizer:
         except BaseException as exc:
             self._abandon(target, baseline_snapshot, state, baseline_score, exc)
             raise
+
+    @contextlib.contextmanager
+    def _owned_run(
+        self, train: GoldenDataset, target: OptimizableAgent, *, begin: bool = True
+    ) -> Iterator[bool]:
+        """Own a fresh evaluation cache and this run's budget, unless they were injected.
+
+        Yields whether this call opened the run. A cache or a run injected by a
+        pipeline outlives the call and is left alone.
+        """
+        owns_cache = self.cache_evaluations and self._eval_cache is None
+        if owns_cache:
+            self._eval_cache = {}
+            self._cache_pins = {}
+        self._run_started_at = time.perf_counter()
+        owns_run = False
+        try:
+            owns_run = self._begin_run(train, target) if begin else False
+            yield owns_run
         finally:
             if owns_cache:
                 self._eval_cache = None
                 self._cache_pins = {}
             if owns_run:
                 self._end_run()
+
+    def _measure_baseline(
+        self, target: OptimizableAgent, train: GoldenDataset, *, constraints: bool, probe: bool
+    ) -> tuple[EvaluationReport, list[float | None] | None]:
+        """The untuned agent's report and rows, the constraint baseline, and the noise probe."""
+        report = self._evaluate_baseline(target, train)
+        rows = row_scores(report)
+        if constraints:
+            self._constraint_base = self._constraint_baseline(report)
+        if probe:
+            rows = self._probe_nondeterminism(target, train, report, rows)
+        return report, rows
+
+    def _probe_nondeterminism(
+        self,
+        target: OptimizableAgent,
+        train: GoldenDataset,
+        report: EvaluationReport,
+        rows: list[float | None] | None,
+    ) -> list[float | None] | None:
+        """:meth:`_detect_nondeterminism`, where a budget spent on the re-run ends the search."""
+        try:
+            return self._detect_nondeterminism(target, train, report, rows)
+        except _BudgetStop as stop:
+            logger.warning("[%s] %s", self.strategy_name, stop)
+            return rows
+
+    def _search_within_budget(
+        self, target: OptimizableAgent, train: GoldenDataset, state: _SearchState
+    ) -> None:
+        """:meth:`_search`, ended by a run budget: the best so far goes to the final check."""
+        try:
+            self._search(target, train, state)
+        except _BudgetStop as stop:
+            logger.warning("[%s] %s", self.strategy_name, stop)
+
+    def _disarm_budget(self) -> None:
+        """The search is over: the final check is always allowed to finish."""
+        if self._budget is not None:
+            self._budget.armed = False
+
+    def _conclude(
+        self,
+        target: OptimizableAgent,
+        train: GoldenDataset,
+        holdout: GoldenDataset | None,
+        auto: bool,
+        baseline_report: EvaluationReport,
+        baseline_rows: list[float | None] | None,
+        state: _SearchState,
+        *,
+        assess: bool,
+    ) -> _ValidationGate:
+        """The final verdict, and the baseline back as the best when it discards the winner.
+
+        Without ``assess`` (a pipeline stage, or one fold of a cross-validated
+        run) the owner judges the result once, so no verdict is reached here.
+        """
+        if not assess:
+            return _ValidationGate(assessed=False)
+        gate = self._final_verdict(
+            target, train, holdout, auto, state.baseline_snapshot, baseline_rows, state
+        )
+        if gate.discarded:
+            state.best_config = {}
+            state.best_score = baseline_report.score
+            state.best_report = baseline_report
+        return gate
+
+    def _remarks(
+        self,
+        target: OptimizableAgent,
+        state: _SearchState,
+        gate: _ValidationGate,
+        recommendations: list[str],
+        *,
+        owner: bool,
+    ) -> tuple[list[str], list[str]]:
+        """``(the result's recommendations, its untuned parameters)``."""
+        untuned = self._untuned(self._tunable_names(target), state.history, state.baseline_snapshot)
+        notes = [*recommendations, *gate.notes]
+        if owner:
+            notes.extend(self._run_notes())
+            if untuned:
+                notes.append(self._warn_untuned(untuned))
+        notes.extend(self._suggest_tools(target, state))
+        return notes, untuned
 
     # -- run lifecycle -----------------------------------------------------------
 
@@ -2215,15 +2283,23 @@ class Optimizer:
         """
         if not dataset:
             raise ValueError("Cannot optimize against an empty dataset")
+        folds = self._cv_folds_of(dataset)
+        self._require_tunable(target)
+        self._rng = random.Random(self.seed)
+        self._demo_rows = {}
+        self._holdout_note = ""
+        with self._owned_run(dataset, target):
+            return self._cross_validate(target, dataset, folds)
+
+    def _cv_folds_of(self, dataset: GoldenDataset) -> list[list[int]]:
+        """Row indices of each fold; rows with the same input always share one."""
         k = self.cv_folds
         if len(dataset) < 2 * k:
             raise ValueError(
                 f"verify='cv' with cv_folds={k} needs at least {2 * k} rows, got {len(dataset)}"
             )
         try:
-            # Rows with the same input share a fold: one on each side would
-            # score a configuration on an input its search already saw.
-            folds = dataset.fold_indices(k, seed=self._stat_seed, group_by=input_of)
+            return dataset.fold_indices(k, seed=self._stat_seed, group_by=input_of)
         except ValueError:
             distinct = len({stable(example.inputs) for example in dataset})
             raise ValueError(
@@ -2232,23 +2308,11 @@ class Optimizer:
                 "would test on overlapping inputs. Deduplicate the golden set "
                 "(GoldenDataset.duplicates()) or lower cv_folds."
             ) from None
-        self._require_tunable(target)
-        self._rng = random.Random(self.seed)
-        self._demo_rows = {}
-        self._holdout_note = ""
-        owns_cache = self.cache_evaluations and self._eval_cache is None
-        if owns_cache:
-            self._eval_cache = {}
-            self._cache_pins = {}
-        started = time.perf_counter()
-        self._run_started_at = started
-        try:
-            owns_run = self._begin_run(dataset, target)
-        except BaseException:
-            if owns_cache:
-                self._eval_cache = None
-                self._cache_pins = {}
-            raise
+
+    def _cross_validate(
+        self, target: OptimizableAgent, dataset: GoldenDataset, folds: list[list[int]]
+    ) -> OptimizationResult:
+        started = self._run_started_at
         baseline_snapshot: dict[str, Any] | None = None
         baseline_score = 0.0
         trials: list[Trial] = []
@@ -2257,13 +2321,9 @@ class Optimizer:
             baseline_snapshot = target.snapshot()
             baseline_report = self._evaluate_baseline(target, dataset)
             baseline_score = baseline_report.score
-            baseline_rows = row_scores(baseline_report)
-            try:
-                baseline_rows = self._detect_nondeterminism(
-                    target, dataset, baseline_report, baseline_rows
-                )
-            except _BudgetStop as stop:
-                logger.warning("[%s] %s", self.strategy_name, stop)
+            baseline_rows = self._probe_nondeterminism(
+                target, dataset, baseline_report, row_scores(baseline_report)
+            )
             self._cv_inner = True
             try:
                 untuned, tuned, fold_configs, complete = self._measure_folds(
@@ -2275,8 +2335,7 @@ class Optimizer:
                 final = self.optimize(target, dataset)
             finally:
                 self._cv_inner = False
-            if self._budget is not None:
-                self._budget.armed = False
+            self._disarm_budget()
             return self._cv_result(
                 target,
                 final,
@@ -2293,25 +2352,12 @@ class Optimizer:
             self._merge_interrupted_fold(partial, exc)
             self._abandon(target, baseline_snapshot, partial, baseline_score, exc)
             raise
-        finally:
-            if owns_cache:
-                self._eval_cache = None
-                self._cache_pins = {}
-            if owns_run:
-                self._end_run()
 
     @staticmethod
     def _merge_interrupted_fold(partial: _SearchState, exc: BaseException) -> None:
-        interrupted = getattr(exc, "partial_result", None)
-        if interrupted is None:
-            return
-        try:
-            exc.partial_result = None  # type: ignore[attr-defined]
-        except Exception:
-            pass
+        interrupted = detach_partial(exc)
         if isinstance(interrupted, OptimizationResult):
-            known = {id(trial) for trial in partial.history}
-            partial.history.extend(t for t in interrupted.history if id(t) not in known)
+            adopt_trials(partial, interrupted)
             partial.best_config = dict(interrupted.rejected_config)
 
     def _measure_folds(
@@ -2411,22 +2457,13 @@ class Optimizer:
             and comparison.delta > self.min_improvement
         )
         applied = dict(final.best_config)
-        wanted = config_key(applied)
-        agreement = (
-            sum(1 for config in fold_configs if config_key(config) == wanted) / len(fold_configs)
-            if fold_configs
-            else None
-        )
+        agreement = fold_agreement(fold_configs, applied)
         notes = [
             f"Cross-validation: {k} extra searches ({n_fold_trials} trials) on {k} train/test "
             "cuts of the golden set; each row was scored once under a configuration found "
             "without it."
         ]
-        scored = [
-            (u, t) for u, t in zip(untuned, tuned, strict=False) if u is not None and t is not None
-        ]
-        cv_untuned = sum(u for u, _ in scored) / len(scored) if scored else None
-        cv_tuned = sum(t for _, t in scored) / len(scored) if scored else None
+        cv_untuned, cv_tuned = paired_means(untuned, tuned)
         changes: dict[str, Any] = {}
         reason = ""
         inconclusive = False
@@ -2434,13 +2471,7 @@ class Optimizer:
             notes.append("The search on all rows found no configuration to apply.")
         elif not confirmed:
             target.restore(baseline_snapshot)
-            if not complete:
-                reason = "cross-validation did not finish (budget, or rows lost to failures)"
-            elif comparison is not None and comparison.delta > self.min_improvement:
-                reason = "inconclusive under cross-validation (gain not significant)"
-                inconclusive = True
-            else:
-                reason = "no gain under cross-validation"
+            reason, inconclusive = self._cv_rejection(comparison, complete)
             notes.append(
                 f"Cross-validation: {reason}"
                 + (f" ({comparison.describe()})" if comparison is not None else "")
@@ -2461,8 +2492,8 @@ class Optimizer:
                 "verified gain is that of tuning this way, measured on rows each search had "
                 "not seen."
             )
-        budget = getattr(self, "_budget", None)
         recommendations = [*final.recommendations, *notes, *self._run_notes()]
+        mde = comparison.min_detectable_effect if comparison is not None else None
         return dataclasses.replace(
             final,
             baseline_score=baseline_score,
@@ -2473,34 +2504,45 @@ class Optimizer:
             validation_baseline_score=cv_untuned,
             validation_complete=complete,
             significant=confirmed,
-            delta=comparison.delta if comparison is not None else None,
-            p_value=comparison.p_value if comparison is not None else None,
-            ci_low=comparison.ci_low if comparison is not None else None,
-            ci_high=comparison.ci_high if comparison is not None else None,
-            n_rows=comparison.n_rows if comparison is not None else 0,
+            **comparison_fields(comparison),
             alpha=self.alpha,
             significance_basis="held_out_cv",
             rejected_reason=reason,
             inconclusive=inconclusive,
-            min_detectable_effect=(
-                comparison.min_detectable_effect if comparison is not None else None
-            ),
-            # One pooled held-out comparison: nothing was selected on its rows.
-            min_detectable_effect_adjusted=(
-                comparison.min_detectable_effect if comparison is not None else None
-            ),
+            min_detectable_effect=mde,
+            min_detectable_effect_adjusted=mde,  # one pooled comparison: nothing was selected
             n_comparisons=1,
             alpha_corrected=self.alpha,
             nondeterministic=self._nondeterministic,
             repeats=self._repeats(),
-            agent_calls=budget.agent_calls if budget is not None else 0,
-            usage=dict(budget.usage) if budget is not None else {},
-            budget_exhausted=budget.reason if budget is not None else "",
+            **self._spend_fields(),
             baseline_fingerprint=fingerprint(baseline_snapshot),
             cv_folds=k,
             cv_agreement=agreement,
             **changes,
         )
+
+    def _cv_rejection(
+        self, comparison: PairedComparison | None, complete: bool
+    ) -> tuple[str, bool]:
+        """``(why the cross-validated gain was not confirmed, whether that is inconclusive)``."""
+        if not complete:
+            return "cross-validation did not finish (budget, or rows lost to failures)", False
+        if comparison is not None and comparison.delta > self.min_improvement:
+            return "inconclusive under cross-validation (gain not significant)", True
+        return "no gain under cross-validation", False
+
+    def _spend_fields(self, *, in_flight: bool = False) -> dict[str, Any]:
+        """What the run spent, for a result. ``in_flight`` counts rows interrupted mid-call."""
+        budget = getattr(self, "_budget", None)
+        if budget is None:
+            return {"agent_calls": 0, "usage": {}, "budget_exhausted": ""}
+        calls = budget.agent_calls + budget.in_flight if in_flight else budget.agent_calls
+        return {
+            "agent_calls": calls,
+            "usage": dict(budget.usage),
+            "budget_exhausted": budget.reason,
+        }
 
     def _verdict_reserve(self, train: GoldenDataset, holdout: GoldenDataset | None) -> int:
         """Agent calls the final check will make (retries aside)."""
@@ -2547,7 +2589,6 @@ class Optimizer:
         try:
             history = list(state.history) if state is not None else []
             found = dict(state.best_config) if state is not None else {}
-            budget = getattr(self, "_budget", None)
             partial = OptimizationResult(
                 best_config={},
                 best_score=baseline_score,
@@ -2573,11 +2614,7 @@ class Optimizer:
                 alpha=getattr(self, "alpha", None),
                 nondeterministic=bool(getattr(self, "_nondeterministic", False)),
                 rejected_reason=f"interrupted ({type(exc).__name__})",
-                # Rows that had started but not finished when the run was
-                # interrupted made their call too.
-                agent_calls=(budget.agent_calls + budget.in_flight) if budget is not None else 0,
-                usage=dict(budget.usage) if budget is not None else {},
-                budget_exhausted=budget.reason if budget is not None else "",
+                **self._spend_fields(in_flight=True),
                 interrupted=type(exc).__name__,
                 restore_failed=restore_failed,
                 baseline_fingerprint=fingerprint(baseline_snapshot),
@@ -2602,7 +2639,6 @@ class Optimizer:
             significant = bool(comparison is not None and comparison.significant)
             if gate.discarded:
                 significant = False
-        budget = getattr(self, "_budget", None)
         return OptimizationResult(
             best_config=state.best_config,
             best_score=state.best_score,
@@ -2618,11 +2654,7 @@ class Optimizer:
             validation_rejected=gate.rejected,
             rejected_config=gate.rejected_config,
             significant=significant,
-            delta=comparison.delta if comparison is not None else None,
-            p_value=comparison.p_value if comparison is not None else None,
-            ci_low=comparison.ci_low if comparison is not None else None,
-            ci_high=comparison.ci_high if comparison is not None else None,
-            n_rows=comparison.n_rows if comparison is not None else 0,
+            **comparison_fields(comparison),
             repeats=self._repeats(),
             alpha=self.alpha,
             significance_basis=gate.basis,
@@ -2636,9 +2668,7 @@ class Optimizer:
             inconclusive=gate.inconclusive,
             n_comparisons=gate.n_comparisons,
             alpha_corrected=gate.alpha_used,
-            agent_calls=budget.agent_calls if budget is not None else 0,
-            usage=dict(budget.usage) if budget is not None else {},
-            budget_exhausted=budget.reason if budget is not None else "",
+            **self._spend_fields(),
             baseline_fingerprint=fingerprint(baseline_snapshot),
         )
 
@@ -4547,50 +4577,28 @@ class PipelineOptimizer(Optimizer):
             train, holdout, auto = dataset, None, False
         else:
             train, holdout, auto = self._resolve_holdout(dataset, val_dataset)
+        # One cache for every stage: a stage's baseline, the previous winner, is then a hit.
+        with self._owned_run(train, target):
+            return self._run_pipeline(target, train, holdout, auto, inner)
 
-        # One evaluation cache for the whole pipeline. Injected into every
-        # stage, so a stage's baseline -- the previous stage's winner, already
-        # measured -- comes back as a cache hit instead of a full-dataset pass
-        # (the default four-stage pipeline otherwise re-runs the baseline five
-        # times). Stages that were built with ``cache_evaluations=False`` see
-        # the injected dict but never read or write it.
-        owns_cache = self.cache_evaluations and self._eval_cache is None
-        if owns_cache:
-            self._eval_cache = {}
-            self._cache_pins = {}
-        shared_cache = self._eval_cache
-        # This method overrides Optimizer.optimize() entirely rather than
-        # calling super(), so the base class's verbose start/trial/finish
-        # logging never runs for the *pipeline* itself (each stage still logs
-        # its own trials against its own budget, via its own optimize() call).
-        # Without a line marking stage transitions, a long default pipeline
-        # -- bootstrap, then prompts, then models, then tools -- reads as one
-        # continuous, unexplained pause between each stage's own output.
-        self._run_started_at = time.perf_counter()
-        try:
-            owns_run = self._begin_run(train, target)
-        except BaseException:
-            if owns_cache:
-                self._eval_cache = None
-                self._cache_pins = {}
-            raise
+    def _run_pipeline(
+        self,
+        target: OptimizableAgent,
+        train: GoldenDataset,
+        holdout: GoldenDataset | None,
+        auto: bool,
+        inner: bool,
+    ) -> OptimizationResult:
         baseline_snapshot: dict[str, Any] | None = None
-        pipeline_state: _SearchState | None = None
+        state: _SearchState | None = None
         baseline_score = 0.0
         try:
             baseline_snapshot = target.snapshot()
             if self._budget is not None and not inner:
                 self._budget.reserve = lambda: self._verdict_reserve(train, holdout)
-            baseline_report = self._evaluate_baseline(target, train)
-            baseline_rows = row_scores(baseline_report)
-            self._constraint_base = self._constraint_baseline(baseline_report)
-            if not inner:
-                try:
-                    baseline_rows = self._detect_nondeterminism(
-                        target, train, baseline_report, baseline_rows
-                    )
-                except _BudgetStop as stop:
-                    logger.warning("[%s] %s", self.strategy_name, stop)
+            baseline_report, baseline_rows = self._measure_baseline(
+                target, train, constraints=True, probe=not inner
+            )
             baseline_score = baseline_report.score
             if self.verbose:
                 logger.info(
@@ -4600,221 +4608,196 @@ class PipelineOptimizer(Optimizer):
                     len(self.stages),
                     self.max_evals,
                 )
-
-            combined_history: list[Trial] = []
-            combined_recommendations: list[str] = []
-            best_config: dict[str, Any] = {}
-            best_score = baseline_score
-            best_report: EvaluationReport | None = None
-            carried = 0
-            # Kept current so an interruption can report what the stages that
-            # did finish had found.
-            pipeline_state = _SearchState(
-                best_config=best_config,
-                best_score=best_score,
-                best_report=best_report,
+            # Kept current, so an interruption can report what the finished stages found.
+            state = _SearchState(
+                best_config={},
+                best_score=baseline_score,
+                best_report=None,
                 baseline_snapshot=baseline_snapshot,
-                history=combined_history,
+                history=[],
                 best_rows=baseline_rows,
             )
-
-            for stage_index, stage in enumerate(self.stages, start=1):
-                # Enforce a shared budget so the pipeline never exceeds the documented
-                # max_evals hard cap, regardless of each stage's own max_evals.
-                remaining = self.max_evals - len(combined_history)
-                if remaining <= 0 or self._out_of_budget(pipeline_state):
-                    break
-                if self.verbose:
-                    logger.info(
-                        "[%s] stage %d/%d (%s) starting: %d/%d evals used so far "
-                        "(%.1fs elapsed)",
-                        self.strategy_name,
-                        stage_index,
-                        len(self.stages),
-                        stage.strategy_name,
-                        len(combined_history),
-                        self.max_evals,
-                        time.perf_counter() - self._run_started_at,
-                    )
-                # ``getattr`` because a stage may be a minimal Optimizer
-                # subclass that skipped ``__init__`` -- the same pattern the
-                # cache helpers themselves tolerate.
-                saved = {name: getattr(stage, name, _MISSING) for name in _STAGE_ATTRS}
-                allowance = min(stage.max_evals + carried, remaining)
-                stage.max_evals = allowance
-                stage._eval_cache = shared_cache
-                stage._cache_pins = self._cache_pins
-                # A pipeline-level opt-out must reach the stages: with the
-                # shared cache merely absent, a stage's own default flag would
-                # quietly build a private per-stage cache and repeated
-                # configurations would still be reused -- exactly what
-                # ``cache_evaluations=False`` promises to prevent. A stage's
-                # own opt-out inside a caching pipeline is still respected.
-                own_flag = saved["cache_evaluations"]
-                stage.cache_evaluations = (
-                    own_flag is not _MISSING and bool(own_flag) and self.cache_evaluations
-                )
-                stage._nested = True
-                stage._nondeterministic = self._nondeterministic
-                stage._repeats_eff = self._repeats()
-                stage._demo_rows = self._demo_rows
-                # One spend, one trial log and one progress callback for the
-                # whole pipeline.
-                stage._budget = self._budget
-                stage._checkpoint = self._checkpoint
-                stage._trial_rows = self._trial_rows
-                # The pipeline's guardrails, against the pipeline's baseline --
-                # not each stage's own starting point, which would let a
-                # regression creep in one allowed step per stage.
-                stage.constraints = self.constraints
-                if self.agent_factory is not None:
-                    stage.agent_factory = self.agent_factory
-                    stage.candidate_workers = self.candidate_workers
-                    stage._workers = self._workers
-                stage._constraint_base = self._constraint_base
-                if self.on_trial is not None and saved["on_trial"] in (_MISSING, None):
-                    stage.on_trial = self.on_trial
-                stage_result: OptimizationResult | None = None
-                stage_failure: Exception | None = None
-                try:
-                    stage_result = stage.optimize(target, train)  # applies stage best in place
-                except (FatalEvaluationError, ParameterWriteError):
-                    # Nothing later can run either: a judge that cannot grade,
-                    # or an agent that could not be put back.
-                    raise
-                except Exception as exc:
-                    # A stage that fails -- its baseline throttled away, say --
-                    # restored the agent to what it began with (the previous
-                    # stages' winner) before raising. Those earlier results are
-                    # still good; keep them and judge what there is.
-                    stage_failure = exc
-                    stage_result = getattr(exc, "partial_result", None)
-                finally:
-                    if getattr(stage, "_workers", None) is not None:
-                        self._workers = stage._workers  # built once, reused by later stages
-                    if getattr(stage, "_nondeterministic", False) and not self._nondeterministic:
-                        # A stage found the target non-deterministic part-way
-                        # (a candidate that did not reproduce). Later stages
-                        # and the final check must measure accordingly.
-                        self._nondeterministic = True
-                        self._repeats_eff = max(1, int(getattr(stage, "_repeats_eff", 1) or 1))
-                    for name, value in saved.items():
-                        if value is _MISSING:
-                            if name in vars(stage):
-                                delattr(stage, name)
-                        else:
-                            setattr(stage, name, value)
-                if isinstance(stage_failure, _BudgetStop):
-                    # Not a failed stage: the run's budget ran out before this
-                    # one could measure its starting point.
-                    if stage_result is not None:
-                        combined_history.extend(stage_result.history)
-                    break
-                if stage_failure is not None:
-                    note = (
-                        f"Pipeline: stage {stage_index}/{len(self.stages)} "
-                        f"({stage.strategy_name}) failed with "
-                        f"{type(stage_failure).__name__}: {stage_failure}. It was skipped; the "
-                        "results of the other stages were kept."
-                    )
-                    logger.warning("[%s] %s", self.strategy_name, note)
-                    combined_recommendations.append(note)
-                    if stage_result is not None:
-                        combined_history.extend(stage_result.history)
-                    continue
-                assert stage_result is not None
-                combined_history.extend(stage_result.history)
-                combined_recommendations.extend(stage_result.recommendations)
-                carried = max(0, allowance - len(stage_result.history))
-                # The live target now carries this stage's best; accumulate the
-                # diff. A stage only reports a config it accepted on the
-                # significance rule, relative to the cumulative state it began
-                # from.
-                if stage_result.best_config:
-                    best_score = stage_result.best_score
-                    best_config.update(stage_result.best_config)
-                    best_report = stage_result.best_report or best_report
-                    pipeline_state.best_score = best_score
-                    pipeline_state.best_report = best_report
-
-            if self._budget is not None and not inner:
-                self._budget.armed = False
-            # Live agent already has the cumulative best applied by the final stage
-            # that improved; ensure consistency by re-applying the accumulated config.
-            target.restore(baseline_snapshot)
-            if best_config:
-                target.apply(best_config)
-
-            pipeline_state = _SearchState(
-                best_config=best_config,
-                best_score=best_score,
-                best_report=best_report,
-                baseline_snapshot=baseline_snapshot,
-                history=combined_history,
-                best_rows=row_scores(best_report) if best_config else baseline_rows,
+            recommendations = self._run_stages(target, train, state)
+            if not inner:
+                self._disarm_budget()
+            apply_over(target, baseline_snapshot, state.best_config)
+            state.best_rows = row_scores(state.best_report) if state.best_config else baseline_rows
+            gate = self._conclude(
+                target,
+                train,
+                holdout,
+                auto,
+                baseline_report,
+                baseline_rows,
+                state,
+                assess=not inner,
             )
-            if inner:
-                gate = _ValidationGate(assessed=False)
-            else:
-                gate = self._final_verdict(
-                    target, train, holdout, auto, baseline_snapshot, baseline_rows, pipeline_state
-                )
-            if gate.discarded:
-                pipeline_state.best_config = {}
-                pipeline_state.best_score = baseline_score
-                pipeline_state.best_report = baseline_report
-            combined_recommendations.extend(gate.notes)
-            combined_recommendations.extend(self._run_notes())
-            untuned = self._untuned(
-                self._tunable_names(target), combined_history, baseline_snapshot
+            recommendations, untuned = self._remarks(
+                target, state, gate, recommendations, owner=True
             )
-            if untuned:
-                combined_recommendations.append(self._warn_untuned(untuned))
-
-            # Optionally run the pipeline-level tool suggestion on the cumulative best,
-            # then dedupe so a repeated suggestion from several stages appears once.
-            combined_recommendations.extend(self._suggest_tools(target, pipeline_state))
+            # Deduplicated, so a suggestion repeated by several stages appears once.
             result = self._build_result(
-                pipeline_state,
-                baseline_score,
-                baseline_snapshot,
-                gate,
-                dedup(combined_recommendations),
-                untuned,
+                state, baseline_score, baseline_snapshot, gate, dedup(recommendations), untuned
             )
             if self.verbose:
                 logger.info("[%s] %r", self.strategy_name, result)
             return result
         except BaseException as exc:
-            # A nested stage attaches its own partial result (its trials only).
-            # The pipeline's covers every stage, so it replaces that one -- but
-            # takes the interrupted stage's trials and best-so-far with it:
-            # they are in neither the combined history nor the cumulative best
-            # yet, and with a one-stage pipeline they are the whole run.
-            stage_partial = getattr(exc, "partial_result", None)
-            if stage_partial is not None:
-                try:
-                    exc.partial_result = None  # type: ignore[attr-defined]
-                except Exception:
-                    pass
-                if pipeline_state is not None:
-                    known = {id(trial) for trial in pipeline_state.history}
-                    pipeline_state.history = [
-                        *pipeline_state.history,
-                        *(t for t in stage_partial.history if id(t) not in known),
-                    ]
-                    pipeline_state.best_config = {
-                        **pipeline_state.best_config,
-                        **stage_partial.rejected_config,
-                    }
-            self._abandon(target, baseline_snapshot, pipeline_state, baseline_score, exc)
+            self._adopt_stage_partial(state, exc)
+            self._abandon(target, baseline_snapshot, state, baseline_score, exc)
             raise
+
+    def _run_stages(
+        self, target: OptimizableAgent, train: GoldenDataset, state: _SearchState
+    ) -> list[str]:
+        """Run each stage from the cumulative best so far; return their recommendations."""
+        recommendations: list[str] = []
+        carried = 0
+        for index, stage in enumerate(self.stages, start=1):
+            # One budget: the pipeline never exceeds its own max_evals, whatever each stage's.
+            remaining = self.max_evals - len(state.history)
+            if remaining <= 0 or self._out_of_budget(state):
+                break
+            if self.verbose:
+                self._log_stage_start(index, stage, state)
+            allowance = min(stage.max_evals + carried, remaining)
+            result, failure = self._run_stage(stage, allowance, target, train)
+            if result is not None:
+                state.history.extend(result.history)
+            if isinstance(failure, _BudgetStop):
+                break  # not a failed stage: the run's budget ran out before it could start
+            if failure is not None:
+                recommendations.append(self._stage_failed(index, stage, failure))
+                continue
+            assert result is not None
+            recommendations.extend(result.recommendations)
+            carried = max(0, allowance - len(result.history))
+            self._absorb(state, result)
+        return recommendations
+
+    @staticmethod
+    def _absorb(state: _SearchState, result: OptimizationResult) -> None:
+        """Carry a stage's accepted configuration into the cumulative best."""
+        if result.best_config:
+            state.best_score = result.best_score
+            state.best_config.update(result.best_config)
+            state.best_report = result.best_report or state.best_report
+
+    def _run_stage(
+        self, stage: Optimizer, allowance: int, target: OptimizableAgent, train: GoldenDataset
+    ) -> tuple[OptimizationResult | None, Exception | None]:
+        """``(the stage's result, or its partial one; what it failed with, if anything)``.
+
+        A stage applies its best in place. One that fails -- its baseline
+        throttled away, say -- restored the agent to what it began with (the
+        previous stages' winner) before raising, so the earlier results still
+        stand and the pipeline judges what there is.
+        """
+        saved = self._lend(stage, allowance)
+        try:
+            return stage.optimize(target, train), None
+        except (FatalEvaluationError, ParameterWriteError):
+            raise  # nothing later can run either: a judge that cannot grade, an agent not put back
+        except Exception as exc:
+            return getattr(exc, "partial_result", None), exc
         finally:
-            if owns_cache:
-                self._eval_cache = None
-                self._cache_pins = {}
-            if owns_run:
-                self._end_run()
+            self._reclaim(stage, saved)
+
+    def _lend(self, stage: Optimizer, allowance: int) -> dict[str, Any]:
+        """Hand ``stage`` the pipeline's run for one stage; return what to give back.
+
+        ``getattr``, because a stage may be a minimal subclass that skipped
+        ``__init__``. A pipeline-level ``cache_evaluations=False`` reaches the
+        stages: with the shared cache merely absent, a stage's own default would
+        quietly build a private cache and reuse repeated configurations anyway.
+        A stage's own opt-out inside a caching pipeline is still respected. The
+        stages share one spend, one trial log and one progress callback, and
+        the pipeline's constraints against the pipeline's baseline: each stage's
+        own starting point would let a regression creep in one step per stage.
+        """
+        saved = {name: getattr(stage, name, _MISSING) for name in _STAGE_ATTRS}
+        own_flag = saved["cache_evaluations"]
+        stage.max_evals = allowance
+        stage._eval_cache = self._eval_cache
+        stage._cache_pins = self._cache_pins
+        stage.cache_evaluations = (
+            own_flag is not _MISSING and bool(own_flag) and self.cache_evaluations
+        )
+        stage._nested = True
+        stage._nondeterministic = self._nondeterministic
+        stage._repeats_eff = self._repeats()
+        stage._demo_rows = self._demo_rows
+        stage._budget = self._budget
+        stage._checkpoint = self._checkpoint
+        stage._trial_rows = self._trial_rows
+        stage.constraints = self.constraints
+        if self.agent_factory is not None:
+            stage.agent_factory = self.agent_factory
+            stage.candidate_workers = self.candidate_workers
+            stage._workers = self._workers
+        stage._constraint_base = self._constraint_base
+        if self.on_trial is not None and saved["on_trial"] in (_MISSING, None):
+            stage.on_trial = self.on_trial
+        return saved
+
+    def _reclaim(self, stage: Optimizer, saved: dict[str, Any]) -> None:
+        """Take back what :meth:`_lend` handed over, keeping what the stage learned."""
+        if getattr(stage, "_workers", None) is not None:
+            self._workers = stage._workers  # built once, reused by later stages
+        if getattr(stage, "_nondeterministic", False) and not self._nondeterministic:
+            # Found part-way (a candidate that did not reproduce): later stages must know.
+            self._nondeterministic = True
+            self._repeats_eff = max(1, int(getattr(stage, "_repeats_eff", 1) or 1))
+        for name, value in saved.items():
+            if value is not _MISSING:
+                setattr(stage, name, value)
+            elif name in vars(stage):
+                delattr(stage, name)
+
+    def _log_stage_start(self, index: int, stage: Optimizer, state: _SearchState) -> None:
+        """Mark a stage transition in the verbose log.
+
+        The pipeline does not run the base class's verbose start, trial and
+        finish logging for itself (each stage logs its own trials against its
+        own budget), so without this line a long default pipeline -- bootstrap,
+        then prompts, then models, then tools -- reads as one unexplained pause
+        between each stage's own output.
+        """
+        logger.info(
+            "[%s] stage %d/%d (%s) starting: %d/%d evals used so far (%.1fs elapsed)",
+            self.strategy_name,
+            index,
+            len(self.stages),
+            stage.strategy_name,
+            len(state.history),
+            self.max_evals,
+            time.perf_counter() - self._run_started_at,
+        )
+
+    def _stage_failed(self, index: int, stage: Optimizer, failure: Exception) -> str:
+        note = (
+            f"Pipeline: stage {index}/{len(self.stages)} "
+            f"({stage.strategy_name}) failed with "
+            f"{type(failure).__name__}: {failure}. It was skipped; the "
+            "results of the other stages were kept."
+        )
+        logger.warning("[%s] %s", self.strategy_name, note)
+        return note
+
+    @staticmethod
+    def _adopt_stage_partial(state: _SearchState | None, exc: BaseException) -> None:
+        """Replace an interrupted stage's partial result with the pipeline's.
+
+        The stage's covers its own trials only. The pipeline's covers every
+        stage, and takes the interrupted stage's trials and best-so-far with it:
+        they are in neither the combined history nor the cumulative best yet,
+        and with a one-stage pipeline they are the whole run.
+        """
+        stage_partial = detach_partial(exc)
+        if stage_partial is None or state is None:
+            return
+        adopt_trials(state, stage_partial)
+        state.best_config = {**state.best_config, **stage_partial.rejected_config}
 
     def _search(
         self, target: OptimizableAgent, dataset: GoldenDataset, state: _SearchState
@@ -4994,6 +4977,63 @@ def check_verification(verify: Any, cv_folds: Any) -> None:
         raise ValueError(f"verify must be 'holdout' or 'cv', got {verify!r}")
     if isinstance(cv_folds, bool) or not isinstance(cv_folds, int) or cv_folds < 2:
         raise ValueError(f"cv_folds must be an integer of at least 2, got {cv_folds!r}")
+
+
+def apply_over(target: OptimizableAgent, snapshot: dict[str, Any], config: dict[str, Any]) -> None:
+    """Restore ``snapshot`` on ``target``, then apply ``config`` on top of it."""
+    target.restore(snapshot)
+    if config:
+        target.apply(config)
+
+
+def detach_partial(exc: BaseException) -> Any:
+    """Take the partial result a nested run attached to ``exc``: an outer one replaces it."""
+    attached = getattr(exc, "partial_result", None)
+    if attached is not None:
+        try:
+            exc.partial_result = None  # type: ignore[attr-defined]
+        except Exception:
+            pass
+    return attached
+
+
+def adopt_trials(state: _SearchState, interrupted: Any) -> None:
+    """Add the trials of an interrupted nested run that ``state`` does not hold yet."""
+    known = {id(trial) for trial in state.history}
+    state.history.extend(t for t in interrupted.history if id(t) not in known)
+
+
+def comparison_fields(comparison: PairedComparison | None) -> dict[str, Any]:
+    """The result fields a verdict's paired comparison fills in."""
+    if comparison is None:
+        return {"delta": None, "p_value": None, "ci_low": None, "ci_high": None, "n_rows": 0}
+    return {
+        "delta": comparison.delta,
+        "p_value": comparison.p_value,
+        "ci_low": comparison.ci_low,
+        "ci_high": comparison.ci_high,
+        "n_rows": comparison.n_rows,
+    }
+
+
+def fold_agreement(fold_configs: list[dict[str, Any]], applied: dict[str, Any]) -> float | None:
+    """Share of the folds whose own search arrived at ``applied``."""
+    if not fold_configs:
+        return None
+    wanted = config_key(applied)
+    return sum(1 for config in fold_configs if config_key(config) == wanted) / len(fold_configs)
+
+
+def paired_means(
+    untuned: Sequence[float | None], tuned: Sequence[float | None]
+) -> tuple[float | None, float | None]:
+    """Each side's mean over the rows both scored."""
+    scored = [
+        (u, t) for u, t in zip(untuned, tuned, strict=False) if u is not None and t is not None
+    ]
+    if not scored:
+        return None, None
+    return sum(u for u, _ in scored) / len(scored), sum(t for _, t in scored) / len(scored)
 
 
 def compose(snapshot: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
