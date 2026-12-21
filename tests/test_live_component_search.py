@@ -82,6 +82,11 @@ def test_component_pilot_keeps_baseline_and_tries_each_setting_once(framework, s
             "router.restrict_choices",
         }
         check_router_trials(task, cases[0]["input"], read_rows(tmp_path / "trials.jsonl"))
+    check_arm_calls(task, rows, tmp_path)
+
+
+def check_arm_calls(task, rows, tmp_path):
+    """Every call used its arm's prompts and choice restrictions (the challenger's, or none)."""
     challenger = json.loads((tmp_path / "challenger.json").read_text())
     for row in rows:
         changes = challenger if row["arm"] == "challenger" else {}

@@ -325,13 +325,11 @@ class LLMProposer(Proposer):
         size = min(len(failing), self.critique_samples)
         samples: list[list[Any]] = []
         keys: set[tuple[int, ...]] = set()
-        # Bounded retries: with a pool barely larger than a sample, a fresh
-        # draw often repeats an earlier one.
+        # Bounded: with a pool barely larger than a sample, a fresh draw often repeats one.
         for _ in range(max(1, self.rewrites) * 4):
             if len(samples) >= max(1, self.rewrites):
                 break
-            # Sample (seeded) across the whole failure pool rather than always
-            # taking the first few, so later-failing examples are not ignored.
+            # Seeded, from the whole pool, so later-failing examples are not ignored.
             sample = ctx.rng.sample(failing, size)
             key = tuple(sorted(id(r) for r in sample))
             if key in keys:
@@ -359,14 +357,7 @@ class LLMProposer(Proposer):
                 if id(r) not in critiques:
                     critiques[id(r)] = judge.critique(r.inputs, r.output, r.expected)
                 critique = critiques[id(r)]
-            records.append(
-                {
-                    "input": r.inputs,
-                    "output": r.output if r.error is None else f"<error: {r.error}>",
-                    "expected": r.expected,
-                    "critique": critique,
-                }
-            )
+            records.append(failure_record(r, critique))
         return records
 
     @staticmethod
@@ -398,8 +389,7 @@ class ToolAblationProposer(Proposer):
     def propose(self, ctx: ProposalContext) -> list[Any]:
         current = ctx.parameter.read()
         options = ctx.parameter.enumerate_candidates()
-        # Candidate subsets are typically lists/tuples (unhashable), so compare
-        # by equality rather than relying on set membership.
+        # Compared by equality: subsets are usually lists or tuples, which are unhashable.
         return [o for o in options if o != current]
 
 
@@ -445,21 +435,27 @@ class LLMToolProposer(Proposer):
         failures = self._failure_records(ctx)
         suggestions = judge.suggest_tools(component, failures, current_tools, n=self.n)
         label = f"[{component}] " if component else ""
-        for s in suggestions:
-            if not isinstance(s, dict):
+        for suggestion in suggestions:
+            if not isinstance(suggestion, dict):
                 continue
-            name = s.get("name") or "(unnamed)"
-            description = s.get("description") or ""
-            rationale = s.get("rationale") or ""
-            text = f"{label}consider tool: {name}"
-            if description:
-                text += f" -- {description}"
-            if rationale:
-                text += f" ({rationale})"
+            text = self._suggestion_text(label, suggestion)
             if text not in ctx.recommendations:
                 ctx.recommendations.append(text)
         # Advisory only: never synthesize live callables as candidate values.
         return []
+
+    @staticmethod
+    def _suggestion_text(label: str, suggestion: dict[str, Any]) -> str:
+        """One suggested tool as a line of advice."""
+        name = suggestion.get("name") or "(unnamed)"
+        description = suggestion.get("description") or ""
+        rationale = suggestion.get("rationale") or ""
+        text = f"{label}consider tool: {name}"
+        if description:
+            text += f" -- {description}"
+        if rationale:
+            text += f" ({rationale})"
+        return text
 
     @staticmethod
     def _current_tool_names(current: Any) -> list[str]:
@@ -481,18 +477,19 @@ class LLMToolProposer(Proposer):
         failing = ctx.report.failures()
         if not failing:
             return []
-        sample = failing[: self.max_failures]
-        records: list[dict[str, Any]] = []
-        for r in sample:
-            records.append(
-                {
-                    "input": r.inputs,
-                    "output": r.output if r.error is None else f"<error: {r.error}>",
-                    "expected": r.expected,
-                    "critique": "",
-                }
-            )
-        return records
+        return [failure_record(r, "") for r in failing[: self.max_failures]]
+
+
+def failure_record(result: Any, critique: str | None = None) -> dict[str, Any]:
+    """A failing row as the judge reads it; ``critique`` is added when given."""
+    record: dict[str, Any] = {
+        "input": result.inputs,
+        "output": result.output if result.error is None else f"<error: {result.error}>",
+        "expected": result.expected,
+    }
+    if critique is not None:
+        record["critique"] = critique
+    return record
 
 
 def default_proposers(judge: LLMJudge | None = None) -> list[Proposer]:

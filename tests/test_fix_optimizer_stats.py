@@ -140,7 +140,12 @@ def test_selection_adjusted_p_value_grows_with_independent_rivals():
 
 
 def test_correlated_rivals_cost_far_less_than_independent_ones():
-    """Forty variations on the winner are not forty independent chances."""
+    """Forty variations on the winner are not forty independent chances.
+
+    They do cost something, as each differs on rows the winner did not move,
+    but a fraction of what unrelated candidates cost, and nothing like the
+    forty-fold a Bonferroni division would charge.
+    """
     rng = random.Random(0)
     best = [1.0] * 7 + [0.0] * 22 + [-1.0]
 
@@ -157,9 +162,6 @@ def test_correlated_rivals_cost_far_less_than_independent_ones():
     alone = sign_flip_p_value(best)
     among_correlated = selection_adjusted_p_value(best, correlated)
     among_independent = selection_adjusted_p_value(best, independent)
-    # They do cost something -- each differs on rows the winner did not move --
-    # but a fraction of what unrelated candidates cost, and nothing like the
-    # forty-fold a Bonferroni division would charge.
     assert alone < among_correlated < among_independent / 2
     assert among_correlated < alone * 5
 
@@ -232,16 +234,24 @@ def test_min_detectable_effect():
 # -- inconclusive is not "did not generalise" ---------------------------------
 
 
+def held_out_answer(prompt: str, question: str, gain_rows: int, loss_rows: int, n_val: int) -> str:
+    """Both prompts get the last five held-out rows right, but ``good`` loses ``loss_rows`` of them.
+
+    ``good`` also fixes every training row and the first ``gain_rows`` held-out rows.
+    """
+    if not question.startswith("v"):
+        return "yes" if prompt == "good" else "no"
+    index = int(question[1:])
+    if prompt == "good":
+        return "yes" if index < gain_rows or index >= n_val - 5 + loss_rows else "no"
+    return "yes" if index >= n_val - 5 else "no"
+
+
 def held_out_run(gain_rows: int, loss_rows: int = 0, n_val: int = 20):
     """``good`` fixes every training row, and ``gain_rows`` of the held-out rows."""
 
     def answer(prompt, question):
-        if question.startswith("v"):
-            index = int(question[1:])
-            if prompt == "good":
-                return "yes" if index < gain_rows or index >= n_val - 5 + loss_rows else "no"
-            return "yes" if index >= n_val - 5 else "no"
-        return "yes" if prompt == "good" else "no"
+        return held_out_answer(prompt, question, gain_rows, loss_rows, n_val)
 
     state, agent = make_agent(answer, ["base", "good"])
     val = GoldenDataset([Example(inputs=f"v{i}", expected="yes") for i in range(n_val)])
@@ -387,8 +397,7 @@ def test_a_held_out_row_that_is_also_a_training_row_is_refused():
         [Example(inputs="q0", expected="yes")]
         + [Example(inputs=f"v{i}", expected="yes") for i in range(9)]
     )
-    # The gate could not verify anything checked on a row the search saw, so
-    # the run is refused before it spends a call.
+    # The gate could not verify a result checked on a seen row: refused before spending a call.
     with pytest.raises(ValueError, match="1 of the 10 val_dataset rows"):
         GridSearchOptimizer(harness()).optimize(agent, rows(10), val_dataset=val)
     clean = GridSearchOptimizer(harness()).optimize(
@@ -483,10 +492,17 @@ def test_cross_validation_costs_one_search_per_fold_plus_one():
 
 
 def test_fold_searches_do_not_read_each_others_measurements():
-    # The evaluation cache keys a dataset by identity. Fold parts are built and
-    # dropped one after another, so a freed part's id used to be handed to the
-    # next one, whose search then read reports measured on other rows -- which
-    # showed up as a deterministic agent being declared non-deterministic.
+    """The evaluation cache keys a dataset by identity.
+
+    Fold parts are built and dropped one after another, so a freed part's id
+    used to be handed to the next one, whose search then read reports
+    measured on other rows. That showed up as a deterministic agent being
+    declared non-deterministic.
+
+    The call bound counts the baseline and the candidate on all rows, the
+    same on each fold's training part, the winner once on each held-out part,
+    and the re-probes.
+    """
     from adapt_agent.optimization import CoordinateAscentOptimizer
     from adapt_agent.optimization.proposers import CandidateProposer
 
@@ -497,8 +513,6 @@ def test_fold_searches_do_not_read_each_others_measurements():
         ).optimize(agent, rows(n))
         assert result.repeats == 1
         assert not any("non-deterministic" in note for note in result.recommendations)
-        # baseline + candidate on all rows, the same on each fold's training
-        # part, and the winner once on each held-out part; plus the re-probes.
         assert result.agent_calls <= 17 * n
 
 

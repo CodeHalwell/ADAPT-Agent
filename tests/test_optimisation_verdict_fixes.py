@@ -56,8 +56,7 @@ def test_cross_validation_keeps_repeated_inputs_in_one_fold():
 
 
 def test_automatic_split_keeps_repeated_inputs_on_one_side():
-    # Four repeated rows among 240 used to straddle the split, and the gate
-    # then refused a gain it could have verified.
+    """Four repeated rows among 240 used to straddle the split, and the gate then refused a gain."""
     data = opt.GoldenDataset(
         [*rows("q", 240), *[opt.Example(f"q{i}", "yes") for i in (3, 50, 99, 200)]]
     )

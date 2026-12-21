@@ -91,6 +91,13 @@ class Parameter:
         mutable: When ``False`` the optimizer never changes this parameter even
             if a setter exists (useful for pinning a known-good value).
         metadata: Free-form annotations (framework name, source attribute, ...).
+
+    ``_write_failed`` is ``True`` while the most recent :meth:`write` failed and
+    is cleared by the next successful one. It is informational only and not
+    part of the public constructor contract: a failed write raises
+    :class:`~adapt_agent.exceptions.ParameterWriteError`, and no longer retires
+    the parameter (a setter rejecting *one* value -- a validated field refusing
+    ``temperature=3.0`` -- says nothing about the others).
     """
 
     name: str
@@ -104,12 +111,7 @@ class Parameter:
     component: str | None = None
     mutable: bool = True
     metadata: dict[str, Any] = field(default_factory=dict)
-    #: ``True`` while the most recent :meth:`write` failed; cleared by the next
-    #: successful one. Informational only: a failed write raises
-    #: :class:`~adapt_agent.exceptions.ParameterWriteError`, and no longer
-    #: retires the parameter (a setter rejecting *one* value -- a validated
-    #: field refusing ``temperature=3.0`` -- says nothing about the others).
-    #: Not part of the public constructor contract.
+    #: The most recent :meth:`write` failed (see the class docstring).
     _write_failed: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -139,9 +141,7 @@ class Parameter:
             try:
                 return self.getter()
             except Exception:
-                # A flaky getter must never crash an optimization run; fall back
-                # to the last known value.
-                return self.value
+                return self.value  # a flaky getter must never crash a run: the last known value
         return self.value
 
     def write(self, new_value: Any) -> None:
@@ -166,9 +166,7 @@ class Parameter:
             except Exception:
                 before = _MISSING
         try:
-            # A copy, so the agent never holds the caller's object: an agent
-            # that appends to its few-shot list would otherwise be editing the
-            # candidate in the search space (and the recorded best_config).
+            # A copy: an agent appending to its few-shot list must not edit the candidate.
             self.setter(detach(new_value))
         except Exception as exc:
             self._write_failed = True
@@ -188,9 +186,7 @@ class Parameter:
                 and same(after, before)
                 and not same(before, new_value)
             ):
-                # The setter returned normally and nothing changed. (A getter
-                # that reads back some *third* value is a setter normalising
-                # its input, which is fine.)
+                # Nothing changed. (Reading back a *third* value is a setter normalising: fine.)
                 self._write_failed = True
                 raise ParameterWriteError(
                     f"Parameter {self.name!r}: writing {short(new_value)} had no effect "
@@ -214,22 +210,28 @@ class Parameter:
         The value the parameter currently holds is always allowed.
         """
         if self.bounds is not None:
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                return f"{short(value)} must be a number within bounds {self.bounds!r}"
-            low, high = self.bounds
-            if value != value or value < low or value > high:  # NaN, or out of range
-                return f"{value!r} is outside bounds [{low!r}, {high!r}]"
-            return None
+            return self._bounds_violation(value, self.bounds)
         if self.candidates and self.kind in _CLOSED_CHOICE_KINDS:
-            if any(same(value, option) for option in self.candidates):
-                return None
-            try:
-                if same(value, self.read()):
-                    return None
-            except Exception:
-                pass
-            return f"{short(value)} is not one of the declared candidates {self.candidates!r}"
+            return self._choice_violation(value, self.candidates)
         return None
+
+    def _bounds_violation(self, value: Any, bounds: tuple[float, float]) -> str | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return f"{short(value)} must be a number within bounds {bounds!r}"
+        low, high = bounds
+        if value != value or value < low or value > high:  # NaN, or out of range
+            return f"{value!r} is outside bounds [{low!r}, {high!r}]"
+        return None
+
+    def _choice_violation(self, value: Any, candidates: list[Any]) -> str | None:
+        if any(same(value, option) for option in candidates):
+            return None
+        try:
+            if same(value, self.read()):
+                return None
+        except Exception:
+            pass
+        return f"{short(value)} is not one of the declared candidates {candidates!r}"
 
     def enumerate_candidates(self, *, numeric_points: int = 5) -> list[Any]:
         """Return the discrete search space for this parameter.
@@ -290,8 +292,7 @@ class Parameter:
         return round(raw, 6)
 
 
-#: Kinds whose ``candidates`` (without ``bounds``) are the complete set of
-#: legal values rather than suggestions for a proposer to build on.
+#: Kinds whose ``candidates`` (without ``bounds``) are every legal value, not suggestions.
 _CLOSED_CHOICE_KINDS = frozenset(
     {ParameterKind.MODEL, ParameterKind.HYPERPARAM, ParameterKind.ROUTING}
 )
@@ -468,8 +469,7 @@ class SearchSpace:
                 param.write(value)
             except Exception as exc:
                 if same(param.read(), value):
-                    # Nothing to restore: the live value is already right (a
-                    # frozen attribute that was never changed, say).
+                    # Nothing to restore (a frozen attribute that was never changed, say).
                     param._write_failed = False
                     continue
                 logger.error("Could not restore parameter %r: %s", name, exc)

@@ -29,7 +29,7 @@ from __future__ import annotations
 import bisect
 import math
 import random
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from statistics import NormalDist
 from typing import TYPE_CHECKING, Any
@@ -37,24 +37,21 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from adapt_agent.optimization.evaluation import EvaluationReport
 
-#: Above this many distinct partial sums the exact enumeration gives way to an
-#: approximation. 0/1 metrics produce ``n + 1`` sums, so they are always exact.
+#: Distinct partial sums past which exact enumeration gives way (0/1 metrics have ``n + 1``).
 _EXACT_SUM_LIMIT = 20_000
-#: Changed rows from which the normal approximation to the sign-flip
-#: distribution is used once exact enumeration is out of reach.
+#: Changed rows from which the normal approximation replaces exact enumeration.
 _NORMAL_APPROX_MIN_ROWS = 30
-#: Monte Carlo draws when neither exact enumeration nor the normal
-#: approximation is appropriate.
+#: Monte Carlo draws when neither exact enumeration nor the normal approximation fits.
 _MONTE_CARLO_DRAWS = 20_000
-#: The best-of-family test enumerates every sign assignment up to this many
-#: changed rows, and samples above it (bounded work: draws x candidates x rows).
+#: Changed rows up to which the best-of-family test enumerates every sign assignment.
 _MAX_STAT_EXACT_ROWS = 12
+#: Bounds on the best-of-family test's draws above that (draws x candidates x rows).
 _MAX_STAT_MIN_DRAWS = 400
 _MAX_STAT_MAX_DRAWS = 5_000
 _MAX_STAT_WORK = 4_000_000
-#: Bootstrap resamples for the reported interval, and the row count above which
-#: a normal interval replaces the bootstrap (to keep long runs cheap).
+#: Bootstrap resamples for the reported interval.
 _BOOTSTRAP_RESAMPLES = 2_000
+#: Rows above which a normal interval replaces the bootstrap, to keep long runs cheap.
 _BOOTSTRAP_MAX_ROWS = 400
 #: Deltas closer to zero than this are treated as ties (floating-point noise).
 _TIE = 1e-12
@@ -246,9 +243,7 @@ def row_scores(report: EvaluationReport | None) -> list[float | None] | None:
         if result.transient or primary in result.transient_metrics:
             continue
         if primary in getattr(result, "not_applicable", ()):
-            # The primary metric had nothing to say about this row (no
-            # reference to compare with); it pairs with nothing.
-            continue
+            continue  # no reference to compare with, so the row pairs with nothing
         scores[result.index] = float(result.scores.get(primary, 0.0))
     return scores if seen == n_rows else None
 
@@ -400,59 +395,22 @@ def selection_adjusted_p_value(
 
     Exact for up to 12 changed rows, a seeded Monte Carlo estimate above.
     """
-    n = len(best)
     observed_sum = sum(best)
     best_norm = math.sqrt(sum(d * d for d in best))
     if observed_sum <= _TIE or best_norm <= _TIE:
         return 1.0
     observed = observed_sum / best_norm
     threshold = observed - 1e-9
-    columns: list[list[float]] = []
-    seen: set[tuple[float, ...]] = set()
-    first = tuple(best)
-    used: list[tuple[float, ...]] = []
-    for candidate in [first, *family]:
-        vector = candidate if candidate is first else tuple(candidate)
-        if len(vector) != n or vector in seen:
-            continue
-        seen.add(vector)
-        norm = math.sqrt(sum(d * d for d in vector))
-        if norm <= _TIE:
-            continue
-        # A candidate that cannot reach the winner's statistic under any signs
-        # (every changed row counted in its favour) can never be the maximum.
-        if sum(abs(d) for d in vector) / norm < threshold:
-            continue
-        if vector is not first and clearly_worse(vector):
-            continue
-        used.append(tuple(d / norm for d in vector))
-    rows = [i for i in range(n) if any(abs(v[i]) > _TIE for v in used)]
-    if not rows:
+    columns = changed_columns(rivals(best, family, threshold), len(best))
+    if not columns:
         return 1.0
-    columns = [[v[i] for i in rows] for v in used]
-
-    def reached(signs: Sequence[float]) -> bool:
-        for column in columns:
-            if sum(s * d for s, d in zip(signs, column, strict=True)) >= threshold:
-                return True
-        return False
-
-    if len(rows) <= _MAX_STAT_EXACT_ROWS:
-        hits = 0
-        total: int = 2 ** len(rows)
-        for pattern in range(total):
-            signs = [1.0 if pattern >> bit & 1 else -1.0 for bit in range(len(rows))]
-            if reached(signs):
-                hits += 1
-        return hits / total
-    work = max(1, len(rows) * len(columns))
-    draws = max(_MAX_STAT_MIN_DRAWS, min(_MAX_STAT_MAX_DRAWS, _MAX_STAT_WORK // work))
-    rng = random.Random(seed)
+    width = len(columns[0])
+    count = assignment_count(width, len(columns))
     hits = 0
-    for _ in range(draws):
-        if reached([1.0 if rng.random() < 0.5 else -1.0 for _ in rows]):
+    for signs in sign_assignments(width, count, seed):
+        if reaches(signs, columns, threshold):
             hits += 1
-    return (hits + 1) / (draws + 1)
+    return tail_share(hits, count, exact=is_exact(width))
 
 
 def selection_adjusted_min_detectable_effect(
@@ -491,45 +449,113 @@ def selection_adjusted_min_detectable_effect(
     needed = min_rows_for_significance(alpha)
     if n_rows < needed:
         return None
-    used: list[tuple[float, ...]] = []
+    plausible = [
+        unit(vector, norm)
+        for vector, norm in distinct_with_norms(family, n_rows)
+        if not clearly_worse(vector)
+    ]
+    columns = changed_columns(plausible, n_rows)
+    if not columns:
+        return needed / n_rows
+    width = len(columns[0])
+    count = assignment_count(width, len(columns))
+    maxima = sorted(largest_gain(signs, columns) for signs in sign_assignments(width, count, seed))
+    exact = is_exact(width)
+    for k in range(needed, n_rows + 1):
+        hits = len(maxima) - bisect.bisect_left(maxima, math.sqrt(k) - 1e-9)
+        if tail_share(hits, len(maxima), exact=exact) <= alpha:
+            return k / n_rows
+    return None
+
+
+def distinct_with_norms(
+    candidates: Iterable[Sequence[float]], n_rows: int
+) -> Iterator[tuple[tuple[float, ...], float]]:
+    """Each distinct candidate of length ``n_rows`` that changes some row, with its norm."""
     seen: set[tuple[float, ...]] = set()
-    for candidate in family:
+    for candidate in candidates:
         vector = tuple(candidate)
         if len(vector) != n_rows or vector in seen:
             continue
         seen.add(vector)
         norm = math.sqrt(sum(d * d for d in vector))
-        if norm <= _TIE or clearly_worse(vector):
+        if norm > _TIE:
+            yield vector, norm
+
+
+def unit(vector: Sequence[float], norm: float) -> tuple[float, ...]:
+    """``vector`` scaled to unit norm: its deltas in units of its own noise."""
+    return tuple(d / norm for d in vector)
+
+
+def rivals(
+    best: Sequence[float], family: Iterable[Sequence[float]], threshold: float
+) -> list[tuple[float, ...]]:
+    """The winner, then every candidate that could match its statistic under some signs.
+
+    A candidate that cannot reach ``threshold`` even with every changed row
+    counted in its favour can never be the maximum, so it is left out. The
+    winner itself always comes first and is never left out as clearly worse.
+    """
+    used: list[tuple[float, ...]] = []
+    for position, (vector, norm) in enumerate(distinct_with_norms([best, *family], len(best))):
+        if sum(abs(d) for d in vector) / norm < threshold:
             continue
-        used.append(tuple(d / norm for d in vector))
-    rows = [i for i in range(n_rows) if any(abs(v[i]) > _TIE for v in used)]
+        if position and clearly_worse(vector):
+            continue
+        used.append(unit(vector, norm))
+    return used
+
+
+def changed_columns(vectors: Sequence[Sequence[float]], n_rows: int) -> list[list[float]]:
+    """Each vector restricted to the rows some vector changes (empty when none does)."""
+    rows = [i for i in range(n_rows) if any(abs(v[i]) > _TIE for v in vectors)]
     if not rows:
-        return needed / n_rows
-    columns = [[v[i] for i in rows] for v in used]
+        return []
+    return [[v[i] for i in rows] for v in vectors]
 
-    def largest(signs: Sequence[float]) -> float:
-        return max(sum(s * d for s, d in zip(signs, column, strict=True)) for column in columns)
 
-    exact = len(rows) <= _MAX_STAT_EXACT_ROWS
-    if exact:
-        maxima = [
-            largest([1.0 if pattern >> bit & 1 else -1.0 for bit in range(len(rows))])
-            for pattern in range(2 ** len(rows))
-        ]
-    else:
-        work = max(1, len(rows) * len(columns))
-        draws = max(_MAX_STAT_MIN_DRAWS, min(_MAX_STAT_MAX_DRAWS, _MAX_STAT_WORK // work))
-        rng = random.Random(seed)
-        maxima = [
-            largest([1.0 if rng.random() < 0.5 else -1.0 for _ in rows]) for _ in range(draws)
-        ]
-    maxima.sort()
-    for k in range(needed, n_rows + 1):
-        hits = len(maxima) - bisect.bisect_left(maxima, math.sqrt(k) - 1e-9)
-        share = hits / len(maxima) if exact else (hits + 1) / (len(maxima) + 1)
-        if share <= alpha:
-            return k / n_rows
-    return None
+def is_exact(width: int) -> bool:
+    """Whether the best-of-family test enumerates every sign assignment to ``width`` rows."""
+    return width <= _MAX_STAT_EXACT_ROWS
+
+
+def assignment_count(width: int, n_columns: int) -> int:
+    """How many sign assignments the best-of-family null distribution is built from."""
+    if is_exact(width):
+        every: int = 2**width
+        return every
+    work = max(1, width * n_columns)
+    return max(_MAX_STAT_MIN_DRAWS, min(_MAX_STAT_MAX_DRAWS, _MAX_STAT_WORK // work))
+
+
+def sign_assignments(width: int, count: int, seed: int | None) -> Iterator[list[float]]:
+    """Every sign assignment to ``width`` rows when that is exact, else ``count`` seeded draws."""
+    if is_exact(width):
+        for pattern in range(2**width):
+            yield [1.0 if pattern >> bit & 1 else -1.0 for bit in range(width)]
+        return
+    rng = random.Random(seed)
+    for _ in range(count):
+        yield [1.0 if rng.random() < 0.5 else -1.0 for _ in range(width)]
+
+
+def reaches(signs: Sequence[float], columns: Sequence[Sequence[float]], threshold: float) -> bool:
+    """Whether some candidate's signed statistic reaches ``threshold``."""
+    for column in columns:
+        if sum(s * d for s, d in zip(signs, column, strict=True)) >= threshold:
+            return True
+    return False
+
+
+def largest_gain(signs: Sequence[float], columns: Sequence[Sequence[float]]) -> float:
+    """The largest signed statistic across the candidates."""
+    return max(sum(s * d for s, d in zip(signs, column, strict=True)) for column in columns)
+
+
+def tail_share(hits: int, count: int, *, exact: bool) -> float:
+    """The share of assignments that reached the observed statistic (Monte Carlo: add-one)."""
+    return hits / count if exact else (hits + 1) / (count + 1)
 
 
 def clearly_worse(deltas: Sequence[float]) -> bool:
@@ -563,8 +589,7 @@ def exact_tail(scaled: Sequence[int], observed: int) -> float | None:
             return None
         distribution = grown
     tail = sum(count for total, count in distribution.items() if total >= observed)
-    # Integer over integer: Python divides exactly, whatever the size. Converting
-    # the denominator to a float first overflowed from 1,024 rows upwards.
+    # Integer over integer divides exactly; a float denominator overflowed from 1,024 rows.
     denominator: int = 2 ** len(scaled)
     return tail / denominator
 

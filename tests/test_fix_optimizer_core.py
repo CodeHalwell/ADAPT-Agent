@@ -289,8 +289,7 @@ def test_max_agent_calls_stops_the_search_and_still_reaches_a_verdict():
     result = GridSearchOptimizer(harness(), max_agent_calls=40).optimize(agent, rows(8))
     assert "max_agent_calls=40" in result.budget_exhausted
     assert result.agent_calls == len(calls)
-    # Never past the limit, and not wastefully short of it: whole passes of
-    # eight rows, with the last one kept back for the final check.
+    # Never past the limit, nor far short: whole passes of eight, the last kept for the final check.
     assert 32 <= len(calls) <= 40
     assert result.n_evals <= 4
     assert any("budget" in note.lower() for note in result.recommendations)
@@ -476,8 +475,7 @@ def test_a_call_budget_is_never_overshot_and_a_partial_pass_is_not_scored():
         harness(), max_agent_calls=28, detect_nondeterminism=False
     ).optimize(agent, rows(8))
     assert len(calls) == 28 == result.agent_calls  # stopped mid-pass, on the row
-    # Baseline (8) + two whole trials (16) + four rows of a third, discarded.
-    # (The grid's first point is the baseline itself, read from the cache.)
+    # Baseline (8), two whole trials (16), four rows of a third; the grid's first point is cached.
     assert result.n_evals == 3
     assert all(t.complete for t in result.history)
     assert state["a.prompt"] == "BAD"

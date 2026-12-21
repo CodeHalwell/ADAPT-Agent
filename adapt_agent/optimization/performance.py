@@ -30,12 +30,9 @@ class AgentOptimizer:
         """
         self.max_metrics = max_metrics
         self.max_suggestions = max_suggestions
-        # deque(maxlen=...) is an O(1) ring buffer: it evicts the oldest entry
-        # on overflow instead of the O(N) ``list.pop(0)`` shift used before.
+        # A ring buffer: evicting the oldest entry is O(1), where ``list.pop(0)`` was O(N).
         self._metrics: deque[dict[str, Any]] = deque(maxlen=max_metrics)
-        # Latest suggestions stored per agent (replace, not append). This keeps
-        # the buffer free of the duplicate suggestions that accumulated when the
-        # same agent was analyzed repeatedly.
+        # Replaced per agent, not appended: repeated analyses used to pile up duplicates.
         self._suggestions_by_agent: dict[str, list[dict[str, Any]]] = {}
         self._suggestion_order: deque[str] = deque()
         self._total_suggestions_count: int = 0
@@ -159,9 +156,7 @@ class AgentOptimizer:
         self._suggestion_order.append(agent_id)
         self._total_suggestions_count += len(self._suggestions_by_agent[agent_id])
 
-        # SECURITY: Prevent unbounded memory growth. Evict whole agents (oldest
-        # first) until the total stored suggestion count fits the budget.
-        # ⚡ Bolt: O(1) condition check using running total
+        # SECURITY: bounded memory. Whole agents are evicted, oldest first, until the total fits.
         while self._total_suggestions_count > self.max_suggestions and self._suggestion_order:
             oldest = self._suggestion_order.popleft()
             evicted = self._suggestions_by_agent.pop(oldest, [])

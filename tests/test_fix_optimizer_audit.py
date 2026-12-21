@@ -89,9 +89,11 @@ def clean_winner_and_noisy_rivals(rng, n=60, fixes=12, rivals=49):
 
 
 def test_noisy_no_effect_rivals_do_not_mask_a_clean_gain():
-    # 60 rows, 50 candidates: one fixes 12 rows and breaks none (p = 0.5 ** 12),
-    # the other 49 just flip ~29 rows each way. Comparing raw sums, the rivals'
-    # swings under the null dwarf the winner's and it was discarded.
+    """60 rows, 50 candidates: one fixes 12 rows and breaks none (p = 0.5 ** 12).
+
+    The other 49 just flip about 29 rows each way. Comparing raw sums, the
+    rivals' swings under the null dwarfed the winner's and it was discarded.
+    """
     rng = random.Random(0)
     for _ in range(20):
         best, family = clean_winner_and_noisy_rivals(rng)
@@ -211,8 +213,11 @@ def test_a_checkpointed_run_survives_candidates_that_hold_live_objects(tmp_path)
 
 
 def test_different_live_objects_never_share_a_checkpointed_score(tmp_path):
-    # Tuples of unnamed objects used to render alike, so the second and third
-    # candidates were "resumed" from the first one's score within one run.
+    """Tuples of unnamed objects used to render alike.
+
+    The second and third candidates were then "resumed" from the first one's
+    score within one run.
+    """
     bad1, bad2, good = _Tool("t"), _Tool("t"), _Tool("t", good=True)
     state, calls, agent = tool_agent([(bad1,), (bad2,), (good,)], (bad1,))
     result = GridSearchOptimizer(
@@ -224,6 +229,10 @@ def test_different_live_objects_never_share_a_checkpointed_score(tmp_path):
 
 
 def test_a_checkpoint_from_a_changed_agent_is_refused_not_replayed(tmp_path):
+    """The agent's code changes, so "good" becomes the bad prompt.
+
+    Same parameters, same values, same dataset: nothing in the header differs.
+    """
     path = tmp_path / "run.jsonl"
     for kw in ({}, {"detect_nondeterminism": False}):
         if path.exists():
@@ -233,8 +242,6 @@ def test_a_checkpoint_from_a_changed_agent_is_refused_not_replayed(tmp_path):
             agent, rows(20)
         )
         assert first.improved
-        # The agent's code changes: "good" is now the bad prompt. Same
-        # parameters, same values, same dataset -- nothing in the header differs.
         flipped = lambda prompt, question: "no" if prompt == "good" else "yes"  # noqa: E731
         state, _calls, agent = prompt_agent(("p0", "good"), answer=flipped)
         with pytest.raises(CheckpointMismatchError, match="does not describe this agent"):
@@ -552,10 +559,13 @@ def test_an_agent_mutating_its_value_does_not_edit_the_search_space():
 
 
 def test_untracked_trials_cannot_turn_a_weak_gain_into_an_accepted_one():
-    # One of six rows improved: p = 0.5. Dividing alpha for trials without
-    # per-row results used to make the comparison "undecidable" (six rows
-    # cannot reach alpha/4) -- and an undecidable gain is applied on its
-    # point estimate. More unknown trials must never make acceptance easier.
+    """One of six rows improved: p = 0.5.
+
+    Dividing alpha for trials without per-row results used to make the
+    comparison "undecidable" (six rows cannot reach alpha/4), and an
+    undecidable gain is applied on its point estimate. More unknown trials
+    must never make acceptance easier.
+    """
     optimizer = GridSearchOptimizer(harness(), max_evals=5)
     incumbent, challenger = [0.0] * 6, [1.0, 0, 0, 0, 0, 0]
     for untracked in (0, 3):
@@ -575,8 +585,10 @@ def test_untracked_trials_cannot_turn_a_weak_gain_into_an_accepted_one():
 
 
 def test_with_no_candidate_rows_at_all_the_verdict_falls_back_to_bonferroni():
-    # A strategy that records its trials some other way leaves nothing to run
-    # the max-statistic test on: the p-value is multiplied by the family size.
+    """Trials recorded some other way leave nothing for the max-statistic test.
+
+    The p-value is then multiplied by the family size.
+    """
     optimizer = GridSearchOptimizer(harness(), max_evals=5)
     incumbent = [0.0] * 12
     challenger = [1.0] * 8 + [0.0] * 4  # one-sided p = 1/256
@@ -621,10 +633,12 @@ def test_the_result_carries_the_level_the_verdict_was_reached_at():
 
 
 def test_the_interval_is_not_reported_beside_an_adjusted_p_value_it_contradicts():
-    # The winner alone: 9 better, 2 worse of 30 -- p ~ 0.03 and a 90% interval
-    # that excludes zero. As the best of thirty no-effect candidates it is not
-    # significant, and the interval (computed for one pre-chosen candidate)
-    # used to be reported beside that verdict, still excluding zero.
+    """The winner alone: 9 better, 2 worse of 30, p ~ 0.03 and a 90% interval excluding zero.
+
+    As the best of thirty no-effect candidates it is not significant, and the
+    interval (computed for one pre-chosen candidate) used to be reported
+    beside that verdict, still excluding zero.
+    """
     rng = random.Random(4)
     incumbent = [0.0] * 30
     challenger = [1.0] * 9 + [-1.0] * 2 + [0.0] * 19
@@ -783,13 +797,15 @@ def judged_harness(provider):
 
 
 def test_judge_cost_is_reported_and_counts_towards_max_cost():
+    """Only the judge spends: the agent reports no cost at all.
+
+    Ten rows cost 0.10 a pass, so a 0.35 budget allows the baseline, its
+    re-run and at most one candidate, not the whole grid.
+    """
     provider = _PricedProvider(cost_per_call=0.01)
     report = judged_harness(provider).evaluate(lambda q: "yes", rows(5))
     assert report.usage["judge_cost_usd"] == pytest.approx(0.05)
 
-    # The agent reports no cost at all; only the judge spends. Ten rows cost
-    # 0.10 a pass, so a 0.35 budget allows the baseline, its re-run and at most
-    # one candidate -- not the whole grid.
     provider = _PricedProvider(cost_per_call=0.01)
     _state, calls, agent = prompt_agent(("p0", "p1", "p2", "p3", "p4", "good"))
     result = GridSearchOptimizer(judged_harness(provider), max_evals=10, max_cost=0.35).optimize(

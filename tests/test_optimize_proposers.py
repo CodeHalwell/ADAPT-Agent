@@ -160,9 +160,11 @@ def test_candidate_excludes_current_value():
 
 
 def test_candidate_returns_numeric_grid_when_no_candidates():
-    # bounds only -> enumerate_candidates produces a grid, minus current.
-    # Use non-integral bounds so values stay floats (integral bounds collapse
-    # to ints via Parameter._coerce_numeric).
+    """Bounds alone give a grid, minus the current value.
+
+    The bounds are non-integral so the values stay floats: integral bounds
+    collapse to ints (``Parameter._coerce_numeric``).
+    """
     param, box = numeric_param(value=0.1, bounds=(0.1, 0.9))
     box.set(0.1)
     out = CandidateProposer().propose(ctx_for(param))
@@ -732,6 +734,5 @@ def test_proposers_for_filters_tool_kind():
     proposers = default_proposers(judge=make_judge())
     tool, _ = tool_param(["a", "b"], [["a", "b"], ["b"], ["a"]])
     supporting = {x.name for x in proposers_for(tool, proposers)}
-    # CandidateProposer also supports a TOOL param that carries explicit
-    # candidates (it gates on candidates/bounds, not kind).
+    # CandidateProposer also takes a TOOL param with candidates: it gates on candidates/bounds.
     assert supporting == {"tool_ablation", "llm_tool", "candidates"}
