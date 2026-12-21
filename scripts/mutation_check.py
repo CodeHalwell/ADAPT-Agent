@@ -3687,8 +3687,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-composition-until-unbounded",
         _HARNESS_COMPOSITION,
-        "                held = await run.within(holds(self.until, result.output))\n",
-        "                held = await holds(self.until, result.output)\n",
+        "        held = await run.within(holds(self.until, result.output))\n",
+        "        held = await holds(self.until, result.output)\n",
         "the composition's time limit cuts short an async until",
         tests=("tests/test_harness_composition.py",),
     ),

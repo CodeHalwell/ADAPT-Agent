@@ -125,6 +125,8 @@ from adapt_agent.harness.agent import (
     Approver,
     approve_all,
     attr,
+    check_seconds,
+    check_type,
     count,
     description,
     positive_int,
@@ -159,19 +161,16 @@ logger = logging.getLogger(__name__)
 #: The trace operation for one run of a composition.
 OPERATION = "harness.composition"
 
-#: What a handoff's target is given as its input: the conversation so far, as
-#: text. ``{transcript}`` starts with the user's input.
+#: A handoff target's input: the conversation so far as text, from the user's input on.
 HANDOVER = (
     "[Agent {source!r} has handed this conversation to you, agent {target!r}. Carry it on "
     "from where it stands. The conversation so far:]\n\n{transcript}"
 )
 
-#: A parallel's join: a function of the branches' answers, by agent name,
-#: returning the composition's answer as text (or a coroutine function).
+#: A parallel's join: a (coroutine) function of the answers by agent name, returning text.
 Join = Callable[[dict[str, str]], str | Awaitable[str]]
 
-#: A loop's stopping rule: a function of a round's answer, true to stop (or a
-#: coroutine function).
+#: A loop's stopping rule: a (coroutine) function of a round's answer, true to stop.
 Until = Callable[[str], Any]
 
 
@@ -263,14 +262,11 @@ class Composition:
             still carries its checkpoint.
     """
 
-    #: Lets code outside the harness (the optimisation stack) recognise a
-    #: composition without importing this module.
+    #: Lets the optimisation stack recognise a composition without importing this module.
     _adapt_harness_composition: ClassVar[bool] = True
     #: ``"sequence"``, ``"parallel"``, ``"loop"`` or ``"handoff"``.
     kind: ClassVar[str] = ""
-    #: The tuned config applied when the composition was built (``tuned=``; a
-    #: :class:`~adapt_agent.optimization.optimizers.TunedConfig`, with its
-    #: ``provenance``), or ``None``.
+    #: The config ``tuned=`` applied (a ``TunedConfig``, with its provenance), or ``None``.
     tuned_config: dict[str, Any] | None = None
 
     def __init__(
@@ -287,18 +283,10 @@ class Composition:
     ):
         if not isinstance(name, str) or not name:
             raise ValueError("name must be a non-empty string")
-        if checkpoints is not None and not isinstance(checkpoints, Store):
-            raise TypeError(f"checkpoints must be a Store, not {type(checkpoints).__name__}")
-        if budget is not None and not isinstance(budget, Budget):
-            raise TypeError(f"budget must be a Budget, not {type(budget).__name__}")
-        if max_seconds is not None and (
-            isinstance(max_seconds, bool)
-            or not isinstance(max_seconds, (int, float))
-            or not max_seconds > 0
-        ):
-            raise ValueError(f"max_seconds must be a positive number, not {max_seconds!r}")
-        if gate is not None and not isinstance(gate, GovernanceGate):
-            raise TypeError(f"gate must be a GovernanceGate, not {type(gate).__name__}")
+        check_type("checkpoints", checkpoints, Store)
+        check_type("budget", budget, Budget)
+        check_seconds(max_seconds)
+        check_type("gate", gate, GovernanceGate)
         if (
             approve is not None
             and not isinstance(approve, (bool, _Defer))
@@ -308,20 +296,7 @@ class Composition:
                 f"approve must be an approver function, True, False, None or DEFER, not "
                 f"{type(approve).__name__}"
             )
-        members = list(agents)
-        named: dict[str, Agent] = {}
-        for member in members:
-            if not isinstance(member, Agent):
-                raise TypeError(
-                    f"a composition's steps are harness Agents, not {type(member).__name__}"
-                )
-            if member.name in named or member.name == name:
-                raise ValueError(
-                    f"{member.name!r} names two members of composition {name!r}; each member "
-                    "is a different agent, and each agent, and the composition, needs a name of "
-                    "its own, as their parameters are named by them"
-                )
-            named[member.name] = member
+        members = distinct_members(agents, name)
         self.name = name
         self.budget = budget
         self.max_seconds = max_seconds
@@ -477,8 +452,7 @@ class Composition:
         # Everything is checked here, before anything runs.
         resumed = prepare(self, state, decisions, results)
         if self.checkpoints is not None:
-            # Taken up in the store once, as an agent's paused state is: a
-            # second resume of the same state is refused, with nothing run.
+            # Claimed in the store: a second resume of the same state is refused, with nothing run.
             resumed.record = await asyncio.to_thread(claim, self.checkpoints, resumed.record)
         run = _CompositionRun(self, deps=deps, sync_model=sync_model, resume=resumed)
         return await run.execute(None)
@@ -644,8 +618,7 @@ class Sequential(Composition):
         return list(self.steps)
 
     async def _compose(self, run: _CompositionRun, input_data: Any) -> _Ending:
-        # A resumed run carries on from its checkpoint's position: the step it
-        # was at, with the input and taint that step was given.
+        # A resumed run carries on at the step it was at, with that step's input and taint.
         results = list(run.done)
         at = run.start
         index, given, taint = (
@@ -685,8 +658,7 @@ class Parallel(Composition):
         super().__init__([*branches, *([join] if isinstance(join, Agent) else [])], **options)
         #: The agents that run at once, in the order their results are kept.
         self.branches: tuple[Agent, ...] = tuple(branches)
-        #: How the branches' answers become the composition's: a function, an
-        #: agent, or ``None`` for the answers as a JSON object by agent name.
+        #: The join: a function, an agent, or ``None`` for the answers as JSON by agent name.
         self.join = join
 
     @property
@@ -700,26 +672,10 @@ class Parallel(Composition):
             if run.limit() is not None:
                 return _Ending([], None)
             run.at({"phase": "branches"})
-            if run.start is None:
-                tasks = [
-                    # Each branch gets its own copy of the input, so none sees another's changes.
-                    asyncio.ensure_future(run.step(agent, copy.deepcopy(input_data), taint=CLEAN))
-                    for agent in self.branches
-                ]
-                results = [result for _, result in await gather_in_order(tasks)]
-            else:
-                # Resumed: each paused branch is carried on, in the order given.
-                finished = {result.agent: result for result in run.done}
-                results = []
-                for agent in self.branches:
-                    if agent.name in finished:
-                        results.append(finished[agent.name])
-                    else:
-                        results.append((await run.step(agent, None, taint=CLEAN))[1])
+            results = await self._branches_run(run, input_data)
             unfinished = [r for r in results if r.stop_reason not in FINISHED]
             if unfinished:
-                # A branch that stopped ends the run; while every branch that has
-                # not finished is paused, the composition pauses with them.
+                # A stopped branch ends the run; if every unfinished one is paused, so is the run.
                 stopped = [r for r in unfinished if r.stop_reason != AWAITING_APPROVAL]
                 return _Ending(results, (stopped or unfinished)[0])
             # Every branch has ended, so none is part-way through a turn.
@@ -729,15 +685,52 @@ class Parallel(Composition):
         }
         join = self.join
         if isinstance(join, Agent):
-            if run.limit() is not None:
-                return _Ending(results, results[-1])
-            # The join agent reads every branch's answer, so it starts with all their taint.
-            read = Taint()
-            for result in results:
-                read.add(*carried(result))
-            run.at({"phase": "join"})
-            _, joined = await run.step(join, answers, taint=read.carried())
-            return _Ending([*results, joined], joined)
+            return await self._joined_by_agent(run, join, results, answers)
+        return await self._joined_as_text(run, join, results, answers)
+
+    async def _branches_run(self, run: _CompositionRun, input_data: Any) -> list[RunResult]:
+        """Every branch's result, in the order given. A new run starts them
+        all at once, each on its own copy of the input, so none sees another's
+        changes; a resumed one carries each paused branch on, in turn."""
+        if run.start is None:
+            tasks = [
+                asyncio.ensure_future(run.step(agent, copy.deepcopy(input_data), taint=CLEAN))
+                for agent in self.branches
+            ]
+            return [result for _, result in await gather_in_order(tasks)]
+        finished = {result.agent: result for result in run.done}
+        results: list[RunResult] = []
+        for agent in self.branches:
+            if agent.name in finished:
+                results.append(finished[agent.name])
+            else:
+                results.append((await run.step(agent, None, taint=CLEAN))[1])
+        return results
+
+    async def _joined_by_agent(
+        self, run: _CompositionRun, join: Agent, results: list[RunResult], answers: dict[str, str]
+    ) -> _Ending:
+        """The join agent run as a last step on the answers. It reads every
+        branch's answer, so it starts with all their taint."""
+        if run.limit() is not None:
+            return _Ending(results, results[-1])
+        read = Taint()
+        for result in results:
+            read.add(*carried(result))
+        run.at({"phase": "join"})
+        _, joined = await run.step(join, answers, taint=read.carried())
+        return _Ending([*results, joined], joined)
+
+    async def _joined_as_text(
+        self,
+        run: _CompositionRun,
+        join: Join | None,
+        results: list[RunResult],
+        answers: dict[str, str],
+    ) -> _Ending:
+        """The answers joined by the join function, or as JSON. That text is
+        the composition's answer, new text no step's gate has seen, so the
+        composition's gate screens it as any final answer is."""
         text: Any
         if join is None:
             text = json.dumps(answers, ensure_ascii=False)
@@ -751,8 +744,6 @@ class Parallel(Composition):
                     return _Ending(results, results[-1])
             if not isinstance(text, str):
                 raise TypeError(f"{self.name!r}: join must return text, not {type(text).__name__}")
-        # The composition's answer, new text no step's gate has seen: screened
-        # by the composition's gate as any final answer is.
         await run.gate.areview_output(text)
         return _Ending(results, results[-1], output=text)
 
@@ -786,8 +777,7 @@ class Loop(Composition):
         self.until = until
         #: The most rounds one run makes; tunable as ``<name>.max_iterations``.
         self.max_iterations = max_iterations
-        #: The ``exit_loop`` tool each round is offered; its description is
-        #: tunable as ``<name>.exit_loop.description``.
+        #: The ``exit_loop`` tool offered each round; tunable as ``<name>.exit_loop.description``.
         self.exit_tool: ControlTool = exit_tool(exit_description)
 
     @property
@@ -812,18 +802,25 @@ class Loop(Composition):
                 self.agent, given, taint=taint, controls=(self.exit_tool,)
             )
             results.append(result)
-            if result.stop_reason not in FINISHED or step.exit_requested:
+            if await self._last_round(run, step, result):
                 break
-            if self.until is not None:
-                held = await run.within(holds(self.until, result.output))
-                if held is _LATE or held:
-                    break
             # The next round reads this answer, which this round's model wrote.
             given, taint = result.output, carried(result)
             rounds += 1
             if rounds < self.max_iterations:
                 await run.save(results, position(given, taint, round=rounds))
         return _Ending(results, results[-1] if results else None)
+
+    async def _last_round(self, run: _CompositionRun, step: _Run, result: RunResult) -> bool:
+        """Whether no round follows this one: it did not finish, its agent
+        called ``exit_loop``, or ``until`` holds for its answer (or the time
+        ran out while it was decided)."""
+        if result.stop_reason not in FINISHED or step.exit_requested:
+            return True
+        if self.until is None:
+            return False
+        held = await run.within(holds(self.until, result.output))
+        return held is _LATE or bool(held)
 
     def _own_parameters(self) -> list[Parameter]:
         return [
@@ -873,12 +870,9 @@ class Handoff(Composition):
         self.first = agent
         #: The agents it may hand the conversation to.
         self.targets: tuple[Agent, ...] = targets
-        #: The most handoffs in one run: 1 (the default) lets only the first
-        #: agent hand off; more lets a target hand on to another target.
+        #: The most handoffs in one run; above 1, a target may hand on to another target.
         self.max_handoffs = max_handoffs
-        #: The ``transfer_to_<agent>`` tool for each target, by the target's
-        #: name; each description is tunable as
-        #: ``<name>.transfer_to_<agent>.description``.
+        #: The ``transfer_to_<agent>`` tool for each target, by name, with a tunable description.
         self.transfers: dict[str, ControlTool] = {
             target.name: transfer_tool(target.name, given.get(target.name)) for target in targets
         }
@@ -936,8 +930,7 @@ class Handoff(Composition):
                 f"{agent.name} handed the conversation to {target.name}",
                 {"from": agent.name, "to": target.name},
             )
-            # The target reads the conversation, which this step's model wrote:
-            # it starts with this step's taint, and its input check screens it.
+            # The target reads text this step's model wrote, so it starts with this step's taint.
             given = HANDOVER.format(
                 source=agent.name, target=target.name, transcript="\n".join(transcript)
             )
@@ -1210,6 +1203,12 @@ class _CompositionRun:
     step that pauses returns its paused result, with its own checkpoint, and
     keeps it in no store: this run keeps one checkpoint for all its steps (see
     :mod:`adapt_agent.harness.composition_resume`).
+
+    The run's :attr:`state` (see :attr:`RunContext.state
+    <adapt_agent.harness.run_context.RunContext.state>`) is shared by every
+    step, as a sub-agent shares its parent's: what a step's tools write there,
+    a later step's tools and policy rules read. It starts empty, is kept in the
+    run's checkpoint, and nowhere once the run ends.
     """
 
     def __init__(
@@ -1227,16 +1226,14 @@ class _CompositionRun:
         self.run_id = uuid.uuid4().hex if resume is None else resume.state.run_id
         #: Which stretch of the run this is: 0 for a new run, one more for each resume.
         self.stretch = 0 if resume is None else resume.state.stretch + 1
-        #: The id of this stretch's trace: the run id, then for a resumed
-        #: stretch the run id and the stretch's number, as for an agent's run.
+        #: This stretch's trace id: the run id, with ``-<stretch>`` added for a resumed stretch.
         self.trace_id = self.run_id if not self.stretch else f"{self.run_id}-{self.stretch}"
         #: The run's spend: every step's spend is added to it as it is spent.
         self.spend = Spend()
         self.deadline: float | None = None
         self.observer = composition.observer
         self.approver = composition.approver
-        #: Whether an ask in a step whose agent has no approver of its own
-        #: waits for a person, pausing the run (``approve=DEFER``).
+        #: Whether a step's ask with no approver of its own waits for a person (``approve=DEFER``).
         self.defer = composition.approve is DEFER
         #: Where the run keeps its checkpoint (``checkpoints=``), if anywhere.
         self.store = composition.checkpoints
@@ -1249,29 +1246,22 @@ class _CompositionRun:
         )
         #: The composition's own limit that stopped it between steps, if any.
         self.stopped: str | None = None
-        #: The run's state (see RunContext.state), shared by every step, as a
-        #: sub-agent shares its parent's: what a step's tools write there, a
-        #: later step's tools and policy rules read. It starts empty, is kept
-        #: in the run's checkpoint, and nowhere once the run ends.
+        #: The run state every step shares (see the class docstring).
         self.state: dict[str, Any] = {}
         #: A resumed run's finished steps' results, in the order they ran.
         self.done: list[RunResult] = []
-        #: Where a resumed run carries on from (see each runner's ``_compose``),
-        #: its taint read back; ``None`` for a new run.
+        #: Where a resumed run carries on from, its taint read back; ``None`` for a new run.
         self.start: dict[str, Any] | None = None
-        #: The paused steps a resumed run carries on first, by agent name:
-        #: what each run resumes from, and whether ``exit_loop`` had passed.
+        #: By agent name, each paused step to carry on first, and whether its ``exit_loop`` passed.
         self.paused: dict[str, tuple[_Resuming, bool]] = {}
         #: What a resumed run had read: its taint never goes below it.
         self.carried: Carried = CLEAN
         # The position of the step running, or paused (see at).
         self._position: dict[str, Any] = {}
-        # Every step's run in this stretch, and the runs of the steps that
-        # paused, by agent name.
+        # Every step's run in this stretch, and those of the paused steps, by agent name.
         self._runs: list[_Run] = []
         self._held: dict[str, _Run] = {}
-        # The last checkpoint record put in the store (or carried on from): a
-        # run that raises puts it again, with its spend brought up to date.
+        # The last record kept or resumed from; a run that raises puts it again, up to date.
         self._kept_record: dict[str, Any] | None = None
         # When this stretch started, and the seconds earlier stretches took.
         self._started = time.monotonic()
@@ -1352,8 +1342,7 @@ class _CompositionRun:
             gate=self.composition._base_gate,
             observer=self.observer,
             span_id=self.trace_id if self.observer is not None else None,
-            # A composition is run at the top, so its steps may pause, as a
-            # top-level run may, and an ask waits under approve=DEFER.
+            # A composition runs at the top, so a step may pause as a top-level run may.
             pausable=True,
             defer=self.defer,
             state=self.state,
@@ -1414,11 +1403,13 @@ class _CompositionRun:
         return run, result
 
     def limit(self) -> str | None:
-        """The composition's own limit that stops it before its next step, if any."""
+        """The composition's own limit that stops it before its next step, if any.
+
+        None while a paused step is still to be carried on, whatever the
+        limits: its own run checks them, and answers its waiting calls as not
+        run if one is reached, so its history stays whole.
+        """
         if self.paused:
-            # A paused step is carried on first, whatever the limits: its own
-            # run checks them, and answers its waiting calls as not run if one
-            # is reached, so its history stays whole.
             return None
         if self.stopped is None:
             if self.spend.reached(self.composition.budget) is not None:
@@ -1659,6 +1650,27 @@ def position(given: Any, taint: Carried, **where: Any) -> dict[str, Any]:
     return {**where, "given": as_text(given), "taint": to_data(taint)}
 
 
+def distinct_members(agents: Iterable[Agent], name: str) -> list[Agent]:
+    """``agents`` as a list, each a harness Agent with a name of its own,
+    which is not the composition's ``name`` either: parameters are named by
+    them."""
+    members = list(agents)
+    named: set[str] = set()
+    for member in members:
+        if not isinstance(member, Agent):
+            raise TypeError(
+                f"a composition's steps are harness Agents, not {type(member).__name__}"
+            )
+        if member.name in named or member.name == name:
+            raise ValueError(
+                f"{member.name!r} names two members of composition {name!r}; each member "
+                "is a different agent, and each agent, and the composition, needs a name of "
+                "its own, as their parameters are named by them"
+            )
+        named.add(member.name)
+    return members
+
+
 def require_prices(budget: Budget | None, agents: Iterable[Agent], name: str) -> None:
     """Refuse a cost budget with no known price for a model one of ``agents``,
     or a sub-agent below one, can answer with (or be tuned to)."""
@@ -1712,21 +1724,35 @@ def transcript_lines(run: _Run, given: Any) -> list[str]:
     for message in messages:
         shown = public(message)
         if shown.role == "assistant":
-            if shown.text:
-                lines.append(f"{name}: {shown.text}")
-            for call in shown.tool_calls:
-                called[call.id] = call.name
-                arguments = (
-                    f" with {render_result(dict(call.arguments))[0]}" if call.arguments else ""
-                )
-                lines.append(f"{name} called {call.name}{arguments}")
-            continue
-        for result in shown.tool_results:
-            tool = called.get(result.tool_use_id, "a tool")
-            verb = "answered with an error" if result.is_error else "returned"
-            lines.append(f"{tool} {verb}: {result.content}")
-        if shown.text:
-            lines.append(f"user: {shown.text}")
+            lines.extend(assistant_lines(name, shown, called))
+        else:
+            lines.extend(reply_lines(shown, called))
+    return lines
+
+
+def assistant_lines(name: str, shown: Message, called: dict[str, str]) -> list[str]:
+    """Agent ``name``'s turn ``shown`` as lines of text: its text, then each
+    call it made, whose tool's name goes in ``called`` by the call's id."""
+    lines: list[str] = []
+    if shown.text:
+        lines.append(f"{name}: {shown.text}")
+    for call in shown.tool_calls:
+        called[call.id] = call.name
+        arguments = f" with {render_result(dict(call.arguments))[0]}" if call.arguments else ""
+        lines.append(f"{name} called {call.name}{arguments}")
+    return lines
+
+
+def reply_lines(shown: Message, called: dict[str, str]) -> list[str]:
+    """A user turn ``shown`` as lines of text: what each tool returned (named
+    from ``called``), then any text."""
+    lines: list[str] = []
+    for result in shown.tool_results:
+        tool = called.get(result.tool_use_id, "a tool")
+        verb = "answered with an error" if result.is_error else "returned"
+        lines.append(f"{tool} {verb}: {result.content}")
+    if shown.text:
+        lines.append(f"user: {shown.text}")
     return lines
 
 

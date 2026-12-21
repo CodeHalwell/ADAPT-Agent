@@ -1506,6 +1506,22 @@ def positive_int(label: str, value: Any, *, allow_zero: bool = False) -> None:
         raise ValueError(f"{label} must be an integer >= {low}, not {value!r}")
 
 
+def check_type(label: str, value: Any, kind: type) -> None:
+    """Refuse ``value`` unless it is ``None`` or a ``kind``."""
+    if value is not None and not isinstance(value, kind):
+        raise TypeError(f"{label} must be a {kind.__name__}, not {type(value).__name__}")
+
+
+def check_seconds(max_seconds: Any) -> None:
+    """Refuse a wall-clock limit that is neither ``None`` nor a positive number."""
+    if max_seconds is not None and (
+        isinstance(max_seconds, bool)
+        or not isinstance(max_seconds, (int, float))
+        or not max_seconds > 0
+    ):
+        raise ValueError(f"max_seconds must be a positive number, not {max_seconds!r}")
+
+
 def unique(values: Iterable[Any]) -> list[Any]:
     out: list[Any] = []
     for value in values:
