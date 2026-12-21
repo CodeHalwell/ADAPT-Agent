@@ -169,8 +169,7 @@ async def cancel_once_blocked(optimizer, agent, data, entered, release):
         await asyncio.sleep(0.001)
     task.cancel()
     await asyncio.sleep(0.01)
-    # The call in flight cannot be interrupted, and the caller does not get
-    # control back while the search thread may still be writing to the agent.
+    # The call in flight runs on: no control back while the thread may still write the agent.
     assert not task.done()
     release.set()
     with pytest.raises(asyncio.CancelledError) as info:
@@ -201,8 +200,10 @@ def test_cancelling_aoptimize_stops_at_the_next_row_and_restores_the_agent():
 
 
 def test_a_timeout_around_aoptimize_restores_the_agent_and_leaves_the_partial_result():
-    # ``asyncio.wait_for`` cancels the call and raises TimeoutError in its
-    # place, so the partial result cannot travel on the exception.
+    """``asyncio.wait_for`` cancels the call and raises ``TimeoutError`` in its place.
+
+    So the partial result cannot travel on the exception.
+    """
     state, _calls, agent, _entered, release = blocking_agent()
     optimizer = GridSearchOptimizer(harness())
 
@@ -220,8 +221,7 @@ def test_a_timeout_around_aoptimize_restores_the_agent_and_leaves_the_partial_re
 
 
 def test_a_pipeline_stage_does_not_swallow_a_cancellation():
-    # A stage that raises an ``Exception`` is skipped and the pipeline goes on;
-    # a cancellation must not be mistaken for one.
+    """A stage that raises an ``Exception`` is skipped; a cancellation must not pass for one."""
     state, calls, agent, entered, release = blocking_agent()
     pipeline = PipelineOptimizer(
         harness(),
@@ -417,8 +417,7 @@ def test_a_budget_is_checked_before_every_proposer_judge_call(limit, calls_allow
     state, _calls, agent = prompt_agent(("BAD",))
     result = llm_ascent(provider, **limit).optimize(agent, rows(10))
 
-    # The agent reports no usage, so the judge is the only spender: the limit
-    # is crossed by a judge call and the next one is never made.
+    # The judge is the only spender: a judge call crosses the limit and the next is never made.
     assert provider.calls == calls_allowed
     assert result.usage["proposer_calls"] == calls_allowed
     assert result.budget_exhausted.startswith(next(iter(limit)))
@@ -532,8 +531,7 @@ def test_tool_suggestions_are_counted_and_skipped_once_a_budget_is_spent():
 
 
 def test_token_totals_are_counted_per_source():
-    # An agent that reports only a total used to vanish from the count as soon
-    # as a judge reported the input/output split.
+    """An agent reporting only a total used to vanish from the count once a judge split its own."""
     budget = _Budget()
     budget.usage = {
         "total_tokens": 1000.0,
@@ -567,8 +565,7 @@ def test_a_cv_run_interrupted_inside_a_fold_keeps_that_folds_trials():
     partial = info.value.partial_result
 
     assert state["a.prompt"] == "BAD"
-    # Fold one ran its whole grid; fold two had measured three configurations
-    # when the interrupt landed in its fourth. Those three used to be thrown away.
+    # Fold one ran its whole grid; fold two's three measured configurations used to be lost.
     assert [t.config["a.prompt"] for t in partial.history] == [
         *("BAD", "B1", "GOOD", "B3", "B4", "B5"),
         *("BAD", "B1", "GOOD"),
@@ -627,8 +624,7 @@ def test_the_adjusted_floor_grows_with_the_number_of_candidates():
 
 
 def test_no_gain_below_the_adjusted_floor_passes_the_adjusted_test():
-    # Twelve rows, so both the floor and the test enumerate every sign
-    # assignment and the bound is exact.
+    """Twelve rows: the floor and the test enumerate every sign pattern, so the bound is exact."""
     rng = random.Random(4)
     checked = 0
     for _ in range(40):
@@ -762,8 +758,7 @@ def test_measures_separate_the_agents_spend_from_the_judges():
     assert measure(both, "total_cost") == pytest.approx(2.25)
     assert measure(both, "total_tokens") == 495
 
-    # ``total_tokens`` is also a usage key some agents report. With no judge
-    # usage it still reads exactly that figure.
+    # Some agents report ``total_tokens`` themselves: with no judge usage it reads that figure.
     own = dataclasses.replace(report, usage={"total_tokens": 77.0, "input_tokens": 70.0})
     assert measure(own, "total_tokens") == 77.0
     assert measure(own, "total_cost") is None

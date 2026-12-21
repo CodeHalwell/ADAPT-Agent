@@ -71,6 +71,11 @@ def test_the_signature_still_sees_a_change_to_the_scoring_code(changed):
 
 @pytest.mark.slow
 def test_the_harness_signature_is_the_same_in_every_process(tmp_path):
+    """Three processes agree, though their different hash seeds reorder sets.
+
+    They share a fresh bytecode cache, so the first compiles every module
+    from source and the others load them from ``.pyc``.
+    """
     (tmp_path / "user_metrics.py").write_text(METRIC)
     script = textwrap.dedent("""
         import user_metrics
@@ -84,8 +89,6 @@ def test_the_harness_signature_is_the_same_in_every_process(tmp_path):
         metrics.append(Metric("mine", user_metrics.score))
         print(harness_signature(EvaluationHarness(metrics, primary_metric="mine")))
         """)
-    # A fresh bytecode cache: the first run compiles every module from source,
-    # the second loads them from .pyc. Different hash seeds reorder sets.
     cache = tmp_path / "pycache"
     signatures = {
         subprocess.run(
@@ -147,8 +150,7 @@ def test_a_crashed_run_resumes_after_an_unrelated_edit(tmp_path):
 
     clean = run("clean.jsonl")
     assert clean.returncode == 0, clean.stderr
-    # Late enough that more than one evaluation is stored: the first is always
-    # measured again to check that it reproduces.
+    # Late enough to store several evaluations: the first is always re-measured to check it.
     assert run("resume.jsonl", CRASH_AT="40").returncode == 3
     script.write_text("# Retrying after the crash.\n\n" + SCRIPT)
     resumed = run("resume.jsonl")

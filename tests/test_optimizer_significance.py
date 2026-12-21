@@ -157,8 +157,7 @@ def test_a_knob_with_no_effect_is_almost_never_reported_as_an_improvement(build)
         applied += bool(result.best_config)
         assert result.nondeterministic is True
         assert result.repeats == DEFAULT_NONDETERMINISTIC_REPEATS
-    # Before: 31/40 grid runs claimed a gain. The rate must now sit at or
-    # under alpha (0.05) within noise: at most 2 of 20.
+    # Before: 31/40 grid runs claimed a gain. Now at or under alpha (0.05) within noise: 2 of 20.
     assert false_accepts <= 2
     assert applied <= 2
 
@@ -171,8 +170,7 @@ def test_a_no_op_config_is_not_applied_through_the_validation_gate():
             agent, rows(10), val_dataset=rows(10, prefix="v")
         )
         applied += bool(result.best_config)
-    # Before: 16/40 -- the gate only rejected regressions, and a no-op does
-    # not regress.
+    # Before: 16/40, as the gate only rejected regressions and a no-op does not regress.
     assert applied <= 2
 
 
@@ -286,12 +284,15 @@ def test_a_deterministic_target_is_measured_once_per_configuration():
 
 
 def test_repeats_are_real_re_runs_interleaved_with_the_incumbent():
+    """Passes: the baseline once (no detection when repeats is explicit), then each trial.
+
+    Two trials ({x}: the baseline state, {y}) x 2 repeats x (incumbent +
+    challenger), then, when something won, the final verdict: 2 repeats x
+    (tuned + untuned).
+    """
     calls, agent = counting_noisy_agent({"x": 0.5, "y": 0.5})
     n = 6
     GridSearchOptimizer(harness(), repeats=2).optimize(agent, rows(n))
-    # baseline (1 pass, no detection when repeats is explicit) + two trials
-    # ({x}: the baseline state, {y}) x 2 repeats x (incumbent + challenger)
-    # + the final verdict: 2 repeats x (tuned + untuned) when something won.
     trial_passes = 2 * 2 * 2
     assert calls["n"] in {n * (1 + trial_passes), n * (1 + trial_passes + 4)}
 
@@ -328,8 +329,10 @@ def prompt_agent(right_on):
 
 
 def test_a_config_that_only_ties_on_held_out_data_is_not_applied():
-    # Wins every training row, but the untuned agent is already perfect on the
-    # held-out rows: there is no held-out gain, only an absence of regression.
+    """It wins every training row, but the untuned agent is already perfect on the held-out rows.
+
+    There is no held-out gain, only an absence of regression.
+    """
     held_out = rows(6, prefix="v")
     state, agent = prompt_agent(right_on={f"v{i}" for i in range(6)})
     result = GridSearchOptimizer(harness()).optimize(agent, rows(8), val_dataset=held_out)
@@ -431,8 +434,7 @@ def test_a_truncated_grid_sweeps_every_knob_instead_of_the_first():
             knob(state, "a.y", candidates=[0, 1, 2, 3, 4]),
         ],
     )
-    # Fixing only one knob gains nothing here, so no single change wins:
-    # the point is that both knobs were *tried*.
+    # No single knob's change gains anything here: the point is that both knobs were *tried*.
     result = GridSearchOptimizer(harness(), max_evals=10).optimize(agent, rows(6, expected="ok"))
     tried_x = {t.config["a.x"] for t in result.history if "a.x" in t.config}
     tried_y = {t.config["a.y"] for t in result.history if "a.y" in t.config}

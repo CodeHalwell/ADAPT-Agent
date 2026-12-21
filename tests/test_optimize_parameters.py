@@ -209,8 +209,7 @@ def test_enumerate_numeric_with_step():
 
 
 def test_enumerate_numeric_with_zero_step_does_not_hang():
-    # step of 0 is falsy -> `if self.step:` False -> numeric_points path.
-    # (0.0, 2.0) are float literals -> values stay float (continuous).
+    """A zero step is falsy, so ``numeric_points`` applies; float bounds keep the values float."""
     p = make_param(bounds=(0.0, 2.0), step=0)
     out = p.enumerate_candidates(numeric_points=5)
     assert out == [0.0, 0.5, 1.0, 1.5, 2.0]
@@ -232,9 +231,10 @@ def test_enumerate_integer_bounds_coerced_without_step():
 
 
 def test_enumerate_integer_bounds_with_non_integer_step_no_int_collapse():
-    # A non-integral step disables the int-collapse: values pass through
-    # round(raw, 6). The starting `low` (an int) stays int; stepped values
-    # become floats.
+    """A non-integral step disables the int collapse: values pass through ``round(raw, 6)``.
+
+    The starting ``low`` (an int) stays an int; stepped values become floats.
+    """
     p = make_param(bounds=(0, 1), step=0.5)
     out = p.enumerate_candidates()
     assert out == [0, 0.5, 1.0]
@@ -461,8 +461,7 @@ def test_restore_raises_when_a_value_could_not_be_put_back():
     with pytest.raises(ParameterWriteError, match="NOT in the state"):
         s.restore({"p": "fallback"})
     assert p.value == "orig"
-    # A setter that fails on a value the parameter already holds restored nothing
-    # and lost nothing.
+    # A setter failing on a value the parameter already holds restores nothing and loses nothing.
     s.restore({"p": "orig"})
 
 
