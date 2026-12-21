@@ -165,7 +165,9 @@ gate yourself: pass `tool_policy=` to an adapter or to a framework binding
 (`governance_middleware`, `governance_capability`, `governance_plugin`, ...) and
 it applies the same verdicts inside the framework's own tool loop, mapping an
 `"ask"` to that framework's approval mechanism. See the
-[Framework Guides](frameworks/index.md).
+[Framework Guides](frameworks/index.md). If you have no framework, pass the gate
+to an agent in ADAPT-Agent's own [harness](harness.md), which checks every tool
+call and result with it.
 
 ## 6. Add observability
 
