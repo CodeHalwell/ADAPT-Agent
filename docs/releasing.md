@@ -28,7 +28,7 @@ Every action in the workflows is pinned to a **full commit SHA**, with the
 release it corresponds to in a trailing comment:
 
 ```yaml
-- uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+- uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 ```
 
 A tag can be moved to different code after you reviewed it; a commit cannot,
@@ -57,8 +57,10 @@ with a uv too old to attest.
 
 **What gates a release.** The release reuses `ci.yml`, so everything that
 guards `main` guards a release: lint and type checks, the test matrix on
-Python 3.11–3.14, the suite against each real framework at its latest release,
-the mutation check, the docs build, the minimum-dependency run, a wheel
+Python 3.11–3.14, the suite against each real framework at its latest release
+and at the minimum its extra declares, the provider contract tests against the
+real model SDKs, the vulnerability audit of the runtime dependencies, the
+mutation check, the docs build, the minimum-dependency run, a wheel
 installed and exercised on Linux, macOS and Windows, and the suite run from the
 unpacked sdist. Note that the framework jobs install *latest* releases: a
 breaking release of a framework can therefore hold up a release of this library
@@ -69,9 +71,12 @@ that has not changed.
 
 ## One-time setup
 
+`adapt-agent` has been on PyPI since 0.3.0, so steps 1 and 2 are done for this
+repository. They are kept here in case either has to be set up again.
+
 ### 1. Create the trusted publisher on PyPI
 
-`adapt-agent` has not been published yet, so the first release uses a **pending
+`adapt-agent` was not on PyPI before its first release, so that release used a **pending
 publisher** (a trusted publisher for a project that does not exist on PyPI yet;
 it becomes a normal one the moment the first upload lands).
 
@@ -94,9 +99,8 @@ common cause of a first release failing with an authentication error.
 
 In the repository, go to **Settings → Environments → New environment** and
 create one named `pypi`. Nothing else is required, but this is a good place to
-add a **required reviewer** so a human has to approve the publish step — the
-tag then triggers the pipeline and waits for that approval before anything
-reaches PyPI.
+add a **required reviewer** so a human has to approve the publish step — a
+release then waits for that approval before anything reaches PyPI.
 
 ### 3. (Optional) The same again for TestPyPI
 
@@ -144,6 +148,9 @@ the repository until there is a site to link to.
    disagrees with it.
 2. **Update `CHANGELOG.md`.** Rename the `[Unreleased]` heading to the new
    version with today's date, and open a fresh `[Unreleased]` section above it.
+   Update the compare links at the foot of the file to match. For a new minor
+   version, also move the supported-versions table in `SECURITY.md` forward; a
+   test fails until it is.
 3. **Merge that to `main`** through the usual PR flow. Merging is what starts
    the release: the workflow asks PyPI whether the new version exists yet, and
    publishes it when it does not.
