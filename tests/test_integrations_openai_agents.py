@@ -402,9 +402,11 @@ def test_a_pending_ask_is_not_refused_by_a_pre_approval_guardrail_pass(oa):
 
 
 def test_one_tools_cached_verdict_is_never_spent_on_another_tool(oa):
-    # One governor serves every tool on the agent. A paused `search` call left
-    # an "allow" behind; a `nuke` call reusing its id and arguments must still
-    # meet the deny rule rather than collect that verdict.
+    """One governor serves every tool on the agent.
+
+    A paused ``search`` call left an "allow" behind; a ``nuke`` call reusing its
+    id and arguments must still meet the deny rule rather than collect that verdict.
+    """
     search, nuke = _FunctionTool("search", needs_approval=True), _FunctionTool("nuke")
     oa.govern_tools([search, nuke], tool_policy=ToolPolicy(deny=["nuke"]))
     guards = {"tool_input_guardrails": nuke.tool_input_guardrails}
@@ -429,8 +431,10 @@ def test_a_pending_ask_for_one_tool_does_not_wave_another_through(oa):
 
 
 def test_a_cached_verdict_is_not_reused_once_the_policy_state_has_changed(oa):
-    # An abandoned run leaves its verdict behind. A later run that reuses the
-    # call id under different session state is judged afresh.
+    """An abandoned run leaves its verdict behind.
+
+    A later run that reuses the call id under different session state is judged afresh.
+    """
     policy = PolicyEnforcer()
     policy.add_rule("low", "d", "tool['name'] == 'wire' and state['tier'] == 'low'", "block")
     wire = _FunctionTool("wire", needs_approval=True)
@@ -520,8 +524,7 @@ def test_the_tool_backstop_skips_governed_tools_and_stops_the_rest(oa):
     oa.govern_tools(governed, firewall=firewall, tool_policy=ToolPolicy(deny=["nuke"]))
 
     asyncio.run(hooks.on_tool_start(_ToolContext("nuke"), None, governed))  # its own seam decides
-    # ...but only a seam under the same controls: a gate that knows nothing of
-    # the hooks' tool policy does not excuse them from applying it.
+    # ...but only a seam under the same controls: a gate without the hooks' policy is no excuse.
     elsewhere = _FunctionTool("nuke")
     oa.govern_tools(elsewhere, firewall=make_firewall())
     with pytest.raises(SecurityBlockedError):
@@ -892,8 +895,7 @@ def test_a_handoff_the_tool_policy_denies_is_hidden_and_cannot_be_taken(oa):
     oa.govern_tools(triage, tool_policy=ToolPolicy(allow=["lookup", "transfer_to_support"]))
 
     bare, kept = triage.handoffs
-    # The bare agent became a real Handoff, so it has a seam to govern; the
-    # listed one was governed as a copy, the caller's object left as it was.
+    # A bare agent becomes a Handoff (a seam to govern); a listed one is governed as a copy.
     assert isinstance(bare, _Handoff) and isinstance(kept, _Handoff) and kept is not listed
     assert kept.tool_name == listed.tool_name and listed.is_enabled is True
     assert asyncio.run(bare.is_enabled(None, triage)) is False  # not offered to the model
@@ -1071,8 +1073,7 @@ def test_run_hooks_do_not_screen_the_models_own_tool_requests_as_input(oa):
         "arguments": '{"cmd": "FORBIDDEN"}',
         "call_id": "c1",
     }
-    # The model asked for this in this run; the call was refused at the tool
-    # seam and stays in the history.
+    # The model asked for this in this run; refused at the tool seam, it stays in the history.
     asyncio.run(hooks.on_llm_end(run, None, types.SimpleNamespace(output=[call])))
     refused = [
         {"role": "user", "content": "hi"},
@@ -1154,8 +1155,7 @@ def test_governing_one_agent_does_not_govern_the_agents_that_share_its_handoffs(
     handoffs = [shared]
     strict, lax = _Agent("strict", handoffs=handoffs), _Agent("lax", handoffs=handoffs)
     oa.govern_tools(strict, tool_policy=ToolPolicy(deny=["transfer_to_*"]))
-    # The list both agents were built with -- as `Agent.clone()` shares it -- and
-    # the Handoff in it are untouched.
+    # The list both agents share (as `Agent.clone()` shares it) and its Handoff are untouched.
     assert lax.handoffs is handoffs and handoffs == [shared] and shared.is_enabled is True
     oa.govern_tools(lax, tool_policy=ToolPolicy(allow=["transfer_to_support"]))
     (denied,), (allowed,) = strict.handoffs, lax.handoffs
@@ -1194,8 +1194,7 @@ def test_a_response_that_arrives_only_in_its_completion_event_is_screened(oa):
     assert isinstance(error, SecurityBlockedError) and source.cancelled is True
     assert [e.data.type for e in got] == ["response.created"]
 
-    # Only the output is judged: not the echoed instructions, nor a tool request
-    # (the tool seam's to decide).
+    # Only the output is judged: not echoed instructions, nor a tool request (the tool seam's).
     clean = _FakeStream([raw("response.created"), completed("hello")])
     got, error = drain(oa.govern_stream(clean, firewall=make_firewall()))
     assert error is None and len(got) == 2

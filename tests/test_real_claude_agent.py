@@ -8,7 +8,10 @@ objects, the callbacks are called with inputs shaped exactly like the SDK's
 against the SDK's output TypedDicts -- so a key the SDK renames fails here.
 
 The last section goes one step further and drives the SDK's own client and
-control protocol against a stand-in for the CLI process.
+control protocol against a stand-in for the CLI process: the hooks are
+registered by the real ``initialize`` request and invoked by real
+``hook_callback`` / ``can_use_tool`` requests, and what is checked is what the
+SDK writes back on the wire. Only the CLI process on the other end is replaced.
 
 What is NOT verified here: how the CLI acts on these outputs (that ``deny``
 stops a tool, that ``updatedToolOutput`` reaches the model, that a hook timeout
@@ -45,9 +48,12 @@ BASE = {"session_id": "s1", "transcript_path": "/tmp/t.jsonl", "cwd": "/work"}
 
 
 def hints(td: Any) -> dict[str, Any]:
-    # typing_extensions' version strips its own ``NotRequired`` wrapper; on
-    # Python 3.13 the standard one leaves it in place and the literal's values
-    # are then one level further down.
+    """The type hints of a TypedDict, through ``typing_extensions``.
+
+    typing_extensions' version strips its own ``NotRequired`` wrapper; on
+    Python 3.13 the standard one leaves it in place and the literal's values
+    are then one level further down.
+    """
     import typing_extensions
 
     return typing_extensions.get_type_hints(td)
@@ -338,8 +344,7 @@ def test_a_poisoned_result_is_replaced_not_merely_flagged() -> None:
     assert out["decision"] == "block" and "[assistant]" in out["reason"]
     replacement = out["hookSpecificOutput"]["updatedToolOutput"]
     assert not any(POISON in text for text in strings(replacement))
-    # Same shape, benign sibling untouched: the SDK keeps the original when a
-    # built-in tool's replacement does not match its schema.
+    # Same shape, benign sibling untouched: the SDK drops a replacement off the tool's schema.
     assert replacement["content"][1] == {"type": "text", "text": "ok"}
     assert [b["type"] for b in replacement["content"]] == ["text", "text"]
 
@@ -638,12 +643,6 @@ def test_a_plain_query_function_is_not_mistaken_for_a_client() -> None:
 
 
 # -- the SDK's own control protocol, against a stand-in for the CLI ----------------------
-#
-# Everything above calls the hook callbacks directly. These go through the SDK's
-# client and its control protocol instead: the hooks are registered by the real
-# `initialize` request and invoked by real `hook_callback` / `can_use_tool`
-# requests, and what is checked is what the SDK writes back on the wire. Only
-# the CLI process on the other end is replaced.
 
 
 class _FakeCLI(sdk.Transport):

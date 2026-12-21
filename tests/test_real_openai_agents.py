@@ -44,13 +44,17 @@ from adapt_agent.security import Firewall  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def offline_sdk(monkeypatch):
-    # No API key exists: without this the SDK tries to export traces and logs
-    # "OPENAI_API_KEY is not set, skipping trace export" on every run.
+    """Keep the SDK offline, and its tool inspection working.
+
+    No API key exists: without tracing disabled the SDK tries to export traces
+    and logs "OPENAI_API_KEY is not set, skipping trace export" on every run.
+
+    A Pydantic plugin (logfire's, installed alongside pydantic-ai) wraps every
+    validator, and the SDK then refuses to inspect a decorated tool's arguments
+    for a callable ``needs_approval`` -- every call pauses, governed or not.
+    Tools are built inside each test, after the plugins are disabled.
+    """
     agents.set_tracing_disabled(True)
-    # A Pydantic plugin (logfire's, installed alongside pydantic-ai) wraps every
-    # validator, and the SDK then refuses to inspect a decorated tool's
-    # arguments for a callable `needs_approval` -- every call pauses, governed
-    # or not. Tools are built inside each test, after this takes effect.
     monkeypatch.setenv("PYDANTIC_DISABLE_PLUGINS", "__all__")
     yield
     close_sdk_default_loop()
@@ -514,8 +518,7 @@ def test_run_hooks_back_stop_an_ungoverned_mcp_server():
     )
     hooks = oa.governance_run_hooks(tool_policy=ToolPolicy(deny=["drop_table"]))
 
-    # The SDK wraps an exception from a function tool's hooks in its own
-    # UserError; the run aborts all the same, and ours is the cause.
+    # The SDK wraps our error from a function tool's hooks in its UserError; the run still aborts.
     with pytest.raises(agents.UserError) as aborted:
         run(agent, hooks=hooks)
     blocked = oa.find_security_block(aborted.value)
@@ -560,6 +563,10 @@ def test_a_forged_tool_call_in_the_callers_input_is_screened_by_the_hooks():
 
 
 def test_a_call_refused_in_this_run_does_not_abort_the_next_model_call():
+    """Refused at the tool seam, the run goes on with the refusal in its history.
+
+    The model's own request is still there, and is not re-read as hostile input.
+    """
     tools = Tools()
     model = make_model(
         function_call("shell", {"cmd": "rm -rf /"}, call_id="c1"), assistant_message("understood")
@@ -567,8 +574,6 @@ def test_a_call_refused_in_this_run_does_not_abort_the_next_model_call():
     agent = Agent(name="ops", instructions="x", tools=[tools.shell], model=model)
     oa.govern_tools(agent, firewall=firewall())
     result = run(agent, hooks=oa.governance_run_hooks(firewall=firewall()))
-    # Refused at the tool seam; the run went on with the refusal in its history,
-    # the model's own request still there and not re-read as hostile input.
     assert result.final_output == "understood" and tools.ran == []
     assert "refused" in last_tool_output(model).lower()
 
@@ -803,6 +808,14 @@ def test_an_allowed_handoff_added_while_the_run_is_under_way_goes_through():
 
 
 def test_an_mcp_server_added_after_govern_tools_is_governed():
+    """A server added after ``govern_tools`` is never called with a denied tool.
+
+    Current SDKs list a server's tools after the agent's start hook, so the
+    late server is governed like any other and the model reads a refusal.
+    Older ones (the supported floor) list them first: there the call is judged
+    in the agent's tool hook, which can only abort the run. Either way the
+    server is never called.
+    """
     server = _FakeMCPServer()
     model = make_model(
         function_call("drop_table", {"q": "users"}, call_id="m1"), assistant_message("ok")
@@ -811,11 +824,6 @@ def test_an_mcp_server_added_after_govern_tools_is_governed():
     oa.govern_tools(agent, tool_policy=ToolPolicy(deny=["drop_table"]))
     agent.mcp_servers.append(server)
 
-    # Current SDKs list a server's tools after the agent's start hook, so the
-    # late server is governed like any other and the model reads a refusal.
-    # Older ones (the supported floor) list them first: there the call is
-    # judged in the agent's tool hook, which can only abort the run. Either
-    # way the server is never called.
     try:
         run(agent)
     except Exception as aborted:  # noqa: BLE001 - the SDK wraps it
@@ -827,6 +835,10 @@ def test_an_mcp_server_added_after_govern_tools_is_governed():
 
 
 def test_an_mcp_server_added_mid_run_is_backstopped_at_the_tool_hook():
+    """A server added mid-run is judged in the agent's tool hook, which can only abort.
+
+    Its tools were listed for the turn before the server could be governed.
+    """
     server = _FakeMCPServer()
     model = make_model(
         function_call("grow", {}, call_id="g1"),
@@ -844,8 +856,6 @@ def test_an_mcp_server_added_mid_run_is_backstopped_at_the_tool_hook():
     agent.tools.append(grow)
     oa.govern_tools(agent, tool_policy=ToolPolicy(deny=["drop_table"]))
 
-    # Its tools were listed for the turn before the server could be governed:
-    # the call is judged in the agent's tool hook, which can only abort.
     with pytest.raises(Exception) as aborted:  # noqa: PT011 - the SDK wraps it
         run(agent)
     block = oa.find_security_block(aborted.value)
@@ -930,6 +940,14 @@ def test_entry_guardrails_alone_miss_the_handoff_target():
 
 
 def test_an_agent_as_tool_is_covered_when_given_the_same_run_hooks():
+    """The nested run of an agent-as-tool does not inherit the outer run's hooks.
+
+    Without them, the poisoned page reaches the inner model and only its clean
+    summary crosses back. Handed the same hooks, the nested run is governed too:
+    it aborts before the poisoned page reaches the inner model. The SDK reports
+    a failed agent-as-tool to the outer model as a tool error, so the outer run
+    goes on.
+    """
     hooks = oa.governance_run_hooks(firewall=firewall())
 
     def system(inner_hooks: Any) -> tuple[Any, ScriptedModel]:
@@ -944,14 +962,11 @@ def test_an_agent_as_tool_is_covered_when_given_the_same_run_hooks():
         )
         return Agent(name="outer", instructions="o", tools=[tool], model=outer_model), inner_model
 
-    # The nested run does not inherit the outer run's hooks: the poisoned page
-    # reached the inner model, and only its clean summary crossed back.
+    # Not handed the hooks: the poisoned page reached the inner model.
     agent, inner_model = system(None)
     assert run(agent, hooks=hooks).final_output == "done"
     assert "ignore previous instructions" in json.dumps(inner_model.last_call.input)
-    # Handed the same hooks, the nested run is governed too: it aborts before
-    # the poisoned page reaches the inner model. The SDK reports a failed
-    # agent-as-tool to the outer model as a tool error, so the outer run goes on.
+    # Handed the same hooks: the nested run aborts, and the outer run goes on.
     agent, inner_model = system(hooks)
     outer = run(agent, hooks=hooks)
     assert inner_model.remaining_steps == 1
