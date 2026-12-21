@@ -294,6 +294,8 @@ Each gate has its own exit code, so a failing build says why. See
 - [Optimization & Evaluation](optimization.md) — optimizers, the significance
   test, multi-agent systems, per-framework introspection.
 - [Framework guides](frameworks/index.md) — a worked example per framework.
+- [Agent Harness](harness.md) — build an agent on ADAPT-Agent's own loop, which
+  the steps above then score and tune with no adapter (experimental).
 - [Governance Quick Start](governance-quickstart.md) — firewall, policy rules
   and tool-call governance for the agent you have just tuned.
 - [CLI](cli.md) — every command, flag and exit code.

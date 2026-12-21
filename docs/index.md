@@ -21,6 +21,10 @@ Both halves work with agents built on LangGraph / LangChain, Pydantic AI,
 CrewAI, the OpenAI Agents SDK, the Claude Agent SDK, Google ADK and Microsoft
 Agent Framework, or with any Python callable.
 
+If you don't have an agent yet, you can build one here. The
+[agent harness](harness.md) (experimental) runs the agent loop itself, with the
+guardrails and the measurements built in.
+
 !!! note "About the name"
     ADAPT stands for **A**gent **D**evelopment, **A**ssessment, **P**rotection & **T**uning.
     The library began as a guardrails toolkit, when the name stood for
@@ -38,6 +42,7 @@ Agent Framework, or with any Python callable.
 | Understand the optimizers and what "improved" means | [Optimization & Evaluation](optimization.md) |
 | Gate CI on an eval score | [CLI: Gating CI](cli.md#gating-ci) |
 | See it with my framework | [Framework Guides](frameworks/index.md) |
+| Build an agent on ADAPT-Agent's own loop | [Agent Harness](harness.md) (experimental) |
 | Add guardrails to an agent | [Governance Quick Start](governance-quickstart.md) |
 | Know what the guardrails do *not* catch | [Security Model](security.md) |
 
@@ -62,6 +67,9 @@ pip install "adapt-agent[judges]"                      # all three
 
 # A regex engine with a timeout, for dataset rows that carry their own pattern
 pip install "adapt-agent[regex]"
+
+# MCP tools for the agent harness
+pip install "adapt-agent[mcp]"
 
 # Agent frameworks -- one per environment
 pip install "adapt-agent[langgraph]"                   # LangGraph

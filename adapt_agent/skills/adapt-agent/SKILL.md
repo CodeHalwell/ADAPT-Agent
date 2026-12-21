@@ -1,6 +1,6 @@
 ---
 name: adapt-agent
-description: Evaluate, guard, and optimize LLM agents built with LangGraph, Microsoft Agent Framework, Google ADK, Pydantic AI, CrewAI, the OpenAI Agents SDK, or the Claude Agent SDK, using the ADAPT-Agent Python library. Use when writing or running agent evals against a golden dataset (text, numeric, regex, JSON, tool-call trajectory, multi-turn, or LLM-as-judge scoring) and gating CI on them, when adding guardrails to an agent (governing tool calls with allow/deny/approval policy, prompt-injection firewall, policy rules, trust and taint tracking, OpenTelemetry tracing), or when automatically tuning an agent's prompts, models, hyperparameters, or tools against a dataset.
+description: Evaluate, guard, and optimize LLM agents built with LangGraph, Microsoft Agent Framework, Google ADK, Pydantic AI, CrewAI, the OpenAI Agents SDK, or the Claude Agent SDK, using the ADAPT-Agent Python library. Use when writing or running agent evals against a golden dataset (text, numeric, regex, JSON, tool-call trajectory, multi-turn, or LLM-as-judge scoring) and gating CI on them, when adding guardrails to an agent (governing tool calls with allow/deny/approval policy, prompt-injection firewall, policy rules, trust and taint tracking, OpenTelemetry tracing), or when automatically tuning an agent's prompts, models, hyperparameters, or tools against a dataset. Also use when building an agent on ADAPT-Agent's own harness (adapt_agent.harness), a governed tool-calling loop.
 license: MIT
 ---
 
@@ -10,7 +10,8 @@ ADAPT-Agent adds three capabilities to an LLM agent you already have, without
 rewriting it: **guardrails** (govern what goes in, what comes out, **and which
 tools the agent may call**), **evals** (score it against a golden dataset, gate CI
 on the result), and **optimization** (tune its prompts, models and tools
-automatically, and know whether the gain was real).
+automatically, and know whether the gain was real). If there is no agent yet, its
+own **harness** (experimental) runs one with all three built in.
 
 Every framework object is duck-typed — the library never imports LangGraph,
 Pydantic AI, Google ADK, and so on unless your own code already did.
@@ -40,6 +41,7 @@ LLM judge needs its provider's SDK: `[anthropic]`, `[openai]`, `[gemini]`, or
 | Fail CI when an agent regresses | `adapt evaluate --fail-under ...` — below | [references/evals.md](references/evals.md) |
 | Grade open-ended answers | LLM-as-judge — below | [references/evals.md](references/evals.md) |
 | Improve prompts/models/tools automatically | an optimizer — below | [references/optimization.md](references/optimization.md) |
+| Build a new agent with no framework | `adapt_agent.harness.Agent` (experimental) | [references/harness.md](references/harness.md) |
 
 Read the reference file for the task at hand before writing non-trivial code;
 each carries the full API surface, per-framework notes and gotchas:
@@ -60,6 +62,10 @@ each carries the full API surface, per-framework notes and gotchas:
   "improved" means** (paired significance test, repeats, held-out gain,
   small-sample verdict), the validation gate, and the declarative
   `adapt-agent train` config.
+- [references/harness.md](references/harness.md) — building an agent on
+  ADAPT-Agent's own loop: tools, the gate, approvals and pausing, sessions,
+  streaming, typed output, limits, sub-agents and composition, MCP, tuning, and
+  testing with a scripted model.
 
 ## Adding guardrails
 

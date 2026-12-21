@@ -20,8 +20,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 
-#: Every markdown page a user reads: the docs site, the README, and the
-#: per-framework example READMEs (plus the examples index).
+#: Every markdown page a user reads: the docs site, the README, the example READMEs, the skill.
 DOC_FILES: list[Path] = sorted(
     [
         *(ROOT / "docs").rglob("*.md"),
@@ -30,6 +29,7 @@ DOC_FILES: list[Path] = sorted(
         ROOT / "SECURITY.md",
         *(ROOT / "examples").glob("*/README.md"),
         ROOT / "examples" / "README.md",
+        *(ROOT / "adapt_agent" / "skills").rglob("*.md"),
     ]
 )
 

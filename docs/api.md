@@ -739,6 +739,34 @@ Key methods:
 
 ---
 
+## Agent harness (experimental)
+
+`adapt_agent.harness` is outside the recorded public API while it settles, so
+any release may change it. The [harness guide](harness.md) documents all of it;
+this is an index of the names it exports.
+
+| Names | For | Guide |
+| --- | --- | --- |
+| `Agent`, `RunResult`, `GateVerdict` | The agent, and what a run returns. | [Quick start](harness.md#quick-start), [the result](harness.md#the-result) |
+| `tool`, `Tool`, `ToolDefinitionError` | Turning a function into a tool. | [Tools](harness.md#tools) |
+| `RunContext` | Dependencies and state a tool may read and the model never sees. | [Run context](harness.md#dependencies-and-the-run-context) |
+| `Hooks`, `HookContext`, `ModelRequest` | Your own code at fixed points in a run. | [Hooks](harness.md#hooks) |
+| `Approver`, `DEFER`, `PendingCall`, `Checkpoint` | Approving a call, or pausing the run until a person decides. | [Approvals](harness.md#approvals), [pausing and resuming](harness.md#pausing-and-resuming) |
+| `Budget` | A limit on a run's tokens or cost. | [Budgets](harness.md#budgets) |
+| `RetryOutput` | Sending a typed answer back to be corrected. | [Typed output](harness.md#typed-output) |
+| `Event`, `TextEvent`, `TextWithheld`, `ToolStarted`, `ToolFinished`, `Summarized`, `RunFinished` | What a streamed run yields. | [Streaming](harness.md#streaming) |
+| `Session`, `SessionBusyError`, `SessionSaveError` | A conversation carried from run to run. | [Sessions](harness.md#sessions) |
+| `Store`, `MemoryStore`, `FileStore`, `SQLiteStore` | Where sessions, checkpoints and notes are kept. | [Sessions in a store](harness.md#sessions-in-a-store) |
+| `Summarize`, `Summary`, `ServerCompaction`, `ClearToolResults` | Keeping a long conversation inside the context window. | [Context management](harness.md#context-management) |
+| `Memory`, `ContextProvider` | Notes that outlast a run, and other text and tools added to one. | [Memory](harness.md#memory-and-context-providers) |
+| `MCPServer`, `MCPServerError` | Tools from an MCP server. | [MCP tools](harness.md#mcp-tools) |
+| `AgentTool` | What `agent.as_tool()` returns: an agent as another agent's tool. | [Sub-agents](harness.md#sub-agents) |
+| `sequence`, `parallel`, `handoff`, `Composition`, `CompositionResult`, `CompositionCheckpoint` | Several agents run as one. `loop` is in `adapt_agent.harness.composition`. | [Composition](harness.md#composition) |
+| `RunLog` | A JSONL record of each run. | [Run logs](harness.md#run-logs) |
+| `TuningReport` | What `agent.optimize()` returns. | [Tuning in one call](harness.md#tuning-in-one-call) |
+| `ScriptedProvider` | A scripted model, for tests and examples. `reply` and `tool_calls` are in `adapt_agent.harness.testing`. | [Testing](harness.md#testing-with-a-scripted-model) |
+| `Message`, `ModelResponse`, `ToolSpec`, `WITHHELD` | The conversation as the harness holds it, and the placeholder for text the gate withheld. | [Streaming](harness.md#streaming) |
+
 ## Patches & Adapters
 
 ### PatchManager

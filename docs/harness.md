@@ -13,8 +13,9 @@ so:
 
 It is a small loop, not another framework: one agent (or a few, run as a
 [composition](#composition)), your tools (your own functions, or an MCP
-server's), and a model provider, with fallbacks if you want them. It is **experimental** in 0.9.0, and its API may change before it is
-declared stable. The design, including what is planned next, is in
+server's), and a model provider, with fallbacks if you want them. It is
+**experimental** in 0.9.0, and its API may change before it is declared
+stable. The design, including what is planned next, is in
 [`design/harness.md`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/design/harness.md).
 
 ```python
@@ -90,8 +91,25 @@ did not make itself, as it carries no thought signature.
 `agent.run()` is synchronous and works inside a running event loop.
 `await agent.arun()` is the async version.
 
-[`examples/20_harness_offline.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/20_harness_offline.py)
-runs all of this offline on a scripted model.
+### Examples
+
+Each of these runs offline on a scripted model. The
+[examples index](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/README.md#building-an-agent-on-the-harness)
+says more about each.
+
+| Example | Shows |
+|---|---|
+| [`20_harness_offline.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/20_harness_offline.py) | One governed run, then the same agent scored and tuned |
+| [`24_harness_typed_answers.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/24_harness_typed_answers.py) | [Dependencies](#dependencies-and-the-run-context), [typed output](#typed-output) and validators |
+| [`25_harness_chat_session.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/25_harness_chat_session.py) | [Streaming](#streaming), [sessions](#sessions), [state](#session-state), [forking](#forking) and [memory](#memory-and-context-providers) |
+| [`26_harness_hooks_and_taint.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/26_harness_hooks_and_taint.py) | [Hooks](#hooks) and [taint tracking](#taint-tracking) |
+| [`27_harness_long_runs.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/27_harness_long_runs.py) | [Summaries](#summarize), [budgets](#budgets), [retries and fallbacks](#retries-and-fallbacks) |
+| [`28_harness_sub_agents_and_skills.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/28_harness_sub_agents_and_skills.py) | [Sub-agents](#sub-agents) running [at the same time](#running-tools-concurrently), and [skills](#skills) |
+| [`29_harness_mcp_tools.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/29_harness_mcp_tools.py) | [MCP tools](#mcp-tools) from a real server |
+| [`23_harness_pause_resume.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/23_harness_pause_resume.py) | [Pausing for a person and resuming](#pausing-and-resuming) in another process |
+| [`22_harness_composition.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/22_harness_composition.py) | Several agents [run as one](#composition) |
+| [`21_harness_tuning_loop.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/21_harness_tuning_loop.py) | [Run logs](#run-logs) turned into a [tuned config](#tuning-in-one-call) |
+| [`30_harness_lab_assistant.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/30_harness_lab_assistant.py) | A complete agent, which `--model` runs on a real model |
 
 ---
 
@@ -3252,7 +3270,7 @@ all with the GenAI semantic conventions' attributes (Gemini's calls are
 
 ## Not yet available
 
-Not built yet, as the design's roadmap notes under M7:
+Not built yet:
 
 - streaming a composition, with run logs of its own;
 - compositions nested as steps of other compositions.

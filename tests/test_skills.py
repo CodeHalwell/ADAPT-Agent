@@ -390,6 +390,11 @@ _EXAMPLE_OBJECTS = {
     "decision": "adapt_agent.core:ToolDecision",
     "diff": "adapt_agent.evaluation:RunComparison",
     "team": "adapt_agent.optimization:AgentWorkflow",
+    "agent": "adapt_agent.harness:Agent",
+    "session": "adapt_agent.harness:Session",
+    "model": "adapt_agent.harness:ScriptedProvider",
+    "run": "adapt_agent.harness:RunResult",
+    "call": "adapt_agent.core.messages:ToolUseBlock",
 }
 
 #: Names that legitimately are not first-party objects (user code, stdlib,

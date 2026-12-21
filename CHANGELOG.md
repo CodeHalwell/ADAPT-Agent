@@ -19,8 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `OptimizableAgent.from_agent` finds exactly the parameters the agent
   declares: system prompt, model, provider settings such as `effort`, turn
   limit, tool set, tool descriptions and few-shot examples. Its API may change
-  before it is declared stable. See `docs/harness.md` and
-  `examples/20_harness_offline.py`.
+  before it is declared stable. See `docs/harness.md` and examples 20 to 30,
+  which run offline: typed answers, chat sessions, hooks and taint, long runs,
+  sub-agents and skills, MCP tools, pausing, composition, tuning, and a complete
+  agent that `--model` runs on a real model. The bundled agent skill has a
+  `references/harness.md`.
   - `@tool` builds a tool's JSON Schema from its type hints and docstring, and
     validates and converts the model's arguments before the gate or the tool
     sees them.
