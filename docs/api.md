@@ -802,9 +802,10 @@ this is an index of the names it exports.
 | --- | --- | --- |
 | `Agent`, `RunResult`, `GateVerdict` | The agent, and what a run returns. | [Quick start](harness.md#quick-start), [the result](harness.md#the-result) |
 | `tool`, `Tool`, `ToolDefinitionError` | Turning a function into a tool. | [Tools](harness.md#tools) |
+| `PendingCall` | A call that has not run: one a paused run waits on, or one a dry run would have made. | [Dry runs](harness.md#dry-runs), [pausing and resuming](harness.md#pausing-and-resuming) |
 | `RunContext` | Dependencies and state a tool may read and the model never sees. | [Run context](harness.md#dependencies-and-the-run-context) |
 | `Hooks`, `HookContext`, `ModelRequest` | Your own code at fixed points in a run. | [Hooks](harness.md#hooks) |
-| `Approver`, `DEFER`, `PendingCall`, `Checkpoint` | Approving a call, or pausing the run until a person decides. | [Approvals](harness.md#approvals), [pausing and resuming](harness.md#pausing-and-resuming) |
+| `Approver`, `DEFER`, `Checkpoint` | Approving a call, or pausing the run until a person decides. | [Approvals](harness.md#approvals), [pausing and resuming](harness.md#pausing-and-resuming) |
 | `Budget` | A limit on a run's tokens or cost. | [Budgets](harness.md#budgets) |
 | `RetryOutput` | Sending a typed answer back to be corrected. | [Typed output](harness.md#typed-output) |
 | `Event`, `TextEvent`, `TextWithheld`, `ToolStarted`, `ToolFinished`, `Summarized`, `RunFinished` | What a streamed run yields. | [Streaming](harness.md#streaming) |
@@ -916,10 +917,8 @@ From `adapt_agent.optimization`:
 - `MetricNotApplicable` (a `ValueError`) — a metric has nothing to measure on
   this row; the harness leaves the row out of that metric's mean and counts it
   in `EvaluationReport.n_not_applicable`.
-
-`RunPausedError`, in `adapt_agent.optimization.evaluation`, marks a row whose
-[harness](harness.md#evaluation-and-optimisation) run paused for a person. The
-row counts as failed and the run is never resumed.
+- `RunPausedError` — the row's [harness](harness.md#evaluation-and-optimisation)
+  run paused for a person. The row counts as failed and the run is never resumed.
 
 `ProviderResponseError` and its subclasses live in
 `adapt_agent.optimization.providers` (see [Model providers](#model-providers)).

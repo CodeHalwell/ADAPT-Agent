@@ -101,6 +101,8 @@ def test_the_lab_assistant_puts_the_pieces_together():
     assert "conversations kept: ['priya']" in out
     assert "model calls traced: 6" in out
     assert "runs logged: 3" in out
+    assert "would call order_chemical {'name': 'acetone', 'litres': 5} (approval)" in out
+    assert out.count("  orders placed: []") == 1
     assert "evaluation: {'contains': 1.0, 'tool_called': 1.0}" in out
 
 

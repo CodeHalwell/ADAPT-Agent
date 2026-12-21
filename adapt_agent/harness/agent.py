@@ -431,6 +431,7 @@ class Agent:
         *,
         history: Iterable[Message | Mapping[str, Any]] = (),
         deps: Any = None,
+        dry_run: bool = False,
     ) -> RunResult:
         """Run the agent on ``input_data`` and wait for the result.
 
@@ -449,6 +450,16 @@ class Agent:
                 :class:`~adapt_agent.harness.run_context.RunContext`, to hooks
                 and to the ``instructions``. They are never copied and never
                 recorded.
+            dry_run: Run the model and the gate, but no tool. Each call that
+                would have run is answered with a note saying it did not, and
+                listed in :attr:`RunResult.planned
+                <adapt_agent.harness.result.RunResult.planned>`; nobody is
+                asked to approve anything. Tools made with ``read_only=True``
+                run, and a sub-agent's run is a dry run too. Hooks and context
+                providers still run, and can read ``ctx.dry_run``. Nothing is
+                written to the run log or the checkpoint store. It shows what
+                the agent would try first, not what it would do with real
+                results.
 
         Raises:
             SecurityBlockedError: The gate blocked the input or the final
@@ -458,7 +469,9 @@ class Agent:
         """
         previous = messages_from_dicts(history)
         return run_to_completion(
-            lambda: loop.run(self, input_data, previous, sync_model=True, deps=deps)
+            lambda: loop.run(
+                self, input_data, previous, sync_model=True, deps=deps, dry_run=dry_run
+            )
         )
 
     async def arun(
@@ -467,10 +480,16 @@ class Agent:
         *,
         history: Iterable[Message | Mapping[str, Any]] = (),
         deps: Any = None,
+        dry_run: bool = False,
     ) -> RunResult:
         """Async twin of :meth:`run`, using the provider's async client."""
         return await loop.run(
-            self, input_data, messages_from_dicts(history), sync_model=False, deps=deps
+            self,
+            input_data,
+            messages_from_dicts(history),
+            sync_model=False,
+            deps=deps,
+            dry_run=dry_run,
         )
 
     def astream(
@@ -479,6 +498,7 @@ class Agent:
         *,
         history: Iterable[Message | Mapping[str, Any]] = (),
         deps: Any = None,
+        dry_run: bool = False,
     ) -> AsyncGenerator[Event, None]:
         """Run the agent, yielding events as the run goes::
 
@@ -492,20 +512,26 @@ class Agent:
         :class:`~adapt_agent.harness.result.RunResult`, less what the gate
         kept from view (a session keeps the full record). Leaving the loop early
         cancels the run. Errors are raised from the loop, as :meth:`arun`
-        raises them. ``history`` and ``deps`` are as for :meth:`run`.
+        raises them. ``history``, ``deps`` and ``dry_run`` are as for
+        :meth:`run`; a dry run's calls get a ``ToolFinished`` with no
+        ``ToolStarted``, as nothing started.
 
         A run that can pause (``approve=DEFER``, or a deferred tool, in the
         agent or in a sub-agent below it) streams only with a
         :attr:`checkpoints` store: the paused result a stream yields carries
         no checkpoint, which holds what the gate kept from view, so
         :meth:`resume` finds the paused state in the store by the run's id. A
-        call that waits gets no ``ToolFinished`` in that stream.
+        call that waits gets no ``ToolFinished`` in that stream. A dry run
+        never pauses, so it needs no store.
 
         Raises:
             ValueError: The agent can pause and has no checkpoint store.
         """
-        self._check_streamable()
-        return loop.stream(self, input_data, messages_from_dicts(history), deps=deps)
+        if not dry_run:
+            self._check_streamable()
+        return loop.stream(
+            self, input_data, messages_from_dicts(history), deps=deps, dry_run=dry_run
+        )
 
     def astream_resume(
         self,

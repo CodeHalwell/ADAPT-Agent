@@ -119,6 +119,7 @@ HUGGINGFACE_DEFAULT_MODEL: str | None = None
 DEFAULT_MODELS: dict[str, str] = {
     "anthropic": ANTHROPIC_DEFAULT_MODEL,
     "openai": OPENAI_DEFAULT_MODEL,
+    "openai_responses": OPENAI_DEFAULT_MODEL,
     "gemini": GEMINI_DEFAULT_MODEL,
     "mistral": MISTRAL_DEFAULT_MODEL,
     "cohere": COHERE_DEFAULT_MODEL,

@@ -143,6 +143,7 @@ def skill_tool(skills: Sequence[Skill]) -> Tool:
         "that matches its description in the system prompt.",
         schema,
         parallel_safe=True,
+        read_only=True,
     )
 
 

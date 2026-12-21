@@ -1,9 +1,9 @@
 # Design: `adapt_agent.harness`, a governed and measurable agent loop
 
-**Status:** M1 to M7 built and the open questions decided; M8 to M10 proposed; "Later" for discussion · **Date:** 18 December 2026, roadmap added 20 December 2026, M6 and M7 built and questions decided 21 December 2026 · **Release:** M1 to M7 in 0.9.0, marked experimental
+**Status:** M1 to M8 built and the open questions decided; M9 and M10 proposed; "Later" for discussion · **Date:** 18 December 2026, roadmap added 20 December 2026, M6 and M7 built and questions decided 21 December 2026 · **Release:** M1 to M7 in 0.9.0, marked experimental
 
-M1 to M7 are built, and `docs/harness.md` documents them. Each milestone's
-status note says where the build differs from its plan. M8 to M10 and what is
+M1 to M8 are built, and `docs/harness.md` documents them. Each milestone's
+status note says where the build differs from its plan. M9, M10 and what is
 listed under "Later" are proposals, not documentation, and names may change.
 This document lives outside `docs/` on purpose: it keeps each plan as it was
 made, with names the build changed in places, and the docs tests resolve every
@@ -859,7 +859,10 @@ and a handoff that a policy denies.
 
 ### M8: a dry run, and three small fixes
 
-*Status: proposed. The dry run is after the Claude Agent SDK's plan mode.*
+*Status: built. The dry run is after the Claude Agent SDK's plan mode. A call
+that would need approval is listed without asking anyone, sub-agents' calls are
+listed with their path, and a dry run is neither logged nor checkpointed.
+Sessions and compositions have no dry run of their own.*
 
 - **`agent.run(input, dry_run=True)`.** The model runs and the gate checks each
   call, but no tool does. Each call that passes is answered with a note that

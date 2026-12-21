@@ -1594,6 +1594,13 @@
           "missing_metrics"
         ]
       },
+      "RunPausedError": {
+        "kind": "class",
+        "parameters": [
+          "*args",
+          "**kwargs"
+        ]
+      },
       "SearchSpace": {
         "kind": "class",
         "parameters": [

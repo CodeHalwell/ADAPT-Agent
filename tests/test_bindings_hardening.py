@@ -1045,9 +1045,16 @@ def test_build_gate_carries_every_gate_option_and_refuses_them_beside_a_gate():
     assert _common.build_gate(firewall=Firewall(), max_scan_seconds=None).max_scan_seconds is None
 
     shared = GovernanceGate(firewall=Firewall())
-    for extra in ({"trusted_roles": ("system",)}, {"max_scan_seconds": 1.0}):
-        with pytest.raises(ValueError, match="gate= was passed together with"):
+    for extra in (
+        {"trusted_roles": ("system",)},
+        {"max_scan_seconds": 1.0},
+        {"block_on_violation": False},
+    ):
+        with pytest.raises(ValueError, match=f"gate= was passed together with {next(iter(extra))}"):
             _common.build_gate(gate=shared, **extra)
+
+    report_only = GovernanceGate(firewall=Firewall(), block_on_violation=False)
+    assert not _common.build_gate(gate=report_only, block_on_violation=False).block_on_violation
 
 
 def test_a_relabelled_gate_is_a_live_view_of_the_shared_one():

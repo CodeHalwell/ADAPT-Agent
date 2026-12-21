@@ -403,7 +403,7 @@ example says so and stops.
 ### `30_harness_lab_assistant.py`
 
 A complete agent: tools with `deps`, a gate, approvals, a streamed session in
-SQLite, memory, limits, a trace, a run log and an evaluation. A scripted model
+SQLite, memory, limits, a trace, a run log, a dry run and an evaluation. A scripted model
 plays the conversation by default. To chat with it on a real model, approving
 each order at the terminal:
 

@@ -220,6 +220,8 @@ _TESTS_HARNESS_MEET = tests(
 )
 # Pausing, deferred tools, checkpoints and resuming.
 _TESTS_HARNESS_RESUME = ("tests/test_harness_resume.py",)
+# Dry runs: the model and the gate run, and no tool that changes anything.
+_TESTS_HARNESS_DRY_RUN = ("tests/test_harness_dry_run.py",)
 # Pausing through sub-agents: nested waiting calls, keys and the parent's checkpoint.
 _TESTS_HARNESS_NESTED_PAUSE = ("tests/test_harness_nested_pause.py",)
 # Pausing a composition, its checkpoint, and carrying it on.
@@ -1670,8 +1672,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-approver-ignored",
         _HARNESS_LOOP,
-        "approved = action == ASK and await self._approved(decision, call)",
-        "approved = action == ASK",
+        "approved = asks and await self._approved(decision, call)",
+        "approved = asks",
         "a call that needs approval runs only when the approver says yes",
         tests=_TESTS_HARNESS,
     ),
@@ -2263,8 +2265,9 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-hook-deps-copied",
         _HARNESS_LOOP,
-        "        return dataclasses.replace(context, deps=self.deps)\n",
-        "        return dataclasses.replace(context, deps=copy.deepcopy(self.deps))\n",
+        "        return dataclasses.replace(context, deps=self.deps, dry_run=self.dry_run)\n",
+        "        return dataclasses.replace(\n"
+        "            context, deps=copy.deepcopy(self.deps), dry_run=self.dry_run\n        )\n",
         "hooks are given the run's deps by reference, never a copy",
         tests=("tests/test_harness_deps.py",),
     ),
@@ -3091,7 +3094,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-composition-step-keeps-own-checkpoints",
         _HARNESS_LOOP,
-        "        self.store = agent.checkpoints if parent is None else None\n",
+        "        self.store = agent.checkpoints if parent is None and not self.dry_run else None\n",
         "        self.store = agent.checkpoints\n",
         "a step's agent's own checkpoint store keeps nothing: the composition's checkpoint "
         "holds the step's",
@@ -3169,8 +3172,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-taint-result-untracked",
         _HARNESS_LOOP,
-        "            self.taint.read(call.name)\n",
-        "            pass\n",
+        "before any later call is checked.\n            self.taint.read(call.name)\n",
+        "before any later call is checked.\n            pass\n",
         "a result from an untrusted tool that the gate passed taints the run",
         tests=_TESTS_HARNESS_TAINT,
     ),
@@ -3530,7 +3533,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-nested-child-keeps-checkpoints",
         _HARNESS_LOOP,
-        "        self.store = agent.checkpoints if parent is None else None\n",
+        "        self.store = agent.checkpoints if parent is None and not self.dry_run else None\n",
         "        self.store = agent.checkpoints\n",
         "a sub-agent's run keeps no checkpoints: its parent's checkpoint holds it when it pauses",
         tests=_TESTS_HARNESS_NESTED_PAUSE,
@@ -3948,6 +3951,62 @@ MUTANTS: tuple[Mutant, ...] = (
         "            if True:\n                await self._after_run(result)\n",
         "after_run sees the result a run ends with, once: never a paused run's",
         tests=_TESTS_HARNESS_MEET,
+    ),
+    Mutant(
+        "harness-dry-run-tools-run",
+        _HARNESS_LOOP,
+        "        if self.dry_run and not runs_dry(tool):\n",
+        "        if False:\n",
+        "a dry run runs no tool that may change something",
+        tests=_TESTS_HARNESS_DRY_RUN,
+    ),
+    Mutant(
+        "harness-dry-run-deferred-read-only-runs",
+        _HARNESS_LOOP,
+        "(tool.read_only and not tool.deferred)",
+        "tool.read_only",
+        "a dry run lists a deferred tool's call, read_only or not, and never pauses",
+        tests=_TESTS_HARNESS_DRY_RUN,
+    ),
+    Mutant(
+        "harness-dry-run-asks-a-person",
+        _HARNESS_LOOP,
+        "        if asks and self.dry_run:\n",
+        "        if False:\n",
+        "a dry run asks nobody to approve a call it will not make",
+        tests=_TESTS_HARNESS_DRY_RUN,
+    ),
+    Mutant(
+        "harness-dry-run-sub-agent-runs",
+        _HARNESS_LOOP,
+        "self.dry_run = dry_run or (parent is not None and parent.dry_run)",
+        "self.dry_run = dry_run",
+        "a sub-agent of a dry run is a dry run too",
+        tests=_TESTS_HARNESS_DRY_RUN,
+    ),
+    Mutant(
+        "harness-dry-run-untainted",
+        _HARNESS_LOOP,
+        "        if tool.untrusted:\n            self.taint.read(call.name)\n        text =",
+        "        text =",
+        "a dry run's policy verdicts match a real run's once it would be tainted",
+        tests=_TESTS_HARNESS_DRY_RUN,
+    ),
+    Mutant(
+        "harness-dry-run-logged",
+        _HARNESS_LOOP,
+        "self.log = None if self.dry_run else agent.run_log",
+        "self.log = agent.run_log",
+        "a dry run is not logged, where it would be harvested as calls that ran",
+        tests=_TESTS_HARNESS_DRY_RUN,
+    ),
+    Mutant(
+        "gate-shared-report-only-dropped",
+        "adapt_agent/integrations/_common.py",
+        "if not block_on_violation and gate.block_on_violation:",
+        "if False:",
+        "block_on_violation=False beside a gate that blocks is refused, not ignored",
+        tests=("tests/test_bindings_hardening.py",),
     ),
     Mutant(
         "hook-langgraph-model-input",

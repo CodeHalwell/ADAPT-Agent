@@ -190,6 +190,7 @@ class ParentRun:
             ``approve=None`` with no approver above it then waits on an ask
             too, as under ``approve=DEFER``; without it, the child's ask with
             no approver is refused, as anywhere without ``DEFER``.
+        dry_run: Whether the run above is a dry run: the child's is then one too.
     """
 
     agent: str
@@ -205,6 +206,7 @@ class ParentRun:
     state: dict[str, Any] = dataclasses.field(default_factory=dict)
     pausable: bool = False
     defer: bool = False
+    dry_run: bool = False
 
 
 def outside_a_run(input: str) -> str:

@@ -75,6 +75,9 @@ class RunContext(Generic[DepsT]):
             checks that follow see what it wrote (``state["session_state"]``).
             Only what JSON holds: anything else ends the run with
             ``TypeError``. Left out of the ``repr``.
+        dry_run: Whether this is a dry run, whose tools do not run (see
+            :meth:`Agent.run <adapt_agent.harness.Agent.run>`), so the
+            ``instructions`` and context providers can write nothing in one.
     """
 
     deps: DepsT = dataclasses.field(repr=False)
@@ -84,6 +87,7 @@ class RunContext(Generic[DepsT]):
     usage: TokenUsage
     cost_usd: float | None
     state: dict[str, Any] = dataclasses.field(default_factory=dict, repr=False)
+    dry_run: bool = False
 
 
 def is_run_context(annotation: Any) -> bool:

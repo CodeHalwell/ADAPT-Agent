@@ -340,11 +340,10 @@ call grades without the rubric (a logged warning, not an error).
 registry, so `LLMJudge("claude")` raises `KeyError`. `evaluate_agent(judge=...)`
 goes through `get_judge()`, so `judge="claude"` is fine there.
 
-Providers: `anthropic`/`claude`, `openai`, `azure_openai`, `gemini`/`google`,
-`mistral`, `cohere`, `groq`, `together`, `openrouter`, `ollama`, `bedrock`,
-`huggingface`. Each imports its SDK lazily; construct with
-`get_judge(name, model=...)`. `openai_responses` (OpenAI's Responses API) goes
-through `LLMJudge("openai_responses")` instead.
+Providers: `anthropic`/`claude`, `openai`, `openai_responses` (OpenAI's
+Responses API), `azure_openai`, `gemini`/`google`, `mistral`, `cohere`, `groq`,
+`together`, `openrouter`, `ollama`, `bedrock`, `huggingface`. Each imports its
+SDK lazily; construct with `get_judge(name, model=...)`.
 
 Judge methods beyond scoring: `compare(input, a, b, swap=True)` for pairwise
 preference with position-swap debiasing, `critique(...)` for actionable

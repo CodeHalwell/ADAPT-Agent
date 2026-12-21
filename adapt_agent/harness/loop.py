@@ -189,7 +189,15 @@ from adapt_agent.harness.output import (
     output_schema,
     run_validators,
 )
-from adapt_agent.harness.result import APPROVAL, DEFERRED, GateVerdict, RunResult, Summary
+from adapt_agent.harness.result import (
+    ALLOWED,
+    APPROVAL,
+    DEFERRED,
+    GateVerdict,
+    PendingCall,
+    RunResult,
+    Summary,
+)
 from adapt_agent.harness.resume import (
     AWAITING_APPROVAL,
     CLAIMED,
@@ -324,10 +332,17 @@ _NO_ID_BELOW = (
 _UNCHECKED_ANSWER = (
     f"The answer was not accepted: {_LIMIT_REASONS['timeout']} before it was checked."
 )
+#: The answer to a call in a dry run, by what would have come next.
+_PLANNED = {
+    ALLOWED: "Dry run: {tool!r} was not run. It passed the checks and would have run.",
+    APPROVAL: "Dry run: {tool!r} was not run. It would have needed a person's approval first.",
+    DEFERRED: "Dry run: {tool!r} was not run. It would have waited for a result from elsewhere.",
+}
+_PLANNED_ADVICE = " There is no result: carry on with your plan, and do not invent one."
 #: Why a call the run's time limit cut off was not run.
 _CUT_OFF = "it did not finish within the run's time limit"
 
-#: The result block, the trajectory's value, the call as it ran, and whether the tool ran.
+#: The result block, the trajectory's value, the call as it ran, and whether it ran (or would, dry).
 _Outcome = tuple[ToolResultBlock, Any, ToolUseBlock, bool]
 #: What the checks before a tool runs decide: a call to run with its arguments, or why not.
 _Decided = _Outcome | Waiting | tuple[ToolUseBlock, Tool, dict[str, Any]]
@@ -356,6 +371,7 @@ async def run(
     taint: Carried | None = None,
     state: dict[str, Any] | None = None,
     origin: Origin | None = None,
+    dry_run: bool = False,
 ) -> RunResult:
     """Run ``agent`` once. ``sync_model`` calls ``respond`` on a worker thread
     instead of ``arespond`` (see :meth:`Agent.run <adapt_agent.harness.Agent.run>`).
@@ -365,9 +381,16 @@ async def run(
     ``state`` is the run's state, by reference (a session's working copy of its
     own); ``None`` starts from an empty one. ``origin``, for a session's run,
     is the session as it stood (see :class:`~adapt_agent.harness.resume.Origin`):
-    every checkpoint the run writes carries it."""
+    every checkpoint the run writes carries it. ``dry_run`` runs no tool that
+    is not ``read_only`` (see :meth:`_Run._plan`)."""
     return await _Run(
-        agent, sync_model, deps=deps, taint=taint, state=state, origin=origin
+        agent,
+        sync_model,
+        deps=deps,
+        taint=taint,
+        state=state,
+        origin=origin,
+        dry_run=dry_run,
     ).execute(input_data, history)
 
 
@@ -381,6 +404,7 @@ async def stream(
     taint: Carried | None = None,
     state: dict[str, Any] | None = None,
     origin: Origin | None = None,
+    dry_run: bool = False,
 ) -> AsyncGenerator[Event, None]:
     """Run ``agent`` once, yielding events as it goes (see
     :mod:`adapt_agent.harness.events`). Leaving the loop early cancels the run.
@@ -388,7 +412,7 @@ async def stream(
     :class:`RunFinished` carries the result without what the gate kept from
     view (see :meth:`_Run.public`). ``keep``, if given, is called with the full
     result, the replay record, just before it is yielded: a session keeps that.
-    ``taint``, ``state`` and ``origin`` are as for :func:`run`.
+    ``taint``, ``state``, ``origin`` and ``dry_run`` are as for :func:`run`.
     """
     queue: asyncio.Queue[Any] = asyncio.Queue()
     run = _Run(
@@ -399,6 +423,7 @@ async def stream(
         taint=taint,
         state=state,
         origin=origin,
+        dry_run=dry_run,
     )
     # Closed here: left to the garbage collector, the run would carry on.
     async with contextlib.aclosing(
@@ -679,8 +704,13 @@ class _Run:
         resume: _Resuming | None = None,
         controls: Sequence[ControlTool] = (),
         origin: Origin | None = None,
+        dry_run: bool = False,
     ):
         self.agent = agent
+        #: Whether no tool but a ``read_only`` one runs; a sub-agent of a dry run is one too.
+        self.dry_run = dry_run or (parent is not None and parent.dry_run)
+        #: The calls a dry run would have made, its sub-agents' included.
+        self.planned: list[PendingCall] = []
         #: The caller's dependencies, by reference, for tools, hooks and instructions; not recorded.
         self.deps = deps
         if state is None:
@@ -695,8 +725,8 @@ class _Run:
         self.parent = parent
         #: How deep the run is: 0 at the top, 1 for a sub-agent's run, and so on.
         self.depth = 0 if parent is None else parent.depth + 1
-        #: The run log this run writes to, fixed when it starts.
-        self.log = agent.run_log
+        #: The run log this run writes to, fixed when it starts; a dry run is not logged.
+        self.log = None if self.dry_run else agent.run_log
         #: Whether text is shown as it goes, to a stream or a log, once the output screen passes it.
         self.shown = emit is not None or self.log is not None
         # A point with no hooks skips building what a hook would be given.
@@ -705,8 +735,8 @@ class _Run:
         self._set_identity(resume, origin)
         #: Whether a call that needs approval waits for a person's decision, pausing the run.
         self.defer = self._defers(agent, parent)
-        #: Where checkpoints are kept: only a top-level run can be resumed, so only it keeps any.
-        self.store = agent.checkpoints if parent is None else None
+        #: Where checkpoints are kept: only a real top-level run can be resumed, so only it does.
+        self.store = agent.checkpoints if parent is None and not self.dry_run else None
         offered = agent.run_tools()
         self._set_tools(agent, offered, controls)
         self.messages: list[Message] = []
@@ -993,6 +1023,8 @@ class _Run:
         if self.stretch:
             metadata["run_id"] = self.run_id
             metadata["resumed"] = self.stretch
+        if self.dry_run:
+            metadata["dry_run"] = True
         parent = self.parent
         nested = {} if parent is None or parent.span_id is None else {"parent_id": parent.span_id}
         observer.start_trace(self.trace_id, self.agent.name, OPERATION, metadata, **nested)
@@ -1020,6 +1052,8 @@ class _Run:
             taint_sources=taint_sources,
             pending=() if checkpoint is None else checkpoint.pending,
             checkpoint=checkpoint,
+            dry_run=self.dry_run,
+            planned=tuple(self.planned),
         )
 
     async def _turns(
@@ -2377,6 +2411,7 @@ class _Run:
             # The child pauses where this run would, and this run with it.
             pausable=self._can_pause(),
             defer=self.defer,
+            dry_run=self.dry_run,
         )
 
     def _absorb(self, child: _Run, call: ToolUseBlock) -> None:
@@ -2388,9 +2423,11 @@ class _Run:
         the child's answer (``call``'s result) may carry what it read, but it
         reaches this run's model, and so taints this run, only once the result
         check has passed it (see :meth:`_run`). An ``around_tool`` hook that
-        runs the child twice keeps what both runs read.
+        runs the child twice keeps what both runs read. The calls a dry run's
+        child would have made are listed with this run's, under ``call``'s id.
         """
         self._read_below.setdefault(id(call), Taint()).add(*child.taint.carried())
+        self.planned.extend(planned.within(call.id) for planned in child.planned)
 
     def _control(self, call: ToolUseBlock, tool: ControlTool) -> _Outcome:
         """A call to a tool a composition offers (see
@@ -2451,22 +2488,57 @@ class _Run:
             state=self._state(self.turns, self.messages),
         )
         span.record(decision, "call")
-        action = decision.resolve(approvals_supported=self.approver is not None or self.defer)
-        refusal = decision.reason
-        approved: bool | None = None
         if decision.needs_approval:
-            if action == ASK and self.defer:
-                return self._wait(call, APPROVAL, decision, place)
-            approved = action == ASK and await self._approved(decision, call)
-            action = ALLOW if approved else BLOCK
-            if not approved:
-                refusal = not_approved(call, decision)
-        self._record(GateVerdict("call", call.id, decision, approved), place)
-        if action == BLOCK:
-            return self._refuse(call, refusal, decision.threats)
+            answer = await self._ask(call, tool, decision, place)
+            if answer is not None:
+                return answer
+        else:
+            self._record(GateVerdict("call", call.id, decision), place)
+            if decision.blocked:
+                return self._refuse(call, decision.reason, decision.threats)
+        if self.dry_run and not runs_dry(tool):
+            return self._plan(call, tool, DEFERRED if tool.deferred else ALLOWED)
         if tool.deferred:
             return self._defer(call, decision, place)
         return call, tool, kwargs
+
+    async def _ask(
+        self, call: ToolUseBlock, tool: Tool, decision: ToolDecision, place: int | None
+    ) -> _Outcome | Waiting | None:
+        """What comes of a call the gate says needs approval: ``None`` once the
+        approver has said yes, else the call's answer. With nobody to ask, it
+        is refused, in a dry run as in any other."""
+        asks = decision.resolve(approvals_supported=self.approver is not None or self.defer) == ASK
+        if asks and self.dry_run:
+            return self._plan(call, tool, APPROVAL, decision)
+        if asks and self.defer:
+            return self._wait(call, APPROVAL, decision, place)
+        approved = asks and await self._approved(decision, call)
+        self._record(GateVerdict("call", call.id, decision, approved), place)
+        return (
+            None if approved else self._refuse(call, not_approved(call, decision), decision.threats)
+        )
+
+    def _plan(
+        self, call: ToolUseBlock, tool: Tool, kind: str, asked: ToolDecision | None = None
+    ) -> _Outcome:
+        """A dry run's answer to a call that got this far: a note that it was
+        not run, with the call listed in :attr:`planned`. ``asked`` is the
+        gate's ask, for a call that would have needed approval; as for a call
+        that waits, no verdict is recorded for it, since nobody has given one.
+
+        An untrusted tool's call taints the run, as its result would have, so
+        the checks of later calls see what they would in a real run. The note
+        is the harness's own text, so no ``after_tool`` hook or result check
+        sees it.
+        """
+        reason, threats = (None, ()) if asked is None else (asked.reason, asked.threats)
+        arguments = copy.deepcopy(dict(call.arguments))
+        self.planned.append(PendingCall(call.id, call.name, arguments, kind, reason, threats))
+        if tool.untrusted:
+            self.taint.read(call.name)
+        text = _PLANNED[kind].format(tool=call.name) + _PLANNED_ADVICE
+        return ToolResultBlock(call.id, text), text, call, True
 
     async def _approved(self, decision: ToolDecision, call: ToolUseBlock) -> bool:
         """Ask the approver. Anything but ``True`` -- an exception included -- is a no.
@@ -3064,7 +3136,7 @@ class _Run:
             context, usage=copy.copy(self.usage), cost_usd=self.spend.cost
         )
         # The deps are the exception: the caller's own objects, by reference.
-        return dataclasses.replace(context, deps=self.deps)
+        return dataclasses.replace(context, deps=self.deps, dry_run=self.dry_run)
 
     def _run_hook_ctx(self, messages: Sequence[Message]) -> HookContext:
         """A run hook's context, showing ``messages`` (a copy) as the
@@ -3084,6 +3156,7 @@ class _Run:
             usage=copy.copy(self.usage),
             cost_usd=self.spend.cost,
             state=self.state,
+            dry_run=self.dry_run,
         )
 
     def _state(
@@ -3186,6 +3259,12 @@ def add_made(spend: Spend, made: Sequence[tuple[str, TokenUsage | None]]) -> Non
             spend.add_unmetered()
         else:
             spend.add(usage, usage_cost(model, usage))
+
+
+def runs_dry(tool: Tool) -> bool:
+    """Whether a dry run runs a call to ``tool`` that has passed its checks:
+    one that changes nothing, and a sub-agent, whose run is then a dry run."""
+    return isinstance(tool, AgentTool) or (tool.read_only and not tool.deferred)
 
 
 def taints(tool: Tool) -> bool:

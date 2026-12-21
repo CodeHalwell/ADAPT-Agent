@@ -73,7 +73,7 @@ controls.
 `RunResult`: `output`, `data` (typed output), `stop_reason`, `messages`,
 `trajectory.tool_names`, `decisions` (every gate verdict), `usage`, `cost_usd`
 (`None` when no price is registered, never `0.0`), `tainted`, `taint_sources`,
-`pending` and `checkpoint` (a paused run), `run_id`.
+`pending` and `checkpoint` (a paused run), `planned` (a dry run), `run_id`.
 
 `stop_reason` is `end_turn` or `stop_sequence` when the model finished. Otherwise
 it is `refusal`, `max_turns`, `max_tool_calls`, `timeout`, `budget`, `pause_turn`,
@@ -86,10 +86,14 @@ and carries on.
 
 - The schema comes from the type hints, the description from the docstring. A tool
   with no description is refused.
-- `@tool(timeout=, strict=True, parallel_safe=True, untrusted=True, deferred=True)`.
-  Mark a tool `parallel_safe` only if it just reads, and `untrusted` if it returns
-  what somebody else wrote (web pages, email). Policy rules can then read
-  `state['tainted']`.
+- `@tool(timeout=, strict=True, parallel_safe=True, read_only=True, untrusted=True, deferred=True)`.
+  Mark a tool `parallel_safe` or `read_only` only if it just reads, and
+  `untrusted` if it returns what somebody else wrote (web pages, email). Policy
+  rules can then read `state['tainted']`.
+- `agent.run(..., dry_run=True)` runs the model and the gate but only the
+  `read_only` tools. `result.planned` lists the calls that would have run, asked
+  for approval or waited (`call.kind`). It shows what the agent would try first,
+  not what it would do with real results.
 - A parameter annotated `RunContext` is filled in by the harness and hidden from
   the model. `ctx.deps` is what was passed as `run(..., deps=...)`, and `ctx.state`
   is the session's state.

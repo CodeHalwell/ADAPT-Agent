@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Dry runs of a harness agent (experimental).** `agent.run(..., dry_run=True)`
+  (and `arun`, `astream`) runs the model and the gate but no tool, and lists the
+  calls it would have made in `RunResult.planned`, each saying whether it would
+  have run, asked a person or waited for a result. Tools made with
+  `@tool(read_only=True)` run for real; the built-in `load_skill` and `recall`
+  are. Hooks, instructions and context providers can read `ctx.dry_run`.
+- `RunPausedError`, the `error_type` of an evaluation row whose harness run
+  paused for a person, is exported from `adapt_agent.optimization`.
+- `OpenAIResponsesJudge`, a judge on OpenAI's Responses API.
+
+### Fixed
+
+- `get_judge("openai_responses")` and `evaluate_agent(judge="openai_responses")`
+  raised `KeyError` although the provider exists.
+- `block_on_violation=False` beside a shared `gate=` that blocks was ignored
+  without a word. It now raises `ValueError`, as the gate's other options do.
+
 ## [0.9.0] - 2026-12-21
 
 **Upgrading from 0.8.0:** this release adds an agent harness

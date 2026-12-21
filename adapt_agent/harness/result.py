@@ -36,6 +36,8 @@ RUN_STOP_REASONS = frozenset(
 #: The kinds of :attr:`PendingCall.kind`: waiting for approval, or for a deferred tool's result.
 APPROVAL = "approval"
 DEFERRED = "deferred"
+#: The kind of a dry run's call that would simply have run.
+ALLOWED = "allowed"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -116,7 +118,9 @@ class Summary:
 
 @dataclasses.dataclass(frozen=True)
 class PendingCall:
-    """A tool call a paused run is waiting on (see :mod:`adapt_agent.harness.resume`).
+    """A tool call that has not run: one a paused run is waiting on (see
+    :mod:`adapt_agent.harness.resume`), or one a dry run would have made (see
+    :attr:`RunResult.planned`).
 
     Attributes:
         id: The call's own id, as the model wrote it. ``decisions=`` and
@@ -129,7 +133,8 @@ class PendingCall:
         kind: ``"approval"``: the gate says the call needs a person's
             approval (``Agent(approve=DEFER)``). ``"deferred"``: a call to a
             tool made with ``deferred=True``, which the gate has passed and a
-            person, or a job elsewhere, answers.
+            person, or a job elsewhere, answers. ``"allowed"``, in a dry run
+            only: the gate has passed the call and nothing else stops it.
         reason: For an approval, the gate's reason, as the model would be
             told it (the tool's name and the threat labels, never the
             arguments); ``None`` for a deferred call.
@@ -275,6 +280,13 @@ class RunResult:
             :class:`~adapt_agent.harness.resume.Checkpoint`); ``None``
             otherwise, and in a copy a stream or a run log is given. It is the
             replay record, so it holds what the gate kept from view.
+        dry_run: Whether this was a dry run (``agent.run(..., dry_run=True)``).
+        planned: For a dry run, the calls it would have made, sub-agents'
+            included, in the order the gate checked them: each a
+            :class:`PendingCall` whose ``kind`` says whether it would have run
+            (``"allowed"``), asked a person (``"approval"``) or waited for a
+            result (``"deferred"``). Calls the gate refused are not among
+            them: see :attr:`blocked`.
     """
 
     output: str
@@ -296,6 +308,8 @@ class RunResult:
     taint_sources: tuple[str, ...] = ()
     pending: tuple[PendingCall, ...] = ()
     checkpoint: Checkpoint | None = dataclasses.field(default=None, repr=False, compare=False)
+    dry_run: bool = False
+    planned: tuple[PendingCall, ...] = ()
 
     #: Marks a run result for the extractors, which read a plain dataclass as structured output.
     _adapt_harness_result: ClassVar[bool] = True
@@ -315,7 +329,8 @@ class RunResult:
 
     def to_record(self) -> dict[str, Any]:
         """The run as JSON-safe data, for a JSONL log. A paused run's record
-        adds ``"pending"``; the checkpoint is never part of it."""
+        adds ``"pending"``, and a dry run's ``"dry_run"`` and ``"planned"``;
+        the checkpoint is never part of it."""
         record: dict[str, Any] = {
             "run_id": self.run_id,
             "agent": self.agent,
@@ -344,10 +359,14 @@ class RunResult:
         }
         if self.pending:
             record["pending"] = [call.to_dict() for call in self.pending]
+        if self.dry_run:
+            record["dry_run"] = True
+            record["planned"] = [call.to_dict() for call in self.planned]
         return record
 
 
 __all__ = [
+    "ALLOWED",
     "APPROVAL",
     "DEFERRED",
     "RUN_STOP_REASONS",

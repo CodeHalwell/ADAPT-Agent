@@ -112,7 +112,7 @@ says more about each.
 | [`23_harness_pause_resume.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/23_harness_pause_resume.py) | [Pausing for a person and resuming](#pausing-and-resuming) in another process |
 | [`22_harness_composition.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/22_harness_composition.py) | Several agents [run as one](#composition) |
 | [`21_harness_tuning_loop.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/21_harness_tuning_loop.py) | [Run logs](#run-logs) turned into a [tuned config](#tuning-in-one-call) |
-| [`30_harness_lab_assistant.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/30_harness_lab_assistant.py) | A complete agent, which `--model` runs on a real model |
+| [`30_harness_lab_assistant.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/30_harness_lab_assistant.py) | A complete agent with a [dry run](#dry-runs), which `--model` runs on a real model |
 
 ---
 
@@ -159,6 +159,7 @@ Options:
 | `timeout=` | Seconds the call may take. A tool that runs over is reported to the model as timed out. |
 | `parallel_safe=True` | The tool only reads, so calls to it that come one after another in a turn may run at the same time (see [Running tools concurrently](#running-tools-concurrently)). |
 | `untrusted=True` | The tool's results are untrusted content, such as a web page or an email: once one reaches the model, the run is tainted, and policy rules can see it (see [Taint tracking](#taint-tracking)). |
+| `read_only=True` | The tool changes nothing, so a [dry run](#dry-runs) runs it for real. |
 | `deferred=True` | The tool is answered from outside the run, by a person or a job elsewhere: once the gate passes a call to it, the run pauses for its result (see [deferred tools](#deferred-tools)). |
 | `enabled=False` | Puts the tool in the agent's pool: it is not offered until `<name>.tools` switches it on (see [The search space](#the-search-space)). |
 
@@ -240,6 +241,80 @@ policy rule with `action="require_approval"`) goes to `approve`:
 
 Only a returned `True` approves. Anything else, including an approver that
 raises, refuses the call. An ask with no approver is refused.
+
+### Dry runs
+
+`agent.run(..., dry_run=True)` shows what an agent would try before it is
+allowed to do it. The model runs and the gate checks every call, but no tool
+runs, unless it was made with `read_only=True`:
+
+```python
+from adapt_agent.core import GovernanceGate, ToolPolicy
+from adapt_agent.harness import Agent, ScriptedProvider, tool
+from adapt_agent.harness.testing import reply, tool_calls
+
+
+@tool(read_only=True)
+def order_status(order_id: str) -> str:
+    """The status of an order."""
+    return f"Order {order_id} was lost in the post."
+
+
+@tool
+def refund(order_id: str) -> str:
+    """Refund an order."""
+    raise RuntimeError("a dry run never gets here")
+
+
+agent = Agent(
+    model=ScriptedProvider(
+        [
+            tool_calls(("order_status", {"order_id": "7"})),
+            tool_calls(("refund", {"order_id": "7"})),
+            reply("Order 7 was lost, so I would refund it."),
+        ]
+    ),
+    tools=[order_status, refund],
+    gate=GovernanceGate(tool_policy=ToolPolicy(require_approval=["refund"])),
+    approve=lambda decision, call: True,
+)
+result = agent.run("Where is order 7?", dry_run=True)
+for call in result.planned:
+    print(call.name, call.arguments, call.kind)
+# refund {'order_id': '7'} approval
+```
+
+`result.planned` lists the calls that did not run, each a `PendingCall` whose
+`kind` says what a real run would have done with it:
+
+| `kind` | A real run would have |
+|---|---|
+| `"allowed"` | run it |
+| `"approval"` | asked `approve`, or paused under `DEFER` (nobody is asked in a dry run) |
+| `"deferred"` | paused for its result |
+
+A call the gate refuses is refused as usual, and is in `result.blocked`.
+
+**A dry run shows what the agent would try first, not everything it would do.**
+Each planned call is answered with a note saying that it did not run, so what
+the model does next is a guess made without the result.
+
+- A sub-agent's run is a dry run too. Its calls are in `planned`, with the call
+  that started it in their `path`.
+- Your hooks, `instructions` and context providers still run. `ctx.dry_run` is
+  `True` in each, so one that writes something can leave it out. `after_tool`
+  and `around_tool` see only the tools that run.
+- Nothing is written to the run log or the checkpoint store, and the trace says
+  `dry_run` in its metadata.
+- An `untrusted` tool taints the run although it did not run, so a policy rule
+  that reads `state['tainted']` gives the verdict it would give in a real run.
+- The model calls are real, and cost what they cost.
+
+`arun` and `astream` take `dry_run=True` too. A session does not, as its
+conversation would then record things that never happened: use
+`agent.run(message, history=session.messages, dry_run=True)`. To score which
+tools an agent picks without running them, evaluate
+`lambda question: agent.run(question, dry_run=True)`.
 
 ### Hooks
 
@@ -860,6 +935,7 @@ trace.
 | `taint_level`, `taint_sources`, `tainted` | What untrusted content the model has read: the `TaintLevel`, and the names of the tools whose results tainted the run (see [taint tracking](#taint-tracking)). |
 | `run_id`, `duration_s`, `agent` | As named. `run_id` is also the trace id. |
 | `pending`, `checkpoint` | For a [paused run](#pausing-and-resuming): the calls it waits on, and the state to resume it from. Empty and `None` otherwise. |
+| `dry_run`, `planned` | Whether this was a [dry run](#dry-runs), and the calls it did not make. |
 
 `result.to_record()` gives the same as JSON-safe data, for logging.
 

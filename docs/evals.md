@@ -277,10 +277,10 @@ The Anthropic, OpenAI-family, Bedrock and Cohere providers switch their SDK's
 own retries off (`sdk_max_retries=0`) so attempts are not multiplied; raise it if you prefer
 the SDK to retry.
 
-**Provider defaults worth knowing.** `anthropic`, `openai`, `gemini`,
+**Provider defaults worth knowing.** `anthropic`, `openai`,
+`openai_responses` (the same models through the Responses API), `gemini`,
 `mistral`, `cohere` and `bedrock` have a default model
-(`providers.DEFAULT_MODELS`; `openai_responses`, the same models through the
-Responses API, uses `openai`'s). `azure_openai`, `groq`, `together`,
+(`providers.DEFAULT_MODELS`). `azure_openai`, `groq`, `together`,
 `openrouter`, `ollama` and `huggingface` do not -- their catalogues are a
 deployment name, a gateway, or whatever is installed -- so pass `model=` (or
 `judge.model` in a config); a guessed id would fail every call. The gateway

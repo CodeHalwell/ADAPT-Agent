@@ -51,6 +51,7 @@ from adapt_agent.optimization.evaluation import (
     ExampleResult,
     HungAgentError,
     RowTimeoutError,
+    RunPausedError,
     aresolve_runner,
     resolve_runner,
 )
@@ -215,6 +216,7 @@ __all__ = [
     "ExampleResult",
     "HungAgentError",
     "RowTimeoutError",
+    "RunPausedError",
     "resolve_runner",
     "aresolve_runner",
     "RetryPolicy",
