@@ -174,14 +174,18 @@ class ParentRun:
             tools use the same one (see
             :attr:`RunContext.state <adapt_agent.harness.run_context.RunContext.state>`).
         pausable: Whether the run above can pause for the child's waiting
-            calls: the child's run may then pause, and the run above pauses
-            with it, re-reporting each waiting call under its own part of the
-            path (see :meth:`PendingCall.within
-            <adapt_agent.harness.result.PendingCall.within>`). A child left at
-            ``approve=None`` with no approver above it then waits for a
-            decision on an ask, as under ``approve=DEFER``. ``False`` (the
+            calls: the child's run may then pause (a call to a deferred tool
+            waits), and the run above pauses with it, re-reporting each
+            waiting call under its own part of the path (see
+            :meth:`PendingCall.within
+            <adapt_agent.harness.result.PendingCall.within>`). ``False`` (the
             default): the child's run cannot pause, so an ask with no approver
             is refused and a call to a deferred tool is answered as not run.
+        defer: Whether the run above waits for a person's decision on an ask
+            (``approve=DEFER`` above). With ``pausable``, a child left at
+            ``approve=None`` with no approver above it then waits on an ask
+            too, as under ``approve=DEFER``; without it, the child's ask with
+            no approver is refused, as anywhere without ``DEFER``.
     """
 
     agent: str
@@ -196,6 +200,7 @@ class ParentRun:
     span_id: str | None
     state: dict[str, Any] = dataclasses.field(default_factory=dict)
     pausable: bool = False
+    defer: bool = False
 
 
 def _outside_a_run(input: str) -> str:

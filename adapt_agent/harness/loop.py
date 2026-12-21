@@ -568,13 +568,13 @@ class _Run:
         #: Whether a call the gate says needs approval waits for a person's
         #: decision, pausing the run: under ``approve=DEFER``, or for a child
         #: left at ``approve=None`` with no approver above it when the run
-        #: above can pause for it. Only a run that can pause waits (see
-        #: _can_pause).
+        #: above defers and can pause for it. Only a run that can pause waits
+        #: (see _can_pause).
         self.defer = self._can_pause() and (
             agent.approve is DEFER
             or (
                 parent is not None
-                and parent.pausable
+                and parent.defer
                 and agent.approve is None
                 and self.approver is None
             )
