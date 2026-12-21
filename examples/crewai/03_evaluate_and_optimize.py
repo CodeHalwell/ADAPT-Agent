@@ -92,8 +92,7 @@ def build_crew() -> tuple[Crew, PromptSensitiveLLM, Agent]:
         max_iter=5,
         verbose=False,
     )
-    # Keep the LLM stub in sync with the (mutable) agent goal so prompt rewrites
-    # actually change the model's behaviour.
+    # The stub reads the (mutable) goal, so prompt rewrites change its behaviour.
     llm.agent_goal = geographer.goal
     task = Task(
         description="Name the capital of: {question}",
@@ -127,10 +126,12 @@ def deterministic_judge_stub(prompt: str, system: str | None = None, **_: Any) -
 def main() -> None:
     crew, llm, agent = build_crew()
 
-    # The runner drives the live crew and returns plain text for scoring. It
-    # closes over the live ``crew``/``llm``, so applying a candidate config (a
-    # rewritten goal) changes what this runner produces on the next call.
     def runner(question: str) -> str:
+        """Drive the live crew and return plain text for scoring.
+
+        It closes over the live ``crew`` and ``llm``, so applying a candidate
+        config (a rewritten goal) changes what it produces on the next call.
+        """
         llm.agent_goal = agent.goal  # re-sync after any in-place prompt rewrite
         out = crew.kickoff(inputs={"question": question})
         return getattr(out, "raw", str(out))

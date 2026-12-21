@@ -17,7 +17,10 @@ same attributes the real ``ClaudeAgentOptions`` does, plus a deterministic runne
 that "answers" based on the current ``system_prompt`` and ``model``. The whole
 optimization machinery -- ``GoldenDataset``, ``EvaluationHarness``,
 ``LLMJudge``, ``CoordinateAscentOptimizer`` -- treats it identically to a real
-options object.
+options object. The optimizer tunes one knob at a time: the judge rewrites the
+system prompt from observed failures, and the model knob is searched over its
+discovered candidates, where the cheaper Haiku is the "wrong" choice for this
+toy task so the search has a real signal.
 
 Run it with:
 
@@ -44,8 +47,7 @@ from adapt_agent.optimization import (
 )
 from adapt_agent.optimization.introspection import detect, introspect
 
-# Model ids the optimizer may choose between. Current Claude ids; the cheaper
-# Haiku is the "wrong" choice for this toy task so the search has a real signal.
+# The model ids the optimizer may choose between (current Claude ids).
 _OPUS = "claude-opus-4-8"
 _HAIKU = "claude-haiku-4-5"
 
@@ -138,8 +140,7 @@ def main() -> None:
         ]
     )
 
-    # 2. Wrap the single agent. `from_components` registers OPTIONS as the live
-    #    component to introspect, and `run_agent` is the runner that consults it.
+    # 2. Wrap the agent: OPTIONS is the live component to introspect, run_agent its runner.
     agent = OptimizableAgent.from_components(
         components={"agent": OPTIONS},
         runner=run_agent,
@@ -158,9 +159,7 @@ def main() -> None:
     print("\nBaseline scores:", baseline)
     print("Baseline answer for France:", run_agent("What is the capital of France?"))
 
-    # 4. Optimize. CoordinateAscent tunes one knob at a time; the judge rewrites
-    #    the system prompt from observed failures, and the model knob is searched
-    #    over its discovered candidates.
+    # 4. Optimize, one knob at a time.
     optimizer = CoordinateAscentOptimizer(harness, judge=judge, seed=0, verbose=False)
     result = optimizer.optimize(agent, data)
 

@@ -12,7 +12,11 @@ around a Claude Agent SDK ``query`` call:
   can see exactly what ran.
 * ``Middleware`` -- a pre/post hook pipeline that can rewrite the payload.
 * ``block_on_violation=False`` -- show the guard *recording* threats while still
-  letting the (benign) run complete, which is what you want in shadow/audit mode.
+  letting the (benign) run complete, which is what you want in shadow/audit mode:
+  it is how you roll a new rule out in "log only" mode before enforcing it.
+  Checking the ``PolicyEnforcer`` directly against each request state shows
+  which rules it trips, warn or block alike, which is what an audit pipeline
+  logs before any rule is switched to enforcing.
 
 It also demonstrates the two standalone trust primitives, which are not adapter
 constructor args but cooperate with it:
@@ -160,10 +164,7 @@ def main() -> None:
             f"operation={trace['operation']} status={trace['status']}"
         )
 
-    # ---- Non-blocking (audit/shadow) mode --------------------------------- #
-    # With block_on_violation=False the guard still screens input and records
-    # warnings/threats, but a benign run completes. This is how you roll a new
-    # rule out in "log only" mode before enforcing it.
+    # ---- Non-blocking (audit/shadow) mode: record threats, refuse nothing - #
     print("\n=== Audit mode (block_on_violation=False) ===")
     audit_adapter = build_adapter(block=False)
     audited = audit_adapter.wrap_agent(fake_query)
@@ -177,9 +178,7 @@ def main() -> None:
     audited.execute(cred)
     print("  Completed despite the credential 'block' rule (audit mode never blocks).")
 
-    # Inspect exactly which rules a given input state trips (warn or block alike)
-    # by checking the PolicyEnforcer directly against the request state. This is
-    # what an audit pipeline logs before any rule is switched to enforcing.
+    # The rules each request state trips, warn or block alike.
     for req in (urgent, cred):
         state = audit_adapter.extract_state(req)
         triggered = audit_adapter.policy_enforcer.check_state(state)
@@ -191,8 +190,7 @@ def main() -> None:
     trust = TrustManager(initial_trust=0.5)
     agent_id = "claude-guarded"
     print(f"  initial trust({agent_id}) = {trust.get_trust_score(agent_id):.2f}")
-    # Reward a clean run, penalize a blocked one. `delta` is positional; an
-    # optional `reason` is recorded in the trust history.
+    # Reward a clean run, penalise a blocked one; the reason goes in the trust history.
     trust.update_trust_score(agent_id, +0.2, reason="clean run")
     trust.update_trust_score(agent_id, -0.4, reason="policy block")
     print(f"  after +0.2 / -0.4    = {trust.get_trust_score(agent_id):.2f}")
