@@ -1597,8 +1597,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "observer-evicts-live-trace",
         _OBSERVER,
-        "                if self._completed:",
-        "                if False:",
+        "        if self._completed:",
+        "        if False:",
         "a full trace store evicts completed traces first",
         tests=_TESTS_OBSERVER,
     ),

@@ -246,40 +246,46 @@ def test_a_reused_trace_id_is_counted():
 # -- 5. concurrency ------------------------------------------------------------
 
 
+def write_traces(obs: AgentObserver, k: int, errors: list[str]) -> None:
+    """Open, annotate and close 3000 traces, recording any exception."""
+    for i in range(3000):
+        tid = f"{k}-{i}"
+        try:
+            obs.start_trace(tid, "a", "op")
+            obs.log_event(tid, "e", "d")
+            obs.log("info", "m", agent_id="a")
+            obs.record_metric(f"m{i % 80}", 1.0)
+            obs.end_trace(tid)
+        except Exception as exc:  # pragma: no cover - the failure being tested
+            errors.append(repr(exc))
+
+
+def read_until_stopped(obs: AgentObserver, stop: threading.Event, errors: list[str]) -> None:
+    """Read every kind of record until ``stop`` is set, recording any exception."""
+    while not stop.is_set():
+        try:
+            for t in obs.get_traces(status="completed"):
+                dict(t)
+            obs.get_traces(limit=5)
+            obs.get_logs()
+            obs.get_metric_stats("m1")
+            obs.get_stats()
+        except Exception as exc:  # pragma: no cover
+            errors.append(repr(exc))
+
+
 def test_concurrent_writers_and_readers_never_raise():
     obs = AgentObserver(max_traces=50, max_logs=50, max_metric_names=50)
     errors: list[str] = []
     stop = threading.Event()
 
-    def writer(k: int) -> None:
-        for i in range(3000):
-            tid = f"{k}-{i}"
-            try:
-                obs.start_trace(tid, "a", "op")
-                obs.log_event(tid, "e", "d")
-                obs.log("info", "m", agent_id="a")
-                obs.record_metric(f"m{i % 80}", 1.0)
-                obs.end_trace(tid)
-            except Exception as exc:  # pragma: no cover - the failure being tested
-                errors.append(repr(exc))
-
-    def reader() -> None:
-        while not stop.is_set():
-            try:
-                for t in obs.get_traces(status="completed"):
-                    dict(t)
-                obs.get_traces(limit=5)
-                obs.get_logs()
-                obs.get_metric_stats("m1")
-                obs.get_stats()
-            except Exception as exc:  # pragma: no cover
-                errors.append(repr(exc))
-
     old = sys.getswitchinterval()
     sys.setswitchinterval(1e-5)
     try:
-        readers = [threading.Thread(target=reader) for _ in range(2)]
-        writers = [threading.Thread(target=writer, args=(k,)) for k in range(4)]
+        readers = [
+            threading.Thread(target=read_until_stopped, args=(obs, stop, errors)) for _ in range(2)
+        ]
+        writers = [threading.Thread(target=write_traces, args=(obs, k, errors)) for k in range(4)]
         for t in readers + writers:
             t.start()
         for t in writers:

@@ -322,6 +322,9 @@ def test_an_evicted_active_trace_ends_its_span(otel):
 
 
 def test_a_failing_span_processor_never_fails_the_request():
+    """Whether the SDK swallows the processor error or it reaches the observer
+    (and is counted there), the run itself is recorded and nothing raised."""
+
     class Exploding(SimpleSpanProcessor):
         def on_end(self, span):
             raise RuntimeError("exporter down")
@@ -331,8 +334,6 @@ def test_a_failing_span_processor_never_fails_the_request():
     observer = AgentObserver(otel=provider.get_tracer("t"))
     observer.start_trace("t", "a", "op")
     observer.end_trace("t")
-    # Whether the SDK swallows the processor error or it reaches the observer
-    # (and is counted there), the run itself is recorded and nothing raised.
     assert observer.get_traces()[0]["status"] == "completed"
 
 
