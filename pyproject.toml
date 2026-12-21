@@ -103,6 +103,12 @@ gemini = [
 judges = [
     "adapt-agent[anthropic,openai,gemini]",
 ]
+# The MCP SDK, for MCP tools in the harness (adapt_agent.harness.MCPServer),
+# imported only when an MCPServer is made. The floor is the first release of
+# the major line the harness's MCP tests were run against.
+mcp = [
+    "mcp>=2.0",
+]
 # A regex engine with a timeout. A golden-dataset row may carry its own pattern
 # (the `regex` check); the standard library's `re` cannot be interrupted, so
 # without this the output searched is capped in length instead. Install it when

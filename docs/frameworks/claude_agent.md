@@ -7,8 +7,8 @@ the first time it appears. By the end you will be able to **guard** a Claude
 agent at runtime (firewall, policy, observability, trust, taint) and **train**
 (optimize) it offline against a golden dataset.
 
-ADAPT-Agent — **A**dversarial **D**efense & **P**olicy **T**raining for LLM
-agents — has two halves, both framework-agnostic and import-safe:
+ADAPT-Agent — **A**gent **D**evelopment, **A**ssessment, **P**rotection & **T**uning —
+has two halves, both framework-agnostic and import-safe:
 
 - **Guard (runtime):** wrap any agent in a `GovernedAdapter` so every call runs a
   6-step pipeline — input screening → policy → pre-middleware → traced run →

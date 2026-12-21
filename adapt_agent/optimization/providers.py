@@ -46,6 +46,7 @@ Examples::
 from __future__ import annotations
 
 import asyncio
+import base64
 import functools
 import importlib
 import inspect
@@ -323,6 +324,9 @@ class ProviderResponseError(RuntimeError):
         model: The model identifier.
         stop_reason: The vendor's stop / finish reason, as reported.
         partial_text: Whatever text the model did produce (may be ``""``).
+        usage: The call's token counts, when the provider reported them before
+            it rejected the answer, or ``None``. Such a call is billed all the
+            same, and the harness counts it against a run's budget.
     """
 
     kind: str = "invalid_response"
@@ -335,12 +339,14 @@ class ProviderResponseError(RuntimeError):
         model: str = "",
         stop_reason: Any = None,
         partial_text: str = "",
+        usage: TokenUsage | None = None,
     ):
         super().__init__(message)
         self.provider = provider
         self.model = model
         self.stop_reason = stop_reason
         self.partial_text = partial_text
+        self.usage = usage
 
 
 class TruncatedResponseError(ProviderResponseError):
@@ -1005,6 +1011,7 @@ class ModelProvider(ABC):
         *,
         stop_reason: Any = None,
         partial_text: str = "",
+        usage: TokenUsage | None = None,
     ) -> ProviderResponseError:
         return cls(
             f"{self.name} model {self.model!r} {detail}",
@@ -1012,6 +1019,7 @@ class ModelProvider(ABC):
             model=self.model,
             stop_reason=stop_reason,
             partial_text=partial_text,
+            usage=usage,
         )
 
     def __repr__(self) -> str:  # pragma: no cover - cosmetic
@@ -1453,6 +1461,7 @@ class AnthropicProvider(ModelProvider):
                     f"stopped for a reason this version does not know (stop_reason={stop!r})",
                     stop_reason=stop,
                     partial_text=_join_text_blocks(getattr(message, "content", [])),
+                    usage=recorded,
                 )
             reason = known
         answered = getattr(message, "model", None)
@@ -1768,7 +1777,7 @@ class OpenAIProvider(ModelProvider):
             )
         choices = getattr(response, "choices", None) or []
         if not choices:
-            raise self._response_error(ProviderResponseError, "returned no choices")
+            raise self._response_error(ProviderResponseError, "returned no choices", usage=recorded)
         choice = choices[0]
         finish = getattr(choice, "finish_reason", None)
         message = getattr(choice, "message", None)
@@ -1808,6 +1817,7 @@ class OpenAIProvider(ModelProvider):
                     f"stopped for a reason this version does not know (finish_reason={finish!r})",
                     stop_reason=finish,
                     partial_text=content if isinstance(content, str) else "",
+                    usage=recorded,
                 )
             reason = known
         answered = getattr(response, "model", None)
@@ -2190,7 +2200,11 @@ class OpenAIResponsesProvider(OpenAIProvider):
             error = getattr(response, "error", None)
             detail = getattr(error, "message", None) or getattr(error, "code", None) or "no detail"
             raise self._response_error(
-                ProviderResponseError, f"failed ({detail})", stop_reason=status, partial_text=text
+                ProviderResponseError,
+                f"failed ({detail})",
+                stop_reason=status,
+                partial_text=text,
+                usage=recorded,
             )
         else:
             label = f"{status}, {cut}" if cut else str(status)
@@ -2199,6 +2213,7 @@ class OpenAIResponsesProvider(OpenAIProvider):
                 f"returned a response this version does not handle (status={label})",
                 stop_reason=status,
                 partial_text=text,
+                usage=recorded,
             )
         answered = getattr(response, "model", None)
         return ModelResponse(
@@ -2598,7 +2613,9 @@ class GeminiProvider(ModelProvider):
             return ModelResponse((), "refusal", usage=recorded, model=answered, provider="gemini")
         candidates = getattr(response, "candidates", None) or []
         if not candidates:
-            raise self._response_error(ProviderResponseError, "returned no candidates")
+            raise self._response_error(
+                ProviderResponseError, "returned no candidates", usage=recorded
+            )
         candidate = candidates[0]
         content = getattr(candidate, "content", None)
         blocks: list[Any] = []
@@ -2635,6 +2652,7 @@ class GeminiProvider(ModelProvider):
                 f"did not finish normally (finish_reason={finish})",
                 stop_reason=finish,
                 partial_text="".join(b.text for b in blocks if isinstance(b, TextBlock)),
+                usage=recorded,
             )
         return ModelResponse(
             tuple(blocks), reason, usage=recorded, model=answered, provider="gemini"
@@ -2644,12 +2662,11 @@ class GeminiProvider(ModelProvider):
 class MistralProvider(ModelProvider):
     """Mistral provider (uses the ``mistralai`` SDK, imported lazily).
 
-    The SDK is not a test dependency, so the request shape is the documented
-    one and is exercised only against stubs. The response's ``finish_reason``
-    is read: ``length`` / ``model_length`` raise
-    :class:`TruncatedResponseError`, ``error`` raises
+    :meth:`complete` reads the response's ``finish_reason``: ``length`` /
+    ``model_length`` raise :class:`TruncatedResponseError`, ``error`` raises
     :class:`ProviderResponseError`, and blank text raises
-    :class:`EmptyResponseError`.
+    :class:`EmptyResponseError`. :meth:`respond` sends the same chat request
+    with function tools, so this provider can drive an agent.
     """
 
     name = "mistral"
@@ -2724,18 +2741,182 @@ class MistralProvider(ModelProvider):
             failed=("error",),
         )
 
+    # -- tool calling ----------------------------------------------------------
+
+    def respond(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolSpec] = (),
+        system: str | None = None,
+        **settings: Any,
+    ) -> ModelResponse:
+        """One chat completion with function tools (see :meth:`ModelProvider.respond`).
+
+        Tool results go back as ``role: "tool"`` messages that name their
+        call. Mistral's reasoning (``thinking`` chunks, signatures included)
+        goes back to Mistral exactly as it arrived. ``effort`` is sent as
+        ``reasoning_effort``. The SDK has no way to send a field it does not
+        know, so a setting ``chat.complete`` does not take raises
+        ``ValueError`` before any request is made.
+
+        Mistral writes tool-call ids of nine letters and digits, and its API
+        has been known to refuse ids of any other form. So any other id in the
+        conversation (one another provider wrote, say) is replaced in the
+        request by one of that form, derived from the original, so a call and
+        its result still match.
+        """
+        create = self._get_client().chat.complete
+        kwargs, model = self._respond_request(create, messages, tools, system, settings)
+        return self._parse_response(self._call_remembering(create, kwargs), model)
+
+    async def arespond(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolSpec] = (),
+        system: str | None = None,
+        **settings: Any,
+    ) -> ModelResponse:
+        """Async twin of :meth:`respond`, through ``chat.complete_async``.
+
+        A client without it (a stand-in) is called on a worker thread instead.
+        """
+        acreate = getattr(getattr(self._get_client(), "chat", None), "complete_async", None)
+        if acreate is None:
+            return await super().arespond(messages, tools=tools, system=system, **settings)
+        kwargs, model = self._respond_request(acreate, messages, tools, system, settings)
+        response = await self._acall_remembering(acreate, kwargs)
+        return self._parse_response(response, model)
+
+    def tunable_settings(self) -> list[SettingSpec]:
+        """``temperature``, unless the API has rejected sampling parameters.
+
+        Not ``effort``: which Mistral models take ``reasoning_effort`` is not
+        something this module knows, and a guess would fail every call.
+        """
+        if self._sampling_rejected or _model_rejects_sampling(self.model):
+            return []
+        return [SettingSpec("temperature", bounds=(0.0, min(1.0, self.max_temperature)))]
+
+    def _respond_request(
+        self,
+        create: Any,
+        messages: Sequence[Message],
+        tools: Sequence[ToolSpec],
+        system: str | None,
+        settings: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], str]:
+        rest = dict(settings)
+        model = rest.pop("model", None) or self.model
+        max_tokens = rest.pop("max_tokens", None)
+        effort = rest.pop("effort", None)
+        sampling: dict[str, Any] = {
+            key: rest.pop(key) for key in ("temperature", "top_p") if key in rest
+        }
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": _mistral_messages(messages, self.system if system is None else system),
+            "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
+            **self._sampling(sampling, create, model=model),
+        }
+        if tools:
+            # Mistral's function tools have the Chat Completions shape.
+            kwargs["tools"] = [_openai_tool(spec) for spec in tools]
+        if effort is not None:
+            rest["reasoning_effort"] = effort
+        unknown = sorted(key for key in rest if not _accepts_keyword(create, key))
+        if unknown:
+            raise ValueError(
+                "MistralProvider.respond got settings that the mistralai SDK's chat.complete "
+                f"does not take: {', '.join(unknown)}"
+            )
+        kwargs.update(rest)
+        return kwargs, model
+
+    def _parse_response(self, response: Any, model: str) -> ModelResponse:
+        """A chat completion as a :class:`ModelResponse`, its usage recorded."""
+        usage = getattr(response, "usage", None)
+        recorded = None
+        if usage is not None:
+            recorded = self._record_usage(
+                getattr(usage, "prompt_tokens", 0),
+                getattr(usage, "completion_tokens", 0),
+                model=model,
+            )
+        choices = getattr(response, "choices", None) or []
+        if not choices:
+            raise self._response_error(ProviderResponseError, "returned no choices", usage=recorded)
+        choice = choices[0]
+        finish = getattr(choice, "finish_reason", None)
+        message = getattr(choice, "message", None)
+        content = getattr(message, "content", None)
+        blocks: list[Any] = []
+        if isinstance(content, str):
+            if content:
+                blocks.append(TextBlock(content))
+        else:
+            for chunk in content or ():
+                payload = _mistral_chunk_json(chunk)
+                if payload.get("type") == "text" and isinstance(payload.get("text"), str):
+                    blocks.append(TextBlock(payload["text"], raw=payload))
+                else:
+                    # Reasoning and anything newer: kept, sent back, never shown.
+                    blocks.append(RawBlock("mistral", payload))
+        for call in getattr(message, "tool_calls", None) or ():
+            function = getattr(call, "function", None)
+            raw = getattr(function, "arguments", None)
+            call_id = getattr(call, "id", None)
+            blocks.append(
+                ToolUseBlock(
+                    # A call always has an id here; one Mistral would accept.
+                    id=call_id if isinstance(call_id, str) and call_id else uuid.uuid4().hex[:9],
+                    name=str(getattr(function, "name", "")),
+                    arguments=parse_arguments(raw),
+                    raw=raw if isinstance(raw, str) else None,
+                )
+            )
+        has_calls = any(isinstance(block, ToolUseBlock) for block in blocks)
+        if has_calls and finish in (None, "stop"):
+            reason = "tool_use"
+        elif finish is None:
+            reason = "end_turn"
+        else:
+            known = _MISTRAL_FINISH_REASONS.get(finish) if isinstance(finish, str) else None
+            if known is None:
+                # ``error`` among them: the generation itself went wrong.
+                raise self._response_error(
+                    ProviderResponseError,
+                    f"did not finish normally (finish_reason={finish!r})",
+                    stop_reason=finish,
+                    partial_text="".join(b.text for b in blocks if isinstance(b, TextBlock)),
+                    usage=recorded,
+                )
+            reason = known
+        answered = getattr(response, "model", None)
+        return ModelResponse(
+            tuple(blocks),
+            reason,
+            usage=recorded,
+            model=answered if isinstance(answered, str) and answered else model,
+            provider="mistral",
+        )
+
 
 class CohereProvider(ModelProvider):
     """Cohere provider (uses the ``cohere`` SDK v2, imported lazily).
 
-    The SDK is not a test dependency, so the request shape is the documented
-    v2 one and is exercised only against stubs. ``max_tokens`` is sent, and
-    the response's ``finish_reason`` is read: ``MAX_TOKENS`` raises
-    :class:`TruncatedResponseError`, ``ERROR`` / ``TIMEOUT`` raise
-    :class:`ProviderResponseError`, and blank text raises
-    :class:`EmptyResponseError`.
+    :meth:`complete` sends ``max_tokens`` and reads the response's
+    ``finish_reason``: ``MAX_TOKENS`` raises :class:`TruncatedResponseError`,
+    ``ERROR`` / ``TIMEOUT`` raise :class:`ProviderResponseError`, and blank
+    text raises :class:`EmptyResponseError`. :meth:`respond` sends the same
+    chat request with function tools, so this provider can drive an agent.
 
     Args:
+        async_client: A pre-built ``cohere.AsyncClientV2`` for
+            :meth:`arespond`. Without one it is built like the sync client,
+            unless a sync ``client`` was injected, in which case
+            :meth:`arespond` calls that one on a worker thread.
         sdk_max_retries: Retry count for the SDK's own retry layer (default
             ``0``, so it does not stack under the library's
             :class:`~adapt_agent.optimization.retry.RetryPolicy`). ``None``
@@ -2751,12 +2932,23 @@ class CohereProvider(ModelProvider):
         *,
         api_key: str | None = None,
         client: Any = None,
+        async_client: Any = None,
         **kw: Any,
     ):
         self._sdk_max_retries = kw.pop("sdk_max_retries", 0)
         super().__init__(model, **kw)
         self._api_key = api_key or os.environ.get("COHERE_API_KEY")
         self._client = client
+        self._client_injected = client is not None
+        self._async_client = async_client
+
+    def _client_kwargs(self) -> dict[str, Any]:
+        client_kwargs: dict[str, Any] = {"api_key": self._api_key}
+        if self.timeout is not None:
+            client_kwargs["timeout"] = self.timeout
+        if self._sdk_max_retries is not None:
+            client_kwargs["max_retries"] = self._sdk_max_retries
+        return client_kwargs
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -2764,13 +2956,16 @@ class CohereProvider(ModelProvider):
                 import cohere  # lazy
             except ImportError as exc:  # pragma: no cover
                 raise ImportError("CohereProvider requires 'cohere'") from exc
-            client_kwargs: dict[str, Any] = {"api_key": self._api_key}
-            if self.timeout is not None:
-                client_kwargs["timeout"] = self.timeout
-            if self._sdk_max_retries is not None:
-                client_kwargs["max_retries"] = self._sdk_max_retries
-            self._client = cohere.ClientV2(**client_kwargs)
+            self._client = cohere.ClientV2(**self._client_kwargs())
         return self._client
+
+    def _get_async_client(self) -> Any:
+        """The SDK's async client, or ``None`` when one cannot be derived."""
+        if self._async_client is None and not self._client_injected:
+            import cohere  # lazy
+
+            self._async_client = cohere.AsyncClientV2(**self._client_kwargs())
+        return self._async_client
 
     def complete(self, prompt: str, **overrides: Any) -> str:
         cfg = self._resolved(overrides)
@@ -2800,18 +2995,432 @@ class CohereProvider(ModelProvider):
             failed=("error", "timeout"),
         )
 
+    # -- tool calling ----------------------------------------------------------
+
+    def respond(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolSpec] = (),
+        system: str | None = None,
+        **settings: Any,
+    ) -> ModelResponse:
+        """One v2 chat turn with function tools (see :meth:`ModelProvider.respond`).
+
+        Tool results go back as ``role: "tool"`` messages. Cohere's reasoning
+        (``thinking`` content), its ``tool_plan`` and its citations are kept
+        as provider blocks and go back to Cohere exactly as they arrived;
+        none of them is shown as the answer. ``top_p`` is sent as Cohere's
+        ``p``. Cohere's ``strict_tools`` covers every tool in a request, so it
+        is sent only when every tool asks for strict arguments. A setting
+        ``chat`` does not take goes in the request body through
+        ``request_options``, so it still reaches the API.
+        """
+        client = self._get_client()
+        kwargs, model = self._respond_request(
+            _cohere_chat_signature(client), messages, tools, system, settings
+        )
+        return self._parse_response(self._call_remembering(client.chat, kwargs), model)
+
+    async def arespond(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolSpec] = (),
+        system: str | None = None,
+        **settings: Any,
+    ) -> ModelResponse:
+        client = self._get_async_client()
+        if client is None:
+            return await super().arespond(messages, tools=tools, system=system, **settings)
+        kwargs, model = self._respond_request(
+            _cohere_chat_signature(client), messages, tools, system, settings
+        )
+        response = await self._acall_remembering(client.chat, kwargs)
+        return self._parse_response(response, model)
+
+    def tunable_settings(self) -> list[SettingSpec]:
+        """``temperature``, unless the API has rejected sampling parameters."""
+        if self._sampling_rejected or _model_rejects_sampling(self.model):
+            return []
+        return [SettingSpec("temperature", bounds=(0.0, self.max_temperature))]
+
+    def _respond_request(
+        self,
+        chat: Any,
+        messages: Sequence[Message],
+        tools: Sequence[ToolSpec],
+        system: str | None,
+        settings: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], str]:
+        """The keywords for ``chat`` (read only for its signature), and the model."""
+        rest = dict(settings)
+        model = rest.pop("model", None) or self.model
+        max_tokens = rest.pop("max_tokens", None)
+        sampling: dict[str, Any] = {
+            key: rest.pop(key) for key in ("temperature", "top_p") if key in rest
+        }
+        chosen = self._sampling(sampling, model=model)
+        if "top_p" in chosen:
+            chosen["p"] = chosen.pop("top_p")
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": _cohere_messages(messages, self.system if system is None else system),
+            "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
+            **chosen,
+        }
+        if tools:
+            kwargs["tools"] = [_cohere_tool(spec) for spec in tools]
+            if all(spec.strict for spec in tools):
+                kwargs["strict_tools"] = True
+        _cohere_pass_through(chat, rest, kwargs)
+        return kwargs, model
+
+    def _parse_response(self, response: Any, model: str) -> ModelResponse:
+        """A v2 chat response as a :class:`ModelResponse`, its usage recorded."""
+        tokens = getattr(getattr(response, "usage", None), "tokens", None)
+        recorded = None
+        if tokens is not None:
+            recorded = self._record_usage(
+                getattr(tokens, "input_tokens", 0), getattr(tokens, "output_tokens", 0), model=model
+            )
+        message = getattr(response, "message", None)
+        blocks: list[Any] = []
+        for item in getattr(message, "content", None) or ():
+            payload = _block_json(item)
+            if payload.get("type") == "text" and isinstance(payload.get("text"), str):
+                blocks.append(TextBlock(payload["text"], raw=payload))
+            else:
+                # Reasoning and anything newer: kept, sent back, never shown.
+                blocks.append(RawBlock("cohere", payload))
+        plan = getattr(message, "tool_plan", None)
+        if isinstance(plan, str) and plan:
+            blocks.append(RawBlock("cohere", {"tool_plan": plan}))
+        for call in getattr(message, "tool_calls", None) or ():
+            function = getattr(call, "function", None)
+            raw = getattr(function, "arguments", None)
+            call_id = getattr(call, "id", None)
+            blocks.append(
+                ToolUseBlock(
+                    id=(
+                        call_id
+                        if isinstance(call_id, str) and call_id
+                        else f"cohere_call_{uuid.uuid4().hex[:16]}"
+                    ),
+                    name=str(getattr(function, "name", None) or ""),
+                    arguments=parse_arguments(raw),
+                    raw=raw if isinstance(raw, str) else None,
+                )
+            )
+        citations = getattr(message, "citations", None)
+        if citations:
+            blocks.append(RawBlock("cohere", {"citations": [_block_json(c) for c in citations]}))
+        finish = getattr(response, "finish_reason", None)
+        finish = finish if isinstance(finish, str) else _enum_name(finish)
+        key = finish.upper() if isinstance(finish, str) else None
+        has_calls = any(isinstance(block, ToolUseBlock) for block in blocks)
+        if has_calls and key in (None, "COMPLETE"):
+            reason = "tool_use"
+        elif key is None:
+            reason = "end_turn"
+        else:
+            known = _COHERE_FINISH_REASONS.get(key)
+            if known is None:
+                # ``ERROR`` and ``TIMEOUT`` among them: the generation went wrong.
+                raise self._response_error(
+                    ProviderResponseError,
+                    f"did not finish normally (finish_reason={finish!r})",
+                    stop_reason=finish,
+                    partial_text="".join(b.text for b in blocks if isinstance(b, TextBlock)),
+                    usage=recorded,
+                )
+            reason = known
+        return ModelResponse(tuple(blocks), reason, usage=recorded, model=model, provider="cohere")
+
+
+# -- Mistral and Cohere wire formats -----------------------------------------------
+
+#: Mistral finish reasons, normalised. ``error`` is left out on purpose: it
+#: raises. ``content_filter`` is not in the current SDK's list, but
+#: :meth:`MistralProvider.complete` has always treated it as a refusal.
+_MISTRAL_FINISH_REASONS: dict[str, str] = {
+    "stop": "end_turn",
+    "tool_calls": "tool_use",
+    "length": "max_tokens",
+    "model_length": "context_window_exceeded",
+    "content_filter": "refusal",
+}
+
+#: Cohere v2 finish reasons, normalised. ``ERROR`` and ``TIMEOUT`` are left
+#: out on purpose: they raise.
+_COHERE_FINISH_REASONS: dict[str, str] = {
+    "COMPLETE": "end_turn",
+    "TOOL_CALL": "tool_use",
+    "STOP_SEQUENCE": "stop_sequence",
+    "MAX_TOKENS": "max_tokens",
+}
+
+#: A tool-call id as Mistral writes it. Its API has been known to refuse ids
+#: of any other form (other client libraries rewrite them the same way).
+_MISTRAL_CALL_ID = re.compile(r"[A-Za-z0-9]{9}")
+
+_BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+
+def _mistral_call_ids(messages: Sequence[Message]) -> dict[str, str]:
+    """Every tool-call id in ``messages``, mapped to the id Mistral is sent.
+
+    An id Mistral would accept is kept. Any other is replaced by nine letters
+    and digits derived from it (a name-based UUID, in base 62), so the same
+    conversation always gets the same ids and a call and its result still
+    match. A replacement never takes an id already in use.
+    """
+    seen = [call.id for message in messages for call in message.tool_calls]
+    seen += [result.tool_use_id for message in messages for result in message.tool_results]
+    mapping = {original: original for original in seen if _MISTRAL_CALL_ID.fullmatch(original)}
+    taken = set(mapping)
+    for original in seen:
+        if original in mapping:
+            continue
+        attempt = 0
+        while True:
+            number = uuid.uuid5(uuid.NAMESPACE_OID, f"{attempt}:{original}").int
+            digits = []
+            for _ in range(9):
+                number, remainder = divmod(number, 62)
+                digits.append(_BASE62[remainder])
+            candidate = "".join(digits)
+            if candidate not in taken:
+                break
+            attempt += 1
+        mapping[original] = candidate
+        taken.add(candidate)
+    return mapping
+
+
+def _mistral_chunk_json(chunk: Any) -> dict[str, Any]:
+    """A response content chunk as the JSON the API sent for it.
+
+    A chunk type the installed SDK does not know comes wrapped, with the
+    payload as received under ``raw``; that payload is what is kept.
+    """
+    if getattr(chunk, "is_unknown", False) is True:
+        raw = getattr(chunk, "raw", None)
+        if isinstance(raw, Mapping):
+            return dict(raw)
+    return _block_json(chunk)
+
+
+def _mistral_messages(messages: Sequence[Message], system: str | None) -> list[dict[str, Any]]:
+    """Messages in Mistral's chat format.
+
+    Mistral's own turns go back as they arrived: reasoning chunks with their
+    signatures, text, and tool calls with their arguments exactly as sent.
+    Anything else is rebuilt from its neutral fields, and another provider's
+    raw blocks are dropped. Each tool result becomes a ``role: "tool"``
+    message naming its call, ahead of any user text in the same turn. Call
+    ids go through :func:`_mistral_call_ids`.
+    """
+    ids = _mistral_call_ids(messages)
+    names = {call.id: call.name for message in messages for call in message.tool_calls}
+    out: list[dict[str, Any]] = []
+    if system:
+        out.append({"role": "system", "content": system})
+    for message in messages:
+        mistral_turn = message.provider == "mistral"
+        if message.role == "assistant":
+            chunks: list[dict[str, Any]] = []
+            for block in message.content:
+                if isinstance(block, TextBlock):
+                    if mistral_turn and isinstance(block.raw, Mapping):
+                        chunks.append(dict(block.raw))
+                    elif block.text:
+                        chunks.append({"type": "text", "text": block.text})
+                elif isinstance(block, RawBlock) and block.provider == "mistral":
+                    if isinstance(block.payload, Mapping):
+                        chunks.append(dict(block.payload))
+            calls = [
+                {
+                    "id": ids[call.id],
+                    "type": "function",
+                    "function": {
+                        "name": call.name,
+                        "arguments": (
+                            call.raw
+                            if mistral_turn and isinstance(call.raw, str)
+                            else json.dumps(dict(call.arguments), ensure_ascii=False)
+                        ),
+                    },
+                }
+                for call in message.tool_calls
+            ]
+            content: Any = chunks
+            if all(chunk.get("type") == "text" for chunk in chunks):
+                content = "".join(str(chunk.get("text", "")) for chunk in chunks)
+            item: dict[str, Any] = {
+                "role": "assistant",
+                "content": content or (None if calls else ""),
+            }
+            if calls:
+                item["tool_calls"] = calls
+            out.append(item)
+            continue
+        for result in message.tool_results:
+            answer: dict[str, Any] = {
+                "role": "tool",
+                "tool_call_id": ids[result.tool_use_id],
+                "content": result.content,
+            }
+            if result.tool_use_id in names:
+                answer["name"] = names[result.tool_use_id]
+            out.append(answer)
+        text = message.text
+        if text:
+            out.append({"role": "user", "content": text})
+    return out
+
+
+def _cohere_tool(spec: ToolSpec) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": spec.name,
+            "description": spec.description,
+            "parameters": dict(spec.input_schema),
+        },
+    }
+
+
+def _cohere_messages(messages: Sequence[Message], system: str | None) -> list[dict[str, Any]]:
+    """Messages in Cohere's v2 chat format.
+
+    Cohere's own turns go back as they arrived: reasoning, text, the
+    ``tool_plan``, citations, and tool calls with their arguments exactly as
+    sent. Anything else is rebuilt from its neutral fields, and another
+    provider's raw blocks are dropped; text another provider wrote before its
+    tool calls becomes the ``tool_plan``, which is where Cohere puts such
+    text. Each tool result becomes a ``role: "tool"`` message holding one text
+    block, ahead of any user text in the same turn.
+    """
+    out: list[dict[str, Any]] = []
+    if system:
+        out.append({"role": "system", "content": system})
+    for message in messages:
+        cohere_turn = message.provider == "cohere"
+        if message.role == "assistant":
+            item: dict[str, Any] = {"role": "assistant"}
+            content: list[dict[str, Any]] = []
+            for block in message.content:
+                if isinstance(block, TextBlock):
+                    if cohere_turn and isinstance(block.raw, Mapping):
+                        content.append(dict(block.raw))
+                    elif block.text:
+                        content.append({"type": "text", "text": block.text})
+                elif isinstance(block, RawBlock) and block.provider == "cohere":
+                    payload = dict(block.payload) if isinstance(block.payload, Mapping) else {}
+                    if "type" in payload:
+                        content.append(payload)
+                    elif "tool_plan" in payload:
+                        item["tool_plan"] = payload["tool_plan"]
+                    elif "citations" in payload:
+                        item["citations"] = payload["citations"]
+            calls = [
+                {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.name,
+                        "arguments": (
+                            call.raw
+                            if cohere_turn and isinstance(call.raw, str)
+                            else json.dumps(dict(call.arguments), ensure_ascii=False)
+                        ),
+                    },
+                }
+                for call in message.tool_calls
+            ]
+            if calls and not cohere_turn and "tool_plan" not in item:
+                plan = "".join(c["text"] for c in content if c.get("type") == "text")
+                content = [c for c in content if c.get("type") != "text"]
+                if plan:
+                    item["tool_plan"] = plan
+            if content:
+                item["content"] = content
+            elif not calls and "tool_plan" not in item:
+                item["content"] = ""
+            if calls:
+                item["tool_calls"] = calls
+            out.append(item)
+            continue
+        for result in message.tool_results:
+            out.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": result.tool_use_id,
+                    "content": [{"type": "text", "text": result.content}],
+                }
+            )
+        text = message.text
+        if text:
+            out.append({"role": "user", "content": text})
+    return out
+
+
+def _cohere_chat_signature(client: Any) -> Any:
+    """What ``client.chat`` takes, for :func:`_accepts_keyword`.
+
+    The cohere SDK replaces ``chat`` on each client with a wrapper of its own
+    that takes anything, which would send a setting the SDK does not know as a
+    keyword and fail locally; the method the class declares has the real
+    signature. A stand-in client has no such method, and its own is read.
+    """
+    declared = getattr(type(client), "chat", None)
+    return declared if inspect.isfunction(declared) else client.chat
+
+
+def _cohere_pass_through(chat: Any, settings: Mapping[str, Any], kwargs: dict[str, Any]) -> None:
+    """Add ``settings`` to ``kwargs`` unchanged, the cohere SDK's way.
+
+    A setting ``chat`` takes goes in as a keyword. One it does not goes in
+    ``request_options["additional_body_parameters"]``, which the SDK merges
+    into the request body, so it still reaches the API rather than failing
+    locally. A ``request_options`` the caller gave is kept.
+    """
+    extra: dict[str, Any] = {}
+    for key, value in settings.items():
+        if key == "request_options":
+            continue
+        if _accepts_keyword(chat, key):
+            kwargs[key] = value
+        else:
+            extra[key] = value
+    given = settings.get("request_options")
+    if not isinstance(given, Mapping) and not extra:
+        return
+    options: dict[str, Any] = dict(given) if isinstance(given, Mapping) else {}
+    if extra:
+        body = options.get("additional_body_parameters")
+        options["additional_body_parameters"] = {
+            **(dict(body) if isinstance(body, Mapping) else {}),
+            **extra,
+        }
+    kwargs["request_options"] = options
+
 
 class BedrockProvider(ModelProvider):
     """AWS Bedrock provider via the Converse API (uses ``boto3``, imported lazily).
 
     ``boto3`` is not a test dependency, so the request shape is the documented
-    Converse one and is exercised only against stubs. The response's
-    ``stopReason`` is read: ``max_tokens`` / ``model_context_window_exceeded``
-    raise :class:`TruncatedResponseError`, ``content_filtered`` /
-    ``guardrail_intervened`` raise :class:`RefusedResponseError`,
-    ``malformed_model_output`` / ``malformed_tool_use`` raise
-    :class:`ProviderResponseError`, and blank text raises
-    :class:`EmptyResponseError`.
+    Converse one, checked against botocore's service model where boto3 is
+    installed. The response's ``stopReason`` is read: ``max_tokens`` /
+    ``model_context_window_exceeded`` raise :class:`TruncatedResponseError`,
+    ``content_filtered`` / ``guardrail_intervened`` raise
+    :class:`RefusedResponseError`, ``malformed_model_output`` /
+    ``malformed_tool_use`` raise :class:`ProviderResponseError`, and blank text
+    raises :class:`EmptyResponseError`.
+
+    :meth:`respond` sends tools in ``toolConfig``. boto3 has no async client,
+    so :meth:`arespond` runs :meth:`respond` on a worker thread.
 
     Args:
         sdk_max_retries: Retries botocore itself makes (default ``0``, so its
@@ -2890,21 +3499,7 @@ class BedrockProvider(ModelProvider):
         if cfg["system"]:
             kwargs["system"] = [{"text": cfg["system"]}]
 
-        def _converse(**call_kwargs: Any) -> Any:
-            # Bedrock nests sampling under inferenceConfig; on a sampling-related
-            # 400 strip those keys (keeping maxTokens) and retry once.
-            try:
-                return client.converse(**call_kwargs)
-            except Exception as exc:  # noqa: BLE001
-                if not _sampling_error(exc):
-                    raise
-                cfg_only = {"maxTokens": call_kwargs["inferenceConfig"].get("maxTokens")}
-                logger.warning("Bedrock rejected sampling params (%s); retrying without them.", exc)
-                self._sampling_rejected = True
-                retry = {**call_kwargs, "inferenceConfig": cfg_only}
-                return client.converse(**retry)
-
-        response = _converse(**kwargs)
+        response = self._converse(client, kwargs)
         usage = response.get("usage") if isinstance(response, dict) else None
         if isinstance(usage, dict):
             self._record_usage(usage.get("inputTokens", 0), usage.get("outputTokens", 0))
@@ -2919,6 +3514,195 @@ class BedrockProvider(ModelProvider):
             failed=("malformed_model_output", "malformed_tool_use"),
         )
 
+    def _converse(self, client: Any, kwargs: dict[str, Any]) -> Any:
+        """Call ``client.converse``, recovering once from rejected sampling.
+
+        Bedrock nests sampling under ``inferenceConfig``. On a sampling-related
+        400, ``temperature`` and ``topP`` are taken out (everything else in it
+        stays), the rejection is remembered for this instance, and the call is
+        made again. Anything else propagates unchanged.
+        """
+        try:
+            return client.converse(**kwargs)
+        except Exception as exc:  # noqa: BLE001 - re-raised unless it is a sampling error
+            inference = kwargs.get("inferenceConfig")
+            if not isinstance(inference, Mapping):
+                raise
+            if not (
+                any(key in inference for key in _BEDROCK_SAMPLING_KEYS) and _sampling_error(exc)
+            ):
+                raise
+            logger.warning("Bedrock rejected sampling params (%s); retrying without them.", exc)
+            self._sampling_rejected = True
+            kept = {k: v for k, v in inference.items() if k not in _BEDROCK_SAMPLING_KEYS}
+            return client.converse(**{**kwargs, "inferenceConfig": kept})
+
+    # -- tool calling ----------------------------------------------------------
+
+    def respond(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolSpec] = (),
+        system: str | None = None,
+        **settings: Any,
+    ) -> ModelResponse:
+        """One Converse turn with client tools (see :meth:`ModelProvider.respond`).
+
+        Tools go in ``toolConfig`` with no ``toolChoice``, so the model decides
+        whether to call one. Each result goes back as a ``toolResult`` block;
+        a failed or refused call is marked ``status: "error"`` for the models
+        Bedrock documents that field for (Claude and Nova). For the rest only
+        the result's text can say so, as the harness's own error results do.
+
+        The blocks Bedrock returned, reasoning included, go back exactly as
+        they arrived; another provider's turns are rebuilt from their text,
+        tool calls and results, and its raw blocks are dropped. Consecutive
+        messages with the same role go as one message, since Converse requires
+        the roles to alternate.
+
+        ``max_tokens``, ``temperature`` and ``top_p`` are sent in
+        ``inferenceConfig`` (merged into one given as a setting), and
+        ``effort`` as ``outputConfig.effort``. Any other setting must be a
+        Converse request field, such as ``additionalModelRequestFields`` for a
+        model's own parameters, and goes in as given. A setting that is not
+        one, or one this method builds itself (``modelId``, ``toolConfig``),
+        raises ``ValueError`` before any request is made.
+
+        A stop reason that means the call itself went wrong
+        (``malformed_model_output``, ``malformed_tool_use``) raises
+        :class:`ProviderResponseError`.
+        """
+        client = self._get_client()
+        kwargs, model = self._respond_request(client, messages, tools, system, settings)
+        return self._parse_response(self._converse(client, kwargs), model)
+
+    def tunable_settings(self) -> list[SettingSpec]:
+        """``effort`` for the Claude models that accept it, else ``temperature``.
+
+        Bedrock caps ``effort`` at ``high`` while extended thinking is off, so
+        only the levels up to ``high`` are offered: a higher one could not be
+        told apart from it. ``temperature`` only for a model that accepts
+        sampling parameters.
+        """
+        levels = _bedrock_effort_levels(self.model)
+        if levels:
+            return [SettingSpec("effort", candidates=levels)]
+        if self._sampling_rejected or _model_rejects_sampling(self.model):
+            return []
+        return [SettingSpec("temperature", bounds=(0.0, self.max_temperature))]
+
+    def _respond_request(
+        self,
+        client: Any,
+        messages: Sequence[Message],
+        tools: Sequence[ToolSpec],
+        system: str | None,
+        settings: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], str]:
+        rest = dict(settings)
+        own = sorted(key for key in rest if key in _BEDROCK_OWN_FIELDS)
+        if own:
+            raise ValueError(
+                f"BedrockProvider.respond builds {', '.join(own)} itself; pass the model as "
+                "model= and the tools as tools="
+            )
+        model = rest.pop("model", None) or self.model
+        max_tokens = rest.pop("max_tokens", None)
+        effort = rest.pop("effort", None)
+        sampling: dict[str, Any] = {
+            key: rest.pop(key) for key in ("temperature", "top_p") if key in rest
+        }
+        given = rest.pop("inferenceConfig", None)
+        inference: dict[str, Any] = dict(given) if isinstance(given, Mapping) else {}
+        if max_tokens is not None or "maxTokens" not in inference:
+            inference["maxTokens"] = self.max_tokens if max_tokens is None else max_tokens
+        chosen = self._sampling(sampling, model=model)
+        if "temperature" in chosen:
+            inference["temperature"] = chosen["temperature"]
+        if "top_p" in chosen:
+            inference["topP"] = chosen["top_p"]
+        kwargs: dict[str, Any] = {
+            "modelId": model,
+            "messages": _bedrock_messages(messages, model),
+            "inferenceConfig": inference,
+        }
+        system = self.system if system is None else system
+        if system:
+            kwargs["system"] = [{"text": system}]
+        if tools:
+            kwargs["toolConfig"] = {"tools": [_bedrock_tool(spec) for spec in tools]}
+        if effort is not None:
+            config = rest.pop("outputConfig", None)
+            rest["outputConfig"] = {
+                **(dict(config) if isinstance(config, Mapping) else {}),
+                "effort": effort,
+            }
+        known = _bedrock_request_fields(client)
+        unknown = sorted(key for key in rest if known is not None and key not in known)
+        if unknown:
+            raise ValueError(
+                f"BedrockProvider.respond got settings that are not Converse request fields: "
+                f"{', '.join(unknown)} (a model's own parameters go in "
+                "additionalModelRequestFields)"
+            )
+        kwargs.update(rest)
+        return kwargs, model
+
+    def _parse_response(self, response: Any, model: str) -> ModelResponse:
+        """A Converse response as a :class:`ModelResponse`, its usage recorded."""
+        if not isinstance(response, Mapping):
+            raise self._response_error(ProviderResponseError, "returned no response")
+        usage = response.get("usage")
+        recorded = None
+        if isinstance(usage, Mapping):
+            recorded = self._record_usage(
+                usage.get("inputTokens", 0), usage.get("outputTokens", 0), model=model
+            )
+        output = response.get("output")
+        message = output.get("message") if isinstance(output, Mapping) else None
+        content = message.get("content") if isinstance(message, Mapping) else None
+        blocks: list[Any] = []
+        for item in content or ():
+            if not isinstance(item, Mapping):
+                continue
+            payload = _bedrock_json(item)
+            use = payload.get("toolUse")
+            if isinstance(payload.get("text"), str):
+                blocks.append(TextBlock(payload["text"], raw=payload))
+            elif isinstance(use, Mapping) and use.get("type") is None:
+                blocks.append(
+                    ToolUseBlock(
+                        id=str(use.get("toolUseId", "")),
+                        name=str(use.get("name", "")),
+                        arguments=parse_arguments(use.get("input")),
+                        raw=payload,
+                    )
+                )
+            else:
+                # Reasoning, server-tool calls and their results: kept, never shown.
+                blocks.append(RawBlock("bedrock", payload))
+        stop = response.get("stopReason")
+        if stop is None:
+            reason = "tool_use" if any(isinstance(b, ToolUseBlock) for b in blocks) else "end_turn"
+        else:
+            known = _BEDROCK_STOP_REASONS.get(stop) if isinstance(stop, str) else None
+            if known is None:
+                detail = (
+                    "did not produce a usable turn"
+                    if stop in ("malformed_model_output", "malformed_tool_use")
+                    else "stopped for a reason this version does not know"
+                )
+                raise self._response_error(
+                    ProviderResponseError,
+                    f"{detail} (stopReason={stop!r})",
+                    stop_reason=stop,
+                    partial_text="".join(b.text for b in blocks if isinstance(b, TextBlock)),
+                    usage=recorded,
+                )
+            reason = known
+        return ModelResponse(tuple(blocks), reason, usage=recorded, model=model, provider="bedrock")
+
 
 class HuggingFaceProvider(ModelProvider):
     """Hugging Face Inference provider (uses ``huggingface_hub``, imported lazily).
@@ -2927,6 +3711,18 @@ class HuggingFaceProvider(ModelProvider):
     :class:`TruncatedResponseError`, ``content_filter`` raises
     :class:`RefusedResponseError`, and blank text raises
     :class:`EmptyResponseError`.
+
+    :meth:`respond` sends chat completion requests with function tools, as far
+    as the model and the inference provider serving it support them;
+    :meth:`arespond` uses ``AsyncInferenceClient``. The clients are built
+    without a model, and each request names its own, so a model chosen per
+    call (a tuned ``<name>.model``, say) is the one that answers.
+
+    Args:
+        async_client: A pre-built ``AsyncInferenceClient`` for
+            :meth:`arespond`. When only ``client`` is injected there is nothing
+            to build an async twin from, so :meth:`arespond` runs
+            :meth:`respond` on a worker thread.
     """
 
     name = "huggingface"
@@ -2937,6 +3733,7 @@ class HuggingFaceProvider(ModelProvider):
         *,
         api_key: str | None = None,
         client: Any = None,
+        async_client: Any = None,
         **kw: Any,
     ):
         hint = "pass a Hub model id your inference provider serves as model="
@@ -2945,6 +3742,16 @@ class HuggingFaceProvider(ModelProvider):
             api_key or os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACEHUB_API_TOKEN")
         )
         self._client = client
+        self._client_injected = client is not None
+        self._async_client = async_client
+
+    def _client_kwargs(self) -> dict[str, Any]:
+        # No ``model``: a client bound to one sends it in place of the model a
+        # request names.
+        kwargs: dict[str, Any] = {"token": self._api_key}
+        if self.timeout is not None:
+            kwargs["timeout"] = self.timeout
+        return kwargs
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -2952,11 +3759,18 @@ class HuggingFaceProvider(ModelProvider):
                 from huggingface_hub import InferenceClient  # lazy
             except ImportError as exc:  # pragma: no cover
                 raise ImportError("HuggingFaceProvider requires 'huggingface_hub'") from exc
-            client_kwargs: dict[str, Any] = {"model": self.model, "token": self._api_key}
-            if self.timeout is not None:
-                client_kwargs["timeout"] = self.timeout
-            self._client = InferenceClient(**client_kwargs)
+            self._client = InferenceClient(**self._client_kwargs())
         return self._client
+
+    def _get_async_client(self) -> Any:
+        """The SDK's async client, or ``None`` when one cannot be derived."""
+        if self._async_client is None and not self._client_injected:
+            try:
+                from huggingface_hub import AsyncInferenceClient  # lazy
+            except ImportError as exc:  # pragma: no cover
+                raise ImportError("HuggingFaceProvider requires 'huggingface_hub'") from exc
+            self._async_client = AsyncInferenceClient(**self._client_kwargs())
+        return self._async_client
 
     def complete(self, prompt: str, **overrides: Any) -> str:
         cfg = self._resolved(overrides)
@@ -2981,6 +3795,145 @@ class HuggingFaceProvider(ModelProvider):
             getattr(choice, "finish_reason", None),
             truncated=("length",),
             refused=("content_filter",),
+        )
+
+    # -- tool calling ----------------------------------------------------------
+
+    def respond(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolSpec] = (),
+        system: str | None = None,
+        **settings: Any,
+    ) -> ModelResponse:
+        """One chat completion turn with function tools (see :meth:`ModelProvider.respond`).
+
+        The request is in the Chat Completions format: tool results go back
+        as ``role: "tool"`` messages, and tools are offered with
+        ``tool_choice="auto"`` unless a ``tool_choice`` setting says
+        otherwise, so the model is not made to call one (some servers force a
+        call when no choice is given). A call that arrives with no id, or with
+        the id of an earlier call in the same turn, is given a fresh one, so
+        each result answers exactly one call.
+
+        Settings ``chat_completion`` does not take go in ``extra_body``. A
+        ``finish_reason`` this module does not know raises
+        :class:`ProviderResponseError`.
+        """
+        create = self._get_client().chat_completion
+        kwargs, model = self._respond_request(create, messages, tools, system, settings)
+        return self._parse_response(self._call_remembering(create, kwargs), model)
+
+    async def arespond(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolSpec] = (),
+        system: str | None = None,
+        **settings: Any,
+    ) -> ModelResponse:
+        client = self._get_async_client()
+        if client is None:
+            return await super().arespond(messages, tools=tools, system=system, **settings)
+        acreate = client.chat_completion
+        kwargs, model = self._respond_request(acreate, messages, tools, system, settings)
+        return self._parse_response(await self._acall_remembering(acreate, kwargs), model)
+
+    def tunable_settings(self) -> list[SettingSpec]:
+        """``temperature``, unless the model rejects sampling parameters."""
+        if self._sampling_rejected or _model_rejects_sampling(self.model):
+            return []
+        return [SettingSpec("temperature", bounds=(0.0, min(1.0, self.max_temperature)))]
+
+    def _respond_request(
+        self,
+        create: Any,
+        messages: Sequence[Message],
+        tools: Sequence[ToolSpec],
+        system: str | None,
+        settings: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], str]:
+        rest = dict(settings)
+        model = rest.pop("model", None) or self.model
+        max_tokens = rest.pop("max_tokens", None)
+        sampling: dict[str, Any] = {
+            key: rest.pop(key) for key in ("temperature", "top_p") if key in rest
+        }
+        system = self.system if system is None else system
+        kwargs: dict[str, Any] = {
+            "messages": _openai_messages(messages, system, wire="huggingface"),
+            "model": model,
+            "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
+            **self._sampling(sampling, create, model=model),
+        }
+        if tools:
+            kwargs["tools"] = [_openai_tool(spec) for spec in tools]
+            kwargs["tool_choice"] = rest.pop("tool_choice", "auto")
+        _pass_through(create, rest, kwargs)
+        return kwargs, model
+
+    def _parse_response(self, response: Any, model: str) -> ModelResponse:
+        """A chat completion response as a :class:`ModelResponse`, its usage recorded."""
+        usage = getattr(response, "usage", None)
+        recorded = None
+        if usage is not None:
+            recorded = self._record_usage(
+                getattr(usage, "prompt_tokens", 0),
+                getattr(usage, "completion_tokens", 0),
+                model=model,
+            )
+        choices = getattr(response, "choices", None) or []
+        if not choices:
+            raise self._response_error(ProviderResponseError, "returned no choices", usage=recorded)
+        choice = choices[0]
+        finish = getattr(choice, "finish_reason", None)
+        message = getattr(choice, "message", None)
+        content = getattr(message, "content", None)
+        blocks: list[Any] = []
+        if isinstance(content, str) and content:
+            blocks.append(TextBlock(content))
+        seen: set[str] = set()
+        for call in getattr(message, "tool_calls", None) or ():
+            function = getattr(call, "function", None)
+            raw = getattr(function, "arguments", None)
+            call_id = getattr(call, "id", None)
+            if not isinstance(call_id, str) or not call_id or call_id in seen:
+                call_id = f"hf_call_{uuid.uuid4().hex[:16]}"
+            seen.add(call_id)
+            blocks.append(
+                ToolUseBlock(
+                    id=call_id,
+                    name=str(getattr(function, "name", "") or ""),
+                    # Some servers send the arguments as an object, not JSON text.
+                    arguments=parse_arguments(raw),
+                    raw=raw if isinstance(raw, str) else None,
+                )
+            )
+        has_calls = any(isinstance(block, ToolUseBlock) for block in blocks)
+        known = _HUGGINGFACE_FINISH_REASONS.get(finish) if isinstance(finish, str) else None
+        if finish is None:
+            reason = "tool_use" if has_calls else "end_turn"
+        elif known is None:
+            raise self._response_error(
+                ProviderResponseError,
+                f"stopped for a reason this version does not know (finish_reason={finish!r})",
+                stop_reason=finish,
+                partial_text=content if isinstance(content, str) else "",
+                usage=recorded,
+            )
+        elif has_calls and known == "end_turn":
+            # Text Generation Inference reports "eos_token" (or "stop") with tool calls.
+            reason = "tool_use"
+        else:
+            reason = known
+        answered = getattr(response, "model", None)
+        return ModelResponse(
+            tuple(blocks),
+            reason,
+            usage=recorded,
+            model=answered if isinstance(answered, str) and answered else model,
+            provider="huggingface",
         )
 
 
@@ -3288,6 +4241,183 @@ def _gemini_contents(messages: Sequence[Message]) -> list[dict[str, Any]]:
     return out
 
 
+#: Converse ``stopReason`` values, normalised. ``malformed_model_output`` and
+#: ``malformed_tool_use`` are left out on purpose: they mean the call went
+#: wrong, and :meth:`BedrockProvider.respond` raises for them.
+_BEDROCK_STOP_REASONS: dict[str, str] = {
+    "end_turn": "end_turn",
+    "tool_use": "tool_use",
+    "max_tokens": "max_tokens",
+    "stop_sequence": "stop_sequence",
+    "model_context_window_exceeded": "context_window_exceeded",
+    "content_filtered": "refusal",
+    "guardrail_intervened": "refusal",
+}
+
+#: Sampling keys inside a Converse ``inferenceConfig``.
+_BEDROCK_SAMPLING_KEYS: tuple[str, ...] = ("temperature", "topP")
+
+#: Converse request fields :meth:`BedrockProvider.respond` builds from its own
+#: arguments (``messages`` and ``system`` cannot be settings at all).
+_BEDROCK_OWN_FIELDS: frozenset[str] = frozenset({"modelId", "toolConfig"})
+
+#: Keys whose value in a Converse content block is binary (a blob).
+_BEDROCK_BLOB_KEYS: frozenset[str] = frozenset({"bytes", "redactedContent"})
+
+#: Keys whose value in a Converse content block is a JSON document written by
+#: the model or a tool: carried as it is, never read for blobs.
+_BEDROCK_DOCUMENT_KEYS: frozenset[str] = frozenset({"input", "json"})
+
+#: Chat completion finish reasons, normalised: the OpenAI ones, plus what Text
+#: Generation Inference reports (``eos_token``, ``stop_sequence``).
+_HUGGINGFACE_FINISH_REASONS: dict[str, str] = {
+    "stop": "end_turn",
+    "eos": "end_turn",
+    "eos_token": "end_turn",
+    "end_turn": "end_turn",
+    "tool_calls": "tool_use",
+    "function_call": "tool_use",
+    "length": "max_tokens",
+    "max_tokens": "max_tokens",
+    "stop_sequence": "stop_sequence",
+    "content_filter": "refusal",
+}
+
+
+def _bedrock_json(value: Any) -> Any:
+    """A Converse content block as JSON-safe data: binary values as base64 text.
+
+    boto3 returns blobs (a redacted reasoning block's ``redactedContent``) as
+    ``bytes``, which a transcript cannot hold. :func:`_bedrock_wire` turns
+    them back.
+    """
+    if isinstance(value, (bytes, bytearray)):
+        return base64.b64encode(bytes(value)).decode("ascii")
+    if isinstance(value, Mapping):
+        return {str(key): _bedrock_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_bedrock_json(item) for item in value]
+    return value
+
+
+def _bedrock_wire(value: Any) -> Any:
+    """A block :func:`_bedrock_json` made, as boto3 takes it: blobs as ``bytes``.
+
+    Only the blob keys outside a JSON document are decoded, so a tool's
+    arguments that happen to hold a ``bytes`` key go back unchanged.
+    """
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            if key in _BEDROCK_DOCUMENT_KEYS:
+                out[key] = item
+            elif key in _BEDROCK_BLOB_KEYS and isinstance(item, str):
+                out[key] = base64.b64decode(item)
+            else:
+                out[key] = _bedrock_wire(item)
+        return out
+    if isinstance(value, list):
+        return [_bedrock_wire(item) for item in value]
+    return value
+
+
+def _bedrock_tool(spec: ToolSpec) -> dict[str, Any]:
+    tool: dict[str, Any] = {"name": spec.name, "inputSchema": {"json": dict(spec.input_schema)}}
+    if spec.description:
+        # Converse refuses an empty description.
+        tool["description"] = spec.description
+    if spec.strict:
+        tool["strict"] = True
+    return {"toolSpec": tool}
+
+
+def _bedrock_result_status(model: str | None) -> bool:
+    """Whether Converse takes a tool result's ``status`` for ``model``: Bedrock
+    documents it for the Claude and Nova models only."""
+    lowered = (model or "").lower()
+    return "anthropic." in lowered or "amazon.nova" in lowered
+
+
+def _bedrock_effort_levels(model: str | None) -> tuple[str, ...]:
+    """The ``effort`` levels worth searching for ``model`` on Bedrock.
+
+    Claude models only, at the levels Anthropic's API takes for them, up to
+    ``high``: Bedrock caps the setting there while extended thinking is off.
+    """
+    lowered = (model or "").lower()
+    if "anthropic.claude" not in lowered:
+        return ()
+    return tuple(level for level in _anthropic_effort_levels(lowered) if level in _BEDROCK_EFFORT)
+
+
+#: The ``effort`` levels Bedrock honours without extended thinking.
+_BEDROCK_EFFORT: tuple[str, ...] = ("low", "medium", "high")
+
+
+def _bedrock_request_fields(client: Any) -> frozenset[str] | None:
+    """The Converse request fields botocore knows, or ``None`` for a client
+    without a service model (a stand-in)."""
+    try:
+        shape = client.meta.service_model.operation_model("Converse").input_shape
+        return frozenset(shape.members)
+    except Exception:  # noqa: BLE001 - anything without botocore's model
+        return None
+
+
+def _bedrock_messages(messages: Sequence[Message], model: str | None) -> list[dict[str, Any]]:
+    """Messages as Converse ``messages``.
+
+    The blocks Bedrock produced go back verbatim (their ``raw``), reasoning
+    and its signature included. Anything else is rebuilt from its neutral
+    fields, and another provider's raw blocks are dropped. A tool result
+    becomes a ``toolResult`` block. Neighbouring messages with the same role
+    are joined, since Converse requires the roles to alternate.
+    """
+    with_status = _bedrock_result_status(model)
+    out: list[dict[str, Any]] = []
+    for message in messages:
+        native = message.provider == "bedrock"
+        content: list[Any] = []
+        for block in message.content:
+            if (
+                isinstance(block, (TextBlock, ToolUseBlock))
+                and native
+                and isinstance(block.raw, Mapping)
+            ):
+                content.append(_bedrock_wire(block.raw))
+            elif isinstance(block, TextBlock):
+                if block.text:
+                    content.append({"text": block.text})
+            elif isinstance(block, ToolUseBlock):
+                content.append(
+                    {
+                        "toolUse": {
+                            "toolUseId": block.id,
+                            "name": block.name,
+                            "input": dict(block.arguments),
+                        }
+                    }
+                )
+            elif isinstance(block, ToolResultBlock):
+                result: dict[str, Any] = {
+                    "toolUseId": block.tool_use_id,
+                    "content": [{"text": block.content}],
+                }
+                if block.is_error and with_status:
+                    result["status"] = "error"
+                content.append({"toolResult": result})
+            elif isinstance(block, RawBlock) and block.provider == "bedrock":
+                if isinstance(block.payload, Mapping):
+                    content.append(_bedrock_wire(block.payload))
+        if not content:
+            continue
+        if out and out[-1]["role"] == message.role:
+            out[-1]["content"].extend(content)
+        else:
+            out.append({"role": message.role, "content": content})
+    return out
+
+
 def _anthropic_messages(messages: Sequence[Message]) -> list[dict[str, Any]]:
     """Messages in the Anthropic wire format.
 
@@ -3344,18 +4474,21 @@ def _anthropic_tool(spec: ToolSpec) -> dict[str, Any]:
     return tool
 
 
-def _openai_messages(messages: Sequence[Message], system: str | None) -> list[dict[str, Any]]:
+def _openai_messages(
+    messages: Sequence[Message], system: str | None, *, wire: str = "openai"
+) -> list[dict[str, Any]]:
     """Messages in the Chat Completions wire format.
 
     An assistant turn's tool calls become ``tool_calls`` (arguments exactly as
-    the model sent them, where known), and each tool result its own
-    ``role: "tool"`` message, ahead of any user text in the same turn.
+    the model sent them, where known: in a message ``wire`` produced), and each
+    tool result its own ``role: "tool"`` message, ahead of any user text in the
+    same turn.
     """
     out: list[dict[str, Any]] = []
     if system:
         out.append({"role": "system", "content": system})
     for message in messages:
-        native = message.provider == "openai"
+        native = message.provider == wire
         if message.role == "assistant":
             calls = [
                 {

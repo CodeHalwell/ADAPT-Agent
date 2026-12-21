@@ -700,8 +700,10 @@ Hugging Face) have no default and raise without `model=`. A
 
 A call that succeeded but produced no usable answer raises a
 `ProviderResponseError` (attributes `kind`, `provider`, `model`, `stop_reason`,
-`partial_text`) subclass: `TruncatedResponseError`, `RefusedResponseError` or
-`EmptyResponseError`. Messages never quote the model's text.
+`partial_text`, `usage`) subclass: `TruncatedResponseError`, `RefusedResponseError` or
+`EmptyResponseError`. Messages never quote the model's text. `usage` is the
+call's `TokenUsage` when the provider reported it before `respond` rejected the
+answer: the call was billed, and a harness run's budget counts it.
 
 Rate limits and prices:
 

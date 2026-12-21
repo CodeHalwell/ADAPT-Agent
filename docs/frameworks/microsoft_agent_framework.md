@@ -6,8 +6,8 @@ with **ADAPT-Agent**. It is written against `agent-framework-core` 1.26 and
 assumes you are new to both, so every concept is explained the first time it
 appears.
 
-ADAPT-Agent (**A**dversarial **D**efense & **P**olicy **T**raining for LLM
-agents) has two independent halves:
+ADAPT-Agent (**A**gent **D**evelopment, **A**ssessment, **P**rotection & **T**uning)
+has two independent halves:
 
 - **Guard (runtime).** Screen what goes into and out of every model call, decide
   every tool call before it runs and every tool result before the model reads

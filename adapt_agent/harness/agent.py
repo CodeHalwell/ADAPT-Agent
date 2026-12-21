@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import dataclasses
+import os
 import warnings
 from collections.abc import (
     AsyncGenerator,
@@ -21,29 +22,56 @@ from typing import Any, Literal, TypeVar
 from adapt_agent.core.governance import BLOCK, GovernanceGate, ToolDecision
 from adapt_agent.core.messages import Message, ToolUseBlock, messages_from_dicts
 from adapt_agent.harness import loop
-from adapt_agent.harness.context import ContextPolicy, as_policies
+from adapt_agent.harness.budget import Budget, require_price
+from adapt_agent.harness.context import ContextPolicy, as_policies, summarizer
 from adapt_agent.harness.context import request_settings as context_settings
 from adapt_agent.harness.events import Event
 from adapt_agent.harness.hooks import Hooks, as_hooks
+from adapt_agent.harness.mcp import MCPServer, usable_name
+from adapt_agent.harness.mcp import tool_name as mcp_tool_name
+from adapt_agent.harness.output import FINAL_RESULT, OutputValidator, as_validators, output_schema
 from adapt_agent.harness.result import RunResult
+from adapt_agent.harness.run_context import RunContext
+from adapt_agent.harness.runlog import RunLog
 from adapt_agent.harness.session import Session
 from adapt_agent.harness.skills import LOAD_SKILL, SkillSource, as_skills, skill_tool, skills_prompt
+from adapt_agent.harness.subagents import (
+    AgentTool,
+    agent_tool,
+    check_tree,
+    models_below,
+    sub_agents,
+)
 from adapt_agent.harness.tools import Tool, as_tool
+from adapt_agent.harness.tuning import TuningReport, apply_tuned
+from adapt_agent.harness.tuning import optimize as _optimize
 from adapt_agent.optimization.introspection import tool_subset_candidates
 from adapt_agent.optimization.parameters import Parameter, ParameterKind
 from adapt_agent.optimization.providers import (
     ModelProvider,
     ToolCallingUnsupported,
+    available_providers,
     get_provider,
 )
+from adapt_agent.optimization.retry import RetryPolicy
 
 _T = TypeVar("_T")
+
+#: The settings every provider's ``respond`` reads as its own, so the only
+#: ones of :attr:`Agent.settings` a provider from another vendor is sent once
+#: ``<name>.model`` has switched the run to it.
+PORTABLE_SETTINGS = ("max_tokens",)
 
 #: ``approver(decision, call) -> bool`` (or a coroutine function). Return
 #: ``True`` to let the call run; anything else, an exception included, refuses it.
 #: ``call`` is a copy: the gate has checked its arguments, and changing them
 #: changes nothing.
 Approver = Callable[[ToolDecision, ToolUseBlock], bool | Awaitable[bool]]
+
+#: ``instructions(ctx) -> str | None`` (or a coroutine function): text added to
+#: the end of the system prompt for one run, given the run's
+#: :class:`~adapt_agent.harness.run_context.RunContext`.
+Instructions = Callable[[RunContext[Any]], str | None | Awaitable[str | None]]
 
 
 class Agent:
@@ -63,53 +91,137 @@ class Agent:
             optionally with a model (``"anthropic:claude-opus-5-5"``).
         name: The agent's name: its gate and trace label, and the prefix of its
             parameter names.
-        system_prompt: The system prompt.
+        system_prompt: The system prompt: fixed text, and tunable.
+        instructions: A function of the run's
+            :class:`~adapt_agent.harness.run_context.RunContext` (plain or
+            ``async``) returning text or ``None``, called at the start of each
+            run, once the input has passed the gate. Its text goes through the
+            gate's input check, then is added to the end of the system prompt
+            for that run. It is code, so it is not tuned: :attr:`system_prompt`
+            stays the tunable text.
+        few_shot: Example turns placed before the conversation (messages, or
+            ``{"role", "content"}`` mappings), or a text block of examples
+            appended to the system prompt.
         tools: :class:`~adapt_agent.harness.tools.Tool` objects or plain
             functions (wrapped with :func:`~adapt_agent.harness.tools.tool`).
             The agent keeps its own copies, so tuning one agent's tool
-            descriptions leaves another's alone.
+            descriptions leaves another's alone. A tool made with
+            ``enabled=False`` goes in the agent's tool pool: it is not offered
+            until ``<name>.tools`` switches it on (see :meth:`parameters`). An
+            :class:`~adapt_agent.harness.mcp.MCPServer` here adds that
+            server's tools, loaded at the start of each run (see
+            :mod:`adapt_agent.harness.mcp`), and another agent's
+            :meth:`as_tool` adds that agent as a sub-agent (see
+            :mod:`adapt_agent.harness.subagents`).
         skills: Skills the model may read (see :mod:`adapt_agent.harness.skills`):
             :class:`~adapt_agent.skills.Skill` objects, or paths to a skill's
             directory or a directory of skills. Their descriptions go into the
             system prompt and the agent gets a ``load_skill`` tool.
+        output_type: The type of the answer (see
+            :mod:`adapt_agent.harness.output`): a dataclass, ``TypedDict``,
+            ``Enum``, plain type or Pydantic model. The model answers through
+            a ``final_result`` tool built from it, and
+            :attr:`RunResult.data <adapt_agent.harness.result.RunResult.data>`
+            holds the answer read into the type. ``None`` (the default): a
+            plain-text answer.
+        output_validators: Functions ``validator(data)``, or
+            ``validator(ctx, data)`` when the first parameter is annotated
+            :class:`~adapt_agent.harness.run_context.RunContext` (either may be
+            a coroutine function), run in order on the typed answer. Each
+            returns a replacement, or ``None`` to keep it, or raises
+            :class:`~adapt_agent.harness.output.RetryOutput` to have the model
+            answer again.
+        output_retries: How many times a rejected typed answer is sent back for
+            another try before the run ends with ``stop_reason="invalid_output"``.
+            A plain-text answer gets one nudge to use the tool, which counts
+            against this.
         gate: The :class:`~adapt_agent.core.governance.GovernanceGate`. Without
             one, a gate with no controls is used: every checkpoint still runs,
-            and allows everything.
+            and allows everything. Run as a sub-agent, an agent without one
+            uses its parent's gate.
         approve: What happens to a call the gate says needs approval: an
             :data:`Approver`, ``True`` to approve every such call, or ``None`` /
-            ``False`` to refuse them (the default, failing closed).
+            ``False`` to refuse them (the default, failing closed). Run as a
+            sub-agent, an agent left at ``None`` asks its parent's approver;
+            ``False`` keeps refusing.
+        on_block: ``"continue"`` (the default) tells the model a call was
+            refused or a result withheld, and lets it choose another route;
+            ``"raise"`` ends the run with
+            :class:`~adapt_agent.exceptions.SecurityBlockedError` at the first
+            block.
+        hooks: :class:`~adapt_agent.harness.hooks.Hooks` (one or several, run
+            in order): your code before, after and around each model call and
+            tool call. They run ahead of the gate's checks, so the gate checks
+            what they produce (see :mod:`adapt_agent.harness.hooks`).
         observer: An :class:`~adapt_agent.observability.AgentObserver`; each
             run gets an ``invoke_agent`` trace and each tool call an
-            ``execute_tool`` span.
-        hooks: :class:`~adapt_agent.harness.hooks.Hooks` (one or several, run
-            in order): your code before and after each model call and tool
-            call. They run ahead of the gate's checks, so the gate checks what
-            they produce (see :mod:`adapt_agent.harness.hooks`).
-        settings: Request settings for every model call (``{"effort": "high"}``).
+            ``execute_tool`` span. Run as a sub-agent, an agent without one
+            uses its parent's.
+        run_log: A :class:`~adapt_agent.harness.runlog.RunLog` that each run
+            appends its public record to (``None``, the default: no log, as
+            records hold user content). A logged run's text is screened as a
+            streamed run's is (see :mod:`adapt_agent.harness.runlog`).
+        retry: A :class:`~adapt_agent.optimization.retry.RetryPolicy` for model
+            calls: an error it calls transient (a rate limit, an overloaded or
+            unreachable server) is retried with its backoff. ``None`` (the
+            default) makes each call once.
+        fallbacks: Providers to try in order when a model call still fails
+            with a transient error once its retries are spent (each gets the
+            same retries): providers with tool calling, or provider names as
+            ``model`` takes. Another error is raised at once. A fallback is
+            sent the same conversation, tools and settings, less the model id;
+            one from another vendor is sent only :data:`PORTABLE_SETTINGS`, and
+            cannot be sent the first vendor's own blocks (thinking,
+            compaction), so it carries on with less context.
+            Its calls are priced for its own model.
+        settings: Request settings for every model call (``{"effort": "high"}``),
+            written for ``model``'s API. A provider from another vendor that
+            ``<name>.model`` switches the run to is sent only
+            :data:`PORTABLE_SETTINGS`.
         context: How long runs stay inside the context window (see
             :mod:`adapt_agent.harness.context`): a
             :class:`~adapt_agent.harness.context.ServerCompaction`,
             :class:`~adapt_agent.harness.context.ClearToolResults` or
             :class:`~adapt_agent.harness.context.Summarize` policy, or several
             of them. None of them edits the history.
-        few_shot: Example turns placed before the conversation (messages, or
-            ``{"role", "content"}`` mappings), or a text block of examples
-            appended to the system prompt.
         max_turns: Most model calls in one run.
         max_tool_calls: Most tool calls handled in one run, refused and invalid
             ones included (``None``: no limit).
-        max_seconds: Wall-clock budget for one run (``None``: no limit).
+        max_seconds: Wall-clock limit for one run, loading its instructions
+            and MCP tools included (``None``: no limit).
+        budget: A :class:`~adapt_agent.harness.budget.Budget`: the most tokens
+            or money one run may spend. Every provider call counts, retries and
+            fallbacks included; it is checked before each model call and before
+            a reply's tools run. A run that reaches it stops with
+            ``stop_reason="budget"``. A cost budget needs a known price for the
+            model, for each fallback, for each of the ``model_candidates`` and
+            for each model a sub-agent can answer with, or the agent is not
+            built. A sub-agent's spend counts against it.
         max_tool_result_chars: Longest tool result the model is shown; longer
             ones are cut, with a note saying so, before they join the history.
         max_pause_turns: Most paused turns (``stop_reason="pause_turn"``)
             resumed in one run.
-        on_block: ``"continue"`` (the default) tells the model a call was
-            refused or a result withheld, and lets it choose another route;
-            ``"raise"`` ends the run with
-            :class:`~adapt_agent.exceptions.SecurityBlockedError` at the first
-            block.
-        model_candidates: Model ids the optimizer may try.
+        model_candidates: Models the optimizer may try, as ``<name>.model``: a
+            model id for ``model``'s own provider (``"claude-haiku-5-5"``), a
+            provider name and model as ``model`` takes them
+            (``"gemini:gemini-3.8-flash"``), or a provider with tool calling,
+            configured as you want it. Choosing one from another provider
+            switches the provider each run uses. Each must have tool calling,
+            and a cost budget needs a price for each, or the agent is not
+            built. Text before the first ``:`` that names a registered
+            provider is read as one, so write an Ollama model such as
+            ``mistral:7b`` as ``"ollama:mistral:7b"``.
         system_prompt_candidates: System prompts the optimizer may try.
+        tuned: A tuned config to apply as the agent is built: a file written by
+            :meth:`optimize` (``out=``) or
+            :meth:`~adapt_agent.optimization.optimizers.OptimizationResult.to_config`,
+            read with :func:`~adapt_agent.optimization.optimizers.load_tuned_config`.
+            A config tuned against other values than the agent now holds is
+            still applied, with a ``UserWarning`` naming them. A key that names
+            none of the agent's :meth:`parameters`, or a value outside a
+            parameter's bounds, raises
+            :class:`~adapt_agent.exceptions.ConfigApplyError` and the agent is
+            not built. ``None`` (the default): nothing is applied.
     """
 
     #: Marks the class for :mod:`adapt_agent.optimization.introspection.harness`,
@@ -122,35 +234,50 @@ class Agent:
         model: ModelProvider | str,
         name: str = "agent",
         system_prompt: str = "",
-        tools: Iterable[Tool | Callable[..., Any]] = (),
+        instructions: Instructions | None = None,
+        few_shot: str | Iterable[Message | Mapping[str, Any]] = (),
+        tools: Iterable[Tool | MCPServer | Callable[..., Any]] = (),
         skills: Iterable[SkillSource] = (),
+        output_type: Any = None,
+        output_validators: Iterable[OutputValidator] = (),
+        output_retries: int = 1,
         gate: GovernanceGate | None = None,
         approve: bool | Approver | None = None,
-        observer: Any = None,
+        on_block: Literal["continue", "raise"] = "continue",
         hooks: Hooks | Iterable[Hooks] | None = None,
+        observer: Any = None,
+        run_log: RunLog | None = None,
+        retry: RetryPolicy | None = None,
+        fallbacks: Iterable[ModelProvider | str] = (),
         settings: Mapping[str, Any] | None = None,
         context: ContextPolicy | Iterable[ContextPolicy] | None = None,
-        few_shot: str | Iterable[Message | Mapping[str, Any]] = (),
         max_turns: int = 10,
         max_tool_calls: int | None = None,
         max_seconds: float | None = None,
+        budget: Budget | None = None,
         max_tool_result_chars: int | None = None,
         max_pause_turns: int = 5,
-        on_block: Literal["continue", "raise"] = "continue",
-        model_candidates: Sequence[str] | None = None,
+        model_candidates: Sequence[str | ModelProvider] | None = None,
         system_prompt_candidates: Sequence[str] | None = None,
+        tuned: str | os.PathLike[str] | None = None,
     ):
-        provider = _provider(model)
-        if not provider.supports_tools:
-            raise ToolCallingUnsupported(
-                f"{type(provider).__name__} has no tool calling (respond), so it cannot drive "
-                "an Agent; use AnthropicProvider, OpenAIProvider (or an OpenAI-compatible one), "
-                "OpenAIResponsesProvider or GeminiProvider"
-            )
+        provider = _tool_provider(model)
+        if retry is not None and not isinstance(retry, RetryPolicy):
+            raise TypeError(f"retry must be a RetryPolicy or None, not {type(retry).__name__}")
+        if isinstance(fallbacks, (str, ModelProvider)):
+            fallbacks = (fallbacks,)
+        backups = tuple(_tool_provider(item, label="fallback") for item in fallbacks)
         if not isinstance(name, str) or not name:
             raise ValueError("name must be a non-empty string")
         if on_block not in ("continue", "raise"):
             raise ValueError(f"on_block must be 'continue' or 'raise', not {on_block!r}")
+        if instructions is not None and not callable(instructions):
+            raise TypeError(
+                "instructions must be a function of the run's context, not "
+                f"{type(instructions).__name__}; put fixed text in system_prompt"
+            )
+        if run_log is not None and not isinstance(run_log, RunLog):
+            raise TypeError(f"run_log must be a RunLog, not {type(run_log).__name__}")
         _positive_int("max_turns", max_turns)
         _positive_int("max_pause_turns", max_pause_turns, allow_zero=True)
         if max_tool_calls is not None:
@@ -163,37 +290,107 @@ class Agent:
             or not max_seconds > 0
         ):
             raise ValueError(f"max_seconds must be a positive number, not {max_seconds!r}")
+        _positive_int("output_retries", output_retries, allow_zero=True)
+        validators = as_validators(output_validators)
+        if output_type is None and validators:
+            raise ValueError("output_validators check a typed answer, so they need an output_type")
+        if output_type is not None:
+            output_schema(output_type)  # refuse a type with no schema now, not at the first run
+        if budget is not None and not isinstance(budget, Budget):
+            raise TypeError(f"budget must be a Budget, not {type(budget).__name__}")
 
+        #: The provider each run calls: :attr:`home_provider` unless
+        #: ``<name>.model`` has switched to another of the ``model_candidates``.
         self.provider = provider
+        #: The provider the agent was built with (``model=``): :attr:`settings`
+        #: are written for its API, and a plain model id in ``<name>.model``
+        #: names one of its models.
+        self.home_provider = provider
         self.name = name
         #: The model id sent with each call; tunable as ``<name>.model``.
         self.model_id: str = provider.model
         self.system_prompt = system_prompt
+        #: Called at the start of each run for text to add to the system prompt.
+        self.instructions = instructions
         toolbox: dict[str, Tool] = {}
+        servers: dict[str, MCPServer] = {}
         for item in tools:
+            if isinstance(item, MCPServer):
+                if item.name in servers:
+                    raise ValueError(f"two MCP servers are named {item.name!r}")
+                servers[item.name] = item
+                continue
+            if isinstance(item, Agent):
+                raise TypeError(
+                    f"agent {item.name!r} is an Agent, not a tool; pass {item.name}.as_tool() "
+                    "to use it as a sub-agent"
+                )
             copied = as_tool(item).copy()
             if copied.name in toolbox:
                 raise ValueError(f"two tools are named {copied.name!r}")
             toolbox[copied.name] = copied
-        #: Every tool the agent was given; :attr:`tools` is the active subset.
+        #: Every tool the agent was given, its pool included; :attr:`tools` is
+        #: the subset each run offers.
         self.toolbox: dict[str, Tool] = toolbox
-        self.tools: list[Tool] = list(toolbox.values())
+        # A pooled tool (enabled=False) is not offered until <name>.tools
+        # switches it on.
+        self.tools: list[Tool] = [t for t in toolbox.values() if t.enabled]
+        if output_type is not None and FINAL_RESULT in toolbox:
+            raise ValueError(
+                f"a tool is named {FINAL_RESULT!r}, the name of the tool a typed answer is given "
+                "through"
+            )
+        # Refuses a sub-agent that would be its own sub-agent, through any of
+        # these tools' agents, and two sub-agents with one name.
+        check_tree(self)
+        #: The MCP servers whose tools each run loads at its start. A server
+        #: given an allowlist is held here with the part of it that
+        #: ``<name>.tools`` has chosen.
+        self.mcp_servers: tuple[MCPServer, ...] = tuple(servers.values())
+        # The servers as given, whose allowlists bound what <name>.tools chooses.
+        self._declared_servers: dict[str, MCPServer] = dict(servers)
+        # Each allowlisted MCP tool, by the name a run offers it under:
+        # (server, the server's own name for it). Known without connecting.
+        self._mcp_tools = _allowlisted(servers.values(), taken=toolbox)
+        #: Descriptions a run offers in place of an MCP server's own, by the
+        #: tool's name in the run (``mcp__<server>__<tool>``); tunable as
+        #: ``<name>.tool.<tool>.description`` for allowlisted tools. Like your
+        #: own tools' descriptions they are your text, so the gate does not
+        #: screen them; it still screens what the server sent when the tool
+        #: loads, and a tool it blocks stays out.
+        self.mcp_descriptions: dict[str, str] = {}
+        # The order <name>.tools was last written in, so it reads back as
+        # written: own tools and MCP tools are held apart.
+        self._tool_order: list[str] = []
         skillbox = as_skills(skills)
         if skillbox and LOAD_SKILL in toolbox:
             raise ValueError(f"a tool is named {LOAD_SKILL!r}, the name of the skill tool")
         #: Every skill the agent was given; :attr:`skills` is the active subset.
         self.skillbox = skillbox
         self.skills = list(skillbox.values())
-        self.gate = gate if gate is not None else GovernanceGate(agent_id=name)
+        # The gate made for an agent given none. A sub-agent's run still under
+        # it uses its parent's gate instead (see adapt_agent.harness.subagents).
+        self.gate: GovernanceGate = gate if gate is not None else GovernanceGate(agent_id=name)
+        self._default_gate = None if gate is not None else self.gate
         if skillbox:
             _warn_if_refused(self.gate, LOAD_SKILL)
         self.approve = approve
         self.observer = observer
+        #: Where each run's record goes (:class:`RunLog`), or ``None``.
+        self.run_log = run_log
         self.hooks: tuple[Hooks, ...] = as_hooks(hooks)
+        #: How model calls are retried (``None``: they are not).
+        self.retry = retry
+        #: Providers tried in order once the primary's retries are spent.
+        self.fallbacks: tuple[ModelProvider, ...] = backups
         self.settings: dict[str, Any] = dict(settings or {})
         #: The context policies (:mod:`adapt_agent.harness.context`).
         self.context: tuple[ContextPolicy, ...] = as_policies(context)
-        if context_settings(self.context, provider) and "context_management" in self.settings:
+        # Raises if a server-side policy needs what the provider lacks.
+        server = self._context_settings(provider)
+        if "context_management" in self.settings and (
+            server or any(self._context_settings(each) for each in backups)
+        ):
             raise ValueError(
                 "context_management is set both in settings and by a context policy; use one"
             )
@@ -203,23 +400,62 @@ class Agent:
         self.max_turns = max_turns
         self.max_tool_calls = max_tool_calls
         self.max_seconds = max_seconds
+        #: The run budget (:class:`~adapt_agent.harness.budget.Budget`), or ``None``.
+        self.budget = budget
+        # Fails closed: a cost budget for a model with no known price is refused.
+        require_price(budget, self.settings.get("model") or self.model_id, agent=name)
+        for fallback in backups:  # a fallback's calls are priced for its own model
+            require_price(budget, fallback.model, agent=name)
+        labels, chosen = _model_candidates(model_candidates, provider)
+        # The providers behind the candidates on another provider, by label.
+        self._candidate_providers: dict[str, ModelProvider] = chosen
+        #: The models ``<name>.model`` may choose, as its values: a plain model
+        #: id is :attr:`home_provider`'s, ``"provider:model"`` another's.
+        self.model_candidates: list[str] = labels
+        for label in labels:  # as for the fallbacks: any of them may answer a run
+            require_price(budget, self._resolve_model(label)[1], agent=name)
+        # Sub-agents spend against it too, on any model they can answer with
+        # or be tuned to.
+        for model in models_below(toolbox.values(), candidates=True):
+            require_price(budget, model, agent=name)
         self.max_tool_result_chars = max_tool_result_chars
         self.max_pause_turns = max_pause_turns
         self.on_block = on_block
-        self.model_candidates = list(model_candidates or [])
+        #: The answer's type, or ``None`` for plain text (see
+        #: :mod:`adapt_agent.harness.output`).
+        self.output_type: Any = output_type
+        self.output_validators: tuple[OutputValidator, ...] = validators
+        #: Rejected typed answers sent back for another try; tunable as
+        #: ``<name>.output_retries``.
+        self.output_retries = output_retries
         self.system_prompt_candidates = list(system_prompt_candidates or [])
+        #: The tuned config applied when the agent was built (a
+        #: :class:`~adapt_agent.optimization.optimizers.TunedConfig`, with its
+        #: ``provenance``), or ``None``.
+        self.tuned_config: dict[str, Any] | None = None
+        if tuned is not None:
+            self.tuned_config = apply_tuned(self, tuned)
+            # A tuned model is priced like the one it replaced: the budget fails closed.
+            require_price(self.budget, self.settings.get("model") or self.model_id, agent=self.name)
+            for model in models_below(self.toolbox.values()):  # and so is a sub-agent's
+                require_price(self.budget, model, agent=self.name)
 
     def __repr__(self) -> str:
         skills = f", skills={[s.name for s in self.skills]!r}" if self.skills else ""
+        servers = f", mcp={[s.name for s in self.mcp_servers]!r}" if self.mcp_servers else ""
         return (
             f"Agent(name={self.name!r}, model={self.model_id!r}, "
-            f"tools={[t.name for t in self.tools]!r}{skills})"
+            f"tools={[t.name for t in self.tools]!r}{skills}{servers})"
         )
 
     # -- running ----------------------------------------------------------------
 
     def run(
-        self, input_data: Any, *, history: Iterable[Message | Mapping[str, Any]] = ()
+        self,
+        input_data: Any,
+        *,
+        history: Iterable[Message | Mapping[str, Any]] = (),
+        deps: Any = None,
     ) -> RunResult:
         """Run the agent on ``input_data`` and wait for the result.
 
@@ -233,6 +469,11 @@ class Agent:
                 sent to the model as JSON (and screened as given).
             history: Earlier messages, typically a previous
                 :attr:`RunResult.messages <adapt_agent.harness.result.RunResult.messages>`.
+            deps: Your own objects for this run (clients, connections, the
+                user's account), given by reference to tools that take a
+                :class:`~adapt_agent.harness.run_context.RunContext`, to hooks
+                and to the ``instructions``. They are never copied and never
+                recorded.
 
         Raises:
             SecurityBlockedError: The gate blocked the input or the final
@@ -241,16 +482,28 @@ class Agent:
                 limit; its tool calls were not run.
         """
         previous = messages_from_dicts(history)
-        return _run_to_completion(lambda: loop.run(self, input_data, previous, sync_model=True))
+        return _run_to_completion(
+            lambda: loop.run(self, input_data, previous, sync_model=True, deps=deps)
+        )
 
     async def arun(
-        self, input_data: Any, *, history: Iterable[Message | Mapping[str, Any]] = ()
+        self,
+        input_data: Any,
+        *,
+        history: Iterable[Message | Mapping[str, Any]] = (),
+        deps: Any = None,
     ) -> RunResult:
         """Async twin of :meth:`run`, using the provider's async client."""
-        return await loop.run(self, input_data, messages_from_dicts(history), sync_model=False)
+        return await loop.run(
+            self, input_data, messages_from_dicts(history), sync_model=False, deps=deps
+        )
 
     def astream(
-        self, input_data: Any, *, history: Iterable[Message | Mapping[str, Any]] = ()
+        self,
+        input_data: Any,
+        *,
+        history: Iterable[Message | Mapping[str, Any]] = (),
+        deps: Any = None,
     ) -> AsyncGenerator[Event, None]:
         """Run the agent, yielding events as the run goes::
 
@@ -264,14 +517,41 @@ class Agent:
         :class:`~adapt_agent.harness.result.RunResult`, less what the gate
         kept from view (a session keeps the full record). Leaving the loop early
         cancels the run. Errors are raised from the loop, as :meth:`arun`
-        raises them.
+        raises them. ``history`` and ``deps`` are as for :meth:`run`.
         """
-        return loop.stream(self, input_data, messages_from_dicts(history))
+        return loop.stream(self, input_data, messages_from_dicts(history), deps=deps)
 
     def session(self, *, messages: Iterable[Message | Mapping[str, Any]] = ()) -> Session:
         """A :class:`~adapt_agent.harness.session.Session`: a conversation
         with this agent that carries on from run to run."""
         return Session(self, messages=messages)
+
+    def as_tool(self, name: str | None = None, description: str | None = None) -> AgentTool:
+        """This agent as a tool another agent can use: a sub-agent.
+
+        The model calls it with one argument, ``input`` (the task, as text),
+        and this agent runs a fresh conversation from it. The tool result is
+        this agent's final output as its gate screened it: its answer's text,
+        or with an ``output_type`` its typed answer's JSON text. The calling
+        run's gate checks that result like any other, counts this agent's
+        spend against its budget, and bounds it by its remaining budget and
+        time; see :mod:`adapt_agent.harness.subagents`.
+
+        Args:
+            name: The tool's name (default: this agent's name, which must then
+                be a valid tool name).
+            description: What the agent does and when to hand it a task: how
+                the calling model chooses it. Tunable as the parent's
+                ``<name>.tool.<tool>.description``. The default only names the
+                agent.
+
+        Raises:
+            ValueError: This agent's sub-agents already include an agent that
+                would be its own sub-agent.
+            ToolDefinitionError: The name is not a valid tool name, or the
+                description is empty.
+        """
+        return agent_tool(self, name=name, description=description)
 
     # -- what the loop reads ----------------------------------------------------
 
@@ -285,13 +565,34 @@ class Agent:
         return self.approve
 
     def run_tools(self) -> list[Tool]:
-        """The tools offered in a run: :attr:`tools`, and ``load_skill`` when
-        the agent has skills."""
+        """The tools offered in a run: :attr:`tools` (never a pooled tool not
+        switched on), and ``load_skill`` when the agent has skills. The tools
+        of :meth:`run_servers` join them at the run's start."""
         return [*self.tools, skill_tool(self.skills)] if self.skills else list(self.tools)
+
+    def run_servers(self) -> list[MCPServer]:
+        """The MCP servers a run connects to: :attr:`mcp_servers`, less any
+        whose allowlist is empty, as it would offer nothing."""
+        return [s for s in self.mcp_servers if s.tools is None or s.tools]
+
+    def run_tool_names(self) -> list[str]:
+        """The names of the tools a run may offer, as known before it starts:
+        those of :meth:`run_tools`, then each allowlisted MCP tool of
+        :meth:`run_servers`. A server with no allowlist adds its tools only
+        when they load."""
+        names = [t.name for t in self.run_tools()]
+        for server in self.run_servers():
+            names.extend(
+                name
+                for name in (mcp_tool_name(server.name, tool) for tool in server.tools or ())
+                if name in self._mcp_tools and name not in names
+            )
+        return names
 
     def system_text(self) -> str | None:
         """The system prompt sent: :attr:`system_prompt`, the skills section,
-        and a text block of examples."""
+        and a text block of examples. A run adds the text :attr:`instructions`
+        returns for it after all of these."""
         parts = [self.system_prompt] if self.system_prompt else []
         if self.skills:
             parts.append(skills_prompt(self.skills))
@@ -303,41 +604,203 @@ class Agent:
         """Example turns placed before a fresh conversation."""
         return [] if isinstance(self.few_shot, str) else list(self.few_shot)
 
-    def request_settings(self) -> dict[str, Any]:
+    def request_settings(self, provider: ModelProvider | None = None) -> dict[str, Any]:
         """The settings sent with each call: :attr:`settings`, those the
-        server-side context policies add, and the model id when tuned away."""
+        server-side context policies add, and the model id when tuned away.
+
+        :attr:`settings` are written for :attr:`home_provider`'s API. A
+        provider from another vendor (another :attr:`~ModelProvider.name`),
+        whether ``<name>.model`` has switched the run to it or it is one of
+        the :attr:`fallbacks`, is sent only :data:`PORTABLE_SETTINGS` of them,
+        which every provider reads the same way; it is otherwise configured
+        as it was made.
+
+        For one of the :attr:`fallbacks` (``provider``), the context policies'
+        settings are that provider's, and no model id is sent: a fallback
+        answers with its own model.
+        """
+        target = self.provider if provider is None else provider
         out = dict(self.settings)
-        server = context_settings(self.context, self.provider)
+        if target.name != self.home_provider.name:
+            # Another vendor's API: the rest of the settings would be sent to
+            # it untouched, and mean something else there or be refused (by a
+            # fallback, just when it is needed).
+            out = {key: out[key] for key in PORTABLE_SETTINGS if key in out}
+        if target is not self.provider or target is not self.home_provider:
+            # A fallback, or a model candidate on a provider of its own,
+            # answers with its own model, whatever the settings pin.
+            out.pop("model", None)
+        server = self._context_settings(target)
         if server:
             given = out.get("betas") or ()
             betas = [given] if isinstance(given, str) else list(given)
             out["betas"] = list(dict.fromkeys([*betas, *server["betas"]]))
             out["context_management"] = server["context_management"]
-        if self.model_id and self.model_id != self.provider.model:
+        if target is self.provider and self.model_id and self.model_id != self.provider.model:
             out["model"] = self.model_id
         return out
 
+    def _context_settings(self, provider: ModelProvider) -> dict[str, Any]:
+        """The settings the server-side context policies add for ``provider``.
+
+        The provider the agent was built with must have server-side context
+        management for such a policy (``ValueError`` otherwise); a fallback or
+        a model candidate without it is sent none, and carries on without the
+        policy.
+        """
+        if provider is self.home_provider:
+            return context_settings(self.context, provider)
+        try:
+            return context_settings(self.context, provider)
+        except ValueError:
+            return {}
+
     # -- optimisation -------------------------------------------------------------
+
+    def optimize(
+        self,
+        dataset: Any,
+        *,
+        metrics: Any = None,
+        judge: Any = None,
+        primary_metric: str | None = None,
+        val_dataset: Any = None,
+        max_evals: int = 60,
+        max_cost: float | None = None,
+        constraints: Mapping[str, Any] | None = None,
+        allow_small_sample: bool = False,
+        out: str | os.PathLike[str] | None = None,
+        deps: Any = None,
+        run_log: RunLog | str | os.PathLike[str] | None = None,
+        **options: Any,
+    ) -> TuningReport:
+        """Tune this agent's :meth:`parameters` against ``dataset``::
+
+            report = agent.optimize(golden, metrics=["exact_match"], max_cost=5.0,
+                                    constraints={"cost": ("<=", 1.0)}, out="tuned.yaml")
+
+        Runs :func:`~adapt_agent.optimization.optimizers.make_default_optimizer`
+        (few-shot examples, then prompts, then models and settings, then tools)
+        on this agent. A change is kept only when its gain passes the paired
+        significance test; the agent is left with what was kept, and ``out``
+        gets it as a file for a person to review and for ``Agent(tuned=...)``
+        to load at the next start. The search's own runs are not written to
+        the agent's run log, nor to its sub-agents'. Do not serve from the
+        agent while it is tuned: the search changes its settings as it goes.
+
+        Args:
+            dataset: The golden rows: a
+                :class:`~adapt_agent.optimization.dataset.GoldenDataset`, a list
+                of records (harvested rows, once their ``expected`` answers are
+                filled in) or a ``.json`` / ``.jsonl`` / ``.csv`` path.
+            metrics: What to score, as
+                :func:`~adapt_agent.optimization.evals.evaluate_agent` takes it.
+                ``None``: the judge alone when one is given, else the per-row
+                ``checks`` dispatcher.
+            judge: An :class:`~adapt_agent.optimization.judge.LLMJudge` (or a
+                provider name, or a completion function) that proposes prompt
+                rewrites and new tools. It scores only where ``metrics`` name
+                it (``"judge"``, or a ``checks`` row that asks for it), or when
+                ``metrics`` is ``None``.
+            primary_metric: The metric the search improves; the first one by
+                default.
+            val_dataset: Held-out rows for the final check, which the search
+                never sees.
+            max_evals: The most candidate evaluations.
+            max_cost: The most the search may spend, in USD: the agent's runs
+                and the judge's calls. It needs a known price for every model
+                the agent can answer with (its model, each model candidate,
+                each fallback, and each model a sub-agent can answer with), or
+                it raises ``ValueError`` before anything runs.
+            constraints: Limits a kept change must respect, ``{measure: (op,
+                limit)}``, relative to the untuned agent:
+                ``{"cost": ("<=", 1.0)}`` is "no dearer than now". A third
+                element ``"absolute"`` makes the limit a plain number. A cost
+                constraint needs known prices, as ``max_cost`` does.
+            allow_small_sample: Keep a change on its point estimate when the
+                rows are too few for any test to be significant. ``False`` (the
+                default) keeps only significant gains.
+            out: Where to write the tuned config (``.yaml``, or ``.json``). It
+                is written whether or not anything was kept, with the run's
+                scores in its header.
+            deps: Given to every run the search makes, as to :meth:`run`. They
+                are never recorded.
+            run_log: The run log whose records feed the run metrics
+                (:class:`~adapt_agent.optimization.performance.AgentOptimizer`):
+                a :class:`RunLog` or its path. ``None``: the agent's own log,
+                if it has one.
+            **options: Passed to ``make_default_optimizer``: ``alpha``,
+                ``repeats``, ``holdout_fraction``, ``max_seconds``,
+                ``max_tokens``, ``max_agent_calls``, ``proposer_judge``,
+                ``suggest_tools``, ``seed``, ``verbose``, ``checkpoint_path``,
+                ``on_trial``, ``agent_factory`` (it must build a harness Agent;
+                each copy is given ``deps``, and neither it nor its sub-agents
+                log their runs) and the rest.
+
+        Returns:
+            A :class:`~adapt_agent.harness.tuning.TuningReport`: the optimiser's
+            result, the config, the judge's tool suggestions and the run
+            metrics, in one place.
+        """
+        return _optimize(
+            self,
+            dataset,
+            metrics=metrics,
+            judge=judge,
+            primary_metric=primary_metric,
+            val_dataset=val_dataset,
+            max_evals=max_evals,
+            max_cost=max_cost,
+            constraints=constraints,
+            allow_small_sample=allow_small_sample,
+            out=out,
+            deps=deps,
+            run_log=run_log,
+            options=dict(options),
+        )
 
     def parameters(self) -> list[Parameter]:
         """The knobs an optimizer may turn, bound to this agent's own fields.
 
         * ``<name>.system_prompt`` (prompt);
-        * ``<name>.model`` (model id);
-        * ``<name>.<setting>`` for each of the provider's
+        * ``<name>.model``: a model id of :attr:`home_provider`, or one of the
+          ``model_candidates`` on another provider as ``"provider:model"``,
+          which switches the provider the run uses;
+        * ``<name>.<setting>`` for each of :attr:`home_provider`'s
           :meth:`~adapt_agent.optimization.providers.ModelProvider.tunable_settings`;
         * ``<name>.max_turns``;
         * ``<name>.tools``: tool names, searched by dropping one at a time and
-          never able to add a tool the agent was not given;
-        * ``<name>.tool.<tool>.description`` for each tool;
+          by switching on one pooled tool (``enabled=False``) at a time. It
+          covers the tools on each MCP server's allowlist too. It can never
+          add a tool the agent was not given, or one beyond an allowlist;
+        * ``<name>.tool.<tool>.description`` for each tool, pooled tools and
+          allowlisted MCP tools included (an MCP tool's reads ``None`` while
+          the server's own description is used);
         * ``<name>.skills``: skill names, searched the same way as the tools,
           and ``<name>.skill.<skill>.description`` for each skill, when the
           agent has skills;
-        * ``<name>.few_shot``.
+        * ``<name>.few_shot``;
+        * ``<name>.output_retries``, from 0 to 3, when the agent has an
+          ``output_type``;
+        * ``<name>.context.summarize.trigger_tokens``, from a quarter of the
+          trigger to the trigger itself, when a
+          :class:`~adapt_agent.harness.context.Summarize` policy is set;
+        * ``<name>.context.max_tool_result_chars``, from a quarter of the
+          limit to twice it, when ``max_tool_result_chars`` is set;
+        * ``<name>.agent.<child>.*`` for each sub-agent (see :meth:`as_tool`):
+          the child's own parameters, bound to the child's fields, so one
+          search tunes both.
 
-        Changing the tools between runs is safe: each run is a fresh
-        conversation, and the tool set never changes within one.
+        Nothing here connects to an MCP server: what is declared for one is
+        what its allowlist names. Changing the tools between runs is safe:
+        each run is a fresh conversation, and the tool set never changes
+        within one.
+
+        Raises:
+            ValueError: A sub-agent would be its own sub-agent (a cycle made
+                after the agents were built).
         """
+        check_tree(self)  # a cycle would never end the recursion below
         name = self.name
         params: list[Parameter] = [
             _attr(
@@ -345,25 +808,17 @@ class Agent:
                 "system_prompt",
                 f"{name}.system_prompt",
                 ParameterKind.PROMPT,
+                check=_text,
                 candidates=(
                     _unique([self.system_prompt, *self.system_prompt_candidates])
                     if self.system_prompt_candidates
                     else None
                 ),
             ),
-            _attr(
-                self,
-                "model_id",
-                f"{name}.model",
-                ParameterKind.MODEL,
-                candidates=(
-                    _unique([self.model_id, *self.model_candidates])
-                    if self.model_candidates
-                    else None
-                ),
-            ),
+            self._model_parameter(f"{name}.model"),
         ]
-        for spec in self.provider.tunable_settings():
+        # The settings are written for the home provider's API (request_settings).
+        for spec in self.home_provider.tunable_settings():
             params.append(_setting(self, spec.name, f"{name}.{spec.name}", spec))
         params.append(
             _attr(
@@ -371,6 +826,7 @@ class Agent:
                 "max_turns",
                 f"{name}.max_turns",
                 ParameterKind.HYPERPARAM,
+                check=_count,
                 bounds=(1, max(2 * self.max_turns, 2)),
                 step=1,
             )
@@ -383,45 +839,250 @@ class Agent:
                     "description",
                     f"{name}.tool.{tool_name}.description",
                     ParameterKind.PROMPT,
+                    check=_description,
                 )
             )
+        for tool_name in self._mcp_tools:
+            params.append(self._mcp_description(tool_name, f"{name}.tool.{tool_name}.description"))
         if self.skillbox:
             params.append(self._skills_parameter(f"{name}.skills"))
             for skill_name in self.skillbox:
                 params.append(
                     self._skill_description(skill_name, f"{name}.skill.{skill_name}.description")
                 )
-        params.append(_attr(self, "few_shot", f"{name}.few_shot", ParameterKind.FEW_SHOT))
+        params.append(
+            _attr(self, "few_shot", f"{name}.few_shot", ParameterKind.FEW_SHOT, check=_examples)
+        )
+        if self.output_type is not None:
+            params.append(
+                _attr(
+                    self,
+                    "output_retries",
+                    f"{name}.output_retries",
+                    ParameterKind.HYPERPARAM,
+                    check=_retries,
+                    bounds=(0, max(3, self.output_retries)),
+                    step=1,
+                )
+            )
+        policy = summarizer(self.context)
+        if policy is not None:
+            params.append(
+                self._summary_trigger(
+                    f"{name}.context.summarize.trigger_tokens", policy.trigger_tokens
+                )
+            )
+        if self.max_tool_result_chars is not None:
+            params.append(
+                self._result_limit(
+                    f"{name}.context.max_tool_result_chars", self.max_tool_result_chars
+                )
+            )
+        for child in sub_agents(self.toolbox.values()):
+            params.extend(_child_parameters(child, f"{name}.agent.{child.name}"))
         for param in params:
             param.component = name
             param.metadata.setdefault("framework", "adapt_harness")
         return params
 
+    # -- the model ----------------------------------------------------------------
+
+    def _model_parameter(self, label: str) -> Parameter:
+        current = self._model_label()
+        candidates = (
+            _unique(
+                [
+                    current,
+                    _home_label(
+                        self.home_provider, self.home_provider.model, self._candidate_providers
+                    ),
+                    *self.model_candidates,
+                ]
+            )
+            if self.model_candidates
+            else None
+        )
+
+        def _set(value: Any) -> None:
+            self.provider, self.model_id = self._resolve_model(value, label)
+
+        return Parameter(
+            name=label,
+            kind=ParameterKind.MODEL,
+            value=current,
+            candidates=candidates,
+            getter=self._model_label,
+            setter=_set,
+            metadata={"source": "attr:model_id"},
+        )
+
+    def _model_label(self) -> str:
+        """The value ``<name>.model`` reads: a plain model id on
+        :attr:`home_provider`, ``"provider:model"`` on another."""
+        provider = self.provider
+        if provider is self.home_provider:
+            return _home_label(self.home_provider, self.model_id, self._candidate_providers)
+        for label, candidate in self._candidate_providers.items():
+            if candidate is provider and self.model_id == candidate.model:
+                return label
+        return f"{provider.name}:{self.model_id}"
+
+    def _resolve_model(self, value: Any, label: str = "model") -> tuple[ModelProvider, str]:
+        """``(provider, model id)`` for a value of ``<name>.model``.
+
+        A ``"provider:model"`` value names one of the ``model_candidates``, or
+        a model of :attr:`home_provider`; anything else is a model id of
+        :attr:`home_provider`. A value naming any other provider is refused:
+        a run moves to another vendor only when the code names it, never
+        because a tuned config does.
+        """
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"{label} must be a model id or 'provider:model', not {value!r}")
+        chosen = self._candidate_providers.get(value)
+        if chosen is not None:
+            return chosen, chosen.model
+        home = self.home_provider
+        prefix, sep, rest = value.partition(":")
+        if sep and prefix.lower() == home.name.lower():
+            return home, rest or home.model
+        if sep and prefix.lower() in available_providers():
+            raise ValueError(
+                f"{label}: {value!r} names a provider that is not among the agent's "
+                "model_candidates; a run moves to another provider only when the code names it"
+            )
+        return home, value
+
+    # -- tools --------------------------------------------------------------------
+
     def _tools_parameter(self, label: str) -> Parameter:
-        names = list(self.toolbox)
-        subsets = tool_subset_candidates(names)
+        # What the agent offers as built: its enabled tools, then the MCP tools
+        # its servers' allowlists name. The pool is what may be switched on.
+        offered = [n for n, t in self.toolbox.items() if t.enabled] + list(self._mcp_tools)
+        pool = [n for n, t in self.toolbox.items() if not t.enabled]
+        subsets = tool_subset_candidates(offered)
+        candidates = [*(subsets[:1] or ([offered] if pool else []))]
+        candidates += [[*offered, extra] for extra in pool]
+        candidates += subsets[1:]
 
         def _get() -> list[str]:
-            return [t.name for t in self.tools]
+            names = [t.name for t in self.tools]
+            for server in self.mcp_servers:
+                if server.tools is not None:
+                    names.extend(
+                        tool
+                        for tool in (mcp_tool_name(server.name, item) for item in server.tools)
+                        if tool in self._mcp_tools
+                    )
+            if sorted(self._tool_order) == sorted(names):
+                return list(self._tool_order)
+            return names
 
         def _set(value: Any) -> None:
             if not isinstance(value, (list, tuple)) or not all(isinstance(v, str) for v in value):
                 raise ValueError(f"{label} must be a list of tool names")
-            unknown = [v for v in value if v not in self.toolbox]
+            chosen = list(dict.fromkeys(value))
+            unknown = [v for v in chosen if v not in self.toolbox and v not in self._mcp_tools]
             if unknown:
                 raise ValueError(
-                    f"{label} may only choose among the agent's own tools; unknown: {unknown!r}"
+                    f"{label} may only choose among the agent's own tools, its pool and the "
+                    f"tools its MCP servers' allowlists name; unknown: {unknown!r}"
                 )
-            self.tools = [self.toolbox[v] for v in dict.fromkeys(value)]
+            self.tools = [self.toolbox[v] for v in chosen if v in self.toolbox]
+            picked: dict[str, list[str]] = {}
+            for v in chosen:
+                if v in self._mcp_tools:
+                    server, item = self._mcp_tools[v]
+                    picked.setdefault(server, []).append(item)
+            self.mcp_servers = tuple(
+                (
+                    dataclasses.replace(server, tools=tuple(picked.get(server.name, ())))
+                    if server.tools is not None
+                    else server
+                )
+                for server in self._declared_servers.values()
+            )
+            self._tool_order = chosen
 
         return Parameter(
             name=label,
             kind=ParameterKind.TOOL,
             value=_get(),
-            candidates=subsets or None,
+            candidates=candidates or None,
             getter=_get,
             setter=_set,
             metadata={"source": "attr:tools"},
+        )
+
+    def _mcp_description(self, tool_name: str, label: str) -> Parameter:
+        def _get() -> str | None:
+            return self.mcp_descriptions.get(tool_name)
+
+        def _set(value: Any) -> None:
+            if value is None:
+                self.mcp_descriptions.pop(tool_name, None)
+                return
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(
+                    f"{label} must be non-empty text, or None for the server's own description"
+                )
+            self.mcp_descriptions[tool_name] = value
+
+        server, item = self._mcp_tools[tool_name]
+        return Parameter(
+            name=label,
+            kind=ParameterKind.PROMPT,
+            value=_get(),
+            getter=_get,
+            setter=_set,
+            metadata={"source": f"mcp:{server}.{item}.description"},
+        )
+
+    # -- context ------------------------------------------------------------------
+
+    def _summary_trigger(self, label: str, trigger: int) -> Parameter:
+        # Never above the trigger given: it is set below the model's context
+        # window, so the search only ever has the conversation summarised sooner.
+        quarter = max(1, trigger // 4)
+
+        def _get() -> int | None:
+            policy = summarizer(self.context)
+            return None if policy is None else policy.trigger_tokens
+
+        def _set(value: Any) -> None:
+            _positive_int(label, value)
+            policy = summarizer(self.context)
+            if policy is None:
+                raise ValueError(f"{label}: the agent has no Summarize policy")
+            changed = dataclasses.replace(policy, trigger_tokens=value)
+            self.context = tuple(changed if p is policy else p for p in self.context)
+
+        return Parameter(
+            name=label,
+            kind=ParameterKind.HYPERPARAM,
+            value=trigger,
+            bounds=(quarter, trigger),
+            step=quarter,
+            getter=_get,
+            setter=_set,
+            metadata={"source": "context:Summarize.trigger_tokens"},
+        )
+
+    def _result_limit(self, label: str, limit: int) -> Parameter:
+        quarter = max(1, limit // 4)
+
+        def _set(value: Any) -> None:
+            _positive_int(label, value)
+            self.max_tool_result_chars = value
+
+        return Parameter(
+            name=label,
+            kind=ParameterKind.HYPERPARAM,
+            value=limit,
+            bounds=(quarter, 2 * limit),
+            step=quarter,
+            getter=lambda: self.max_tool_result_chars,
+            setter=_set,
+            metadata={"source": "attr:max_tool_result_chars"},
         )
 
     def _skills_parameter(self, label: str) -> Parameter:
@@ -475,6 +1136,21 @@ async def _approve_all(decision: ToolDecision, call: ToolUseBlock) -> bool:
     return True
 
 
+def _child_parameters(child: Agent, prefix: str) -> list[Parameter]:
+    """``child``'s parameters renamed from ``<child>.*`` to ``<prefix>.*``,
+    still bound to the child's own fields."""
+    own = f"{child.name}."
+    out: list[Parameter] = []
+    for param in child.parameters():
+        suffix = param.name[len(own) :] if param.name.startswith(own) else param.name
+        out.append(
+            dataclasses.replace(
+                param, name=f"{prefix}.{suffix}", metadata={**param.metadata, "agent": child.name}
+            )
+        )
+    return out
+
+
 def _warn_if_refused(gate: Any, tool_name: str) -> None:
     """Warn when the gate's tool policy refuses ``tool_name`` outright."""
     policy = getattr(gate, "tool_policy", None)
@@ -489,6 +1165,99 @@ def _warn_if_refused(gate: Any, tool_name: str) -> None:
             UserWarning,
             stacklevel=3,
         )
+
+
+def _tool_provider(model: ModelProvider | str, *, label: str = "model") -> ModelProvider:
+    """``model`` as a provider that can drive an Agent: one with tool calling."""
+    provider = _provider(model)
+    if not provider.supports_tools:
+        raise ToolCallingUnsupported(
+            f"{type(provider).__name__} has no tool calling (respond), so it cannot "
+            f"{'drive an Agent' if label == 'model' else 'be a ' + label}; use a provider "
+            "whose supports_tools is True"
+        )
+    return provider
+
+
+def _model_candidates(
+    values: Iterable[str | ModelProvider] | str | ModelProvider | None, home: ModelProvider
+) -> tuple[list[str], dict[str, ModelProvider]]:
+    """``model_candidates=`` as ``<name>.model`` values, and the providers
+    behind those on another provider, by value (``"provider:model"``).
+
+    A plain model id is ``home``'s, and so is ``"<home's name>:model"``. Text
+    before the first ``:`` that names a registered provider makes the rest a
+    model of that provider, which is built here: lazily, so nothing connects.
+    Each such provider must have tool calling.
+    """
+    if values is None:
+        return [], {}
+    if isinstance(values, (str, ModelProvider)):
+        values = (values,)
+    entries: list[tuple[str, ModelProvider | None]] = []
+    providers: dict[str, ModelProvider] = {}
+    given: dict[str, ModelProvider] = {}  # the providers passed as objects
+    for item in values:
+        if isinstance(item, ModelProvider):
+            if item is home:
+                entries.append((home.model, None))
+                continue
+        elif isinstance(item, str) and item:
+            prefix, sep, rest = item.partition(":")
+            if sep and prefix.lower() == home.name.lower():
+                entries.append((rest or home.model, None))
+                continue
+            if not (sep and prefix.lower() in available_providers()):
+                entries.append((item, None))  # a model id of the home provider
+                continue
+        else:
+            raise TypeError(
+                "model_candidates must hold model ids, 'provider:model' names or providers, "
+                f"not {type(item).__name__}"
+            )
+        provider = _tool_provider(item, label="model candidate")
+        label = f"{provider.name}:{provider.model}"
+        if isinstance(item, ModelProvider):
+            if given.get(label, item) is not item:
+                raise ValueError(f"two model candidates are both {label!r}")
+            given[label] = item
+            providers[label] = item  # a provider you configured wins over a name
+        else:
+            providers.setdefault(label, provider)
+        entries.append((label, providers[label]))
+    labels = [
+        _home_label(home, value, providers) if provider is None else value
+        for value, provider in entries
+    ]
+    return _unique(labels), providers
+
+
+def _home_label(home: ModelProvider, model: str, providers: Mapping[str, ModelProvider]) -> str:
+    """``model``, a model id of ``home``, as ``<name>.model`` names it: as it
+    is, unless it would read as another provider's (``providers`` are the
+    candidates on other providers, by value), when ``home``'s name goes first."""
+    prefix, sep, _ = model.partition(":")
+    if model in providers or (
+        sep and (prefix.lower() == home.name.lower() or prefix.lower() in available_providers())
+    ):
+        return f"{home.name}:{model}"
+    return model
+
+
+def _allowlisted(
+    servers: Iterable[MCPServer], *, taken: Mapping[str, Any]
+) -> dict[str, tuple[str, str]]:
+    """Each tool the servers' allowlists name, by the name a run would offer it
+    under, with ``(server, the server's own name for it)``. A name a run would
+    leave out (unusable, or taken by one of the agent's own tools or an
+    earlier entry) is left out here too."""
+    out: dict[str, tuple[str, str]] = {}
+    for server in servers:
+        for item in server.tools or ():
+            name = mcp_tool_name(server.name, item)
+            if usable_name(name) and name not in taken and name not in out:
+                out[name] = (server.name, item)
+    return out
 
 
 def _provider(model: ModelProvider | str) -> ModelProvider:
@@ -515,16 +1284,67 @@ def _unique(values: Iterable[Any]) -> list[Any]:
     return out
 
 
-def _attr(obj: Any, attr: str, label: str, kind: ParameterKind, **kw: Any) -> Parameter:
+def _attr(
+    obj: Any,
+    attr: str,
+    label: str,
+    kind: ParameterKind,
+    *,
+    check: Callable[[str, Any], Any],
+    **kw: Any,
+) -> Parameter:
+    """A parameter bound to ``obj.attr``. ``check(label, value)`` returns the
+    value to store, or raises ``ValueError`` for one of the wrong type or
+    form: a tuned config is applied strictly, so a value the agent could not
+    run with is refused when it is applied, not at the first run."""
+
+    def _set(value: Any) -> None:
+        setattr(obj, attr, check(label, value))
+
     return Parameter(
         name=label,
         kind=kind,
         value=getattr(obj, attr),
         getter=lambda: getattr(obj, attr),
-        setter=lambda value: setattr(obj, attr, value),
+        setter=_set,
         metadata={"source": f"attr:{attr}"},
         **kw,
     )
+
+
+def _text(label: str, value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be text, not {type(value).__name__}")
+    return value
+
+
+def _description(label: str, value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} must be non-empty text")
+    return value
+
+
+def _count(label: str, value: Any) -> int:
+    _positive_int(label, value)
+    return int(value)
+
+
+def _retries(label: str, value: Any) -> int:
+    _positive_int(label, value, allow_zero=True)
+    return int(value)
+
+
+def _examples(label: str, value: Any) -> str | list[Message]:
+    """Few-shot examples as the agent holds them: text, or messages (given
+    as :class:`Message` objects or as dicts, as the constructor takes)."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (list, tuple)) and all(isinstance(v, (Message, Mapping)) for v in value):
+        try:
+            return messages_from_dicts(value)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"{label} must be text or a list of messages: {exc}") from exc
+    raise ValueError(f"{label} must be text or a list of messages, not {type(value).__name__}")
 
 
 def _setting(agent: Agent, key: str, label: str, spec: Any) -> Parameter:
@@ -566,4 +1386,4 @@ def _run_to_completion(make: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
         return pool.submit(context.run, lambda: asyncio.run(make())).result()
 
 
-__all__ = ["Agent", "Approver"]
+__all__ = ["Agent", "Approver", "Instructions"]

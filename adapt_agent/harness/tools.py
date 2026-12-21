@@ -19,6 +19,11 @@ section). Supported types: ``str``, ``int``, ``float``, ``bool``, ``None``,
 dataclasses, ``TypedDict``, and anything with ``model_json_schema()`` (a
 Pydantic model, detected by that method so Pydantic is never imported).
 
+A parameter annotated :class:`~adapt_agent.harness.run_context.RunContext`
+(under any name) is not an argument: the harness fills it in with the run's
+context, so it is left out of the schema and the argument checks, and an
+argument the model sends under its name is refused.
+
 **Arguments are checked before anything else.** Both Anthropic and OpenAI warn
 that a model can produce invalid or incomplete arguments, so a call whose
 arguments do not match the schema is not run: the model gets an error result
@@ -44,6 +49,7 @@ from collections.abc import Callable, Mapping
 from typing import Any, Literal, TypeVar, Union, get_args, get_origin, overload
 
 from adapt_agent.core.messages import ToolSpec
+from adapt_agent.harness.run_context import RunContext, is_run_context
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
@@ -93,14 +99,21 @@ class Tool:
         strict: Ask the provider to guarantee arguments that match the schema.
             The schema is then built in the form strict mode requires (every
             property listed as required, optional ones nullable).
-        parallel_safe: The tool only reads, so it may run concurrently with
-            others. Recorded now; used once concurrent execution arrives.
+        parallel_safe: The tool only reads, so calls to it that come one
+            after another in a turn may run at the same time.
         timeout: Seconds the call may take before it is abandoned and the model
             is told it timed out. A plain function keeps running on its worker
             thread after that (Python cannot stop a thread), so a tool that must
             stop should enforce its own deadline.
-        untrusted: Mark the tool's results as a taint source (reserved; the
-            gate screens every result regardless).
+        untrusted: The tool's results are untrusted content (a web page, an
+            email): once one has passed the gate's result check, the run is
+            tainted, and policy rules see it in ``state`` (see
+            :mod:`adapt_agent.harness.taint`). The gate screens every result
+            regardless.
+        enabled: Whether an agent given the tool offers it from the start.
+            ``False`` puts it in the agent's tool pool: it is not offered to
+            the model, and a call to it is refused as a call to an unknown
+            tool, until the ``<name>.tools`` parameter switches it on.
     """
 
     fn: Callable[..., Any]
@@ -111,6 +124,7 @@ class Tool:
     parallel_safe: bool = False
     timeout: float | None = None
     untrusted: bool = False
+    enabled: bool = True
     #: The schema arguments are checked against, when it differs from
     #: ``input_schema`` (a strict tool accepts omitted optional arguments).
     validation_schema: dict[str, Any] | None = dataclasses.field(default=None, repr=False)
@@ -126,16 +140,37 @@ class Tool:
             or not self.timeout > 0
         ):
             raise ToolDefinitionError(f"timeout must be a positive number, not {self.timeout!r}")
+        if not isinstance(self.enabled, bool):
+            raise ToolDefinitionError(f"enabled must be True or False, not {self.enabled!r}")
         if not isinstance(self.input_schema, Mapping):
             raise ToolDefinitionError("input_schema must be a JSON Schema object (a mapping)")
         self.input_schema = dict(self.input_schema)
-        self._params = _signature_params(self.fn)
+        params = _signature_params(self.fn)
+        #: The parameters the run's context fills in; never arguments.
+        self._context = tuple(
+            key
+            for key, param in params.items()
+            if not key.startswith("**") and is_run_context(param.annotation)
+        )
+        self._params = {key: p for key, p in params.items() if key not in self._context}
+        for schema in (self.input_schema, self.validation_schema or {}):
+            listed = [key for key in self._context if key in (schema.get("properties") or {})]
+            if listed:
+                raise ToolDefinitionError(
+                    f"tool {self.name!r}: {listed[0]!r} is filled in with the run's context, "
+                    "so it cannot also be an argument in the schema"
+                )
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         return self.fn(*args, **kwargs)
 
     def __repr__(self) -> str:
         return f"Tool(name={self.name!r})"
+
+    @property
+    def takes_context(self) -> bool:
+        """Whether the function has a parameter annotated ``RunContext``."""
+        return bool(self._context)
 
     def spec(self) -> ToolSpec:
         """The tool as the model is told about it."""
@@ -162,6 +197,11 @@ class Tool:
         arguments = copy.deepcopy(dict(arguments))
         if "_raw" in arguments and len(arguments) == 1 and "_raw" not in self._params:
             return None, ["the arguments were not a JSON object"]
+        # The run's context is the harness's to give, never the model's, even
+        # to a tool whose **kwargs or hand-written schema would accept the name.
+        forged = [key for key in arguments if key in self._context]
+        if forged:
+            return None, [f"{key}: not an accepted field" for key in forged]
         errors = validate(self.validation_schema or self.input_schema, dict(arguments))
         if errors:
             return None, errors
@@ -183,12 +223,18 @@ class Tool:
                 return None, [f"{key}: {_short_error(exc)}"]
         return kwargs, []
 
-    async def ainvoke(self, kwargs: Mapping[str, Any]) -> Any:
+    async def ainvoke(
+        self, kwargs: Mapping[str, Any], context: RunContext[Any] | None = None
+    ) -> Any:
         """Run the tool with prepared arguments, honouring ``timeout``.
+
+        ``context`` is given to each parameter annotated ``RunContext``.
 
         Raises:
             asyncio.TimeoutError: The call took longer than ``timeout``.
         """
+        if self._context and context is not None:
+            kwargs = {**kwargs, **dict.fromkeys(self._context, context)}
         call: Any
         if _is_async_callable(self.fn):
             call = self.fn(**kwargs)
@@ -213,6 +259,7 @@ def tool(
     parallel_safe: bool = False,
     timeout: float | None = None,
     untrusted: bool = False,
+    enabled: bool = True,
 ) -> Callable[[_F], Tool]: ...
 
 
@@ -226,6 +273,7 @@ def tool(
     parallel_safe: bool = False,
     timeout: float | None = None,
     untrusted: bool = False,
+    enabled: bool = True,
 ) -> Tool | Callable[[Callable[..., Any]], Tool]:
     """Turn a function into a :class:`Tool`, as ``@tool`` or ``@tool(...)``.
 
@@ -238,6 +286,8 @@ def tool(
         parallel_safe: See :class:`Tool`.
         timeout: See :class:`Tool`.
         untrusted: See :class:`Tool`.
+        enabled: See :class:`Tool`. ``@tool(enabled=False)`` declares a tool
+            for an agent's tool pool.
 
     Raises:
         ToolDefinitionError: A parameter's type hint has no JSON Schema form,
@@ -266,6 +316,7 @@ def tool(
             parallel_safe=parallel_safe,
             timeout=timeout,
             untrusted=untrusted,
+            enabled=enabled,
         )
 
     return build(fn) if fn is not None else build
@@ -293,7 +344,7 @@ def function_schema(
     ``null``, which the call turns back into the default. ``lenient`` is the
     form strict-mode arguments are *checked* against: optional parameters
     accept ``null`` but may also be left out, as a model without strict
-    decoding may do.
+    decoding may do. A parameter annotated ``RunContext`` is left out.
     """
     mode = "lenient" if lenient else "strict" if strict else "plain"
     params = _signature_params(fn)
@@ -323,8 +374,8 @@ def function_schema(
                 f"{param.name!r}; a tool's arguments arrive by name"
             )
     for key, param in params.items():
-        if key.startswith("**"):
-            continue
+        if key.startswith("**") or is_run_context(param.annotation):
+            continue  # the run's context is filled in by the harness, not the model
         schema = _schema(param.annotation, defs, mode, set())
         doc = arg_docs.get(key)
         if doc and "description" not in schema:
@@ -349,6 +400,13 @@ def _schema(tp: Any, defs: dict[str, Any], mode: str, seen: set[int]) -> dict[st
         return {}
     if tp is None or tp is type(None):
         return {"type": "null"}
+    if is_run_context(tp):
+        # Anywhere but a parameter of its own (in a union, a list, a field), it
+        # would become an argument, and the model could forge a context.
+        raise ToolDefinitionError(
+            "RunContext can only annotate a parameter of its own, not part of one "
+            "(a union, a list or a field)"
+        )
     if isinstance(tp, str):
         raise ToolDefinitionError(
             f"cannot resolve the type hint {tp!r}: a string annotation (or one under "
@@ -595,9 +653,15 @@ def validate(schema: Mapping[str, Any], value: Any) -> list[str]:
     ``minLength``/``maxLength``, ``pattern``, the numeric bounds, ``anyOf``,
     ``oneOf`` (as ``anyOf``), ``allOf`` and local ``$ref``. Unknown keywords
     are ignored. Messages name the field and the expected form, never the value.
+
+    A schema this cannot read (an MCP server can list any schema at all) is
+    one problem, so nothing passes: the value is refused, not the run ended.
     """
     errors: list[str] = []
-    _check(schema, value, "", schema, errors, 0)
+    try:
+        _check(schema, value, "", schema, errors, 0)
+    except Exception as exc:
+        return [f"the schema is malformed ({type(exc).__name__}), so nothing could be checked"]
     if len(errors) > _MAX_ERRORS:
         errors = [*errors[:_MAX_ERRORS], f"... and {len(errors) - _MAX_ERRORS} more"]
     return errors

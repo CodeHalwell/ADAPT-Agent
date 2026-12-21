@@ -64,6 +64,142 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     recorded with the model asked for and the one that answered, the tokens
     used and the stop reason, and exported as a GenAI `chat` span (Gemini's
     as `generate_content`).
+  - **Typed output** (`output_type=`, `output_validators=`, `output_retries=`).
+    The model answers through a `final_result` tool built from the type (a
+    dataclass, `TypedDict`, enum, plain type or Pydantic model), offered with
+    automatic tool choice for every provider, and `RunResult.data` holds the
+    answer read into the type; `RunResult.output` stays the answer's JSON
+    text. The gate's output check screens that text before it is parsed or
+    shown, so typed output cannot get round output screening. A rejected
+    answer, or a validator's `RetryOutput`, goes back to the model as an
+    error result, up to `output_retries` times, after which the run ends
+    with the new stop reason `invalid_output`. A validator whose first
+    parameter is annotated `RunContext` is given the run context too; an
+    `async` validator is cut short by `max_seconds`. `output_retries` is a
+    tunable parameter.
+  - **Dependencies** (`deps=` on `run`, `arun`, `astream` and a session's
+    runs). A tool parameter annotated `RunContext` is given the run's deps,
+    id, turn, and usage and cost so far; it is left out of the tool's schema,
+    and the model cannot set it. Hooks find the deps in `HookContext.deps`.
+    Deps are passed by reference and never recorded.
+    `Agent(instructions=...)` takes a function of the `RunContext`, whose text
+    is added to the end of that run's system prompt once the gate's input
+    check has passed it. Loading the instructions and any MCP tools counts
+    against `max_seconds`.
+  - **Budgets** (`budget=Budget(tokens=..., cost=...)`): the most tokens or
+    money one run may spend. The spend is counted after every model call,
+    summary calls included, and a run that reaches either limit stops with the
+    new stop reason `"budget"`, answering the tool calls in its last reply
+    without running them; the spend is checked again before each group of a
+    reply's calls, as a sub-agent call can spend. Every reply a provider sends
+    counts: a fallback's, and each call an `around_model` hook makes, whose
+    `call_next` raises once the budget is reached. A reply the provider
+    rejected after reporting its usage counts too (`ProviderResponseError`
+    gains `usage`). The spend is checked before every try, retries and
+    fallbacks included, so no retry, fallback or further `call_next` is made
+    once the budget is reached, by this run or by a sub-agent running beside
+    it, whose calls count as soon as they return, before its hooks finish;
+    nor does a reply's tool call run then. A reply whose provider
+    reported no usage stops the run whatever the limits, as what it spent is
+    unknown. Cost is priced with
+    `adapt_agent.optimization.pricing` for the model that answered, and a
+    cost budget for a model, or a fallback's model, with no known price is
+    refused when the agent is built and when a run starts. `RunContext` and
+    `RunResult` report the same spend.
+  - **Retries, fallbacks and around-hooks.** `retry=` retries transient
+    provider errors with a `RetryPolicy`, and `fallbacks=` tries other
+    providers in order once those retries are spent (one from another vendor
+    is sent only `max_tokens` of the agent's settings); `RunResult.provider`
+    and `fallback_calls` say who answered, and each try is its own model-call
+    span.
+    `around_model` and `around_tool` hooks wrap a call with a `call_next` that
+    takes no arguments, so they can time, retry, cache or cut short a call but
+    not change what runs; the gate still checks the call before it runs and
+    the result after. `Hooks(tools="mcp__github__*")` limits a hook object's
+    tool hooks to the tools its globs match.
+  - **MCP tools** (`MCPServer.stdio()`, `MCPServer.http()`, in `tools=`). At
+    the start of each run the harness connects to each server, lists its tools
+    once and offers them as `mcp__<server>__<tool>`, so tool policy globs
+    apply; the connection closes when the run ends, errors included. A
+    server's tool descriptions are untrusted input: the gate's input check
+    screens each one as it loads, and a tool it blocks is left out and
+    recorded as a `phase="description"` verdict. Results are marked
+    `untrusted`, so they taint the run, and images, audio and
+    binary resources are described rather than sent. A call to a tool whose
+    listed schema cannot be read is refused, not the run ended. Hook matchers apply to
+    MCP tool names like any other. `tools=[...]` on a server is an allowlist, and
+    `MCPServer.list_tools()` lists what a run would be offered. Needs the new
+    `mcp` extra.
+  - **Run logs and harvesting.** `Agent(run_log=RunLog("runs.jsonl"))`
+    appends each run's public record to a JSONL file: what a stream's
+    `RunFinished` carries, so withheld text and the arguments of calls the
+    gate never passed stay out, and a logged run's text passes the output
+    screen as a streamed run's does. A run that raises leaves a short error
+    record: what it spent, but no conversation. Off by default, as records
+    hold user content. `adapt harvest runs.jsonl` (or
+    `adapt_agent.optimization.harvest`) turns a log into golden-row
+    candidates: the input, `expected_tools` from the calls the gate let
+    through, `forbidden_tools` from those it refused, and `expected` left for
+    a person to fill in.
+  - **A wider search space.** `model_candidates` may name models on other
+    providers (`"provider:model"` or a provider object), so `<name>.model`
+    can switch the provider a run uses. Each candidate must have tool calling
+    and, under a cost budget, a known price; a provider from another vendor is
+    sent only `max_tokens` of the agent's settings; and a tuned value naming a
+    provider the code did not list is refused. `@tool(enabled=False)` puts a
+    tool in a pool that `<name>.tools` can switch on; until then it is not
+    offered and a call to it is refused as unknown. The `Summarize` trigger
+    and `max_tool_result_chars` are parameters when the agent uses them. For
+    an MCP server with an allowlist, `<name>.tools` can switch its tools off
+    and each gets a description parameter, applied when the tools load and
+    after the gate has screened the server's own; `parameters()` never
+    connects. A run's trace now lists its MCP tools.
+  - **Tuning in one call.** `agent.optimize(rows, out="tuned.yaml")` runs
+    `make_default_optimizer` on the agent's own parameters and keeps a change
+    only when its gain is significant, on small datasets too. `max_cost=`
+    caps the search's spend and `constraints=` are relative to the untuned
+    agent (`{"cost": ("<=", 1.0)}` is "no dearer than now"); both refuse to
+    start unless every model that can answer, a sub-agent's included, has a
+    price. The search's runs stay out of the run logs of the agent and its
+    sub-agents; the agent's log in turn supplies latency and token
+    suggestions from `AgentOptimizer`; the judge's tool suggestions are
+    reported, never added. `Agent(tuned="tuned.yaml")` applies a reviewed
+    config at build: strictly (a misspelt key, or a value out of bounds or of
+    the wrong type, raises), and with a warning when the agent has changed
+    since it was tuned. `deps=` reach every run of a tuning or of `evaluate_agent`, and
+    are never recorded. Example 21 runs the loop offline, from run log to
+    restart.
+  - **Sub-agents** (`agent.as_tool()`): one harness agent as a tool of
+    another, called with a single `input` string. The sub-agent's answer is
+    the tool result, so the parent's gate checks it like any other; inside,
+    the sub-agent passes its own gate under its own name, or its parent's
+    when it has none, and a gate `ask` goes to the parent's approver when it
+    has no approver of its own. Its tokens and cost count against the
+    parent's budget as they are spent, however it ends, and show in the
+    parent's `RunResult`, `RunContext` and `HookContext` (which now carries
+    `usage` and `cost_usd`); the parent's remaining budget and time bound it,
+    as does a `timeout` set on the agent tool, and a cost budget needs a price for every model a sub-agent can answer
+    with, its model candidates included. A sub-agent that does not finish
+    comes back as an error result saying how it ended. Its parameters appear
+    among the parent's as `<name>.agent.<child>.*`, so one search tunes both,
+    and a tuned config can set them. A cycle is refused when the agents are
+    built, and sub-agents nest at most five deep at run time.
+  - **Taint tracking.** A result from a tool marked `untrusted=True` (every
+    MCP tool, unless its server is marked trusted) taints the run once the
+    gate's result check has passed it, and every check that is given the run
+    state sees `tainted`, `taint_level` and `taint_sources`. So a policy rule
+    such as `tool['name'] == 'send_email' and state['tainted']` can ask a
+    person before mail goes out once the run has read a web page. A withheld
+    result taints nothing. Taint is raised before the next tool call is
+    checked, so a call to an untrusted tool ends its group of concurrent
+    calls. A session carries its taint from run to run and into a saved
+    session, and a `history=` with no record of it is judged from the tool
+    results it holds, failing closed. A sub-agent starts with its parent's
+    taint and passes its own back once the parent's gate passes its answer,
+    so the parent's rules see what its sub-agents read; a call to a
+    sub-agent that can read untrusted content ends its group as well.
+    `RunResult.taint_level` and `taint_sources`, and the run log's records
+    (a failed run's included), report it by tool name only.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,
@@ -72,10 +208,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   such as thinking blocks, reasoning items and thought signatures, are sent
   back exactly as they arrived; another provider's turns are rebuilt from
   their text, tool calls and results. `tunable_settings()` lists the request
-  settings an optimiser may tune for the provider's model. Other providers
-  raise `ToolCallingUnsupported`. `AnthropicProvider` sends a request with
-  `betas` through the SDK's beta Messages API, counts the tokens a server-side
-  compaction used, and treats a compaction pause as a paused turn.
+  settings an optimiser may tune for the provider's model. A provider without
+  tool calling, such as `CallableProvider`, raises `ToolCallingUnsupported`.
+  `AnthropicProvider` sends a request with `betas` through the SDK's beta
+  Messages API, counts the tokens a server-side compaction used, and treats a
+  compaction pause as a paused turn.
+- **Tool calling for `MistralProvider` and `CohereProvider`.** Both implement
+  `respond()` and `arespond()` (with the SDKs' async clients), so either can
+  drive an `Agent` or be one of its model candidates. Each provider's own
+  reasoning, and Cohere's tool plan and citations, go back to it exactly as
+  they arrived; another provider's turns are rebuilt from their text, tool
+  calls and results, and its raw blocks are dropped. Tool-call ids another
+  provider wrote are rewritten in Mistral's own form (nine letters and
+  digits). `ToolCallingUnsupported` from `Agent` no longer lists providers.
+- **Tool calling on `BedrockProvider` and `HuggingFaceProvider`**, so either
+  can drive an agent and be a model candidate. Bedrock uses the Converse API's
+  `toolConfig` (on a worker thread under `arespond()`, as boto3 has no async
+  client) and sends reasoning blocks back exactly as they arrived, redacted
+  ones included; a setting that is not a Converse request field raises before
+  any request. Hugging Face uses `InferenceClient.chat_completion` and
+  `AsyncInferenceClient`, offers tools with `tool_choice="auto"`, and gives a
+  call with a missing or repeated id a fresh one. Its clients are now built
+  without a model, so the model a request names is the one that answers.
 - **`OpenAIResponsesProvider`** (`"openai_responses"`): the OpenAI Responses
   API, for completion, structured output and tool calling. Requests are
   stateless (`store=False`) and ask for encrypted reasoning, so a reasoning
@@ -92,6 +246,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - ADAPT-Agent now requires Python 3.11 or later.
+- The name now stands for *Agent Development, Assessment, Protection & Tuning*,
+  which covers what the library does today: building agents, evaluating them,
+  guarding them and tuning them. It used to stand for *Adversarial Defense &
+  Policy Training*, from when the library was a guardrails toolkit. The README
+  banner's tagline now reads "Build, evaluate, guard and tune AI agents" in
+  place of "Security and governance for AI agents".
 
 ## [0.8.0] - 2026-12-12
 

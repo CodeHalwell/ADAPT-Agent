@@ -1,0 +1,423 @@
+"""Tuning a harness agent: :meth:`Agent.optimize <adapt_agent.harness.Agent.optimize>`
+and ``Agent(tuned=...)``.
+
+::
+
+    report = agent.optimize(golden, metrics=["exact_match"], max_cost=5.0,
+                            constraints={"cost": ("<=", 1.0)}, out="tuned.yaml")
+    print(report)                                  # read it, review tuned.yaml
+    agent = Agent(..., tuned="tuned.yaml")         # at the next start
+
+``optimize`` runs :func:`~adapt_agent.optimization.optimizers.make_default_optimizer`
+over :class:`~adapt_agent.optimization.target.OptimizableAgent.from_agent`, and
+writes what it keeps with
+:meth:`~adapt_agent.optimization.optimizers.OptimizationResult.to_config`.
+``tuned=`` loads such a file with
+:func:`~adapt_agent.optimization.optimizers.load_tuned_config` and applies it
+strictly. The optimisation stack is imported inside these functions, not when
+the harness is imported.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import math
+import os
+import re
+from collections.abc import Iterable, Iterator, Mapping
+from typing import TYPE_CHECKING, Any
+
+from adapt_agent.harness.runlog import RunLog
+from adapt_agent.harness.subagents import below, models_below
+from adapt_agent.optimization.pricing import model_price
+
+if TYPE_CHECKING:
+    from adapt_agent.harness.agent import Agent
+    from adapt_agent.optimization.optimizers import OptimizationResult, TunedConfig
+    from adapt_agent.optimization.target import OptimizableAgent
+
+#: Stop reasons of a run that finished as asked; any other run (a limit, a
+#: refusal, an error record) counts as unsuccessful in the run metrics.
+_FINISHED = frozenset({"end_turn", "stop_sequence"})
+
+#: Constraint measures that read the agent's own cost.
+_COST_MEASURES = frozenset({"cost", "total_cost"})
+
+#: How the optimisers word a suggested new tool in their recommendations:
+#: :class:`~adapt_agent.optimization.proposers.LLMToolProposer` ("consider
+#: tool: ...") and the pipeline's own suggestion pass ("tool '...'").
+_TOOL_SUGGESTION = re.compile(r"^\[[^\]]+\] (?:consider tool: |tool ')")
+
+
+@dataclasses.dataclass
+class TuningReport:
+    """What :meth:`Agent.optimize <adapt_agent.harness.Agent.optimize>` found.
+
+    Attributes:
+        agent: The agent's name.
+        result: The optimiser's own report, an
+            :class:`~adapt_agent.optimization.optimizers.OptimizationResult`:
+            the scores, the significance test, the configuration it kept
+            (``best_config``) and any it discarded (``rejected_config``).
+        config: The configuration kept, as ``{agent name: {parameter: value}}``
+            (:meth:`~adapt_agent.optimization.optimizers.OptimizationResult.to_config`);
+            empty when no change was kept. This is what ``out`` was given.
+        path: Where ``config`` was written, or ``None``.
+        tool_suggestions: New tools the judge suggested, for a person to read
+            (:class:`~adapt_agent.optimization.proposers.LLMToolProposer`, which
+            runs when a judge is given). Advisory only: none is added to the
+            agent.
+        run_metrics: The agent's runs in its run log, read by
+            :class:`~adapt_agent.optimization.performance.AgentOptimizer`:
+            ``total_executions``, ``avg_execution_time`` (seconds) and
+            ``success_rate``. Empty when there was no log to read.
+        performance_suggestions: ``AgentOptimizer``'s latency and token
+            suggestions from those runs.
+        run_log: The log the run metrics came from, or ``None``.
+    """
+
+    agent: str
+    result: OptimizationResult
+    config: dict[str, Any]
+    path: str | None = None
+    tool_suggestions: list[str] = dataclasses.field(default_factory=list)
+    run_metrics: dict[str, Any] = dataclasses.field(default_factory=dict)
+    performance_suggestions: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    run_log: str | None = None
+
+    @property
+    def improved(self) -> bool:
+        """Whether a significant gain was found and kept (``result.improved``)."""
+        return bool(self.result.improved)
+
+    @property
+    def best_config(self) -> dict[str, Any]:
+        """The parameters the search changed and kept (``result.best_config``)."""
+        return dict(self.result.best_config)
+
+    @property
+    def recommendations(self) -> list[str]:
+        """Every note the optimiser left (``result.recommendations``), tool
+        suggestions included."""
+        return list(self.result.recommendations)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "agent": self.agent,
+            "result": self.result.to_dict(),
+            "config": self.config,
+            "path": self.path,
+            "tool_suggestions": list(self.tool_suggestions),
+            "run_metrics": dict(self.run_metrics),
+            "performance_suggestions": [dict(s) for s in self.performance_suggestions],
+            "run_log": self.run_log,
+        }
+
+    def __str__(self) -> str:
+        result = self.result
+        p_value = "n/a" if result.p_value is None else f"{result.p_value:.4g}"
+        lines = [
+            f"Tuning report for agent {self.agent!r}",
+            f"  score: {result.baseline_score:.4f} -> {result.best_score:.4f} "
+            f"(significant={result.significant}, p={p_value}, n_rows={result.n_rows}, "
+            f"basis={result.significance_basis or 'none'})",
+            f"  kept: {', '.join(sorted(result.best_config)) or 'nothing'}",
+        ]
+        if result.rejected_config:
+            lines.append(
+                f"  not kept: {', '.join(sorted(result.rejected_config))} "
+                f"({result.rejected_reason or 'not shown to help'})"
+            )
+        if self.path is not None:
+            lines.append(f"  written to: {self.path}")
+        if self.tool_suggestions:
+            lines.append("  tool suggestions (advisory; none was added):")
+            lines.extend(f"    {item}" for item in self.tool_suggestions)
+        if self.run_metrics:
+            metrics = self.run_metrics
+            lines.append(
+                f"  runs in {self.run_log}: {metrics.get('total_executions', 0)}, "
+                f"mean {metrics.get('avg_execution_time', 0.0):.3f}s, "
+                f"success rate {metrics.get('success_rate', 0.0):.0%}"
+            )
+        for item in self.performance_suggestions:
+            value = item.get("value")
+            shown = f"{value:.4g}" if isinstance(value, (int, float)) else value
+            lines.append(f"  run metrics: {item.get('suggestion')} ({item.get('metric')}={shown})")
+        return "\n".join(lines)
+
+
+def tuning_target(agent: Agent, *, deps: Any = None) -> OptimizableAgent:
+    """``agent`` as an :class:`~adapt_agent.optimization.target.OptimizableAgent`
+    whose parameters keep the agent's own names (``<name>.<parameter>``), and
+    whose runs are given ``deps``."""
+    from adapt_agent.optimization.target import OptimizableAgent
+
+    def runner(input_data: Any) -> Any:
+        return agent.run(input_data, deps=deps)
+
+    return OptimizableAgent.from_agent(
+        agent, runner=runner, component_name=agent.name, name=agent.name
+    )
+
+
+def apply_tuned(agent: Agent, path: str | os.PathLike[str]) -> TunedConfig:
+    """Load the tuned config at ``path`` and apply it to ``agent``.
+
+    :func:`~adapt_agent.optimization.optimizers.load_tuned_config` warns
+    (``UserWarning``) when the agent no longer holds the values the config was
+    tuned against; the config is still applied, and the warning says so. The
+    apply is strict: a key that names no parameter, or a value outside a
+    parameter's bounds, raises
+    :class:`~adapt_agent.exceptions.ConfigApplyError` and nothing is written.
+    """
+    from adapt_agent.optimization.optimizers import load_tuned_config
+
+    target = tuning_target(agent)
+    config = load_tuned_config(os.fspath(path), agent=target)
+    target.apply(dict(config))
+    return config
+
+
+def run_metrics(
+    records: Iterable[Mapping[str, Any]], *, agent: str
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """:class:`~adapt_agent.optimization.performance.AgentOptimizer`'s
+    statistics and suggestions for ``agent``'s runs among ``records`` (a run
+    log's lines). Other agents' records are left out; a run counts as a
+    success when it ended with ``end_turn`` or ``stop_sequence``."""
+    from adapt_agent.optimization.performance import AgentOptimizer
+
+    mine = [record for record in records if record.get("agent") == agent]
+    if not mine:
+        return {}, []
+    collector = AgentOptimizer(max_metrics=len(mine))
+    stats: dict[str, Any] = {}
+    for record in mine:
+        usage = record.get("usage")
+        usage = usage if isinstance(usage, Mapping) else {}
+        tokens = _number(usage.get("input_tokens")) + _number(usage.get("output_tokens"))
+        stats = collector.analyze_performance(
+            agent,
+            execution_time=_number(record.get("duration_s")),
+            token_usage=int(tokens),
+            success=record.get("stop_reason") in _FINISHED,
+        )
+    return stats, collector.suggest_optimizations(agent)
+
+
+def optimize(
+    agent: Agent,
+    dataset: Any,
+    *,
+    metrics: Any,
+    judge: Any,
+    primary_metric: str | None,
+    val_dataset: Any,
+    max_evals: int,
+    max_cost: float | None,
+    constraints: Mapping[str, Any] | None,
+    allow_small_sample: bool,
+    out: str | os.PathLike[str] | None,
+    deps: Any,
+    run_log: RunLog | str | os.PathLike[str] | None,
+    options: dict[str, Any],
+) -> TuningReport:
+    """:meth:`Agent.optimize <adapt_agent.harness.Agent.optimize>` (see there)."""
+    from adapt_agent.optimization.evals import (
+        _choose_extractor,
+        _coerce_dataset,
+        _coerce_judge,
+        _preflight_judge,
+    )
+    from adapt_agent.optimization.evaluation import EvaluationHarness
+    from adapt_agent.optimization.optimizers import make_default_optimizer
+
+    require_prices(agent, max_cost=max_cost, constraints=constraints)
+    data = _coerce_dataset(dataset, input_key=None, expected_key=None)
+    held_out = (
+        None
+        if val_dataset is None
+        else _coerce_dataset(val_dataset, input_key=None, expected_key=None)
+    )
+    judge_obj = _coerce_judge(judge)
+    _preflight_judge(judge_obj)
+    metric_list = _metrics(metrics, judge_obj)
+    harness = EvaluationHarness(
+        metric_list, primary_metric=primary_metric, output_extractor=_choose_extractor(metric_list)
+    )
+    # The agent in use, before the search adds runs of its own.
+    log_path, stats, suggestions = _read_run_metrics(agent, run_log)
+
+    factory = options.pop("agent_factory", None)
+    if factory is not None:
+        options["agent_factory"] = _worker_factory(factory, deps)
+    if constraints is not None:
+        options["constraints"] = constraints
+    optimizer = make_default_optimizer(
+        harness,
+        judge=judge_obj,
+        max_evals=max_evals,
+        max_cost=max_cost,
+        allow_small_sample=allow_small_sample,
+        **options,
+    )
+    target = tuning_target(agent, deps=deps)
+    with _search_runs_unlogged(agent):
+        result = optimizer.optimize(target, data, val_dataset=held_out)
+    config = result.to_config(os.fspath(out)) if out is not None else result.to_config()
+    return TuningReport(
+        agent=agent.name,
+        result=result,
+        config=config,
+        path=None if out is None else os.path.abspath(os.fspath(out)),
+        tool_suggestions=[r for r in result.recommendations if _TOOL_SUGGESTION.match(r)],
+        run_metrics=stats,
+        performance_suggestions=suggestions,
+        run_log=log_path,
+    )
+
+
+def require_prices(
+    agent: Agent, *, max_cost: float | None, constraints: Mapping[str, Any] | None
+) -> None:
+    """Refuse a cost limit on a search when a model that can answer has no
+    known price.
+
+    ``max_cost`` counts the cost each run reports, and a run on a model with
+    no price reports none, so the search could spend past the limit; a
+    ``"cost"`` constraint could not be checked. The models are the one the
+    agent asks for, every candidate of its ``<name>.model`` parameter (the
+    search may switch to any of them) and each fallback's, and the same for
+    each of its sub-agents, whose spend its runs count.
+    """
+    costed = sorted(name for name in (constraints or {}) if name in _COST_MEASURES)
+    if max_cost is None and not costed:
+        return
+    missing = [model for model in _answering_models(agent) if not _priced(model)]
+    if missing:
+        limit = "max_cost" if max_cost is not None else f"the {costed[0]!r} constraint"
+        raise ValueError(
+            f"agent {agent.name!r} is to be tuned under {limit}, but no price is known for "
+            f"model(s) {missing}, so the cost of their runs could not be counted; register "
+            "their prices with adapt_agent.optimization.pricing.set_model_prices"
+        )
+
+
+def _answering_models(agent: Agent) -> list[str]:
+    models: list[str] = [agent.settings.get("model") or agent.model_id]
+    for param in agent.parameters():
+        if param.name == f"{agent.name}.model":
+            models.extend(str(m) for m in param.candidates or () if m is not None)
+    models.extend(fallback.model for fallback in agent.fallbacks)
+    # Each sub-agent's, at any depth: its model, fallbacks and model candidates.
+    models.extend(models_below(agent.toolbox.values(), candidates=True))
+    return list(dict.fromkeys(m for m in models if m))
+
+
+def _priced(model: str) -> bool:
+    """Whether a price is known for ``model``, or for the model of a
+    ``"provider:model"`` name."""
+    if model_price(model) is not None:
+        return True
+    _, colon, bare = model.partition(":")
+    return bool(colon and bare) and model_price(bare) is not None
+
+
+def _metrics(metrics: Any, judge: Any) -> list[Any]:
+    """The metrics the search scores with.
+
+    As :func:`~adapt_agent.optimization.evals.evaluate_agent` reads them, with
+    one difference: a judge given beside explicit ``metrics`` scores only
+    where they name it (``"judge"``, or a ``"checks"`` row that asks for it).
+    It is not added as a metric of its own, which would grade every row of
+    every candidate.
+    """
+    from adapt_agent.optimization.evals import _metric_from_spec
+    from adapt_agent.optimization.metrics import checks, coerce_metric
+
+    judge_metric = None if judge is None else coerce_metric(judge.as_metric("judge"))
+    if metrics is None:
+        return [judge_metric] if judge_metric is not None else [checks()]
+    if isinstance(metrics, Mapping):
+        return [
+            _metric_from_spec(spec, judge_metric).renamed(str(name))
+            for name, spec in metrics.items()
+        ]
+    specs = list(metrics) if isinstance(metrics, (list, tuple)) else [metrics]
+    return [_metric_from_spec(spec, judge_metric) for spec in specs]
+
+
+def _read_run_metrics(
+    agent: Agent, run_log: RunLog | str | os.PathLike[str] | None
+) -> tuple[str | None, dict[str, Any], list[dict[str, Any]]]:
+    """The run log to read, and the run metrics in it.
+
+    ``run_log=None`` reads the agent's own log, when it has one and the file
+    exists; a log named explicitly must exist.
+    """
+    from adapt_agent.optimization.harvest import read_run_log
+
+    if run_log is None:
+        own = agent.run_log
+        if own is None or not os.path.isfile(own.path):
+            return None, {}, []
+        path = own.path
+    elif isinstance(run_log, RunLog):
+        path = run_log.path
+    elif isinstance(run_log, (str, os.PathLike)):
+        path = os.path.abspath(os.fspath(run_log))
+    else:
+        raise TypeError(f"run_log must be a RunLog, a path or None, not {type(run_log).__name__}")
+    stats, suggestions = run_metrics(read_run_log(path), agent=agent.name)
+    return path, stats, suggestions
+
+
+def _worker_factory(factory: Any, deps: Any) -> Any:
+    """``agent_factory`` for the optimisers: each copy keeps the agent's
+    parameter names, is given ``deps`` and logs none of its runs."""
+    if not callable(factory):
+        raise TypeError("agent_factory must be a callable returning a fresh harness Agent")
+
+    def build() -> OptimizableAgent:
+        copy = factory()
+        if not getattr(type(copy), "_adapt_harness_agent", False):
+            raise TypeError(f"agent_factory must return a harness Agent, not {type(copy).__name__}")
+        copy.run_log = None
+        for child in below(copy.toolbox.values()):  # its sub-agents' runs too
+            child.run_log = None
+        return tuning_target(copy, deps=deps)
+
+    return build
+
+
+@contextlib.contextmanager
+def _search_runs_unlogged(agent: Agent) -> Iterator[None]:
+    """Keep the search's runs out of the agent's run log, and its sub-agents'
+    runs out of theirs.
+
+    They run candidate settings, not the agent in use; logged, they would come
+    back from harvesting as rows, and skew the run metrics. The logs are put
+    back when the search ends, however it ends.
+    """
+    log = agent.run_log
+    children = [(child, child.run_log) for child in below(agent.toolbox.values())]
+    agent.run_log = None
+    for child, _ in children:
+        child.run_log = None
+    try:
+        yield
+    finally:
+        agent.run_log = log
+        for child, kept in children:
+            child.run_log = kept
+
+
+def _number(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    return float(value) if math.isfinite(value) else 0.0
+
+
+__all__ = ["TuningReport", "apply_tuned", "require_prices", "run_metrics", "tuning_target"]

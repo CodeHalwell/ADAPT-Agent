@@ -66,6 +66,13 @@ Commands
     ``--min-accuracy`` exit 3 when the judge falls short; exit 4 when no row
     could be graded.
 
+``adapt harvest <run_log> [--out FILE] [--stop-reason R ...] [--blocked] [--sample N --seed S]``
+    Turn a harness run log (``RunLog``) into golden-row candidates for a person
+    to review: the input, ``expected_tools`` from the calls the gate let
+    through, ``forbidden_tools`` from the calls it refused, and ``expected``
+    left empty. Writes JSON Lines to ``--out`` (never overwriting a file) or to
+    standard output.
+
 Configuration file schema (JSON)
 --------------------------------
 .. code-block:: json
@@ -532,6 +539,42 @@ def build_parser() -> argparse.ArgumentParser:
         "--json", action="store_true", help="Emit machine-readable JSON output"
     )
 
+    harvest_parser = subparsers.add_parser(
+        "harvest", help="Turn a harness run log into golden-row candidates to review"
+    )
+    harvest_parser.add_argument("run_log", help="A run log (JSONL) written by a harness RunLog")
+    harvest_parser.add_argument(
+        "--out",
+        metavar="FILE",
+        help="Write the rows (JSONL) to this new file; an existing file is never overwritten. "
+        "Default: standard output.",
+    )
+    harvest_parser.add_argument(
+        "--stop-reason",
+        action="append",
+        default=[],
+        metavar="REASON",
+        help="Keep only runs that ended with this stop reason (repeatable).",
+    )
+    harvest_parser.add_argument(
+        "--blocked",
+        action="store_true",
+        help="Keep only runs in which the gate refused a call or withheld a result.",
+    )
+    harvest_parser.add_argument(
+        "--sample",
+        type=int,
+        metavar="N",
+        help="Keep a random N of the rows, in log order.",
+    )
+    harvest_parser.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        metavar="S",
+        help="Seed for --sample: the same seed picks the same rows (default: 0).",
+    )
+
     tui_parser = subparsers.add_parser("tui", help="Inspect a saved optimization run")
     tui_parser.add_argument("result", nargs="?", help="Optimization result JSON file")
     tui_parser.add_argument("--checkpoint", metavar="PATH", help="Trial checkpoint JSONL file")
@@ -695,6 +738,8 @@ def main(args: list[str] | None = None) -> int:
         return _cmd_tui(parsed_args)
     if parsed_args.command == "calibrate":
         return _cmd_calibrate(parsed_args)
+    if parsed_args.command == "harvest":
+        return _cmd_harvest(parsed_args)
 
     return 0
 
@@ -722,6 +767,41 @@ def _cmd_tui(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_harvest(args: argparse.Namespace) -> int:
+    """Write golden-row candidates harvested from a harness run log."""
+    from adapt_agent.harness.result import RUN_STOP_REASONS
+    from adapt_agent.optimization.harvest import harvest, read_run_log, rows_to_jsonl, write_rows
+
+    try:
+        unknown = sorted(set(args.stop_reason) - RUN_STOP_REASONS)
+        if unknown:
+            raise ValueError(
+                f"unknown --stop-reason {unknown}; a run ends with one of "
+                f"{sorted(RUN_STOP_REASONS)}"
+            )
+        records = read_run_log(args.run_log)
+        rows = harvest(
+            records,
+            stop_reasons=args.stop_reason or None,
+            blocked=args.blocked,
+            sample=args.sample,
+            seed=args.seed,
+        )
+        if args.out:
+            write_rows(rows, args.out)
+        else:
+            sys.stdout.write(rows_to_jsonl(rows))
+    except (OSError, ValueError) as exc:
+        return _fail(exc, as_json=False)
+    where = f" to {args.out}" if args.out else ""
+    print(
+        f"harvested {len(rows)} row(s) from {len(records)} run record(s){where}; "
+        "fill in each row's expected answer before using it",
+        file=sys.stderr,
+    )
+    return EXIT_OK
+
+
 def _cmd_info() -> int:
     """Display information about ADAPT-Agent."""
     prog = _prog_name()
@@ -745,7 +825,7 @@ def _cmd_info() -> int:
     print(f"  {prog} optimize module:agent --data golden.jsonl --metric exact_match \\")
     print("        --save-config tuned.yaml")
     print()
-    print("(The name stands for Adversarial Defense & Policy Training for LLM Agents.)")
+    print("(The name stands for Agent Development, Assessment, Protection & Tuning.)")
     print(f"Install the agent skill with: {prog} install skill")
     print("For more information, visit: https://github.com/CodeHalwell/ADAPT-Agent")
     return 0

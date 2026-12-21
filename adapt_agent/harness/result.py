@@ -10,6 +10,7 @@ from adapt_agent.core.messages import Message, messages_to_dicts
 from adapt_agent.harness.tools import to_jsonable
 from adapt_agent.optimization.extractors import Trajectory
 from adapt_agent.optimization.providers import TokenUsage
+from adapt_agent.security.taint_tracker import TaintLevel
 
 #: Every value :attr:`RunResult.stop_reason` can take.
 RUN_STOP_REASONS = frozenset(
@@ -21,6 +22,8 @@ RUN_STOP_REASONS = frozenset(
         "max_turns",
         "max_tool_calls",
         "timeout",
+        "budget",
+        "invalid_output",
     }
 )
 
@@ -113,7 +116,9 @@ class RunResult:
 
     Attributes:
         output: The final assistant text. For a run that stopped at a limit,
-            the last text the model wrote (possibly ``""``).
+            the last text the model wrote (possibly ``""``). For an agent with
+            an ``output_type``, the JSON text of its typed answer, as the
+            gate's output check passed it.
         messages: The conversation as it stands at the end, reusable as
             ``history=`` for the next run. After a summary it starts from the
             summary, and the messages it replaced are in :attr:`summaries`.
@@ -127,15 +132,31 @@ class RunResult:
             for the model -- never ``0.0`` for an unknown cost, so it cannot
             look free to a budget.
         stop_reason: ``"end_turn"``, ``"stop_sequence"``, ``"refusal"``, or a
-            limit: ``"max_turns"``, ``"max_tool_calls"``, ``"timeout"`` or
-            ``"pause_turn"`` (too many paused turns).
-        model: The model that answered.
+            limit: ``"max_turns"``, ``"max_tool_calls"``, ``"timeout"``,
+            ``"budget"`` (the agent's :class:`~adapt_agent.harness.budget.Budget`
+            was spent) or ``"pause_turn"`` (too many paused turns);
+            ``"invalid_output"`` when no typed answer was accepted within the
+            agent's ``output_retries``.
+        model: The model that answered (the last turn).
         run_id: A unique id for the run (also the trace id).
         duration_s: Wall-clock seconds.
         agent: The agent's name.
         summaries: Each summary that replaced the conversation, in order
             (:class:`Summary`); empty unless the agent has a
             :class:`~adapt_agent.harness.context.Summarize` policy.
+        data: For an agent with an ``output_type``, the accepted answer read
+            into that type, after its output validators; ``None`` otherwise,
+            and whenever no answer was accepted.
+        provider: The name of the provider that answered the last turn: the
+            agent's own, or one of its fallbacks.
+        fallback_calls: Model calls a fallback answered, summaries included
+            (``0`` when the agent's own provider answered every one).
+        taint_level: How tainted the conversation is by untrusted content
+            (see :mod:`~adapt_agent.harness.taint`): ``UNTAINTED`` unless the
+            model has read a result from an untrusted tool, in this run or one
+            its history came from.
+        taint_sources: The names of the tools whose results tainted it, in
+            the order they first did; never any of the content.
     """
 
     output: str
@@ -150,6 +171,11 @@ class RunResult:
     duration_s: float
     agent: str = "agent"
     summaries: list[Summary] = dataclasses.field(default_factory=list)
+    data: Any = None
+    provider: str = ""
+    fallback_calls: int = 0
+    taint_level: TaintLevel = TaintLevel.UNTAINTED
+    taint_sources: tuple[str, ...] = ()
 
     #: Lets ``adapt_agent.optimization.extractors`` recognise a run result
     #: without importing the harness. A plain dataclass would otherwise be read
@@ -164,12 +190,19 @@ class RunResult:
         """The verdicts that refused a call or withheld a result."""
         return [verdict for verdict in self.decisions if verdict.blocked]
 
+    @property
+    def tainted(self) -> bool:
+        """Whether the model has read untrusted content (see :attr:`taint_level`)."""
+        return self.taint_level is not TaintLevel.UNTAINTED
+
     def to_record(self) -> dict[str, Any]:
         """The run as JSON-safe data, for a JSONL log."""
         return {
             "run_id": self.run_id,
             "agent": self.agent,
             "model": self.model,
+            "provider": self.provider,
+            "fallback_calls": self.fallback_calls,
             "output": self.output,
             "stop_reason": self.stop_reason,
             "duration_s": round(self.duration_s, 6),
@@ -179,6 +212,8 @@ class RunResult:
                 "calls": self.usage.calls,
             },
             "cost_usd": self.cost_usd,
+            "taint_level": self.taint_level.name,
+            "taint_sources": list(self.taint_sources),
             "trajectory": {
                 "steps": self.trajectory.steps,
                 "tool_calls": [to_jsonable(call.to_dict()) for call in self.trajectory.tool_calls],
@@ -186,6 +221,7 @@ class RunResult:
             "decisions": [verdict.to_dict() for verdict in self.decisions],
             "messages": messages_to_dicts(self.messages),
             "summaries": [summary.to_dict() for summary in self.summaries],
+            "data": to_jsonable(self.data),
         }
 
 

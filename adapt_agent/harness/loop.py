@@ -3,22 +3,44 @@
 One run, in order::
 
     start an invoke_agent trace
+    the history's taint: a session's (or a sub-agent's parent's), carried; else
+                                                judged from what it holds
     gate.review_input(history + input)          blocked -> SecurityBlockedError; nothing runs
     messages = few_shot + history + [user(input)]
+    the agent's instructions(run context)       their text: gate.review_input; blocked ->
+                                                SecurityBlockedError; passed -> added to the
+                                                end of this run's system prompt
+    (MCP servers: connect, list each server's tools once, and
+     gate.review_input(each tool's name, description and schema); blocked -> left out;
+     passed -> offered, with the agent's own description for it if it has one)
     each turn:
+        (before each model call, a summary's included: budget spent -> stop)
         (Summarize policy, once the conversation is long enough: the model
          summarises it; gate.review_input(summary, state), and when streamed
-         gate.review_output(summary); passed -> the conversation becomes one
-         user message holding the summary)
+         or logged gate.review_output(summary); passed -> the conversation
+         becomes one user message holding the summary)
         before_model hooks                       may answer in place of the model
-        response = model.respond(messages, tools, system, **settings)
+        around_model hooks, wrapping:            may time, retry, cache or cut it short
+            response = model.respond(messages, tools, system, **settings)
+                                                 transient error -> retried (retry=), then
+                                                 each of the fallbacks= in turn
         after_model hooks                        may replace the response
+        add its tokens and cost to the run's spend
         append the response verbatim
         act on its stop reason
-        (streamed: screen the turn's text with gate.review_output, then emit it)
+        (streamed or logged: screen the turn's text with gate.review_output, then emit it)
+        (typed output, a final_result call: gate.review_output(its JSON text), and
+         only then is it read into the output type and validated (validators may
+         take the run context); the turn's other calls are answered without
+         running; rejected -> an error result answering the call, and the model
+         tries again, up to output_retries times)
+        (budget spent -> answer every call as not run; stop)
         run each tool call (below); append one user message holding every result, in order
+    (MCP connections close, however the turns ended)
     gate.review_output(final text)               blocked -> SecurityBlockedError
+                                                 (a typed answer was screened already)
     (streamed: emit the final text only now)
+    (logged: append the public record, or an error record if the run raised)
 
 and for each tool call, inside an ``execute_tool`` span::
 
@@ -27,17 +49,31 @@ and for each tool call, inside an ``execute_tool`` span::
     arguments that fail the schema                  -> error result; not run
     gate.check_tool_call                            ask -> the approver, or block
     blocked                                         -> error result carrying decision.reason
-    run the tool with its timeout                   exception -> error result
+    around_tool hooks, wrapping:                    may time, retry, cache or cut it short
+        run the tool with its timeout               (a RunContext parameter gets the run's
+                                                    context); exception -> error result
+                                                    (an agent tool: a nested run of its agent,
+                                                    starting from this run's taint and
+                                                    spending against this run's budget; its
+                                                    output is the value; not finished ->
+                                                    error result)
     after_tool hooks                                may replace the value
     gate.check_tool_result                          blocked -> "[withheld by ADAPT-Agent: ...]"
+    an untrusted tool's result, passed              -> the run is tainted (before any
+                                                    later call is checked); an agent
+                                                    tool's answer, passed -> the run takes
+                                                    on what its agent's run read
 
 Calls to ``parallel_safe`` tools that come one after another run as a group:
 their tools overlap, but everything up to and including the approval still
-runs one call at a time, in call order.
+runs one call at a time, in call order. A call to an untrusted tool ends its
+group, so the calls after it are checked with its taint (see
+:mod:`~adapt_agent.harness.taint`).
 
 The order is fixed. The gate is not a hook: user code cannot reorder or skip
 it, and every hook runs before the check it sits beside, so the gate always
-sees what will run and what the model will see. A
+sees what will run and what the model will see. The around-hooks' ``call_next``
+takes no arguments, so a wrapper cannot change what is sent or what runs. A
 :class:`~adapt_agent.exceptions.SecurityBlockedError` raised inside a tool is
 never turned into a tool result; it ends the run.
 """
@@ -67,6 +103,7 @@ from adapt_agent.core.messages import (
 )
 from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.harness._redaction import hide_call, hide_text, public_messages
+from adapt_agent.harness.budget import Budget, Spend, require_price
 from adapt_agent.harness.context import (
     CONTINUE,
     SUMMARY_FRAME,
@@ -88,17 +125,47 @@ from adapt_agent.harness.hooks import (
     POINTS,
     HookContext,
     ModelRequest,
+    for_tool,
     hooks_at,
     run_after_model,
     run_after_tool,
+    run_around_model,
+    run_around_tool,
     run_before_model,
     run_before_tool,
 )
+from adapt_agent.harness.mcp import PREFIX as MCP_PREFIX
+from adapt_agent.harness.mcp import connections as mcp_connections
+from adapt_agent.harness.mcp import open_toolsets
+from adapt_agent.harness.output import (
+    ACCEPTED,
+    FINAL_RESULT,
+    NUDGE,
+    REJECTED,
+    RetryOutput,
+    answer_text,
+    output_schema,
+    run_validators,
+)
 from adapt_agent.harness.result import GateVerdict, RunResult, Summary
+from adapt_agent.harness.run_context import RunContext
+from adapt_agent.harness.runlog import error_record
+from adapt_agent.harness.subagents import (
+    MAX_DEPTH,
+    AgentTool,
+    ParentRun,
+    SubAgentStopped,
+    models_below,
+    reads_untrusted,
+)
+from adapt_agent.harness.subagents import answer as sub_answer
+from adapt_agent.harness.taint import Carried, Taint, from_history
 from adapt_agent.harness.tools import Tool, render_result
 from adapt_agent.integrations._common import _end_trace_error, error_summary, gate_view
 from adapt_agent.optimization.extractors import ToolCall, Trajectory
-from adapt_agent.optimization.providers import TokenUsage, TruncatedResponseError
+from adapt_agent.optimization.pricing import usage_cost
+from adapt_agent.optimization.providers import ModelProvider, TokenUsage, TruncatedResponseError
+from adapt_agent.optimization.retry import RetryPolicy
 
 if TYPE_CHECKING:
     from adapt_agent.harness.agent import Agent
@@ -122,6 +189,35 @@ class _DeadlineReached(Exception):
     """The run's time limit cut off what was running (see ``_Run._by_deadline``)."""
 
 
+class _BudgetReached(Exception):
+    """The run's budget was spent before a model call (see ``_Run._call_model``)."""
+
+
+class _WrapperFailed(Exception):
+    """An ``around_tool`` hook raised an error of its own, not the tool's: it
+    ends the run, rather than reaching the model as the tool's failure."""
+
+    def __init__(self, error: Exception):
+        super().__init__(str(error))
+        self.error = error
+
+
+#: Without ``retry=``: one try per provider. Its classifier still says which
+#: errors move on to a fallback.
+_ONE_TRY = RetryPolicy(attempts=1)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Link:
+    """One provider in the chain a model call goes down: the agent's own,
+    then each fallback."""
+
+    provider: ModelProvider
+    settings: dict[str, Any]
+    #: The model it is asked for.
+    model: str
+
+
 #: ``gen_ai.provider.name`` for each built-in provider the GenAI semantic
 #: conventions name; a chat span for any other leaves it out.
 _GENAI_PROVIDERS = {
@@ -139,7 +235,17 @@ _GENAI_PROVIDERS = {
 _LIMIT_REASONS = {
     "max_tool_calls": "the run's tool-call limit was reached",
     "timeout": "the run's time limit was reached",
+    "budget": "the run's budget was spent",
 }
+
+#: Why a call made beside a typed answer (in the same turn) is not run.
+_BESIDE_THE_ANSWER = f"it was made in the same turn as the answer given through {FINAL_RESULT}"
+#: The answer to a further ``final_result`` call in the same turn as the first.
+_UNUSED_ANSWER = f"Only the first {FINAL_RESULT} call in a turn is read; this one was not."
+#: The answer to a ``final_result`` call whose validators ran out the run's time.
+_UNCHECKED_ANSWER = (
+    f"The answer was not accepted: {_LIMIT_REASONS['timeout']} before it was checked."
+)
 
 #: A handled call: the result block, the value for the trajectory, the call as
 #: it ran, and whether it ran (the gate passed its arguments and the tool was
@@ -157,7 +263,7 @@ class _NoSpan:
 #: Stop reasons whose final turn's text has not been emitted yet when the
 #: turns end: the run ends on that turn. Every other way of ending (a limit, a
 #: pause) returns text an earlier turn already emitted.
-_ENDS_ON_ITS_TEXT = frozenset({"end_turn", "stop_sequence", "refusal"})
+_ENDS_ON_ITS_TEXT = frozenset({"end_turn", "stop_sequence", "refusal", "invalid_output"})
 
 _DONE = object()
 
@@ -168,10 +274,15 @@ async def run(
     history: Sequence[Message],
     *,
     sync_model: bool,
+    deps: Any = None,
+    taint: Carried | None = None,
 ) -> RunResult:
     """Run ``agent`` once. ``sync_model`` calls ``respond`` on a worker thread
-    instead of ``arespond`` (see :meth:`Agent.run <adapt_agent.harness.Agent.run>`)."""
-    return await _Run(agent, sync_model).execute(input_data, history)
+    instead of ``arespond`` (see :meth:`Agent.run <adapt_agent.harness.Agent.run>`).
+    ``deps`` are the caller's dependencies (see :mod:`~adapt_agent.harness.run_context`).
+    ``taint`` is the taint ``history`` carries, when that is known (a session's);
+    ``None`` judges it from what the history holds (see :mod:`~adapt_agent.harness.taint`)."""
+    return await _Run(agent, sync_model, deps=deps, taint=taint).execute(input_data, history)
 
 
 async def stream(
@@ -180,6 +291,8 @@ async def stream(
     history: Sequence[Message],
     *,
     keep: Callable[[RunResult], object] | None = None,
+    deps: Any = None,
+    taint: Carried | None = None,
 ) -> AsyncGenerator[Event, None]:
     """Run ``agent`` once, yielding events as it goes (see
     :mod:`adapt_agent.harness.events`). Leaving the loop early cancels the run.
@@ -187,9 +300,10 @@ async def stream(
     :class:`RunFinished` carries the result without what the gate kept from
     view (see :meth:`_Run.public`). ``keep``, if given, is called with the full
     result, the replay record, just before it is yielded: a session keeps that.
+    ``taint`` is as for :func:`run`.
     """
     queue: asyncio.Queue[Any] = asyncio.Queue()
-    run = _Run(agent, sync_model=False, emit=queue.put_nowait)
+    run = _Run(agent, sync_model=False, emit=queue.put_nowait, deps=deps, taint=taint)
     task = asyncio.ensure_future(run.execute(input_data, history))
     task.add_done_callback(lambda _: queue.put_nowait(_DONE))
     try:
@@ -207,28 +321,71 @@ async def stream(
 
 
 class _Run:
-    def __init__(self, agent: Agent, sync_model: bool, emit: Callable[[Event], None] | None = None):
+    def __init__(
+        self,
+        agent: Agent,
+        sync_model: bool,
+        emit: Callable[[Event], None] | None = None,
+        deps: Any = None,
+        parent: ParentRun | None = None,
+        taint: Carried | None = None,
+    ):
         self.agent = agent
+        #: The caller's dependencies: held by reference, given to tools, hooks
+        #: and the instructions, and never recorded.
+        self.deps = deps
         self.provider = agent.provider
         self.sync_model = sync_model
         #: Where events go when the run is streamed; ``None`` otherwise.
         self.emit = emit
+        #: For a sub-agent's run, what it takes from the run whose tool it is
+        #: (see :mod:`adapt_agent.harness.subagents`); ``None`` at the top.
+        self.parent = parent
+        #: How deep the run is: 0 at the top, 1 for a sub-agent's run, and so on.
+        self.depth = 0 if parent is None else parent.depth + 1
+        #: The run log this run writes to, fixed when it starts.
+        self.log = agent.run_log
+        #: Whether the run's text is shown as it goes: to a stream's consumer,
+        #: or to whoever reads the run log. Either way the output screen
+        #: passes it first (see _show and _maybe_summarize).
+        self.shown = emit is not None or self.log is not None
         self.observer = agent.observer
+        if self.observer is None and parent is not None:
+            self.observer = parent.observer  # one trace for the whole run
         # The hooks at each point: a point with none skips building what a
         # hook would be given.
         self.hooks = {point: hooks_at(agent.hooks, point) for point in POINTS}
+        gate = agent.gate
+        if parent is not None and gate is agent._default_gate:
+            # A sub-agent given no gate runs under its parent's, never under none.
+            gate = parent.gate
+        #: The gate as given, before it is relabelled: a sub-agent of this run
+        #: given no gate of its own uses it.
+        self.base_gate = gate
         # A view relabels the verdicts with this agent's name. It is built as a
         # plain GovernanceGate, so a subclass (with its own checks) is used as is.
-        gate = agent.gate
         self.gate = (
-            gate_view(gate, agent_id=agent.name, observer=agent.observer)
+            gate_view(gate, agent_id=agent.name, observer=self.observer)
             if type(gate) is GovernanceGate
             else gate
         )
+        #: The approver in force: the agent's own, or for a sub-agent left at
+        #: ``approve=None``, its parent's (``approve=False`` keeps refusing).
+        self.approver = agent.approver
+        if self.approver is None and parent is not None and agent.approve is None:
+            self.approver = parent.approver
         self.run_id = uuid.uuid4().hex
         offered = agent.run_tools()
+        # Only what is offered: a call to any other name (a pooled tool not
+        # switched on, say) is answered as a call to an unknown tool.
         self.tools: dict[str, Tool] = {t.name: t for t in offered}
         self.specs = tuple(t.spec() for t in offered)
+        # The MCP servers this run connects to, and the descriptions it offers
+        # in place of theirs, fixed when it starts.
+        self.servers = agent.run_servers()
+        self.mcp_descriptions = dict(agent.mcp_descriptions)
+        # The tools the run may offer, as known before any server is reached.
+        self.declared_tools = agent.run_tool_names()
         self.system = agent.system_text()
         self.settings = agent.request_settings()
         self.messages: list[Message] = []
@@ -236,7 +393,6 @@ class _Run:
         # The places in ``calls`` of the calls that did not run.
         self._unran: set[int] = set()
         self.decisions: list[GateVerdict] = []
-        self.usage = TokenUsage()
         self.turns = 0
         self.processed = 0
         # A model in the settings is what each call asks for (request_settings
@@ -244,6 +400,56 @@ class _Run:
         self.model = self.settings.get("model") or agent.model_id or self.provider.model
         #: The model asked for; ``model`` becomes the one that answered.
         self.requested_model = self.model
+        self.budget = agent.budget
+        # Checked again here, not only when the agent was built: its model may
+        # have been tuned to one with no known price since.
+        require_price(self.budget, self.requested_model, agent=agent.name)
+        for fallback in agent.fallbacks:
+            require_price(self.budget, fallback.model, agent=agent.name)
+        # The run's spend, kept in this one place. Every model call is added
+        # (see _count) and the budget is checked against it before each model
+        # call and before a reply's tools run. A sub-agent's run adds to its
+        # parent's spend as it goes (its Spend's parent), so the budgets above
+        # it count its calls too, however it ends.
+        self.spend = Spend(parent=None if parent is None else parent.spend)
+        #: The budgets of the runs above a sub-agent's run, each with the spend
+        #: it is checked against: they bound this run as its own budget does.
+        self.above: tuple[tuple[Spend, Budget], ...] = () if parent is None else parent.limits
+        for _, limit in self.above:
+            require_price(limit, self.requested_model, agent=agent.name)
+            for fallback in agent.fallbacks:
+                require_price(limit, fallback.model, agent=agent.name)
+        # A sub-agent's calls are priced for this run's budget and those above
+        # it, so a cost budget fails closed on a sub-agent's model as well.
+        for each in (self.budget, *(above for _, above in self.above)):
+            for model in models_below(offered):
+                require_price(each, model, agent=agent.name)
+        # The run's taint, kept in this one place, as its spend is: each
+        # untrusted result the result check passes is recorded (see _run), and
+        # every check's state reads it (see _state). A sub-agent's run starts
+        # from this run's taint, and what it read is added here once the result
+        # check passes its answer (see _sub_run and _absorb).
+        self.taint = Taint()
+        #: The taint the history carries, when known (a session's, or for a
+        #: sub-agent's run, its parent's); see _carry.
+        self.carried = taint
+        # What each sub-agent call's runs have read, by the call (its id), until
+        # the result check has passed or withheld the call's answer (see _run).
+        self._read_below: dict[int, Taint] = {}
+        #: The providers a model call tries, in order.
+        self.chain = (
+            _Link(self.provider, self.settings, self.requested_model),
+            *(_Link(fb, agent.request_settings(fb), fb.model) for fb in agent.fallbacks),
+        )
+        #: The name of the provider that answered the last turn.
+        self.answered_by = self.provider.name
+        # The provider that answered the model call in progress, once one has.
+        self._answered: ModelProvider | None = None
+        #: Model calls a fallback answered.
+        self.fallback_calls = 0
+        # The provider calls made for the model call in progress, each with the
+        # model that answered it, for pricing (see _count).
+        self._made: list[tuple[str, TokenUsage | None]] = []
         self.deadline: float | None = None
         # Calls in the running group whose checks are done; policy rules count
         # them (see _state). Empty outside a group.
@@ -259,6 +465,20 @@ class _Run:
         self._kept = 0
         # The last turn's reported size (input plus output tokens).
         self._reported = 0
+        #: How a typed answer is asked for and read, for an agent with an
+        #: output type (see :mod:`adapt_agent.harness.output`); else ``None``.
+        self.typed = output_schema(agent.output_type) if agent.output_type is not None else None
+        if self.typed is not None:
+            self.specs += (self.typed.spec(),)  # offered, but never run as a user tool
+        self.validators = agent.output_validators
+        self.retries = agent.output_retries
+        #: The accepted typed answer.
+        self.data: Any = None
+        self._output_failures = 0
+        self._nudged = False
+        # The run's output went through the output check in the loop: a typed
+        # answer is screened before it is read, so it is not screened twice.
+        self._output_screened = False
 
     # -- the run ------------------------------------------------------------------
 
@@ -266,44 +486,71 @@ class _Run:
         started = time.monotonic()
         if self.agent.max_seconds is not None:
             self.deadline = started + self.agent.max_seconds
+        parent = self.parent
+        if parent is not None and parent.deadline is not None:
+            # A sub-agent's run ends when its parent's time is up, if not before.
+            self.deadline = (
+                parent.deadline if self.deadline is None else min(self.deadline, parent.deadline)
+            )
         observer = self.observer
         if observer is not None:
-            observer.start_trace(
-                self.run_id,
-                self.agent.name,
-                OPERATION,
-                {"model": self.model, "tools": list(self.tools)},
+            metadata: dict[str, Any] = {"model": self.model, "tools": list(self.declared_tools)}
+            if self.servers:
+                metadata["mcp_servers"] = [server.name for server in self.servers]
+            # A sub-agent's trace sits under its parent's execute_tool span.
+            nested = (
+                {} if parent is None or parent.span_id is None else {"parent_id": parent.span_id}
             )
+            observer.start_trace(self.run_id, self.agent.name, OPERATION, metadata, **nested)
         try:
-            output, stop = await self._turns(input_data, history)
-            await self.gate.areview_output(output)
+            async with mcp_connections(self.agent.name) as connections:
+                # The MCP connections the run opens close as its turns end, however they end.
+                output, stop = await self._turns(input_data, history, connections)
+            if not self._output_screened:
+                await self.gate.areview_output(output)
             if self.emit is not None and output and stop in _ENDS_ON_ITS_TEXT:
                 # Only now: the final answer is emitted after the output screen.
                 self.emit(TextEvent(self.turns, output, final=True))
         except BaseException as exc:  # CancelledError derives from BaseException
             if observer is not None:
                 _end_trace_error(observer, self.run_id, exc)
+            self._log_failure(exc, time.monotonic() - started)
             raise
         if observer is not None:
             observer.end_trace(self.run_id, status="completed")
-        return RunResult(
+        taint_level, taint_sources = self.taint.carried()
+        result = RunResult(
             output=output,
             messages=list(self.messages),
             trajectory=Trajectory(list(self.calls), self.turns),
             decisions=list(self.decisions),
-            usage=self.usage,
-            cost_usd=self.usage.cost_usd,
+            usage=self.spend.usage,
+            cost_usd=self.spend.cost,
             stop_reason=stop,
             model=self.model,
             run_id=self.run_id,
             duration_s=time.monotonic() - started,
             agent=self.agent.name,
             summaries=list(self.summaries),
+            data=self.data,
+            provider=self.answered_by,
+            fallback_calls=self.fallback_calls,
+            taint_level=taint_level,
+            taint_sources=taint_sources,
         )
+        self._log(lambda: self.public(result).to_record())
+        return result
 
-    async def _turns(self, input_data: Any, history: Sequence[Message]) -> tuple[str, str]:
+    async def _turns(
+        self,
+        input_data: Any,
+        history: Sequence[Message],
+        connections: contextlib.AsyncExitStack,
+    ) -> tuple[str, str]:
         agent = self.agent
         user = Message.user(_as_text(input_data))
+        # Before any check, so that each one's state has what the history read.
+        self._carry(history)
         await self.gate.areview_input(
             _screened_input(history, input_data), state=self._state(0, history)
         )
@@ -314,7 +561,16 @@ class _Run:
             examples = []
         else:
             self._kept = len(examples)
+        # Set before the instructions and the MCP tools, so a run the time
+        # limit cuts short while they load still returns its conversation (a
+        # session keeps it).
         self.messages = [*examples, *history, user]
+        try:
+            await self._by_deadline(self._instruct(history))
+            if self.servers:
+                await self._by_deadline(self._open_mcp(connections))
+        except _DeadlineReached:
+            return "", "timeout"
         last_text = ""
         pauses = 0
         while True:
@@ -328,16 +584,20 @@ class _Run:
                 response = await self._call_model()
             except _DeadlineReached:
                 return last_text, "timeout"
+            except _BudgetReached:
+                return last_text, "budget"
             except _TIMEOUTS:
                 if self._expired():
                     return last_text, "timeout"
                 raise
             self.turns += 1
+            self._count(response)
             if response.usage is not None:
-                self.usage = self.usage.plus(response.usage)
                 self._reported = response.usage.input_tokens + response.usage.output_tokens
             if response.model:
                 self.model = response.model
+            if self._answered is not None:
+                self.answered_by = self._answered.name
             message = response.to_message()
             self.messages.append(message)
             calls = message.tool_calls
@@ -346,10 +606,10 @@ class _Run:
             reason = response.stop_reason
             if reason in TRUNCATED_STOP_REASONS:
                 raise TruncatedResponseError(
-                    f"{self.provider.name} model {self.model!r} stopped at its token limit "
+                    f"{self.answered_by} model {self.model!r} stopped at its token limit "
                     f"(stop_reason={reason}) before finishing; its tool calls were not run. "
                     "Raise max_tokens.",
-                    provider=self.provider.name,
+                    provider=self.answered_by,
                     model=self.model,
                     stop_reason=reason,
                     partial_text=response.text,
@@ -358,6 +618,14 @@ class _Run:
                 if calls:
                     self._answer_unrun(message, "the model's turn ended in a refusal")
                 return response.text, "refusal"
+            if self.typed is not None and any(call.name == FINAL_RESULT for call in calls):
+                try:
+                    answered = await self._final_result(message)
+                except _DeadlineReached:
+                    return last_text, "timeout"
+                if answered is not None:
+                    return answered
+                continue  # the answer was rejected; the model tries again
             if not calls:
                 if reason == "pause_turn":
                     await self._show(message)
@@ -365,17 +633,187 @@ class _Run:
                     if pauses > agent.max_pause_turns:
                         return last_text, "pause_turn"
                     continue  # send the history back unchanged; the model resumes
+                if self.typed is not None:
+                    answered = await self._plain_answer(message)
+                    if answered is not None:
+                        return answered
+                    continue  # nudged to answer through the tool
                 return response.text, "stop_sequence" if reason == "stop_sequence" else "end_turn"
             await self._show(message)
+            # Once the budget is spent no call runs, and each is answered so
+            # the history stays valid (see _limit_reached).
             results, limit = await self._run_calls(message)
             self.messages.append(Message("user", tuple(results)))
             if limit is not None:
                 return last_text, limit
 
+    def _carry(self, history: Sequence[Message]) -> None:
+        """Start the run's taint from what ``history`` has already shown the model.
+
+        A session says what its history read, and that is carried as it is; a
+        sub-agent's run carries its parent's taint, as the parent's model wrote
+        its task. Any other history has no record of it, so it is judged from what it
+        holds, failing closed (see :func:`~adapt_agent.harness.taint.from_history`);
+        the agent's example turns at its start are the agent's own, and are
+        not judged.
+        """
+        if self.carried is not None:
+            self.taint.add(*self.carried)
+            return
+        examples = self.agent.example_messages()
+        start = len(examples) if examples and list(history[: len(examples)]) == examples else 0
+        for source in from_history(history[start:], self._trusted):
+            self.taint.read(source)
+
+    def _trusted(self, name: str) -> bool:
+        """Whether a result of the tool ``name``, in a history whose
+        provenance is unknown, can be taken as trusted: only one from a tool
+        this agent has and does not mark untrusted (an MCP tool by its
+        server's mark; an agent tool by whether its agent can read untrusted
+        content), or the answer to the harness's own ``final_result``."""
+        tool = self.tools.get(name) or self.agent.toolbox.get(name)
+        if tool is not None:
+            return not _taints(tool)
+        if name == FINAL_RESULT:
+            return self.typed is not None
+        for server in self.agent.mcp_servers:
+            if name.startswith(f"{MCP_PREFIX}{server.name}__"):
+                return not server.untrusted
+        return False
+
+    async def _instruct(self, history: Sequence[Message]) -> None:
+        """Add the agent's instructions for this run to the end of the system prompt.
+
+        The function is called with the run's context, after the input has
+        passed (so a blocked input runs none of it). Its text is new to the
+        model, and may come from the dependencies, so the gate's input check
+        screens it first; a block raises whatever ``on_block`` says, since
+        carrying on without the instructions would be a different agent.
+        """
+        instructions = self.agent.instructions
+        if instructions is None:
+            return
+        text = instructions(self._run_context())
+        if inspect.isawaitable(text):
+            text = await text
+        if text is None:
+            return
+        if not isinstance(text, str):
+            raise TypeError(
+                f"{self.agent.name!r}: instructions must return text or None, "
+                f"not {type(text).__name__}"
+            )
+        if not text.strip():
+            return
+        await self.gate.areview_input(text, state=self._state(0, history))
+        self.system = f"{self.system}\n\n{text}" if self.system else text
+
+    async def _open_mcp(self, connections: contextlib.AsyncExitStack) -> None:
+        """Load the agent's MCP tools (see :mod:`adapt_agent.harness.mcp`).
+
+        The servers' connections join ``connections``. Each tool is screened
+        by the gate's input check, on what the server sent, before it is
+        offered; the verdicts that found something open the run's decisions.
+        A tool that passes is then offered with the agent's own description
+        for it, if it has one (your text, as your own tools' descriptions are).
+        The tool set is fixed from here on, and the trace notes it.
+        """
+        tools, verdicts = await open_toolsets(
+            self.servers,
+            connections,
+            self.gate,
+            taken=self.tools,
+            on_block=self.agent.on_block,
+        )
+        self.decisions.extend(verdicts)
+        for item in tools:
+            text = self.mcp_descriptions.get(item.name)
+            if text:
+                item.description = text
+            self.tools[item.name] = item
+        self.specs = (*self.specs, *(item.spec() for item in tools))
+        if self.observer is not None:
+            names = [item.name for item in tools]
+            self.observer.log_event(
+                self.run_id,
+                "mcp_tools",
+                f"{len(names)} MCP tool(s) loaded",
+                metadata={"tools": names},
+            )
+
     async def _call_model(
         self, messages: Sequence[Message] | None = None, purpose: str = "turn"
     ) -> ModelResponse:
-        return await self._by_deadline(self._ask_model(messages, purpose))
+        """One model call, within the run's time limit. Every model call goes
+        through here, so none is made once the budget is spent: that raises
+        :class:`_BudgetReached` instead.
+
+        The provider calls made for it are held on the run's spend, and every
+        spend above it, while it is in progress (see
+        :meth:`~adapt_agent.harness.budget.Spend.hold`): they are added only
+        once it ends, by :meth:`_count`, but a budget check counts them as
+        they return, in this run and in a sub-agent running beside it. The
+        caller counts the response as soon as this returns, with nothing
+        awaited in between, so no check misses them.
+        """
+        if self._budget_reached():
+            raise _BudgetReached
+        self._made = []
+        self.spend.hold(self._made)
+        try:
+            return await self._by_deadline(self._ask_model(messages, purpose))
+        except BaseException:
+            # What the provider calls made for it spent before it failed, was
+            # cut off or stopped at the budget was spent all the same.
+            _add_made(self.spend, self._made)
+            raise
+        finally:
+            self.spend.release(self._made)
+
+    def _count(self, response: ModelResponse) -> None:
+        """Add a model call's tokens, and their cost, to the run's spend.
+
+        The cost is priced for the model that answered: the one the run asks
+        for, or a fallback's own. When an ``around_model`` hook's calls were
+        answered by different providers, each call is priced for its own
+        model.
+
+        A provider call that reported no usage leaves the spend unknown
+        (:meth:`~adapt_agent.harness.budget.Spend.add_unmetered`), so the
+        budget stops the run: an unreported cost is never taken for a cost of
+        zero. A response a hook gave without calling the model (a cached
+        answer) costs nothing.
+        """
+        if any(usage is None for _, usage in self._made):
+            self.spend.add_unmetered()
+        if response.usage is None:
+            return
+        reported = [(model, usage) for model, usage in self._made if usage is not None]
+        models = {model for model, _ in reported}
+        if len(models) > 1:
+            costs = [usage_cost(model, usage) for model, usage in reported]
+            cost = None if any(c is None for c in costs) else sum(c or 0.0 for c in costs)
+        else:
+            model = models.pop() if models else self.requested_model
+            cost = usage_cost(model, response.usage)
+        self.spend.add(response.usage, cost)
+
+    def _budget_reached(self) -> bool:
+        """Whether the run's spend has reached its budget, or (for a
+        sub-agent's run) the spend of a run above it has reached that run's.
+
+        Each spend counts the calls it holds (see :func:`_with_held`): those of
+        model calls still in progress, this run's and those of the runs below,
+        a sibling sub-agent's among them. So a reply's tool calls do not run,
+        nor does a further try start, once a call whose hooks are still running
+        has spent the budget.
+        """
+        reached = _with_held(self.spend).reached(self.budget)
+        for spend, budget in self.above:
+            reached = reached or _with_held(spend).reached(budget)
+        if reached is not None:
+            logger.info("%s: the run's budget is spent (%s)", self.agent.name, reached)
+        return reached is not None
 
     async def _by_deadline(self, work: Coroutine[Any, Any, _T]) -> _T:
         """``work``'s result, within the run's time limit.
@@ -403,34 +841,166 @@ class _Run:
         """One model call (the conversation, unless ``messages`` is given),
         with the model hooks around it."""
         snapshot = tuple(self.messages if messages is None else messages)
+        self._answered = None
         response: ModelResponse | None = None
         if self.hooks["before_model"]:
             request = ModelRequest(snapshot, self.specs, self.system, self.settings, purpose)
             response = await run_before_model(self.hooks["before_model"], self._ctx(), request)
         if response is None:
-            if self.observer is None:
-                response = await self._provider_call(snapshot)
+            if self.hooks["around_model"]:
+                request = ModelRequest(snapshot, self.specs, self.system, self.settings, purpose)
+                response = await run_around_model(
+                    self.hooks["around_model"],
+                    self._ctx(),
+                    request,
+                    lambda: self._next_model_call(snapshot, purpose),
+                )
             else:
-                name = self.provider.name
-                with self.observer.chat_span(
-                    self.agent.name,
-                    self.requested_model,
-                    provider=_GENAI_PROVIDERS.get(name),
-                    operation="generate_content" if name == "gemini" else "chat",
-                    parent_id=self.run_id,
-                    purpose=purpose,
-                ) as span:
-                    response = await self._provider_call(snapshot)
-                    span.record(response)
+                response = await self._model_call(snapshot, purpose)
         if self.hooks["after_model"]:
             response = await run_after_model(self.hooks["after_model"], self._ctx(), response)
         return response
 
-    async def _provider_call(self, snapshot: tuple[Message, ...]) -> ModelResponse:
-        kwargs: dict[str, Any] = {"tools": self.specs, "system": self.system, **self.settings}
+    async def _next_model_call(self, snapshot: tuple[Message, ...], purpose: str) -> ModelResponse:
+        """A model call an ``around_model`` hook asks for with ``call_next``.
+
+        Its calls count against the budget as they are made: once what the run
+        had spent, with what this hook's earlier calls spent, reaches the
+        budget, no further call is made (:meth:`_model_call` raises
+        :class:`_BudgetReached` to the hook instead). A hook that catches a
+        reply the provider rejected, and calls again, is stopped the same way
+        once that reply's usage reaches the budget.
+        """
+        return await self._model_call(snapshot, purpose)
+
+    def _made_reaches_budget(self) -> bool:
+        """Whether what the run has spent, with the calls made so far for the
+        model call in progress, has reached its budget, or what a run above it
+        has spent has reached that run's: no further call may be made then.
+        The calls in progress are held on each spend, so this is
+        :meth:`_budget_reached`."""
+        return self._budget_reached()
+
+    def _count_rejected(self, link: _Link, exc: Exception) -> None:
+        """Count a try whose answer the provider rejected after reporting the
+        call's usage: it was billed all the same (see
+        :attr:`~adapt_agent.optimization.providers.ProviderResponseError.usage`).
+        It is added to the run's spend, and every spend above it, at once, as
+        the try is not otherwise recorded, so the check before the next try
+        sees it.
+        """
+        usage = getattr(exc, "usage", None)
+        if not isinstance(usage, TokenUsage):
+            return
+        self.spend.add(usage, usage_cost(link.model, usage))
+
+    async def _model_call(self, snapshot: tuple[Message, ...], purpose: str) -> ModelResponse:
+        """The call to the model: the agent's provider, retried while the
+        retry policy allows, then each fallback the same way.
+
+        Only an error the policy calls transient moves on to the next
+        provider; any other is raised at once, since sending the same request
+        elsewhere would hide it. Each try is its own chat span.
+
+        The budget is checked before every try, retries and fallbacks
+        included: once what the run has spent, with the calls made so far for
+        this model call, reaches its budget, or what a run above it has spent
+        reaches that run's, no further try is made and :class:`_BudgetReached`
+        is raised instead. A sub-agent running beside another sees what the
+        other has spent, even while it waits out a retry's backoff. A try
+        whose answer the provider rejected after reporting its usage is
+        counted at once (:meth:`_count_rejected`), so the check sees it too.
+        """
+        policy = self.agent.retry or _ONE_TRY
+        failure: Exception | None = None
+        last: Exception | None = None
+        for index, link in enumerate(self.chain):
+            began = time.monotonic()
+            attempt = 1
+            while True:
+                if self._made_reaches_budget():
+                    raise _BudgetReached from last
+                try:
+                    response = await self._attempt(link, snapshot, purpose)
+                except Exception as exc:
+                    last = exc
+                    self._count_rejected(link, exc)
+                    elapsed = time.monotonic() - began
+                    if policy.should_retry(exc, attempt, elapsed=elapsed):
+                        delay = policy.delay_for(exc, attempt, elapsed=elapsed)
+                        logger.info(
+                            "%s: %s failed with %s; retrying in %.2fs",
+                            self.agent.name,
+                            link.provider.name,
+                            type(exc).__name__,
+                            delay,
+                        )
+                        await asyncio.sleep(delay)
+                        attempt += 1
+                        continue
+                    if index + 1 < len(self.chain) and policy.should_retry(exc, 0):
+                        failure = exc
+                        break  # on to the next provider
+                    raise
+                if index:
+                    self._fell_back(link, self.chain[index - 1], failure)
+                self._answered = link.provider
+                # Usage or not, it was a call the provider may bill for.
+                self._made.append((link.model, response.usage))
+                return response
+        raise AssertionError("unreachable: the last provider's error is raised")  # pragma: no cover
+
+    async def _attempt(
+        self, link: _Link, snapshot: tuple[Message, ...], purpose: str
+    ) -> ModelResponse:
+        """One try at one provider, inside a chat span when there is an observer."""
+        if self.observer is None:
+            return await self._provider_call(link, snapshot)
+        name = link.provider.name
+        with self.observer.chat_span(
+            self.agent.name,
+            link.model,
+            provider=_GENAI_PROVIDERS.get(name),
+            operation="generate_content" if name == "gemini" else "chat",
+            parent_id=self.run_id,
+            purpose=purpose,
+        ) as span:
+            response = await self._provider_call(link, snapshot)
+            span.record(response)
+        return response
+
+    async def _provider_call(self, link: _Link, snapshot: tuple[Message, ...]) -> ModelResponse:
+        kwargs: dict[str, Any] = {"tools": self.specs, "system": self.system, **link.settings}
         if self.sync_model:
-            return await asyncio.to_thread(self.provider.respond, snapshot, **kwargs)
-        return await self.provider.arespond(snapshot, **kwargs)
+            return await asyncio.to_thread(link.provider.respond, snapshot, **kwargs)
+        return await link.provider.arespond(snapshot, **kwargs)
+
+    def _fell_back(self, link: _Link, before: _Link, failure: Exception | None) -> None:
+        """Note that ``link``, a fallback, answered once ``before`` failed with
+        ``failure``: counted in the result and logged on the trace (the error's
+        type only, never its message)."""
+        self.fallback_calls += 1
+        error = type(failure).__name__ if failure is not None else "an error"
+        after = before.provider.name
+        logger.warning(
+            "%s: fallback %s answered after %s failed with %s",
+            self.agent.name,
+            link.provider.name,
+            after,
+            error,
+        )
+        if self.observer is not None:
+            self.observer.log_event(
+                self.run_id,
+                "model_fallback",
+                f"{link.provider.name} ({link.model}) answered after {after} failed with {error}",
+                metadata={
+                    "provider": link.provider.name,
+                    "model": link.model,
+                    "after": after,
+                    "error_type": error,
+                },
+            )
 
     async def _maybe_summarize(self) -> None:
         """Replace the conversation with a summary once it has grown past the
@@ -439,8 +1009,9 @@ class _Run:
         Only between turns, never part-way through one: the last message is
         the user's, so every tool call so far has its result. The summary is
         screened by the gate's input check, with the run's state, before it is
-        used, and in a streamed run, which shows it, by the output check too;
-        a failed or blocked summary leaves the conversation as it was.
+        used, and in a streamed or logged run, which shows it, by the output
+        check too; a failed or blocked summary leaves the conversation as it
+        was.
         """
         policy = self.summarize
         if policy is None or self._summary_failed:
@@ -462,8 +1033,7 @@ class _Run:
         response = await self._call_model(
             summary_request(source, policy.instructions), purpose="summary"
         )
-        if response.usage is not None:
-            self.usage = self.usage.plus(response.usage)
+        self._count(response)  # spent whether or not the summary is used
         text = summary_text(response.text)
         failure: str | None = None
         if response.stop_reason not in _SUMMARY_FINISHED:
@@ -477,8 +1047,9 @@ class _Run:
         else:
             try:
                 await self.gate.areview_input(text, state=self._state(self.turns, self.messages))
-                if self.emit is not None:
-                    # A streamed run shows the summary, so the output screen sees it too.
+                if self.shown:
+                    # A streamed or logged run shows the summary, so the output
+                    # screen sees it too.
                     await self.gate.areview_output(text)
             except SecurityBlockedError as exc:
                 if self.agent.on_block == "raise":
@@ -495,6 +1066,84 @@ class _Run:
         self._reported = 0
         if self.emit is not None:
             self.emit(Summarized(self.turns, _public_summary(summary)))
+
+    # -- typed output ---------------------------------------------------------------
+
+    async def _final_result(self, message: Message) -> tuple[str, str] | None:
+        """A turn that gives a typed answer through ``final_result``.
+
+        The first such call's JSON text goes through the gate's output check
+        before anything reads it, exactly as a plain final answer does; then
+        it is read into the output type and each output validator has its say.
+        Every call in the turn is answered, in one user message and in order:
+        ``final_result`` with whether its answer was accepted, any further
+        ``final_result`` call as unused, and any other call as not run.
+        ``final_result`` is not a tool call: no hook, tool-call check, event or
+        trajectory entry.
+
+        Returns ``(output, stop reason)`` when the run ends, or ``None`` when
+        the answer was rejected and the model may try again. The validators
+        run within the run's time limit: raises :class:`_DeadlineReached`,
+        once every call is answered, if they run past it.
+        """
+        typed = self.typed
+        assert typed is not None
+        # Any text beside the answer is shown (when streamed or logged) as a
+        # tool-call turn's is: screened first.
+        await self._show(message)
+        final = next(call for call in message.tool_calls if call.name == FINAL_RESULT)
+        answer = answer_text(final)
+        await self.gate.areview_output(answer)  # before it is read or shown
+        timed_out = False
+        try:
+            data = await self._by_deadline(
+                run_validators(self.validators, typed.parse(answer), self._run_context())
+            )
+        except RetryOutput as exc:
+            why = str(exc) or "a validator asked for another answer"
+            verdict = ToolResultBlock(final.id, REJECTED.format(why=why), is_error=True)
+            accepted = False
+        except _DeadlineReached:
+            verdict = ToolResultBlock(final.id, _UNCHECKED_ANSWER, is_error=True)
+            accepted, timed_out = False, True
+        else:
+            verdict = ToolResultBlock(final.id, ACCEPTED)
+            accepted = True
+        answers: list[ToolResultBlock] = []
+        for call in message.tool_calls:
+            if call is final:
+                answers.append(verdict)
+            elif call.name == FINAL_RESULT:
+                hide_call(message, call)  # never screened
+                answers.append(ToolResultBlock(call.id, _UNUSED_ANSWER, is_error=True))
+            else:
+                answers.append(self._unrun(message, call, _BESIDE_THE_ANSWER))
+        self.messages.append(Message("user", tuple(answers)))
+        if timed_out:
+            raise _DeadlineReached
+        if accepted:
+            self.data = data
+        elif self._output_failures < self.retries:
+            self._output_failures += 1
+            return None
+        self._output_screened = True
+        return answer, "end_turn" if accepted else "invalid_output"
+
+    async def _plain_answer(self, message: Message) -> tuple[str, str] | None:
+        """A plain-text answer from an agent with an output type.
+
+        It gets one nudge to answer through ``final_result``, which counts
+        against ``output_retries``; returns ``None`` then. Otherwise the run
+        ends with ``invalid_output`` and this text, which the output check
+        screens like any final text.
+        """
+        if self._nudged or self._output_failures >= self.retries:
+            return message.text, "invalid_output"
+        self._nudged = True
+        self._output_failures += 1
+        await self._show(message)
+        self.messages.append(Message.user(NUDGE))
+        return None
 
     # -- tool calls -----------------------------------------------------------------
 
@@ -536,6 +1185,14 @@ class _Run:
         return results, limit
 
     def _limit_reached(self) -> str | None:
+        """The limit that stops the reply's next call from running, if any.
+
+        Checked before each group of calls, the first included. The budget is
+        checked every time, as a group can spend: a sub-agent's calls count
+        against this run's budget.
+        """
+        if self._budget_reached():
+            return "budget"
         limit = self.agent.max_tool_calls
         if limit is not None and self.processed >= limit:
             return "max_tool_calls"
@@ -543,7 +1200,12 @@ class _Run:
 
     def _group(self, calls: Sequence[ToolUseBlock], start: int) -> list[ToolUseBlock]:
         """The calls from ``start`` that run together: a run of ``parallel_safe``
-        calls (as many as the tool-call limit leaves room for), or one call."""
+        calls (as many as the tool-call limit leaves room for), or one call.
+
+        A call to an untrusted tool ends the group: the calls after it wait
+        for its result, so their checks see the taint it raises, as if the
+        calls had run one after another.
+        """
         group = [calls[start]]
         if not self._parallel_safe(calls[start]):
             return group
@@ -552,8 +1214,14 @@ class _Run:
         for call in calls[start + 1 :]:
             if len(group) >= room or not self._parallel_safe(call):
                 break
+            if self._untrusted(group[-1]):
+                break  # its taint reaches every check after it
             group.append(call)
         return group
+
+    def _untrusted(self, call: ToolUseBlock) -> bool:
+        tool = self.tools.get(call.name)
+        return tool is not None and _taints(tool)
 
     def _parallel_safe(self, call: ToolUseBlock) -> bool:
         tool = self.tools.get(call.name)
@@ -693,9 +1361,13 @@ class _Run:
         if self.emit is not None:
             self.emit(ToolStarted(self.turns, copy.deepcopy(call)))  # not the live call
         try:
-            value = await tool.ainvoke(kwargs)
+            value = await self._invoke(call, tool, kwargs, span)
         except SecurityBlockedError:
             raise
+        except _WrapperFailed as failed:
+            raise failed.error  # noqa: B904 - the wrapper's own error, as it raised it
+        except SubAgentStopped as stopped:  # the harness's own words, none of the child's
+            return self._error(call, str(stopped), ran=True)
         except _TIMEOUTS as exc:
             if tool.timeout is None:
                 return self._error(
@@ -706,6 +1378,10 @@ class _Run:
             )
         except Exception as exc:  # noqa: BLE001 - reported to the model, which can recover
             return self._error(call, f"Tool {call.name!r} failed: {error_summary(exc)}", ran=True)
+        finally:
+            # What the sub-agent runs of this call read, if it is an agent tool:
+            # it taints this run only if the result check below passes the answer.
+            read_below = self._read_below.pop(id(call), None)
 
         if self.hooks["after_tool"]:
             # Before the result check, so the gate screens what the model sees.
@@ -723,7 +1399,140 @@ class _Run:
                 tool=call.name, threats=", ".join(verdict.threats) or "blocked"
             )
             return ToolResultBlock(call.id, withheld, is_error=True), withheld, call, True
+        if tool.untrusted:
+            # Only now that the check has passed it, and before any later call
+            # is checked: the model will read this result.
+            self.taint.read(call.name)
+        if read_below is not None:
+            # A sub-agent's answer may carry what it read: at least its level.
+            self.taint.add(*read_below.carried())
         return ToolResultBlock(call.id, self._capped(text)), value, call, True
+
+    async def _invoke(
+        self, call: ToolUseBlock, tool: Tool, kwargs: dict[str, Any], span: Any
+    ) -> Any:
+        """Run the tool, inside the ``around_tool`` hooks whose matchers take it.
+
+        Each run a wrapper asks for gets its own copy of the arguments the gate
+        passed. An error the tool raised and a wrapper let through comes out
+        as it is, to be reported as the tool's failure; any other error from
+        a wrapper comes out as :class:`_WrapperFailed`, to end the run. A
+        :class:`SecurityBlockedError` from the tool ends the run even if a
+        wrapper caught it.
+        """
+        wrappers = for_tool(self.hooks["around_tool"], call.name)
+        if not wrappers:
+            return await self._start(call, tool, kwargs, span)
+        raised: list[Exception] = []
+
+        async def run_tool() -> Any:
+            try:
+                return await self._start(call, tool, copy.deepcopy(kwargs), span)
+            except Exception as exc:
+                raised.append(exc)
+                raise
+
+        try:
+            value = await run_around_tool(wrappers, self._ctx(), call, run_tool)
+        except Exception as exc:
+            _raise_any_block(raised)
+            if any(exc is error for error in raised):
+                raise
+            raise _WrapperFailed(exc) from exc
+        _raise_any_block(raised)
+        return value
+
+    def _start(
+        self, call: ToolUseBlock, tool: Tool, kwargs: dict[str, Any], span: Any
+    ) -> Coroutine[Any, Any, Any]:
+        """The tool's run: an agent tool's agent runs as a sub-agent of this
+        run (see :meth:`_sub_run`); any other tool is called with the run's
+        context."""
+        if isinstance(tool, AgentTool):
+            return self._sub_run(call, tool, kwargs, span)
+        return tool.ainvoke(kwargs, self._run_context())
+
+    async def _sub_run(
+        self, call: ToolUseBlock, tool: AgentTool, kwargs: dict[str, Any], span: Any
+    ) -> str:
+        """Run an agent tool's agent as a sub-agent of this run, on the
+        ``input`` the gate passed, and return its final output: the tool's
+        value, which goes through the ``after_tool`` hooks and the result check
+        like any other.
+
+        The child's run is given this run's deps, its remaining budget and
+        time, its observer and approver when the child has none of its own,
+        and its gate when the child was given none (see
+        :class:`~adapt_agent.harness.subagents.ParentRun`). It starts from this
+        run's taint, since this run's model wrote its task. Its spend is added
+        to this run's as it goes; what it read is kept for :meth:`_run`, which
+        adds it to this run's taint if the result check passes the child's
+        answer. A child that did not finish raises
+        :class:`~adapt_agent.harness.subagents.SubAgentStopped`, answered as an
+        error result, and so does one whose gate blocked it, unless this run
+        raises on a block; any other error is the tool's failure.
+        """
+        if self.depth >= MAX_DEPTH:
+            raise SubAgentStopped(
+                f"Tool call {call.name!r} was not run: sub-agents nest at most {MAX_DEPTH} deep."
+            )
+        child = _Run(
+            tool.agent,
+            self.sync_model,
+            deps=self.deps,
+            parent=self._as_parent(span, tool.timeout),
+            taint=self.taint.carried(),  # its task was written by a model that read this
+        )
+        try:
+            result = await child.execute(kwargs["input"], ())
+        except SecurityBlockedError as exc:
+            if self.agent.on_block == "raise":
+                raise
+            found = ", ".join(exc.threats) or "blocked"
+            raise SubAgentStopped(
+                f"Tool {call.name!r} (a sub-agent) was stopped by its gate: {found}."
+            ) from None
+        finally:
+            self._absorb(child, call)
+        return sub_answer(call.name, result)
+
+    def _as_parent(self, span: Any, timeout: float | None = None) -> ParentRun:
+        """This run as a sub-agent's run sees it, for the call ``span`` times.
+
+        The child's time is up when this run's is, or sooner once the agent
+        tool's own ``timeout`` has passed: the child then stops as timed out,
+        cleanly, and this run carries on with that as the tool's error.
+        """
+        deadline = self.deadline
+        if timeout:
+            ends = time.monotonic() + timeout
+            deadline = ends if deadline is None else min(deadline, ends)
+        own = ((self.spend, self.budget),) if self.budget is not None else ()
+        return ParentRun(
+            agent=self.agent.name,
+            run_id=self.run_id,
+            depth=self.depth,
+            spend=self.spend,
+            limits=(*own, *self.above),
+            deadline=deadline,
+            approver=self.approver,
+            gate=self.base_gate,
+            observer=self.observer,
+            span_id=getattr(span, "span_id", None),
+        )
+
+    def _absorb(self, child: _Run, call: ToolUseBlock) -> None:
+        """Take in what a sub-agent's run for ``call`` leaves behind, however
+        it ended.
+
+        Its spend needs nothing here: the child's :class:`Spend` has added to
+        this run's as it went. Its taint is kept by the call, not added yet:
+        the child's answer (``call``'s result) may carry what it read, but it
+        reaches this run's model, and so taints this run, only once the result
+        check has passed it (see :meth:`_run`). An ``around_tool`` hook that
+        runs the child twice keeps what both runs read.
+        """
+        self._read_below.setdefault(id(call), Taint()).add(*child.taint.carried())
 
     def _record(self, verdict: GateVerdict, place: int | None) -> None:
         """Add ``verdict`` to the run's decisions, with its call's place in a group."""
@@ -762,7 +1571,7 @@ class _Run:
             state=self._state(self.turns, self.messages),
         )
         span.record(decision, "call")
-        action = decision.resolve(approvals_supported=self.agent.approver is not None)
+        action = decision.resolve(approvals_supported=self.approver is not None)
         refusal = decision.reason
         approved: bool | None = None
         if decision.needs_approval:
@@ -784,7 +1593,7 @@ class _Run:
         It is given a copy of the call: the gate has checked the arguments, so
         changing them in place must not change what runs or what is recorded.
         """
-        approver = self.agent.approver
+        approver = self.approver
         if approver is None:
             return False
         call = copy.deepcopy(call)
@@ -821,13 +1630,14 @@ class _Run:
     async def _show(self, message: Message) -> None:
         """Emit a turn's text, once the gate's output screen has passed it.
 
-        Only a streamed run shows text between tool calls, so only a streamed
-        run screens it. A blocked text is replaced by :class:`TextWithheld`
-        and the run carries on, unless ``on_block="raise"``; the turn keeps its
-        text, which the model reads again, but no copy a stream yields shows it.
+        Only a streamed run, or one with a run log, shows text between tool
+        calls, so only those screen it. A blocked text is replaced by
+        :class:`TextWithheld` and the run carries on, unless
+        ``on_block="raise"``; the turn keeps its text, which the model reads
+        again, but no copy a stream yields or a log records shows it.
         """
         text = message.text
-        if self.emit is None or not text:
+        if not self.shown or not text:
             return
         try:
             await self.gate.areview_output(text)
@@ -835,9 +1645,11 @@ class _Run:
             if self.agent.on_block == "raise":
                 raise
             hide_text(message)
-            self.emit(TextWithheld(self.turns, tuple(exc.threats)))
+            if self.emit is not None:
+                self.emit(TextWithheld(self.turns, tuple(exc.threats)))
             return
-        self.emit(TextEvent(self.turns, text))
+        if self.emit is not None:
+            self.emit(TextEvent(self.turns, text))
 
     def _answer_unrun(self, message: Message, why: str) -> None:
         """Answer ``message``'s calls without running them, so the transcript
@@ -853,6 +1665,46 @@ class _Run:
         if limit is None or len(text) <= limit:
             return text
         return f"{text[:limit]}\n[truncated: {limit} of {len(text)} characters shown]"
+
+    # -- the run log ----------------------------------------------------------------
+
+    def _log(self, record: Callable[[], dict[str, Any]]) -> None:
+        """Append the record ``record()`` builds to the run log, if there is one.
+
+        The log is given its own copy, so it cannot change the run's record (a
+        provider's payloads are shared otherwise). A record that cannot be
+        built or written is reported, and the run carries on as if it had no
+        log.
+        """
+        log = self.log
+        if log is None:
+            return
+        try:
+            log.write(copy.deepcopy(record()))
+        except Exception as exc:  # noqa: BLE001 - a log never changes the run's outcome
+            logger.warning(
+                "%s: run %s was not written to %r: %s",
+                self.agent.name,
+                self.run_id,
+                log,
+                type(exc).__name__,
+            )
+
+    def _log_failure(self, exc: BaseException, duration_s: float) -> None:
+        """Record a run that raised: who, when and what, but nothing it said."""
+        level, sources = self.taint.carried()
+        self._log(
+            lambda: error_record(
+                run_id=self.run_id,
+                agent=self.agent.name,
+                model=self.model,
+                error=exc,
+                duration_s=duration_s,
+                usage=self.usage,
+                taint_level=level.name,
+                taint_sources=sources,
+            )
+        )
 
     # -- what a stream shows -------------------------------------------------------
 
@@ -885,10 +1737,33 @@ class _Run:
 
     # -- helpers ------------------------------------------------------------------
 
+    @property
+    def usage(self) -> TokenUsage:
+        """Tokens and cost spent so far (kept in :attr:`spend`)."""
+        return self.spend.usage
+
     def _ctx(self) -> HookContext:
         # A copy: a hook that changes it in place must change nothing in the run.
-        return HookContext(
+        context = HookContext(
             self.agent.name, self.run_id, self.turns, copy.deepcopy(tuple(self.messages))
+        )
+        # The spend so far, sub-agents' included: a copy, as the rest is.
+        context = dataclasses.replace(
+            context, usage=copy.copy(self.usage), cost_usd=self.spend.cost
+        )
+        # The deps are the exception: the caller's own objects, by reference.
+        return dataclasses.replace(context, deps=self.deps)
+
+    def _run_context(self) -> RunContext[Any]:
+        """Where the run is, for a tool or the instructions: the deps by
+        reference, and a copy of the usage, so changing it changes nothing."""
+        return RunContext(
+            deps=self.deps,
+            run_id=self.run_id,
+            agent=self.agent.name,
+            turn=self.turns,
+            usage=copy.copy(self.usage),
+            cost_usd=self.spend.cost,
         )
 
     def _state(
@@ -903,6 +1778,9 @@ class _Run:
         read ``state['tool_call_count'] > 10`` as easily as
         ``tool['arguments']['amount'] > 500``. Calls running alongside each
         other count as soon as their own checks are done.
+
+        ``tainted``, ``taint_level`` and ``taint_sources`` say what untrusted
+        content the run has read so far (see :mod:`~adapt_agent.harness.taint`).
         """
         handled = [*self.calls, *(c for c in self._pending if c is not current)]
         return {
@@ -911,6 +1789,7 @@ class _Run:
             "messages": [_plain(message) for message in messages],
             "tool_calls": [{"name": c.name, "arguments": c.arguments} for c in handled],
             "tool_call_count": len(handled),
+            **self.taint.state(),
         }
 
     def _remaining(self) -> float | None:
@@ -920,6 +1799,41 @@ class _Run:
 
     def _expired(self) -> bool:
         return self.deadline is not None and time.monotonic() >= self.deadline
+
+
+def _with_held(spend: Spend) -> Spend:
+    """A copy of ``spend`` with the calls it holds added (see
+    :meth:`~adapt_agent.harness.budget.Spend.hold`): those of every model call
+    still in progress, this run's and those of the runs below, each priced for
+    the model that answered it."""
+    spent = spend.copy()
+    _add_made(spent, spend.held())
+    return spent
+
+
+def _add_made(spend: Spend, made: Sequence[tuple[str, TokenUsage | None]]) -> None:
+    """Add provider calls (each with the model that answered it) to
+    ``spend``, each priced for its own model; one that reported no usage
+    leaves the spend unknown."""
+    for model, usage in made:
+        if usage is None:
+            spend.add_unmetered()
+        else:
+            spend.add(usage, usage_cost(model, usage))
+
+
+def _taints(tool: Tool) -> bool:
+    """Whether a result of ``tool`` can carry untrusted content: a tool marked
+    ``untrusted``, or an agent tool whose agent can read some (see
+    :func:`~adapt_agent.harness.subagents.reads_untrusted`)."""
+    return tool.untrusted or (isinstance(tool, AgentTool) and reads_untrusted(tool.agent))
+
+
+def _raise_any_block(errors: Sequence[Exception]) -> None:
+    """Raise the first :class:`SecurityBlockedError` in ``errors``, if any."""
+    for error in errors:
+        if isinstance(error, SecurityBlockedError):
+            raise error
 
 
 def _name_only(call: ToolUseBlock) -> ToolUseBlock:

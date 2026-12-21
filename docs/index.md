@@ -22,9 +22,10 @@ CrewAI, the OpenAI Agents SDK, the Claude Agent SDK, Google ADK and Microsoft
 Agent Framework, or with any Python callable.
 
 !!! note "About the name"
-    ADAPT stands for **A**dversarial **D**efense & **P**olicy **T**raining for
-    LLM **Agent**s. The library began as a guardrails toolkit; evaluation and
-    optimisation grew to be the larger part.
+    ADAPT stands for **A**gent **D**evelopment, **A**ssessment, **P**rotection & **T**uning.
+    The library began as a guardrails toolkit, when the name stood for
+    Adversarial Defense & Policy Training; evaluation and optimisation grew to
+    be the larger part.
 
 ---
 

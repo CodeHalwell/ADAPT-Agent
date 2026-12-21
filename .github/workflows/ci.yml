@@ -67,10 +67,12 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: "pip"
+      # The `mcp` extra too, so the harness's MCP tests start a real server
+      # here rather than skipping.
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install -e ".[dev,mcp]"
       - name: Run tests
         run: pytest --cov=adapt_agent --cov-report=xml --cov-report=term-missing --cov-fail-under=85
       # The headline figure where a reviewer looks first, without opening logs.
@@ -121,6 +123,30 @@ jobs:
           pip install -e ".[dev]"
       - name: Run tests
         run: pytest -q -o addopts="" -m "not timing"
+
+  # The model SDKs the providers call that are not extras (Mistral, Cohere,
+  # Bedrock and Hugging Face), so every other job skips their contract tests.
+  # Here those tests run against the real SDKs, with no network, as do the
+  # contract tests of the SDKs that are extras.
+  provider-sdks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: "pip"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,judges,mcp]" mistralai cohere boto3 huggingface_hub
+      - name: Provider contract tests
+        run: >-
+          pytest --no-cov -rs
+          tests/test_provider_sdk_contracts.py
+          tests/test_provider_respond_mistral_cohere.py
+          tests/test_provider_respond_bedrock_hf.py
+          tests/test_optimize_providers.py
 
   # Known vulnerabilities in what `pip install adapt-agent` pulls in. Only the
   # runtime dependencies are audited: an advisory against a lint tool is not a
@@ -250,9 +276,11 @@ jobs:
   # vulnerability in .jules/sentinel.md -- and fails if the suite stays green.
   # It is what stops a change (human or automated) from weakening a security
   # test while leaving coverage untouched.
+  # The full run takes 10 to 18 minutes on a hosted runner, and a slow runner
+  # can take half as long again, so the limit leaves room for one.
   mutation:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

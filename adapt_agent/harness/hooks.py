@@ -1,4 +1,4 @@
-"""User hooks: your code at four points in the loop, always ahead of the gate.
+"""User hooks: your code at six points in the loop, always ahead of the gate.
 
 Subclass :class:`Hooks` and override the methods you need, or pass plain
 functions to its constructor::
@@ -29,6 +29,43 @@ Hook                      Runs                                        A replacem
                           checks its result
 ========================  ==========================================  ================================
 
+Two more wrap a call rather than replace what goes in or comes out:
+
+=============================================  =================================================
+Hook                                           Wraps
+=============================================  =================================================
+``around_model(ctx, request, call_next)``      the model call (after ``before_model``, before
+                                               ``after_model``), retries and fallbacks included;
+                                               returns a ``ModelResponse``
+``around_tool(ctx, call, call_next)``          the tool itself (after the gate has checked the
+                                               call, before ``after_tool``); returns the value
+=============================================  =================================================
+
+``call_next`` takes no arguments, so a wrapper can time, retry, cache or cut
+short a call but cannot change what runs: what goes to the model and the
+arguments the tool gets are fixed before the wrapper is called. In a plain
+function ``call_next()`` returns the answer; in a coroutine function, await
+it. A plain-function wrapper runs on a thread of its own while it waits. With
+several :class:`Hooks`, the first given is the outermost.
+
+What a wrapper returns goes on as if the call had returned it:
+``around_model``'s response through the ``after_model`` hooks and the gate,
+``around_tool``'s value through the ``after_tool`` hooks and the gate's result
+check. A response a wrapper made up or kept from an earlier call is sent back
+to the provider rebuilt from its fields, as one ``before_model`` supplies is.
+The usage counted for the model call is that of the calls ``call_next`` made,
+whatever the response says. An exception the tool raised that a wrapper lets
+through is reported to the model as the tool's failure, as without a wrapper;
+any other exception from a wrapper ends the run. A
+:class:`~adapt_agent.exceptions.SecurityBlockedError` from the tool ends the
+run even if a wrapper catches it.
+
+**Matchers.** ``Hooks(tools="mcp__github__*")``, or a sequence of such globs,
+runs that object's ``before_tool``, ``after_tool`` and ``around_tool`` only for
+tools whose names match (case-sensitive, as :mod:`fnmatch` matches them). A
+subclass can set ``tools`` as a class attribute instead. The model hooks run
+for every call either way.
+
 **Hooks run before the gate's checks, never instead of them.** The gate checks
 the arguments ``before_tool`` returned, because those are what will run, and
 screens the value ``after_tool`` returned, because that is what the model will
@@ -45,8 +82,11 @@ around the gate.
 the call a hook is given are its own copies, so changing one in place changes
 nothing in the run: return a replacement instead. What a hook returns is
 copied too, so an object it keeps cannot change the run later. (The value
-``after_tool`` is given is the tool's own, since only the hook and the result
-check see it.) So the history stays append-only: the assistant message keeps
+``after_tool`` and ``around_tool`` are given is the tool's own, since only the
+hooks and the result check see it. :attr:`HookContext.deps` is the one
+exception: the run's dependencies are your own clients and connections, so
+they are passed by reference.) So the history stays append-only: the
+assistant message keeps
 the call the model actually made, even when ``before_tool`` changed the
 arguments that ran, and the trajectory records the arguments that ran.
 
@@ -55,16 +95,22 @@ previous one's result. The first ``before_model`` to return a response wins.
 
 A hook that raises ends the run: hooks are your code, so a bug in one should
 show up rather than be passed to the model as a tool error. Plain-function
-hooks run on the event loop, so keep them quick and make a hook ``async`` if it
-does I/O.
+hooks run on the event loop (all but the around-hooks), so keep them quick and
+make a hook ``async`` if it does I/O.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import contextvars
 import copy
 import dataclasses
+import fnmatch
 import inspect
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+import threading
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import CancelledError, Future
 from typing import Any
 
 from adapt_agent.core.messages import (
@@ -75,6 +121,7 @@ from adapt_agent.core.messages import (
     ToolSpec,
     ToolUseBlock,
 )
+from adapt_agent.optimization.providers import TokenUsage
 
 
 @dataclasses.dataclass(frozen=True)
@@ -89,12 +136,21 @@ class HookContext:
             has not been counted yet in ``before_model``).
         messages: The conversation so far, oldest first: a copy, since the
             history is append-only.
+        deps: The ``deps=`` given to the run (``None`` if none were). Passed
+            by reference, not copied: they are your own clients and
+            connections, the one exception to hooks being given copies.
+        usage: The tokens the run has spent so far, as its budget counts them
+            (its sub-agents' included): a copy, so changing it changes nothing.
+        cost_usd: What they cost so far, or ``None`` when a price is not known.
     """
 
     agent: str
     run_id: str
     turn: int
     messages: tuple[Message, ...]
+    deps: Any = dataclasses.field(default=None, repr=False)
+    usage: TokenUsage = dataclasses.field(default_factory=TokenUsage)
+    cost_usd: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -120,7 +176,7 @@ class ModelRequest:
 
 
 class Hooks:
-    """Override any of the four methods, or pass them as functions.
+    """Override any of the six methods, or pass them as functions.
 
     Args:
         before_model: ``before_model(ctx, request) -> ModelResponse | None``.
@@ -130,7 +186,20 @@ class Hooks:
         after_tool: ``after_tool(ctx, call, value) -> Any``: a replacement for
             the tool's return value (``None`` keeps it). ``call`` carries the
             arguments that ran.
+        around_model: ``around_model(ctx, request, call_next) -> ModelResponse``:
+            wraps the model call; ``call_next()`` makes it.
+        around_tool: ``around_tool(ctx, call, call_next) -> Any``: wraps the
+            tool; ``call_next()`` runs it and returns its value, which is what
+            the wrapper usually returns. Whatever it returns, ``None``
+            included, is the value.
+        tools: A glob, or a sequence of globs, naming the tools this object's
+            ``before_tool``, ``after_tool`` and ``around_tool`` run for
+            (``"mcp__github__*"``). ``None`` (the default) means every tool.
     """
+
+    #: The tools this object's tool hooks run for: a glob, a sequence of
+    #: globs, or ``None`` for every tool. A subclass may set it here.
+    tools: str | Sequence[str] | None = None
 
     def __init__(
         self,
@@ -139,22 +208,37 @@ class Hooks:
         after_model: Callable[..., Any] | None = None,
         before_tool: Callable[..., Any] | None = None,
         after_tool: Callable[..., Any] | None = None,
+        around_model: Callable[..., Any] | None = None,
+        around_tool: Callable[..., Any] | None = None,
+        tools: str | Sequence[str] | None = None,
     ):
         given = {
             "before_model": before_model,
             "after_model": after_model,
             "before_tool": before_tool,
             "after_tool": after_tool,
+            "around_model": around_model,
+            "around_tool": around_tool,
         }
         for label, fn in given.items():
             if fn is not None and not callable(fn):
                 raise TypeError(f"{label} must be callable, not {type(fn).__name__}")
         self._fns = {label: fn for label, fn in given.items() if fn is not None}
+        if tools is not None:
+            # An instance attribute, so it stands in front of a subclass's own.
+            self.tools = _patterns(tools)
 
     def __repr__(self) -> str:
+        tools = _patterns(self.tools)
+        shown = "" if tools is None else f"tools={list(tools)!r}"
         if type(self) is not Hooks:
-            return f"{type(self).__name__}()"
-        return f"Hooks({', '.join(self._fns)})"
+            return f"{type(self).__name__}({shown})"
+        return f"Hooks({', '.join([*self._fns, *([shown] if shown else [])])})"
+
+    def handles(self, tool_name: str) -> bool:
+        """Whether this object's tool hooks run for ``tool_name`` (see ``tools``)."""
+        patterns = _patterns(self.tools)
+        return patterns is None or any(fnmatch.fnmatchcase(tool_name, p) for p in patterns)
 
     def _fn(self, label: str) -> Callable[..., Any] | None:
         # ``getattr`` with a default: a subclass that never called
@@ -183,9 +267,56 @@ class Hooks:
         fn = self._fn("after_tool")
         return None if fn is None else fn(ctx, call, value)
 
+    def around_model(
+        self, ctx: HookContext, request: ModelRequest, call_next: Callable[[], Any]
+    ) -> Any:
+        """Wraps the model call: ``call_next()`` makes it. Return the response."""
+        fn = self._fn("around_model")
+        return call_next() if fn is None else fn(ctx, request, call_next)
+
+    def around_tool(
+        self, ctx: HookContext, call: ToolUseBlock, call_next: Callable[[], Any]
+    ) -> Any:
+        """Wraps the tool, once the gate has checked the call: ``call_next()``
+        runs it. Return the value."""
+        fn = self._fn("around_tool")
+        return call_next() if fn is None else fn(ctx, call, call_next)
+
 
 #: Where hooks run, in the order of a turn.
-POINTS = ("before_model", "after_model", "before_tool", "after_tool")
+POINTS = (
+    "before_model",
+    "around_model",
+    "after_model",
+    "before_tool",
+    "around_tool",
+    "after_tool",
+)
+
+
+def _patterns(value: Any) -> tuple[str, ...] | None:
+    """A ``tools`` matcher as a tuple of globs, or ``None`` for every tool."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = (value,)
+    try:
+        patterns = tuple(value)
+    except TypeError:
+        raise TypeError(
+            f"tools must be a glob or a sequence of globs, not {type(value).__name__}"
+        ) from None
+    if not all(isinstance(p, str) and p for p in patterns):
+        raise TypeError("tools must be a glob or a sequence of globs (non-empty strings)")
+    if not patterns:
+        # An empty list would match nothing, so the hooks would never run.
+        raise ValueError("tools must name at least one glob; leave it out for every tool")
+    return patterns
+
+
+def for_tool(hooks: tuple[Hooks, ...], tool_name: str) -> tuple[Hooks, ...]:
+    """The hooks in ``hooks`` whose ``tools`` matcher takes ``tool_name``."""
+    return tuple(hook for hook in hooks if hook.handles(tool_name))
 
 
 def hooks_at(hooks: tuple[Hooks, ...], point: str) -> tuple[Hooks, ...]:
@@ -214,6 +345,7 @@ def as_hooks(value: Hooks | Iterable[Hooks] | None) -> tuple[Hooks, ...]:
                 f"hooks must be Hooks instances (subclass Hooks or use Hooks(before_tool=...)), "
                 f"not {type(item).__name__}"
             )
+        _patterns(item.tools)  # a subclass's own matcher is checked here
     return items
 
 
@@ -315,9 +447,10 @@ async def run_before_tool(
     """``call`` with the arguments the ``before_tool`` hooks settled on.
 
     The id and name never change, so the result still answers the call the
-    model made. Each hook is given its own copy of the call.
+    model made. Each hook whose ``tools`` matcher takes the call's tool is
+    given its own copy of the call.
     """
-    for hook in hooks:
+    for hook in for_tool(hooks, call.name):
         answer = await _result(hook.before_tool(ctx, copy.deepcopy(call)))
         if answer is None:
             continue
@@ -335,13 +468,185 @@ async def run_after_tool(
 ) -> Any:
     """``value`` after every ``after_tool`` hook has had its say.
 
-    Each hook is given its own copy of the call.
+    Each hook whose ``tools`` matcher takes the call's tool is given its own
+    copy of the call.
     """
-    for hook in hooks:
+    for hook in for_tool(hooks, call.name):
         answer = await _result(hook.after_tool(ctx, copy.deepcopy(call), value))
         if answer is not None:
             value = answer
     return value
+
+
+# -- around-hooks --------------------------------------------------------------------
+
+
+async def run_around_model(
+    hooks: tuple[Hooks, ...],
+    ctx: HookContext,
+    request: ModelRequest,
+    call_model: Callable[[], Awaitable[ModelResponse]],
+) -> ModelResponse:
+    """The response the ``around_model`` hooks settle on, the first given outermost.
+
+    ``call_model`` makes the model call (with its retries and fallbacks); the
+    innermost wrapper's ``call_next`` calls it. Each wrapper is given its own
+    copy of ``request`` and of each response ``call_next`` returns, and what
+    it returns is copied in turn.
+
+    The response that comes out is made safe to append, as a hook's
+    replacement is (see :func:`_settled`): a text or tool-call block keeps its
+    payload only while it is exactly one the provider returned to a call made
+    here, so a response kept from an earlier call or made up goes back rebuilt
+    from its fields. Its usage is that of the calls made here, whatever it
+    says, so a cached answer costs nothing and a retried call is counted twice.
+    """
+    made: list[ModelResponse] = []
+
+    async def model() -> ModelResponse:
+        response = await call_model()
+        made.append(response)
+        return response
+
+    async def layer(index: int) -> ModelResponse:
+        if index == len(hooks):
+            return await model()
+        hook = hooks[index]
+
+        async def inner() -> ModelResponse:
+            return copy.deepcopy(await layer(index + 1))
+
+        answer = await _wrapped(hook, "around_model", (ctx, copy.deepcopy(request)), inner)
+        if not isinstance(answer, ModelResponse):
+            raise TypeError(
+                f"{hook!r}.around_model must return a ModelResponse, not {type(answer).__name__}"
+            )
+        return copy.deepcopy(answer)
+
+    response = await layer(0)
+    returned = [block for call in made for block in _native(call.content)]
+    return dataclasses.replace(_settled(response, response, returned), usage=_spent(made))
+
+
+def _spent(made: Sequence[ModelResponse]) -> Any:
+    """The usage of the calls in ``made``, or ``None`` when none reported any."""
+    usages = [response.usage for response in made if response.usage is not None]
+    if not usages:
+        return None
+    total = usages[0]
+    for usage in usages[1:]:
+        total = total.plus(usage)
+    return total
+
+
+async def run_around_tool(
+    hooks: tuple[Hooks, ...],
+    ctx: HookContext,
+    call: ToolUseBlock,
+    run_tool: Callable[[], Awaitable[Any]],
+) -> Any:
+    """The value the ``around_tool`` hooks settle on, the first given outermost.
+
+    ``run_tool`` runs the tool with the arguments the gate passed; the
+    innermost wrapper's ``call_next`` calls it. Each wrapper is given its own
+    copy of ``call``. The value is passed on as it is, as ``after_tool``'s is.
+    The caller filters ``hooks`` by their ``tools`` matchers.
+    """
+
+    async def layer(index: int) -> Any:
+        if index == len(hooks):
+            return await run_tool()
+
+        async def inner() -> Any:
+            return await layer(index + 1)
+
+        return await _wrapped(hooks[index], "around_tool", (ctx, copy.deepcopy(call)), inner)
+
+    return await layer(0)
+
+
+def _implementation(hook: Hooks, point: str) -> Callable[..., Any]:
+    """What runs at ``point``: a subclass's own method, or the function given
+    to the constructor (so a coroutine function is recognised as one)."""
+    method: Callable[..., Any] = getattr(hook, point)
+    if getattr(method, "__func__", None) is getattr(Hooks, point):
+        fn = hook._fn(point)
+        if fn is not None:
+            return fn
+    return method
+
+
+async def _wrapped(
+    hook: Hooks, point: str, args: tuple[Any, ...], inner: Callable[[], Coroutine[Any, Any, Any]]
+) -> Any:
+    """Call ``hook``'s around-hook at ``point`` with ``args`` and a ``call_next``
+    that runs ``inner``.
+
+    A coroutine function runs on the event loop, and ``call_next()`` gives it
+    an awaitable. A plain function has to wait for ``call_next()`` without
+    awaiting, so it runs on a thread of its own (not the shared pool, where
+    wrappers waiting on tools that need a thread could take every worker), and
+    ``call_next()`` runs ``inner`` on the event loop and waits for it there. If
+    the run gives up on the wrapper (its time limit), what ``call_next`` is
+    running is cancelled.
+    """
+    loop = asyncio.get_running_loop()
+    running: list[Future[Any]] = []
+    lock = threading.Lock()
+    finished = False
+
+    def call_next() -> Any:
+        try:
+            here = asyncio.get_running_loop()
+        except RuntimeError:
+            here = None
+        if here is loop:
+            return inner()
+        with lock:
+            if finished:  # the run has stopped waiting for this wrapper
+                raise CancelledError("the run no longer waits for this call")
+            future: Future[Any] = asyncio.run_coroutine_threadsafe(inner(), loop)
+            running.append(future)
+        return future.result()
+
+    fn = _implementation(hook, point)
+    if inspect.iscoroutinefunction(fn):
+        return await fn(*args, call_next)
+    try:
+        answer = await _on_own_thread(fn, *args, call_next)
+    finally:
+        with lock:
+            finished = True
+            for future in running:
+                future.cancel()
+    return await _result(answer)
+
+
+async def _on_own_thread(fn: Callable[..., Any], *args: Any) -> Any:
+    """``fn(*args)`` on a new thread, with the caller's context variables."""
+    loop = asyncio.get_running_loop()
+    done: asyncio.Future[Any] = loop.create_future()
+    context = contextvars.copy_context()
+
+    def settle(outcome: Callable[[], None]) -> None:
+        if not done.done():  # not if the run has given up waiting
+            outcome()
+
+    def hand_back(outcome: Callable[[], None]) -> None:
+        with contextlib.suppress(RuntimeError):  # the loop has closed: nobody is waiting
+            loop.call_soon_threadsafe(settle, outcome)
+
+    def target() -> None:
+        try:
+            value = context.run(fn, *args)
+        except BaseException as exc:  # noqa: BLE001 - handed to the awaiting task
+            error = exc
+            hand_back(lambda: done.set_exception(error))
+        else:
+            hand_back(lambda: done.set_result(value))
+
+    threading.Thread(target=target, name="adapt-around-hook", daemon=True).start()
+    return await done
 
 
 __all__ = ["HookContext", "Hooks", "ModelRequest", "as_hooks"]

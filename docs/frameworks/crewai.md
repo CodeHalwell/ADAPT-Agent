@@ -4,8 +4,8 @@ This page is a complete, from-scratch guide to using
 [CrewAI](https://docs.crewai.com) with **ADAPT-Agent**. It assumes you are new to
 *both*, so every concept and parameter is explained the first time it appears.
 
-ADAPT-Agent (**A**dversarial **D**efense & **P**olicy **T**raining for LLM
-agents) has two independent, framework-agnostic halves:
+ADAPT-Agent (**A**gent **D**evelopment, **A**ssessment, **P**rotection & **T**uning)
+has two independent, framework-agnostic halves:
 
 - **Guard (runtime).** Wrap any agent so every call runs a 6-step security and
   observability pipeline. Nothing about your CrewAI code changes; you wrap the

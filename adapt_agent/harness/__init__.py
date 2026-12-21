@@ -34,6 +34,7 @@ same loop offline, from a script of model turns.
 
 from adapt_agent.core.messages import Message, ModelResponse, ToolSpec
 from adapt_agent.harness.agent import Agent, Approver
+from adapt_agent.harness.budget import Budget
 from adapt_agent.harness.context import ClearToolResults, ServerCompaction, Summarize
 from adapt_agent.harness.events import (
     Event,
@@ -46,24 +47,37 @@ from adapt_agent.harness.events import (
 )
 from adapt_agent.harness.hooks import HookContext, Hooks, ModelRequest
 from adapt_agent.harness.loop import WITHHELD
+from adapt_agent.harness.mcp import MCPServer, MCPServerError
+from adapt_agent.harness.output import RetryOutput
 from adapt_agent.harness.result import GateVerdict, RunResult, Summary
+from adapt_agent.harness.run_context import RunContext
+from adapt_agent.harness.runlog import RunLog
 from adapt_agent.harness.session import Session, SessionBusyError
+from adapt_agent.harness.subagents import AgentTool
 from adapt_agent.harness.testing import ScriptedProvider
 from adapt_agent.harness.tools import Tool, ToolDefinitionError, tool
+from adapt_agent.harness.tuning import TuningReport
 
 __all__ = [
     "WITHHELD",
     "Agent",
+    "AgentTool",
     "Approver",
+    "Budget",
     "ClearToolResults",
     "Event",
     "GateVerdict",
     "HookContext",
     "Hooks",
+    "MCPServer",
+    "MCPServerError",
     "Message",
     "ModelRequest",
     "ModelResponse",
+    "RetryOutput",
+    "RunContext",
     "RunFinished",
+    "RunLog",
     "RunResult",
     "ScriptedProvider",
     "ServerCompaction",
@@ -79,5 +93,6 @@ __all__ = [
     "ToolFinished",
     "ToolSpec",
     "ToolStarted",
+    "TuningReport",
     "tool",
 ]

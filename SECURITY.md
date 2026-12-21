@@ -1,6 +1,6 @@
 # Security Policy
 
-ADAPT-Agent (Adversarial Defense & Policy Training for LLM Agents) is itself a
+ADAPT-Agent (Agent Development, Assessment, Protection & Tuning) is itself a
 security and governance library — it is used to enforce trust, policy, firewalling,
 and taint tracking around LLM agents. We therefore take the security of the project,
 and of the systems that depend on it, seriously. We are grateful to security

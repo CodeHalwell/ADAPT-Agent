@@ -1,5 +1,5 @@
 """
-ADAPT-Agent: Adversarial Defense & Policy Training for LLM Agents
+ADAPT-Agent: Agent Development, Assessment, Protection & Tuning
 
 A comprehensive library for LLM agent optimization and security.
 """

@@ -43,6 +43,7 @@ by this module.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +86,7 @@ def evaluate_agent(
     failure_threshold: float = 1.0,
     concurrency: int = 1,
     conversation_input: str | Callable[[list[dict[str, Any]], Any], Any] = "messages",
+    deps: Any = None,
 ) -> EvaluationReport:
     """Evaluate any agent against a golden dataset and return the report.
 
@@ -147,6 +149,11 @@ def evaluate_agent(
             so far as a role/content list ending with the new user turn),
             ``"text"`` (the new turn only, for an agent with its own memory),
             or a callable ``(history, turn_input) -> payload``.
+        deps: For an ADAPT-Agent harness agent
+            (:class:`adapt_agent.harness.Agent`): your own objects, given to
+            every run as ``agent.run(input, deps=deps)``. They are passed by
+            reference and never recorded. Any other agent raises
+            ``TypeError``; give it its dependencies in your own runner.
 
     Returns:
         The :class:`~adapt_agent.optimization.evaluation.EvaluationReport`.
@@ -174,8 +181,21 @@ def evaluate_agent(
         output_extractor=extractor,
         conversation_input=conversation_input,
     )
-    runner = framework_runner(agent, input_adapter=input_adapter, output_extractor=None)
+    target = agent if deps is None else _with_deps(agent, deps)
+    runner = framework_runner(target, input_adapter=input_adapter, output_extractor=None)
     return harness.evaluate(runner, dataset, concurrency=concurrency)
+
+
+def _with_deps(agent: Any, deps: Any) -> Callable[..., Any]:
+    """A harness agent's ``run`` with ``deps`` given to every call."""
+    # The harness marks its Agent class, so it is recognised without importing it.
+    if not getattr(type(agent), "_adapt_harness_agent", False):
+        raise TypeError(
+            "deps= is given to the runs of an ADAPT-Agent harness agent "
+            f"(adapt_agent.harness.Agent), not a {type(agent).__name__}; give this agent its "
+            "dependencies in a runner of your own"
+        )
+    return partial(agent.run, deps=deps)
 
 
 def _choose_extractor(metrics: list[Any]) -> Callable[[Any], Any]:

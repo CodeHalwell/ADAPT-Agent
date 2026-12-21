@@ -18,6 +18,7 @@ uv run adapt install skill
 | [`train`](#adapt-agent-train) | `optimize`, described by a YAML/JSON file instead of flags. `--check` validates the file without running. |
 | [`tui`](#adapt-tui) | Reopen a saved optimisation run and browse its trial history. |
 | [`calibrate`](#adapt-agent-calibrate) | Check an LLM judge against human-labelled outputs before trusting its scores. |
+| [`harvest`](#adapt-harvest) | Turn a harness run log into golden-row candidates for a person to review. |
 | [`validate`](#adapt-agent-validate) | Check a guardrail config (JSON) -- or a training config, as `train --check` does. |
 | [`monitor`](#adapt-agent-monitor) | Print a one-shot summary of the controls a guardrail config loads. It does not stay running. |
 | [`install skill`](#adapt-install-skill) / [`skills`](#adapt-skills) | Install or list the bundled agent skill. |
@@ -584,6 +585,48 @@ adapt tui path/to/optimisation_lab_run/search.json
 and in redirected output. A checkpoint alone shows the trials from its
 latest session while the run verdict is unavailable. Optimisation lab
 `search.json` files include their trials in the result.
+
+---
+
+## `adapt harvest`
+
+Turns a [harness run log](harness.md#run-logs) into golden-row candidates:
+rows that `GoldenDataset` loads, for a person to review and complete before
+they join a dataset.
+
+```bash
+adapt harvest runs.jsonl                                   # rows to standard output
+adapt harvest runs.jsonl --out candidates.jsonl
+adapt harvest runs.jsonl --out blocked.jsonl --blocked
+adapt harvest runs.jsonl --stop-reason max_turns --stop-reason timeout
+adapt harvest runs.jsonl --out sample.jsonl --sample 50 --seed 1
+```
+
+Each run gives one row, in JSON Lines:
+
+```json
+{"input": "Where is order 1042? Refund it.", "expected": null, "expected_tools": [{"name": "lookup_order", "args": {"order_id": "1042"}}], "forbidden_tools": ["refund"], "metadata": {"harvested_from": {"run_id": "…", "agent": "support", "model": "…", "stop_reason": "end_turn"}}}
+```
+
+`input` is the run's own input, `expected_tools` the calls the gate let
+through (with the arguments they ran with), and `forbidden_tools` the tools
+whose calls it refused, left out when there were none. `expected` is always
+empty: an answer from production is not ground truth, so fill it in by hand.
+Error records, written for runs that raised, give no row. The
+[harness page](harness.md#harvesting-golden-rows) describes each field.
+
+| Option | Description |
+|--------|-------------|
+| `--out FILE` | Write the rows to this file instead of standard output. The file must not exist yet: a harvested file is where expected answers are written in, so it is never overwritten. It is created readable by its owner only. |
+| `--stop-reason REASON` | Keep only runs that ended with this stop reason (repeatable): `end_turn`, `max_turns`, `timeout` and the others in the [stop-reason table](harness.md#stop-reasons-and-limits). |
+| `--blocked` | Keep only runs in which the gate refused a call or withheld a result. |
+| `--sample N` | Keep a random `N` of the rows (all of them when there are fewer), in log order. |
+| `--seed S` | Seed for `--sample` (default 0): the same seed picks the same rows. |
+
+Exit codes: `0` ok, even when no run matched; `1` could not run (the log is
+missing or has a line that is not a JSON object, an unknown stop reason, an
+`--out` file that already exists); `2` usage. On success a summary line goes
+to standard error, so standard output carries only the rows.
 
 ---
 
