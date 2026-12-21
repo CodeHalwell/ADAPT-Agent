@@ -255,8 +255,7 @@ def test_stored_snippet_keeps_original_text():
     assert attacks[0]["content"] == text[:100]
 
 
-# -- regression tests for historical fixes that scripts/mutation_check.py found
-# -- no test would have noticed being reverted ---------------------------------
+# -- fixes whose reversal no test noticed until scripts/mutation_check.py ------
 
 
 def test_recorded_attack_indicator_is_newline_sanitized():
