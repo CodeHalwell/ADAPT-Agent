@@ -29,6 +29,15 @@ class MemorySystem:
 
     Provides short-term and long-term memory storage, retrieval,
     and management for agent interactions.
+
+    Short-term memory is a FIFO ring buffer: a deque with ``maxlen`` evicts the
+    oldest item in O(1) on append, instead of the O(N) ``list.pop(0)``.
+    Long-term memory is a dict keyed by item key, so an upsert or a retrieve is
+    one lookup rather than a scan of up to ``long_term_capacity`` items; its
+    order is the order the keys were first stored. Eviction candidates sit in a
+    heap as ``(access_count, sequence, key)``. Entries are never updated in
+    place: a bumped count pushes a fresh entry, and the old one is recognised as
+    stale, and dropped, when it surfaces.
     """
 
     def __init__(
@@ -46,20 +55,11 @@ class MemorySystem:
             raise ValueError("Memory capacities must not be negative")
         self.short_term_capacity = short_term_capacity
         self.long_term_capacity = long_term_capacity
-        # Guards both stores: a search iterating while another thread stores
-        # raises ``RuntimeError: deque mutated during iteration``.
+        # Guards both stores, so a search never iterates a deque another thread is changing.
         self._lock = threading.RLock()
 
-        # Short-term memory is a FIFO ring buffer: a deque with maxlen evicts
-        # the oldest item in O(1) on append instead of the O(N) ``list.pop(0)``.
         self._short_term_memory: deque[dict[str, Any]] = deque(maxlen=short_term_capacity)
-        # Long-term memory is keyed, so an upsert or a retrieve is one dict
-        # lookup rather than a scan of up to ``long_term_capacity`` items.
-        # Insertion order is the order the keys were first stored.
         self._long_term: dict[str, dict[str, Any]] = {}
-        # Eviction candidates as ``(access_count, sequence, key)``. Entries are
-        # never updated in place: a bumped count pushes a fresh entry and the
-        # old one is recognised as stale (and dropped) when it surfaces.
         self._eviction_heap: list[tuple[int, int, str]] = []
         self._sequence = 0
         self._metadata: dict[str, Any] = {}
@@ -78,8 +78,7 @@ class MemorySystem:
     def _note_count(self, item: dict[str, Any]) -> None:
         """Record a long-term item's current count as an eviction candidate."""
         heapq.heappush(self._eviction_heap, (item["access_count"], item["_seq"], item["key"]))
-        # Stale entries are only shed as they surface; rebuild before they can
-        # outnumber the live ones by more than a constant factor.
+        # Rebuild before stale entries can outnumber the live ones by more than a constant factor.
         if len(self._eviction_heap) > 4 * len(self._long_term) + 64:
             self._eviction_heap = [
                 (entry["access_count"], entry["_seq"], key)

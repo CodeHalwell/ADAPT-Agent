@@ -681,8 +681,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "trust-self-reported",
         _TRUST,
-        """        # if "trust_score" in state:
-        #     factors["self_reported"] = state["trust_score"]""",
+        """        # SECURITY: never read state["trust_score"]: an agent could self-assign maximum trust.""",
         """        if "trust_score" in state:
             factors["self_reported"] = state["trust_score"]""",
         "an agent cannot raise its own trust score",

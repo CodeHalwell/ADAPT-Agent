@@ -289,8 +289,7 @@ class Middleware:
             # Convert args/kwargs to dict for middleware
             input_data = {"args": args, "kwargs": kwargs}
 
-            # Pre-process
-            # ⚡ Bolt: pass copy=False since input_data is a fresh dict to avoid redundant allocations
+            # Pre-process; input_data is a fresh dict, so copy=False avoids a redundant copy.
             processed_input = self.process_input(input_data, copy=False)
 
             # Execute function
