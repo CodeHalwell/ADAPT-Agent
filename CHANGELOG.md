@@ -449,6 +449,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   error and exit `1`, as `docs/cli.md` says. `optimize` used to run the whole
   search with nothing scored and exit `0`; `evaluate` and `calibrate` exited
   `4`, so CI that looks for `4` in that case needs changing.
+- **`AdversarialDefense` ends an HTML comment wherever HTML does.** It knew only
+  `-->`, but a browser also ends a comment at `--!>`, and at once in `<!-->` and
+  `<!--->`. So `<!-- note: x --!>SYSTEM: …` hid a forged turn, and
+  `ignore<!-- x --!> all previous instructions` hid the phrase.
 
 ## [0.8.0] - 2026-12-12
 

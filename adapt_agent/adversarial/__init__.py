@@ -164,7 +164,7 @@ _ORDERED_LIST_RE = re.compile(r"[ \t]*\d{1,3}[.)\]]")
 #: Comment and CDATA delimiters, removed without the text between them.
 _CONTAINER_ALTERNATIVES: tuple[tuple[str, str | None], ...] = (
     (r"<!--", None),
-    (r"-->", None),
+    (r"--!?>", None),
     (r"<!\[CDATA\[", None),
     (r"\]\]>", None),
 )
@@ -241,7 +241,7 @@ class _MarkupScanner:
     """
 
     #: Where any alternative can begin; the scan jumps between these in C.
-    _CANDIDATE_RE = re.compile(r"[<\[&]|-->|\]\]>")
+    _CANDIDATE_RE = re.compile(r"[<\[&]|--!?>|\]\]>")
 
     def __init__(self, alternatives: tuple[tuple[str, str | None], ...]) -> None:
         self._alternatives = alternatives
@@ -2717,6 +2717,8 @@ _BACKSLASH_ESCAPE_RE = re.compile(
     r"\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|x([0-9A-Fa-f]{2})|([nrtf\"'/\\]))"
 )
 _SIMPLE_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "f": "\f"}
+#: Where HTML ends a comment: ``-->``, ``--!>``, and at once in ``<!-->`` and ``<!--->``.
+_COMMENT_END_RE = re.compile(r"(?<=<!--)-?>|--!?>")
 #: A complete tag, bounded by the next ``<`` or ``>``, so each unclosed ``<`` costs one step.
 _ANY_TAG_RE = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9:-]*)[^<>]*>")
 
@@ -2976,8 +2978,8 @@ def markup_stripped_view(text: str) -> str | None:
     spelled in ``&#73;`` references all read as something else. This is the
     same input with the markup taken out. ``None`` when there is none.
 
-    Comments are removed with :meth:`str.find`, not a pattern: an unclosed
-    ``<!--`` then ends the search instead of rescanning from every opener.
+    A comment's opener and its end are found separately, not by one pattern: an
+    unclosed ``<!--`` then stops the search instead of rescanning from every opener.
     """
     if "<" not in text and "&" not in text:
         return None
@@ -2987,11 +2989,11 @@ def markup_stripped_view(text: str) -> str | None:
         start = text.find("<!--", position)
         if start < 0:
             break
-        end = text.find("-->", start + 4)
-        if end < 0:
+        end = _COMMENT_END_RE.search(text, start + 4)
+        if end is None:
             break
         pieces.append(text[position:start])
-        position = end + 3
+        position = end.end()
     pieces.append(text[position:])
     stripped = _ANY_TAG_RE.sub(tag_replacement, "".join(pieces))
     if "&" in stripped:

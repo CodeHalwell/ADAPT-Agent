@@ -4326,6 +4326,22 @@ MUTANTS: tuple[Mutant, ...] = (
         "text that is mostly NFKC expansion is refused even with no length cap",
         tests=_TESTS_DETECTOR,
     ),
+    Mutant(
+        "defense-comment-end-bang-in-markup",
+        _DEFENSE,
+        '(r"--!?>", None)',
+        '(r"-->", None)',
+        "a role marker after a comment closed with --!> is found",
+        tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "defense-comment-end-only-arrow",
+        _DEFENSE,
+        '_COMMENT_END_RE = re.compile(r"(?<=<!--)-?>|--!?>")',
+        '_COMMENT_END_RE = re.compile(r"-->")',
+        "a phrase broken by a comment is read with the comment ended where HTML ends it",
+        tests=_TESTS_DETECTOR,
+    ),
     # --------------------------------------------------- role markers by layout
     Mutant(
         "defense-layout-hides-override",
