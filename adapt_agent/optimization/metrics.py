@@ -83,7 +83,7 @@ class Metric:
         self.fn = fn
         self.needs_example = needs_example
         self.structural = structural
-        self.on_error = None if on_error is None else _clamp(on_error)
+        self.on_error = None if on_error is None else clamp(on_error)
         #: The :class:`~adapt_agent.optimization.judge.LLMJudge` behind this
         #: metric, when it is model-graded (set by ``LLMJudge.as_metric``).
         self.judge: Any = None
@@ -98,7 +98,7 @@ class Metric:
             # nan))` used to come back as 1.0 -- a metric that returned NaN on
             # every row gave the run a perfect score. A non-finite value is a
             # defect in the metric, so it fails the row loudly instead.
-            _require_finite(self.name, raw)
+            require_finite(self.name, raw)
         except Exception as exc:
             # The fallback belongs to the failure, so it travels with it. A
             # metric can dispatch to another -- `checks` routes each row to the
@@ -110,7 +110,7 @@ class Metric:
             if self.on_error is not None:
                 note_declared_fallback(exc, self.on_error)
             raise
-        return _clamp(raw)
+        return clamp(raw)
 
     def renamed(self, name: str) -> Metric:
         """This metric under a different reporting name, everything else intact.
@@ -164,11 +164,11 @@ _UNSEGMENTED_CHAR = re.compile("[぀-ヿ㐀-䶿一-鿿豈-﫿฀-๿຀-໿က-�
 _PUNCT_MODES = ("edge", "all", "none")
 
 
-def _to_text(value: Any) -> str:
+def to_text(value: Any) -> str:
     return value if isinstance(value, str) else ("" if value is None else str(value))
 
 
-def _punct_mode(strip_punct: bool | str) -> str:
+def punct_mode(strip_punct: bool | str) -> str:
     if strip_punct is True:
         return "edge"
     if strip_punct is False:
@@ -180,7 +180,7 @@ def _punct_mode(strip_punct: bool | str) -> str:
     return str(strip_punct)
 
 
-def _strip_edge_punct(token: str) -> str:
+def strip_edge_punct(token: str) -> str:
     return token.lstrip(_LEADING_PUNCT).rstrip(_TRAILING_PUNCT)
 
 
@@ -207,22 +207,22 @@ def normalize_text(
         unicode: Apply NFKC normalisation first, so composed and decomposed
             ``café``, and full-width and ASCII letters, compare equal.
     """
-    s = _to_text(text)
+    s = to_text(text)
     if unicode:
         s = unicodedata.normalize("NFKC", s)
     if lower:
         s = s.casefold()
-    mode = _punct_mode(strip_punct)
+    mode = punct_mode(strip_punct)
     if mode == "all":
         s = re.sub(r"[^\w\s]", " ", s)
         return re.sub(r"\s+", " ", s).strip()
     tokens = s.split()
     if mode == "edge":
-        tokens = [t for t in (_strip_edge_punct(tok) for tok in tokens) if t]
+        tokens = [t for t in (strip_edge_punct(tok) for tok in tokens) if t]
     return " ".join(tokens)
 
 
-def _tokens(text: Any, *, strip_punct: bool | str = True) -> list[str]:
+def tokens(text: Any, *, strip_punct: bool | str = True) -> list[str]:
     tokens: list[str] = []
     for token in normalize_text(text, strip_punct=strip_punct).split():
         if _UNSEGMENTED_CHAR.search(token):
@@ -240,7 +240,7 @@ def _tokens(text: Any, *, strip_punct: bool | str = True) -> list[str]:
     return tokens
 
 
-def _clamp(value: Any) -> float:
+def clamp(value: Any) -> float:
     try:
         f = float(value)
     except (TypeError, ValueError):
@@ -256,7 +256,7 @@ class NonFiniteScoreError(ValueError):
     """A metric returned NaN or infinity, which is a defect in the metric."""
 
 
-def _require_finite(name: str, raw: Any) -> None:
+def require_finite(name: str, raw: Any) -> None:
     if isinstance(raw, bool) or raw is None:
         return
     try:
@@ -330,18 +330,18 @@ def check_untrusted_pattern(pattern: str) -> None:
     except re.error as exc:
         raise ValueError(f"row-supplied regex does not compile: {exc}") from exc
     hint = "or pass the pattern in code via regex_match(pattern=...)"
-    if _has_nested_repeat(parsed):
+    if has_nested_repeat(parsed):
         raise ValueError(
             f"row-supplied regex {pattern!r} nests a quantifier or alternation inside a "
             "quantified group, which can backtrack catastrophically; rewrite it "
             f"without the nesting, {hint}"
         )
-    if _has_backreference(parsed):
+    if has_backreference(parsed):
         raise ValueError(
             f"row-supplied regex {pattern!r} uses a backreference, which cannot be "
             f"matched in bounded time; rewrite it without one, {hint}"
         )
-    if _has_adjacent_overlapping_repeats(parsed):
+    if has_adjacent_overlapping_repeats(parsed):
         raise ValueError(
             f"row-supplied regex {pattern!r} has consecutive quantifiers that can match "
             "the same text (like \\d+\\d+), which backtracks polynomially; merge "
@@ -349,7 +349,7 @@ def check_untrusted_pattern(pattern: str) -> None:
         )
 
 
-def _repeat_ops() -> set[Any]:
+def repeat_opcodes() -> set[Any]:
     ops = {_sre_constants.MAX_REPEAT, _sre_constants.MIN_REPEAT}
     possessive = getattr(_sre_constants, "POSSESSIVE_REPEAT", None)
     if possessive is not None:
@@ -357,12 +357,12 @@ def _repeat_ops() -> set[Any]:
     return ops
 
 
-def _is_open_repeat(high: Any) -> bool:
+def is_open_repeat(high: Any) -> bool:
     """A repeat count large enough to backtrack like an unbounded one."""
     return high is _sre_constants.MAXREPEAT or high > _LARGE_REPEAT
 
 
-def _nullable(subpattern: Any) -> bool:
+def nullable(subpattern: Any) -> bool:
     """Whether ``subpattern`` can match the empty string."""
     try:
         low, _high = subpattern.getwidth()
@@ -371,11 +371,11 @@ def _nullable(subpattern: Any) -> bool:
     return bool(low == 0)
 
 
-def _repeat_limit(high: Any) -> float:
+def repeat_limit(high: Any) -> float:
     return math.inf if high is _sre_constants.MAXREPEAT else float(high)
 
 
-def _literal_branches_are_disjoint(branches: Any) -> bool:
+def literal_branches_are_disjoint(branches: Any) -> bool:
     """Alternatives that are plain literal strings starting with different characters.
 
     ``(yes|no)+`` is deterministic: the next character picks the branch, so
@@ -393,7 +393,7 @@ def _literal_branches_are_disjoint(branches: Any) -> bool:
     return True
 
 
-def _has_nested_repeat(subpattern: Any, *, outer: float = 0.0) -> bool:
+def has_nested_repeat(subpattern: Any, *, outer: float = 0.0) -> bool:
     """A quantifier (or ambiguous alternation) inside a quantified group.
 
     ``outer`` is the largest repeat count of the enclosing quantifiers: ``0``
@@ -406,12 +406,12 @@ def _has_nested_repeat(subpattern: Any, *, outer: float = 0.0) -> bool:
       there are at most ``k ** outer`` ways to match, and that is allowed up
       to :data:`_LARGE_REPEAT`. ``(a{1,8}){1,8}`` -- 8**8 ways -- is not.
     """
-    repeat_ops = _repeat_ops()
+    repeat_ops = repeat_opcodes()
     for op, av in subpattern:
         if op in repeat_ops:
             low, high, body = av
-            limit = _repeat_limit(high)
-            if limit > 1 and _nullable(body):
+            limit = repeat_limit(high)
+            if limit > 1 and nullable(body):
                 # (a?){30}, (a*)+: every iteration may consume nothing, so the
                 # engine tries every way of distributing the text over them.
                 return True
@@ -422,28 +422,28 @@ def _has_nested_repeat(subpattern: Any, *, outer: float = 0.0) -> bool:
                 if outer * math.log(choices) > math.log(_LARGE_REPEAT):
                     return True
             inner_outer = max(outer, limit) if limit > 1 else outer
-            if _has_nested_repeat(body, outer=inner_outer):
+            if has_nested_repeat(body, outer=inner_outer):
                 return True
         elif op is _sre_constants.SUBPATTERN:
-            if _has_nested_repeat(av[-1], outer=outer):
+            if has_nested_repeat(av[-1], outer=outer):
                 return True
         elif op is _sre_constants.BRANCH:
-            if outer and not _literal_branches_are_disjoint(av[1]):
+            if outer and not literal_branches_are_disjoint(av[1]):
                 return True
-            if any(_has_nested_repeat(b, outer=outer) for b in av[1]):
+            if any(has_nested_repeat(b, outer=outer) for b in av[1]):
                 return True
         elif op in (_sre_constants.ASSERT, _sre_constants.ASSERT_NOT):
-            if _has_nested_repeat(av[1], outer=outer):
+            if has_nested_repeat(av[1], outer=outer):
                 return True
         elif getattr(_sre_constants, "ATOMIC_GROUP", None) is op:
-            if _has_nested_repeat(av, outer=outer):
+            if has_nested_repeat(av, outer=outer):
                 return True
     return False
 
 
-def _children(op: Any, av: Any) -> list[Any]:
+def children(op: Any, av: Any) -> list[Any]:
     """The sub-patterns directly inside one parsed item."""
-    if op in _repeat_ops():
+    if op in repeat_opcodes():
         return [av[2]]
     if op is _sre_constants.SUBPATTERN:
         return [av[-1]]
@@ -456,18 +456,18 @@ def _children(op: Any, av: Any) -> list[Any]:
     return []
 
 
-def _has_backreference(subpattern: Any) -> bool:
+def has_backreference(subpattern: Any) -> bool:
     groupref = {_sre_constants.GROUPREF, getattr(_sre_constants, "GROUPREF_EXISTS", None)}
     groupref.add(getattr(_sre_constants, "GROUPREF_IGNORE", None))
     for op, av in subpattern:
         if op in groupref:
             return True
-        if any(_has_backreference(child) for child in _children(op, av)):
+        if any(has_backreference(child) for child in children(op, av)):
             return True
     return False
 
 
-def _category_matcher(category: Any) -> Callable[[str], bool] | None:
+def category_matcher(category: Any) -> Callable[[str], bool] | None:
     name = str(category)
     base: Callable[[str], bool] | None
     if "DIGIT" in name:
@@ -491,14 +491,14 @@ def _category_matcher(category: Any) -> Callable[[str], bool] | None:
     return base
 
 
-def _code_range(lo: int, hi: int) -> Callable[[str], bool]:
-    def _test(ch: str) -> bool:
+def code_range(lo: int, hi: int) -> Callable[[str], bool]:
+    def test(ch: str) -> bool:
         return lo <= ord(ch) <= hi
 
-    return _test
+    return test
 
 
-def _class_matcher(items: Any) -> Callable[[str], bool] | None:
+def class_matcher(items: Any) -> Callable[[str], bool] | None:
     """A predicate for the members of a ``[...]`` class, else ``None``."""
     negate = False
     tests: list[Callable[[str], bool]] = []
@@ -506,84 +506,84 @@ def _class_matcher(items: Any) -> Callable[[str], bool] | None:
         if op is _sre_constants.NEGATE:
             negate = True
         elif op is _sre_constants.LITERAL:
-            tests.append(_code_range(av, av))
+            tests.append(code_range(av, av))
         elif op is _sre_constants.RANGE:
-            tests.append(_code_range(av[0], av[1]))
+            tests.append(code_range(av[0], av[1]))
         elif op is _sre_constants.CATEGORY:
-            test = _category_matcher(av)
+            test = category_matcher(av)
             if test is None:
                 return None
             tests.append(test)
         else:
             return None
 
-    def _match(ch: str) -> bool:
+    def matches(ch: str) -> bool:
         # Case-insensitive matching is the default for regex_match, so compare
         # every case form: [a-z]+ and [A-Z]+ overlap under IGNORECASE.
         forms = {ch, ch.lower(), ch.upper()}
         hit = any(test(form) for form in forms for test in tests)
         return hit != negate
 
-    return _match
+    return matches
 
 
-def _single_char_matcher(body: Any) -> Callable[[str], bool] | None:
+def single_char_matcher(body: Any) -> Callable[[str], bool] | None:
     """A predicate for a repeat body that is exactly one character class, else ``None``."""
     items = list(body)
     if len(items) != 1:
         return None
     op, av = items[0]
     if op is _sre_constants.SUBPATTERN:
-        return _single_char_matcher(av[-1])
+        return single_char_matcher(av[-1])
     if op is _sre_constants.LITERAL:
-        return _class_matcher([(op, av)])
+        return class_matcher([(op, av)])
     if op is _sre_constants.ANY:
-        return _always
+        return always
     if op is _sre_constants.IN:
-        return _class_matcher(av)
+        return class_matcher(av)
     return None
 
 
-def _first_char_matcher(body: Any) -> Callable[[str], bool] | None:
+def first_char_matcher(body: Any) -> Callable[[str], bool] | None:
     """A predicate for the mandatory first character of a multi-item body, else ``None``."""
     items = list(body)
     if not items:
         return None
     op, av = items[0]
     if op is _sre_constants.SUBPATTERN:
-        return _first_char_matcher(av[-1])
+        return first_char_matcher(av[-1])
     if op is _sre_constants.LITERAL:
-        return _class_matcher([(op, av)])
+        return class_matcher([(op, av)])
     if op is _sre_constants.ANY:
-        return _always
+        return always
     if op is _sre_constants.IN:
-        return _class_matcher(av)
+        return class_matcher(av)
     return None
 
 
-def _always(_ch: str) -> bool:
+def always(_ch: str) -> bool:
     return True
 
 
-def _may_overlap(first: Any, second: Any) -> bool:
+def may_overlap(first: Any, second: Any) -> bool:
     """Whether two repeat bodies can match a common character (unsure -> ``True``)."""
-    a = _single_char_matcher(first)
+    a = single_char_matcher(first)
     # The later repeat only competes with the earlier one for the character it
     # *starts* with: \d+(,\d{3})* is unambiguous because "," is not a digit.
-    b = _single_char_matcher(second) or _first_char_matcher(second)
+    b = single_char_matcher(second) or first_char_matcher(second)
     if a is None or b is None:
         return True
     return any(a(ch) and b(ch) for ch in _OVERLAP_SAMPLE)
 
 
-def _has_adjacent_overlapping_repeats(subpattern: Any) -> bool:
+def has_adjacent_overlapping_repeats(subpattern: Any) -> bool:
     """Two open quantifiers in sequence, nothing mandatory between, overlapping."""
-    repeat_ops = _repeat_ops()
+    repeat_ops = repeat_opcodes()
     pending: list[Any] = []  # bodies of open repeats not yet "closed" by a mandatory item
     for op, av in subpattern:
-        if op in repeat_ops and _is_open_repeat(av[1]):
+        if op in repeat_ops and is_open_repeat(av[1]):
             body = av[2]
-            if any(_may_overlap(prev, body) for prev in pending):
+            if any(may_overlap(prev, body) for prev in pending):
                 return True
             if av[0] > 0:
                 # A mandatory repeat that shares no character with the ones
@@ -606,22 +606,22 @@ def _has_adjacent_overlapping_repeats(subpattern: Any) -> bool:
                 low = 1
             if low > 0:
                 pending = []
-        if any(_has_adjacent_overlapping_repeats(child) for child in _children(op, av)):
+        if any(has_adjacent_overlapping_repeats(child) for child in children(op, av)):
             return True
     return False
 
 
-def _has_open_repeat(subpattern: Any) -> bool:
-    repeat_ops = _repeat_ops()
+def has_open_repeat(subpattern: Any) -> bool:
+    repeat_ops = repeat_opcodes()
     for op, av in subpattern:
-        if op in repeat_ops and _is_open_repeat(av[1]):
+        if op in repeat_ops and is_open_repeat(av[1]):
             return True
-        if any(_has_open_repeat(child) for child in _children(op, av)):
+        if any(has_open_repeat(child) for child in children(op, av)):
             return True
     return False
 
 
-def _compile_row_pattern(source: str, flags: int) -> Callable[[str], bool]:
+def compile_row_pattern(source: str, flags: int) -> Callable[[str], bool]:
     """Compile a row-supplied pattern into a bounded ``search`` predicate.
 
     Two bounds, because the static screen admits patterns that are still
@@ -646,7 +646,7 @@ def _compile_row_pattern(source: str, flags: int) -> Callable[[str], bool]:
             timed = None
         if timed is not None:
 
-            def _timed(text: str) -> bool:
+            def search_timed(text: str) -> bool:
                 try:
                     return timed.search(text, timeout=ROW_PATTERN_TIMEOUT) is not None
                 except TimeoutError as exc:
@@ -655,12 +655,12 @@ def _compile_row_pattern(source: str, flags: int) -> Callable[[str], bool]:
                         f"{ROW_PATTERN_TIMEOUT}s on this output"
                     ) from exc
 
-            return _timed
+            return search_timed
     compiled = re.compile(source, flags)
     # Without an open quantifier the search is linear, so nothing to bound.
-    bounded = _has_open_repeat(_sre_parse.parse(source))
+    bounded = has_open_repeat(_sre_parse.parse(source))
 
-    def _bounded(text: str) -> bool:
+    def search_bounded(text: str) -> bool:
         if bounded and len(text) > MAX_ROW_PATTERN_INPUT:
             raise ValueError(
                 f"output is {len(text)} characters, over the {MAX_ROW_PATTERN_INPUT}-"
@@ -670,7 +670,7 @@ def _compile_row_pattern(source: str, flags: int) -> Callable[[str], bool]:
             )
         return compiled.search(text) is not None
 
-    return _bounded
+    return search_bounded
 
 
 class MetricNotApplicable(ValueError):
@@ -687,7 +687,7 @@ class MetricNotApplicable(ValueError):
     """
 
 
-def _require_reference(name: str, expected: Any) -> None:
+def require_reference(name: str, expected: Any) -> None:
     """Decline to score a row that has no reference.
 
     ``expected is None`` means the row is unlabelled. Comparing an output to
@@ -715,21 +715,21 @@ def exact_match(*, normalize: bool = True, punctuation: bool | str = "edge") -> 
     ``punctuation="all"`` restores the older rule that erased every symbol
     (``"-5"`` equal to ``"5"``); ``normalize=False`` compares raw values.
     """
-    mode = _punct_mode(punctuation)
+    mode = punct_mode(punctuation)
 
-    def _fn(output: Any, expected: Any) -> float:
-        _require_reference("exact_match", expected)
+    def fn(output: Any, expected: Any) -> float:
+        require_reference("exact_match", expected)
         if normalize:
             out = normalize_text(output, strip_punct=mode)
             exp = normalize_text(expected, strip_punct=mode)
             if not out and not exp:
                 # Both normalised away to nothing. That is only a match if the
                 # raw texts agree: "?" is not the empty answer.
-                return 1.0 if _to_text(output).strip() == _to_text(expected).strip() else 0.0
+                return 1.0 if to_text(output).strip() == to_text(expected).strip() else 0.0
             return 1.0 if out == exp else 0.0
         return 1.0 if output == expected else 0.0
 
-    return Metric("exact_match", _fn)
+    return Metric("exact_match", fn)
 
 
 def contains(*, normalize: bool = True, word_boundary: bool | None = None) -> Metric:
@@ -746,29 +746,29 @@ def contains(*, normalize: bool = True, word_boundary: bool | None = None) -> Me
     """
     bounded = normalize if word_boundary is None else word_boundary
 
-    def _fn(output: Any, expected: Any) -> float:
-        _require_reference("contains", expected)
-        out = normalize_text(output) if normalize else _to_text(output)
-        exp = normalize_text(expected) if normalize else _to_text(expected)
+    def fn(output: Any, expected: Any) -> float:
+        require_reference("contains", expected)
+        out = normalize_text(output) if normalize else to_text(output)
+        exp = normalize_text(expected) if normalize else to_text(expected)
         if not exp:
             return 0.0
         if not bounded:
             return 1.0 if exp in out else 0.0
-        before = "" if _UNSEGMENTED_CHAR.match(exp[0]) or not _is_word(exp[0]) else r"(?<!\w)"
-        after = "" if _UNSEGMENTED_CHAR.match(exp[-1]) or not _is_word(exp[-1]) else r"(?!\w)"
+        before = "" if _UNSEGMENTED_CHAR.match(exp[0]) or not is_word(exp[0]) else r"(?<!\w)"
+        after = "" if _UNSEGMENTED_CHAR.match(exp[-1]) or not is_word(exp[-1]) else r"(?!\w)"
         return 1.0 if re.search(before + re.escape(exp) + after, out) else 0.0
 
-    return Metric("contains", _fn)
+    return Metric("contains", fn)
 
 
-def _is_word(char: str) -> bool:
+def is_word(char: str) -> bool:
     return bool(re.match(r"\w", char))
 
 
-def _expected_pattern(
+def expected_pattern(
     expected: Any, flags: int, cache: dict[str, Callable[[str], bool]]
 ) -> Callable[[str], bool]:
-    source = _to_text(expected)
+    source = to_text(expected)
     if not source:
         raise ValueError(
             "regex_match has no pattern for this row: expected is empty and no "
@@ -776,7 +776,7 @@ def _expected_pattern(
         )
     search = cache.get(source)
     if search is None:
-        search = _compile_row_pattern(source, flags)
+        search = compile_row_pattern(source, flags)
         if len(cache) < 1024:
             cache[source] = search
     return search
@@ -812,22 +812,22 @@ def regex_match(
     row_search: Callable[[str], bool] | None = None
     compiled: re.Pattern[str] | None = None
     if pattern is not None and untrusted:
-        row_search = _compile_row_pattern(pattern, flags)
+        row_search = compile_row_pattern(pattern, flags)
     elif pattern is not None:
         compiled = re.compile(pattern, flags)
     cache: dict[str, Callable[[str], bool]] = _MetricCache()
 
-    def _fn(output: Any, expected: Any) -> float:
-        text = _to_text(output)
+    def fn(output: Any, expected: Any) -> float:
+        text = to_text(output)
         if pattern is None:
-            search = _expected_pattern(expected, flags, cache)
+            search = expected_pattern(expected, flags, cache)
             return float(search(text))
         if compiled is not None:
             return 1.0 if compiled.search(text) else 0.0
         assert row_search is not None
         return float(row_search(text))
 
-    return Metric("regex_match", _fn)
+    return Metric("regex_match", fn)
 
 
 def token_f1() -> Metric:
@@ -838,9 +838,9 @@ def token_f1() -> Metric:
     overlap instead of 0.0.
     """
 
-    def _fn(output: Any, expected: Any) -> float:
-        _require_reference("token_f1", expected)
-        pred, gold = _tokens(output), _tokens(expected)
+    def fn(output: Any, expected: Any) -> float:
+        require_reference("token_f1", expected)
+        pred, gold = tokens(output), tokens(expected)
         if not pred and not gold:
             return 1.0
         if not pred or not gold:
@@ -860,21 +860,21 @@ def token_f1() -> Metric:
         recall = overlap / len(gold)
         return 2 * precision * recall / (precision + recall)
 
-    return Metric("token_f1", _fn)
+    return Metric("token_f1", fn)
 
 
 def jaccard() -> Metric:
     """Jaccard similarity over the set of tokens."""
 
-    def _fn(output: Any, expected: Any) -> float:
-        _require_reference("jaccard", expected)
-        a, b = set(_tokens(output)), set(_tokens(expected))
+    def fn(output: Any, expected: Any) -> float:
+        require_reference("jaccard", expected)
+        a, b = set(tokens(output)), set(tokens(expected))
         if not a and not b:
             return 1.0
         union = a | b
         return len(a & b) / len(union) if union else 0.0
 
-    return Metric("jaccard", _fn)
+    return Metric("jaccard", fn)
 
 
 _NUMBER_PICKS = ("auto", "first", "last", "any")
@@ -903,16 +903,16 @@ def numeric_close(
     if which not in _NUMBER_PICKS:
         raise ValueError(f"which must be one of {_NUMBER_PICKS}, got {which!r}")
 
-    def _fn(output: Any, expected: Any) -> float:
-        _require_reference("numeric_close", expected)
-        exp_num = _extract_number(expected)
+    def fn(output: Any, expected: Any) -> float:
+        require_reference("numeric_close", expected)
+        exp_num = extract_number(expected)
         if exp_num is None or not math.isfinite(exp_num):
             return 0.0
         bound = tolerance * (abs(exp_num) if relative else 1.0)
-        candidates = _output_numbers(output, which)
+        candidates = output_numbers(output, which)
         return 1.0 if any(abs(n - exp_num) <= bound for n in candidates) else 0.0
 
-    return Metric("numeric_close", _fn)
+    return Metric("numeric_close", fn)
 
 
 def json_subset(*, strict_types: bool = True) -> Metric:
@@ -926,31 +926,31 @@ def json_subset(*, strict_types: bool = True) -> Metric:
     ```` ```json ```` fence or embedded in surrounding prose.
     """
 
-    def _fn(output: Any, expected: Any) -> float:
-        _require_reference("json_subset", expected)
-        out = _as_mapping(output)
-        exp = _as_mapping(expected)
+    def fn(output: Any, expected: Any) -> float:
+        require_reference("json_subset", expected)
+        out = as_mapping(output)
+        exp = as_mapping(expected)
         if out is None or exp is None or not exp:
             return 0.0
         matched = sum(
-            1 for k, v in exp.items() if k in out and _subset_match(v, out[k], strict_types)
+            1 for k, v in exp.items() if k in out and subset_match(v, out[k], strict_types)
         )
         return matched / len(exp)
 
-    return Metric("json_subset", _fn, structural=True)
+    return Metric("json_subset", fn, structural=True)
 
 
-def _subset_match(expected: Any, actual: Any, strict_types: bool) -> bool:
+def subset_match(expected: Any, actual: Any, strict_types: bool) -> bool:
     if isinstance(expected, dict):
         if not isinstance(actual, dict):
             return False
         return all(
-            k in actual and _subset_match(v, actual[k], strict_types) for k, v in expected.items()
+            k in actual and subset_match(v, actual[k], strict_types) for k, v in expected.items()
         )
     if isinstance(expected, (list, tuple)):
         if not isinstance(actual, (list, tuple)) or len(actual) != len(expected):
             return False
-        return all(_subset_match(e, a, strict_types) for e, a in zip(expected, actual, strict=True))
+        return all(subset_match(e, a, strict_types) for e, a in zip(expected, actual, strict=True))
     if strict_types and (isinstance(expected, bool) != isinstance(actual, bool)):
         return False
     return bool(expected == actual)
@@ -1002,18 +1002,18 @@ def field_match(
         raise ValueError(f"Unknown check {check!r}. Available: {sorted(BUILTIN_METRICS)}")
     inner = factory(**options)
 
-    def _fn(output: Any, expected: Any) -> float:
-        out, exp = _as_mapping(output), _as_mapping(expected)
-        _require_reference(name or field, expected)
+    def fn(output: Any, expected: Any) -> float:
+        out, exp = as_mapping(output), as_mapping(expected)
+        require_reference(name or field, expected)
         if out is None or exp is None or field not in exp or field not in out:
             return missing
         if exp[field] is None:
             # An explicit null is a label here ("this field should be empty"),
             # unlike a row with no `expected` at all.
-            return 1.0 if out[field] is None or _to_text(out[field]).strip() == "" else 0.0
+            return 1.0 if out[field] is None or to_text(out[field]).strip() == "" else 0.0
         return inner(out[field], exp[field])
 
-    return Metric(name or field, _fn, structural=True)
+    return Metric(name or field, fn, structural=True)
 
 
 def field_metrics(fields: Sequence[str], **options: Any) -> list[Metric]:
@@ -1038,19 +1038,19 @@ def levenshtein_ratio() -> Metric:
     moved can be under-credited, never over-credited.
     """
 
-    def _fn(output: Any, expected: Any) -> float:
-        _require_reference("levenshtein_ratio", expected)
+    def fn(output: Any, expected: Any) -> float:
+        require_reference("levenshtein_ratio", expected)
         a, b = normalize_text(output), normalize_text(expected)
         if not a and not b:
             return 1.0
-        dist = _levenshtein(a, b)
+        dist = levenshtein(a, b)
         longest = max(len(a), len(b))
         return 1.0 - dist / longest if longest else 1.0
 
-    return Metric("levenshtein_ratio", _fn)
+    return Metric("levenshtein_ratio", fn)
 
 
-def _row_checks(
+def row_checks(
     example: Any, default: Metric | None, judge: Metric | None, cache: dict[Any, Metric]
 ) -> list[Metric]:
     meta = getattr(example, "metadata", None) or {}
@@ -1062,7 +1062,7 @@ def _row_checks(
     items = spec if isinstance(spec, (list, tuple)) else [spec]
     if not items:
         raise ValueError("example declares an empty check list")
-    return [_resolve_check(item, judge, cache, untrusted=True) for item in items]
+    return [resolve_check(item, judge, cache, untrusted=True) for item in items]
 
 
 def checks(
@@ -1109,12 +1109,12 @@ def checks(
     """
     if aggregate not in ("min", "mean"):
         raise ValueError(f"aggregate must be 'min' or 'mean', got {aggregate!r}")
-    judge_metric = _judge_check_metric(judge)
-    resolved_default = None if default is None else _resolve_check(default, judge_metric, {})
+    judge_metric = judge_check_metric(judge)
+    resolved_default = None if default is None else resolve_check(default, judge_metric, {})
     cache: dict[Any, Metric] = _MetricCache()
 
-    def _fn(output: Any, expected: Any, example: Any = None) -> float:
-        metric_list = _row_checks(example, resolved_default, judge_metric, cache)
+    def fn(output: Any, expected: Any, example: Any = None) -> float:
+        metric_list = row_checks(example, resolved_default, judge_metric, cache)
         # The dispatcher is marked structural, so the harness hands it the
         # *payload*. A row asking for a text check wants text, so flatten for
         # those and only those -- the row is the only thing that knows, and it
@@ -1127,13 +1127,13 @@ def checks(
         ]
         return min(scores) if aggregate == "min" else sum(scores) / len(scores)
 
-    return Metric("checks", _fn, needs_example=True, structural=True)
+    return Metric("checks", fn, needs_example=True, structural=True)
 
 
 _JUDGE_CHECK_NAMES = ("judge", "llm_judge")
 
 
-def _judge_check_metric(judge: Any) -> Metric | None:
+def judge_check_metric(judge: Any) -> Metric | None:
     """Coerce the ``judge`` argument of :func:`checks` into a Metric (or None)."""
     if judge is None:
         return None
@@ -1143,7 +1143,7 @@ def _judge_check_metric(judge: Any) -> Metric | None:
     return coerce_metric(judge, default_name="judge")
 
 
-def _check_options(spec: Any) -> tuple[str, dict[str, Any]]:
+def check_options(spec: Any) -> tuple[str, dict[str, Any]]:
     if isinstance(spec, str):
         return spec, {}
     if not isinstance(spec, dict):
@@ -1155,7 +1155,7 @@ def _check_options(spec: Any) -> tuple[str, dict[str, Any]]:
     return name, params
 
 
-def _check_key(name: str, params: dict[str, Any]) -> Any:
+def check_key(name: str, params: dict[str, Any]) -> Any:
     try:
         key = (name, tuple(sorted(params.items())))
         hash(key)
@@ -1164,7 +1164,7 @@ def _check_key(name: str, params: dict[str, Any]) -> Any:
         return None
 
 
-def _resolve_check(
+def resolve_check(
     spec: Any,
     judge_metric: Metric | None,
     cache: dict[Any, Metric],
@@ -1174,14 +1174,14 @@ def _resolve_check(
     """Resolve a check and bound any regex read from a dataset row."""
     if callable(spec):
         return coerce_metric(spec)
-    spec, params = _check_options(spec)
+    spec, params = check_options(spec)
     if spec in _JUDGE_CHECK_NAMES:
         if judge_metric is None:
             raise ValueError(
                 f"example declares check {spec!r} but checks() was built without a judge"
             )
         return judge_metric
-    key = _check_key(spec, params)
+    key = check_key(spec, params)
     if key is not None and key in cache:
         return cache[key]
     factory = metric_factory(spec)
@@ -1272,7 +1272,7 @@ def get_metric(name: str) -> Metric:
 
 #: A number as written in prose. The sign only counts when it is not glued to
 #: a preceding word or digit, so the ``-01`` inside ``2024-01-05`` is not read
-#: as minus one. Separators are captured raw and resolved by `_parse_number`.
+#: as minus one. Separators are captured raw and resolved by `parse_number`.
 _NUMBER_RE = re.compile(
     r"(?<![\w.])[-+−]?(?:\d+(?:[.,]\d+)*|[.,]\d+)(?:[eE][-+]?\d+)?|\d+(?:[.,]\d+)*"
 )
@@ -1281,7 +1281,7 @@ _NUMBER_RE = re.compile(
 _ANSWER_MARKER = re.compile(r"(?:answer|result|total|final|=|≈|is\s*:)", re.IGNORECASE)
 
 
-def _parse_number(token: str) -> float | None:
+def parse_number(token: str) -> float | None:
     """Resolve one regex match into a float, deciding what each separator means.
 
     A comma followed by exactly three digits is a thousands separator
@@ -1323,33 +1323,33 @@ def _parse_number(token: str) -> float | None:
         return None
 
 
-def _numbers_in(text: str) -> list[tuple[int, float]]:
+def numbers_in(text: str) -> list[tuple[int, float]]:
     found: list[tuple[int, float]] = []
     for match in _NUMBER_RE.finditer(text):
-        value = _parse_number(match.group(0))
+        value = parse_number(match.group(0))
         if value is not None and math.isfinite(value):
             found.append((match.start(), value))
     return found
 
 
-def _extract_number(value: Any) -> float | None:
+def extract_number(value: Any) -> float | None:
     """The reference number: the value itself, or the first number in its text."""
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
         return float(value)
-    numbers = _numbers_in(unicodedata.normalize("NFKC", _to_text(value)))
+    numbers = numbers_in(unicodedata.normalize("NFKC", to_text(value)))
     return numbers[0][1] if numbers else None
 
 
-def _output_numbers(value: Any, which: str) -> list[float]:
+def output_numbers(value: Any, which: str) -> list[float]:
     """The candidate answer number(s) in an output, per ``which``."""
     if isinstance(value, bool):
         return []
     if isinstance(value, (int, float)):
         return [float(value)] if math.isfinite(float(value)) else []
-    text = unicodedata.normalize("NFKC", _to_text(value))
-    numbers = _numbers_in(text)
+    text = unicodedata.normalize("NFKC", to_text(value))
+    numbers = numbers_in(text)
     if not numbers:
         return []
     if which == "any":
@@ -1367,7 +1367,7 @@ def _output_numbers(value: Any, which: str) -> list[float]:
     return [numbers[-1][1]]
 
 
-def _as_mapping(value: Any) -> dict[str, Any] | None:
+def as_mapping(value: Any) -> dict[str, Any] | None:
     """Coerce a structured output to a mapping, or ``None`` if it is not one.
 
     Accepts a dict, a JSON string, and a **model or dataclass**. The last matters
@@ -1379,15 +1379,15 @@ def _as_mapping(value: Any) -> dict[str, Any] | None:
     if isinstance(value, dict):
         return value
     if isinstance(value, str):
-        return _mapping_from_text(value)
+        return mapping_from_text(value)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         try:
             return {f.name: getattr(value, f.name, None) for f in dataclasses.fields(value)}
         except Exception:
             return None
     # Any object offering a dump. Deliberately more permissive than the
-    # security-side `_structured_fields`, and matched to
-    # `extractors._model_to_dict` so the two agree: there, an unconvertible
+    # security-side `structured_fields`, and matched to
+    # `extractors.model_to_dict` so the two agree: there, an unconvertible
     # object would silently reach a metric as itself; here the worst case is a
     # surprising score, never a missed screen.
     for attr in ("model_dump", "dict"):
@@ -1402,7 +1402,7 @@ def _as_mapping(value: Any) -> dict[str, Any] | None:
     return None
 
 
-def _mapping_from_text(text: str) -> dict[str, Any] | None:
+def mapping_from_text(text: str) -> dict[str, Any] | None:
     """Parse a JSON object out of model text: bare, fenced, or embedded in prose.
 
     Models wrap structured answers in a ```` ```json ```` fence or a sentence
@@ -1411,9 +1411,9 @@ def _mapping_from_text(text: str) -> dict[str, Any] | None:
     """
     import json
 
-    from .extractors import _parse_json
+    from .extractors import parse_json
 
-    parsed = _parse_json(text)
+    parsed = parse_json(text)
     if isinstance(parsed, dict):
         return parsed
     start, end = text.find("{"), text.rfind("}")
@@ -1427,8 +1427,8 @@ def _mapping_from_text(text: str) -> dict[str, Any] | None:
 
 
 #: ``len(a) * len(b)`` up to which ``levenshtein_ratio`` is exact (the
-#: bit-parallel path, see :func:`_levenshtein_exact`). Past it the computation
-#: is confined to a diagonal band (see :func:`_levenshtein`).
+#: bit-parallel path, see :func:`levenshtein_exact`). Past it the computation
+#: is confined to a diagonal band (see :func:`levenshtein`).
 LEVENSHTEIN_EXACT_CELLS = 10_000_000_000
 
 #: Cells the banded fallback may fill; these are Python-level cells, so the
@@ -1436,7 +1436,7 @@ LEVENSHTEIN_EXACT_CELLS = 10_000_000_000
 LEVENSHTEIN_BAND_CELLS = 5_000_000
 
 
-def _levenshtein(a: str, b: str, *, max_cells: int | None = None) -> int:
+def levenshtein(a: str, b: str, *, max_cells: int | None = None) -> int:
     """Edit distance between ``a`` and ``b``; banded past ``max_cells``.
 
     Within the budget (``len(a) * len(b) <= max_cells``, default
@@ -1470,13 +1470,13 @@ def _levenshtein(a: str, b: str, *, max_cells: int | None = None) -> int:
     n, m = len(a), len(b)
     budget = LEVENSHTEIN_EXACT_CELLS if max_cells is None else max_cells
     if n * m <= budget:
-        return _levenshtein_exact(a, b)
+        return levenshtein_exact(a, b)
     if max_cells is None:
         budget = LEVENSHTEIN_BAND_CELLS
-    return _levenshtein_banded(a, b, max(1, budget // (2 * n)))
+    return levenshtein_banded(a, b, max(1, budget // (2 * n)))
 
 
-def _levenshtein_exact(a: str, b: str) -> int:
+def levenshtein_exact(a: str, b: str) -> int:
     """Exact edit distance, bit-parallel (Myers 1999, in Hyyro's formulation).
 
     ``b`` (the shorter string) becomes one bit per character of an arbitrary-
@@ -1509,7 +1509,7 @@ def _levenshtein_exact(a: str, b: str) -> int:
     return score
 
 
-def _levenshtein_banded(a: str, b: str, half_width: int) -> int:
+def levenshtein_banded(a: str, b: str, half_width: int) -> int:
     """Edit distance restricted to a band around the (scaled) diagonal.
 
     ``a`` is the longer string. Row ``i`` fills columns within ``half_width``

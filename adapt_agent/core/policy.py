@@ -32,20 +32,20 @@ class ConditionEvaluationError(Exception):
     """
 
 
-def _count_nodes(tree: ast.AST) -> int:
+def count_nodes(tree: ast.AST) -> int:
     """Count the total number of AST nodes in ``tree``."""
     return sum(1 for _ in ast.walk(tree))
 
 
 @lru_cache(maxsize=1024)
-def _parse_condition(condition: str) -> ast.Expression:
+def parse_condition(condition: str) -> ast.Expression:
     """Cache AST parsing for policy conditions.
 
     Raises:
         ValueError: if the parsed condition exceeds ``MAX_CONDITION_NODES`` nodes.
     """
     tree = ast.parse(condition, mode="eval")
-    node_count = _count_nodes(tree)
+    node_count = count_nodes(tree)
     if node_count > MAX_CONDITION_NODES:
         raise ValueError(
             f"Condition node count {node_count} exceeds maximum allowed "
@@ -70,10 +70,10 @@ REQUIRE_APPROVAL = "require_approval"
 
 
 @lru_cache(maxsize=1024)
-def _condition_names(condition: str) -> frozenset[str]:
+def condition_names(condition: str) -> frozenset[str]:
     """The bare names a condition references (``state``, ``message``, ``tool``)."""
     try:
-        tree = _parse_condition(condition)
+        tree = parse_condition(condition)
     except Exception:
         return frozenset()
     return frozenset(node.id for node in ast.walk(tree) if isinstance(node, ast.Name))
@@ -100,9 +100,9 @@ _SUMMARY_MAX_STR = 64
 _SUMMARY_SCALAR_KEYS = ("role", "name")
 
 
-def _is_tool_rule(rule: PolicyRule) -> bool:
+def is_tool_rule(rule: PolicyRule) -> bool:
     """Whether ``rule`` is scoped to tool calls (its condition names ``tool``)."""
-    return TOOL_SCOPE in _condition_names(rule["condition"])
+    return TOOL_SCOPE in condition_names(rule["condition"])
 
 
 _SUPPORTED_NODES: tuple[type[ast.AST], ...] = (
@@ -126,7 +126,7 @@ _SUPPORTED_NODES: tuple[type[ast.AST], ...] = (
 )
 
 
-def _max_eval_depth(tree: ast.AST) -> int:
+def max_eval_depth(tree: ast.AST) -> int:
     """Deepest level the evaluator would reach, counting only evaluated nodes.
 
     Mirrors ``_eval_node``: operator and context nodes (``Load``, ``Add``, ...)
@@ -167,12 +167,12 @@ def validate_condition(condition: str) -> None:
             ``state``/``message``/``tool``.
     """
     try:
-        tree = _parse_condition(condition)
+        tree = parse_condition(condition)
     except SyntaxError as exc:
         raise ValueError(f"Condition is not a valid expression: {exc.msg}") from exc
     except (RecursionError, MemoryError) as exc:
         raise ValueError("Condition is too deeply nested to parse") from exc
-    if _max_eval_depth(tree) > MAX_EVAL_DEPTH:
+    if max_eval_depth(tree) > MAX_EVAL_DEPTH:
         raise ValueError(
             f"Condition is nested deeper than the evaluator's limit of {MAX_EVAL_DEPTH} "
             "levels and could never be evaluated"
@@ -216,7 +216,7 @@ _EQUALITY_OPS = (ast.Eq, ast.NotEq)
 _PLAIN_CONTAINERS = (list, tuple, set, frozenset, dict)
 
 
-def _bool_meets_number(left: Any, right: Any) -> bool:
+def bool_meets_number(left: Any, right: Any) -> bool:
     """Whether exactly one side is a bool and the other an int or float."""
     if isinstance(left, bool) == isinstance(right, bool):
         return False
@@ -374,7 +374,7 @@ class PolicyEnforcer:
         # other than ``state``/``message``. Such a rule is vacuous: it would
         # never fire (fail-open) or fire on everything (fail-closed).
         validate_condition(condition)
-        if action == REQUIRE_APPROVAL and TOOL_SCOPE not in _condition_names(condition):
+        if action == REQUIRE_APPROVAL and TOOL_SCOPE not in condition_names(condition):
             raise ValueError(
                 f"Action {REQUIRE_APPROVAL!r} needs a tool-scoped rule (a condition that "
                 f"names {TOOL_SCOPE!r}): a framework can pause a tool call for approval, "
@@ -467,7 +467,7 @@ class PolicyEnforcer:
         context = {"message": message}
 
         for rule_name, rule in tuple(self._rules.items()):
-            if _is_tool_rule(rule):
+            if is_tool_rule(rule):
                 continue  # scoped to check_tool; `tool` is never in scope here
             if self._check_rule(rule_name, rule, context):
                 violations.append(rule_name)
@@ -490,7 +490,7 @@ class PolicyEnforcer:
         context = {"state": state}
 
         for rule_name, rule in tuple(self._rules.items()):
-            if _is_tool_rule(rule):
+            if is_tool_rule(rule):
                 continue  # scoped to check_tool; `tool` is never in scope here
             if self._check_rule(rule_name, rule, context):
                 violations.append(rule_name)
@@ -543,7 +543,7 @@ class PolicyEnforcer:
         context: dict[Any, Any] = {"tool": tool, "state": state if state is not None else {}}
 
         for rule_name, rule in tuple(self._rules.items()):
-            if not _is_tool_rule(rule):
+            if not is_tool_rule(rule):
                 continue
             if self._check_rule(rule_name, rule, context):
                 violations.append(rule_name)
@@ -583,7 +583,7 @@ class PolicyEnforcer:
         outcomes: dict[str, str] = {}
         for rule_name, rule in tuple(self._rules.items()):
             try:
-                tree = _parse_condition(rule["condition"])
+                tree = parse_condition(rule["condition"])
                 fired = bool(self._eval_node(tree.body, context))
             except Exception:
                 outcomes[rule_name] = "error"
@@ -669,7 +669,7 @@ class PolicyEnforcer:
         simply never violated.
         """
         try:
-            tree = _parse_condition(condition)
+            tree = parse_condition(condition)
             return "violation" if self._eval_node(tree.body, context) else "pass"
         except Exception as e:
             label = f" for rule '{rule_name}'" if rule_name else ""
@@ -792,10 +792,10 @@ class PolicyEnforcer:
                 # found it. Same answer as for orderings: mixing the two kinds
                 # is an error, not a verdict.
                 if op_type in _EQUALITY_OPS:
-                    if _bool_meets_number(left, right):
+                    if bool_meets_number(left, right):
                         raise ValueError("Comparison mixes a bool with a number")
                 elif isinstance(right, _PLAIN_CONTAINERS) and any(
-                    _bool_meets_number(left, member) for member in right
+                    bool_meets_number(left, member) for member in right
                 ):
                     raise ValueError("Membership test mixes a bool with a number")
                 if not self._OPERATORS[op_type](left, right):

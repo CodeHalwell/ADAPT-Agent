@@ -31,7 +31,7 @@ from adapt_agent.optimization.introspection import (
 from adapt_agent.optimization.parameters import Parameter, ParameterKind
 
 
-def _predicate(obj: Any) -> bool:
+def predicate(obj: Any) -> bool:
     """A Crew or standalone Agent exposes kickoff and its own configuration."""
     try:
         if not callable(getattr(obj, "kickoff", None)):
@@ -47,7 +47,7 @@ def _predicate(obj: Any) -> bool:
         return False
 
 
-def _slug(text: Any) -> str | None:
+def slug(text: Any) -> str | None:
     """Slugify a role string (lowercase, spaces -> underscores). ``None`` if empty."""
     if not isinstance(text, str):
         return None
@@ -55,7 +55,7 @@ def _slug(text: Any) -> str | None:
     return slug or None
 
 
-def _introspect_llm(llm: Any, component: str) -> list[Parameter]:
+def introspect_llm(llm: Any, component: str) -> list[Parameter]:
     """Introspect an LLM *object* held on an agent's ``llm`` attribute."""
     params: list[Parameter] = []
     model = bind_attr(llm, "model", f"{component}.model", ParameterKind.MODEL, component=component)
@@ -94,7 +94,7 @@ def _introspect_llm(llm: Any, component: str) -> list[Parameter]:
     return params
 
 
-def _template_prompt(obj: Any, field: str, name: str, component: str) -> Parameter | None:
+def template_prompt(obj: Any, field: str, name: str, component: str) -> Parameter | None:
     """Bind a prompt field CrewAI re-renders from a remembered template.
 
     ``Crew.kickoff(inputs=...)`` interpolates ``{variables}`` into ``role`` /
@@ -117,41 +117,41 @@ def _template_prompt(obj: Any, field: str, name: str, component: str) -> Paramet
     if field == "description":
         stashes.append("_input_description")
 
-    def _live_stashes() -> list[str]:
+    def live_stashes() -> list[str]:
         # "" marks an unknown caller text (see Task._input_description), not a template.
         return [n for n in stashes if getattr(obj, n, None) not in (None, "")]
 
-    def _getter() -> Any:
-        for stash in _live_stashes():
+    def getter() -> Any:
+        for stash in live_stashes():
             return getattr(obj, stash)
         return getattr(obj, field, None)
 
-    def _setter(value: Any) -> None:
+    def setter(value: Any) -> None:
         if not isinstance(value, str):
             raise TypeError(f"{name} must be a str, got {type(value).__name__}")
         setattr(obj, field, value)
-        for stash in _live_stashes():
+        for stash in live_stashes():
             setattr(obj, stash, value)
-        if _getter() != value:
+        if getter() != value:
             raise RuntimeError(f"writing {name} did not change what the next kickoff renders")
 
     return Parameter(
         name=name,
         kind=ParameterKind.PROMPT,
-        value=_getter(),
-        getter=_getter,
-        setter=_setter,
+        value=getter(),
+        getter=getter,
+        setter=setter,
         component=component,
         metadata={"source": f"attr:{field}"},
     )
 
 
-def _introspect_agent(agent: Any, component: str, clients: set[int]) -> list[Parameter]:
+def introspect_agent(agent: Any, component: str, clients: set[int]) -> list[Parameter]:
     """Introspect a single CrewAI ``Agent``."""
     params: list[Parameter] = []
 
     prompts = [
-        _template_prompt(agent, field, f"{component}.{field}", component)
+        template_prompt(agent, field, f"{component}.{field}", component)
         for field in ("role", "goal", "backstory")
     ]
     params.extend(p for p in prompts if p is not None)
@@ -165,7 +165,7 @@ def _introspect_agent(agent: Any, component: str, clients: set[int]) -> list[Par
             params.append(model)
     elif llm is not None and id(llm) not in clients:
         clients.add(id(llm))
-        params.extend(_introspect_llm(llm, component))
+        params.extend(introspect_llm(llm, component))
 
     current_tools = getattr(agent, "tools", None)
     tools = bind_attr(
@@ -214,7 +214,7 @@ def _introspect_agent(agent: Any, component: str, clients: set[int]) -> list[Par
     return params
 
 
-def _unique_component(component: str, index: int, used: set[str]) -> str:
+def unique_component(component: str, index: int, used: set[str]) -> str:
     """Return ``component``, suffixed with the positional index while taken.
 
     Two tasks may share a name (or names that slug identically), and a name
@@ -231,55 +231,53 @@ def _unique_component(component: str, index: int, used: set[str]) -> str:
     return candidate
 
 
-def _introspect_task(task: Any, index: int, used: set[str]) -> list[Parameter]:
+def introspect_task(task: Any, index: int, used: set[str]) -> list[Parameter]:
     """Introspect a single CrewAI ``Task``.
 
     A task with a ``name`` is namespaced under it (slugged): the name survives
     reordering the task list, where a positional ``task_<index>`` silently
     rebinds every exported config to a different task. Nameless tasks keep the
     positional fallback, and a component already claimed by an earlier task is
-    disambiguated with the positional index (see :func:`_unique_component`).
+    disambiguated with the positional index (see :func:`unique_component`).
     """
-    component = _unique_component(
-        _slug(getattr(task, "name", None)) or f"task_{index}", index, used
-    )
+    component = unique_component(slug(getattr(task, "name", None)) or f"task_{index}", index, used)
     candidates = [
-        _template_prompt(task, field, f"{component}.{field}", component)
+        template_prompt(task, field, f"{component}.{field}", component)
         for field in ("description", "expected_output")
     ]
     return [p for p in candidates if p is not None]
 
 
-def _introspect(obj: Any) -> list[Parameter]:
+def introspect(obj: Any) -> list[Parameter]:
     """Bind a standalone agent or walk the agents and tasks of a crew."""
     params: list[Parameter] = []
     try:
         if getattr(obj, "agents", None) is None:
-            return _introspect_agent(obj, _slug(obj.role) or "agent_0", set())
+            return introspect_agent(obj, slug(obj.role) or "agent_0", set())
         tasks = getattr(obj, "tasks", None) or []
         agents = list(obj.agents)
         agents.append(getattr(obj, "manager_agent", None))
         agents.extend(getattr(task, "agent", None) for task in tasks)
         entries = (
-            (_slug(getattr(agent, "role", None)) or f"agent_{i}", agent)
+            (slug(getattr(agent, "role", None)) or f"agent_{i}", agent)
             for i, agent in enumerate(agents)
             if agent is not None
         )
         clients: set[int] = set()
         for component, agent in named_components(entries):
-            params.extend(_introspect_agent(agent, component, clients))
+            params.extend(introspect_agent(agent, component, clients))
         used_task_components: set[str] = set()
         seen: set[int] = set()
         for i, task in enumerate(tasks):
             if id(task) not in seen:
                 seen.add(id(task))
-                params.extend(_introspect_task(task, i, used_task_components))
+                params.extend(introspect_task(task, i, used_task_components))
     except Exception:
         return params
     return params
 
 
-register("crewai", _predicate, _introspect)
+register("crewai", predicate, introspect)
 
 
-__all__ = ["_predicate", "_introspect"]
+__all__ = ["predicate", "introspect"]

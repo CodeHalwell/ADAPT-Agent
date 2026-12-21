@@ -167,7 +167,7 @@ class OptimizableAgent:
         accepts plain strings and Microsoft workflows get fresh sessions per row.
         See the class docstring for ``exclude``/``replace``.
         """
-        run = runner if runner is not None else _default_agent_runner(agent)
+        run = runner if runner is not None else default_agent_runner(agent)
         return cls(
             run,
             parameters=parameters,
@@ -200,9 +200,9 @@ class OptimizableAgent:
 
     @staticmethod
     def _infer_runner(components: dict[str, Any]) -> Callable[[Any], Any]:
-        runnable = [obj for obj in components.values() if _is_runnable(obj)]
+        runnable = [obj for obj in components.values() if is_runnable(obj)]
         if len(runnable) == 1:
-            return _default_agent_runner(runnable[0])
+            return default_agent_runner(runnable[0])
         raise ValueError(
             "Could not infer a runner: supply `runner=` explicitly. A runner is "
             "only inferred when exactly one component is directly runnable "
@@ -362,7 +362,7 @@ class OptimizableAgent:
         )
 
 
-def _default_agent_runner(agent: Any) -> Callable[[Any], Any]:
+def default_agent_runner(agent: Any) -> Callable[[Any], Any]:
     """Resolve how to drive ``agent`` when the caller supplied no runner.
 
     Frameworks whose agent objects are only drivable through separate machinery
@@ -389,7 +389,7 @@ def _default_agent_runner(agent: Any) -> Callable[[Any], Any]:
     return resolve_runner(agent)
 
 
-def _is_runnable(obj: Any) -> bool:
+def is_runnable(obj: Any) -> bool:
     from adapt_agent.optimization.runners import delegated_framework
 
     if callable(obj) or delegated_framework(obj) is not None:
@@ -444,7 +444,7 @@ def wrap(
         return target
     if components is not None:
         if runner is None and target is not None:
-            runner = _default_agent_runner(target)
+            runner = default_agent_runner(target)
         return OptimizableAgent.from_components(
             components,
             runner=runner,

@@ -76,7 +76,7 @@ def make_runner(agent: Agent):
     return run
 
 
-def _extract_fence(prompt: str, label: str) -> str:
+def extract_fence(prompt: str, label: str) -> str:
     """Pull the text inside a <label>...</label> fence the judge builds."""
     start = prompt.find(f"<{label}>")
     end = prompt.find(f"</{label}>")
@@ -101,7 +101,7 @@ def deterministic_judge_stub(prompt: str) -> str:
     """
     if "CURRENT INSTRUCTION:" in prompt:
         return "Answer with ONLY the capital city name, nothing else."
-    response = _extract_fence(prompt, "response")
+    response = extract_fence(prompt, "response")
     score = 9 if response and " " not in response else 2
     return f'{{"score": {score}, "pass": {str(score >= 6).lower()}, "reasoning": "auto"}}'
 

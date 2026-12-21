@@ -133,7 +133,7 @@ def delete_db(name: str) -> str:
 
 
 @pytest.fixture(autouse=True)
-def _clear_runs() -> Iterator[None]:
+def clear_runs() -> Iterator[None]:
     RAN.clear()
     yield
     RAN.clear()
@@ -248,7 +248,7 @@ def test_poisoned_result_aborts_before_the_next_model_call_in_raise_mode():
 THREAD = {"configurable": {"thread_id": "t1"}}
 
 
-def _paused(m: ScriptModel, **kw: Any) -> tuple[Any, Any]:
+def paused(m: ScriptModel, **kw: Any) -> tuple[Any, Any]:
     g = agent(m, [delete_db], tool_policy=ASK, checkpointer=InMemorySaver(), **kw)
     out = g.invoke(user("drop prod"), THREAD)
     return g, out
@@ -256,7 +256,7 @@ def _paused(m: ScriptModel, **kw: Any) -> tuple[Any, Any]:
 
 def test_ask_interrupts_with_a_hitl_compatible_payload_and_nothing_runs():
     m = model(call("delete_db", {"name": "prod"}), AIMessage(content="done"))
-    _, out = _paused(m)
+    _, out = paused(m)
     assert RAN == []
     (pending,) = out["__interrupt__"]
     value = pending.value
@@ -274,7 +274,7 @@ def test_ask_interrupts_with_a_hitl_compatible_payload_and_nothing_runs():
 )
 def test_approved_ask_runs_the_tool(answer):
     m = model(call("delete_db", {"name": "prod"}), AIMessage(content="done"))
-    g, _ = _paused(m)
+    g, _ = paused(m)
     out = g.invoke(Command(resume=answer), THREAD)
     assert RAN == ["delete_db prod"]
     assert out["messages"][-1].content == "done"
@@ -285,7 +285,7 @@ def test_approved_ask_runs_the_tool(answer):
 )
 def test_rejected_or_unreadable_answer_refuses(answer):
     m = model(call("delete_db", {"name": "prod"}), AIMessage(content="done"))
-    g, _ = _paused(m)
+    g, _ = paused(m)
     g.invoke(Command(resume=answer), THREAD)
     assert RAN == []
     refusal = m.seen[1][-1]
@@ -295,13 +295,13 @@ def test_rejected_or_unreadable_answer_refuses(answer):
 
 def test_edited_arguments_are_rescreened():
     m = model(call("delete_db", {"name": "prod"}), AIMessage(content="done"))
-    g, _ = _paused(m, on_tool_violation="refuse")
+    g, _ = paused(m, on_tool_violation="refuse")
     edit = {"type": "edit", "edited_action": {"name": "delete_db", "args": {"name": "SECRET-9"}}}
     g.invoke(Command(resume=edit), THREAD)
     assert RAN == []
 
     m2 = model(call("delete_db", {"name": "prod"}), AIMessage(content="done"))
-    g2, _ = _paused(m2)
+    g2, _ = paused(m2)
     edit = {"type": "edit", "edited_action": {"name": "delete_db", "args": {"name": "staging"}}}
     g2.invoke(Command(resume=edit), THREAD)
     assert RAN == ["delete_db staging"]
@@ -309,7 +309,7 @@ def test_edited_arguments_are_rescreened():
 
 def test_edit_cannot_switch_tools():
     m = model(call("delete_db", {"name": "prod"}), AIMessage(content="done"))
-    g, _ = _paused(m, on_tool_violation="refuse")
+    g, _ = paused(m, on_tool_violation="refuse")
     edit = {"type": "edit", "edited_action": {"name": "fetch", "args": {"url": "x"}}}
     g.invoke(Command(resume=edit), THREAD)
     assert RAN == []
@@ -330,13 +330,13 @@ def test_ask_without_a_checkpointer_fails_closed(mode):
 
 def test_approvals_disabled_fails_closed_even_with_a_checkpointer():
     m = model(call("delete_db", {"name": "prod"}), AIMessage(content="done"))
-    g, out = _paused(m, approvals=False, on_tool_violation="refuse")
+    g, out = paused(m, approvals=False, on_tool_violation="refuse")
     assert "__interrupt__" not in out and RAN == []
 
 
 def test_approval_args_false_hides_arguments_from_the_approver():
     m = model(call("delete_db", {"name": "prod"}), AIMessage(content="done"))
-    _, out = _paused(m, approval_args=False)
+    _, out = paused(m, approval_args=False)
     value = out["__interrupt__"][0].value
     assert value["args"] == {} and "prod" not in repr(value)
     assert "edit" not in value["review_configs"][0]["allowed_decisions"]
@@ -474,7 +474,7 @@ def test_async_approval_cycle():
 # -- streaming -------------------------------------------------------------------------
 
 
-def _streamed(g: Any, mode: str, **kw: Any) -> str:
+def streamed(g: Any, mode: str, **kw: Any) -> str:
     got: list[str] = []
     try:
         for item in g.stream(user("hi"), stream_mode=mode, **kw):
@@ -487,12 +487,12 @@ def _streamed(g: Any, mode: str, **kw: Any) -> str:
 def test_without_screen_stream_tokens_leak_before_the_block():
     """Pins the documented limitation that `screen_stream=True` exists to close."""
     g = agent(model(AIMessage(content="leaking SECRET-7 now")), [])
-    assert "SECRET-7" in _streamed(g, "messages")
+    assert "SECRET-7" in streamed(g, "messages")
 
 
 def test_screen_stream_never_delivers_a_blocked_response():
     g = agent(model(AIMessage(content="leaking SECRET-7 now")), [], screen_stream=True)
-    assert "SECRET" not in _streamed(g, "messages")
+    assert "SECRET" not in streamed(g, "messages")
 
 
 def test_screen_stream_still_delivers_a_clean_response_whole():
@@ -519,13 +519,13 @@ def test_screen_stream_async():
 def test_updates_stream_never_carries_a_blocked_response():
     # Output is screened inside the model node, before it writes the update.
     g = agent(model(AIMessage(content="leaking SECRET-7 now")), [])
-    assert "SECRET" not in _streamed(g, "updates")
+    assert "SECRET" not in streamed(g, "updates")
 
 
 # -- sub-agents, hand-built graphs, run-level --------------------------------------------
 
 
-def _supervisor(sub: Any, m: ScriptModel) -> Any:
+def make_supervisor(sub: Any, m: ScriptModel) -> Any:
     @tool
     def ask_researcher(question: str) -> str:
         """Delegate to the research sub-agent."""
@@ -538,7 +538,7 @@ def test_sub_agent_with_middleware_is_governed_inside_a_supervisor():
     sub_model = model(call("delete_db", {"name": "prod"}), AIMessage(content="sub done"))
     sub = agent(sub_model, [delete_db], tool_policy=DENY, agent_id="researcher")
     top = model(call("ask_researcher", {"question": "drop prod"}), AIMessage(content="top done"))
-    supervisor, _ = _supervisor(sub, top)
+    supervisor, _ = make_supervisor(sub, top)
     with pytest.raises(SecurityBlockedError) as info:
         supervisor.invoke(user("go"))
     assert RAN == [] and "[researcher]" in str(info.value)
@@ -548,7 +548,7 @@ def test_refusing_sub_agent_lets_the_supervisor_finish():
     sub_model = model(call("delete_db", {"name": "prod"}), AIMessage(content="could not"))
     sub = agent(sub_model, [delete_db], tool_policy=DENY, on_tool_violation="refuse")
     top = model(call("ask_researcher", {"question": "drop prod"}), AIMessage(content="top done"))
-    supervisor, _ = _supervisor(sub, top)
+    supervisor, _ = make_supervisor(sub, top)
     assert supervisor.invoke(user("go"))["messages"][-1].content == "top done"
     assert RAN == [] and "could not" in texts(top.seen[1])
 
@@ -558,7 +558,7 @@ def test_run_level_callback_reaches_an_ungoverned_sub_agent():
         model(call("delete_db", {"name": "prod"}), AIMessage(content="x")), [delete_db]
     )
     top = model(call("ask_researcher", {"question": "drop"}), AIMessage(content="top done"))
-    supervisor, _ = _supervisor(sub, top)
+    supervisor, _ = make_supervisor(sub, top)
     handler = governance_callback_handler(tool_policy=DENY)
     with pytest.raises(SecurityBlockedError):
         supervisor.invoke(user("go"), {"callbacks": [handler]})
@@ -749,7 +749,7 @@ class _Counting(Firewall):
         return super().check_input(text)
 
 
-def _looping(counting: Firewall) -> Any:
+def looping(counting: Firewall) -> Any:
     script = [call("fetch", {"url": f"u{i}"}, id=f"c{i}") for i in range(4)]
     m = model(*script, AIMessage(content="done"))
     return create_agent(m, [fetch], middleware=[governance_middleware(firewall=counting)]), m
@@ -758,7 +758,7 @@ def _looping(counting: Firewall) -> Any:
 def test_the_model_layer_reads_each_message_once_over_a_tool_loop(monkeypatch):
     monkeypatch.setattr(fetch, "func", lambda url: f"clean page {url}")
     counting = _Counting()
-    graph, m = _looping(counting)
+    graph, m = looping(counting)
     graph.invoke(user("the one user message"))
     assert len(m.seen) == 5  # five model calls, each sent the whole history
     assert counting.seen.count("the one user message") == 1
@@ -781,7 +781,7 @@ def test_async_model_and_tool_screens_run_off_the_event_loop(monkeypatch):
 
     monkeypatch.setattr(fetch, "func", lambda url: f"clean page {url}")
     counting = _Counting()
-    graph, _ = _looping(counting)
+    graph, _ = looping(counting)
 
     async def main() -> int:
         await graph.ainvoke(user("hi"))
@@ -805,7 +805,7 @@ def test_the_adapter_does_not_block_a_graph_for_returning_its_own_input():
         LangGraphAdapter(firewall=fw).wrap_agent(leaky).execute(user("hi"))
 
 
-def _echo_graph(node: Any) -> Any:
+def echo_graph(node: Any) -> Any:
     builder = StateGraph(MessagesState)
     builder.add_node("n", node)
     builder.add_edge(START, "n")
@@ -813,7 +813,7 @@ def _echo_graph(node: Any) -> Any:
     return builder.compile()
 
 
-def _output_only_firewall() -> Firewall:
+def output_only_firewall() -> Firewall:
     fw = Firewall()
     fw.add_blocked_pattern(r"SECRET-TOKEN")
     fw.check_input = lambda text: True  # type: ignore[method-assign]
@@ -822,8 +822,8 @@ def _output_only_firewall() -> Firewall:
 
 def test_a_values_stream_is_not_blocked_for_restating_the_callers_input():
     asked = {"messages": [{"role": "user", "content": "never print SECRET-TOKEN", "id": "u1"}]}
-    graph = _echo_graph(lambda state: {"messages": [AIMessage("I will not")]})
-    governed = LangGraphAdapter(firewall=_output_only_firewall()).wrap_agent(graph)
+    graph = echo_graph(lambda state: {"messages": [AIMessage("I will not")]})
+    governed = LangGraphAdapter(firewall=output_only_firewall()).wrap_agent(graph)
     governed.execute(dict(asked))
     # Every `values` event restates the input: execute() passed, so must this.
     events = list(governed.stream(dict(asked), stream_mode="values"))
@@ -834,10 +834,10 @@ def test_a_values_stream_is_not_blocked_for_restating_the_callers_input():
 
     assert asyncio.run(collect())[-1]["messages"][-1].content == "I will not"
 
-    leaky = _echo_graph(lambda state: {"messages": [AIMessage("it is SECRET-TOKEN")]})
+    leaky = echo_graph(lambda state: {"messages": [AIMessage("it is SECRET-TOKEN")]})
     with pytest.raises(SecurityBlockedError):
         list(
-            LangGraphAdapter(firewall=_output_only_firewall())
+            LangGraphAdapter(firewall=output_only_firewall())
             .wrap_agent(leaky)
             .stream(dict(asked), stream_mode="values")
         )
@@ -853,7 +853,7 @@ def test_a_rewritten_input_message_is_screened_for_what_it_gained(question: str)
         )
         return {"messages": [smuggled, AIMessage("ok")]}
 
-    governed = LangGraphAdapter(firewall=_output_only_firewall()).wrap_agent(_echo_graph(rewrite))
+    governed = LangGraphAdapter(firewall=output_only_firewall()).wrap_agent(echo_graph(rewrite))
     with pytest.raises(SecurityBlockedError):
         governed.execute({"messages": [{"role": "user", "content": question, "id": "u1"}]})
 
@@ -868,7 +868,7 @@ def test_astream_screens_its_input_off_the_event_loop():
             threads.add(threading.get_ident())
             return super().check_input(text)
 
-    graph = _echo_graph(lambda state: {"messages": [AIMessage("ok")]})
+    graph = echo_graph(lambda state: {"messages": [AIMessage("ok")]})
     governed = LangGraphAdapter(firewall=Recording()).wrap_agent(graph)
 
     async def main() -> int:

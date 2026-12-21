@@ -79,7 +79,7 @@ from adapt_agent.optimization.providers import (
 _JUDGE_KW = frozenset(inspect.signature(LLMJudge.__init__).parameters) - {"self", "complete"}
 
 
-def _split_kwargs(kwargs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+def split_kwargs(kwargs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Partition kwargs into (judge_kwargs, provider_kwargs)."""
     judge_kw = {k: kwargs.pop(k) for k in list(kwargs) if k in _JUDGE_KW}
     return judge_kw, kwargs
@@ -104,7 +104,7 @@ class ProviderJudge(LLMJudge):
     default_model: str | None = None
 
     def __init__(self, model: str | None = None, **kwargs: Any):
-        judge_kw, provider_kw = _split_kwargs(dict(kwargs))
+        judge_kw, provider_kw = split_kwargs(dict(kwargs))
         # Model precedence (explicit): the positional/explicit ``model`` argument
         # wins over a ``model=`` passed inside ``**kwargs``, which in turn wins
         # over the class :attr:`default_model`. Passing ``model=`` both

@@ -177,7 +177,7 @@ settings a provider actually accepts:
   Anthropic's newer API version rejects sampling parameters on every model, and
   recent models accept only the defaults anyway.
 - **OpenAI-compatible models:** `temperature` is included unless
-  `_model_rejects_sampling(model)` says the model refuses it.
+  `model_rejects_sampling(model)` says the model refuses it.
 
 Any other setting passes through to the API untouched.
 

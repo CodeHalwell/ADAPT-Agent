@@ -42,11 +42,11 @@ from adapt_agent.core.messages import ToolSpec, ToolUseBlock
 from adapt_agent.harness.run_context import RunContext, is_run_context
 from adapt_agent.harness.tools import (
     ToolDefinitionError,
-    _coerce,
-    _schema,
-    _short_error,
-    _signature_params,
+    coerce,
     render_result,
+    short_error,
+    signature_params,
+    type_schema,
     validate,
 )
 
@@ -133,9 +133,9 @@ class OutputSchema:
         if self.wrapped:
             value = value[WRAPPER]
         try:
-            return _coerce(self.output_type, value)
+            return coerce(self.output_type, value)
         except Exception as exc:  # noqa: BLE001 - reported to the model, which can correct it
-            raise RetryOutput(f"it could not be read: {_short_error(exc)}") from None
+            raise RetryOutput(f"it could not be read: {short_error(exc)}") from None
 
 
 def output_schema(output_type: Any) -> OutputSchema:
@@ -146,7 +146,7 @@ def output_schema(output_type: Any) -> OutputSchema:
     """
     defs: dict[str, Any] = {}
     try:
-        inner = _schema(output_type, defs, "plain", set())
+        inner = type_schema(output_type, defs, "plain", set())
     except ToolDefinitionError as exc:
         raise TypeError(f"output_type {output_type!r} has no JSON Schema form: {exc}") from exc
     wrapped = not (inner.get("type") == "object" and isinstance(inner.get("properties"), dict))
@@ -190,7 +190,7 @@ def as_validators(validators: Iterable[OutputValidator]) -> tuple[OutputValidato
 def takes_context(validator: OutputValidator) -> bool:
     """Whether ``validator``'s first parameter is annotated ``RunContext``, so it
     is called as ``validator(ctx, data)`` rather than ``validator(data)``."""
-    params = [p for key, p in _signature_params(validator).items() if not key.startswith("**")]
+    params = [p for key, p in signature_params(validator).items() if not key.startswith("**")]
     return bool(params) and is_run_context(params[0].annotation)
 
 

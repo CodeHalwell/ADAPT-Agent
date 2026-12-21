@@ -13,11 +13,11 @@ import types
 import pytest
 
 from adapt_agent.optimization.introspection import detect, introspect
-from adapt_agent.optimization.introspection.claude_agent import _predicate
+from adapt_agent.optimization.introspection.claude_agent import predicate
 from adapt_agent.optimization.parameters import ParameterKind
 
 
-def _make_options() -> types.SimpleNamespace:
+def make_options() -> types.SimpleNamespace:
     """A ``ClaudeAgentOptions``-shaped object with a string ``system_prompt``."""
     return types.SimpleNamespace(
         system_prompt="You are a helpful assistant.",
@@ -28,11 +28,11 @@ def _make_options() -> types.SimpleNamespace:
 
 
 def test_detect_routes_to_claude_agent() -> None:
-    assert detect(_make_options()) == "claude_agent"
+    assert detect(make_options()) == "claude_agent"
 
 
 def test_predicate_false_for_unrelated_object() -> None:
-    assert _predicate(object()) is False
+    assert predicate(object()) is False
     assert detect(object()) is None
 
 
@@ -43,7 +43,7 @@ def test_predicate_false_for_other_framework() -> None:
     `test_an_unset_foreign_attribute_does_not_block_detection`.
     """
     foreign = types.SimpleNamespace(system_prompt="x", allowed_tools=[], handoffs=["billing_agent"])
-    assert _predicate(foreign) is False
+    assert predicate(foreign) is False
     assert detect(foreign) is None
 
 
@@ -67,7 +67,7 @@ def test_an_unset_foreign_attribute_does_not_block_detection() -> None:
         handoffs=[],
         sub_agents=None,
     )
-    assert _predicate(options) is True
+    assert predicate(options) is True
     assert detect(options) == "claude_agent"
     assert any(p.kind is ParameterKind.PROMPT for p in introspect(options))
 
@@ -99,7 +99,7 @@ def test_real_claude_agent_options_is_introspectable() -> None:
 
 
 def test_introspect_param_names_and_kinds() -> None:
-    params = introspect(_make_options())
+    params = introspect(make_options())
     by_name = {p.name: p for p in params}
 
     assert by_name["agent.system_prompt"].kind is ParameterKind.PROMPT
@@ -110,7 +110,7 @@ def test_introspect_param_names_and_kinds() -> None:
 
 
 def test_system_prompt_setter_round_trip() -> None:
-    opts = _make_options()
+    opts = make_options()
     params = introspect(opts)
     by_name = {p.name: p for p in params}
 
@@ -243,7 +243,7 @@ def test_real_options_expose_effort_from_the_sdk_and_no_dead_thinking_knob() -> 
 
 def test_allowed_tools_optimizable_with_drop_one_candidates() -> None:
     # Two-plus allowed tools -> drop-one ablation candidates.
-    opts = _make_options()  # allowed_tools=["Read", "Grep"]
+    opts = make_options()  # allowed_tools=["Read", "Grep"]
     by_name = {p.name: p for p in introspect(opts)}
     tools = by_name["agent.allowed_tools"]
 
@@ -278,7 +278,7 @@ def test_configured_subagents_do_not_block_detection() -> None:
         allowed_tools=["Read"],
         agents={"researcher": types.SimpleNamespace(description="d", prompt="p")},
     )
-    assert _predicate(options) is True
+    assert predicate(options) is True
     assert detect(options) == "claude_agent"
     assert any(p.kind is ParameterKind.PROMPT for p in introspect(options))
 

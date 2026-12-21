@@ -48,13 +48,13 @@ DEFAULT_JUNIT_MAX_BYTES = 5_000_000
 _XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f￾￿]")
 
 
-def _truncate(text: str, limit: int) -> str:
+def truncate(text: str, limit: int) -> str:
     if limit <= 0 or len(text) <= limit:
         return text
     return text[: max(0, limit - 1)] + "…"
 
 
-def _jsonable(value: Any, limit: int) -> Any:
+def jsonable(value: Any, limit: int) -> Any:
     """A JSON-safe, size-bounded rendering of ``value``.
 
     Plain JSON values are kept as values so a baseline comparison reads them
@@ -66,40 +66,40 @@ def _jsonable(value: Any, limit: int) -> Any:
     if isinstance(value, float):
         return value if math.isfinite(value) else str(value)
     if isinstance(value, str):
-        return _truncate(value, limit)
+        return truncate(value, limit)
     try:
         text = json.dumps(value, ensure_ascii=False, allow_nan=False)
     except (TypeError, ValueError):
-        return _truncate(str(value), limit)
+        return truncate(str(value), limit)
     if len(text) <= limit:
         return json.loads(text)
-    return _truncate(text, limit)
+    return truncate(text, limit)
 
 
-def _row_key(row: Mapping[str, Any]) -> str:
+def row_key(row: Mapping[str, Any]) -> str:
     row_id = row.get("id")
     return f"id:{row_id}" if row_id not in (None, "") else f"index:{row.get('index')}"
 
 
-def _index_rows(rows: Any) -> tuple[dict[str, list[Mapping[str, Any]]], set[str]]:
+def index_rows(rows: Any) -> tuple[dict[str, list[Mapping[str, Any]]], set[str]]:
     """Rows by key, in order of appearance, plus the keys that repeat."""
     indexed: dict[str, list[Mapping[str, Any]]] = {}
     duplicates: set[str] = set()
     for row in rows:
-        key = _row_key(row)
+        key = row_key(row)
         if key in indexed:
             duplicates.add(key)
         indexed.setdefault(key, []).append(row)
     return indexed, duplicates
 
 
-def _row_record(result: ExampleResult, limit: int) -> dict[str, Any]:
+def row_record(result: ExampleResult, limit: int) -> dict[str, Any]:
     record: dict[str, Any] = {
         "index": result.index,
         "id": result.row_id,
-        "inputs": _jsonable(result.inputs, limit),
-        "expected": _jsonable(result.expected, limit),
-        "output": _jsonable(result.output, limit),
+        "inputs": jsonable(result.inputs, limit),
+        "expected": jsonable(result.expected, limit),
+        "output": jsonable(result.output, limit),
         "scores": dict(result.scores),
         "error": result.error,
         "error_type": result.error_type,
@@ -115,9 +115,9 @@ def _row_record(result: ExampleResult, limit: int) -> dict[str, Any]:
         record["turns"] = [
             {
                 **{k: v for k, v in turn.items() if k not in ("input", "output", "expected")},
-                "input": _jsonable(turn.get("input"), limit),
-                "expected": _jsonable(turn.get("expected"), limit),
-                "output": _jsonable(turn.get("output"), limit),
+                "input": jsonable(turn.get("input"), limit),
+                "expected": jsonable(turn.get("expected"), limit),
+                "output": jsonable(turn.get("output"), limit),
             }
             for turn in result.turns
         ]
@@ -155,7 +155,7 @@ def results_document(
         "schema_version": RESULTS_SCHEMA_VERSION,
         "metadata": dict(metadata or {}),
         "summary": summary,
-        "rows": [_row_record(r, max_field_chars) for r in report.results],
+        "rows": [row_record(r, max_field_chars) for r in report.results],
     }
 
 
@@ -198,9 +198,9 @@ def load_results(path: str | Path) -> dict[str, Any]:
 # -- JUnit ---------------------------------------------------------------------
 
 
-def _xml_text(value: Any, limit: int) -> str:
-    rendered = value if isinstance(value, str) else json.dumps(_jsonable(value, limit), default=str)
-    return _XML_ILLEGAL.sub("�", _truncate(str(rendered), limit))
+def xml_text(value: Any, limit: int) -> str:
+    rendered = value if isinstance(value, str) else json.dumps(jsonable(value, limit), default=str)
+    return _XML_ILLEGAL.sub("�", truncate(str(rendered), limit))
 
 
 def to_junit(
@@ -264,11 +264,11 @@ def to_junit(
                 node = ET.SubElement(
                     case,
                     "error",
-                    message=_xml_text(result.error, 300),
+                    message=xml_text(result.error, 300),
                     type=result.error_type or "AgentError",
                 )
                 if detail_allowed:
-                    node.text = _xml_text(result.inputs, max_field_chars)
+                    node.text = xml_text(result.inputs, max_field_chars)
                     budget -= len(node.text or "") + 200
                 continue
             cutoff = threshold_for(metric)
@@ -280,12 +280,12 @@ def to_junit(
                     if metric_error is not None
                     else f"{metric} = {score:.4f} < {cutoff:.4f}"
                 )
-                node = ET.SubElement(case, "failure", message=_xml_text(message, 300))
+                node = ET.SubElement(case, "failure", message=xml_text(message, 300))
                 if detail_allowed:
                     node.text = (
-                        f"expected: {_xml_text(result.expected, max_field_chars)}\n"
-                        f"actual:   {_xml_text(result.output, max_field_chars)}\n"
-                        f"input:    {_xml_text(result.inputs, max_field_chars)}"
+                        f"expected: {xml_text(result.expected, max_field_chars)}\n"
+                        f"actual:   {xml_text(result.output, max_field_chars)}\n"
+                        f"input:    {xml_text(result.inputs, max_field_chars)}"
                     )
                     budget -= len(node.text) + 200
     for key, value in counts.items():
@@ -380,7 +380,7 @@ class RunComparison:
         }
 
 
-def _as_document(run: EvaluationReport | Mapping[str, Any]) -> Mapping[str, Any]:
+def as_document(run: EvaluationReport | Mapping[str, Any]) -> Mapping[str, Any]:
     if isinstance(run, EvaluationReport):
         return results_document(run)
     if "summary" not in run or "rows" not in run:
@@ -429,14 +429,14 @@ def compare_runs(
         if not (math.isfinite(value) and value >= 0):
             raise ValueError(f"{label} must be finite and >= 0, got {value!r}")
     row_tol = tolerance if row_tolerance is None else row_tolerance
-    cur, base = _as_document(current), _as_document(baseline)
+    cur, base = as_document(current), as_document(baseline)
     out = RunComparison(tolerance=tolerance, row_tolerance=row_tol, fail_on_missing=fail_on_missing)
-    _compare_summaries(out, cur, base)
-    _compare_records(out, cur["rows"], base["rows"])
+    compare_summaries(out, cur, base)
+    compare_records(out, cur["rows"], base["rows"])
     return out
 
 
-def _compare_summaries(out: RunComparison, cur: Mapping[str, Any], base: Mapping[str, Any]) -> None:
+def compare_summaries(out: RunComparison, cur: Mapping[str, Any], base: Mapping[str, Any]) -> None:
     cur_agg = cur["summary"].get("aggregate", {})
     base_agg = base["summary"].get("aggregate", {})
     for metric in sorted(set(cur_agg) & set(base_agg)):
@@ -469,9 +469,9 @@ def _compare_summaries(out: RunComparison, cur: Mapping[str, Any], base: Mapping
             )
 
 
-def _compare_records(out: RunComparison, current: Any, baseline: Any) -> None:
-    cur_rows, cur_dupes = _index_rows(current)
-    base_rows, base_dupes = _index_rows(baseline)
+def compare_records(out: RunComparison, current: Any, baseline: Any) -> None:
+    cur_rows, cur_dupes = index_rows(current)
+    base_rows, base_dupes = index_rows(baseline)
     out.duplicate_rows = sorted(cur_dupes | base_dupes)
     if out.duplicate_rows:
         out.warnings.append(
@@ -500,10 +500,10 @@ def _compare_records(out: RunComparison, current: Any, baseline: Any) -> None:
         # Comparing only the first let a repeated id carry a regression unseen.
         for position, c_row in enumerate(cur_rows[key]):
             b_row = base_group[min(position, len(base_group) - 1)]
-            _compare_row(out, key, c_row, b_row)
+            compare_row(out, key, c_row, b_row)
 
 
-def _compare_row(
+def compare_row(
     out: RunComparison, key: str, c_row: Mapping[str, Any], b_row: Mapping[str, Any]
 ) -> None:
     row_slack = max(out.row_tolerance, FLOAT_NOISE)

@@ -58,7 +58,7 @@ class _Version(NamedTuple):
 _Clause = tuple[str, tuple[int, ...], bool]
 
 
-def _parse_requirement(requirement: str) -> list[_Clause]:
+def parse_requirement(requirement: str) -> list[_Clause]:
     """Parse ``">=1.2,<2"`` into clauses, or raise ``ValueError``.
 
     The supported subset of PEP 440: comma-separated clauses, each an optional
@@ -67,7 +67,7 @@ def _parse_requirement(requirement: str) -> list[_Clause]:
     requirement names plain releases only -- no epoch, pre-release, local
     label or environment marker -- but the *version* it is checked against may
     be any PEP 440 version and is ordered as PEP 440 orders it (see
-    :func:`_satisfies`).
+    :func:`satisfies`).
     """
     clauses: list[_Clause] = []
     for raw in requirement.split(","):
@@ -88,7 +88,7 @@ def _parse_requirement(requirement: str) -> list[_Clause]:
     return clauses
 
 
-def _release(version: str) -> _Version | None:
+def parse_release(version: str) -> _Version | None:
     """``version`` parsed as PEP 440, or ``None`` if it is not one."""
     match = _VERSION_RE.match(version.strip())
     if match is None:
@@ -111,7 +111,7 @@ def _release(version: str) -> _Version | None:
     )
 
 
-def _satisfies(version: _Version, clauses: list[_Clause]) -> bool:
+def satisfies(version: _Version, clauses: list[_Clause]) -> bool:
     """Whether ``version`` meets every clause, ordered as PEP 440 orders versions.
 
     ``2.0rc1`` is before ``2.0`` (so it does not meet ``>=2.0``), ``1.4.post1``
@@ -187,14 +187,14 @@ class PatchManager:
             patch_func: Function that applies the patch
             version_requirement: Versions of ``framework`` the patch is for,
                 e.g. ``">=1.2,<2"``, ``"==0.4.*"`` or ``"~=1.4"`` (see
-                :func:`_parse_requirement` for the supported subset). Enforced
+                :func:`parse_requirement` for the supported subset). Enforced
                 by :meth:`apply_patch`: outside the range, or when the version
                 cannot be determined, the patch is **not** applied.
 
         Raises:
             ValueError: if ``version_requirement`` cannot be parsed.
         """
-        clauses = _parse_requirement(version_requirement) if version_requirement else None
+        clauses = parse_requirement(version_requirement) if version_requirement else None
         with self._lock:
             self._patches[patch_id] = {
                 "framework": framework,
@@ -224,7 +224,7 @@ class PatchManager:
                     patch["version_requirement"],
                 )
                 return False
-        release = _release(str(version))
+        release = parse_release(str(version))
         if release is None:
             logger.error(
                 "Not applying patch %s: %r is not a PEP 440 version",
@@ -232,7 +232,7 @@ class PatchManager:
                 version,
             )
             return False
-        if not _satisfies(release, clauses):
+        if not satisfies(release, clauses):
             logger.warning(
                 "Not applying patch %s: %s %s is outside its requirement %s",
                 patch_id,
@@ -255,13 +255,13 @@ class PatchManager:
         targets = self._applied.setdefault(patch_id, {})
         key = id(target)
 
-        def _forget(ref: Any, targets: dict[int, Any] = targets, key: int = key) -> None:
+        def forget(ref: Any, targets: dict[int, Any] = targets, key: int = key) -> None:
             with self._lock:
                 if targets.get(key) is ref:
                     del targets[key]
 
         try:
-            targets[key] = weakref.ref(target, _forget)
+            targets[key] = weakref.ref(target, forget)
         except TypeError:
             targets[key] = target
 

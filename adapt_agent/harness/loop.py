@@ -219,7 +219,7 @@ from adapt_agent.harness.subagents import (
 from adapt_agent.harness.subagents import answer as sub_answer
 from adapt_agent.harness.taint import Carried, Taint, from_history
 from adapt_agent.harness.tools import Tool, render_result
-from adapt_agent.integrations._common import _end_trace_error, error_summary, gate_view
+from adapt_agent.integrations._common import end_trace_error, error_summary, gate_view
 from adapt_agent.optimization.extractors import ToolCall, Trajectory
 from adapt_agent.optimization.pricing import usage_cost
 from adapt_agent.optimization.providers import ModelProvider, TokenUsage, TruncatedResponseError
@@ -406,13 +406,13 @@ async def stream(
     )
     # Closed here: left to the garbage collector, the run would carry on.
     async with contextlib.aclosing(
-        _events(run, queue, run.execute(input_data, history), keep)
+        stream_events(run, queue, run.execute(input_data, history), keep)
     ) as events:
         async for event in events:
             yield event
 
 
-async def _events(
+async def stream_events(
     run: _Run,
     queue: asyncio.Queue[Any],
     work: Coroutine[Any, Any, RunResult],
@@ -464,7 +464,7 @@ async def resume(
     ran it, and ``decisions`` and ``results`` must answer exactly the calls it
     is waiting on (``ValueError`` otherwise). Where the agent keeps
     checkpoints, the resume then takes the state up in its store, once (see
-    :func:`_take_up`).
+    :func:`take_up`).
 
     The run carries on with the state (``RunContext.state``) it was paused or
     checkpointed with, or with ``run_state``, by reference, when given: a
@@ -476,8 +476,8 @@ async def resume(
     store, and its run's result is returned as a stream yields one: without
     what the gate kept from view (see :meth:`_Run.public`).
     """
-    resuming = await _take_up(agent, state, decisions, results, run_state, origin, parent)
-    run = _resumed(agent, resuming, sync_model, None, deps, run_state, origin, parent)
+    resuming = await take_up(agent, state, decisions, results, run_state, origin, parent)
+    run = resumed(agent, resuming, sync_model, None, deps, run_state, origin, parent)
     result = await run.execute(None, ())
     if isinstance(state, RunResult) and state.checkpoint is None:
         # A stream's copy, without what the gate kept from view: its run goes
@@ -506,15 +506,17 @@ async def stream_resume(
     before the first event; a refusal raises from the loop with nothing run.
     ``keep`` is as for :func:`stream`; the rest as for :func:`resume`.
     """
-    resuming = await _take_up(agent, state, decisions, results, run_state, origin)
+    resuming = await take_up(agent, state, decisions, results, run_state, origin)
     queue: asyncio.Queue[Any] = asyncio.Queue()
-    run = _resumed(agent, resuming, False, queue.put_nowait, deps, run_state, origin)
-    async with contextlib.aclosing(_events(run, queue, run.execute(None, ()), keep)) as events:
+    run = resumed(agent, resuming, False, queue.put_nowait, deps, run_state, origin)
+    async with contextlib.aclosing(
+        stream_events(run, queue, run.execute(None, ()), keep)
+    ) as events:
         async for event in events:
             yield event
 
 
-async def _take_up(
+async def take_up(
     agent: Agent,
     state: Any,
     decisions: Mapping[str, Any] | None,
@@ -536,7 +538,7 @@ async def _take_up(
     checkpoints, and the run above, whose checkpoint holds its state, was
     taken up when it was resumed.
     """
-    checkpoint = await _checkpoint_of(agent, state)
+    checkpoint = await checkpoint_of(agent, state)
     restored = checkpoint.state()
     check_agent(agent, restored)
     decided, given, below = check_answers(restored, decisions, results)
@@ -548,7 +550,7 @@ async def _take_up(
     return _Resuming(restored, record, decided, given, below)
 
 
-def _resumed(
+def resumed(
     agent: Agent,
     resuming: _Resuming,
     sync_model: bool,
@@ -575,7 +577,7 @@ def _resumed(
     )
 
 
-async def _checkpoint_of(agent: Agent, state: Any) -> Checkpoint:
+async def checkpoint_of(agent: Agent, state: Any) -> Checkpoint:
     """The checkpoint to resume from, for what was given to resume.
 
     A paused result carries its own. A copy without one (a stream's) is found
@@ -964,7 +966,7 @@ class _Run:
                 await self._after_run(result)
         except BaseException as exc:  # CancelledError derives from BaseException
             if observer is not None:
-                _end_trace_error(observer, self.trace_id, exc)
+                end_trace_error(observer, self.trace_id, exc)
             await self._keep_on_failure()
             self._log_failure(exc, time.monotonic() - started)
             raise
@@ -1079,7 +1081,7 @@ class _Run:
                 # from the history, until a resume answers it.
                 self._paused = Paused(message, results, list(self._waiting))
                 return "", AWAITING_APPROVAL
-            self.messages.append(Message("user", _answered(results)))
+            self.messages.append(Message("user", every_answer(results)))
             if limit is not None:
                 return self._last_text, limit
 
@@ -1110,9 +1112,9 @@ class _Run:
                 self.messages = list(history)
                 return "", "timeout"
         await self.gate.areview_input(
-            _screened_input(history, input_data), state=self._state(0, history)
+            screened_input(history, input_data), state=self._state(0, history)
         )
-        user = Message.user(_as_text(input_data))
+        user = Message.user(as_text(input_data))
         examples = agent.example_messages()
         if history:
             # A session's history already starts with the examples, if it has them.
@@ -1137,7 +1139,7 @@ class _Run:
         """
         self._carry(())
         await self.gate.areview_input(
-            [_screened(message) for message in self._restored()],
+            [screened(message) for message in self._restored()],
             state=self._state(self.turns, self.messages),
         )
         return tuple(self.messages)
@@ -1168,7 +1170,7 @@ class _Run:
         content), or the answer to the harness's own ``final_result``."""
         tool = self.tools.get(name) or self.agent.toolbox.get(name)
         if tool is not None:
-            return not _taints(tool)
+            return not taints(tool)
         if name == FINAL_RESULT:
             return self.typed is not None
         for server in self.agent.mcp_servers:
@@ -1317,7 +1319,7 @@ class _Run:
         except BaseException:
             # What the provider calls made for it spent before it failed, was
             # cut off or stopped at the budget was spent all the same.
-            _add_made(self.spend, self._made)
+            add_made(self.spend, self._made)
             raise
         finally:
             self.spend.release(self._made)
@@ -1354,15 +1356,15 @@ class _Run:
         """Whether the run's spend has reached its budget, or (for a
         sub-agent's run) the spend of a run above it has reached that run's.
 
-        Each spend counts the calls it holds (see :func:`_with_held`): those of
+        Each spend counts the calls it holds (see :func:`with_held`): those of
         model calls still in progress, this run's and those of the runs below,
         a sibling sub-agent's among them. So a reply's tool calls do not run,
         nor does a further try start, once a call whose hooks are still running
         has spent the budget.
         """
-        reached = _with_held(self.spend).reached(self.budget)
+        reached = with_held(self.spend).reached(self.budget)
         for spend, budget in self.above:
-            reached = reached or _with_held(spend).reached(budget)
+            reached = reached or with_held(spend).reached(budget)
         if reached is not None:
             logger.info("%s: the run's budget is spent (%s)", self.agent.name, reached)
         return reached is not None
@@ -1617,7 +1619,7 @@ class _Run:
         self.summaries.append(summary)
         self._reported = 0
         if self.emit is not None:
-            self.emit(Summarized(self.turns, _public_summary(summary)))
+            self.emit(Summarized(self.turns, public_summary(summary)))
 
     # -- typed output ---------------------------------------------------------------
 
@@ -1798,7 +1800,7 @@ class _Run:
 
     def _untrusted(self, call: ToolUseBlock) -> bool:
         tool = self.tools.get(call.name)
-        return tool is not None and _taints(tool)
+        return tool is not None and taints(tool)
 
     def _parallel_safe(self, call: ToolUseBlock) -> bool:
         tool = self.tools.get(call.name)
@@ -1865,7 +1867,7 @@ class _Run:
             return None
         if self.emit is not None and not isinstance(outcome, Waiting):
             block, _, ran, did_run = outcome
-            shown = copy.deepcopy(ran) if did_run else _name_only(ran)  # not the live call
+            shown = copy.deepcopy(ran) if did_run else name_only(ran)  # not the live call
             self.emit(ToolFinished(self.turns, shown, block))
         return outcome
 
@@ -1907,7 +1909,7 @@ class _Run:
                     raise
                 finally:
                     mine.set()
-                ran = _checked(decided)
+                ran = checked(decided)
                 pending = ToolCall(ran.name, dict(ran.arguments), None, ran.id)
                 self._pending.append(pending)
             if isinstance(decided, Waiting) or isinstance(decided[0], ToolResultBlock):
@@ -2073,11 +2075,11 @@ class _Run:
         try:
             value = await run_around_tool(wrappers, self._ctx(), call, run_tool)
         except Exception as exc:
-            _raise_any_block(raised)
+            raise_any_block(raised)
             if any(exc is error for error in raised):
                 raise
             raise _WrapperFailed(exc) from exc
-        _raise_any_block(raised)
+        raise_any_block(raised)
         return value
 
     def _start(
@@ -2352,7 +2354,7 @@ class _Run:
         hide_call(message, call)
         block = ToolResultBlock(call.id, text, is_error=True)
         if self.emit is not None:
-            self.emit(ToolFinished(self.turns, _name_only(call), block))
+            self.emit(ToolFinished(self.turns, name_only(call), block))
         return block
 
     async def _show(self, message: Message) -> None:
@@ -2668,7 +2670,7 @@ class _Run:
         answers = list(paused.answers)
         for each in paused.waiting:
             answers[each.place] = self._close_waiting(paused.message, each, why)
-        self.messages.append(Message("user", _answered(answers)))
+        self.messages.append(Message("user", every_answer(answers)))
 
     async def _answer_paused(self) -> str | None:
         """Answer the calls a resumed run waited on, in call order, and close
@@ -2727,7 +2729,7 @@ class _Run:
             self._paused = Paused(message, answers, list(self._waiting))
             return AWAITING_APPROVAL
         self._paused = None
-        self.messages.append(Message("user", _answered(answers)))
+        self.messages.append(Message("user", every_answer(answers)))
         return limit
 
     async def _answer_waiting(self, waiting: Waiting) -> _Outcome | Waiting:
@@ -2871,7 +2873,7 @@ class _Run:
         keeps them, and is returned as it is if nothing is left out.
         """
         messages = public_messages(result.messages)
-        summaries = [_public_summary(summary) for summary in result.summaries]
+        summaries = [public_summary(summary) for summary in result.summaries]
         changed_summaries = any(
             a is not b for a, b in zip(summaries, result.summaries, strict=True)
         )
@@ -2964,7 +2966,7 @@ class _Run:
         return {
             "agent_id": self.agent.name,
             "turn": turn,
-            "messages": [_plain(message) for message in messages],
+            "messages": [plain_message(message) for message in messages],
             "tool_calls": [{"name": c.name, "arguments": c.arguments} for c in handled],
             "tool_call_count": len(handled),
             **self.taint.state(),
@@ -2980,7 +2982,7 @@ class _Run:
         return self.deadline is not None and time.monotonic() >= self.deadline
 
 
-def _answered(results: Sequence[ToolResultBlock | None]) -> tuple[ToolResultBlock, ...]:
+def every_answer(results: Sequence[ToolResultBlock | None]) -> tuple[ToolResultBlock, ...]:
     """Every call's answer, in call order. A call left without one would make
     the history invalid, so that is an error in the harness itself."""
     answered = tuple(block for block in results if block is not None)
@@ -2989,7 +2991,7 @@ def _answered(results: Sequence[ToolResultBlock | None]) -> tuple[ToolResultBloc
     return answered
 
 
-def _checked(decided: Any) -> ToolUseBlock:
+def checked(decided: Any) -> ToolUseBlock:
     """The call as :meth:`_Run._decide` left it, whatever came of it."""
     if isinstance(decided, Waiting):
         return decided.call
@@ -2997,17 +2999,17 @@ def _checked(decided: Any) -> ToolUseBlock:
     return call
 
 
-def _with_held(spend: Spend) -> Spend:
+def with_held(spend: Spend) -> Spend:
     """A copy of ``spend`` with the calls it holds added (see
     :meth:`~adapt_agent.harness.budget.Spend.hold`): those of every model call
     still in progress, this run's and those of the runs below, each priced for
     the model that answered it."""
     spent = spend.copy()
-    _add_made(spent, spend.held())
+    add_made(spent, spend.held())
     return spent
 
 
-def _add_made(spend: Spend, made: Sequence[tuple[str, TokenUsage | None]]) -> None:
+def add_made(spend: Spend, made: Sequence[tuple[str, TokenUsage | None]]) -> None:
     """Add provider calls (each with the model that answered it) to
     ``spend``, each priced for its own model; one that reported no usage
     leaves the spend unknown."""
@@ -3018,39 +3020,39 @@ def _add_made(spend: Spend, made: Sequence[tuple[str, TokenUsage | None]]) -> No
             spend.add(usage, usage_cost(model, usage))
 
 
-def _taints(tool: Tool) -> bool:
+def taints(tool: Tool) -> bool:
     """Whether a result of ``tool`` can carry untrusted content: a tool marked
     ``untrusted``, or an agent tool whose agent can read some (see
     :func:`~adapt_agent.harness.subagents.reads_untrusted`)."""
     return tool.untrusted or (isinstance(tool, AgentTool) and reads_untrusted(tool.agent))
 
 
-def _raise_any_block(errors: Sequence[Exception]) -> None:
+def raise_any_block(errors: Sequence[Exception]) -> None:
     """Raise the first :class:`SecurityBlockedError` in ``errors``, if any."""
     for error in errors:
         if isinstance(error, SecurityBlockedError):
             raise error
 
 
-def _name_only(call: ToolUseBlock) -> ToolUseBlock:
+def name_only(call: ToolUseBlock) -> ToolUseBlock:
     """``call`` by its name and id only, for a call the gate never passed."""
     return ToolUseBlock(call.id, call.name)
 
 
-def _public_summary(summary: Summary) -> Summary:
+def public_summary(summary: Summary) -> Summary:
     """``summary`` with the messages it replaced as a stream shows them."""
     shown = public_messages(summary.replaced)
     return summary if shown is None else dataclasses.replace(summary, replaced=tuple(shown))
 
 
-def _as_text(value: Any) -> str:
+def as_text(value: Any) -> str:
     if isinstance(value, str):
         return value
     text, _ = render_result(value)
     return text
 
 
-def _plain(message: Message) -> dict[str, Any]:
+def plain_message(message: Message) -> dict[str, Any]:
     """A message as ``{"role", "content"}`` text, the shape the gate and policies read."""
     if message.role == "user" and message.tool_results and not message.text:
         return {
@@ -3065,7 +3067,7 @@ def _plain(message: Message) -> dict[str, Any]:
 _SUMMARY_FINISHED = frozenset({"end_turn", "stop_sequence", "tool_use"})
 
 
-def _screened_input(history: Sequence[Message], input_data: Any) -> Any:
+def screened_input(history: Sequence[Message], input_data: Any) -> Any:
     """What ``review_input`` screens: the history, if any, and the new input as given.
 
     The history's tool calls are screened with their arguments, since the model
@@ -3074,12 +3076,12 @@ def _screened_input(history: Sequence[Message], input_data: Any) -> Any:
     """
     if not history:
         return input_data
-    return [*(_screened(message) for message in history), {"role": "user", "content": input_data}]
+    return [*(screened(message) for message in history), {"role": "user", "content": input_data}]
 
 
-def _screened(message: Message) -> dict[str, Any]:
-    """:func:`_plain`, with the message's tool calls."""
-    plain = _plain(message)
+def screened(message: Message) -> dict[str, Any]:
+    """:func:`plain_message`, with the message's tool calls."""
+    plain = plain_message(message)
     if message.tool_calls:
         plain["tool_calls"] = [
             {"name": call.name, "arguments": dict(call.arguments)} for call in message.tool_calls

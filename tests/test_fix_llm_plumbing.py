@@ -17,7 +17,7 @@ import pytest
 from adapt_agent.optimization import reporting
 from adapt_agent.optimization.config import (
     TrainingConfigError,
-    _attr_getter_setter,
+    attr_getter_setter,
     build_harness,
     build_judge,
     build_target,
@@ -32,12 +32,12 @@ from adapt_agent.optimization.introspection import register as register_introspe
 from adapt_agent.optimization.judge import JudgeVerdict, LLMJudge
 from adapt_agent.optimization.metrics import (
     MAX_ROW_PATTERN_INPUT,
-    _levenshtein,
     check_untrusted_pattern,
     checks,
     contains,
     exact_match,
     field_match,
+    levenshtein,
     levenshtein_ratio,
     regex_match,
     token_f1,
@@ -60,7 +60,7 @@ def const(text):
     return lambda prompt, system=None: text
 
 
-def _example(expected="x", **metadata):
+def example(expected="x", **metadata):
     return Example(inputs="q", expected=expected, metadata=metadata)
 
 
@@ -208,14 +208,14 @@ class _BadRequest(Exception):
 
 
 def test_only_a_schema_rejection_downgrades_structured_output():
-    from adapt_agent.optimization.judge import _is_structured_output_rejection
+    from adapt_agent.optimization.judge import is_structured_output_rejection
 
-    assert _is_structured_output_rejection(_BadRequest("output_config.format is not supported"))
-    assert _is_structured_output_rejection(_BadRequest("unknown parameter: response_format"))
+    assert is_structured_output_rejection(_BadRequest("output_config.format is not supported"))
+    assert is_structured_output_rejection(_BadRequest("unknown parameter: response_format"))
     # An oversize prompt is also a 400; it must not switch the rest of the run
     # to free-text parsing.
-    assert not _is_structured_output_rejection(_BadRequest("prompt is too long: 250000 tokens"))
-    assert not _is_structured_output_rejection(ValueError("response_format"))
+    assert not is_structured_output_rejection(_BadRequest("prompt is too long: 250000 tokens"))
+    assert not is_structured_output_rejection(ValueError("response_format"))
 
 
 def test_check_ready_surfaces_a_missing_sdk_before_the_run():
@@ -332,8 +332,8 @@ def test_ordinary_row_patterns_still_work(pattern, matching, other):
 def test_row_supplied_pattern_is_screened_and_input_is_bounded():
     metric = checks()
     with pytest.raises(ValueError):
-        metric("aaaa", "x", _example(check={"name": "regex_match", "pattern": r"(a+)+$"}))
-    safe = _example(check={"name": "regex_match", "pattern": r"\d+"})
+        metric("aaaa", "x", example(check={"name": "regex_match", "pattern": r"(a+)+$"}))
+    safe = example(check={"name": "regex_match", "pattern": r"\d+"})
     assert metric("order 42", "x", safe) == 1.0
     if "regex" not in sys.modules:
         with pytest.raises(ValueError):
@@ -344,7 +344,7 @@ def test_row_supplied_pattern_is_screened_and_input_is_bounded():
 
 def test_only_regex_checks_may_carry_a_row_pattern():
     with pytest.raises(ValueError):
-        checks()("x", "x", _example(check={"name": "contains", "pattern": "x"}))
+        checks()("x", "x", example(check={"name": "contains", "pattern": "x"}))
 
 
 @pytest.mark.parametrize("metric", [exact_match(), contains(), token_f1(), levenshtein_ratio()])
@@ -375,26 +375,26 @@ def test_levenshtein_stays_bounded_on_long_inputs_and_never_flatters():
     for _ in range(50):
         a = "".join(rng.choice("ab") for _ in range(rng.randint(0, 30)))
         b = "".join(rng.choice("ab") for _ in range(rng.randint(0, 30)))
-        exact = _levenshtein(a, b)
-        assert _levenshtein(a, b, max_cells=40) >= exact  # banded: never an under-estimate
+        exact = levenshtein(a, b)
+        assert levenshtein(a, b, max_cells=40) >= exact  # banded: never an under-estimate
     long_a, long_b = "a" * 20_000, "a" * 19_990 + "b" * 10
-    assert _levenshtein(long_a, long_b) == 10  # shared prefix is stripped, not tabulated
+    assert levenshtein(long_a, long_b) == 10  # shared prefix is stripped, not tabulated
     assert 0.99 < levenshtein_ratio()(long_a, long_b) < 1.0
 
 
 # -- training config -----------------------------------------------------------
 
 
-def _config(**overrides):
+def make_config(**overrides):
     base = {
-        "target": {"entrypoint": "tests.test_fix_llm_plumbing:_echo_agent"},
+        "target": {"entrypoint": "tests.test_fix_llm_plumbing:echo_agent"},
         "dataset": {"path": "golden.jsonl"},
     }
     base.update(overrides)
     return base
 
 
-def _echo_agent(text):
+def echo_agent(text):
     return text
 
 
@@ -408,16 +408,16 @@ def _echo_agent(text):
 )
 def test_unknown_config_keys_are_refused_with_a_suggestion(section, body, hint):
     with pytest.raises(TrainingConfigError, match=hint):
-        parse_training_config(_config(**{section: body}))
+        parse_training_config(make_config(**{section: body}))
 
 
 def test_unknown_top_level_and_parameter_keys_are_refused():
     with pytest.raises(TrainingConfigError, match="optimizer"):
-        parse_training_config(_config(optimiser={"max_evals": 5}))
+        parse_training_config(make_config(optimiser={"max_evals": 5}))
     bad = {"name": "p", "kind": "hyperparam", "atr": "x"}
     with pytest.raises(TrainingConfigError, match="attr"):
-        parse_training_config(_config(parameters=[bad]))
-    parse_training_config(_config(**{"x-notes": "free-form"}))  # extension keys are allowed
+        parse_training_config(make_config(parameters=[bad]))
+    parse_training_config(make_config(**{"x-notes": "free-form"}))  # extension keys are allowed
 
 
 @pytest.mark.parametrize(
@@ -436,7 +436,7 @@ def test_unknown_top_level_and_parameter_keys_are_refused():
 )
 def test_out_of_range_optimizer_numbers_are_config_errors(optimizer):
     with pytest.raises(TrainingConfigError):
-        parse_training_config(_config(optimizer=optimizer))
+        parse_training_config(make_config(optimizer=optimizer))
 
 
 @pytest.mark.parametrize(
@@ -451,11 +451,11 @@ def test_out_of_range_optimizer_numbers_are_config_errors(optimizer):
 )
 def test_bad_judge_values_are_config_errors(judge):
     with pytest.raises(TrainingConfigError):
-        parse_training_config(_config(judge=judge))
+        parse_training_config(make_config(judge=judge))
 
 
 def test_judge_as_a_string_is_a_provider_shorthand():
-    config = parse_training_config(_config(judge="echo"))
+    config = parse_training_config(make_config(judge="echo"))
     assert config.judge is not None and config.judge.provider == "echo"
     harness = build_harness(config, build_judge(config.judge))
     assert harness.primary_metric == "quality"
@@ -471,7 +471,7 @@ def test_judge_provider_options_work_for_plain_providers_and_system_is_ignored(c
         "system": "be nice",
     }
     with caplog.at_level(logging.WARNING, logger="adapt_agent.optimization.config"):
-        config = parse_training_config(_config(judge=raw))
+        config = parse_training_config(make_config(judge=raw))
     assert "judge.system has no effect" in caplog.text
     judge = build_judge(config.judge)
     provider = judge.complete
@@ -482,11 +482,11 @@ def test_judge_provider_options_work_for_plain_providers_and_system_is_ignored(c
 
 def test_metric_alias_is_not_passed_to_the_metric_factory():
     spec = {"name": "field_match", "field": "lane", "as": "lane_ok"}
-    config = parse_training_config(_config(metrics=[spec]))
+    config = parse_training_config(make_config(metrics=[spec]))
     harness = build_harness(config, None)
     assert harness.primary_metric == "lane_ok"
     with pytest.raises(TrainingConfigError, match="as"):
-        parse_training_config(_config(metrics=[{"name": "exact_match", "as": ""}]))
+        parse_training_config(make_config(metrics=[{"name": "exact_match", "as": ""}]))
 
 
 def test_dataset_paths_resolve_beside_the_config_file(tmp_path, monkeypatch):
@@ -519,17 +519,17 @@ class _Component:
 
 def test_a_misspelt_attr_fails_at_bind_time_with_a_suggestion():
     with pytest.raises(TrainingConfigError, match="threshold"):
-        _attr_getter_setter(_Component(), "treshold")
+        attr_getter_setter(_Component(), "treshold")
     with pytest.raises(TrainingConfigError, match="no attribute 'missing'"):
-        _attr_getter_setter(SimpleNamespace(inner=_Component()), "missing.threshold")
+        attr_getter_setter(SimpleNamespace(inner=_Component()), "missing.threshold")
 
 
 def test_a_swallowed_write_is_reported_not_scored():
     component = _Component()
-    getter, setter = _attr_getter_setter(component, "threshold")
+    getter, setter = attr_getter_setter(component, "threshold")
     setter(0.9)
     assert getter() == 0.9
-    _, frozen_setter = _attr_getter_setter(component, "frozen")
+    _, frozen_setter = attr_getter_setter(component, "frozen")
     frozen_setter(1)  # writing the current value is not an error
     frozen_setter(2)  # one direction only could be a clamp: a warning
     with pytest.raises(TrainingConfigError, match="no effect"):
@@ -551,7 +551,7 @@ def test_an_optimizable_agent_entrypoint_keeps_its_parameters(monkeypatch):
     module = types.ModuleType("fix_llm_agent_module")
     module.agent = OptimizableAgent(lambda text: text, parameters=[param])
     monkeypatch.setitem(sys.modules, "fix_llm_agent_module", module)
-    config = parse_training_config(_config(target={"entrypoint": "fix_llm_agent_module:agent"}))
+    config = parse_training_config(make_config(target={"entrypoint": "fix_llm_agent_module:agent"}))
     target = build_target(config)
     assert [p.name for p in target.parameters] == ["style"]
     assert target.run("hello") == "hello"
@@ -587,7 +587,7 @@ def test_a_failing_or_empty_introspector_is_logged(caplog):
 # -- baseline comparison -------------------------------------------------------
 
 
-def _doc(rows, aggregate):
+def doc(rows, aggregate):
     return {
         "summary": {"aggregate": aggregate, "primary_metric": "m", "is_complete": True},
         "rows": [
@@ -597,8 +597,8 @@ def _doc(rows, aggregate):
 
 
 def test_missing_baseline_rows_are_warned_about_and_can_fail_the_gate():
-    baseline = _doc([("a", 1.0), ("b", 0.0)], {"m": 0.5})
-    current = _doc([("a", 1.0)], {"m": 1.0})  # the failing row was deleted
+    baseline = doc([("a", 1.0), ("b", 0.0)], {"m": 0.5})
+    current = doc([("a", 1.0)], {"m": 1.0})  # the failing row was deleted
     diff = reporting.compare_runs(current, baseline)
     assert diff.missing_rows == ["id:b"]
     assert any("missing from the current run" in w for w in diff.warnings)
@@ -609,17 +609,17 @@ def test_missing_baseline_rows_are_warned_about_and_can_fail_the_gate():
 
 
 def test_duplicate_ids_are_flagged():
-    baseline = _doc([("a", 1.0), ("a", 0.0)], {"m": 0.5})
-    diff = reporting.compare_runs(_doc([("a", 1.0)], {"m": 1.0}), baseline)
+    baseline = doc([("a", 1.0), ("a", 0.0)], {"m": 0.5})
+    diff = reporting.compare_runs(doc([("a", 1.0)], {"m": 1.0}), baseline)
     assert diff.duplicate_rows == ["id:a"]
     assert any("more than once" in w for w in diff.warnings)
 
 
 def test_float_noise_is_not_a_regression_and_row_tolerance_is_separate():
-    baseline = _doc([("a", 0.8), ("b", 0.6)], {"m": 0.7})
-    noisy = _doc([("a", 0.8 - 1e-12), ("b", 0.6)], {"m": 0.7 - 1e-12})
+    baseline = doc([("a", 0.8), ("b", 0.6)], {"m": 0.7})
+    noisy = doc([("a", 0.8 - 1e-12), ("b", 0.6)], {"m": 0.7 - 1e-12})
     assert reporting.compare_runs(noisy, baseline).has_regression is False
-    moved = _doc([("a", 0.7), ("b", 0.7)], {"m": 0.7})
+    moved = doc([("a", 0.7), ("b", 0.7)], {"m": 0.7})
     assert reporting.compare_runs(moved, baseline).regressed_rows  # a row dropped
     relaxed = reporting.compare_runs(moved, baseline, tolerance=0.0, row_tolerance=0.2)
     assert relaxed.has_regression is False

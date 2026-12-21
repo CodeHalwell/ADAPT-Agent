@@ -53,7 +53,7 @@ from adapt_agent.adapters._governed import (
 from adapt_agent.exceptions import AdapterError, MissingDependencyError
 
 
-def _is_run_state(value: Any) -> bool:
+def is_run_state(value: Any) -> bool:
     """Whether ``value`` is an SDK ``RunState`` (a paused run to resume).
 
     Duck-typed so this module never imports the SDK: a ``RunState`` is the one
@@ -62,7 +62,7 @@ def _is_run_state(value: Any) -> bool:
     return all(callable(getattr(value, name, None)) for name in ("approve", "reject", "to_json"))
 
 
-def _is_input_items(value: Any) -> bool:
+def is_input_items(value: Any) -> bool:
     """Whether ``value`` is a list of SDK input items (``{"role"|"type": ...}``)."""
     return (
         isinstance(value, (list, tuple))
@@ -71,7 +71,7 @@ def _is_input_items(value: Any) -> bool:
     )
 
 
-def _with_interruptions(result: Any) -> Any:
+def with_interruptions(result: Any) -> Any:
     """Surface a paused run's pending approvals next to the result.
 
     A ``RunResult`` that stopped for approval has ``final_output=None`` and the
@@ -87,7 +87,7 @@ def _with_interruptions(result: Any) -> Any:
     return result
 
 
-def _is_run_result(value: Any) -> bool:
+def is_run_result(value: Any) -> bool:
     """Whether ``value`` is an SDK ``RunResult`` / ``RunResultStreaming``, duck-typed."""
     return (
         not isinstance(value, Mapping)
@@ -96,7 +96,7 @@ def _is_run_result(value: Any) -> bool:
     )
 
 
-def _produced(result: Any) -> Any:
+def produced(result: Any) -> Any:
     """The part of a run result that the run itself generated.
 
     Anything that is not recognisably a ``RunResult`` is returned whole, so an
@@ -104,21 +104,21 @@ def _produced(result: Any) -> Any:
     """
     if isinstance(result, GovernedEnvelope):
         view = dict(result)
-        view["result"] = _produced(result.get("result"))
+        view["result"] = produced(result.get("result"))
         # Pending approvals are run items too: screen what they carry, not the
         # agent attached to them.
         if isinstance(view.get("interruptions"), list):
-            view["interruptions"] = [_item_payload(item) for item in view["interruptions"]]
+            view["interruptions"] = [item_payload(item) for item in view["interruptions"]]
         return view
-    if not _is_run_result(result):
+    if not is_run_result(result):
         return result
     return {
         "final_output": result.final_output,
-        "new_items": [_item_payload(item) for item in result.new_items],
+        "new_items": [item_payload(item) for item in result.new_items],
     }
 
 
-def _item_payload(item: Any) -> Any:
+def item_payload(item: Any) -> Any:
     """One run item, without the agent that produced it.
 
     A run item pairs the model-side ``raw_item`` with its ``agent`` (and, for a
@@ -132,8 +132,8 @@ def _item_payload(item: Any) -> Any:
     return raw if output is None else {"raw_item": raw, "output": output}
 
 
-async def _awith_interruptions(awaitable: Any) -> Any:
-    return _with_interruptions(await awaitable)
+async def awith_interruptions(awaitable: Any) -> Any:
+    return with_interruptions(await awaitable)
 
 
 class OpenAIAgentsAdapter(GovernedAdapter):
@@ -210,11 +210,11 @@ class OpenAIAgentsAdapter(GovernedAdapter):
         state's repr, and the approved tool never ran. Everything else becomes
         the latest user prompt, as before.
         """
-        if _is_run_state(payload) or _is_input_items(payload):
+        if is_run_state(payload) or is_input_items(payload):
             return payload
         if isinstance(payload, Mapping):
             inner = payload.get("input")
-            if _is_run_state(inner) or _is_input_items(inner):
+            if is_run_state(inner) or is_input_items(inner):
                 return inner
         return _extract_prompt(payload)
 
@@ -229,13 +229,13 @@ class OpenAIAgentsAdapter(GovernedAdapter):
         screened by its ``raw_item`` (the model's message, tool call or tool
         output), so everything new in the run is still covered.
         """
-        return _produced(result)
+        return produced(result)
 
     def _call_runner(self, runner: Runner, payload: Any, **run_kwargs: Any) -> Any:
         raw = super()._call_runner(runner, payload, **run_kwargs)
         if inspect.isawaitable(raw):
-            return _awith_interruptions(raw)
-        return _with_interruptions(raw)
+            return awith_interruptions(raw)
+        return with_interruptions(raw)
 
     def run_streamed(self, agent: Any, input_data: Any, **run_kwargs: Any) -> Any:
         """Start a governed ``Runner.run_streamed`` and return a :class:`GovernedStream`.

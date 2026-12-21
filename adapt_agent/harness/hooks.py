@@ -266,10 +266,10 @@ class Hooks:
         self._fns = {label: fn for label, fn in given.items() if fn is not None}
         if tools is not None:
             # An instance attribute, so it stands in front of a subclass's own.
-            self.tools = _patterns(tools)
+            self.tools = tool_patterns(tools)
 
     def __repr__(self) -> str:
-        tools = _patterns(self.tools)
+        tools = tool_patterns(self.tools)
         shown = "" if tools is None else f"tools={list(tools)!r}"
         if type(self) is not Hooks:
             return f"{type(self).__name__}({shown})"
@@ -277,7 +277,7 @@ class Hooks:
 
     def handles(self, tool_name: str) -> bool:
         """Whether this object's tool hooks run for ``tool_name`` (see ``tools``)."""
-        patterns = _patterns(self.tools)
+        patterns = tool_patterns(self.tools)
         return patterns is None or any(fnmatch.fnmatchcase(tool_name, p) for p in patterns)
 
     def _fn(self, label: str) -> Callable[..., Any] | None:
@@ -348,7 +348,7 @@ POINTS = (
 )
 
 
-def _patterns(value: Any) -> tuple[str, ...] | None:
+def tool_patterns(value: Any) -> tuple[str, ...] | None:
     """A ``tools`` matcher as a tuple of globs, or ``None`` for every tool."""
     if value is None:
         return None
@@ -379,10 +379,10 @@ def hooks_at(hooks: tuple[Hooks, ...], point: str) -> tuple[Hooks, ...]:
     The loop calls only these, so a point no hook uses costs nothing, not even
     the copies a hook is given.
     """
-    return tuple(hook for hook in hooks if _acts_at(hook, point))
+    return tuple(hook for hook in hooks if acts_at(hook, point))
 
 
-def _acts_at(hook: Hooks, point: str) -> bool:
+def acts_at(hook: Hooks, point: str) -> bool:
     method = getattr(hook, point)
     overridden = getattr(method, "__func__", None) is not getattr(Hooks, point)
     return overridden or hook._fn(point) is not None
@@ -399,11 +399,11 @@ def as_hooks(value: Hooks | Iterable[Hooks] | None) -> tuple[Hooks, ...]:
                 f"hooks must be Hooks instances (subclass Hooks or use Hooks(before_tool=...)), "
                 f"not {type(item).__name__}"
             )
-        _patterns(item.tools)  # a subclass's own matcher is checked here
+        tool_patterns(item.tools)  # a subclass's own matcher is checked here
     return items
 
 
-async def _result(value: Any) -> Any:
+async def settle(value: Any) -> Any:
     return await value if inspect.isawaitable(value) else value
 
 
@@ -415,7 +415,7 @@ async def run_before_run(hooks: tuple[Hooks, ...], ctx: HookContext, input_data:
     change the run.
     """
     for hook in hooks:
-        answer = await _result(hook.before_run(ctx, copy.deepcopy(input_data)))
+        answer = await settle(hook.before_run(ctx, copy.deepcopy(input_data)))
         if answer is not None:
             input_data = copy.deepcopy(answer)
     return input_data
@@ -428,7 +428,7 @@ async def run_after_run(hooks: tuple[Hooks, ...], ctx: HookContext, result: Any)
     replaced.
     """
     for hook in hooks:
-        answer = await _result(hook.after_run(ctx, copy.deepcopy(result)))
+        answer = await settle(hook.after_run(ctx, copy.deepcopy(result)))
         if answer is not None:
             raise TypeError(
                 f"{hook!r}.after_run must return None, not {type(answer).__name__}: the gate "
@@ -444,7 +444,7 @@ async def run_before_model(
     Each hook is given its own copy of ``request``.
     """
     for hook in hooks:
-        answer = await _result(hook.before_model(ctx, copy.deepcopy(request)))
+        answer = await settle(hook.before_model(ctx, copy.deepcopy(request)))
         if answer is None:
             continue
         if not isinstance(answer, ModelResponse):
@@ -455,7 +455,7 @@ async def run_before_model(
         # Not the provider's answer to this call, so no payload in it is the
         # provider's own: its text and tool-call blocks are rebuilt from their
         # fields, which are what the gate checks.
-        return _settled(answer, copy.deepcopy(answer), returned=())
+        return settled(answer, copy.deepcopy(answer), returned=())
     return None
 
 
@@ -469,9 +469,9 @@ async def run_after_model(
     original = response
     # The provider's own blocks as they came, copied: its payloads are mutable,
     # and a hook may have kept a reference to one some other way.
-    returned = [copy.deepcopy(block) for block in _native(original.content)]
+    returned = [copy.deepcopy(block) for block in native(original.content)]
     for hook in hooks:
-        answer = await _result(hook.after_model(ctx, copy.deepcopy(response)))
+        answer = await settle(hook.after_model(ctx, copy.deepcopy(response)))
         if answer is None:
             continue
         if not isinstance(answer, ModelResponse):
@@ -480,23 +480,23 @@ async def run_after_model(
                 f"not {type(answer).__name__}"
             )
         response = copy.deepcopy(answer)
-    return _settled(original, response, returned)
+    return settled(original, response, returned)
 
 
-def _native(content: Iterable[Block]) -> Iterator[TextBlock | ToolUseBlock]:
+def native(content: Iterable[Block]) -> Iterator[TextBlock | ToolUseBlock]:
     """The text and tool-call blocks in ``content`` that carry a payload."""
     for block in content:
         if isinstance(block, (TextBlock, ToolUseBlock)) and block.raw is not None:
             yield block
 
 
-def _differs(was: Block, block: Block) -> bool:
+def differs(was: Block, block: Block) -> bool:
     """Whether ``block`` no longer says what ``was`` said, payload included
     (block equality leaves ``raw`` out)."""
     return was != block or getattr(was, "raw", None) != getattr(block, "raw", None)
 
 
-def _settled(
+def settled(
     original: ModelResponse, response: ModelResponse, returned: Sequence[Block]
 ) -> ModelResponse:
     """A hook's replacement for ``original``, made safe to append.
@@ -514,7 +514,7 @@ def _settled(
     changed = response is not original
     for block in response.content:
         if isinstance(block, (TextBlock, ToolUseBlock)) and block.raw is not None:
-            if all(_differs(was, block) for was in returned):
+            if all(differs(was, block) for was in returned):
                 block = dataclasses.replace(block, raw=None)
                 changed = True
         content.append(block)
@@ -534,7 +534,7 @@ async def run_before_tool(
     given its own copy of the call.
     """
     for hook in for_tool(hooks, call.name):
-        answer = await _result(hook.before_tool(ctx, copy.deepcopy(call)))
+        answer = await settle(hook.before_tool(ctx, copy.deepcopy(call)))
         if answer is None:
             continue
         if not isinstance(answer, Mapping):
@@ -555,7 +555,7 @@ async def run_after_tool(
     copy of the call.
     """
     for hook in for_tool(hooks, call.name):
-        answer = await _result(hook.after_tool(ctx, copy.deepcopy(call), value))
+        answer = await settle(hook.after_tool(ctx, copy.deepcopy(call), value))
         if answer is not None:
             value = answer
     return value
@@ -578,7 +578,7 @@ async def run_around_model(
     it returns is copied in turn.
 
     The response that comes out is made safe to append, as a hook's
-    replacement is (see :func:`_settled`): a text or tool-call block keeps its
+    replacement is (see :func:`settled`): a text or tool-call block keeps its
     payload only while it is exactly one the provider returned to a call made
     here, so a response kept from an earlier call or made up goes back rebuilt
     from its fields. Its usage is that of the calls made here, whatever it
@@ -599,7 +599,7 @@ async def run_around_model(
         async def inner() -> ModelResponse:
             return copy.deepcopy(await layer(index + 1))
 
-        answer = await _wrapped(hook, "around_model", (ctx, copy.deepcopy(request)), inner)
+        answer = await wrapped(hook, "around_model", (ctx, copy.deepcopy(request)), inner)
         if not isinstance(answer, ModelResponse):
             raise TypeError(
                 f"{hook!r}.around_model must return a ModelResponse, not {type(answer).__name__}"
@@ -607,11 +607,11 @@ async def run_around_model(
         return copy.deepcopy(answer)
 
     response = await layer(0)
-    returned = [block for call in made for block in _native(call.content)]
-    return dataclasses.replace(_settled(response, response, returned), usage=_spent(made))
+    returned = [block for call in made for block in native(call.content)]
+    return dataclasses.replace(settled(response, response, returned), usage=spent(made))
 
 
-def _spent(made: Sequence[ModelResponse]) -> Any:
+def spent(made: Sequence[ModelResponse]) -> Any:
     """The usage of the calls in ``made``, or ``None`` when none reported any."""
     usages = [response.usage for response in made if response.usage is not None]
     if not usages:
@@ -643,12 +643,12 @@ async def run_around_tool(
         async def inner() -> Any:
             return await layer(index + 1)
 
-        return await _wrapped(hooks[index], "around_tool", (ctx, copy.deepcopy(call)), inner)
+        return await wrapped(hooks[index], "around_tool", (ctx, copy.deepcopy(call)), inner)
 
     return await layer(0)
 
 
-def _implementation(hook: Hooks, point: str) -> Callable[..., Any]:
+def implementation(hook: Hooks, point: str) -> Callable[..., Any]:
     """What runs at ``point``: a subclass's own method, or the function given
     to the constructor (so a coroutine function is recognised as one)."""
     method: Callable[..., Any] = getattr(hook, point)
@@ -659,7 +659,7 @@ def _implementation(hook: Hooks, point: str) -> Callable[..., Any]:
     return method
 
 
-async def _wrapped(
+async def wrapped(
     hook: Hooks, point: str, args: tuple[Any, ...], inner: Callable[[], Coroutine[Any, Any, Any]]
 ) -> Any:
     """Call ``hook``'s around-hook at ``point`` with ``args`` and a ``call_next``
@@ -692,20 +692,20 @@ async def _wrapped(
             running.append(future)
         return future.result()
 
-    fn = _implementation(hook, point)
+    fn = implementation(hook, point)
     if inspect.iscoroutinefunction(fn):
         return await fn(*args, call_next)
     try:
-        answer = await _on_own_thread(fn, *args, call_next)
+        answer = await on_own_thread(fn, *args, call_next)
     finally:
         with lock:
             finished = True
             for future in running:
                 future.cancel()
-    return await _result(answer)
+    return await settle(answer)
 
 
-async def _on_own_thread(fn: Callable[..., Any], *args: Any) -> Any:
+async def on_own_thread(fn: Callable[..., Any], *args: Any) -> Any:
     """``fn(*args)`` on a new thread, with the caller's context variables."""
     loop = asyncio.get_running_loop()
     done: asyncio.Future[Any] = loop.create_future()

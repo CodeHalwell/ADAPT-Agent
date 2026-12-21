@@ -10,7 +10,7 @@
 
     Two guards, neither a substitute for author review. Registration rejects
     the ambiguous-repetition shapes that cause catastrophic backtracking (see
-    :func:`_backtracking_risk`). And when the third-party ``regex`` module is
+    :func:`backtracking_risk`). And when the third-party ``regex`` module is
     importable, patterns are evaluated with it under a per-search time limit
     (:data:`PATTERN_TIMEOUT`); a search that runs out of time **blocks** the
     content rather than letting it through. Without ``regex`` there is no time
@@ -60,7 +60,7 @@ PATTERN_TIMEOUT = 1.0
 _MIN_PATTERN_TIMEOUT = 0.001
 
 
-def _load_regex_engine() -> Any:
+def load_regex_engine() -> Any:
     """The third-party ``regex`` module, if it is installed and has timeouts."""
     try:
         import regex  # type: ignore[import-untyped, unused-ignore]
@@ -73,7 +73,7 @@ def _load_regex_engine() -> Any:
     return regex
 
 
-_REGEX_ENGINE: Any = _load_regex_engine()
+_REGEX_ENGINE: Any = load_regex_engine()
 
 #: :mod:`re` flags and their :mod:`regex` equivalents. ``re.ASCII`` is the one
 #: whose value differs; a flag outside this table keeps a pattern on :mod:`re`.
@@ -84,7 +84,7 @@ class _PatternTimeout(Exception):
     """A pattern ran out of time on one input."""
 
 
-def _time_limit() -> float:
+def time_limit() -> float:
     """Seconds one pattern may run now: :data:`PATTERN_TIMEOUT`, or less.
 
     Under a scan deadline (a governance gate's ``max_scan_seconds``) a search
@@ -107,7 +107,7 @@ class _CompiledPattern(NamedTuple):
     def search(self, text: str) -> bool:
         if self.limited is not None:
             try:
-                return self.limited.search(text, timeout=_time_limit()) is not None
+                return self.limited.search(text, timeout=time_limit()) is not None
             except TimeoutError as exc:
                 raise _PatternTimeout from exc
         return self.compiled.search(text) is not None
@@ -115,7 +115,7 @@ class _CompiledPattern(NamedTuple):
     def fullmatch(self, text: str) -> bool:
         if self.limited is not None:
             try:
-                return self.limited.fullmatch(text, timeout=_time_limit()) is not None
+                return self.limited.fullmatch(text, timeout=time_limit()) is not None
             except TimeoutError as exc:
                 raise _PatternTimeout from exc
         return self.compiled.fullmatch(text) is not None
@@ -123,13 +123,13 @@ class _CompiledPattern(NamedTuple):
     def sub(self, replacement: str, text: str) -> str:
         if self.limited is not None:
             try:
-                return cast(str, self.limited.sub(replacement, text, timeout=_time_limit()))
+                return cast(str, self.limited.sub(replacement, text, timeout=time_limit()))
             except TimeoutError as exc:
                 raise _PatternTimeout from exc
         return self.compiled.sub(replacement, text)
 
 
-def _compile(pattern: str, flags: int) -> _CompiledPattern:
+def compile_pattern(pattern: str, flags: int) -> _CompiledPattern:
     """Compile with :mod:`re` (the reference), and with ``regex`` when available.
 
     :mod:`re` always compiles first, so a pattern :mod:`re` rejects is rejected
@@ -171,7 +171,7 @@ _PROBE = tuple(chr(c) for c in range(0x250)) + tuple("\u2028\u3000Ж中٣०")
 _ALL = frozenset(range(len(_PROBE)))
 
 
-def _category(name: str, char: str) -> bool:
+def category(name: str, char: str) -> bool:
     if name.endswith("DIGIT"):
         hit = char.isdecimal()
     elif name.endswith("SPACE"):
@@ -185,7 +185,7 @@ def _category(name: str, char: str) -> bool:
     return not hit if "_NOT_" in name else hit
 
 
-def _char_set(op: Any, av: Any, ignore_case: bool) -> frozenset[int]:
+def char_set(op: Any, av: Any, ignore_case: bool) -> frozenset[int]:
     """Indexes into :data:`_PROBE` of the characters one atom can match."""
     if op == _sre_parser.ANY:
         return _ALL
@@ -202,7 +202,7 @@ def _char_set(op: Any, av: Any, ignore_case: bool) -> frozenset[int]:
             if item_op == _sre_parser.NEGATE:
                 negate = True
             elif item_op == _sre_parser.LITERAL:
-                hit_set |= _char_set(_sre_parser.LITERAL, item_av, ignore_case)
+                hit_set |= char_set(_sre_parser.LITERAL, item_av, ignore_case)
             elif item_op == _sre_parser.RANGE:
                 lo, hi = item_av
                 for i, c in enumerate(_PROBE):
@@ -210,7 +210,7 @@ def _char_set(op: Any, av: Any, ignore_case: bool) -> frozenset[int]:
                     if any(lo <= ord(v) <= hi for v in variants if len(v) == 1):
                         hit_set.add(i)
             elif item_op == _sre_parser.CATEGORY:
-                hit_set |= {i for i, c in enumerate(_PROBE) if _category(str(item_av), c)}
+                hit_set |= {i for i, c in enumerate(_PROBE) if category(str(item_av), c)}
             else:
                 return _ALL
         hit = frozenset(hit_set)
@@ -227,7 +227,7 @@ class _Shape(NamedTuple):
     unbounded: bool  # contains a repetition with no upper bound
 
 
-def _shape(items: Any, ignore_case: bool) -> _Shape:
+def shape(items: Any, ignore_case: bool) -> _Shape:
     """The :class:`_Shape` of a parsed sequence, and every risk inside it.
 
     Raises:
@@ -238,7 +238,7 @@ def _shape(items: Any, ignore_case: bool) -> _Shape:
     nullable = True
     unbounded = False
     for op, av in items:
-        shape = _item_shape(op, av, ignore_case)
+        shape = item_shape(op, av, ignore_case)
         if nullable:
             first |= shape.first
         last = shape.last if not shape.nullable else last | shape.last
@@ -247,11 +247,11 @@ def _shape(items: Any, ignore_case: bool) -> _Shape:
     return _Shape(frozenset(first), last, nullable, unbounded)
 
 
-def _item_shape(op: Any, av: Any, ignore_case: bool) -> _Shape:
+def item_shape(op: Any, av: Any, ignore_case: bool) -> _Shape:
     p = _sre_parser
     if op in (p.MAX_REPEAT, p.MIN_REPEAT):
         low, high, body = av
-        inner = _shape(body, ignore_case)
+        inner = shape(body, ignore_case)
         is_unbounded = high == p.MAXREPEAT
         if is_unbounded or high >= 8:
             # Ambiguous iteration: the body can end the way it begins (or be
@@ -264,16 +264,16 @@ def _item_shape(op: Any, av: Any, ignore_case: bool) -> _Shape:
             # a repetition. The parser factors a shared prefix out of the
             # branches, so `(a|aa)+` arrives as `(a(?:|a))+`: an alternation
             # with an empty branch, in a body that can end the way it begins.
-            _check_branches(body, ignore_case)
-            if inner.first & inner.last and _has_empty_branch(body):
+            check_branches(body, ignore_case)
+            if inner.first & inner.last and has_empty_branch(body):
                 raise ValueError("an alternation whose branches can start alike, repeated")
         return _Shape(
             inner.first, inner.last, low == 0 or inner.nullable, is_unbounded or inner.unbounded
         )
     if op == p.SUBPATTERN:
-        return _shape(av[-1], ignore_case)
+        return shape(av[-1], ignore_case)
     if op == p.BRANCH:
-        shapes = [_shape(branch, ignore_case) for branch in av[1]]
+        shapes = [shape(branch, ignore_case) for branch in av[1]]
         return _Shape(
             frozenset().union(*(s.first for s in shapes)),
             frozenset().union(*(s.last for s in shapes)),
@@ -282,45 +282,45 @@ def _item_shape(op: Any, av: Any, ignore_case: bool) -> _Shape:
         )
     if op in (p.AT, p.ASSERT, p.ASSERT_NOT):
         if op != p.AT:
-            _shape(av[1], ignore_case)  # a lookaround's body has risks of its own
+            shape(av[1], ignore_case)  # a lookaround's body has risks of its own
         return _Shape(frozenset(), frozenset(), True, False)
     if op in (getattr(p, "ATOMIC_GROUP", None), getattr(p, "POSSESSIVE_REPEAT", None)):
         # Never backtracked into, so never ambiguous -- and opaque from outside.
         return _Shape(_ALL, _ALL, True, False)
     if op in (p.LITERAL, p.NOT_LITERAL, p.ANY, p.IN):
-        chars = _char_set(op, av, ignore_case)
+        chars = char_set(op, av, ignore_case)
         return _Shape(chars, chars, False, False)
     # Back-references, conditionals: unknown, so assume they can be anything.
     return _Shape(_ALL, _ALL, True, False)
 
 
-def _check_branches(body: Any, ignore_case: bool) -> None:
+def check_branches(body: Any, ignore_case: bool) -> None:
     """Raise when a top-level alternation in ``body`` has overlapping starts."""
     p = _sre_parser
     for op, av in body:
         if op == p.SUBPATTERN:
-            _check_branches(av[-1], ignore_case)
+            check_branches(av[-1], ignore_case)
         elif op == p.BRANCH:
             seen: frozenset[int] = frozenset()
             for branch in av[1]:
-                first = _shape(branch, ignore_case).first
+                first = shape(branch, ignore_case).first
                 if first & seen:
                     raise ValueError("an alternation whose branches can start alike, repeated")
                 seen |= first
 
 
-def _has_empty_branch(body: Any) -> bool:
+def has_empty_branch(body: Any) -> bool:
     """Whether ``body`` holds an alternation with a branch that matches nothing."""
     p = _sre_parser
     for op, av in body:
-        if op == p.SUBPATTERN and _has_empty_branch(av[-1]):
+        if op == p.SUBPATTERN and has_empty_branch(av[-1]):
             return True
         if op == p.BRANCH and any(len(branch) == 0 for branch in av[1]):
             return True
     return False
 
 
-def _backtracking_risk(pattern: str, flags: int = 0) -> str | None:
+def backtracking_risk(pattern: str, flags: int = 0) -> str | None:
     """Why ``pattern`` risks catastrophic backtracking, or ``None``.
 
     Reads the parsed pattern rather than its text, so nesting, groups and
@@ -344,7 +344,7 @@ def _backtracking_risk(pattern: str, flags: int = 0) -> str | None:
     except re.error:
         return None  # re.compile reports it, with a better message
     try:
-        _shape(parsed.data if hasattr(parsed, "data") else parsed, bool(flags & re.IGNORECASE))
+        shape(parsed.data if hasattr(parsed, "data") else parsed, bool(flags & re.IGNORECASE))
     except ValueError as risk:
         return str(risk)
     except RecursionError:
@@ -466,7 +466,7 @@ class Firewall:
             ValueError: If the pattern has a catastrophic-backtracking shape.
         """
         self._reject_catastrophic(pattern, flags)
-        compiled = _compile(pattern, flags)
+        compiled = compile_pattern(pattern, flags)
         with self._lock:
             self._blocked.append(compiled)
             self._blocked_patterns.append(compiled.compiled)
@@ -484,7 +484,7 @@ class Firewall:
             ValueError: If the pattern has a catastrophic-backtracking shape.
         """
         self._reject_catastrophic(pattern, flags)
-        compiled = _compile(pattern, flags)
+        compiled = compile_pattern(pattern, flags)
         with self._lock:
             self._allowed.append(compiled)
             self._allowed_patterns.append(compiled.compiled)
@@ -493,7 +493,7 @@ class Firewall:
     @staticmethod
     def _reject_catastrophic(pattern: str, flags: int = 0) -> None:
         """Reject catastrophic-backtracking shapes (best-effort ReDoS guard)."""
-        risk = _backtracking_risk(pattern, flags)
+        risk = backtracking_risk(pattern, flags)
         if risk is not None:
             raise ValueError(
                 f"Refusing to compile a regex with {risk} "

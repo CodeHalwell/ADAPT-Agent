@@ -31,7 +31,7 @@ else:
 
 
 @pytest.fixture(autouse=True)
-def _close_the_default_event_loop():
+def close_the_default_event_loop():
     """Close the thread's default event loop a test left behind.
 
     Some frameworks' sync entry points (OpenAI Agents, Pydantic AI) run on the

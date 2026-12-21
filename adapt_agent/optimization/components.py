@@ -11,9 +11,9 @@ from adapt_agent.optimization.dataset import Example, GoldenDataset
 from adapt_agent.optimization.evaluation import EvaluationHarness, EvaluationReport, ExampleResult
 from adapt_agent.optimization.optimizers import (
     CoordinateAscentOptimizer,
-    _bind_baseline,
-    _same,
     _SearchState,
+    bind_baseline,
+    same,
 )
 from adapt_agent.optimization.parameters import Parameter
 from adapt_agent.optimization.significance import row_scores
@@ -134,7 +134,7 @@ class ComponentOptimizer(CoordinateAscentOptimizer):
     ) -> None:
         if not self.max_pair_trials:
             return super()._search(target, dataset, state)
-        _bind_baseline(self, state.baseline_snapshot)
+        bind_baseline(self, state.baseline_snapshot)
         params = self._params(target)
         remaining = self.max_pair_trials
         for _ in range(self.rounds):
@@ -196,14 +196,14 @@ class ComponentOptimizer(CoordinateAscentOptimizer):
         change: dict[str, Any],
     ) -> bool:
         current = state.baseline_snapshot | state.best_config
-        if all(_same(current[k], v) for k, v in change.items()):
+        if all(same(current[k], v) for k, v in change.items()):
             return False
         config = {
             k: v
             for k, v in (state.best_config | change).items()
-            if not _same(state.baseline_snapshot[k], v)
+            if not same(state.baseline_snapshot[k], v)
         }
-        if not config or any(_same(t.config, config) for t in state.history):
+        if not config or any(same(t.config, config) for t in state.history):
             return False
         self._trial(target, state, config, dataset)
         return True

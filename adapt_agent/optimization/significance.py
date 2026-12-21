@@ -316,7 +316,7 @@ def compare_rows(
     delta = sum(deltas) / n if n else 0.0
     ci_low = ci_high = None
     if interval and n:
-        ci_low, ci_high = _interval(deltas, alpha, seed)
+        ci_low, ci_high = bootstrap_interval(deltas, alpha, seed)
     return PairedComparison(
         delta=delta,
         p_value=sign_flip_p_value(deltas, seed=seed),
@@ -346,7 +346,7 @@ def sign_flip_p_value(deltas: Sequence[float], *, seed: int | None = 0) -> float
     scaled = [abs(s) for s in signed]
     observed = sum(signed)
 
-    exact = _exact_tail(scaled, observed)
+    exact = exact_tail(scaled, observed)
     if exact is not None:
         return exact
     if len(magnitudes) >= _NORMAL_APPROX_MIN_ROWS:
@@ -423,7 +423,7 @@ def selection_adjusted_p_value(
         # (every changed row counted in its favour) can never be the maximum.
         if sum(abs(d) for d in vector) / norm < threshold:
             continue
-        if vector is not first and _clearly_worse(vector):
+        if vector is not first and clearly_worse(vector):
             continue
         used.append(tuple(d / norm for d in vector))
     rows = [i for i in range(n) if any(abs(v[i]) > _TIE for v in used)]
@@ -499,7 +499,7 @@ def selection_adjusted_min_detectable_effect(
             continue
         seen.add(vector)
         norm = math.sqrt(sum(d * d for d in vector))
-        if norm <= _TIE or _clearly_worse(vector):
+        if norm <= _TIE or clearly_worse(vector):
             continue
         used.append(tuple(d / norm for d in vector))
     rows = [i for i in range(n_rows) if any(abs(v[i]) > _TIE for v in used)]
@@ -532,7 +532,7 @@ def selection_adjusted_min_detectable_effect(
     return None
 
 
-def _clearly_worse(deltas: Sequence[float]) -> bool:
+def clearly_worse(deltas: Sequence[float]) -> bool:
     """Whether a candidate's mean delta is far enough below zero to leave the family."""
     n = len(deltas)
     if n < 3:
@@ -545,7 +545,7 @@ def _clearly_worse(deltas: Sequence[float]) -> bool:
     return mean < -standard_error * math.sqrt(2 * math.log(math.log(n)))
 
 
-def _exact_tail(scaled: Sequence[int], observed: int) -> float | None:
+def exact_tail(scaled: Sequence[int], observed: int) -> float | None:
     """Exact ``P(sum >= observed)`` over all sign assignments, or ``None``.
 
     Builds the distribution of signed sums one row at a time. Returns ``None``
@@ -569,7 +569,9 @@ def _exact_tail(scaled: Sequence[int], observed: int) -> float | None:
     return tail / denominator
 
 
-def _interval(deltas: Sequence[float], alpha: float, seed: int | None) -> tuple[float, float]:
+def bootstrap_interval(
+    deltas: Sequence[float], alpha: float, seed: int | None
+) -> tuple[float, float]:
     """Two-sided ``1 - 2 * alpha`` interval for the mean delta.
 
     Each tail holds ``alpha``, so the lower end is the one-sided ``1 - alpha``

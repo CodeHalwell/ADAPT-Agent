@@ -77,7 +77,7 @@ def build_compiled_graph() -> Any:
     return builder.compile()
 
 
-def _extract_fence(prompt: str, label: str) -> str:
+def extract_fence(prompt: str, label: str) -> str:
     start, end = prompt.find(f"<{label}>"), prompt.find(f"</{label}>")
     if start == -1 or end == -1:
         return ""
@@ -92,7 +92,7 @@ def deterministic_judge_stub(prompt: str, system: str | None = None) -> str:
     """
     if "CURRENT INSTRUCTION:" in prompt:
         return "Answer with ONLY the capital city name, nothing else."
-    response = _extract_fence(prompt, "response")
+    response = extract_fence(prompt, "response")
     score = 9 if response and " " not in response else 2
     return f'{{"score": {score}, "pass": {str(score >= 6).lower()}, "reasoning": "auto"}}'
 

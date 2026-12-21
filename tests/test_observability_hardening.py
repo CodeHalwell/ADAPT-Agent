@@ -14,20 +14,20 @@ from adapt_agent.observability import AgentObserver, escape_text, redact_secrets
 _UNSAFE_CATEGORIES = {"Cc", "Zl", "Zp"}
 
 
-def _all_stored_strings(value):
+def all_stored_strings(value):
     if isinstance(value, str):
         yield value
     elif isinstance(value, dict):
         for k, v in value.items():
-            yield from _all_stored_strings(k)
-            yield from _all_stored_strings(v)
+            yield from all_stored_strings(k)
+            yield from all_stored_strings(v)
     elif isinstance(value, list):
         for v in value:
-            yield from _all_stored_strings(v)
+            yield from all_stored_strings(v)
 
 
-def _assert_clean(value):
-    for text in _all_stored_strings(value):
+def assert_clean(value):
+    for text in all_stored_strings(value):
         assert len(text.splitlines()) <= 1, repr(text)
         assert not any(unicodedata.category(c) in _UNSAFE_CATEGORIES for c in text), repr(text)
 
@@ -138,10 +138,10 @@ def test_every_stored_string_is_escaped():
     decision = ToolDecision("block", payload, (payload,), False, payload)
     obs.record_tool_decision(None, decision, metadata={"m": payload})
 
-    _assert_clean(obs.get_logs())
-    _assert_clean(obs.get_traces())
-    _assert_clean(obs.get_refusals())
-    _assert_clean(obs.get_tool_decisions())
+    assert_clean(obs.get_logs())
+    assert_clean(obs.get_traces())
+    assert_clean(obs.get_refusals())
+    assert_clean(obs.get_tool_decisions())
     # ...and the filters still find what was stored under a dirty id.
     assert len(obs.get_logs(agent_id=payload, level=payload)) == 1
     assert len(obs.get_traces(agent_id=payload, status=payload)) == 1

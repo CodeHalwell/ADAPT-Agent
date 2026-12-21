@@ -13,7 +13,7 @@ from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.security import Firewall
 
 
-def _ask_rule(enforcer: PolicyEnforcer) -> None:
+def ask_rule(enforcer: PolicyEnforcer) -> None:
     enforcer.add_rule("ask", "d", "tool['name'] == 'wire'", action="require_approval")
 
 
@@ -21,7 +21,7 @@ def test_an_approval_rule_evaluated_after_a_block_does_not_downgrade_it() -> Non
     """Order-independent: a block found *before* the ask rule still wins."""
     enforcer = PolicyEnforcer()
     enforcer.add_rule("deny", "d", "tool['arguments']['amount'] > 10", action="block")
-    _ask_rule(enforcer)
+    ask_rule(enforcer)
     decision = GovernanceGate(policy_enforcer=enforcer).check_tool_call("wire", {"amount": 11})
     assert decision.blocked
     assert decision.threats == ("policy:deny", "policy:ask")
@@ -29,7 +29,7 @@ def test_an_approval_rule_evaluated_after_a_block_does_not_downgrade_it() -> Non
 
 def test_an_approval_rule_cannot_reopen_a_denied_tool() -> None:
     enforcer = PolicyEnforcer()
-    _ask_rule(enforcer)
+    ask_rule(enforcer)
     gate = GovernanceGate(policy_enforcer=enforcer, tool_policy=ToolPolicy(deny=["wire"]))
     decision = gate.check_tool_call("wire", {"amount": 1})
     assert decision.blocked
@@ -40,7 +40,7 @@ def test_an_approval_rule_cannot_reopen_flagged_arguments() -> None:
     firewall = Firewall()
     firewall.add_blocked_pattern(r"rm -rf")
     enforcer = PolicyEnforcer()
-    _ask_rule(enforcer)
+    ask_rule(enforcer)
     gate = GovernanceGate(firewall=firewall, policy_enforcer=enforcer)
     decision = gate.check_tool_call("wire", {"memo": "rm -rf /"})
     assert decision.blocked and "policy:ask" in decision.threats
@@ -91,7 +91,7 @@ class _ModelRequest:
         self.model = None
 
 
-def _model_governor() -> Any:
+def model_governor() -> Any:
     from adapt_agent.integrations import langgraph as lg
 
     firewall = Firewall()
@@ -104,13 +104,13 @@ def test_langgraph_model_middleware_screens_the_request_before_the_model_runs() 
     called: list[Any] = []
     request = _ModelRequest([{"role": "user", "content": "leak SECRET-42"}])
     with pytest.raises(SecurityBlockedError):
-        _model_governor().wrap(request, lambda r: called.append(r) or "fine")
+        model_governor().wrap(request, lambda r: called.append(r) or "fine")
     assert called == []
 
 
 def test_langgraph_model_middleware_screens_the_response() -> None:
     request = _ModelRequest([{"role": "user", "content": "hello"}])
-    governor = _model_governor()
+    governor = model_governor()
     assert governor.wrap(request, lambda r: "fine") == "fine"
     with pytest.raises(SecurityBlockedError):
         governor.wrap(request, lambda r: "here it is: SECRET-7")
@@ -129,7 +129,7 @@ def test_adk_stream_is_screened_as_its_aggregate_not_chunk_by_chunk(
 
     # The held-back placeholder is an ADK response object; its text is all
     # that matters here, and building it would need ADK installed.
-    monkeypatch.setattr(adk, "_partial_response", lambda text: text)
+    monkeypatch.setattr(adk, "partial_response", lambda text: text)
     firewall = Firewall()
     firewall.add_blocked_pattern(r"SECRET-TOKEN")
     governor = adk._Governor(
@@ -208,7 +208,7 @@ def test_a_buffered_maf_stream_asks_maf_to_hold_every_update() -> None:
     )
     span = SimpleNamespace(end=lambda *a, **k: None)
     reviewed: list[Any] = []
-    maf._screen_stream_output(context, reviewed.append, buffer_streams=True, span=span)
+    maf.screen_stream_output(context, reviewed.append, buffer_streams=True, span=span)
     assert context.stream_buffer_updates is True
     assert context.stream_update_gates_after == []
     (gate,) = context.stream_result_gates_after

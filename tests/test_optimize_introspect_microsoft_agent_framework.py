@@ -32,7 +32,7 @@ class FakeChatAgent:
         return None
 
 
-def _make_agent() -> FakeChatAgent:
+def make_agent() -> FakeChatAgent:
     return FakeChatAgent(
         name="Support Bot",
         instructions="You are a helpful support agent.",
@@ -42,7 +42,7 @@ def _make_agent() -> FakeChatAgent:
 
 
 def test_detect_routes_to_microsoft_agent_framework() -> None:
-    assert detect(_make_agent()) == "microsoft_agent_framework"
+    assert detect(make_agent()) == "microsoft_agent_framework"
 
 
 def test_predicate_false_for_unrelated_object() -> None:
@@ -63,7 +63,7 @@ def test_predicate_false_for_openai_style_handoffs() -> None:
 
 
 def test_introspect_param_names_and_kinds() -> None:
-    params = introspect(_make_agent())
+    params = introspect(make_agent())
     by_name = {p.name: p for p in params}
 
     assert by_name["support_bot.instructions"].kind is ParameterKind.PROMPT
@@ -75,7 +75,7 @@ def test_introspect_param_names_and_kinds() -> None:
 
 
 def test_instructions_setter_round_trip() -> None:
-    agent = _make_agent()
+    agent = make_agent()
     params = introspect(agent)
     by_name = {p.name: p for p in params}
 
@@ -96,7 +96,7 @@ def test_fallback_component_name_without_name() -> None:
 
 
 def test_top_p_and_max_tokens_on_agent() -> None:
-    agent = _make_agent()
+    agent = make_agent()
     agent.top_p = 0.9
     agent.max_tokens = 1024
     params = introspect(agent)
@@ -129,9 +129,9 @@ def test_tools_are_optimizable_with_drop_one_candidates() -> None:
 
 
 def test_single_tool_has_no_ablation_candidates() -> None:
-    # The shared _make_agent has a single tool: bound for visibility but no
+    # The shared make_agent has a single tool: bound for visibility but no
     # drop-one candidates (nothing to ablate to).
-    params = introspect(_make_agent())
+    params = introspect(make_agent())
     by_name = {p.name: p for p in params}
     assert by_name["support_bot.tools"].kind is ParameterKind.TOOL
     assert by_name["support_bot.tools"].candidates is None
@@ -181,32 +181,32 @@ class FakeOptionsAgent:
         return None
 
 
-def _options_agent(**options) -> FakeOptionsAgent:
+def options_agent(**options) -> FakeOptionsAgent:
     base = {"instructions": "You are a triage bot.", "temperature": 0.3}
     base.update(options)
     return FakeOptionsAgent(name="Triage Bot", default_options=base)
 
 
 def test_detect_routes_agent_using_client_and_default_options() -> None:
-    assert detect(_options_agent()) == "microsoft_agent_framework"
+    assert detect(options_agent()) == "microsoft_agent_framework"
 
 
 def test_prompt_is_discovered_from_default_options() -> None:
-    params = introspect(_options_agent())
+    params = introspect(options_agent())
     prompts = [p for p in params if p.kind is ParameterKind.PROMPT]
     assert [p.name for p in prompts] == ["triage_bot.instructions"]
     assert prompts[0].value == "You are a triage bot."
 
 
 def test_prompt_setter_writes_back_into_default_options() -> None:
-    agent = _options_agent()
+    agent = options_agent()
     prompt = next(p for p in introspect(agent) if p.kind is ParameterKind.PROMPT)
     prompt.write("Be terse.")
     assert agent.default_options["instructions"] == "Be terse."
 
 
 def test_sampling_settings_are_discovered_from_default_options() -> None:
-    agent = _options_agent(top_p=0.9, max_tokens=512)
+    agent = options_agent(top_p=0.9, max_tokens=512)
     params = {p.name: p for p in introspect(agent)}
     assert params["triage_bot.temperature"].value == 0.3
     assert params["triage_bot.top_p"].value == 0.9
@@ -216,7 +216,7 @@ def test_sampling_settings_are_discovered_from_default_options() -> None:
 
 
 def test_tools_are_discovered_from_default_options_with_ablation() -> None:
-    agent = _options_agent(tools=["search", "calculator", "lookup"])
+    agent = options_agent(tools=["search", "calculator", "lookup"])
     tools = next(p for p in introspect(agent) if p.kind is ParameterKind.TOOL)
     assert tools.value == ["search", "calculator", "lookup"]
     # full set first, then each drop-one subset
@@ -227,14 +227,14 @@ def test_tools_are_discovered_from_default_options_with_ablation() -> None:
 
 
 def test_model_is_discovered_from_the_client_attribute() -> None:
-    params = {p.name: p for p in introspect(_options_agent())}
+    params = {p.name: p for p in introspect(options_agent())}
     assert params["triage_bot.model"].value == "gpt-4o-mini"
     assert params["triage_bot.model"].kind is ParameterKind.MODEL
 
 
 def test_attribute_layout_wins_over_default_options() -> None:
     """An agent carrying both shapes must not yield two prompt parameters."""
-    agent = _options_agent()
+    agent = options_agent()
     agent.instructions = "Attribute wins."
     prompts = [p for p in introspect(agent) if p.kind is ParameterKind.PROMPT]
     assert len(prompts) == 1
@@ -242,7 +242,7 @@ def test_attribute_layout_wins_over_default_options() -> None:
 
 
 def test_penalties_discovered_from_default_options() -> None:
-    agent = _options_agent(frequency_penalty=0.2, presence_penalty=-0.1)
+    agent = options_agent(frequency_penalty=0.2, presence_penalty=-0.1)
     params = {p.name: p for p in introspect(agent)}
 
     frequency = params["triage_bot.frequency_penalty"]
@@ -288,7 +288,7 @@ def test_model_id_from_default_options_when_client_exposes_none() -> None:
 
 
 def test_client_model_wins_over_default_options_model_id() -> None:
-    agent = _options_agent(model_id="options-model")  # client also has model_id
+    agent = options_agent(model_id="options-model")  # client also has model_id
     params = [p for p in introspect(agent) if p.kind is ParameterKind.MODEL]
     assert len(params) == 1
     assert params[0].value == "gpt-4o-mini"  # the client's, not the mapping's
@@ -309,9 +309,9 @@ def test_pydantic_ai_style_agent_is_not_claimed() -> None:
         async def run(self, prompt):  # pragma: no cover - never called
             return None
 
-    from adapt_agent.optimization.introspection.microsoft_agent_framework import _predicate
+    from adapt_agent.optimization.introspection.microsoft_agent_framework import predicate
 
-    assert _predicate(PydanticAIStyleAgent()) is False
+    assert predicate(PydanticAIStyleAgent()) is False
 
 
 @pytest.mark.skipif(
@@ -390,12 +390,12 @@ def test_real_agent_tuned_instructions_and_options_reach_the_client_on_the_next_
         def _inner_get_response(self, *, messages, stream, options, **kwargs):  # type: ignore[no-untyped-def]
             self.requests.append(([m.text for m in messages], dict(options)))
 
-            async def _reply():  # type: ignore[no-untyped-def]
+            async def reply():  # type: ignore[no-untyped-def]
                 return ChatResponse(
                     messages=[Message(role="assistant", contents=[Content.from_text("ok")])]
                 )
 
-            return _reply()
+            return reply()
 
     def sent() -> list[str]:
         """Everything the client was given that could carry the instruction."""

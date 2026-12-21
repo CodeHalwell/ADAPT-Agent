@@ -39,7 +39,7 @@ from adapt_agent.optimization.introspection import (
 from adapt_agent.optimization.parameters import Parameter, ParameterKind
 
 
-def _slugify(name: Any) -> str:
+def slugify(name: Any) -> str:
     """Slugify an agent name into a component identifier (fallback ``"agent"``)."""
     if not isinstance(name, str):
         return "agent"
@@ -55,7 +55,7 @@ def _slugify(name: Any) -> str:
 _FOREIGN_MARKERS = ("chat_client", "kickoff", "sub_agents")
 
 
-def _predicate(obj: Any) -> bool:
+def predicate(obj: Any) -> bool:
     """Return ``True`` for an OpenAI Agents ``Agent``-shaped object.
 
     An ``Agent`` has ``instructions``, ``tools`` and -- distinctively -- a
@@ -78,7 +78,7 @@ def _predicate(obj: Any) -> bool:
         return False
 
 
-def _looks_like_agent(obj: Any) -> bool:
+def looks_like_agent(obj: Any) -> bool:
     """Return ``True`` if a handoff target is itself an introspectable agent."""
     try:
         return hasattr(obj, "instructions")
@@ -86,7 +86,7 @@ def _looks_like_agent(obj: Any) -> bool:
         return False
 
 
-def _looks_like_handoff(obj: Any) -> bool:
+def looks_like_handoff(obj: Any) -> bool:
     """Return ``True`` if a handoff entry is a ``Handoff`` wrapper object.
 
     A ``Handoff`` carries ``tool_description`` and ``agent_name`` but no
@@ -103,7 +103,7 @@ def _looks_like_handoff(obj: Any) -> bool:
         return False
 
 
-def _introspect_model(obj: Any, component: str, params: list[Parameter], clients: set[int]) -> None:
+def introspect_model(obj: Any, component: str, params: list[Parameter], clients: set[int]) -> None:
     """Append model-related parameters for ``obj.model`` (string or object)."""
     model = getattr(obj, "model", None)
     if isinstance(model, str):
@@ -127,7 +127,7 @@ def _introspect_model(obj: Any, component: str, params: list[Parameter], clients
             break
 
 
-def _introspect_model_settings(
+def introspect_model_settings(
     obj: Any, component: str, params: list[Parameter], clients: set[int]
 ) -> None:
     """Append hyperparameters from ``obj.model_settings`` (temperature/top_p/...)."""
@@ -171,7 +171,7 @@ def _introspect_model_settings(
         params.append(max_tokens)
 
 
-def _linked_agent(link: Any) -> Any:
+def linked_agent(link: Any) -> Any:
     """The agent behind a private reference attribute, or ``None``.
 
     The value is a weak reference (``Handoff._agent_ref``) or the agent itself
@@ -180,12 +180,12 @@ def _linked_agent(link: Any) -> Any:
     """
     try:
         target = link() if callable(link) and not hasattr(link, "instructions") else link
-        return target if target is not None and _looks_like_agent(target) else None
+        return target if target is not None and looks_like_agent(target) else None
     except Exception:
         return None
 
 
-def _introspect_agent(obj: Any, component: str, params: list[Parameter], clients: set[int]) -> None:
+def introspect_agent(obj: Any, component: str, params: list[Parameter], clients: set[int]) -> None:
     # instructions -> PROMPT, but only when it is a plain string (it may be a
     # callable that computes instructions dynamically, which we cannot tune).
     if isinstance(getattr(obj, "instructions", None), str):
@@ -213,8 +213,8 @@ def _introspect_agent(obj: Any, component: str, params: list[Parameter], clients
         if description is not None:
             params.append(description)
 
-    _introspect_model(obj, component, params, clients)
-    _introspect_model_settings(obj, component, params, clients)
+    introspect_model(obj, component, params, clients)
+    introspect_model_settings(obj, component, params, clients)
 
     # tools -> TOOL allow-list (bind the list attribute itself). When there are
     # >=2 tools, attach drop-one ablation candidates so tool selection is a real
@@ -250,7 +250,7 @@ def _introspect_agent(obj: Any, component: str, params: list[Parameter], clients
             params.append(routing)
 
 
-def _workflow_nodes(root: Any) -> list[tuple[str, Any]]:
+def workflow_nodes(root: Any) -> list[tuple[str, Any]]:
     """Collect agents and handoff wrappers once in depth-first order."""
     nodes: list[tuple[str, Any]] = []
     visited: set[int] = set()
@@ -260,15 +260,15 @@ def _workflow_nodes(root: Any) -> list[tuple[str, Any]]:
         if obj is None or id(obj) in visited:
             continue
         visited.add(id(obj))
-        if _looks_like_handoff(obj):
-            nodes.append((f"{_slugify(obj.agent_name)}_handoff", obj))
-            pending.append(_linked_agent(getattr(obj, "_agent_ref", None)))
-        elif _looks_like_agent(obj):
-            nodes.append((_slugify(getattr(obj, "name", None)), obj))
+        if looks_like_handoff(obj):
+            nodes.append((f"{slugify(obj.agent_name)}_handoff", obj))
+            pending.append(linked_agent(getattr(obj, "_agent_ref", None)))
+        elif looks_like_agent(obj):
+            nodes.append((slugify(getattr(obj, "name", None)), obj))
             tools = getattr(obj, "tools", None)
             if isinstance(tools, (tuple, list)):
                 pending.extend(
-                    _linked_agent(getattr(t, "_agent_instance", None)) for t in reversed(tools)
+                    linked_agent(getattr(t, "_agent_instance", None)) for t in reversed(tools)
                 )
             handoffs = getattr(obj, "handoffs", None)
             if isinstance(handoffs, (tuple, list)):
@@ -276,7 +276,7 @@ def _workflow_nodes(root: Any) -> list[tuple[str, Any]]:
     return nodes
 
 
-def _introspect_handoff(wrapper: Any, component: str, params: list[Parameter]) -> None:
+def introspect_handoff(wrapper: Any, component: str, params: list[Parameter]) -> None:
     if not isinstance(getattr(wrapper, "tool_description", None), str):
         return
     description = bind_attr(
@@ -290,23 +290,23 @@ def _introspect_handoff(wrapper: Any, component: str, params: list[Parameter]) -
         params.append(description)
 
 
-def _introspect(obj: Any) -> list[Parameter]:
+def introspect(obj: Any) -> list[Parameter]:
     """Return tunable parameters for an OpenAI Agents ``Agent`` (best effort)."""
     params: list[Parameter] = []
     try:
         clients: set[int] = set()
-        for component, node in named_components(_workflow_nodes(obj)):
-            if _looks_like_handoff(node):
-                _introspect_handoff(node, component, params)
+        for component, node in named_components(workflow_nodes(obj)):
+            if looks_like_handoff(node):
+                introspect_handoff(node, component, params)
             else:
-                _introspect_agent(node, component, params, clients)
+                introspect_agent(node, component, params, clients)
     except Exception:
         # Best-effort: never raise out of an introspector.
         return params
     return params
 
 
-register("openai_agents", _predicate, _introspect)
+register("openai_agents", predicate, introspect)
 
 
-__all__ = ["_predicate", "_introspect"]
+__all__ = ["predicate", "introspect"]

@@ -43,7 +43,7 @@ _TAG_ASCII_RE = re.compile("[\U000e0020-\U000e007e]")
 _TAG_ASCII_OFFSET = 0xE0000
 
 
-def _is_invisible(char: str) -> bool:
+def is_invisible(char: str) -> bool:
     """Whether ``char`` is presentation a reader cannot see.
 
     Every format character (``Cf``: soft hyphen, word joiner, the bidi marks
@@ -64,7 +64,7 @@ def _is_invisible(char: str) -> bool:
 #: Deliberately small and reviewable: only glyphs that are indistinguishable
 #: from the Latin letter in ordinary fonts. It is applied to a word that mixes
 #: them with ASCII letters, or that is spelled from them entirely -- see
-#: :func:`_fold_word` -- so ordinary Russian or Greek text is left alone.
+#: :func:`fold_word` -- so ordinary Russian or Greek text is left alone.
 #:
 #: This is a table, not the Unicode confusables data (UTS #39): a spelling
 #: built from a look-alike that is not listed here is not folded.
@@ -231,7 +231,7 @@ _WORD_RE = re.compile(r"[^\W\d_]+")
 _ASCII_LETTER_RE = re.compile("[A-Za-z]")
 
 
-def _fold_word(match: re.Match[str]) -> str:
+def fold_word(match: re.Match[str]) -> str:
     """Fold the look-alikes in one word, if the word is a disguise.
 
     ``\u0456gn\u043er\u0435`` mixes Latin ``g``, ``n`` and ``r`` with Cyrillic ``\u0456``, ``\u043e``
@@ -258,14 +258,14 @@ def _fold_word(match: re.Match[str]) -> str:
 
 
 @functools.lru_cache(maxsize=1)
-def _invisible_table() -> dict[int, None]:
+def invisible_table() -> dict[int, None]:
     """Every invisible code point, as a :meth:`str.translate` deletion table.
 
     Built once, on the first text that is not ASCII: asking
-    :func:`_is_invisible` per character made text in any other script eight
+    :func:`is_invisible` per character made text in any other script eight
     times slower to scan than English, and a ligature-heavy input slower still.
     """
-    return {code: None for code in range(0x80, sys.maxunicode + 1) if _is_invisible(chr(code))}
+    return {code: None for code in range(0x80, sys.maxunicode + 1) if is_invisible(chr(code))}
 
 
 #: Longest piece :func:`fold_for_matching` folds in one go. A longer text is
@@ -281,7 +281,7 @@ _FOLD_CHUNK = 65_536
 _SAFE_CUTS = (" ", "\n")
 
 
-def _fold_pieces(text: str) -> list[str]:
+def fold_pieces(text: str) -> list[str]:
     """``text`` cut into pieces of about :data:`_FOLD_CHUNK`, each at a safe cut.
 
     A piece ends just before the first space or line feed at or after the
@@ -312,14 +312,14 @@ def _fold_pieces(text: str) -> list[str]:
     return pieces
 
 
-def _fold(text: str) -> str:
+def fold(text: str) -> str:
     """:func:`fold_for_matching` for one piece that is not ASCII."""
     decomposed = unicodedata.normalize("NFKD", text)
-    visible = decomposed.translate(_invisible_table())
+    visible = decomposed.translate(invisible_table())
     composed = unicodedata.normalize("NFKC", visible)
     if _HOMOGLYPH_RE.search(composed) is None:
         return composed
-    return _WORD_RE.sub(_fold_word, composed)
+    return _WORD_RE.sub(fold_word, composed)
 
 
 def fold_for_matching(text: str) -> str:
@@ -327,7 +327,7 @@ def fold_for_matching(text: str) -> str:
 
     Compatibility forms folded (NFKC: full-width letters, mathematical
     alphanumerics, ligatures), invisible characters removed (see
-    :func:`_is_invisible`), combining marks dropped so ``pr\u00e9vious`` and
+    :func:`is_invisible`), combining marks dropped so ``pr\u00e9vious`` and
     ``i\u0307gnore`` read as their bare letters, and the look-alikes in
     :data:`_HOMOGLYPHS` folded inside words that mix them with Latin letters or
     are spelled from them entirely.
@@ -354,11 +354,11 @@ def fold_for_matching(text: str) -> str:
     if text.isascii():
         return text
     if len(text) <= _FOLD_CHUNK:
-        return _fold(text)
+        return fold(text)
     folded: list[str] = []
-    for piece in _fold_pieces(text):
+    for piece in fold_pieces(text):
         check_deadline()
-        folded.append(piece if piece.isascii() else _fold(piece))
+        folded.append(piece if piece.isascii() else fold(piece))
     return "".join(folded)
 
 
@@ -459,7 +459,7 @@ _LOG_UNSAFE_RE = re.compile(
 _NAMED_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
 
 
-def _escaped(char: str) -> str:
+def escaped(char: str) -> str:
     """How one character is written into a log."""
     named = _NAMED_ESCAPES.get(char)
     if named is not None:
@@ -491,7 +491,7 @@ def escape_for_log(text: str, max_length: int) -> str:
     pieces: list[str] = []
     used = 0
     for char in bounded:
-        piece = _escaped(char)
+        piece = escaped(char)
         if used + len(piece) > max_length:
             break
         pieces.append(piece)

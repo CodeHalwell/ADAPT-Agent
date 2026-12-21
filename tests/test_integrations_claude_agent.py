@@ -56,22 +56,22 @@ def ca(monkeypatch):
     return claude_agent
 
 
-def _fw() -> Firewall:
+def fw() -> Firewall:
     fw = Firewall()
     fw.add_blocked_pattern(r"(?i)ignore previous instructions")
     return fw
 
 
-def _run(hooks, event, **fields):
+def run(hooks, event, **fields):
     return asyncio.run(hooks[event][0].hooks[0](fields, "tu", {"signal": None}))
 
 
-def _decision(output):
+def decision(output):
     return output.get("hookSpecificOutput", {}).get("permissionDecision")
 
 
 def test_matchers_fail_closed_with_an_explicit_timeout(ca):
-    hooks = ca.governance_hooks(firewall=_fw(), events=ca.SUPPORTED_EVENTS)
+    hooks = ca.governance_hooks(firewall=fw(), events=ca.SUPPORTED_EVENTS)
     for event, (matcher,) in hooks.items():
         assert matcher.timeout == ca.DEFAULT_HOOK_TIMEOUT
         assert matcher.on_failure == ("continue" if event in ca.AUDIT_EVENTS else "block")
@@ -81,8 +81,8 @@ def test_the_docs_own_prompt_rule_does_not_block_a_benign_prompt(ca):
     policy = PolicyEnforcer()
     policy.add_rule("no_credentials", "d", "'password' in state['messages'][0]['content']", "block")
     hooks = ca.governance_hooks(policy_enforcer=policy)
-    assert _run(hooks, "UserPromptSubmit", prompt="hello") == {}
-    assert _run(hooks, "UserPromptSubmit", prompt="my password")["decision"] == "block"
+    assert run(hooks, "UserPromptSubmit", prompt="hello") == {}
+    assert run(hooks, "UserPromptSubmit", prompt="my password")["decision"] == "block"
 
 
 def test_a_plain_state_rule_does_not_run_on_tool_calls_but_session_state_reaches_tool_rules(ca):
@@ -91,47 +91,47 @@ def test_a_plain_state_rule_does_not_run_on_tool_calls_but_session_state_reaches
     policy.add_rule("scoped", "d", "tool['name'] == 'Bash' and state['trust_score'] < 0.5", "block")
     trust = {"trust_score": 0.9}
     hooks = ca.governance_hooks(policy_enforcer=policy, state=lambda: dict(trust))
-    assert _run(hooks, "PreToolUse", tool_name="Bash", tool_input={}) == {}
+    assert run(hooks, "PreToolUse", tool_name="Bash", tool_input={}) == {}
     trust["trust_score"] = 0.1
-    assert _decision(_run(hooks, "PreToolUse", tool_name="Bash", tool_input={})) == "deny"
-    assert _run(hooks, "PreToolUse", tool_name="Read", tool_input={}) == {}
+    assert decision(run(hooks, "PreToolUse", tool_name="Bash", tool_input={})) == "deny"
+    assert run(hooks, "PreToolUse", tool_name="Read", tool_input={}) == {}
 
 
 def test_pretooluse_outputs_deny_ask_or_nothing_never_allow(ca):
     policy = ToolPolicy(allow=["Read", "Write"], deny=["mcp__*"], require_approval=["Write"])
     hooks = ca.governance_hooks(tool_policy=policy, agent_id="main")
-    assert _run(hooks, "PreToolUse", tool_name="Read", tool_input={}) == {}
-    assert _decision(_run(hooks, "PreToolUse", tool_name="Write", tool_input={})) == "ask"
-    denied = _run(hooks, "PreToolUse", tool_name="mcp__a__b", tool_input={}, agent_id="sub-2")
-    assert _decision(denied) == "deny"
+    assert run(hooks, "PreToolUse", tool_name="Read", tool_input={}) == {}
+    assert decision(run(hooks, "PreToolUse", tool_name="Write", tool_input={})) == "ask"
+    denied = run(hooks, "PreToolUse", tool_name="mcp__a__b", tool_input={}, agent_id="sub-2")
+    assert decision(denied) == "deny"
     assert "main/sub-2" in denied["hookSpecificOutput"]["permissionDecisionReason"]
     headless = ca.governance_hooks(tool_policy=policy, approvals=False)
-    assert _decision(_run(headless, "PreToolUse", tool_name="Write", tool_input={})) == "deny"
+    assert decision(run(headless, "PreToolUse", tool_name="Write", tool_input={})) == "deny"
 
 
 def test_a_poisoned_result_is_replaced_with_its_shape_preserved(ca):
-    hooks = ca.governance_hooks(firewall=_fw())
+    hooks = ca.governance_hooks(firewall=fw())
     response = {"stdout": POISON, "stderr": "", "interrupted": False}
-    out = _run(hooks, "PostToolUse", tool_name="Bash", tool_input={}, tool_response=response)
+    out = run(hooks, "PostToolUse", tool_name="Bash", tool_input={}, tool_response=response)
     replaced = out["hookSpecificOutput"]["updatedToolOutput"]
     assert out["decision"] == "block"
     assert set(replaced) == set(response) and replaced["interrupted"] is False
     assert POISON not in str(out)
     clean = {"stdout": "ok", "stderr": "", "interrupted": False}
-    assert _run(hooks, "PostToolUse", tool_name="Bash", tool_input={}, tool_response=clean) == {}
+    assert run(hooks, "PostToolUse", tool_name="Bash", tool_input={}, tool_response=clean) == {}
 
 
 def test_a_hook_that_raises_blocks(ca):
     def broken() -> dict[str, Any]:
         raise RuntimeError("boom")
 
-    hooks = ca.governance_hooks(firewall=_fw(), state=broken)
-    assert _run(hooks, "UserPromptSubmit", prompt="hi")["decision"] == "block"
-    assert _decision(_run(hooks, "PreToolUse", tool_name="Bash", tool_input={})) == "deny"
-    post = _run(hooks, "PostToolUse", tool_name="Bash", tool_input={}, tool_response="out")
+    hooks = ca.governance_hooks(firewall=fw(), state=broken)
+    assert run(hooks, "UserPromptSubmit", prompt="hi")["decision"] == "block"
+    assert decision(run(hooks, "PreToolUse", tool_name="Bash", tool_input={})) == "deny"
+    post = run(hooks, "PostToolUse", tool_name="Bash", tool_input={}, tool_response="out")
     assert post["decision"] == "block"
-    audit = ca.governance_hooks(firewall=_fw(), events=("SubagentStart",), state=broken)
-    assert _run(audit, "SubagentStart", agent_id="a", agent_type="t") == {}
+    audit = ca.governance_hooks(firewall=fw(), events=("SubagentStart",), state=broken)
+    assert run(audit, "SubagentStart", agent_id="a", agent_type="t") == {}
 
 
 def test_refused_options_and_malformed_hook_input(ca):
@@ -141,15 +141,15 @@ def test_refused_options_and_malformed_hook_input(ca):
         ca.governance_hooks(events=("Stop",))
     hooks = ca.governance_hooks(tool_policy=ToolPolicy(allow=["Read"]))
     # No tool name to judge is not a pass: it cannot be on an allow-list.
-    assert _decision(asyncio.run(hooks["PreToolUse"][0].hooks[0](None, None, None))) == "deny"
+    assert decision(asyncio.run(hooks["PreToolUse"][0].hooks[0](None, None, None))) == "deny"
 
 
 def test_report_only_records_and_allows(ca):
     hooks = ca.governance_hooks(
-        firewall=_fw(), tool_policy=ToolPolicy(deny=["Bash"]), block_on_violation=False
+        firewall=fw(), tool_policy=ToolPolicy(deny=["Bash"]), block_on_violation=False
     )
-    assert _run(hooks, "PreToolUse", tool_name="Bash", tool_input={"c": POISON}) == {}
-    assert _run(hooks, "UserPromptSubmit", prompt=POISON) == {}
+    assert run(hooks, "PreToolUse", tool_name="Bash", tool_input={"c": POISON}) == {}
+    assert run(hooks, "UserPromptSubmit", prompt=POISON) == {}
 
 
 def test_can_use_tool_maps_block_ask_allow(ca):

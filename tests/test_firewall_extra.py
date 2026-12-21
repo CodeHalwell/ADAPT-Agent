@@ -317,7 +317,7 @@ def test_whitelist_mode_cannot_waive_the_length_cap():
 # -- dry_run / pattern hits: showing a pattern is not vacuous -------------------
 
 
-def _configured():
+def configured():
     fw = Firewall(max_content_length=50)
     fw.add_blocked_pattern(r"\b\d{16}\b")
     fw.add_blocked_pattern(r"never-matches-anything-\d{99}")
@@ -335,12 +335,12 @@ def _configured():
     ],
 )
 def test_dry_run_reports_the_decision_and_why(content, expected):
-    result = _configured().dry_run(content)
+    result = configured().dry_run(content)
     assert {k: result[k] for k in expected} == expected
 
 
 def test_dry_run_names_the_pattern_and_records_nothing():
-    fw = _configured()
+    fw = configured()
     result = fw.dry_run("card 4111111111111111")
     assert result["pattern"] == r"\b\d{16}\b"
     assert fw.get_security_events() == []
@@ -374,7 +374,7 @@ def test_dry_run_always_agrees_with_check_input(whitelist_mode):
 
 
 def test_pattern_hits_expose_a_pattern_that_never_matches():
-    fw = _configured()
+    fw = configured()
     for content in ["card 4111111111111111", "pin 0000000000000000", "nothing to see"]:
         fw.check_input(content)
     assert fw.get_pattern_hits() == {r"\b\d{16}\b": 2, r"never-matches-anything-\d{99}": 0}

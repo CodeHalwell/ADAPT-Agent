@@ -106,7 +106,7 @@ def make_runner(coordinator: SimpleNamespace):
             # it needs. There is no subtraction tool, so "-" always fails - the
             # gap the adversarial judge flags as a missing tool.
             tool_names = {getattr(t, "__name__", str(t)) for t in math_agent.tools}
-            a, b = _two_numbers(question)
+            a, b = two_numbers(question)
             if "+" in question or "plus" in q:
                 return str(add(a, b)) if "add" in tool_names else "no add tool"
             if "*" in question or "times" in q:
@@ -120,7 +120,7 @@ def make_runner(coordinator: SimpleNamespace):
     return run
 
 
-def _two_numbers(text: str) -> tuple[int, int]:
+def two_numbers(text: str) -> tuple[int, int]:
     # Pull the first two integers regardless of operator spacing ("10-4" or "10 - 4").
     nums = [int(n) for n in re.findall(r"\d+", text)] + [0, 0]
     return (nums[0], nums[1])

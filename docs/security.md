@@ -803,8 +803,8 @@ defense.get_detected_attacks(attack_type="prompt_injection", limit=10)
 | Unevaluable policy conditions rejected at registration | `PolicyEnforcer.add_rule` via `validate_condition` |
 | A rule that cannot be evaluated at run time is a violation (fail-closed default) | `PolicyEnforcer._check_rule` |
 | Content-length DoS cap; the detector's is on by default (100,000) and fails closed | `Firewall.max_content_length`, `AdversarialDefense.max_content_length` |
-| Detector analysis is linear in its input | `_MarkupScanner`, `_boundary_split`, rule prefilters; ratio test over every trigger literal |
-| Disguises compose: every rewrite is applied to every decoded view | `_readings`, `_all_views`; `test_disguises_compose` |
+| Detector analysis is linear in its input | `_MarkupScanner`, `boundary_split`, rule prefilters; ratio test over every trigger literal |
+| Disguises compose: every rewrite is applied to every decoded view | `readings`, `_all_views`; `test_disguises_compose` |
 | Encoded content past the decode budget is reported, not passed | `encoded_content_unscanned` (a backstop; ordinary encoded volume is decoded in full) |
 | A classifier that raises, times out or answers nonsense blocks | `classifier_error` |
 | A change to rules or verdict settings is visible to a cache | `Firewall.revision`, `AdversarialDefense.revision`, `PolicyEnforcer.revision` |

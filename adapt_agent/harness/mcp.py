@@ -99,7 +99,7 @@ class MCPServerError(AdaptError):
     """An MCP server could not be reached, or would not list its tools."""
 
 
-def _import(module: str) -> Any:
+def import_sdk(module: str) -> Any:
     try:
         return importlib.import_module(module)
     except ImportError as exc:
@@ -108,12 +108,12 @@ def _import(module: str) -> Any:
         ) from exc
 
 
-def _sdk() -> Any:
+def sdk() -> Any:
     """The MCP SDK's top-level module, checked to be a version the harness
     works with: 2 or later, as the ``mcp`` extra asks (``mcp.Client`` arrived
     in 2.0). Another package can bring an older one into the environment, and
     without this check it would surface as a failed connection."""
-    mcp = _import("mcp")
+    mcp = import_sdk("mcp")
     if not hasattr(mcp, "Client"):
         try:
             installed = f"version {importlib.metadata.version('mcp')} is"
@@ -213,13 +213,13 @@ class MCPServer:
             ImportError: The MCP SDK is not installed, or is older than
                 version 2.
         """
-        _sdk()
+        sdk()
         argv = [str(arg) for arg in args]
         environment = None if env is None else {str(k): str(v) for k, v in env.items()}
 
         def connect() -> AbstractAsyncContextManager[Any]:
-            mcp = _sdk()
-            stdio = _import("mcp.client.stdio")
+            mcp = sdk()
+            stdio = import_sdk("mcp.client.stdio")
             params = mcp.StdioServerParameters(command=command, args=argv, env=environment, cwd=cwd)
             return mcp.Client(stdio.stdio_client(params), cache=None)  # type: ignore[no-any-return]
 
@@ -259,16 +259,16 @@ class MCPServer:
             ImportError: The MCP SDK is not installed, or is older than
                 version 2.
         """
-        _sdk()
+        sdk()
         if not isinstance(url, str) or not url:
             raise ValueError("url must be a non-empty string")
         sent = {str(k): str(v) for k, v in (headers or {}).items()}
 
         @contextlib.asynccontextmanager
         async def connect() -> AsyncIterator[Any]:
-            mcp = _sdk()
-            httpx2 = _import("httpx2")
-            transport = _import("mcp.client.streamable_http")
+            mcp = sdk()
+            httpx2 = import_sdk("httpx2")
+            transport = import_sdk("mcp.client.streamable_http")
             timeouts = httpx2.Timeout(_HTTP_TIMEOUT, read=_HTTP_READ_TIMEOUT)
             async with httpx2.AsyncClient(headers=sent, timeout=timeouts) as http:
                 stream = transport.streamable_http_client(url, http_client=http)
@@ -320,7 +320,7 @@ async def connections(label: str = "") -> AsyncIterator[contextlib.AsyncExitStac
             await stack.aclose()
         except Exception as exc:  # noqa: BLE001 - logged; the block's outcome stands
             logger.warning(
-                "%sclosing an MCP connection failed (%s)", _who(label), type(exc).__name__
+                "%sclosing an MCP connection failed (%s)", who(label), type(exc).__name__
             )
 
 
@@ -349,19 +349,17 @@ async def open_toolsets(
     tools: list[Tool] = []
     verdicts: list[GateVerdict] = []
     for server in servers:
-        link = await _connect(server, stack)
-        listed = await _listing(server, link.client)
+        link = await connect(server, stack)
+        listed = await listing(server, link.client)
         seen: set[str] = set()
         for item in listed:
-            mcp_name = _field(item, "name")
+            mcp_name = field(item, "name")
             if not isinstance(mcp_name, str):
                 continue
             seen.add(mcp_name)
             if server.tools is not None and mcp_name not in server.tools:
                 continue  # not on the allowlist
-            loaded, verdict = await _load(
-                server, link, item, mcp_name, gate, names, on_block, agent
-            )
+            loaded, verdict = await load(server, link, item, mcp_name, gate, names, on_block, agent)
             if verdict is not None:
                 verdicts.append(verdict)
             if loaded is not None:
@@ -371,7 +369,7 @@ async def open_toolsets(
         if missing:
             logger.warning(
                 "%sMCP server %r has no tools named %s; check its tools= list",
-                _who(agent),
+                who(agent),
                 server.name,
                 ", ".join(repr(t) for t in missing),
             )
@@ -403,7 +401,7 @@ class _Link:
         self.client = None
 
 
-async def _connect(server: MCPServer, stack: contextlib.AsyncExitStack) -> _Link:
+async def connect(server: MCPServer, stack: contextlib.AsyncExitStack) -> _Link:
     try:
         client = await stack.enter_async_context(server.connect())
     except Exception as exc:  # noqa: BLE001 - named, chained, and raised
@@ -415,15 +413,15 @@ async def _connect(server: MCPServer, stack: contextlib.AsyncExitStack) -> _Link
     return link
 
 
-async def _listing(server: MCPServer, client: Any) -> list[Any]:
+async def listing(server: MCPServer, client: Any) -> list[Any]:
     """Every tool the server lists, across its pages."""
     listed: list[Any] = []
     cursor: str | None = None
     try:
         for _ in range(_MAX_PAGES):
             page = await client.list_tools(cursor=cursor)
-            listed.extend(_field(page, "tools") or ())
-            cursor = _field(page, "next_cursor", "nextCursor")
+            listed.extend(field(page, "tools") or ())
+            cursor = field(page, "next_cursor", "nextCursor")
             if not cursor:
                 return listed
     except Exception as exc:  # noqa: BLE001 - named, chained, and raised
@@ -433,7 +431,7 @@ async def _listing(server: MCPServer, client: Any) -> list[Any]:
     raise MCPServerError(f"MCP server {server.name!r} listed more than {_MAX_PAGES} pages of tools")
 
 
-async def _load(
+async def load(
     server: MCPServer,
     link: _Link,
     item: Any,
@@ -447,7 +445,7 @@ async def _load(
     and the gate's verdict on it when the screen found something."""
     name = tool_name(server.name, mcp_name)
     why = ""
-    schema = _field(item, "input_schema", "inputSchema")
+    schema = field(item, "input_schema", "inputSchema")
     if not _TOOL_NAME.match(name):
         why = f"{name!r} is not a usable tool name (at most 64 letters, digits, '_' or '-')"
     elif name in names:
@@ -456,10 +454,10 @@ async def _load(
         why = "it has no input schema"
     if why:
         logger.warning(
-            "%sleft out MCP tool %r of server %r: %s", _who(agent), mcp_name, server.name, why
+            "%sleft out MCP tool %r of server %r: %s", who(agent), mcp_name, server.name, why
         )
         return None, None
-    description = _field(item, "description")
+    description = field(item, "description")
     # What the model would read about the tool. The server wrote all of it.
     shown = {
         "name": name,
@@ -474,7 +472,7 @@ async def _load(
         found = tuple(dict.fromkeys(exc.threats))
         logger.warning(
             "%sleft out MCP tool %r: the gate blocked its description (%s)",
-            _who(agent),
+            who(agent),
             name,
             ", ".join(found) or "blocked",
         )
@@ -487,10 +485,10 @@ async def _load(
         verdict = GateVerdict(
             "description", "", ToolDecision(ALLOW, name, found, report_only=True, agent_id=agent)
         )
-    return _tool(server, link, mcp_name, shown), verdict
+    return tool(server, link, mcp_name, shown), verdict
 
 
-def _tool(server: MCPServer, link: _Link, mcp_name: str, shown: Mapping[str, Any]) -> Tool:
+def tool(server: MCPServer, link: _Link, mcp_name: str, shown: Mapping[str, Any]) -> Tool:
     """The :class:`Tool` that calls ``mcp_name`` on the server, offered with
     the name, description and schema the gate screened."""
 
@@ -529,48 +527,48 @@ def render_result(result: Any) -> str:
     With no content blocks, the structured content is shown as JSON. A result
     the server marked as an error starts with :data:`ERROR_NOTE`.
     """
-    parts = [_render_block(block) for block in _field(result, "content") or ()]
+    parts = [render_block(block) for block in field(result, "content") or ()]
     text = "\n".join(part for part in parts if part)
     if not text:
-        structured = _field(result, "structured_content", "structuredContent")
+        structured = field(result, "structured_content", "structuredContent")
         if structured is not None:
             text = json.dumps(to_jsonable(structured), ensure_ascii=False)
-    if _field(result, "is_error", "isError") is True:
+    if field(result, "is_error", "isError") is True:
         return f"{ERROR_NOTE}\n{text}" if text else ERROR_NOTE
     return text
 
 
-def _render_block(block: Any) -> str:
-    kind = _field(block, "type")
+def render_block(block: Any) -> str:
+    kind = field(block, "type")
     if kind == "text":
-        text = _field(block, "text")
+        text = field(block, "text")
         return text if isinstance(text, str) else ""
     if kind in ("image", "audio"):
-        mime = _field(block, "mime_type", "mimeType") or "unknown type"
-        return f"[{kind}: {mime}, {_decoded_size(_field(block, 'data'))} bytes, not shown]"
+        mime = field(block, "mime_type", "mimeType") or "unknown type"
+        return f"[{kind}: {mime}, {decoded_size(field(block, 'data'))} bytes, not shown]"
     if kind == "resource":
-        resource = _field(block, "resource")
-        uri = _field(resource, "uri") or "(no uri)"
-        mime = _field(resource, "mime_type", "mimeType")
-        text = _field(resource, "text")
+        resource = field(block, "resource")
+        uri = field(resource, "uri") or "(no uri)"
+        mime = field(resource, "mime_type", "mimeType")
+        text = field(resource, "text")
         if isinstance(text, str):
             return f"[resource {uri}" + (f" ({mime})" if mime else "") + f"]\n{text}"
-        size = _decoded_size(_field(resource, "blob"))
+        size = decoded_size(field(resource, "blob"))
         return f"[resource {uri}: {mime or 'unknown type'}, {size} bytes, not shown]"
     if kind == "resource_link":
-        label = _field(block, "name") or ""
-        return f"[resource link: {label} {_field(block, 'uri') or '(no uri)'}]".replace("  ", " ")
+        label = field(block, "name") or ""
+        return f"[resource link: {label} {field(block, 'uri') or '(no uri)'}]".replace("  ", " ")
     return f"[{kind if isinstance(kind, str) else 'unknown'} content, not shown]"
 
 
-def _decoded_size(data: Any) -> int:
+def decoded_size(data: Any) -> int:
     """The size in bytes of base64 ``data``, without decoding it."""
     if not isinstance(data, str):
         return 0
     return len("".join(data.split()).rstrip("=")) * 3 // 4
 
 
-def _field(obj: Any, *names: str) -> Any:
+def field(obj: Any, *names: str) -> Any:
     """The first of ``names`` ``obj`` has, as an attribute or a key; ``None`` if none.
 
     MCP SDK 2 spells fields in snake case and 1 in camel case, so both are
@@ -587,7 +585,7 @@ def _field(obj: Any, *names: str) -> Any:
     return None
 
 
-def _who(agent: str) -> str:
+def who(agent: str) -> str:
     return f"{agent}: " if agent else ""
 
 

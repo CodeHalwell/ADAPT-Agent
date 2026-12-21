@@ -78,7 +78,7 @@ def prompt_agent(candidates=("p0", "good", "p2", "p3"), hook=None, answer=None):
 # -- 1. the selection-adjusted test is studentised --------------------------------
 
 
-def _clean_winner_and_noisy_rivals(rng, n=60, fixes=12, rivals=49):
+def clean_winner_and_noisy_rivals(rng, n=60, fixes=12, rivals=49):
     base = [1.0 if rng.random() < 0.6 else 0.0 for _ in range(n)]
     failures = [i for i, b in enumerate(base) if b == 0.0]
     best = [0.0] * n
@@ -94,7 +94,7 @@ def test_noisy_no_effect_rivals_do_not_mask_a_clean_gain():
     # swings under the null dwarf the winner's and it was discarded.
     rng = random.Random(0)
     for _ in range(20):
-        best, family = _clean_winner_and_noisy_rivals(rng)
+        best, family = clean_winner_and_noisy_rivals(rng)
         adjusted = selection_adjusted_p_value(best, family)
         assert adjusted <= 0.05
         assert adjusted >= sign_flip_p_value(best)  # never better than unadjusted
@@ -127,7 +127,7 @@ def test_the_adjusted_test_holds_its_level_when_nothing_has_an_effect():
 
 def test_the_adjustment_does_not_depend_on_a_rivals_scale():
     rng = random.Random(2)
-    best, family = _clean_winner_and_noisy_rivals(rng, n=40, fixes=8, rivals=9)
+    best, family = clean_winner_and_noisy_rivals(rng, n=40, fixes=8, rivals=9)
     scaled = [[d * 0.01 for d in rival] for rival in family]
     assert selection_adjusted_p_value(best, family) == selection_adjusted_p_value(best, scaled)
 
@@ -165,7 +165,7 @@ class _Tool:
         self._lock = threading.Lock()  # what an SDK client holds: not copyable
 
 
-def _tool_agent(candidates, initial):
+def tool_agent(candidates, initial):
     state = {"tools": initial}
     calls = {"n": 0}
 
@@ -198,7 +198,7 @@ def test_a_trial_holding_a_live_object_can_be_serialised():
 
 def test_a_checkpointed_run_survives_candidates_that_hold_live_objects(tmp_path):
     search, calc, mail = _Tool("search"), _Tool("calc", good=True), _Tool("mail")
-    state, _calls, agent = _tool_agent([[search], [search, calc], [mail]], [search])
+    state, _calls, agent = tool_agent([[search], [search, calc], [mail]], [search])
     logged = []
     result = GridSearchOptimizer(
         harness(),
@@ -214,7 +214,7 @@ def test_different_live_objects_never_share_a_checkpointed_score(tmp_path):
     # Tuples of unnamed objects used to render alike, so the second and third
     # candidates were "resumed" from the first one's score within one run.
     bad1, bad2, good = _Tool("t"), _Tool("t"), _Tool("t", good=True)
-    state, calls, agent = _tool_agent([(bad1,), (bad2,), (good,)], (bad1,))
+    state, calls, agent = tool_agent([(bad1,), (bad2,), (good,)], (bad1,))
     result = GridSearchOptimizer(
         harness(), max_evals=5, checkpoint_path=tmp_path / "t.jsonl"
     ).optimize(agent, rows(20))
@@ -396,7 +396,7 @@ def test_one_optimizer_refuses_two_runs_at_once():
 # -- 4. budgets -------------------------------------------------------------------
 
 
-def _noisy_agent(seed=1, n_candidates=20):
+def noisy_agent(seed=1, n_candidates=20):
     rng = random.Random(seed)
     return prompt_agent(
         [f"p{i}" for i in range(n_candidates)],
@@ -406,7 +406,7 @@ def _noisy_agent(seed=1, n_candidates=20):
 
 @pytest.mark.parametrize("limit", [100, 250, 730])
 def test_a_call_budget_is_never_exceeded_even_on_a_noisy_target(limit):
-    _state, calls, agent = _noisy_agent()
+    _state, calls, agent = noisy_agent()
     result = GridSearchOptimizer(harness(), max_evals=30, max_agent_calls=limit).optimize(
         agent, rows(100)
     )
@@ -416,7 +416,7 @@ def test_a_call_budget_is_never_exceeded_even_on_a_noisy_target(limit):
 
 
 def test_a_call_budget_covers_the_held_out_check_too():
-    _state, calls, agent = _noisy_agent()
+    _state, calls, agent = noisy_agent()
     GridSearchOptimizer(harness(), max_evals=30, max_agent_calls=900, repeats=2).optimize(
         agent, rows(40), val_dataset=rows(100, prefix="h")
     )
@@ -424,7 +424,7 @@ def test_a_call_budget_covers_the_held_out_check_too():
 
 
 def test_a_budget_too_small_for_the_final_check_says_so():
-    _state, calls, agent = _noisy_agent()
+    _state, calls, agent = noisy_agent()
     with pytest.raises(BudgetExhaustedError, match="the final check alone needs"):
         GridSearchOptimizer(harness(), max_evals=30, max_agent_calls=250, repeats=5).optimize(
             agent, rows(100)
@@ -665,7 +665,7 @@ def test_a_discarded_run_quotes_no_improvement():
 # -- 8. datasets and fingerprints -------------------------------------------------
 
 
-def _categorised(sizes):
+def categorised(sizes):
     examples = []
     for name, size in sizes.items():
         examples += [
@@ -676,10 +676,10 @@ def _categorised(sizes):
 
 
 def test_a_stratified_split_has_the_size_of_a_plain_one():
-    data = _categorised({f"c{i}": 2 for i in range(100)})
+    data = categorised({f"c{i}": 2 for i in range(100)})
     train, held = data.split(0.75, seed=0, stratify_by="category")
     assert (len(train), len(held)) == (150, 50)  # was (200, 0)
-    data = _categorised({f"c{i}": 6 for i in range(33)})
+    data = categorised({f"c{i}": 6 for i in range(33)})
     train, held = data.split(0.75, seed=0, stratify_by="category")
     assert (len(train), len(held)) == tuple(len(part) for part in data.split(0.75, seed=0))
     per_category = {}
@@ -691,7 +691,7 @@ def test_a_stratified_split_has_the_size_of_a_plain_one():
 
 
 def test_a_stratified_split_shares_the_hold_out_in_proportion():
-    data = _categorised({"big": 190, **{f"rare{i}": 1 for i in range(10)}})
+    data = categorised({"big": 190, **{f"rare{i}": 1 for i in range(10)}})
     train, held = data.split(0.75, seed=0, stratify_by="category")
     assert len(held) == 50 and len(train) == 150
     rare = sum(1 for example in held if example.metadata["category"] != "big")
@@ -767,7 +767,7 @@ class _PricedProvider:
         return "1"
 
 
-def _judged_harness(provider):
+def judged_harness(provider):
     from adapt_agent.optimization.metrics import Metric
 
     class Judge:
@@ -784,7 +784,7 @@ def _judged_harness(provider):
 
 def test_judge_cost_is_reported_and_counts_towards_max_cost():
     provider = _PricedProvider(cost_per_call=0.01)
-    report = _judged_harness(provider).evaluate(lambda q: "yes", rows(5))
+    report = judged_harness(provider).evaluate(lambda q: "yes", rows(5))
     assert report.usage["judge_cost_usd"] == pytest.approx(0.05)
 
     # The agent reports no cost at all; only the judge spends. Ten rows cost
@@ -792,7 +792,7 @@ def test_judge_cost_is_reported_and_counts_towards_max_cost():
     # one candidate -- not the whole grid.
     provider = _PricedProvider(cost_per_call=0.01)
     _state, calls, agent = prompt_agent(("p0", "p1", "p2", "p3", "p4", "good"))
-    result = GridSearchOptimizer(_judged_harness(provider), max_evals=10, max_cost=0.35).optimize(
+    result = GridSearchOptimizer(judged_harness(provider), max_evals=10, max_cost=0.35).optimize(
         agent, rows(10)
     )
     assert result.budget_exhausted.startswith("max_cost=0.35")

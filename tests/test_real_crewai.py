@@ -166,7 +166,7 @@ def firewall() -> Firewall:
 
 
 @pytest.fixture(autouse=True)
-def _clean():
+def clean():
     RAN.clear()
     yield
     if HAS_HOOKS:
@@ -607,11 +607,11 @@ def test_callbacks_run_on_a_real_crew():
     assert llm.seen == []
 
 
-def _checkpoint_supported() -> bool:
+def checkpoint_supported() -> bool:
     return hasattr(Crew, "from_checkpoint")
 
 
-@pytest.mark.skipif(not _checkpoint_supported(), reason="needs CrewAI checkpointing")
+@pytest.mark.skipif(not checkpoint_supported(), reason="needs CrewAI checkpointing")
 def test_governance_callbacks_survive_a_checkpoint_restore(tmp_path, monkeypatch):
     from crewai.state.checkpoint_config import CheckpointConfig
 
@@ -638,7 +638,7 @@ def test_governance_callbacks_survive_a_checkpoint_restore(tmp_path, monkeypatch
         restored.before_kickoff_callbacks[0]({"topic": INJECTION})
 
 
-@pytest.mark.skipif(not _checkpoint_supported(), reason="needs CrewAI checkpointing")
+@pytest.mark.skipif(not checkpoint_supported(), reason="needs CrewAI checkpointing")
 def test_a_restored_callback_with_no_registered_gate_refuses_loudly(monkeypatch):
     monkeypatch.setenv("CREWAI_DESERIALIZE_CALLBACKS", "1")
     from crewai.types.callback import string_to_callable
@@ -799,7 +799,7 @@ else:
 """
 
 
-@pytest.mark.skipif(not _checkpoint_supported(), reason="needs CrewAI checkpointing")
+@pytest.mark.skipif(not checkpoint_supported(), reason="needs CrewAI checkpointing")
 def test_a_checkpoint_restored_in_a_new_process_is_governed_or_refuses_loudly(tmp_path):
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(REPO_ROOT), env.get("PYTHONPATH")]))

@@ -261,7 +261,7 @@ def test_the_export_header_records_the_verdict(tmp_path):
 # -- repeats and non-determinism detection ------------------------------------
 
 
-def _counting_noisy_agent(p_by_mode: dict[str, float], seed: int = 0):
+def counting_noisy_agent(p_by_mode: dict[str, float], seed: int = 0):
     rng = random.Random(seed)
     state = {"a.mode": "x"}
     calls = {"n": 0}
@@ -286,7 +286,7 @@ def test_a_deterministic_target_is_measured_once_per_configuration():
 
 
 def test_repeats_are_real_re_runs_interleaved_with_the_incumbent():
-    calls, agent = _counting_noisy_agent({"x": 0.5, "y": 0.5})
+    calls, agent = counting_noisy_agent({"x": 0.5, "y": 0.5})
     n = 6
     GridSearchOptimizer(harness(), repeats=2).optimize(agent, rows(n))
     # baseline (1 pass, no detection when repeats is explicit) + two trials
@@ -297,7 +297,7 @@ def test_repeats_are_real_re_runs_interleaved_with_the_incumbent():
 
 
 def test_detection_re_runs_the_baseline_once_and_raises_repeats(caplog):
-    calls, agent = _counting_noisy_agent({"x": 0.5})
+    calls, agent = counting_noisy_agent({"x": 0.5})
     with caplog.at_level(logging.WARNING, logger="adapt_agent.optimization.optimizers"):
         result = GridSearchOptimizer(harness(), allow_empty_search=True).optimize(agent, rows(10))
     assert result.nondeterministic is True
@@ -307,7 +307,7 @@ def test_detection_re_runs_the_baseline_once_and_raises_repeats(caplog):
 
 
 def test_detection_can_be_switched_off():
-    calls, agent = _counting_noisy_agent({"x": 0.5})
+    calls, agent = counting_noisy_agent({"x": 0.5})
     result = GridSearchOptimizer(
         harness(), detect_nondeterminism=False, allow_empty_search=True
     ).optimize(agent, rows(10))
@@ -317,7 +317,7 @@ def test_detection_can_be_switched_off():
 # -- the held-out requirement -------------------------------------------------
 
 
-def _prompt_agent(right_on):
+def prompt_agent(right_on):
     """Prompt GOOD is right everywhere; BASE only on rows in ``right_on``."""
     state = {"a.prompt": "BASE"}
     agent = OptimizableAgent.from_callable(
@@ -331,7 +331,7 @@ def test_a_config_that_only_ties_on_held_out_data_is_not_applied():
     # Wins every training row, but the untuned agent is already perfect on the
     # held-out rows: there is no held-out gain, only an absence of regression.
     held_out = rows(6, prefix="v")
-    state, agent = _prompt_agent(right_on={f"v{i}" for i in range(6)})
+    state, agent = prompt_agent(right_on={f"v{i}" for i in range(6)})
     result = GridSearchOptimizer(harness()).optimize(agent, rows(8), val_dataset=held_out)
     assert state["a.prompt"] == "BASE"
     assert result.validation_rejected is True
@@ -341,7 +341,7 @@ def test_a_config_that_only_ties_on_held_out_data_is_not_applied():
 
 
 def test_a_held_out_gain_is_applied_and_judged_on_the_held_out_rows():
-    state, agent = _prompt_agent(right_on=set())
+    state, agent = prompt_agent(right_on=set())
     result = GridSearchOptimizer(harness()).optimize(agent, rows(8), val_dataset=rows(6, "v"))
     assert state["a.prompt"] == "GOOD"
     assert result.significance_basis == "held_out" and result.n_rows == 6
@@ -349,7 +349,7 @@ def test_a_held_out_gain_is_applied_and_judged_on_the_held_out_rows():
 
 
 def test_a_large_golden_set_is_split_automatically():
-    state, agent = _prompt_agent(right_on=set())
+    state, agent = prompt_agent(right_on=set())
     result = GridSearchOptimizer(harness()).optimize(agent, rows(200))
     assert result.significance_basis == "held_out_auto"
     assert result.validation_score == 1.0 and result.validation_baseline_score == 0.0
@@ -359,7 +359,7 @@ def test_a_large_golden_set_is_split_automatically():
 
 @pytest.mark.parametrize("n_rows, kw", [(37, {}), (40, {"holdout_fraction": 0.0})])
 def test_no_automatic_split_when_too_small_or_disabled(n_rows, kw):
-    _, agent = _prompt_agent(right_on=set())
+    _, agent = prompt_agent(right_on=set())
     result = GridSearchOptimizer(harness(), **kw).optimize(agent, rows(n_rows))
     assert result.significance_basis == "training"
     assert result.validation_score is None
@@ -367,7 +367,7 @@ def test_no_automatic_split_when_too_small_or_disabled(n_rows, kw):
 
 
 def test_an_empty_validation_set_is_refused_rather_than_silently_skipping_the_gate():
-    _, agent = _prompt_agent(right_on=set())
+    _, agent = prompt_agent(right_on=set())
     with pytest.raises(ValueError, match="val_dataset is empty"):
         GridSearchOptimizer(harness()).optimize(agent, rows(8), val_dataset=GoldenDataset([]))
 
@@ -525,7 +525,7 @@ def test_one_instance_reproduces_its_trials_on_every_run():
     assert run_once(RandomSearchOptimizer(harness(), seed=0, max_evals=6)) == first
 
 
-def _judge_counting_rewrites():
+def judge_counting_rewrites():
     calls: list[str] = []
 
     def complete(prompt, *, system=None, **_kw):
@@ -537,7 +537,7 @@ def _judge_counting_rewrites():
     return calls, LLMJudge(complete)
 
 
-def _report(n_failing: int) -> EvaluationReport:
+def report(n_failing: int) -> EvaluationReport:
     results = [
         ExampleResult(i, f"q{i}", "wrong", "right", {"exact_match": 0.0}, 0.0)
         for i in range(n_failing)
@@ -545,7 +545,7 @@ def _report(n_failing: int) -> EvaluationReport:
     return EvaluationReport({"exact_match": 0.0}, "exact_match", results)
 
 
-def _prompt_ctx(report, judge):
+def prompt_ctx(report, judge):
     state = {"p": "Do the task."}
     param = knob(state, "p", ParameterKind.PROMPT)
     agent = OptimizableAgent.from_callable(lambda x: x, parameters=[param])
@@ -556,15 +556,15 @@ def _prompt_ctx(report, judge):
 
 
 def test_the_llm_proposer_does_not_send_the_same_rewrite_request_twice():
-    calls, judge = _judge_counting_rewrites()
-    out = LLMProposer(judge, rewrites=2).propose(_prompt_ctx(_report(1), judge))
+    calls, judge = judge_counting_rewrites()
+    out = LLMProposer(judge, rewrites=2).propose(prompt_ctx(report(1), judge))
     assert out == ["BETTER"]
     assert len(calls) == 1
 
 
 def test_the_llm_proposer_varies_the_failures_behind_each_rewrite():
-    calls, judge = _judge_counting_rewrites()
-    LLMProposer(judge, rewrites=2, critique_samples=2).propose(_prompt_ctx(_report(6), judge))
+    calls, judge = judge_counting_rewrites()
+    LLMProposer(judge, rewrites=2, critique_samples=2).propose(prompt_ctx(report(6), judge))
     assert len(calls) == 2 and calls[0] != calls[1]
 
 

@@ -16,7 +16,7 @@ from adapt_agent.core.governance import (
     DEFAULT_MAX_SCAN_SECONDS,
     GovernanceGate,
     ToolPolicy,
-    _role_of,
+    role_of,
     walk_texts,
 )
 from adapt_agent.exceptions import SecurityBlockedError
@@ -144,7 +144,7 @@ class _GateView(GovernanceGate):
             return inner
         tap = self._view_tap
         if tap is None or tap[0] is not inner:
-            tap = self._view_tap = (inner, _tap_defense(inner, observer, self))
+            tap = self._view_tap = (inner, tap_defense(inner, observer, self))
         return tap[1]
 
     @defense.setter
@@ -201,14 +201,14 @@ _TAP_CLASSES: dict[type, type] = {}
 _TAP_LOCK = threading.Lock()
 
 
-def _tap_class(base: type) -> type:
+def tap_class(base: type) -> type:
     with _TAP_LOCK:
         found = _TAP_CLASSES.get(base)
         if found is None:
 
             def analyze_input(self: Any, input_text: str) -> Any:
                 result = cast(Any, base).analyze_input(self, input_text)
-                _report_advisories(self._tap_sink, result)
+                report_advisories(self._tap_sink, result)
                 return result
 
             found = type(
@@ -225,7 +225,7 @@ def _tap_class(base: type) -> type:
         return found
 
 
-def _tap_defense(defense: Any, observer: Any, gate: GovernanceGate) -> Any:
+def tap_defense(defense: Any, observer: Any, gate: GovernanceGate) -> Any:
     """``defense``, reporting its advisories to ``observer`` as it analyses.
 
     The same object in every way that matters -- same class (a subclass of it),
@@ -234,7 +234,7 @@ def _tap_defense(defense: Any, observer: Any, gate: GovernanceGate) -> Any:
     the untouched defense for one that cannot be viewed this way.
     """
     try:
-        tapped: Any = object.__new__(_tap_class(type(defense)))
+        tapped: Any = object.__new__(tap_class(type(defense)))
         tapped.__dict__ = defense.__dict__
         tapped._tap_sink = (weakref.ref(gate), observer)
         return tapped
@@ -242,7 +242,7 @@ def _tap_defense(defense: Any, observer: Any, gate: GovernanceGate) -> Any:
         return defense
 
 
-def _report_advisories(sink: Any, result: Any) -> None:
+def report_advisories(sink: Any, result: Any) -> None:
     """Log a scan's advisories. Never raises and never alters the result."""
     try:
         advisories = list(result.get("advisories") or ())
@@ -280,12 +280,12 @@ def traced(observer: Any, agent_id: str, operation: str) -> Iterator[None]:
     except BaseException as exc:
         # BaseException, not Exception: `asyncio.CancelledError` derives from it,
         # so a cancelled request would otherwise leave the span open forever.
-        _end_trace_error(observer, trace_id, exc)
+        end_trace_error(observer, trace_id, exc)
         raise
     observer.end_trace(trace_id, status="completed")
 
 
-def _end_trace_error(observer: Any, trace_id: str, exc: BaseException) -> None:
+def end_trace_error(observer: Any, trace_id: str, exc: BaseException) -> None:
     """Close a span as failed, handing the exception over when the observer takes it.
 
     :class:`~adapt_agent.observability.AgentObserver` reads the threat labels
@@ -295,7 +295,7 @@ def _end_trace_error(observer: Any, trace_id: str, exc: BaseException) -> None:
     is called without the keyword rather than failing inside an ``except``.
     """
     summary = error_summary(exc)
-    if _accepts_keyword(observer.end_trace, "error"):
+    if accepts_keyword(observer.end_trace, "error"):
         observer.end_trace(trace_id, status="error", result=summary, error=exc)
     else:
         observer.end_trace(trace_id, status="error", result=summary)
@@ -315,7 +315,7 @@ def error_summary(exc: BaseException) -> str:
     return describe_error(exc, _MAX_ERROR_SUMMARY)
 
 
-def _accepts_keyword(func: Any, name: str) -> bool:
+def accepts_keyword(func: Any, name: str) -> bool:
     """Whether ``func`` can be called with keyword ``name``; ``False`` if unknowable."""
     try:
         parameters = inspect.signature(func).parameters.values()
@@ -401,7 +401,7 @@ class ScreenedItems:
         digest = hashlib.blake2b(digest_size=16)
         # The detector skips a trusted role's text: the same words from another
         # role are a different question, and get a different answer.
-        digest.update(b"T" if trusted_roles and _role_of(item) in trusted_roles else b"U")
+        digest.update(b"T" if trusted_roles and role_of(item) in trusted_roles else b"U")
         for text in walk.texts:
             raw = text.encode("utf-8", "surrogatepass")
             digest.update(len(raw).to_bytes(8, "little"))
@@ -413,11 +413,11 @@ class ScreenedItems:
         with self._lock:
             if not self._judges_as_before(gate):
                 self._clean.clear()
-                self._controls = _control_identities(gate)
+                self._controls = control_identities(gate)
                 self._config = controls_fingerprint(gate)
 
     def _judges_as_before(self, gate: GovernanceGate) -> bool:
-        controls = _control_identities(gate)
+        controls = control_identities(gate)
         return (
             len(controls) == len(self._controls)
             and all(a is b for a, b in zip(controls, self._controls, strict=True))
@@ -467,18 +467,18 @@ _CONFIG_SCALARS = ("max_content_length", "whitelist_mode", "normalize", "min_con
 _CONFIG_SIZED = ("_blocked", "_allowed", "_custom_filters", "_attack_patterns_tuple")
 
 
-def _control_identity(control: Any) -> Any:
+def control_identity(control: Any) -> Any:
     # A tapped detector shares its instance dictionary with the caller's: the
     # dictionary, not the wrapper, is what identifies the control.
     state = getattr(control, "__dict__", None)
     return state if state is not None else control
 
 
-def _control_identities(gate: GovernanceGate) -> tuple[Any, ...]:
-    return (_control_identity(gate.firewall), _control_identity(gate.defense))
+def control_identities(gate: GovernanceGate) -> tuple[Any, ...]:
+    return (control_identity(gate.firewall), control_identity(gate.defense))
 
 
-def _control_fingerprint(control: Any) -> Any:
+def control_fingerprint(control: Any) -> Any:
     if control is None:
         return None
     revision = getattr(control, "revision", 0)
@@ -507,8 +507,8 @@ def controls_fingerprint(gate: GovernanceGate) -> tuple[Any, ...]:
     reused by a different object, a held reference cannot.
     """
     return (
-        _control_fingerprint(gate.firewall),
-        _control_fingerprint(gate.defense),
+        control_fingerprint(gate.firewall),
+        control_fingerprint(gate.defense),
         tuple(sorted(getattr(gate, "trusted_roles", ()) or ())),
     )
 
@@ -723,11 +723,11 @@ def context_state(context: Any) -> dict[str, Any]:
     rule never fires and nothing says so.
     """
     # ADK: `Context.state`; some versions expose it via the session instead.
-    state = _as_mapping(getattr(context, "state", None))
+    state = as_mapping(getattr(context, "state", None))
     if state is not None:
         return state
     session = getattr(context, "session", None)
-    session_state = _as_mapping(getattr(session, "state", None))
+    session_state = as_mapping(getattr(session, "state", None))
     if session_state is not None:
         return session_state
     # OpenAI Agents: `RunContextWrapper.context` is whatever the caller passed to
@@ -739,7 +739,7 @@ def context_state(context: Any) -> dict[str, Any]:
     return {}
 
 
-def _as_mapping(state: Any) -> dict[str, Any] | None:
+def as_mapping(state: Any) -> dict[str, Any] | None:
     """A state object as a plain dict, or ``None`` if it is not one.
 
     ADK's ``State`` is not a :class:`~collections.abc.Mapping` -- it exposes

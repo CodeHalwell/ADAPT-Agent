@@ -38,11 +38,11 @@ def rows(n: int, expected: str = "yes") -> GoldenDataset:
     return GoldenDataset([Example(inputs=f"q{i}", expected=expected) for i in range(n)])
 
 
-def _unit(*parts) -> float:
+def unit(*parts) -> float:
     return int(hashlib.sha256(repr(parts).encode()).hexdigest(), 16) / 2**256
 
 
-def _agent(answer, candidates):
+def make_agent(answer, candidates):
     """An agent whose answer to a row is ``answer(prompt, question)``."""
     state = {"a.prompt": candidates[0]}
     agent = OptimizableAgent.from_callable(
@@ -60,10 +60,10 @@ def _agent(answer, candidates):
     return state, agent
 
 
-def _null_agent(rep: int, n_candidates: int, p: float = 0.6):
+def null_agent(rep: int, n_candidates: int, p: float = 0.6):
     """Every prompt is right on a random ``p`` of the rows: none is better."""
-    return _agent(
-        lambda prompt, question: "yes" if _unit(rep, prompt, question) < p else "no",
+    return make_agent(
+        lambda prompt, question: "yes" if unit(rep, prompt, question) < p else "no",
         [f"p{i}" for i in range(n_candidates + 1)],
     )
 
@@ -81,7 +81,7 @@ def test_the_best_of_fifty_no_effect_candidates_is_not_reported_as_a_gain():
     """
     runs, improved, naive = 150, 0, 0
     for rep in range(runs):
-        state, agent = _null_agent(rep, n_candidates=50)
+        state, agent = null_agent(rep, n_candidates=50)
         result = GridSearchOptimizer(harness(), max_evals=60).optimize(agent, rows(30))
         improved += result.improved
         naive += any(t.accepted for t in result.history)
@@ -92,7 +92,7 @@ def test_the_best_of_fifty_no_effect_candidates_is_not_reported_as_a_gain():
 
 
 def test_the_training_verdict_reports_how_many_candidates_it_was_chosen_from():
-    state, agent = _agent(
+    state, agent = make_agent(
         lambda prompt, question: "yes" if prompt == "good" else "no",
         ["base", "b1", "b2", "good", "b4"],
     )
@@ -108,13 +108,13 @@ def test_the_training_verdict_reports_how_many_candidates_it_was_chosen_from():
 def test_the_adjustment_can_be_switched_off():
     lucky = None
     for rep in range(200):
-        state, agent = _null_agent(rep, n_candidates=50)
+        state, agent = null_agent(rep, n_candidates=50)
         result = GridSearchOptimizer(harness(), max_evals=60).optimize(agent, rows(30))
         if not result.improved and any(t.accepted for t in result.history):
             lucky = rep
             break
     assert lucky is not None
-    state, agent = _null_agent(lucky, n_candidates=50)
+    state, agent = null_agent(lucky, n_candidates=50)
     result = GridSearchOptimizer(
         harness(), max_evals=60, correct_multiple_comparisons=False
     ).optimize(agent, rows(30))
@@ -179,12 +179,12 @@ def test_no_power_cliff_where_the_automatic_hold_out_used_to_start():
 
     def build(rep):
         def answer(prompt, question):
-            ok = _unit(rep, question) < 0.6
+            ok = unit(rep, question) < 0.6
             if prompt == "better" and not ok:
-                ok = _unit(rep, "fix", question) < 0.5
+                ok = unit(rep, "fix", question) < 0.5
             return "yes" if ok else "no"
 
-        return _agent(answer, ["p0", "better"])
+        return make_agent(answer, ["p0", "better"])
 
     applied = {}
     for n in (37, 38, 40):
@@ -201,7 +201,9 @@ def test_no_power_cliff_where_the_automatic_hold_out_used_to_start():
 
 @pytest.mark.parametrize("n_rows, basis", [(196, "training"), (200, "held_out_auto")])
 def test_the_automatic_hold_out_starts_where_it_can_confirm_ten_points(n_rows, basis):
-    _, agent = _agent(lambda prompt, question: "yes" if prompt == "good" else "no", ["b", "good"])
+    _, agent = make_agent(
+        lambda prompt, question: "yes" if prompt == "good" else "no", ["b", "good"]
+    )
     result = GridSearchOptimizer(harness()).optimize(agent, rows(n_rows))
     assert result.significance_basis == basis
     if basis == "training":
@@ -212,7 +214,9 @@ def test_the_automatic_hold_out_starts_where_it_can_confirm_ten_points(n_rows, b
 
 
 def test_holdout_mde_none_restores_the_row_count_rule():
-    _, agent = _agent(lambda prompt, question: "yes" if prompt == "good" else "no", ["b", "good"])
+    _, agent = make_agent(
+        lambda prompt, question: "yes" if prompt == "good" else "no", ["b", "good"]
+    )
     result = GridSearchOptimizer(harness(), holdout_mde=None).optimize(agent, rows(40))
     assert result.significance_basis == "held_out_auto"
     assert result.min_detectable_effect == pytest.approx(0.5)  # ten rows: 50 points
@@ -228,7 +232,7 @@ def test_min_detectable_effect():
 # -- inconclusive is not "did not generalise" ---------------------------------
 
 
-def _held_out_run(gain_rows: int, loss_rows: int = 0, n_val: int = 20):
+def held_out_run(gain_rows: int, loss_rows: int = 0, n_val: int = 20):
     """``good`` fixes every training row, and ``gain_rows`` of the held-out rows."""
 
     def answer(prompt, question):
@@ -239,14 +243,14 @@ def _held_out_run(gain_rows: int, loss_rows: int = 0, n_val: int = 20):
             return "yes" if index >= n_val - 5 else "no"
         return "yes" if prompt == "good" else "no"
 
-    state, agent = _agent(answer, ["base", "good"])
+    state, agent = make_agent(answer, ["base", "good"])
     val = GoldenDataset([Example(inputs=f"v{i}", expected="yes") for i in range(n_val)])
     result = GridSearchOptimizer(harness()).optimize(agent, rows(12), val_dataset=val)
     return state, result
 
 
 def test_a_positive_but_unconfirmed_held_out_gain_is_called_inconclusive():
-    state, result = _held_out_run(gain_rows=2)
+    state, result = held_out_run(gain_rows=2)
     assert state["a.prompt"] == "base" and result.validation_rejected
     assert result.inconclusive is True
     assert "inconclusive" in result.rejected_reason
@@ -256,14 +260,14 @@ def test_a_positive_but_unconfirmed_held_out_gain_is_called_inconclusive():
 
 
 def test_no_held_out_gain_is_not_called_inconclusive():
-    state, result = _held_out_run(gain_rows=0, loss_rows=2)
+    state, result = held_out_run(gain_rows=0, loss_rows=2)
     assert state["a.prompt"] == "base" and result.validation_rejected
     assert result.inconclusive is False
     assert "no gain" in result.rejected_reason
 
 
 def test_a_confirmed_held_out_gain_is_verified():
-    state, result = _held_out_run(gain_rows=15)
+    state, result = held_out_run(gain_rows=15)
     assert state["a.prompt"] == "good"
     assert result.verified is True and result.inconclusive is False
     assert result.headline_improvement == result.delta == pytest.approx(0.75)
@@ -301,7 +305,7 @@ def test_a_comparison_says_how_few_rows_carried_it():
 def test_a_winner_that_does_not_reproduce_switches_the_run_to_repeats():
     """A flaky candidate beside a steady baseline slips past the baseline-only probe."""
     rng = random.Random(1)
-    state, agent = _agent(
+    state, agent = make_agent(
         # "steady" is right on every other row; "flaky" on a random half.
         lambda prompt, question: (
             ("yes" if int(question[1:]) % 2 else "no")
@@ -333,7 +337,7 @@ def test_a_reproducible_winner_costs_one_confirming_pass():
         calls.append(prompt)
         return "yes" if prompt == "good" else "no"
 
-    state, agent = _agent(answer, ["base", "good"])
+    state, agent = make_agent(answer, ["base", "good"])
     result = GridSearchOptimizer(harness()).optimize(agent, rows(8))
     assert result.nondeterministic is False and state["a.prompt"] == "good"
     assert calls.count("good") == 2 * 8
@@ -342,7 +346,7 @@ def test_a_reproducible_winner_costs_one_confirming_pass():
 # -- dataset helpers ----------------------------------------------------------
 
 
-def _labelled(n_a: int, n_b: int) -> GoldenDataset:
+def labelled(n_a: int, n_b: int) -> GoldenDataset:
     return GoldenDataset(
         [Example(inputs=f"a{i}", expected="x", metadata={"kind": "a"}) for i in range(n_a)]
         + [Example(inputs=f"b{i}", expected="x", metadata={"kind": "b"}) for i in range(n_b)]
@@ -350,7 +354,7 @@ def _labelled(n_a: int, n_b: int) -> GoldenDataset:
 
 
 def test_a_stratified_split_keeps_each_group_on_both_sides():
-    data = _labelled(36, 4)
+    data = labelled(36, 4)
     train, test = data.split(0.75, seed=0, stratify_by="kind")
     assert len(train) + len(test) == 40
     kinds = [example.metadata["kind"] for example in test]
@@ -376,7 +380,9 @@ def test_fingerprint_duplicates_and_overlap():
 
 
 def test_a_held_out_row_that_is_also_a_training_row_is_refused():
-    _, agent = _agent(lambda prompt, question: "yes" if prompt == "good" else "no", ["b", "good"])
+    _, agent = make_agent(
+        lambda prompt, question: "yes" if prompt == "good" else "no", ["b", "good"]
+    )
     val = GoldenDataset(
         [Example(inputs="q0", expected="yes")]
         + [Example(inputs=f"v{i}", expected="yes") for i in range(9)]
@@ -394,14 +400,14 @@ def test_a_held_out_row_that_is_also_a_training_row_is_refused():
 # -- cross-fitted verification (verify="cv") ------------------------------------
 
 
-def _cv_power_agent(rep: int = 0, base: float = 0.6, fix: float = 0.5):
+def cv_power_agent(rep: int = 0, base: float = 0.6, fix: float = 0.5):
     """A candidate ("better") that repairs about half the baseline's failures."""
     box = {"prompt": "p0"}
 
     def agent(question):
-        ok = _unit(rep, question) < base
+        ok = unit(rep, question) < base
         if box["prompt"] == "better" and not ok:
-            ok = _unit(rep, "fix", question) < fix
+            ok = unit(rep, "fix", question) < fix
         return "yes" if ok else "no"
 
     param = Parameter(
@@ -415,7 +421,7 @@ def _cv_power_agent(rep: int = 0, base: float = 0.6, fix: float = 0.5):
 
 
 def test_cross_validation_verifies_a_real_gain_on_a_set_too_small_to_hold_out():
-    agent, box = _cv_power_agent()
+    agent, box = cv_power_agent()
     result = GridSearchOptimizer(harness(), verify="cv").optimize(agent, rows(100))
     assert result.improved and result.verified
     assert result.significance_basis == "held_out_cv"
@@ -429,7 +435,7 @@ def test_cross_validation_verifies_a_real_gain_on_a_set_too_small_to_hold_out():
 def test_cross_validation_rejects_the_best_of_many_no_effect_candidates():
     improved = 0
     for rep in range(12):
-        state, agent = _null_agent(rep, 20)
+        state, agent = null_agent(rep, 20)
         result = GridSearchOptimizer(harness(), verify="cv", max_evals=21).optimize(agent, rows(40))
         improved += bool(result.improved)
         assert result.significance_basis == "held_out_cv"
@@ -439,7 +445,7 @@ def test_cross_validation_rejects_the_best_of_many_no_effect_candidates():
 
 
 def test_a_cross_validated_rejection_keeps_the_candidate_for_inspection():
-    _state, agent = _null_agent(3, 20)
+    _state, agent = null_agent(3, 20)
     result = GridSearchOptimizer(harness(), verify="cv", max_evals=21).optimize(agent, rows(40))
     if result.improved:  # pragma: no cover - seed-dependent guard
         pytest.skip("this seed happened to pass")
@@ -461,14 +467,14 @@ def test_an_unknown_verify_mode_is_refused():
 
 
 def test_cross_validation_needs_two_rows_per_fold():
-    agent, _ = _cv_power_agent()
+    agent, _ = cv_power_agent()
     with pytest.raises(ValueError, match="cv_folds"):
         GridSearchOptimizer(harness(), verify="cv", cv_folds=5).optimize(agent, rows(9))
 
 
 def test_cross_validation_costs_one_search_per_fold_plus_one():
-    agent, _box = _cv_power_agent()
-    plain_agent, _ = _cv_power_agent()
+    agent, _box = cv_power_agent()
+    plain_agent, _ = cv_power_agent()
     plain = GridSearchOptimizer(harness()).optimize(plain_agent, rows(60))
     result = GridSearchOptimizer(harness(), verify="cv", cv_folds=3).optimize(agent, rows(60))
     assert result.cv_folds == 3
@@ -485,7 +491,7 @@ def test_fold_searches_do_not_read_each_others_measurements():
     from adapt_agent.optimization.proposers import CandidateProposer
 
     for n in (80, 100):
-        agent, _box = _cv_power_agent()
+        agent, _box = cv_power_agent()
         result = CoordinateAscentOptimizer(
             harness(), proposers=[CandidateProposer()], verify="cv"
         ).optimize(agent, rows(n))
@@ -509,7 +515,7 @@ def test_folds_partition_the_dataset():
 
 
 def test_stratified_folds_spread_each_group():
-    data = _labelled(20, 10)
+    data = labelled(20, 10)
     for fold in data.fold_indices(5, seed=0, stratify_by="kind"):
         groups = [data[i].metadata["kind"] for i in fold]
         assert groups.count("a") == 4 and groups.count("b") == 2
@@ -518,12 +524,12 @@ def test_stratified_folds_spread_each_group():
 # -- group_by: rows sharing a key are never separated -------------------------
 
 
-def _repeated(n: int = 40, repeats: tuple[int, ...] = (3, 9, 17, 30)) -> GoldenDataset:
+def repeated(n: int = 40, repeats: tuple[int, ...] = (3, 9, 17, 30)) -> GoldenDataset:
     rows = [Example(f"q{i}", "a") for i in range(n)]
     return GoldenDataset([*rows, *(Example(f"q{i}", "b") for i in repeats)])
 
 
-def _inputs(data) -> set:
+def inputs(data) -> set:
     return {example.inputs for example in data}
 
 
@@ -537,14 +543,14 @@ def test_grouped_split_matches_the_plain_split_without_repeats(seed):
 
 @pytest.mark.parametrize("seed", range(5))
 def test_grouped_split_never_separates_a_repeated_input(seed):
-    train, holdout = _repeated().split(0.75, seed=seed, group_by=lambda e: e.inputs)
-    assert not _inputs(train) & _inputs(holdout)
+    train, holdout = repeated().split(0.75, seed=seed, group_by=lambda e: e.inputs)
+    assert not inputs(train) & inputs(holdout)
     assert len(train) + len(holdout) == 44 and abs(len(holdout) - 11) <= 1
 
 
 def test_grouped_split_cannot_be_stratified_as_well():
     with pytest.raises(ValueError, match="not both"):
-        _repeated().split(0.75, stratify_by="category", group_by="category")
+        repeated().split(0.75, stratify_by="category", group_by="category")
 
 
 @pytest.mark.parametrize("seed", [0, 1, 2])
@@ -557,9 +563,9 @@ def test_grouped_folds_match_plain_folds_without_repeats(seed):
 
 @pytest.mark.parametrize("seed", range(5))
 def test_grouped_folds_keep_a_repeated_input_in_one_fold(seed):
-    data = _repeated()
+    data = repeated()
     for train, test in data.folds(5, seed=seed, group_by=lambda e: e.inputs):
-        assert not _inputs(train) & _inputs(test)
+        assert not inputs(train) & inputs(test)
         assert 7 <= len(test) <= 10
 
 

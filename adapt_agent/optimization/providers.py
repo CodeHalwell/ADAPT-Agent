@@ -147,7 +147,7 @@ MODEL_REQUIRED_PROVIDERS: frozenset[str] = frozenset(
 )
 
 
-def _require_model(provider: str, model: str | None, hint: str) -> str:
+def require_model(provider: str, model: str | None, hint: str) -> str:
     """``model``, or a ``ValueError`` explaining that ``provider`` has no default."""
     if isinstance(model, str) and model.strip():
         return model
@@ -163,7 +163,7 @@ def _require_model(provider: str, model: str | None, hint: str) -> str:
 #:
 #: This is the *secondary* guard. The primary one is the installed SDK itself:
 #: a sampling parameter is only sent when the SDK's ``messages.create`` accepts
-#: it (see :func:`_accepts_keyword`), and current SDKs accept none of them. The
+#: it (see :func:`accepts_keyword`), and current SDKs accept none of them. The
 #: list only matters for an older SDK that still takes ``temperature`` while
 #: the model behind it refuses it. It covers Opus 4.7 and later, the whole
 #: Fable / Mythos line, and the 5-series Sonnet and Haiku (which reject any
@@ -179,7 +179,7 @@ _NO_SAMPLING_MODEL_MARKERS: tuple[str, ...] = (
 )
 
 
-def _model_rejects_sampling(model: str | None) -> bool:
+def model_rejects_sampling(model: str | None) -> bool:
     """Return ``True`` if ``model`` rejects user-set sampling parameters.
 
     Matched case-insensitively against :data:`_NO_SAMPLING_MODEL_MARKERS`.
@@ -190,14 +190,14 @@ def _model_rejects_sampling(model: str | None) -> bool:
     return any(marker in lowered for marker in _NO_SAMPLING_MODEL_MARKERS)
 
 
-def _sampling_error(exc: Exception) -> bool:
+def sampling_error(exc: Exception) -> bool:
     """Heuristic: does ``exc`` look like a 400/invalid-request about sampling?
 
     Detects errors raised by an SDK when ``temperature`` / ``top_p`` / ``top_k``
     are unsupported, so the call can be retried once without those params.
     A local ``TypeError`` for an unknown keyword is deliberately *not* matched:
     that is a mismatch between this module and the installed SDK, prevented
-    up front by :func:`_accepts_keyword`, and retrying would hide it.
+    up front by :func:`accepts_keyword`, and retrying would hide it.
     """
     if isinstance(exc, TypeError):
         return False
@@ -213,18 +213,18 @@ def _sampling_error(exc: Exception) -> bool:
 _SAMPLING_KEYS: tuple[str, ...] = ("temperature", "top_p", "top_k")
 
 
-def _call_with_sampling_retry(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
+def call_with_sampling_retry(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
     """Call ``fn(**kwargs)``; on a sampling-related 400, retry once without them.
 
     Never lets a sampling parameter crash a completion: if the SDK raises an
     error that looks like an invalid-request about ``temperature`` / ``top_p`` /
-    ``top_k`` (see :func:`_sampling_error`), the offending keys are stripped and
+    ``top_k`` (see :func:`sampling_error`), the offending keys are stripped and
     the call is retried exactly once. Any other error propagates unchanged.
     """
     try:
         return fn(**kwargs)
     except Exception as exc:  # noqa: BLE001 - re-raised unless it is a sampling error
-        retry = _strip_sampling(kwargs) if _sampling_error(exc) else None
+        retry = strip_sampling(kwargs) if sampling_error(exc) else None
         if retry is None:
             raise
         logger.warning(
@@ -234,7 +234,7 @@ def _call_with_sampling_retry(fn: Callable[..., Any], kwargs: dict[str, Any]) ->
         return fn(**retry)
 
 
-def _strip_sampling(kwargs: dict[str, Any]) -> dict[str, Any] | None:
+def strip_sampling(kwargs: dict[str, Any]) -> dict[str, Any] | None:
     """``kwargs`` without sampling keys, or ``None`` if it carried none.
 
     Sampling params may sit at the top level or nested inside a ``config``
@@ -251,7 +251,7 @@ def _strip_sampling(kwargs: dict[str, Any]) -> dict[str, Any] | None:
     return retry
 
 
-def _rejected_param(exc: Exception) -> str | None:
+def rejected_param(exc: Exception) -> str | None:
     """The request parameter a 400 says is unsupported, if it names one.
 
     The OpenAI SDK carries it as ``exc.param``; otherwise the message is read
@@ -279,7 +279,7 @@ def _rejected_param(exc: Exception) -> str | None:
 _KEYWORD_KINDS = (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
 
 
-def _accepted_keywords(fn: Any) -> frozenset[str] | None:
+def accepted_keywords(fn: Any) -> frozenset[str] | None:
     """The keyword names ``fn`` accepts, or ``None`` if it accepts any.
 
     ``None`` also when the signature cannot be read (some builtins).
@@ -301,9 +301,9 @@ def _accepted_keywords(fn: Any) -> frozenset[str] | None:
     return frozenset(p.name for p in params if p.kind in _KEYWORD_KINDS)
 
 
-def _accepts_keyword(fn: Any, name: str) -> bool:
+def accepts_keyword(fn: Any, name: str) -> bool:
     """Whether ``fn`` can be called with keyword ``name``."""
-    accepted = _accepted_keywords(fn)
+    accepted = accepted_keywords(fn)
     return accepted is None or name in accepted
 
 
@@ -528,7 +528,7 @@ class RateLimiter:
             self._tokens -= float(tokens)
 
 
-def _rate_limited(fn: Callable[..., Any]) -> Callable[..., Any]:
+def rate_limited(fn: Callable[..., Any]) -> Callable[..., Any]:
     """Wrap a provider's ``complete`` / ``complete_json`` / ``respond`` with its rate limiter."""
 
     @functools.wraps(fn)
@@ -548,7 +548,7 @@ def _rate_limited(fn: Callable[..., Any]) -> Callable[..., Any]:
     return wrapper
 
 
-def _int(value: Any) -> int:
+def token_count(value: Any) -> int:
     """A token count as a non-negative int; anything unusable counts as 0.
 
     Floats are accepted because the Cohere SDK types its token counts as
@@ -563,7 +563,7 @@ def _int(value: Any) -> int:
     return 0
 
 
-def _require_anthropic_credentials(client: Any) -> None:
+def require_anthropic_credentials(client: Any) -> None:
     """Refuse an Anthropic client the SDK built with nothing to authenticate with.
 
     The SDK constructs a client without a key and fails on the first request.
@@ -620,7 +620,7 @@ class ModelProvider(ABC):
         for method in ("complete", "complete_json", "respond"):
             fn = cls.__dict__.get(method)
             if callable(fn) and not getattr(fn, "_adapt_rate_limited", False):
-                setattr(cls, method, _rate_limited(fn))
+                setattr(cls, method, rate_limited(fn))
 
     #: Highest sampling temperature this provider's API accepts. Requested
     #: temperatures are clamped into ``[0, max_temperature]`` before the call.
@@ -731,10 +731,10 @@ class ModelProvider(ABC):
             try:
                 return await fn(**kwargs)
             except Exception as exc:  # noqa: BLE001 - re-raised unless recoverable
-                rejected = _rejected_param(exc)
+                rejected = rejected_param(exc)
                 if self._swap_token_key(kwargs, rejected, token_keys) is not None:
                     continue
-                stripped = _strip_sampling(kwargs) if _sampling_error(exc) else None
+                stripped = strip_sampling(kwargs) if sampling_error(exc) else None
                 if stripped is None:
                     raise
                 self._sampling_rejected = True
@@ -841,7 +841,7 @@ class ModelProvider(ABC):
           ``top_p`` (if supplied) into ``[0, 1]``. A requested temperature above
           the maximum is logged and clamped rather than crashing the call.
         """
-        if self._sampling_rejected or _model_rejects_sampling(model or self.model):
+        if self._sampling_rejected or model_rejects_sampling(model or self.model):
             return {}
 
         temperature = overrides.get("temperature", self.temperature)
@@ -860,7 +860,7 @@ class ModelProvider(ABC):
         if top_p is not None:
             result["top_p"] = min(max(top_p, 0.0), 1.0)
         if fn is not None:
-            result = {k: v for k, v in result.items() if _accepts_keyword(fn, k)}
+            result = {k: v for k, v in result.items() if accepts_keyword(fn, k)}
         return result
 
     def _call_remembering(
@@ -883,7 +883,7 @@ class ModelProvider(ABC):
             try:
                 return fn(**kwargs)
             except Exception as exc:  # noqa: BLE001 - re-raised unless recoverable
-                rejected = _rejected_param(exc)
+                rejected = rejected_param(exc)
                 swapped = self._swap_token_key(kwargs, rejected, token_keys)
                 if swapped is not None:
                     logger.warning(
@@ -894,7 +894,7 @@ class ModelProvider(ABC):
                         swapped,
                     )
                     continue
-                stripped = _strip_sampling(kwargs) if _sampling_error(exc) else None
+                stripped = strip_sampling(kwargs) if sampling_error(exc) else None
                 if stripped is None:
                     raise
                 logger.warning(
@@ -929,7 +929,7 @@ class ModelProvider(ABC):
         Returns this call's usage, priced for ``model`` (this provider's model
         when omitted), so a caller need not read the shared ``last_usage``.
         """
-        current = TokenUsage(_int(input_tokens), _int(output_tokens), 1)
+        current = TokenUsage(token_count(input_tokens), token_count(output_tokens), 1)
         current.cost_usd = usage_cost(model or self.model, current)
         mine = getattr(self._thread_local, "usage", None)
         self._thread_local.usage = current if mine is None else mine.plus(current)
@@ -1026,7 +1026,7 @@ class ModelProvider(ABC):
         return f"{type(self).__name__}(model={self.model!r})"
 
 
-def _configure_sdk_retries(client: Any, sdk_max_retries: int | None) -> Any:
+def configure_sdk_retries(client: Any, sdk_max_retries: int | None) -> Any:
     """Return ``client`` with the SDK's own retry count set to ``sdk_max_retries``.
 
     The SDKs retry 408/409/429/5xx twice by default, and the judge and the
@@ -1052,7 +1052,7 @@ def _configure_sdk_retries(client: Any, sdk_max_retries: int | None) -> Any:
     return with_options(max_retries=sdk_max_retries)
 
 
-def _configure_sdk_timeout(client: Any, timeout: float | None) -> Any:
+def configure_sdk_timeout(client: Any, timeout: float | None) -> Any:
     """Return an injected ``client`` with its request timeout set to ``timeout``.
 
     Only for a client that exposes ``with_options`` and a ``timeout`` (the
@@ -1093,7 +1093,7 @@ class CallableProvider(ModelProvider):
         self._fn = fn
 
     def complete(self, prompt: str, **overrides: Any) -> str:
-        accepted = _accepted_keywords(self._fn)
+        accepted = accepted_keywords(self._fn)
         if accepted is None:
             passed = overrides
         else:
@@ -1144,7 +1144,7 @@ class AnthropicProvider(ModelProvider):
 
     Args:
         sdk_max_retries: Retry count for the SDK's own retry layer (default
-            ``0``; see :func:`_configure_sdk_retries`). Applied to an injected
+            ``0``; see :func:`configure_sdk_retries`). Applied to an injected
             client too. ``None`` leaves the client as configured.
     """
 
@@ -1173,9 +1173,7 @@ class AnthropicProvider(ModelProvider):
         self._client = (
             None
             if client is None
-            else _configure_sdk_timeout(
-                _configure_sdk_retries(client, sdk_max_retries), self.timeout
-            )
+            else configure_sdk_timeout(configure_sdk_retries(client, sdk_max_retries), self.timeout)
         )
 
     def _get_client(self) -> Any:
@@ -1192,7 +1190,7 @@ class AnthropicProvider(ModelProvider):
             if self.timeout is not None:
                 kwargs["timeout"] = self.timeout
             client = anthropic.Anthropic(**kwargs)
-            _require_anthropic_credentials(client)
+            require_anthropic_credentials(client)
             self._client = client
         return self._client
 
@@ -1212,7 +1210,7 @@ class AnthropicProvider(ModelProvider):
             if self.timeout is not None:
                 kwargs["timeout"] = self.timeout
             async_client = anthropic.AsyncAnthropic(**kwargs)
-            _require_anthropic_credentials(async_client)
+            require_anthropic_credentials(async_client)
             self._async_client = async_client
         return self._async_client
 
@@ -1257,7 +1255,7 @@ class AnthropicProvider(ModelProvider):
 
     def complete_json(self, prompt: str, schema: dict[str, Any], **overrides: Any) -> str:
         create, kwargs = self._request(prompt, overrides)
-        if not _accepts_keyword(create, "output_config"):
+        if not accepts_keyword(create, "output_config"):
             raise StructuredOutputUnsupported(
                 "the installed anthropic SDK's messages.create has no output_config"
             )
@@ -1285,11 +1283,11 @@ class AnthropicProvider(ModelProvider):
             if stream is None:
                 raise
 
-            def _streamed(**call_kwargs: Any) -> Any:
+            def streamed(**call_kwargs: Any) -> Any:
                 with stream(**call_kwargs) as events:
                     return events.get_final_message()
 
-            return self._call_remembering(_streamed, kwargs)
+            return self._call_remembering(streamed, kwargs)
 
     def _finish(self, message: Any) -> str:
         """Check the stop reason, record usage, and return the text."""
@@ -1299,7 +1297,7 @@ class AnthropicProvider(ModelProvider):
                 getattr(usage, "input_tokens", 0), getattr(usage, "output_tokens", 0)
             )
         stop = getattr(message, "stop_reason", None)
-        text = _join_text_blocks(getattr(message, "content", message))
+        text = join_text_blocks(getattr(message, "content", message))
         if stop == "refusal":
             details = getattr(message, "stop_details", None)
             category = getattr(details, "category", None)
@@ -1347,7 +1345,7 @@ class AnthropicProvider(ModelProvider):
         compaction itself used are added to the usage: the API reports them
         apart from the top-level counts.
         """
-        api = _anthropic_messages_api(self._get_client(), settings)
+        api = anthropic_messages_api(self._get_client(), settings)
         kwargs, model = self._respond_request(api.create, messages, tools, system, settings)
         return self._parse_response(self._send(api.create, kwargs, api=api), model)
 
@@ -1362,7 +1360,7 @@ class AnthropicProvider(ModelProvider):
         client = self._get_async_client()
         if client is None:
             return await super().arespond(messages, tools=tools, system=system, **settings)
-        acreate = _anthropic_messages_api(client, settings).create
+        acreate = anthropic_messages_api(client, settings).create
         kwargs, model = self._respond_request(acreate, messages, tools, system, settings)
         try:
             message = await self._acall_remembering(acreate, kwargs)
@@ -1379,7 +1377,7 @@ class AnthropicProvider(ModelProvider):
         Not ``temperature``: current Claude models reject sampling parameters,
         and the newer API version rejects them on every model.
         """
-        levels = _anthropic_effort_levels(self.model)
+        levels = anthropic_effort_levels(self.model)
         return [SettingSpec("effort", candidates=levels)] if levels else []
 
     def _respond_request(
@@ -1394,28 +1392,28 @@ class AnthropicProvider(ModelProvider):
         model = rest.pop("model", None) or self.model
         max_tokens = rest.pop("max_tokens", None)
         effort = rest.pop("effort", None)
-        betas = _beta_names(rest.pop("betas", None))
+        betas = beta_names(rest.pop("betas", None))
         sampling: dict[str, Any] = {
             key: rest.pop(key) for key in ("temperature", "top_p") if key in rest
         }
         kwargs: dict[str, Any] = {
             "model": model,
             "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
-            "messages": _anthropic_messages(messages),
+            "messages": anthropic_messages(messages),
             **self._sampling(sampling, create, model=model),
         }
         system = self.system if system is None else system
         if system:
             kwargs["system"] = system
         if tools:
-            kwargs["tools"] = [_anthropic_tool(spec) for spec in tools]
+            kwargs["tools"] = [anthropic_tool(spec) for spec in tools]
         if effort is not None:
             config = rest.pop("output_config", None)
             rest["output_config"] = {
                 **(dict(config) if isinstance(config, Mapping) else {}),
                 "effort": effort,
             }
-        if betas and _accepts_keyword(create, "betas"):
+        if betas and accepts_keyword(create, "betas"):
             kwargs["betas"] = betas
         elif betas:
             # A client without the beta API: the same request, flagged by header.
@@ -1424,7 +1422,7 @@ class AnthropicProvider(ModelProvider):
                 **(dict(headers) if isinstance(headers, Mapping) else {}),
                 "anthropic-beta": ",".join(betas),
             }
-        _pass_through(create, rest, kwargs)
+        pass_through(create, rest, kwargs)
         return kwargs, model
 
     def _parse_response(self, message: Any, model: str) -> ModelResponse:
@@ -1432,10 +1430,10 @@ class AnthropicProvider(ModelProvider):
         usage = getattr(message, "usage", None)
         recorded = None
         if usage is not None:
-            recorded = self._record_usage(*_anthropic_tokens(usage), model=model)
+            recorded = self._record_usage(*anthropic_tokens(usage), model=model)
         blocks: list[Any] = []
         for item in getattr(message, "content", None) or ():
-            payload = _block_json(item)
+            payload = block_json(item)
             kind = payload.get("type")
             if kind == "text" and isinstance(payload.get("text"), str):
                 blocks.append(TextBlock(payload["text"], raw=payload))
@@ -1460,7 +1458,7 @@ class AnthropicProvider(ModelProvider):
                     ProviderResponseError,
                     f"stopped for a reason this version does not know (stop_reason={stop!r})",
                     stop_reason=stop,
-                    partial_text=_join_text_blocks(getattr(message, "content", [])),
+                    partial_text=join_text_blocks(getattr(message, "content", [])),
                     usage=recorded,
                 )
             reason = known
@@ -1493,7 +1491,7 @@ class OpenAIProvider(ModelProvider):
 
     Args:
         sdk_max_retries: Retry count for the SDK's own retry layer (default
-            ``0``; see :func:`_configure_sdk_retries`). ``None`` leaves an
+            ``0``; see :func:`configure_sdk_retries`). ``None`` leaves an
             injected client as configured.
     """
 
@@ -1531,9 +1529,7 @@ class OpenAIProvider(ModelProvider):
         self._client = (
             None
             if client is None
-            else _configure_sdk_timeout(
-                _configure_sdk_retries(client, sdk_max_retries), self.timeout
-            )
+            else configure_sdk_timeout(configure_sdk_retries(client, sdk_max_retries), self.timeout)
         )
 
     def _client_kwargs(self) -> dict[str, Any]:
@@ -1608,7 +1604,7 @@ class OpenAIProvider(ModelProvider):
     def _token_key(self, create: Any) -> str:
         if self._token_key_override is not None:
             return self._token_key_override
-        if self.token_limit_param != "max_tokens" and _accepts_keyword(
+        if self.token_limit_param != "max_tokens" and accepts_keyword(
             create, self.token_limit_param
         ):
             return self.token_limit_param
@@ -1641,7 +1637,7 @@ class OpenAIProvider(ModelProvider):
 
     def complete_json(self, prompt: str, schema: dict[str, Any], **overrides: Any) -> str:
         create, kwargs = self._request(prompt, overrides)
-        if not self.supports_json_schema or not _accepts_keyword(create, "response_format"):
+        if not self.supports_json_schema or not accepts_keyword(create, "response_format"):
             raise StructuredOutputUnsupported(
                 f"{type(self).__name__} does not use response_format json_schema"
             )
@@ -1736,7 +1732,7 @@ class OpenAIProvider(ModelProvider):
 
     def tunable_settings(self) -> list[SettingSpec]:
         """``temperature``, unless the model rejects sampling parameters."""
-        if self._sampling_rejected or _model_rejects_sampling(self.model):
+        if self._sampling_rejected or model_rejects_sampling(self.model):
             return []
         return [SettingSpec("temperature", bounds=(0.0, min(1.0, self.max_temperature)))]
 
@@ -1756,13 +1752,13 @@ class OpenAIProvider(ModelProvider):
         }
         kwargs: dict[str, Any] = {
             "model": model,
-            "messages": _openai_messages(messages, self.system if system is None else system),
+            "messages": openai_messages(messages, self.system if system is None else system),
             self._token_key(create): self.max_tokens if max_tokens is None else max_tokens,
             **self._sampling(sampling, create, model=model),
         }
         if tools:
-            kwargs["tools"] = [_openai_tool(spec) for spec in tools]
-        _pass_through(create, rest, kwargs)
+            kwargs["tools"] = [openai_tool(spec) for spec in tools]
+        pass_through(create, rest, kwargs)
         return kwargs, model
 
     def _parse_response(self, response: Any, model: str) -> ModelResponse:
@@ -1856,7 +1852,7 @@ class AzureOpenAIProvider(OpenAIProvider):
         client: Any = None,
         **kw: Any,
     ):
-        model = _require_model(
+        model = require_model(
             self.name,
             model or os.environ.get("AZURE_OPENAI_DEPLOYMENT"),
             "pass your Azure deployment name as model=, or set AZURE_OPENAI_DEPLOYMENT",
@@ -1915,7 +1911,7 @@ class GroqProvider(_OpenAICompatibleProvider):
 
     def __init__(self, model: str | None = GROQ_DEFAULT_MODEL, **kw: Any):
         hint = "pass a model id from Groq's current model list as model="
-        super().__init__(_require_model(self.name, model, hint), **kw)
+        super().__init__(require_model(self.name, model, hint), **kw)
 
 
 class TogetherProvider(_OpenAICompatibleProvider):
@@ -1927,7 +1923,7 @@ class TogetherProvider(_OpenAICompatibleProvider):
 
     def __init__(self, model: str | None = TOGETHER_DEFAULT_MODEL, **kw: Any):
         hint = "pass a model id from Together's current serverless list as model="
-        super().__init__(_require_model(self.name, model, hint), **kw)
+        super().__init__(require_model(self.name, model, hint), **kw)
 
 
 class OpenRouterProvider(_OpenAICompatibleProvider):
@@ -1939,7 +1935,7 @@ class OpenRouterProvider(_OpenAICompatibleProvider):
 
     def __init__(self, model: str | None = OPENROUTER_DEFAULT_MODEL, **kw: Any):
         hint = "pass an OpenRouter model id (vendor/model) as model="
-        super().__init__(_require_model(self.name, model, hint), **kw)
+        super().__init__(require_model(self.name, model, hint), **kw)
 
 
 class OllamaProvider(_OpenAICompatibleProvider):
@@ -1957,7 +1953,7 @@ class OllamaProvider(_OpenAICompatibleProvider):
         self, model: str | None = OLLAMA_DEFAULT_MODEL, *, api_key: str | None = None, **kw: Any
     ):
         hint = "pass the name of a model pulled onto the server (see `ollama list`) as model="
-        super().__init__(_require_model(self.name, model, hint), api_key=api_key or "ollama", **kw)
+        super().__init__(require_model(self.name, model, hint), api_key=api_key or "ollama", **kw)
 
 
 class OpenAIResponsesProvider(OpenAIProvider):
@@ -2084,7 +2080,7 @@ class OpenAIResponsesProvider(OpenAIProvider):
     def tunable_settings(self) -> list[SettingSpec]:
         """``effort`` for OpenAI's reasoning models, at the levels every one of
         them takes; ``temperature`` for the others."""
-        if _openai_reasoning_model(self.model):
+        if openai_reasoning_model(self.model):
             return [SettingSpec("effort", candidates=("low", "medium", "high"))]
         return super().tunable_settings()
 
@@ -2095,7 +2091,7 @@ class OpenAIResponsesProvider(OpenAIProvider):
         if not (isinstance(include, list) and _ENCRYPTED_REASONING in include):
             return False
         text = str(exc).lower()
-        if _rejected_param(exc) != "include" and "encrypted_content" not in text:
+        if rejected_param(exc) != "include" and "encrypted_content" not in text:
             return False
         self._no_encrypted_reasoning.add(kwargs["model"])
         remaining = [item for item in include if item != _ENCRYPTED_REASONING]
@@ -2122,7 +2118,7 @@ class OpenAIResponsesProvider(OpenAIProvider):
         }
         kwargs: dict[str, Any] = {
             "model": model,
-            "input": _responses_input(messages),
+            "input": responses_input(messages),
             "max_output_tokens": self.max_tokens if max_tokens is None else max_tokens,
             "store": bool(rest.pop("store", False)),
             **self._sampling(sampling, create, model=model),
@@ -2131,7 +2127,7 @@ class OpenAIResponsesProvider(OpenAIProvider):
         if system:
             kwargs["instructions"] = system
         if tools:
-            kwargs["tools"] = [_responses_tool(spec) for spec in tools]
+            kwargs["tools"] = [responses_tool(spec) for spec in tools]
         if effort is not None:
             reasoning = rest.pop("reasoning", None)
             rest["reasoning"] = {
@@ -2147,7 +2143,7 @@ class OpenAIResponsesProvider(OpenAIProvider):
             include.append(_ENCRYPTED_REASONING)
         if include:
             kwargs["include"] = include
-        _pass_through(create, rest, kwargs)
+        pass_through(create, rest, kwargs)
         return kwargs, model
 
     def _parse_response(self, response: Any, model: str) -> ModelResponse:
@@ -2162,7 +2158,7 @@ class OpenAIResponsesProvider(OpenAIProvider):
         blocks: list[Any] = []
         refused = False
         for item in getattr(response, "output", None) or ():
-            payload = _openai_item_json(item)
+            payload = openai_item_json(item)
             kind = payload.get("type")
             if kind == "message":
                 parts = payload.get("content") or []
@@ -2253,14 +2249,14 @@ _GEMINI_BLOCKED = frozenset(
 )
 
 
-def _enum_name(value: Any) -> str | None:
+def enum_name(value: Any) -> str | None:
     if value is None:
         return None
     name = getattr(value, "value", value)
     return name if isinstance(name, str) else str(name)
 
 
-def _legacy_enum_name(value: Any) -> str | None:
+def legacy_enum_name(value: Any) -> str | None:
     """Name of a ``google.generativeai`` proto enum (``.name``), else ``str``."""
     if value is None:
         return None
@@ -2367,7 +2363,7 @@ class GeminiProvider(ModelProvider):
         generation_config: dict[str, Any] = {"max_output_tokens": cfg["max_tokens"], **sampling}
         model_cls = client.GenerativeModel
         full_prompt = prompt
-        if cfg["system"] and _accepts_keyword(model_cls, "system_instruction"):
+        if cfg["system"] and accepts_keyword(model_cls, "system_instruction"):
             model = model_cls(self.model, system_instruction=cfg["system"])
         else:
             model = model_cls(self.model)
@@ -2375,13 +2371,13 @@ class GeminiProvider(ModelProvider):
                 full_prompt = f"{cfg['system']}\n\n{prompt}"
         generate = model.generate_content
         call_kwargs: dict[str, Any] = {}
-        if _accepts_keyword(generate, "generation_config"):
+        if accepts_keyword(generate, "generation_config"):
             call_kwargs["generation_config"] = generation_config
-        if self.timeout is not None and _accepts_keyword(generate, "request_options"):
+        if self.timeout is not None and accepts_keyword(generate, "request_options"):
             call_kwargs["request_options"] = {"timeout": self.timeout}
         response = generate(full_prompt, **call_kwargs)
         feedback = getattr(response, "prompt_feedback", None)
-        blocked = _legacy_enum_name(getattr(feedback, "block_reason", None))
+        blocked = legacy_enum_name(getattr(feedback, "block_reason", None))
         if blocked and blocked not in ("BLOCK_REASON_UNSPECIFIED", "0"):
             raise self._response_error(
                 RefusedResponseError,
@@ -2392,7 +2388,7 @@ class GeminiProvider(ModelProvider):
         finish = None
         if candidates:
             try:
-                finish = _legacy_enum_name(getattr(candidates[0], "finish_reason", None))
+                finish = legacy_enum_name(getattr(candidates[0], "finish_reason", None))
             except Exception:  # noqa: BLE001 -- an unindexable container
                 finish = None
         try:
@@ -2428,12 +2424,12 @@ class GeminiProvider(ModelProvider):
         """Check block / finish reasons, record usage, and return the text."""
         usage = getattr(response, "usage_metadata", None)
         if usage is not None:
-            output = _int(getattr(usage, "candidates_token_count", 0)) + _int(
+            output = token_count(getattr(usage, "candidates_token_count", 0)) + token_count(
                 getattr(usage, "thoughts_token_count", 0)
             )
             self._record_usage(getattr(usage, "prompt_token_count", 0), output)
         feedback = getattr(response, "prompt_feedback", None)
-        blocked = _enum_name(getattr(feedback, "block_reason", None))
+        blocked = enum_name(getattr(feedback, "block_reason", None))
         if blocked:
             raise self._response_error(
                 RefusedResponseError,
@@ -2443,7 +2439,7 @@ class GeminiProvider(ModelProvider):
         candidates = getattr(response, "candidates", None)
         finish = None
         if isinstance(candidates, list) and candidates:
-            finish = _enum_name(getattr(candidates[0], "finish_reason", None))
+            finish = enum_name(getattr(candidates[0], "finish_reason", None))
         text = getattr(response, "text", None)
         text = text if isinstance(text, str) else ""
         if finish in _GEMINI_BLOCKED:
@@ -2529,10 +2525,10 @@ class GeminiProvider(ModelProvider):
             return await super().arespond(messages, tools=tools, system=system, **settings)
         model, kwargs = self._respond_request(messages, tools, system, settings)
 
-        async def _generate(**kw: Any) -> Any:
+        async def generate(**kw: Any) -> Any:
             return await aio.models.generate_content(model=model, **kw)
 
-        response = await self._acall_remembering(_generate, kwargs)
+        response = await self._acall_remembering(generate, kwargs)
         return self._parse_response(response, model)
 
     def tunable_settings(self) -> list[SettingSpec]:
@@ -2541,7 +2537,7 @@ class GeminiProvider(ModelProvider):
         Not ``temperature`` on Gemini 3: Google recommends leaving it at its
         default there, and warns that lower values can degrade reasoning.
         """
-        if _is_gemini_3(self.model):
+        if is_gemini_3(self.model):
             return [SettingSpec("thinking_level", candidates=("low", "high"))]
         if self._sampling_rejected:
             return []
@@ -2574,14 +2570,14 @@ class GeminiProvider(ModelProvider):
         if system:
             config["system_instruction"] = system
         if tools:
-            config["tools"] = [{"function_declarations": [_gemini_tool(spec) for spec in tools]}]
+            config["tools"] = [{"function_declarations": [gemini_tool(spec) for spec in tools]}]
         if thinking_level is not None:
             thinking = config.get("thinking_config")
             config["thinking_config"] = {
                 **(dict(thinking) if isinstance(thinking, Mapping) else {}),
                 "thinking_level": thinking_level,
             }
-        known = _gemini_config_fields()
+        known = gemini_config_fields()
         unknown = sorted(key for key in rest if known is not None and key not in known)
         if unknown:
             raise ValueError(
@@ -2589,7 +2585,7 @@ class GeminiProvider(ModelProvider):
                 f"fields: {', '.join(unknown)}"
             )
         config.update(rest)
-        return model, {"contents": _gemini_contents(messages), "config": config}
+        return model, {"contents": gemini_contents(messages), "config": config}
 
     def _parse_response(self, response: Any, model: str) -> ModelResponse:
         """A ``generate_content`` response as a :class:`ModelResponse`, its usage recorded."""
@@ -2598,16 +2594,16 @@ class GeminiProvider(ModelProvider):
         if usage is not None:
             # Tool results sent back count as input; thinking counts as output.
             recorded = self._record_usage(
-                _int(getattr(usage, "prompt_token_count", 0))
-                + _int(getattr(usage, "tool_use_prompt_token_count", 0)),
-                _int(getattr(usage, "candidates_token_count", 0))
-                + _int(getattr(usage, "thoughts_token_count", 0)),
+                token_count(getattr(usage, "prompt_token_count", 0))
+                + token_count(getattr(usage, "tool_use_prompt_token_count", 0)),
+                token_count(getattr(usage, "candidates_token_count", 0))
+                + token_count(getattr(usage, "thoughts_token_count", 0)),
                 model=model,
             )
         answered = getattr(response, "model_version", None)
         answered = answered if isinstance(answered, str) and answered else model
         feedback = getattr(response, "prompt_feedback", None)
-        blocked = _enum_name(getattr(feedback, "block_reason", None))
+        blocked = enum_name(getattr(feedback, "block_reason", None))
         if blocked and blocked != "BLOCKED_REASON_UNSPECIFIED":
             # The prompt itself was refused: no candidate was written.
             return ModelResponse((), "refusal", usage=recorded, model=answered, provider="gemini")
@@ -2620,7 +2616,7 @@ class GeminiProvider(ModelProvider):
         content = getattr(candidate, "content", None)
         blocks: list[Any] = []
         for part in getattr(content, "parts", None) or ():
-            payload = _gemini_part_json(part)
+            payload = gemini_part_json(part)
             call = payload.get("function_call")
             if isinstance(call, Mapping):
                 call_id = call.get("id")
@@ -2638,7 +2634,7 @@ class GeminiProvider(ModelProvider):
             else:
                 # Thoughts, bare signatures, code execution: kept, never shown.
                 blocks.append(RawBlock("gemini", payload))
-        finish = _enum_name(getattr(candidate, "finish_reason", None))
+        finish = enum_name(getattr(candidate, "finish_reason", None))
         has_calls = any(isinstance(block, ToolUseBlock) for block in blocks)
         if finish in (None, "STOP", "FINISH_REASON_UNSPECIFIED"):
             reason = "tool_use" if has_calls else "end_turn"
@@ -2732,7 +2728,7 @@ class MistralProvider(ModelProvider):
         choice = response.choices[0]
         content = getattr(choice.message, "content", None)
         # A reasoning model returns a list of chunks; only the text ones are the answer.
-        text = _join_text_blocks(content) if isinstance(content, list) else content
+        text = join_text_blocks(content) if isinstance(content, list) else content
         return self._checked_text(
             text,
             getattr(choice, "finish_reason", None),
@@ -2795,7 +2791,7 @@ class MistralProvider(ModelProvider):
         Not ``effort``: which Mistral models take ``reasoning_effort`` is not
         something this module knows, and a guess would fail every call.
         """
-        if self._sampling_rejected or _model_rejects_sampling(self.model):
+        if self._sampling_rejected or model_rejects_sampling(self.model):
             return []
         return [SettingSpec("temperature", bounds=(0.0, min(1.0, self.max_temperature)))]
 
@@ -2816,16 +2812,16 @@ class MistralProvider(ModelProvider):
         }
         kwargs: dict[str, Any] = {
             "model": model,
-            "messages": _mistral_messages(messages, self.system if system is None else system),
+            "messages": mistral_messages(messages, self.system if system is None else system),
             "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
             **self._sampling(sampling, create, model=model),
         }
         if tools:
             # Mistral's function tools have the Chat Completions shape.
-            kwargs["tools"] = [_openai_tool(spec) for spec in tools]
+            kwargs["tools"] = [openai_tool(spec) for spec in tools]
         if effort is not None:
             rest["reasoning_effort"] = effort
-        unknown = sorted(key for key in rest if not _accepts_keyword(create, key))
+        unknown = sorted(key for key in rest if not accepts_keyword(create, key))
         if unknown:
             raise ValueError(
                 "MistralProvider.respond got settings that the mistralai SDK's chat.complete "
@@ -2857,7 +2853,7 @@ class MistralProvider(ModelProvider):
                 blocks.append(TextBlock(content))
         else:
             for chunk in content or ():
-                payload = _mistral_chunk_json(chunk)
+                payload = mistral_chunk_json(chunk)
                 if payload.get("type") == "text" and isinstance(payload.get("text"), str):
                     blocks.append(TextBlock(payload["text"], raw=payload))
                 else:
@@ -2989,8 +2985,8 @@ class CohereProvider(ModelProvider):
             )
         finish = getattr(response, "finish_reason", None)
         return self._checked_text(
-            _join_text_blocks(getattr(response.message, "content", "") or ""),
-            finish if isinstance(finish, str) else _enum_name(finish),
+            join_text_blocks(getattr(response.message, "content", "") or ""),
+            finish if isinstance(finish, str) else enum_name(finish),
             truncated=("max_tokens",),
             failed=("error", "timeout"),
         )
@@ -3018,7 +3014,7 @@ class CohereProvider(ModelProvider):
         """
         client = self._get_client()
         kwargs, model = self._respond_request(
-            _cohere_chat_signature(client), messages, tools, system, settings
+            cohere_chat_signature(client), messages, tools, system, settings
         )
         return self._parse_response(self._call_remembering(client.chat, kwargs), model)
 
@@ -3034,14 +3030,14 @@ class CohereProvider(ModelProvider):
         if client is None:
             return await super().arespond(messages, tools=tools, system=system, **settings)
         kwargs, model = self._respond_request(
-            _cohere_chat_signature(client), messages, tools, system, settings
+            cohere_chat_signature(client), messages, tools, system, settings
         )
         response = await self._acall_remembering(client.chat, kwargs)
         return self._parse_response(response, model)
 
     def tunable_settings(self) -> list[SettingSpec]:
         """``temperature``, unless the API has rejected sampling parameters."""
-        if self._sampling_rejected or _model_rejects_sampling(self.model):
+        if self._sampling_rejected or model_rejects_sampling(self.model):
             return []
         return [SettingSpec("temperature", bounds=(0.0, self.max_temperature))]
 
@@ -3065,15 +3061,15 @@ class CohereProvider(ModelProvider):
             chosen["p"] = chosen.pop("top_p")
         kwargs: dict[str, Any] = {
             "model": model,
-            "messages": _cohere_messages(messages, self.system if system is None else system),
+            "messages": cohere_messages(messages, self.system if system is None else system),
             "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
             **chosen,
         }
         if tools:
-            kwargs["tools"] = [_cohere_tool(spec) for spec in tools]
+            kwargs["tools"] = [cohere_tool(spec) for spec in tools]
             if all(spec.strict for spec in tools):
                 kwargs["strict_tools"] = True
-        _cohere_pass_through(chat, rest, kwargs)
+        cohere_pass_through(chat, rest, kwargs)
         return kwargs, model
 
     def _parse_response(self, response: Any, model: str) -> ModelResponse:
@@ -3087,7 +3083,7 @@ class CohereProvider(ModelProvider):
         message = getattr(response, "message", None)
         blocks: list[Any] = []
         for item in getattr(message, "content", None) or ():
-            payload = _block_json(item)
+            payload = block_json(item)
             if payload.get("type") == "text" and isinstance(payload.get("text"), str):
                 blocks.append(TextBlock(payload["text"], raw=payload))
             else:
@@ -3114,9 +3110,9 @@ class CohereProvider(ModelProvider):
             )
         citations = getattr(message, "citations", None)
         if citations:
-            blocks.append(RawBlock("cohere", {"citations": [_block_json(c) for c in citations]}))
+            blocks.append(RawBlock("cohere", {"citations": [block_json(c) for c in citations]}))
         finish = getattr(response, "finish_reason", None)
-        finish = finish if isinstance(finish, str) else _enum_name(finish)
+        finish = finish if isinstance(finish, str) else enum_name(finish)
         key = finish.upper() if isinstance(finish, str) else None
         has_calls = any(isinstance(block, ToolUseBlock) for block in blocks)
         if has_calls and key in (None, "COMPLETE"):
@@ -3167,7 +3163,7 @@ _MISTRAL_CALL_ID = re.compile(r"[A-Za-z0-9]{9}")
 _BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
 
-def _mistral_call_ids(messages: Sequence[Message]) -> dict[str, str]:
+def mistral_call_ids(messages: Sequence[Message]) -> dict[str, str]:
     """Every tool-call id in ``messages``, mapped to the id Mistral is sent.
 
     An id Mistral would accept is kept. Any other is replaced by nine letters
@@ -3198,7 +3194,7 @@ def _mistral_call_ids(messages: Sequence[Message]) -> dict[str, str]:
     return mapping
 
 
-def _mistral_chunk_json(chunk: Any) -> dict[str, Any]:
+def mistral_chunk_json(chunk: Any) -> dict[str, Any]:
     """A response content chunk as the JSON the API sent for it.
 
     A chunk type the installed SDK does not know comes wrapped, with the
@@ -3208,10 +3204,10 @@ def _mistral_chunk_json(chunk: Any) -> dict[str, Any]:
         raw = getattr(chunk, "raw", None)
         if isinstance(raw, Mapping):
             return dict(raw)
-    return _block_json(chunk)
+    return block_json(chunk)
 
 
-def _mistral_messages(messages: Sequence[Message], system: str | None) -> list[dict[str, Any]]:
+def mistral_messages(messages: Sequence[Message], system: str | None) -> list[dict[str, Any]]:
     """Messages in Mistral's chat format.
 
     Mistral's own turns go back as they arrived: reasoning chunks with their
@@ -3219,9 +3215,9 @@ def _mistral_messages(messages: Sequence[Message], system: str | None) -> list[d
     Anything else is rebuilt from its neutral fields, and another provider's
     raw blocks are dropped. Each tool result becomes a ``role: "tool"``
     message naming its call, ahead of any user text in the same turn. Call
-    ids go through :func:`_mistral_call_ids`.
+    ids go through :func:`mistral_call_ids`.
     """
-    ids = _mistral_call_ids(messages)
+    ids = mistral_call_ids(messages)
     names = {call.id: call.name for message in messages for call in message.tool_calls}
     out: list[dict[str, Any]] = []
     if system:
@@ -3280,7 +3276,7 @@ def _mistral_messages(messages: Sequence[Message], system: str | None) -> list[d
     return out
 
 
-def _cohere_tool(spec: ToolSpec) -> dict[str, Any]:
+def cohere_tool(spec: ToolSpec) -> dict[str, Any]:
     return {
         "type": "function",
         "function": {
@@ -3291,7 +3287,7 @@ def _cohere_tool(spec: ToolSpec) -> dict[str, Any]:
     }
 
 
-def _cohere_messages(messages: Sequence[Message], system: str | None) -> list[dict[str, Any]]:
+def cohere_messages(messages: Sequence[Message], system: str | None) -> list[dict[str, Any]]:
     """Messages in Cohere's v2 chat format.
 
     Cohere's own turns go back as they arrived: reasoning, text, the
@@ -3366,8 +3362,8 @@ def _cohere_messages(messages: Sequence[Message], system: str | None) -> list[di
     return out
 
 
-def _cohere_chat_signature(client: Any) -> Any:
-    """What ``client.chat`` takes, for :func:`_accepts_keyword`.
+def cohere_chat_signature(client: Any) -> Any:
+    """What ``client.chat`` takes, for :func:`accepts_keyword`.
 
     The cohere SDK replaces ``chat`` on each client with a wrapper of its own
     that takes anything, which would send a setting the SDK does not know as a
@@ -3378,7 +3374,7 @@ def _cohere_chat_signature(client: Any) -> Any:
     return declared if inspect.isfunction(declared) else client.chat
 
 
-def _cohere_pass_through(chat: Any, settings: Mapping[str, Any], kwargs: dict[str, Any]) -> None:
+def cohere_pass_through(chat: Any, settings: Mapping[str, Any], kwargs: dict[str, Any]) -> None:
     """Add ``settings`` to ``kwargs`` unchanged, the cohere SDK's way.
 
     A setting ``chat`` takes goes in as a keyword. One it does not goes in
@@ -3390,7 +3386,7 @@ def _cohere_pass_through(chat: Any, settings: Mapping[str, Any], kwargs: dict[st
     for key, value in settings.items():
         if key == "request_options":
             continue
-        if _accepts_keyword(chat, key):
+        if accepts_keyword(chat, key):
             kwargs[key] = value
         else:
             extra[key] = value
@@ -3529,7 +3525,7 @@ class BedrockProvider(ModelProvider):
             if not isinstance(inference, Mapping):
                 raise
             if not (
-                any(key in inference for key in _BEDROCK_SAMPLING_KEYS) and _sampling_error(exc)
+                any(key in inference for key in _BEDROCK_SAMPLING_KEYS) and sampling_error(exc)
             ):
                 raise
             logger.warning("Bedrock rejected sampling params (%s); retrying without them.", exc)
@@ -3585,10 +3581,10 @@ class BedrockProvider(ModelProvider):
         told apart from it. ``temperature`` only for a model that accepts
         sampling parameters.
         """
-        levels = _bedrock_effort_levels(self.model)
+        levels = bedrock_effort_levels(self.model)
         if levels:
             return [SettingSpec("effort", candidates=levels)]
-        if self._sampling_rejected or _model_rejects_sampling(self.model):
+        if self._sampling_rejected or model_rejects_sampling(self.model):
             return []
         return [SettingSpec("temperature", bounds=(0.0, self.max_temperature))]
 
@@ -3624,21 +3620,21 @@ class BedrockProvider(ModelProvider):
             inference["topP"] = chosen["top_p"]
         kwargs: dict[str, Any] = {
             "modelId": model,
-            "messages": _bedrock_messages(messages, model),
+            "messages": bedrock_messages(messages, model),
             "inferenceConfig": inference,
         }
         system = self.system if system is None else system
         if system:
             kwargs["system"] = [{"text": system}]
         if tools:
-            kwargs["toolConfig"] = {"tools": [_bedrock_tool(spec) for spec in tools]}
+            kwargs["toolConfig"] = {"tools": [bedrock_tool(spec) for spec in tools]}
         if effort is not None:
             config = rest.pop("outputConfig", None)
             rest["outputConfig"] = {
                 **(dict(config) if isinstance(config, Mapping) else {}),
                 "effort": effort,
             }
-        known = _bedrock_request_fields(client)
+        known = bedrock_request_fields(client)
         unknown = sorted(key for key in rest if known is not None and key not in known)
         if unknown:
             raise ValueError(
@@ -3666,7 +3662,7 @@ class BedrockProvider(ModelProvider):
         for item in content or ():
             if not isinstance(item, Mapping):
                 continue
-            payload = _bedrock_json(item)
+            payload = bedrock_json(item)
             use = payload.get("toolUse")
             if isinstance(payload.get("text"), str):
                 blocks.append(TextBlock(payload["text"], raw=payload))
@@ -3737,7 +3733,7 @@ class HuggingFaceProvider(ModelProvider):
         **kw: Any,
     ):
         hint = "pass a Hub model id your inference provider serves as model="
-        super().__init__(_require_model(self.name, model, hint), **kw)
+        super().__init__(require_model(self.name, model, hint), **kw)
         self._api_key = (
             api_key or os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACEHUB_API_TOKEN")
         )
@@ -3842,7 +3838,7 @@ class HuggingFaceProvider(ModelProvider):
 
     def tunable_settings(self) -> list[SettingSpec]:
         """``temperature``, unless the model rejects sampling parameters."""
-        if self._sampling_rejected or _model_rejects_sampling(self.model):
+        if self._sampling_rejected or model_rejects_sampling(self.model):
             return []
         return [SettingSpec("temperature", bounds=(0.0, min(1.0, self.max_temperature)))]
 
@@ -3862,15 +3858,15 @@ class HuggingFaceProvider(ModelProvider):
         }
         system = self.system if system is None else system
         kwargs: dict[str, Any] = {
-            "messages": _openai_messages(messages, system, wire="huggingface"),
+            "messages": openai_messages(messages, system, wire="huggingface"),
             "model": model,
             "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
             **self._sampling(sampling, create, model=model),
         }
         if tools:
-            kwargs["tools"] = [_openai_tool(spec) for spec in tools]
+            kwargs["tools"] = [openai_tool(spec) for spec in tools]
             kwargs["tool_choice"] = rest.pop("tool_choice", "auto")
-        _pass_through(create, rest, kwargs)
+        pass_through(create, rest, kwargs)
         return kwargs, model
 
     def _parse_response(self, response: Any, model: str) -> ModelResponse:
@@ -3996,7 +3992,7 @@ def as_provider(obj: Any) -> ModelProvider:
     raise TypeError(f"Cannot coerce {type(obj)!r} into a ModelProvider")
 
 
-def _join_text_blocks(content: Any) -> str:
+def join_text_blocks(content: Any) -> str:
     """Concatenate the *text* blocks of an Anthropic-style content block list.
 
     Only blocks of ``type == "text"`` count (or, for a block without a
@@ -4056,7 +4052,7 @@ _OPENAI_FINISH_REASONS: dict[str, str] = {
 _ALL_EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
 
 
-def _anthropic_effort_levels(model: str | None) -> tuple[str, ...]:
+def anthropic_effort_levels(model: str | None) -> tuple[str, ...]:
     """The ``effort`` values ``model`` accepts; empty when it takes none.
 
     Opus 4.5 takes three levels and the 4.6 models four; ``xhigh`` arrived with
@@ -4074,7 +4070,7 @@ def _anthropic_effort_levels(model: str | None) -> tuple[str, ...]:
     return ()
 
 
-def _block_json(block: Any) -> dict[str, Any]:
+def block_json(block: Any) -> dict[str, Any]:
     """A response content block as the JSON the API sent for it.
 
     SDK models are dumped with ``exclude_unset``, which leaves exactly the keys
@@ -4096,7 +4092,7 @@ def _block_json(block: Any) -> dict[str, Any]:
     return {"type": getattr(block, "type", None)}
 
 
-def _anthropic_messages_api(client: Any, settings: Mapping[str, Any]) -> Any:
+def anthropic_messages_api(client: Any, settings: Mapping[str, Any]) -> Any:
     """``client.beta.messages`` when the request names betas, else ``client.messages``.
 
     A client without the beta API (an old SDK, a stand-in) gets
@@ -4110,7 +4106,7 @@ def _anthropic_messages_api(client: Any, settings: Mapping[str, Any]) -> Any:
     return client.messages
 
 
-def _beta_names(value: Any) -> list[str]:
+def beta_names(value: Any) -> list[str]:
     """The ``betas`` setting as a list of names (a single name is accepted)."""
     if value is None:
         return []
@@ -4120,33 +4116,33 @@ def _beta_names(value: Any) -> list[str]:
     return list(dict.fromkeys(names))
 
 
-def _anthropic_tokens(usage: Any) -> tuple[int, int]:
+def anthropic_tokens(usage: Any) -> tuple[int, int]:
     """``(input, output)`` tokens billed for one Messages API call.
 
     The top-level counts leave out what a server-side compaction used; those
     tokens are reported in ``usage.iterations`` as ``compaction`` entries, and
     are billed, so they are added here.
     """
-    input_tokens = _int(getattr(usage, "input_tokens", 0))
-    output_tokens = _int(getattr(usage, "output_tokens", 0))
+    input_tokens = token_count(getattr(usage, "input_tokens", 0))
+    output_tokens = token_count(getattr(usage, "output_tokens", 0))
     for item in getattr(usage, "iterations", None) or ():
-        if _field(item, "type") == "compaction":
-            input_tokens += _int(_field(item, "input_tokens"))
-            output_tokens += _int(_field(item, "output_tokens"))
+        if field(item, "type") == "compaction":
+            input_tokens += token_count(field(item, "input_tokens"))
+            output_tokens += token_count(field(item, "output_tokens"))
     return input_tokens, output_tokens
 
 
-def _field(item: Any, key: str) -> Any:
+def field(item: Any, key: str) -> Any:
     return item.get(key) if isinstance(item, Mapping) else getattr(item, key, None)
 
 
-def _is_gemini_3(model: str | None) -> bool:
+def is_gemini_3(model: str | None) -> bool:
     """Whether ``model`` is a Gemini 3 model (or a later major version)."""
     match = re.match(r"(?:models/)?gemini-(\d+)", (model or "").lower())
     return match is not None and int(match.group(1)) >= 3
 
 
-def _gemini_config_fields() -> frozenset[str] | None:
+def gemini_config_fields() -> frozenset[str] | None:
     """The field names of google-genai's ``GenerateContentConfig``, or ``None``."""
     try:
         from google.genai import types
@@ -4156,7 +4152,7 @@ def _gemini_config_fields() -> frozenset[str] | None:
     return frozenset(fields) if isinstance(fields, Mapping) else None
 
 
-def _gemini_part_json(part: Any) -> dict[str, Any]:
+def gemini_part_json(part: Any) -> dict[str, Any]:
     """A google-genai ``Part`` as JSON-safe data (a thought signature as base64)."""
     if isinstance(part, Mapping):
         return dict(part)
@@ -4168,7 +4164,7 @@ def _gemini_part_json(part: Any) -> dict[str, Any]:
     return {"text": str(part)}
 
 
-def _gemini_tool(spec: ToolSpec) -> dict[str, Any]:
+def gemini_tool(spec: ToolSpec) -> dict[str, Any]:
     return {
         "name": spec.name,
         "description": spec.description,
@@ -4176,7 +4172,7 @@ def _gemini_tool(spec: ToolSpec) -> dict[str, Any]:
     }
 
 
-def _gemini_contents(messages: Sequence[Message]) -> list[dict[str, Any]]:
+def gemini_contents(messages: Sequence[Message]) -> list[dict[str, Any]]:
     """Messages as google-genai ``contents``.
 
     The parts Gemini produced go back verbatim (their ``raw``), thought
@@ -4284,24 +4280,24 @@ _HUGGINGFACE_FINISH_REASONS: dict[str, str] = {
 }
 
 
-def _bedrock_json(value: Any) -> Any:
+def bedrock_json(value: Any) -> Any:
     """A Converse content block as JSON-safe data: binary values as base64 text.
 
     boto3 returns blobs (a redacted reasoning block's ``redactedContent``) as
-    ``bytes``, which a transcript cannot hold. :func:`_bedrock_wire` turns
+    ``bytes``, which a transcript cannot hold. :func:`bedrock_wire` turns
     them back.
     """
     if isinstance(value, (bytes, bytearray)):
         return base64.b64encode(bytes(value)).decode("ascii")
     if isinstance(value, Mapping):
-        return {str(key): _bedrock_json(item) for key, item in value.items()}
+        return {str(key): bedrock_json(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_bedrock_json(item) for item in value]
+        return [bedrock_json(item) for item in value]
     return value
 
 
-def _bedrock_wire(value: Any) -> Any:
-    """A block :func:`_bedrock_json` made, as boto3 takes it: blobs as ``bytes``.
+def bedrock_wire(value: Any) -> Any:
+    """A block :func:`bedrock_json` made, as boto3 takes it: blobs as ``bytes``.
 
     Only the blob keys outside a JSON document are decoded, so a tool's
     arguments that happen to hold a ``bytes`` key go back unchanged.
@@ -4314,14 +4310,14 @@ def _bedrock_wire(value: Any) -> Any:
             elif key in _BEDROCK_BLOB_KEYS and isinstance(item, str):
                 out[key] = base64.b64decode(item)
             else:
-                out[key] = _bedrock_wire(item)
+                out[key] = bedrock_wire(item)
         return out
     if isinstance(value, list):
-        return [_bedrock_wire(item) for item in value]
+        return [bedrock_wire(item) for item in value]
     return value
 
 
-def _bedrock_tool(spec: ToolSpec) -> dict[str, Any]:
+def bedrock_tool(spec: ToolSpec) -> dict[str, Any]:
     tool: dict[str, Any] = {"name": spec.name, "inputSchema": {"json": dict(spec.input_schema)}}
     if spec.description:
         # Converse refuses an empty description.
@@ -4331,14 +4327,14 @@ def _bedrock_tool(spec: ToolSpec) -> dict[str, Any]:
     return {"toolSpec": tool}
 
 
-def _bedrock_result_status(model: str | None) -> bool:
+def bedrock_result_status(model: str | None) -> bool:
     """Whether Converse takes a tool result's ``status`` for ``model``: Bedrock
     documents it for the Claude and Nova models only."""
     lowered = (model or "").lower()
     return "anthropic." in lowered or "amazon.nova" in lowered
 
 
-def _bedrock_effort_levels(model: str | None) -> tuple[str, ...]:
+def bedrock_effort_levels(model: str | None) -> tuple[str, ...]:
     """The ``effort`` levels worth searching for ``model`` on Bedrock.
 
     Claude models only, at the levels Anthropic's API takes for them, up to
@@ -4347,14 +4343,14 @@ def _bedrock_effort_levels(model: str | None) -> tuple[str, ...]:
     lowered = (model or "").lower()
     if "anthropic.claude" not in lowered:
         return ()
-    return tuple(level for level in _anthropic_effort_levels(lowered) if level in _BEDROCK_EFFORT)
+    return tuple(level for level in anthropic_effort_levels(lowered) if level in _BEDROCK_EFFORT)
 
 
 #: The ``effort`` levels Bedrock honours without extended thinking.
 _BEDROCK_EFFORT: tuple[str, ...] = ("low", "medium", "high")
 
 
-def _bedrock_request_fields(client: Any) -> frozenset[str] | None:
+def bedrock_request_fields(client: Any) -> frozenset[str] | None:
     """The Converse request fields botocore knows, or ``None`` for a client
     without a service model (a stand-in)."""
     try:
@@ -4364,7 +4360,7 @@ def _bedrock_request_fields(client: Any) -> frozenset[str] | None:
         return None
 
 
-def _bedrock_messages(messages: Sequence[Message], model: str | None) -> list[dict[str, Any]]:
+def bedrock_messages(messages: Sequence[Message], model: str | None) -> list[dict[str, Any]]:
     """Messages as Converse ``messages``.
 
     The blocks Bedrock produced go back verbatim (their ``raw``), reasoning
@@ -4373,7 +4369,7 @@ def _bedrock_messages(messages: Sequence[Message], model: str | None) -> list[di
     becomes a ``toolResult`` block. Neighbouring messages with the same role
     are joined, since Converse requires the roles to alternate.
     """
-    with_status = _bedrock_result_status(model)
+    with_status = bedrock_result_status(model)
     out: list[dict[str, Any]] = []
     for message in messages:
         native = message.provider == "bedrock"
@@ -4384,7 +4380,7 @@ def _bedrock_messages(messages: Sequence[Message], model: str | None) -> list[di
                 and native
                 and isinstance(block.raw, Mapping)
             ):
-                content.append(_bedrock_wire(block.raw))
+                content.append(bedrock_wire(block.raw))
             elif isinstance(block, TextBlock):
                 if block.text:
                     content.append({"text": block.text})
@@ -4408,7 +4404,7 @@ def _bedrock_messages(messages: Sequence[Message], model: str | None) -> list[di
                 content.append({"toolResult": result})
             elif isinstance(block, RawBlock) and block.provider == "bedrock":
                 if isinstance(block.payload, Mapping):
-                    content.append(_bedrock_wire(block.payload))
+                    content.append(bedrock_wire(block.payload))
         if not content:
             continue
         if out and out[-1]["role"] == message.role:
@@ -4418,7 +4414,7 @@ def _bedrock_messages(messages: Sequence[Message], model: str | None) -> list[di
     return out
 
 
-def _anthropic_messages(messages: Sequence[Message]) -> list[dict[str, Any]]:
+def anthropic_messages(messages: Sequence[Message]) -> list[dict[str, Any]]:
     """Messages in the Anthropic wire format.
 
     Blocks Anthropic produced go back verbatim (their ``raw``). Anything else
@@ -4463,7 +4459,7 @@ def _anthropic_messages(messages: Sequence[Message]) -> list[dict[str, Any]]:
     return out
 
 
-def _anthropic_tool(spec: ToolSpec) -> dict[str, Any]:
+def anthropic_tool(spec: ToolSpec) -> dict[str, Any]:
     tool: dict[str, Any] = {
         "name": spec.name,
         "description": spec.description,
@@ -4474,7 +4470,7 @@ def _anthropic_tool(spec: ToolSpec) -> dict[str, Any]:
     return tool
 
 
-def _openai_messages(
+def openai_messages(
     messages: Sequence[Message], system: str | None, *, wire: str = "openai"
 ) -> list[dict[str, Any]]:
     """Messages in the Chat Completions wire format.
@@ -4521,7 +4517,7 @@ def _openai_messages(
     return out
 
 
-def _openai_tool(spec: ToolSpec) -> dict[str, Any]:
+def openai_tool(spec: ToolSpec) -> dict[str, Any]:
     function: dict[str, Any] = {
         "name": spec.name,
         "description": spec.description,
@@ -4532,7 +4528,7 @@ def _openai_tool(spec: ToolSpec) -> dict[str, Any]:
     return {"type": "function", "function": function}
 
 
-def _openai_reasoning_model(model: str | None) -> bool:
+def openai_reasoning_model(model: str | None) -> bool:
     """Whether ``model`` is one of OpenAI's reasoning models: the o-series and
     GPT-5 onwards, but not their ``-chat`` variants."""
     name = (model or "").lower()
@@ -4544,7 +4540,7 @@ def _openai_reasoning_model(model: str | None) -> bool:
     return match.group(1) is not None or int(match.group(2)) >= 5
 
 
-def _openai_item_json(item: Any) -> dict[str, Any]:
+def openai_item_json(item: Any) -> dict[str, Any]:
     """A Responses API output item as JSON-safe data, under its wire names."""
     if isinstance(item, Mapping):
         return dict(item)
@@ -4556,7 +4552,7 @@ def _openai_item_json(item: Any) -> dict[str, Any]:
     return {"type": "unknown", "value": str(item)}
 
 
-def _responses_tool(spec: ToolSpec) -> dict[str, Any]:
+def responses_tool(spec: ToolSpec) -> dict[str, Any]:
     # ``strict`` is a required field of a Responses function tool, so it is
     # always sent as the spec says: a schema with optional parameters is not
     # held to strict mode unless the tool asked for it.
@@ -4569,7 +4565,7 @@ def _responses_tool(spec: ToolSpec) -> dict[str, Any]:
     }
 
 
-def _responses_input(messages: Sequence[Message]) -> list[dict[str, Any]]:
+def responses_input(messages: Sequence[Message]) -> list[dict[str, Any]]:
     """Messages as Responses API ``input`` items.
 
     The items the Responses API produced go back verbatim (their ``raw``),
@@ -4618,7 +4614,7 @@ def _responses_input(messages: Sequence[Message]) -> list[dict[str, Any]]:
     return [item for item in out if item]
 
 
-def _pass_through(create: Any, settings: Mapping[str, Any], kwargs: dict[str, Any]) -> None:
+def pass_through(create: Any, settings: Mapping[str, Any], kwargs: dict[str, Any]) -> None:
     """Add ``settings`` to ``kwargs`` unchanged.
 
     A setting the SDK method takes goes in as a keyword; one it does not (a
@@ -4627,7 +4623,7 @@ def _pass_through(create: Any, settings: Mapping[str, Any], kwargs: dict[str, An
     """
     extra: dict[str, Any] = {}
     for key, value in settings.items():
-        if key != "extra_body" and _accepts_keyword(create, key):
+        if key != "extra_body" and accepts_keyword(create, key):
             kwargs[key] = value
         elif key != "extra_body":
             extra[key] = value

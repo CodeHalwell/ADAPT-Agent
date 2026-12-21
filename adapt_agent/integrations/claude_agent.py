@@ -206,7 +206,7 @@ StateSource = (
 # -- shared helpers ----------------------------------------------------------------
 
 
-def _check_state_source(state: Any) -> None:
+def check_state_source(state: Any) -> None:
     if state is not None and not isinstance(state, Mapping) and not callable(state):
         raise TypeError(
             "state= must be a mapping or a zero-argument callable returning one, "
@@ -214,7 +214,7 @@ def _check_state_source(state: Any) -> None:
         )
 
 
-async def _session_state(state: StateSource) -> dict[str, Any]:
+async def session_state(state: StateSource) -> dict[str, Any]:
     """Read the caller's session state: the keys a deployment's policy rules gate on."""
     if state is None:
         return {}
@@ -235,7 +235,7 @@ async def _session_state(state: StateSource) -> dict[str, Any]:
     return {str(k): v for k, v in value.items()}
 
 
-def _policy_state(
+def policy_state(
     event: str, facts: Mapping[str, Any], session: Mapping[str, Any], messages: list[Any]
 ) -> dict[str, Any]:
     """Merge session state and call facts; the facts win (see module docstring)."""
@@ -244,12 +244,12 @@ def _policy_state(
     return as_state(messages, **merged)
 
 
-def _attribution(gate: GovernanceGate, agent_id: Any) -> str:
+def attribution(gate: GovernanceGate, agent_id: Any) -> str:
     """The label a refusal or span carries: the gate's, plus the sub-agent's."""
     return f"{gate.agent_id}/{agent_id}" if agent_id else gate.agent_id
 
 
-def _record(observer: Any, label: str, operation: str) -> None:
+def record(observer: Any, label: str, operation: str) -> None:
     """Record one span; an observer that fails must not change a verdict."""
     try:
         with traced(observer, label, operation):
@@ -258,7 +258,7 @@ def _record(observer: Any, label: str, operation: str) -> None:
         logger.warning("ADAPT-Agent observer failed recording %s", operation, exc_info=True)
 
 
-def _refusal(decision: ToolDecision, label: str, *, approvals: bool = True) -> str:
+def refusal(decision: ToolDecision, label: str, *, approvals: bool = True) -> str:
     text = decision.reason
     if decision.needs_approval and not approvals:
         text += " Approval is not available in this session, so the call was refused."
@@ -267,7 +267,7 @@ def _refusal(decision: ToolDecision, label: str, *, approvals: bool = True) -> s
     return text
 
 
-def _validate_block_mode(on_tool_violation: str) -> None:
+def validate_block_mode(on_tool_violation: str) -> None:
     if on_tool_violation == "refuse":
         return
     if on_tool_violation == "raise":
@@ -283,7 +283,7 @@ def _validate_block_mode(on_tool_violation: str) -> None:
 # -- PostToolUse: withholding a poisoned result ----------------------------------------
 
 
-def _redact(
+def redact(
     value: Any,
     flagged: Callable[[str], bool],
     placeholder: str,
@@ -307,15 +307,15 @@ def _redact(
         for index, (key, item) in enumerate(value.items()):
             if keys and isinstance(key, str) and key and flagged(key):
                 key = f"[withheld-{index}]"
-            out[key] = _redact(item, flagged, placeholder, keys=keys, depth=depth + 1)
+            out[key] = redact(item, flagged, placeholder, keys=keys, depth=depth + 1)
         return out
     if isinstance(value, (list, tuple)):
-        return [_redact(item, flagged, placeholder, keys=keys, depth=depth + 1) for item in value]
+        return [redact(item, flagged, placeholder, keys=keys, depth=depth + 1) for item in value]
     return value
 
 
-def _withheld(gate: GovernanceGate, tool_name: str, response: Any, placeholder: str) -> Any:
-    redacted = _redact(response, lambda text: bool(gate.scan_input(text)), placeholder)
+def withheld(gate: GovernanceGate, tool_name: str, response: Any, placeholder: str) -> Any:
+    redacted = redact(response, lambda text: bool(gate.scan_input(text)), placeholder)
     # A flag raised by something other than a single string (a mapping the walker
     # reads through an attribute) would survive per-string redaction; verify, and
     # fall back to replacing the whole response rather than ship a partial fix.
@@ -397,8 +397,8 @@ def governance_hooks(
         TypeError: If ``state`` is neither a mapping nor a callable.
     """
     sdk = optional_import("claude_agent_sdk", "claude-agent", "governance_hooks")
-    _validate_block_mode(on_tool_violation)
-    _check_state_source(state)
+    validate_block_mode(on_tool_violation)
+    check_state_source(state)
     if timeout <= 0:
         raise ValueError(f"timeout must be positive, got {timeout!r}")
     chosen = tuple(dict.fromkeys(events))
@@ -427,15 +427,15 @@ def governance_hooks(
     def prompt_hook(hook_input: dict[str, Any], session: dict[str, Any]) -> dict[str, Any]:
         prompt = hook_input.get("prompt")
         messages = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else []
-        policy = _policy_state("UserPromptSubmit", hook_input, session, messages)
+        policy = policy_state("UserPromptSubmit", hook_input, session, messages)
         payload = prompt if isinstance(prompt, str) else hook_input
-        label = _attribution(resolved, hook_input.get("agent_id"))
+        label = attribution(resolved, hook_input.get("agent_id"))
         try:
             threats = resolved.review_input(payload, state=policy)
         except SecurityBlockedError as exc:
-            _record(observer, label, "claude_agent.UserPromptSubmit.block")
-            return _prompt_block(resolved, list(exc.threats))
-        _record(
+            record(observer, label, "claude_agent.UserPromptSubmit.block")
+            return prompt_block(resolved, list(exc.threats))
+        record(
             observer,
             label,
             "claude_agent.UserPromptSubmit." + ("report_only" if threats else "allow"),
@@ -443,45 +443,45 @@ def governance_hooks(
         return {}
 
     def pre_tool_hook(hook_input: dict[str, Any], session: dict[str, Any]) -> dict[str, Any]:
-        tool_name = _tool_name(resolved, hook_input)
-        policy = _policy_state("PreToolUse", hook_input, session, [])
+        tool_name = hook_tool_name(resolved, hook_input)
+        policy = policy_state("PreToolUse", hook_input, session, [])
         decision = resolved.check_tool_call(tool_name, hook_input.get("tool_input"), state=policy)
-        label = _attribution(resolved, hook_input.get("agent_id"))
+        label = attribution(resolved, hook_input.get("agent_id"))
         action = decision.resolve(approvals_supported=approvals)
-        _record(
+        record(
             observer,
             label,
-            f"claude_agent.PreToolUse.{tool_name}.{_verdict(decision, action)}",
+            f"claude_agent.PreToolUse.{tool_name}.{verdict(decision, action)}",
         )
         if action == "allow":
             return {}
-        return _pre_tool_output(action, _refusal(decision, label, approvals=approvals))
+        return pre_tool_output(action, refusal(decision, label, approvals=approvals))
 
     def post_tool_hook(hook_input: dict[str, Any], session: dict[str, Any]) -> dict[str, Any]:
-        tool_name = _tool_name(resolved, hook_input)
-        policy = _policy_state("PostToolUse", hook_input, session, [])
+        tool_name = hook_tool_name(resolved, hook_input)
+        policy = policy_state("PostToolUse", hook_input, session, [])
         response = hook_input.get("tool_response")
         decision = resolved.check_tool_result(tool_name, response, state=policy)
-        label = _attribution(resolved, hook_input.get("agent_id"))
-        _record(
+        label = attribution(resolved, hook_input.get("agent_id"))
+        record(
             observer,
             label,
-            f"claude_agent.PostToolUse.{tool_name}.{_verdict(decision, decision.action)}",
+            f"claude_agent.PostToolUse.{tool_name}.{verdict(decision, decision.action)}",
         )
         if decision.allowed:
             return {}
-        return _post_tool_block(resolved, tool_name, response, _refusal(decision, label))
+        return post_tool_block(resolved, tool_name, response, refusal(decision, label))
 
     def audit_hook(event: str) -> Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]]:
         def run(hook_input: dict[str, Any], session: dict[str, Any]) -> dict[str, Any]:
-            label = _attribution(resolved, hook_input.get("agent_id"))
+            label = attribution(resolved, hook_input.get("agent_id"))
             tool_name = str(hook_input.get("tool_name") or hook_input.get("agent_type") or "")
             if event == "PostToolUseFailure":
                 # The error text is tool output headed for the model; it cannot be
                 # withheld (the SDK's output type offers only additionalContext), so
                 # a flagged one is recorded and the model is told to distrust it.
                 decision = resolved.check_tool_result(tool_name, hook_input.get("error"))
-                _record(observer, label, f"claude_agent.{event}.{tool_name}.{decision.action}")
+                record(observer, label, f"claude_agent.{event}.{tool_name}.{decision.action}")
                 if decision.blocked:
                     return {
                         "hookSpecificOutput": {
@@ -494,13 +494,13 @@ def governance_hooks(
                         }
                     }
             elif event == "PermissionRequest":
-                policy = _policy_state(event, hook_input, session, [])
+                policy = policy_state(event, hook_input, session, [])
                 decision = resolved.check_tool_call(
                     tool_name, hook_input.get("tool_input"), state=policy
                 )
-                _record(observer, label, f"claude_agent.{event}.{tool_name}.{decision.action}")
+                record(observer, label, f"claude_agent.{event}.{tool_name}.{decision.action}")
             else:  # SubagentStart / SubagentStop
-                _record(observer, label, f"claude_agent.{event}.{tool_name or 'subagent'}")
+                record(observer, label, f"claude_agent.{event}.{tool_name or 'subagent'}")
             return {}
 
         return run
@@ -528,14 +528,14 @@ def governance_hooks(
                     raise TypeError(
                         f"{event} hook input is {type(hook_input).__name__}, not a dict"
                     )
-                session = await _session_state(state)
+                session = await session_state(state)
                 # Off the event loop: a scan of a large tool result is CPU work.
                 return await asyncio.to_thread(handler, hook_input, session)
             except Exception as exc:
                 # No verdict is a refusal. The matcher's on_failure="block" says the
                 # same to the CLI; this answers first, where the failure happened.
                 logger.warning("ADAPT-Agent hook for %s failed closed", event, exc_info=True)
-                return _failure_output(resolved, event, exc, hook_input)
+                return failure_output(resolved, event, exc, hook_input)
 
         adapt_governance_hook.__name__ = f"adapt_governance_{event}"
         return adapt_governance_hook
@@ -554,7 +554,7 @@ def governance_hooks(
     }
 
 
-def _tool_name(gate: GovernanceGate, hook_input: dict[str, Any]) -> str:
+def hook_tool_name(gate: GovernanceGate, hook_input: dict[str, Any]) -> str:
     """The tool a hook is about; an unidentified one fails closed.
 
     A tool policy judges names, so a call with no name cannot be judged -- and
@@ -569,13 +569,13 @@ def _tool_name(gate: GovernanceGate, hook_input: dict[str, Any]) -> str:
     return "<unknown>"
 
 
-def _verdict(decision: ToolDecision, action: str) -> str:
+def verdict(decision: ToolDecision, action: str) -> str:
     if decision.report_only:
         return "report_only"
     return action
 
 
-def _prompt_block(gate: GovernanceGate, threats: list[str]) -> dict[str, Any]:
+def prompt_block(gate: GovernanceGate, threats: list[str]) -> dict[str, Any]:
     return {
         "decision": "block",
         "reason": (
@@ -585,7 +585,7 @@ def _prompt_block(gate: GovernanceGate, threats: list[str]) -> dict[str, Any]:
     }
 
 
-def _pre_tool_output(action: str, reason: str) -> dict[str, Any]:
+def pre_tool_output(action: str, reason: str) -> dict[str, Any]:
     deny = action == "block"
     output: dict[str, Any] = {
         "hookSpecificOutput": {
@@ -600,7 +600,7 @@ def _pre_tool_output(action: str, reason: str) -> dict[str, Any]:
     return output
 
 
-def _post_tool_block(
+def post_tool_block(
     gate: GovernanceGate, tool_name: str, response: Any, reason: str
 ) -> dict[str, Any]:
     placeholder = f"[withheld by ADAPT-Agent: {reason}]"
@@ -609,12 +609,12 @@ def _post_tool_block(
         "reason": reason,
         "hookSpecificOutput": {
             "hookEventName": "PostToolUse",
-            "updatedToolOutput": _withheld(gate, tool_name, response, placeholder),
+            "updatedToolOutput": withheld(gate, tool_name, response, placeholder),
         },
     }
 
 
-def _failure_output(
+def failure_output(
     gate: GovernanceGate, event: str, exc: Exception, hook_input: Any
 ) -> dict[str, Any]:
     """The refusal for a hook that could not reach a verdict (never raises)."""
@@ -625,14 +625,14 @@ def _failure_output(
         f"({type(exc).__name__})."
     )
     if event == "PreToolUse":
-        return _pre_tool_output("block", reason)
+        return pre_tool_output("block", reason)
     if event == "PostToolUse":
         response = hook_input.get("tool_response") if isinstance(hook_input, dict) else None
         placeholder = f"[withheld by ADAPT-Agent: {reason}]"
         replacement: Any = placeholder
         if isinstance(response, (Mapping, list, tuple)):
-            # Same shape as the original, every string withheld -- see `_redact`.
-            replacement = _redact(response, lambda text: True, placeholder, keys=False)
+            # Same shape as the original, every string withheld -- see `redact`.
+            replacement = redact(response, lambda text: True, placeholder, keys=False)
         return {
             "decision": "block",
             "reason": reason,
@@ -698,7 +698,7 @@ def governance_can_use_tool(
         TypeError: If ``state`` is neither a mapping nor a callable.
     """
     sdk = optional_import("claude_agent_sdk", "claude-agent", "governance_can_use_tool")
-    _check_state_source(state)
+    check_state_source(state)
     resolved = build_gate(
         gate=gate,
         firewall=firewall,
@@ -718,29 +718,29 @@ def governance_can_use_tool(
     async def adapt_can_use_tool(
         tool_name: str, input_data: dict[str, Any], context: Any = None
     ) -> Any:
-        label = _attribution(resolved, getattr(context, "agent_id", None))
+        label = attribution(resolved, getattr(context, "agent_id", None))
         try:
-            session = await _session_state(state)
+            session = await session_state(state)
             facts = {
                 "tool_name": tool_name,
                 "tool_input": input_data,
                 "tool_use_id": getattr(context, "tool_use_id", None),
                 "agent_id": getattr(context, "agent_id", None),
             }
-            policy = _policy_state(
+            policy = policy_state(
                 "can_use_tool", {k: v for k, v in facts.items() if v is not None}, session, []
             )
             decision = resolved.check_tool_call(tool_name, input_data, state=policy)
-            _record(
+            record(
                 observer,
                 label,
-                f"claude_agent.can_use_tool.{tool_name}.{_verdict(decision, decision.action)}",
+                f"claude_agent.can_use_tool.{tool_name}.{verdict(decision, decision.action)}",
             )
             if decision.blocked:
-                return deny(_refusal(decision, label))
+                return deny(refusal(decision, label))
             if decision.needs_approval and inner is None:
                 return deny(
-                    _refusal(decision, label)
+                    refusal(decision, label)
                     + " No approver is configured (pass inner=), so the call was refused."
                 )
             if inner is None:
@@ -753,7 +753,7 @@ def governance_can_use_tool(
                 # must be screened, not what the model asked for.
                 recheck = resolved.check_tool_call(tool_name, updated, state=policy)
                 if recheck.blocked:
-                    return deny(_refusal(recheck, label))
+                    return deny(refusal(recheck, label))
             return answer
         except Exception as exc:
             logger.warning("ADAPT-Agent can_use_tool failed closed", exc_info=True)
@@ -770,7 +770,7 @@ def governance_can_use_tool(
 _GLOB_CHARS = "*?[]"
 
 
-def _native_rule(pattern: str, mcp_servers: Iterable[str] | None) -> list[str]:
+def native_rule(pattern: str, mcp_servers: Iterable[str] | None) -> list[str]:
     """Express one ``ToolPolicy`` pattern as Claude Code permission rules.
 
     The CLI matches an exact tool name, ``mcp__<server>`` (every tool of a server)
@@ -834,12 +834,12 @@ def native_tool_options(
         Keyword arguments for ``ClaudeAgentOptions``.
 
     Raises:
-        ValueError: For a pattern the CLI cannot express (see :func:`_native_rule`).
+        ValueError: For a pattern the CLI cannot express (see :func:`native_rule`).
     """
     options: dict[str, Any] = {}
     deny: list[str] = []
     for pattern in policy.deny:
-        deny.extend(_native_rule(pattern, mcp_servers))
+        deny.extend(native_rule(pattern, mcp_servers))
     options["disallowed_tools"] = list(dict.fromkeys(deny))
     if policy.allow is not None:
         builtin: list[str] = []
@@ -848,7 +848,7 @@ def native_tool_options(
             # `strict_mcp_config` plus the servers the caller configures, so any
             # glob is fine there. A built-in name must be a name the CLI knows.
             if not pattern.startswith("mcp__"):
-                builtin.extend(_native_rule(pattern, None))
+                builtin.extend(native_rule(pattern, None))
         options["tools"] = list(dict.fromkeys(builtin))
         options["strict_mcp_config"] = True
     return options

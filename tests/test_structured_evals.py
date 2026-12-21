@@ -347,7 +347,7 @@ def test_evaluate_agent_renames_without_dropping_a_field():
     Exhaustive by construction rather than naming the fields, because the list
     in the code went stale twice and a list in the test would go the same way.
     """
-    from adapt_agent.optimization.evals import _resolve_metrics
+    from adapt_agent.optimization.evals import resolve_metrics
     from adapt_agent.optimization.metrics import Metric
 
     source = Metric(
@@ -357,7 +357,7 @@ def test_evaluate_agent_renames_without_dropping_a_field():
         structural=True,
         on_error=0.7,
     )
-    (clone,) = _resolve_metrics({"renamed": source}, None, criteria=None, rubric=None)
+    (clone,) = resolve_metrics({"renamed": source}, None, criteria=None, rubric=None)
 
     assert clone.name == "renamed"
     assert {k: v for k, v in vars(clone).items() if k != "name"} == {
@@ -374,7 +374,7 @@ def test_evaluate_agent_accepts_concurrency():
 # -- OptimizationResult.to_config ---------------------------------------------
 
 
-def _result() -> OptimizationResult:
+def make_result() -> OptimizationResult:
     return OptimizationResult(
         best_config={
             "researcher.system_prompt": "Be careful.\nBe brief.",
@@ -387,7 +387,7 @@ def _result() -> OptimizationResult:
 
 
 def test_to_config_nests_by_component():
-    assert _result().to_config() == {
+    assert make_result().to_config() == {
         "researcher": {"system_prompt": "Be careful.\nBe brief.", "temperature": 0.2},
         "writer": {"model": "gpt-4o"},
     }
@@ -395,7 +395,7 @@ def test_to_config_nests_by_component():
 
 def test_to_config_writes_reviewable_yaml(tmp_path):
     path = tmp_path / "nested" / "tuned.yaml"
-    _result().to_config(path)
+    make_result().to_config(path)
     text = path.read_text(encoding="utf-8")
     assert "baseline=0.6300 best=0.9100 improvement=+0.2800" in text
     assert "Review this diff before committing" in text
@@ -404,13 +404,13 @@ def test_to_config_writes_reviewable_yaml(tmp_path):
 
 def test_to_config_header_can_be_suppressed(tmp_path):
     path = tmp_path / "tuned.yaml"
-    _result().to_config(path, header=False)
+    make_result().to_config(path, header=False)
     assert not path.read_text(encoding="utf-8").startswith("#")
 
 
 def test_to_config_round_trips_through_load_tuned_config(tmp_path):
     path = tmp_path / "tuned.yaml"
-    result = _result()
+    result = make_result()
     result.to_config(path)
     assert load_tuned_config(path) == result.best_config
 
@@ -555,7 +555,7 @@ def test_to_config_writes_json_when_the_extension_says_so(tmp_path):
     import json
 
     path = tmp_path / "tuned.json"
-    _result().to_config(path)
+    make_result().to_config(path)
     loaded = json.loads(path.read_text(encoding="utf-8"))
     assert loaded["writer"]["model"] == "gpt-4o"
     assert loaded["_provenance"]["best_score"] == 0.91
@@ -578,7 +578,7 @@ def test_provenance_records_what_the_run_bought(tmp_path):
 
 def test_json_round_trip_skips_the_provenance_block(tmp_path):
     path = tmp_path / "tuned.json"
-    result = _result()
+    result = make_result()
     result.to_config(path)
     assert load_tuned_config(path) == result.best_config
 
@@ -851,11 +851,11 @@ def test_a_single_field_answer_is_not_mistaken_for_an_envelope():
         assert field_match(field)(payload, answer) == 1.0
 
 
-def _tool_a():
+def tool_a():
     """A live tool object, as a TOOL/SKILL parameter holds."""
 
 
-def _tool_b():
+def tool_b():
     """Another one."""
 
 
@@ -863,7 +863,7 @@ def test_to_config_describes_live_objects_instead_of_crashing(tmp_path):
     """The default optimizer tunes tools; those cannot be YAML/JSON encoded."""
     result = OptimizationResult(
         best_config={
-            "agent.tools": [_tool_a, _tool_b],
+            "agent.tools": [tool_a, tool_b],
             "agent.system_prompt": "Be brief.",
         },
         best_score=0.9,
@@ -876,7 +876,7 @@ def test_to_config_describes_live_objects_instead_of_crashing(tmp_path):
         assert body == {"agent": {"system_prompt": "Be brief."}}
         text = path.read_text(encoding="utf-8")
         # ...and the file still records which tools won, for the review diff.
-        assert "_tool_a" in text and "_tool_b" in text
+        assert "tool_a" in text and "tool_b" in text
         # A round trip never sets a string over the real tool list.
         assert load_tuned_config(path) == {"agent.system_prompt": "Be brief."}
 
@@ -884,12 +884,12 @@ def test_to_config_describes_live_objects_instead_of_crashing(tmp_path):
 def test_unexportable_parameters_are_reported_even_without_a_header(tmp_path):
     """Silently dropping a tuned parameter is worse than two comment lines."""
     result = OptimizationResult(
-        best_config={"agent.tools": [_tool_a]}, best_score=1.0, baseline_score=0.0
+        best_config={"agent.tools": [tool_a]}, best_score=1.0, baseline_score=0.0
     )
     path = tmp_path / "tuned.yaml"
     result.to_config(path, header=False)
     text = path.read_text(encoding="utf-8")
-    assert "Not exported" in text and "_tool_a" in text
+    assert "Not exported" in text and "tool_a" in text
     assert "baseline=" not in text  # the provenance header really is suppressed
 
 
@@ -916,7 +916,7 @@ def test_drained_event_stream_is_unwrapped_before_structural_scoring():
 def test_a_list_of_declared_records_is_the_answer_not_a_stream():
     """Regression: converting declared models made record lists look like streams.
 
-    `_unwrap_stream` scans from the end for a *recognised* element. Once a
+    `unwrap_stream` scans from the end for a *recognised* element. Once a
     dataclass counted as recognised, `[Row("A"), Row("B")]` came back as
     `{"lane": "B"}` -- every row but the last silently dropped.
     """

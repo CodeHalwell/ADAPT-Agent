@@ -22,7 +22,7 @@ from adapt_agent.optimization.optimizers import (
     PipelineOptimizer,
     RandomSearchOptimizer,
     Trial,
-    _dedup,
+    dedup,
     make_default_optimizer,
 )
 from adapt_agent.optimization.parameters import Parameter, ParameterKind
@@ -735,20 +735,20 @@ def test_pipeline_merges_child_recommendations():
     assert any("calculator" in r for r in res.recommendations)
 
 
-# -- _dedup -------------------------------------------------------------------
+# -- dedup -------------------------------------------------------------------
 
 
 def test_dedup_hashable_order_preserving():
-    assert _dedup([3, 1, 3, 2, 1]) == [3, 1, 2]
+    assert dedup([3, 1, 3, 2, 1]) == [3, 1, 2]
 
 
 def test_dedup_handles_unhashable_lists():
-    out = _dedup([[1, 2], [1, 2], [3], "x", "x", [3]])
+    out = dedup([[1, 2], [1, 2], [3], "x", "x", [3]])
     assert out == [[1, 2], [3], "x"]
 
 
 def test_dedup_mixed_hashable_unhashable():
-    out = _dedup([1, [1], 1, [1], "a"])
+    out = dedup([1, [1], 1, [1], "a"])
     assert out == [1, [1], "a"]
 
 
@@ -759,7 +759,7 @@ def test_dedup_mixed_hashable_unhashable():
 # stage baselines alone. These tests count actual agent invocations.
 
 
-def _counting_agent(prompt_candidates):
+def counting_agent(prompt_candidates):
     """A toy agent whose runner counts invocations."""
     state = {"prompt": "BAD"}
     counter = {"runs": 0}
@@ -781,14 +781,14 @@ def _counting_agent(prompt_candidates):
     return counter, agent
 
 
-def _run_two_stage_pipeline(*, cache: bool, stage_cache: bool | None = None):
+def run_two_stage_pipeline(*, cache: bool, stage_cache: bool | None = None):
     """Run a two-stage grid pipeline; return (agent_runs, result).
 
     One harness instance is shared by the pipeline and both stages -- the
     shape ``make_default_optimizer`` builds -- because the cache is scoped to
     the harness: reports measured by different evaluators are never reused.
     """
-    counter, agent = _counting_agent(["BAD", GOOD_PROMPT])
+    counter, agent = counting_agent(["BAD", GOOD_PROMPT])
     shared_harness = harness()
     per_stage = cache if stage_cache is None else stage_cache
     stages = [
@@ -801,8 +801,8 @@ def _run_two_stage_pipeline(*, cache: bool, stage_cache: bool | None = None):
 
 
 def test_pipeline_cache_skips_redundant_full_dataset_passes():
-    runs_cached, result_cached = _run_two_stage_pipeline(cache=True)
-    runs_uncached, result_uncached = _run_two_stage_pipeline(cache=False)
+    runs_cached, result_cached = run_two_stage_pipeline(cache=True)
+    runs_uncached, result_uncached = run_two_stage_pipeline(cache=False)
 
     # Identical outcome: same winner, same score, same trial history scores.
     assert result_cached.best_score == result_uncached.best_score == 1.0
@@ -824,21 +824,21 @@ def test_pipeline_cache_skips_redundant_full_dataset_passes():
 def test_stage_level_cache_opt_out_is_respected():
     # Stages built with cache_evaluations=False ignore the injected pipeline
     # cache entirely (they re-measure), even though the pipeline itself caches.
-    runs, result = _run_two_stage_pipeline(cache=True, stage_cache=False)
+    runs, result = run_two_stage_pipeline(cache=True, stage_cache=False)
     assert result.best_score == 1.0
     assert runs == 9 * len(dataset())  # 8 passes + the winner's confirming re-run
 
 
 def test_eval_config_reuses_the_baseline_report_for_identical_state():
-    from adapt_agent.optimization.optimizers import _bind_baseline
+    from adapt_agent.optimization.optimizers import bind_baseline
 
-    counter, agent = _counting_agent(["BAD", GOOD_PROMPT])
+    counter, agent = counting_agent(["BAD", GOOD_PROMPT])
     data = dataset()
     opt = GridSearchOptimizer(harness())
     opt._eval_cache = {}
 
     baseline = opt._evaluate_baseline(agent, data)
-    _bind_baseline(opt, agent.snapshot())
+    bind_baseline(opt, agent.snapshot())
     # An empty config restores the exact baseline state -> served from cache.
     assert opt._eval_config(agent, {}, data) is baseline
     assert counter["runs"] == len(data)
@@ -846,7 +846,7 @@ def test_eval_config_reuses_the_baseline_report_for_identical_state():
 
 def test_incomplete_reports_are_never_cached():
     from adapt_agent.optimization.evaluation import EvaluationReport
-    from adapt_agent.optimization.optimizers import _bind_baseline
+    from adapt_agent.optimization.optimizers import bind_baseline
 
     class StubHarness:
         """Returns scripted reports; counts evaluate() calls."""
@@ -870,11 +870,11 @@ def test_incomplete_reports_are_never_cached():
     stub = StubHarness(
         [report(transient=1), report(transient=1), report(transient=0), report(transient=0)]
     )
-    _, agent = _counting_agent(["BAD", GOOD_PROMPT])
+    _, agent = counting_agent(["BAD", GOOD_PROMPT])
     data = dataset()
     opt = GridSearchOptimizer(stub)
     opt._eval_cache = {}
-    _bind_baseline(opt, agent.snapshot())
+    bind_baseline(opt, agent.snapshot())
 
     config = {"prompt": GOOD_PROMPT}
     # Incomplete reports pass through uncached: the same config re-evaluates.
@@ -891,7 +891,7 @@ def test_cache_is_cleared_between_optimize_calls():
     # A fresh optimize() must own a fresh cache: the attribute is reset after
     # each run, so nothing leaks across runs (or across datasets whose id()
     # might be recycled once the first dataset is garbage-collected).
-    counter, agent = _counting_agent(["BAD", GOOD_PROMPT])
+    counter, agent = counting_agent(["BAD", GOOD_PROMPT])
     opt = GridSearchOptimizer(harness(), max_evals=8)
     opt.optimize(agent, dataset())
     assert opt._eval_cache is None
@@ -904,7 +904,7 @@ def test_cache_is_scoped_to_the_harness():
     # A report is only reusable by the evaluator that produced it: stages built
     # with a *different* harness must re-measure rather than rank their
     # candidates against another evaluator's scores.
-    counter, agent = _counting_agent(["BAD", GOOD_PROMPT])
+    counter, agent = counting_agent(["BAD", GOOD_PROMPT])
     harness_a, harness_b = harness(), harness()  # distinct instances
     stages = [
         GridSearchOptimizer(harness_a, max_evals=8),
@@ -927,7 +927,7 @@ def test_cache_is_scoped_to_the_harness():
 def test_pipeline_cache_opt_out_reaches_default_stages():
     # Pipeline-level cache_evaluations=False must also stop stages (left at
     # their default True) from quietly building private per-stage caches.
-    runs, result = _run_two_stage_pipeline(cache=False, stage_cache=True)
+    runs, result = run_two_stage_pipeline(cache=False, stage_cache=True)
     assert result.best_score == 1.0
     assert runs == 9 * len(dataset())  # 8 passes + the winner's confirming re-run
 
@@ -945,7 +945,7 @@ def test_pipeline_tolerates_stage_that_skipped_optimizer_init():
         def optimize(self, agent, dataset, **kwargs):
             return OptimizationResult(best_config={}, best_score=0.0, baseline_score=0.0)
 
-    _, agent = _counting_agent(["BAD", GOOD_PROMPT])
+    _, agent = counting_agent(["BAD", GOOD_PROMPT])
     pipe = PipelineOptimizer(harness(), [MinimalStage(harness())])
     result = pipe.optimize(agent, dataset())  # must not raise AttributeError
     assert result.baseline_score == 0.0
@@ -961,7 +961,7 @@ _TRAIN_QS = ["t0", "t1", "t2"]
 _HELD_OUT_QS = ["h0", "h1"]
 
 
-def _overfitting_toy(candidates=("SAFE", "OVERFIT", "BETTER"), *, safe_held_out=_HELD_OUT_QS):
+def overfitting_toy(candidates=("SAFE", "OVERFIT", "BETTER"), *, safe_held_out=_HELD_OUT_QS):
     """An agent with one honest prompt and one that only memorised training.
 
     * ``SAFE``    (baseline): right on the ``safe_held_out`` rows (every
@@ -994,7 +994,7 @@ def _overfitting_toy(candidates=("SAFE", "OVERFIT", "BETTER"), *, safe_held_out=
     return state, agent, train, held_out
 
 
-def _gate_optimizers(**kw):
+def gate_optimizers(**kw):
     return {
         "grid": lambda: GridSearchOptimizer(harness(), seed=0, **kw),
         "pipeline": lambda: PipelineOptimizer(
@@ -1005,8 +1005,8 @@ def _gate_optimizers(**kw):
 
 @pytest.mark.parametrize("name", ["grid", "pipeline"])
 def test_gate_refuses_a_config_that_wins_on_training_but_loses_on_held_out(name):
-    state, agent, train, held_out = _overfitting_toy(candidates=("SAFE", "OVERFIT"))
-    res = _gate_optimizers()[name]().optimize(agent, train, val_dataset=held_out)
+    state, agent, train, held_out = overfitting_toy(candidates=("SAFE", "OVERFIT"))
+    res = gate_optimizers()[name]().optimize(agent, train, val_dataset=held_out)
 
     # The live agent is exactly as it was handed in.
     assert state["prompt"] == "SAFE"
@@ -1028,10 +1028,10 @@ def test_gate_refuses_a_config_that_wins_on_training_but_loses_on_held_out(name)
 def test_gate_applies_a_config_that_also_holds_up_on_held_out(name):
     # The gate needs a held-out *gain*, so the untuned agent must leave room
     # for one: SAFE gets one of the two held-out rows wrong, BETTER neither.
-    state, agent, train, held_out = _overfitting_toy(
+    state, agent, train, held_out = overfitting_toy(
         candidates=("SAFE", "BETTER"), safe_held_out=("h0",)
     )
-    res = _gate_optimizers()[name]().optimize(agent, train, val_dataset=held_out)
+    res = gate_optimizers()[name]().optimize(agent, train, val_dataset=held_out)
 
     assert state["prompt"] == "BETTER"
     assert res.validation_rejected is False
@@ -1043,8 +1043,8 @@ def test_gate_applies_a_config_that_also_holds_up_on_held_out(name):
 
 @pytest.mark.parametrize("name", ["grid", "pipeline"])
 def test_gate_can_be_switched_off(name):
-    state, agent, train, held_out = _overfitting_toy(candidates=("SAFE", "OVERFIT"))
-    res = _gate_optimizers(validation_gate=False)[name]().optimize(
+    state, agent, train, held_out = overfitting_toy(candidates=("SAFE", "OVERFIT"))
+    res = gate_optimizers(validation_gate=False)[name]().optimize(
         agent, train, val_dataset=held_out
     )
 
@@ -1059,7 +1059,7 @@ def test_validation_tolerance_is_refused_loudly_and_no_longer_waves_a_drop_throu
     # The gate used to accept anything within `validation_tolerance` of the
     # baseline. It now requires a held-out gain, so the option would be a knob
     # that silently does nothing: passing it warns, and the drop is rejected.
-    state, agent, train, held_out = _overfitting_toy(candidates=("SAFE", "OVERFIT"))
+    state, agent, train, held_out = overfitting_toy(candidates=("SAFE", "OVERFIT"))
     with pytest.warns(FutureWarning, match="validation_tolerance"):
         opt = GridSearchOptimizer(harness(), seed=0, validation_tolerance=1.0)
     res = opt.optimize(agent, train, val_dataset=held_out)
@@ -1070,7 +1070,7 @@ def test_validation_tolerance_is_refused_loudly_and_no_longer_waves_a_drop_throu
 
 
 def test_without_a_held_out_set_the_training_winner_is_applied_as_before():
-    state, agent, train, _ = _overfitting_toy(candidates=("SAFE", "OVERFIT"))
+    state, agent, train, _ = overfitting_toy(candidates=("SAFE", "OVERFIT"))
     res = GridSearchOptimizer(harness(), seed=0).optimize(agent, train)
 
     assert state["prompt"] == "OVERFIT"
@@ -1081,7 +1081,7 @@ def test_without_a_held_out_set_the_training_winner_is_applied_as_before():
 
 def test_gate_measures_the_baseline_once_when_nothing_was_tuned():
     """No winner means the agent *is* the baseline: one held-out pass, not two."""
-    state, agent, train, held_out = _overfitting_toy(candidates=("SAFE",))
+    state, agent, train, held_out = overfitting_toy(candidates=("SAFE",))
     calls = []
     h = harness()
     original = h.evaluate
@@ -1147,7 +1147,7 @@ def test_a_partial_held_out_pass_is_compared_only_on_rows_both_passes_scored():
 # The model that writes a candidate prompt should not be the one that marks it.
 
 
-def _recording(reply_for_scoring):
+def recording(reply_for_scoring):
     """A completion function that records every prompt it is sent."""
     seen = []
 
@@ -1162,15 +1162,15 @@ def _recording(reply_for_scoring):
     return complete, seen
 
 
-def _score_by_answer(prompt):
+def score_by_answer(prompt):
     # A scoring judge that passes an output only when it is a real answer.
     return '{"score": 0}' if "WRONG" in prompt else '{"score": 10}'
 
 
 def test_proposer_judge_does_the_rewriting_and_the_scoring_judge_never_sees_it():
     state, agent = build_toy(prompt="initial instruction", gate="prompt", prompt_candidates=None)
-    score_complete, score_seen = _recording(_score_by_answer)
-    write_complete, write_seen = _recording(lambda p: "It produced the wrong answer.")
+    score_complete, score_seen = recording(score_by_answer)
+    write_complete, write_seen = recording(lambda p: "It produced the wrong answer.")
     scoring = LLMJudge(score_complete)
     writing = LLMJudge(write_complete)
 
@@ -1192,7 +1192,7 @@ def test_proposer_judge_does_the_rewriting_and_the_scoring_judge_never_sees_it()
 
 def test_a_judge_that_both_writes_and_marks_is_flagged():
     _, agent = build_toy(prompt="initial instruction", gate="prompt", prompt_candidates=None)
-    complete, _ = _recording(_score_by_answer)
+    complete, _ = recording(score_by_answer)
     judge = LLMJudge(complete)
 
     res = CoordinateAscentOptimizer(
@@ -1205,7 +1205,7 @@ def test_a_judge_that_both_writes_and_marks_is_flagged():
 def test_two_judges_over_one_model_are_not_independent():
     """Different LLMJudge objects, same completion callable: still one marker."""
     _, agent = build_toy(prompt="initial instruction", gate="prompt", prompt_candidates=None)
-    complete, _ = _recording(_score_by_answer)
+    complete, _ = recording(score_by_answer)
 
     res = CoordinateAscentOptimizer(
         EvaluationHarness(LLMJudge(complete).as_metric()),

@@ -111,7 +111,7 @@ class JudgeCalibration:
         return "\n".join(lines)
 
 
-def _human_score(row: Mapping[str, Any], index: int) -> float | None:
+def read_human_score(row: Mapping[str, Any], index: int) -> float | None:
     raw = row.get("human_score")
     if raw is None or raw == "":
         return None
@@ -128,10 +128,10 @@ def _human_score(row: Mapping[str, Any], index: int) -> float | None:
     return value
 
 
-def _human_label(row: Mapping[str, Any], index: int, threshold: float) -> bool:
+def human_label(row: Mapping[str, Any], index: int, threshold: float) -> bool:
     raw = row.get("label")
     if raw is None or raw == "":
-        score = _human_score(row, index)
+        score = read_human_score(row, index)
         if score is None:
             raise ValueError(
                 f"row {index} has no human judgement: give it a 'label' (pass/fail) or a "
@@ -148,7 +148,7 @@ def _human_label(row: Mapping[str, Any], index: int, threshold: float) -> bool:
     raise ValueError(f"row {index}: label must be pass/fail (or true/false, 1/0), got {raw!r}")
 
 
-def _pearson(xs: list[float], ys: list[float]) -> float | None:
+def pearson(xs: list[float], ys: list[float]) -> float | None:
     if len(xs) < 2:
         return None
     mean_x, mean_y = sum(xs) / len(xs), sum(ys) / len(ys)
@@ -200,8 +200,8 @@ def calibrate_judge(
             raise ValueError(f"row {index} must be a mapping, got {type(row).__name__}")
         if "output" not in row:
             raise ValueError(f"row {index} has no 'output' to grade")
-        human_pass = _human_label(row, index, report.threshold)
-        human_score = _human_score(row, index)
+        human_pass = human_label(row, index, report.threshold)
+        human_score = read_human_score(row, index)
         verdict = judge.score(
             row.get("input"),
             row["output"],
@@ -254,7 +254,7 @@ def calibrate_judge(
         report.precision = report.true_positive / judged_pass if judged_pass else None
         report.recall = report.true_positive / human_passes if human_passes else None
     if judge_scores:
-        report.correlation = _pearson(judge_scores, human_scores)
+        report.correlation = pearson(judge_scores, human_scores)
         report.mean_abs_error = sum(
             abs(j - h) for j, h in zip(judge_scores, human_scores, strict=True)
         ) / len(judge_scores)

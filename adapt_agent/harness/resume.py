@@ -294,10 +294,10 @@ def to_record(state: State) -> dict[str, Any]:
         "kept": state.kept,
         "trajectory": {
             "steps": state.turns,
-            "tool_calls": [_call_to_dict(call) for call in state.calls],
+            "tool_calls": [call_to_dict(call) for call in state.calls],
             "unran": sorted(state.unran),
         },
-        "decisions": [_verdict_to_dict(verdict) for verdict in state.decisions],
+        "decisions": [verdict_to_dict(verdict) for verdict in state.decisions],
         "tool_calls_processed": state.processed,
         "pause_turns": state.pauses,
         "output_failures": state.output_failures,
@@ -337,12 +337,12 @@ def to_record(state: State) -> dict[str, Any]:
             "message": paused.message.to_dict(),
             "hidden": to_marks([paused.message]),
             "answers": [None if block is None else block.to_dict() for block in paused.answers],
-            "waiting": [_waiting_to_dict(each) for each in paused.waiting],
+            "waiting": [waiting_to_dict(each) for each in paused.waiting],
         }
     return record
 
 
-def _waiting_to_dict(each: Waiting) -> dict[str, Any]:
+def waiting_to_dict(each: Waiting) -> dict[str, Any]:
     """A waiting call as a checkpoint record holds it. A nested call holds
     its sub-agent's paused run, as that run's own checkpoint record, under
     ``"below"``, and no ``"decision"``."""
@@ -357,7 +357,7 @@ def _waiting_to_dict(each: Waiting) -> dict[str, Any]:
         "slot": each.slot,
     }
     if each.decision is not None:
-        item["decision"] = _decision_to_dict(each.decision)
+        item["decision"] = decision_to_dict(each.decision)
     if each.below is not None:
         item["below"] = each.below.to_record()
     return item
@@ -414,89 +414,93 @@ def read(record: Mapping[str, Any], *, depth: int = 0) -> State:
             f"{CHECKPOINT_VERSION}"
         )
     try:
-        return _read(record, depth)
+        return read_state(record, depth)
     except ValueError:
         raise
     except (KeyError, TypeError, AttributeError) as exc:
         raise ValueError(f"the checkpoint is malformed: {type(exc).__name__}: {exc}") from None
 
 
-def _read(record: Mapping[str, Any], depth: int) -> State:
-    messages = _messages(record["messages"], record.get("hidden", []))
-    trajectory = _mapping(record["trajectory"], "trajectory")
-    calls = [_call_from_dict(item) for item in _list(trajectory["tool_calls"], "tool calls")]
-    unran = set(_list(trajectory["unran"], "unran"))
+def read_state(record: Mapping[str, Any], depth: int) -> State:
+    messages = read_messages(record["messages"], record.get("hidden", []))
+    trajectory = mapping(record["trajectory"], "trajectory")
+    calls = [call_from_dict(item) for item in checked_list(trajectory["tool_calls"], "tool calls")]
+    unran = set(checked_list(trajectory["unran"], "unran"))
     if not all(type(k) is int and 0 <= k < len(calls) for k in unran):
         raise ValueError("the checkpoint's unran calls name no call in its trajectory")
-    spend = _mapping(record["spend"], "spend")
+    spend = mapping(record["spend"], "spend")
     cost = spend["cost_usd"]
-    if cost is not None and (not _number(cost) or not math.isfinite(cost)):
+    if cost is not None and (not number(cost) or not math.isfinite(cost)):
         raise ValueError("the checkpoint's spent cost is not a number")
     usage = TokenUsage(
-        _count(spend["input_tokens"], "input tokens"),
-        _count(spend["output_tokens"], "output tokens"),
-        _count(spend["calls"], "calls"),
+        count(spend["input_tokens"], "input tokens"),
+        count(spend["output_tokens"], "output tokens"),
+        count(spend["calls"], "calls"),
         None if cost is None else float(cost),
     )
     duration = record["duration_s"]
-    if not _number(duration) or not math.isfinite(duration) or duration < 0:
+    if not number(duration) or not math.isfinite(duration) or duration < 0:
         raise ValueError("the checkpoint's duration is not a number of seconds")
     state = State(
-        run_id=_text(record["run_id"], "run id", empty=False),
-        agent=_text(record["agent"], "agent", empty=False),
-        requested_model=_text(record["requested_model"], "requested model"),
-        model=_text(record["model"], "model"),
-        provider=_text(record["provider"], "provider"),
-        fallback_calls=_count(record["fallback_calls"], "fallback calls"),
+        run_id=text(record["run_id"], "run id", empty=False),
+        agent=text(record["agent"], "agent", empty=False),
+        requested_model=text(record["requested_model"], "requested model"),
+        model=text(record["model"], "model"),
+        provider=text(record["provider"], "provider"),
+        fallback_calls=count(record["fallback_calls"], "fallback calls"),
         messages=messages,
-        kept=_count(record["kept"], "kept"),
+        kept=count(record["kept"], "kept"),
         calls=calls,
         unran=unran,
-        decisions=[_verdict_from_dict(item) for item in _list(record["decisions"], "decisions")],
-        turns=_count(trajectory["steps"], "steps"),
-        processed=_count(record["tool_calls_processed"], "tool calls processed"),
-        pauses=_count(record["pause_turns"], "pause turns"),
-        output_failures=_count(record["output_failures"], "output failures"),
-        nudged=_flag(record["nudged"], "nudged"),
-        last_text=_text(record["last_text"], "last text"),
-        summaries=[_summary_from_dict(item) for item in _list(record["summaries"], "summaries")],
-        summary_failed=_flag(record["summary_failed"], "summary failed"),
-        reported=_count(record["reported_tokens"], "reported tokens"),
+        decisions=[
+            verdict_from_dict(item) for item in checked_list(record["decisions"], "decisions")
+        ],
+        turns=count(trajectory["steps"], "steps"),
+        processed=count(record["tool_calls_processed"], "tool calls processed"),
+        pauses=count(record["pause_turns"], "pause turns"),
+        output_failures=count(record["output_failures"], "output failures"),
+        nudged=flag(record["nudged"], "nudged"),
+        last_text=text(record["last_text"], "last text"),
+        summaries=[
+            summary_from_dict(item) for item in checked_list(record["summaries"], "summaries")
+        ],
+        summary_failed=flag(record["summary_failed"], "summary failed"),
+        reported=count(record["reported_tokens"], "reported tokens"),
         usage=usage,
-        unpriced=_flag(spend["unpriced"], "unpriced"),
-        unmetered=_flag(spend["unmetered"], "unmetered"),
+        unpriced=flag(spend["unpriced"], "unpriced"),
+        unmetered=flag(spend["unmetered"], "unmetered"),
         taint=from_data(record["taint"]),
         duration_s=float(duration),
-        stretch=_count(record["stretch"], "stretch"),
-        state=_run_state(record["state"]),
-        origin=_origin(record.get("origin")),
+        stretch=count(record["stretch"], "stretch"),
+        state=run_state(record["state"]),
+        origin=origin(record.get("origin")),
     )
     if state.kept > len(messages):
         raise ValueError("the checkpoint keeps more example turns than it has messages")
     if "paused" in record:
-        state.paused = _paused_from_dict(record["paused"], calls, depth)
+        state.paused = paused_from_dict(record["paused"], calls, depth)
     return state
 
 
-def _paused_from_dict(data: Any, calls: Sequence[ToolCall], depth: int) -> Paused:
-    data = _mapping(data, "paused turn")
-    message = Message.from_dict(_mapping(data["message"], "paused message"))
+def paused_from_dict(data: Any, calls: Sequence[ToolCall], depth: int) -> Paused:
+    data = mapping(data, "paused turn")
+    message = Message.from_dict(mapping(data["message"], "paused message"))
     restore([message], data.get("hidden", []))
     made = message.tool_calls
     if message.role != "assistant" or not made:
         raise ValueError("the checkpoint's paused turn is not a turn of tool calls")
     answers: list[ToolResultBlock | None] = []
-    for item in _list(data["answers"], "answers"):
-        block = None if item is None else block_from_dict(_mapping(item, "answer"))
+    for item in checked_list(data["answers"], "answers"):
+        block = None if item is None else block_from_dict(mapping(item, "answer"))
         if block is not None and not isinstance(block, ToolResultBlock):
             raise ValueError("an answer in the checkpoint's paused turn is not a tool result")
         answers.append(block)
     if len(answers) != len(made):
         raise ValueError("the checkpoint's paused turn does not answer each of its calls once")
     waiting: list[Waiting] = []
-    for item in _list(data["waiting"], "waiting calls"):
-        item = _mapping(item, "waiting call")
-        call = _mapping(item["call"], "waiting call")
+    for item in checked_list(data["waiting"], "waiting calls"):
+        item = mapping(item, "waiting call")
+        call = mapping(item["call"], "waiting call")
         arguments = call["arguments"]
         if not isinstance(arguments, Mapping):
             raise ValueError("a waiting call's arguments must be a mapping")
@@ -511,18 +515,18 @@ def _paused_from_dict(data: Any, calls: Sequence[ToolCall], depth: int) -> Pause
         if type(slot) is not int or not 0 <= slot < len(calls):
             raise ValueError("a waiting call names no place in the checkpoint's trajectory")
         ran = ToolUseBlock(
-            _text(call["id"], "call id", empty=False),
-            _text(call["name"], "tool name", empty=False),
+            text(call["id"], "call id", empty=False),
+            text(call["name"], "tool name", empty=False),
             dict(arguments),
         )
         if (ran.id, ran.name) != (made[place].id, made[place].name):
             raise ValueError("a waiting call is not the call the paused turn holds at its place")
         if kind == NESTED:
-            waiting.append(Waiting(ran, kind, None, place, slot, _below(item, depth)))
+            waiting.append(Waiting(ran, kind, None, place, slot, below(item, depth)))
         else:
             if "below" in item:
                 raise ValueError("only a sub-agent's call holds a paused run")
-            waiting.append(Waiting(ran, kind, _decision_from_dict(item["decision"]), place, slot))
+            waiting.append(Waiting(ran, kind, decision_from_dict(item["decision"]), place, slot))
     places = [each.place for each in waiting]
     ids = [each.call.id for each in waiting]
     if not waiting or len(set(places)) != len(places) or len(set(ids)) != len(ids):
@@ -535,14 +539,14 @@ def _paused_from_dict(data: Any, calls: Sequence[ToolCall], depth: int) -> Pause
     return Paused(message, answers, waiting)
 
 
-def _below(item: Mapping[str, Any], depth: int) -> Checkpoint:
+def below(item: Mapping[str, Any], depth: int) -> Checkpoint:
     """The sub-agent's paused run a nested waiting call holds."""
     if depth >= MAX_DEPTH:
         raise ValueError(
             f"the checkpoint nests paused sub-agents more than {MAX_DEPTH} deep, deeper than "
             "sub-agents run"
         )
-    below = Checkpoint._nested(_mapping(item["below"], "sub-agent's paused run"), depth + 1)
+    below = Checkpoint._nested(mapping(item["below"], "sub-agent's paused run"), depth + 1)
     if not below.pending:
         raise ValueError("a sub-agent's call in the checkpoint holds a run that is not paused")
     return below
@@ -590,7 +594,7 @@ def claimed(
     holding ``state`` when the resumed run works on a state of its own (a
     session's), else the record's."""
     taken = decode(encode(record))
-    taken["stretch"] = _count(record["stretch"], "stretch") + 1
+    taken["stretch"] = count(record["stretch"], "stretch") + 1
     taken[CLAIMED] = True
     if origin is None:
         taken.pop("origin", None)
@@ -811,7 +815,7 @@ def check_answers(
     unknown = [key for key in decisions if key not in approvals]
     if unknown:
         raise ValueError(
-            f"decisions name calls that are not waiting for approval: {_names(unknown)}"
+            f"decisions name calls that are not waiting for approval: {names(unknown)}"
         )
     for key in results:
         if key in approvals:
@@ -820,18 +824,18 @@ def check_answers(
             )
     extra = [key for key in results if key not in deferred]
     if extra:
-        raise ValueError(f"results name calls that are not waiting for a result: {_names(extra)}")
+        raise ValueError(f"results name calls that are not waiting for a result: {names(extra)}")
     missing = sorted(approvals - set(decisions))
     if missing:
-        raise ValueError(f"decisions must name every call waiting for approval: {_names(missing)}")
+        raise ValueError(f"decisions must name every call waiting for approval: {names(missing)}")
     missing = sorted(deferred - set(results))
     if missing:
-        raise ValueError(f"results must name every deferred call: {_names(missing)}")
+        raise ValueError(f"results must name every deferred call: {names(missing)}")
     for key, value in decisions.items():
         if type(value) is not bool:
             raise ValueError(f"the decision for call {key!r} must be True or False, not {value!r}")
-    decided, routed_decisions = _route(decisions)
-    given, routed_results = _route(results)
+    decided, routed_decisions = route(decisions)
+    given, routed_results = route(results)
     below: dict[str, tuple[dict[str, bool], dict[str, Any]]] = {}
     for each in [] if state.paused is None else state.paused.waiting:
         if each.below is not None:
@@ -840,7 +844,7 @@ def check_answers(
     return decided, given, below
 
 
-def _route(given: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+def route(given: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """``given``, checked already, split into the answers for the run's own
     calls, by id, and those for each sub-agent's paused run, by the id of the
     call that holds it, keyed as that run names its calls."""
@@ -855,14 +859,14 @@ def _route(given: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, dict[str
     return own, below
 
 
-def _names(keys: Sequence[Any]) -> str:
+def names(keys: Sequence[Any]) -> str:
     return ", ".join(repr(key) for key in keys)
 
 
 # -- encoding the parts --------------------------------------------------------------
 
 
-def _decision_to_dict(decision: ToolDecision) -> dict[str, Any]:
+def decision_to_dict(decision: ToolDecision) -> dict[str, Any]:
     return {
         "action": decision.action,
         "tool_name": decision.tool_name,
@@ -872,9 +876,9 @@ def _decision_to_dict(decision: ToolDecision) -> dict[str, Any]:
     }
 
 
-def _decision_from_dict(data: Any) -> ToolDecision:
-    data = _mapping(data, "gate decision")
-    threats = _list(data["threats"], "threats")
+def decision_from_dict(data: Any) -> ToolDecision:
+    data = mapping(data, "gate decision")
+    threats = checked_list(data["threats"], "threats")
     if not all(isinstance(threat, str) for threat in threats):
         raise ValueError("a gate decision's threats must be text")
     action = data["action"]
@@ -882,26 +886,26 @@ def _decision_from_dict(data: Any) -> ToolDecision:
         raise ValueError(f"a gate decision's action must be allow, block or ask, not {action!r}")
     return ToolDecision(
         action,
-        _text(data["tool_name"], "tool name"),
+        text(data["tool_name"], "tool name"),
         tuple(threats),
-        _flag(data["report_only"], "report only"),
-        _text(data["agent_id"], "agent id"),
+        flag(data["report_only"], "report only"),
+        text(data["agent_id"], "agent id"),
     )
 
 
-def _verdict_to_dict(verdict: GateVerdict) -> dict[str, Any]:
+def verdict_to_dict(verdict: GateVerdict) -> dict[str, Any]:
     out: dict[str, Any] = {
         "phase": verdict.phase,
         "tool_use_id": verdict.tool_use_id,
-        "decision": _decision_to_dict(verdict.decision),
+        "decision": decision_to_dict(verdict.decision),
     }
     if verdict.approved is not None:
         out["approved"] = verdict.approved
     return out
 
 
-def _verdict_from_dict(data: Any) -> GateVerdict:
-    data = _mapping(data, "gate verdict")
+def verdict_from_dict(data: Any) -> GateVerdict:
+    data = mapping(data, "gate verdict")
     approved = data.get("approved")
     if approved is not None and type(approved) is not bool:
         raise ValueError("a gate verdict's approval must be True, False or absent")
@@ -910,13 +914,13 @@ def _verdict_from_dict(data: Any) -> GateVerdict:
         raise ValueError(f"a gate verdict's phase must be call or result, not {phase!r}")
     return GateVerdict(
         phase,
-        _text(data["tool_use_id"], "tool use id"),
-        _decision_from_dict(data["decision"]),
+        text(data["tool_use_id"], "tool use id"),
+        decision_from_dict(data["decision"]),
         approved,
     )
 
 
-def _call_to_dict(call: ToolCall) -> dict[str, Any]:
+def call_to_dict(call: ToolCall) -> dict[str, Any]:
     return {
         "name": call.name,
         "arguments": to_jsonable(call.arguments),
@@ -925,73 +929,75 @@ def _call_to_dict(call: ToolCall) -> dict[str, Any]:
     }
 
 
-def _call_from_dict(data: Any) -> ToolCall:
-    data = _mapping(data, "tool call")
+def call_from_dict(data: Any) -> ToolCall:
+    data = mapping(data, "tool call")
     arguments = data["arguments"]
     if not isinstance(arguments, Mapping):
         raise ValueError("a tool call's arguments must be a mapping")
     call_id = data["id"]
     if call_id is not None and not isinstance(call_id, str):
         raise ValueError("a tool call's id must be text")
-    return ToolCall(_text(data["name"], "tool name"), dict(arguments), data["result"], call_id)
+    return ToolCall(text(data["name"], "tool name"), dict(arguments), data["result"], call_id)
 
 
-def _summary_from_dict(data: Any) -> Summary:
-    data = _mapping(data, "summary")
-    replaced = _messages(data["replaced"], data.get("hidden", []))
+def summary_from_dict(data: Any) -> Summary:
+    data = mapping(data, "summary")
+    replaced = read_messages(data["replaced"], data.get("hidden", []))
     return Summary(
-        _count(data["turn"], "summary turn"), _text(data["text"], "summary"), tuple(replaced)
+        count(data["turn"], "summary turn"), text(data["text"], "summary"), tuple(replaced)
     )
 
 
-def _messages(data: Any, hidden: Any) -> list[Message]:
-    messages = [Message.from_dict(_mapping(item, "message")) for item in _list(data, "messages")]
+def read_messages(data: Any, hidden: Any) -> list[Message]:
+    messages = [
+        Message.from_dict(mapping(item, "message")) for item in checked_list(data, "messages")
+    ]
     restore(messages, hidden)
     return messages
 
 
-def _mapping(value: Any, label: str) -> Mapping[str, Any]:
+def mapping(value: Any, label: str) -> Mapping[str, Any]:
     if not isinstance(value, Mapping):
         raise ValueError(f"the checkpoint's {label} must be a mapping")
     return value
 
 
-def _list(value: Any, label: str) -> list[Any]:
+def checked_list(value: Any, label: str) -> list[Any]:
     if not isinstance(value, list):
         raise ValueError(f"the checkpoint's {label} must be a list")
     return value
 
 
-def _text(value: Any, label: str, *, empty: bool = True) -> str:
+def text(value: Any, label: str, *, empty: bool = True) -> str:
     if not isinstance(value, str) or (not empty and not value):
         raise ValueError(f"the checkpoint's {label} must be text")
     return value
 
 
-def _count(value: Any, label: str) -> int:
+def count(value: Any, label: str) -> int:
     if type(value) is not int or value < 0:
         raise ValueError(f"the checkpoint's {label} must be a whole number")
     return value
 
 
-def _flag(value: Any, label: str) -> bool:
+def flag(value: Any, label: str) -> bool:
     if type(value) is not bool:
         raise ValueError(f"the checkpoint's {label} must be true or false")
     return value
 
 
-def _run_state(value: Any) -> dict[str, Any]:
+def run_state(value: Any) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise ValueError("the checkpoint's state must be a mapping")
     state: dict[str, Any] = json_copy(dict(value), "the checkpoint's state")
     return state
 
 
-def _number(value: Any) -> bool:
+def number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _origin(value: Any) -> str | None:
+def origin(value: Any) -> str | None:
     if value is not None and (not isinstance(value, str) or not value):
         raise ValueError("the checkpoint's origin must be text")
     return value

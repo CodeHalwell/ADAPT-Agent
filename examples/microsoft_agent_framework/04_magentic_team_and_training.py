@@ -76,7 +76,7 @@ from adapt_agent.optimization.introspection import introspect  # noqa: E402
 CAPITALS = {"France": "Paris", "Japan": "Tokyo", "Italy": "Rome", "Egypt": "Cairo"}
 
 
-def _question(messages: list[Any]) -> str:
+def question(messages: list[Any]) -> str:
     # The latest user turn: a workflow agent keeps its conversation across runs.
     for message in reversed(messages):
         if message.role == "user" and message.text:
@@ -84,11 +84,11 @@ def _question(messages: list[Any]) -> str:
     return ""
 
 
-def _country(messages: list[Any]) -> str:
-    return _question(messages).replace("Capital of", "").strip(" ?")
+def find_country(messages: list[Any]) -> str:
+    return question(messages).replace("Capital of", "").strip(" ?")
 
 
-def _last_draft(messages: list[Any]) -> str:
+def last_draft(messages: list[Any]) -> str:
     for message in reversed(messages):
         if message.role == "assistant" and message.text:
             return str(message.text)
@@ -96,30 +96,30 @@ def _last_draft(messages: list[Any]) -> str:
 
 
 def manager_model(messages: list[Any], options: dict[str, Any]) -> str:
-    return f"Plan: research {_country(messages)}, then draft and review."
+    return f"Plan: research {find_country(messages)}, then draft and review."
 
 
 def researcher_model(messages: list[Any], options: dict[str, Any]) -> str:
-    country = _country(messages)
+    country = find_country(messages)
     return f"Notes: the capital of {country} is {CAPITALS.get(country, 'unknown')}."
 
 
 def coder_model(messages: list[Any], options: dict[str, Any]) -> str:
-    return _last_draft(messages)  # no code needed for this question: pass it on
+    return last_draft(messages)  # no code needed for this question: pass it on
 
 
 def writer_model(messages: list[Any], options: dict[str, Any]) -> str:
     # `options["instructions"]` is the agent's system prompt -- what a real chat
     # client receives -- so tuning the writer's prompt changes its answers.
     instructions = str(options.get("instructions") or "")
-    country = _country(messages)
+    country = find_country(messages)
     if "ONLY" in instructions or "one line" in instructions.lower():
         return CAPITALS.get(country, "unknown")
     return f"After much deliberation, the capital of {country} is a city."
 
 
 def reviewer_model(messages: list[Any], options: dict[str, Any]) -> str:
-    return _last_draft(messages)  # approves the latest draft as-is
+    return last_draft(messages)  # approves the latest draft as-is
 
 
 @tool(approval_mode="never_require")
@@ -218,7 +218,7 @@ class Team:
 # =========================================================================== #
 
 
-def _fenced(prompt: str, label: str) -> str:
+def fenced(prompt: str, label: str) -> str:
     start = prompt.find(f"<{label}>")
     end = prompt.find(f"</{label}>")
     if start == -1 or end == -1:
@@ -230,7 +230,7 @@ def judge_stub(prompt: str, system: str | None = None) -> str:
     if "CURRENT INSTRUCTION" in prompt:
         # Rewrite a writer/agent instruction so the team answers tersely.
         return "Write ONLY the answer in one line, nothing else."
-    response = _fenced(prompt, "response")
+    response = fenced(prompt, "response")
     score = 9 if response and " " not in response and response != "unknown" else 2
     return f'{{"score": {score}, "pass": {str(score >= 6).lower()}, "reasoning": "auto"}}'
 
@@ -359,7 +359,7 @@ def train_whole(team: Team) -> None:
         f"\nbaseline={result.baseline_score:.3f}  best={result.best_score:.3f}  "
         f"improvement={result.improvement:+.3f}"
     )
-    print("Best config:", {k: _show(v) for k, v in result.best_config.items()})
+    print("Best config:", {k: show(v) for k, v in result.best_config.items()})
     print("Team answer now:", team.run("Capital of France?"))
     print("max_round_count now:", team.max_round_count)
     if result.recommendations:
@@ -368,7 +368,7 @@ def train_whole(team: Team) -> None:
             print("  -", tip)
 
 
-def _show(value: Any) -> Any:
+def show(value: Any) -> Any:
     """Tool lists print as names, not object reprs."""
     if isinstance(value, list):
         return [getattr(item, "name", item) for item in value]
@@ -397,7 +397,7 @@ def train_each_agent_individually(team: Team) -> None:
 # =========================================================================== #
 
 
-def _register_yaml_app() -> None:
+def register_yaml_app() -> None:
     """Expose the team to ``run_training`` as an importable module.
 
     ``run_training`` resolves ``"module:attribute"`` references via
@@ -447,7 +447,7 @@ def train_from_yaml() -> None:
             super().__init__(judge_stub, model=model)
 
     register_provider("offline_stub", OfflineStubProvider)
-    _register_yaml_app()
+    register_yaml_app()
 
     # The shipped magentic.train.yaml is a REAL-WORLD TEMPLATE pointing at an
     # importable module (myapp.team:...). We load it only to validate its
@@ -512,7 +512,7 @@ def train_from_yaml() -> None:
         f"  baseline={result.baseline_score:.3f}  best={result.best_score:.3f}  "
         f"improvement={result.improvement:+.3f}"
     )
-    print("  best config:", {k: _show(v) for k, v in result.best_config.items()})
+    print("  best config:", {k: show(v) for k, v in result.best_config.items()})
 
 
 def main() -> None:

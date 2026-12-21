@@ -10,10 +10,10 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import Any
 
-from adapt_agent.adapters._governed import _resolve_result
+from adapt_agent.adapters._governed import resolve_result
 from adapt_agent.optimization.evaluation import resolve_runner
 from adapt_agent.optimization.introspection import detect, introspect_components
-from adapt_agent.optimization.parameters import _detach
+from adapt_agent.optimization.parameters import detach
 from adapt_agent.optimization.runners import framework_runner
 from adapt_agent.optimization.target import OptimizableAgent
 
@@ -39,7 +39,7 @@ class _Trace:
 
     def record(self, component: str, output: Any) -> None:
         if self.steps is not None:
-            self.steps.append({"component": component, "output": _detach(output)})
+            self.steps.append({"component": component, "output": detach(output)})
 
     def result(self, answer: Any, final_component: str | None) -> Any:
         if self.steps is None:
@@ -98,7 +98,7 @@ class AgentWorkflow:
         run = self.runners.get(name)
         if run is None:
             run = framework_runner(agent) if detect(agent) else resolve_runner(agent)
-        return lambda value: _resolve_result(run(value))
+        return lambda value: resolve_result(run(value))
 
     def target(self, names: tuple[str, ...], run: Step, name: str) -> OptimizableAgent:
         if not names:
@@ -159,7 +159,7 @@ class AgentWorkflow:
                 for key, future in pending.items():
                     outputs[key] = future.result()
                     trace.record(key, outputs[key])
-            answer = _resolve_result(merge(outputs))
+            answer = resolve_result(merge(outputs))
             if isinstance(join, str):
                 trace.record(join, answer)
                 return trace.result(answer, join)

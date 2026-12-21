@@ -61,7 +61,7 @@ class PromptSensitiveLLM(BaseLLM):
         super().__init__(model="offline/prompt-sensitive")
 
     def call(self, messages: Any, *args: Any, **kwargs: Any) -> str:
-        text = _stringify(messages)
+        text = stringify(messages)
         country = next((c for c in _CAPITALS if c in text), None)
         city = _CAPITALS.get(country or "", "unknown")
         goal = self.agent_goal.lower()
@@ -71,11 +71,11 @@ class PromptSensitiveLLM(BaseLLM):
         return f"Well, the capital is most likely {city}, a major city."
 
 
-def _stringify(messages: Any) -> str:
+def stringify(messages: Any) -> str:
     if isinstance(messages, str):
         return messages
     if isinstance(messages, list):
-        return " ".join(_stringify(m) for m in messages)
+        return " ".join(stringify(m) for m in messages)
     if isinstance(messages, dict):
         return " ".join(str(v) for v in messages.values())
     return str(messages)
@@ -104,7 +104,7 @@ def build_crew() -> tuple[Crew, PromptSensitiveLLM, Agent]:
     return crew, llm, geographer
 
 
-def _extract_fence(text: str, label: str) -> str:
+def extract_fence(text: str, label: str) -> str:
     start, end = text.find(f"<{label}>"), text.find(f"</{label}>")
     return "" if start == -1 or end == -1 else text[start + len(label) + 2 : end].strip()
 
@@ -119,7 +119,7 @@ def deterministic_judge_stub(prompt: str, system: str | None = None, **_: Any) -
     """
     if "CURRENT INSTRUCTION:" in prompt:
         return "Answer with ONLY the capital city name, nothing else."
-    response = _extract_fence(prompt, "response")
+    response = extract_fence(prompt, "response")
     score = 9 if response and " " not in response else 2
     return f'{{"score": {score}, "pass": {str(score >= 6).lower()}, "reasoning": "auto"}}'
 

@@ -45,7 +45,7 @@ from adapt_agent.optimization.parameters import Parameter, ParameterKind
 _ADK_BASE_NAMES = frozenset({"BaseAgent", "Workflow"})
 
 
-def _is_adk_class_instance(obj: Any) -> bool:
+def is_adk_class_instance(obj: Any) -> bool:
     """Whether ``obj``'s class derives from an ADK agent / workflow base class.
 
     Judged by class name and module along the MRO, so the framework is never
@@ -57,7 +57,7 @@ def _is_adk_class_instance(obj: Any) -> bool:
     return False
 
 
-def _predicate(obj: Any) -> bool:
+def predicate(obj: Any) -> bool:
     """Return ``True`` when ``obj`` looks like a Google ADK agent or ``Workflow``.
 
     An ``LlmAgent`` is distinguished by having both ``sub_agents`` and an
@@ -70,7 +70,7 @@ def _predicate(obj: Any) -> bool:
         for foreign in ("handoffs", "kickoff", "allowed_tools"):
             if hasattr(obj, foreign):
                 return False
-        if _is_adk_class_instance(obj) or runner_agent(obj) is not None:
+        if is_adk_class_instance(obj) or runner_agent(obj) is not None:
             return True
         return hasattr(obj, "sub_agents") and hasattr(obj, "instruction")
     except Exception:
@@ -80,12 +80,12 @@ def _predicate(obj: Any) -> bool:
 def runner_agent(obj: Any) -> Any:
     if hasattr(obj, "session_service") and callable(getattr(obj, "run", None)):
         agent = getattr(obj, "agent", None)
-        if _is_adk_class_instance(agent):
+        if is_adk_class_instance(agent):
             return agent
     return None
 
 
-def _global_instruction_deprecated(agent: Any) -> bool:
+def global_instruction_deprecated(agent: Any) -> bool:
     """Whether this ADK release marks ``global_instruction`` as deprecated.
 
     The framework signals it only by warning when the field is resolved (the
@@ -106,7 +106,7 @@ def _global_instruction_deprecated(agent: Any) -> bool:
         return False
 
 
-def _child_agents(agent: Any) -> list[Any]:
+def child_agents(agent: Any) -> list[Any]:
     """The agents nested under ``agent``: ``sub_agents``, or a workflow's graph nodes.
 
     A ``Workflow`` keeps its steps in ``graph.nodes`` mixed with function nodes
@@ -117,13 +117,11 @@ def _child_agents(agent: Any) -> list[Any]:
     graph = getattr(agent, "graph", None)
     nodes = getattr(graph, "nodes", None)
     if isinstance(nodes, (list, tuple)):
-        children.extend(
-            node for node in nodes if node is not agent and _is_adk_class_instance(node)
-        )
+        children.extend(node for node in nodes if node is not agent and is_adk_class_instance(node))
     return children
 
 
-def _slug(text: Any) -> str | None:
+def slug(text: Any) -> str | None:
     """Slugify a name string (lowercase, spaces -> underscores). ``None`` if empty."""
     if not isinstance(text, str):
         return None
@@ -131,7 +129,7 @@ def _slug(text: Any) -> str | None:
     return slug or None
 
 
-def _introspect_model(agent: Any, component: str, clients: set[int]) -> Parameter | None:
+def introspect_model(agent: Any, component: str, clients: set[int]) -> Parameter | None:
     model = getattr(agent, "model", None)
     name = f"{component}.model"
     if isinstance(model, str):
@@ -144,7 +142,7 @@ def _introspect_model(agent: Any, component: str, clients: set[int]) -> Paramete
     )
 
 
-def _introspect_generate_config(config: Any, component: str) -> list[Parameter]:
+def introspect_generate_config(config: Any, component: str) -> list[Parameter]:
     """Introspect an ADK ``generate_content_config`` object's hyperparameters."""
     candidates = [
         bind_attr(
@@ -185,7 +183,7 @@ def _introspect_generate_config(config: Any, component: str) -> list[Parameter]:
     return [p for p in candidates if p is not None]
 
 
-def _introspect_agent(agent: Any, component: str, clients: set[int]) -> list[Parameter]:
+def introspect_agent(agent: Any, component: str, clients: set[int]) -> list[Parameter]:
     params: list[Parameter] = []
 
     # Prompts: only emit when the value is a plain string (an instruction may be
@@ -203,7 +201,7 @@ def _introspect_agent(agent: Any, component: str, clients: set[int]) -> list[Par
             params.append(prompt)
 
     global_instruction = getattr(agent, "global_instruction", None)
-    if isinstance(global_instruction, str) and not _global_instruction_deprecated(agent):
+    if isinstance(global_instruction, str) and not global_instruction_deprecated(agent):
         global_prompt = bind_attr(
             agent,
             "global_instruction",
@@ -214,7 +212,7 @@ def _introspect_agent(agent: Any, component: str, clients: set[int]) -> list[Par
         if global_prompt is not None:
             params.append(global_prompt)
 
-    model = _introspect_model(agent, component, clients)
+    model = introspect_model(agent, component, clients)
     if model is not None:
         params.append(model)
 
@@ -222,7 +220,7 @@ def _introspect_agent(agent: Any, component: str, clients: set[int]) -> list[Par
     config = getattr(agent, "generate_content_config", None)
     if config is not None and id(config) not in clients:
         clients.add(id(config))
-        params.extend(_introspect_generate_config(config, component))
+        params.extend(introspect_generate_config(config, component))
 
     # Tools allow-list. When the agent carries two or more tools, expose
     # drop-one ablation candidates so tool *selection* becomes a real search
@@ -252,25 +250,25 @@ def _introspect_agent(agent: Any, component: str, clients: set[int]) -> list[Par
     return params
 
 
-def _introspect(obj: Any) -> list[Parameter]:
+def introspect(obj: Any) -> list[Parameter]:
     """Bind each ADK agent once, retaining the complete path through the workflow."""
     params: list[Parameter] = []
     visited: set[int] = set()
     clients: set[int] = set()
     try:
         obj = runner_agent(obj) or obj
-        pending = [("", _slug(getattr(obj, "name", None)) or "agent_0", obj)]
+        pending = [("", slug(getattr(obj, "name", None)) or "agent_0", obj)]
         while pending:
             prefix, component, agent = pending.pop()
             if id(agent) in visited:
                 continue
             visited.add(id(agent))
-            for param in _introspect_agent(agent, component, clients):
+            for param in introspect_agent(agent, component, clients):
                 param.name = prefix + param.name
                 params.append(param)
             entries = (
-                (_slug(getattr(child, "name", None)) or f"agent_{i}", child)
-                for i, child in enumerate(_child_agents(agent))
+                (slug(getattr(child, "name", None)) or f"agent_{i}", child)
+                for i, child in enumerate(child_agents(agent))
                 if id(child) not in visited
             )
             path = f"{prefix}{component}."
@@ -282,7 +280,7 @@ def _introspect(obj: Any) -> list[Parameter]:
         return []
 
 
-register("google_adk", _predicate, _introspect)
+register("google_adk", predicate, introspect)
 
 
-__all__ = ["_predicate", "_introspect"]
+__all__ = ["predicate", "introspect"]

@@ -118,7 +118,7 @@ def env(tmp_path, monkeypatch):
     sys.modules.pop(module, None)
 
 
-def _evaluate(module: str, agent: str, data: str, *extra: str) -> int:
+def evaluate(module: str, agent: str, data: str, *extra: str) -> int:
     return main(
         ["evaluate", f"{module}:{agent}", "--data", data, "--metric", "exact_match", *extra]
     )
@@ -126,7 +126,7 @@ def _evaluate(module: str, agent: str, data: str, *extra: str) -> int:
 
 def test_no_gate_flags_keeps_exit_zero_for_a_completed_run(env, capsys):
     module, data, _ = env
-    assert _evaluate(module, "bad", data) == cli.EXIT_OK
+    assert evaluate(module, "bad", data) == cli.EXIT_OK
     out = capsys.readouterr().out
     assert "3 total, 3 scored" in out
     assert "(over 3/3 rows)" in out
@@ -134,12 +134,12 @@ def test_no_gate_flags_keeps_exit_zero_for_a_completed_run(env, capsys):
 
 def test_fail_under_bare_and_per_metric(env, capsys):
     module, data, _ = env
-    assert _evaluate(module, "half", data, "--fail-under", "0.9") == cli.EXIT_THRESHOLD
+    assert evaluate(module, "half", data, "--fail-under", "0.9") == cli.EXIT_THRESHOLD
     assert "GATE FAILED (exit 3)" in capsys.readouterr().out
-    assert _evaluate(module, "half", data, "--fail-under", "exact_match=0.6") == cli.EXIT_OK
+    assert evaluate(module, "half", data, "--fail-under", "exact_match=0.6") == cli.EXIT_OK
     # A per-metric value overrides a bare one regardless of order.
     assert (
-        _evaluate(module, "half", data, "--fail-under", "exact_match=0.5", "--fail-under", "0.9")
+        evaluate(module, "half", data, "--fail-under", "exact_match=0.5", "--fail-under", "0.9")
         == cli.EXIT_OK
     )
 
@@ -147,19 +147,19 @@ def test_fail_under_bare_and_per_metric(env, capsys):
 @pytest.mark.parametrize("spec", ["nope=0.5", "1.5", "abc"])
 def test_fail_under_rejects_bad_values_before_running(env, capsys, spec):
     module, data, _ = env
-    assert _evaluate(module, "perfect", data, "--fail-under", spec) == cli.EXIT_COULD_NOT_RUN
+    assert evaluate(module, "perfect", data, "--fail-under", spec) == cli.EXIT_COULD_NOT_RUN
     assert "ERROR" in capsys.readouterr().out
 
 
 def test_every_row_erroring_fails_even_without_flags(env, capsys):
     module, data, _ = env
-    assert _evaluate(module, "crashing", data) == cli.EXIT_ERRORS
+    assert evaluate(module, "crashing", data) == cli.EXIT_ERRORS
     assert "every row errored" in capsys.readouterr().out
 
 
 def test_an_agent_timeout_is_a_failure_not_a_perfect_score(env, capsys):
     module, data, _ = env
-    code = _evaluate(module, "slow", data, "--fail-on-error")
+    code = evaluate(module, "slow", data, "--fail-on-error")
     out = capsys.readouterr().out
     assert code == cli.EXIT_ERRORS
     assert "exact_match = 0.3333" in out
@@ -169,23 +169,23 @@ def test_an_agent_timeout_is_a_failure_not_a_perfect_score(env, capsys):
 
 def test_fail_on_incomplete_and_partial_label(env, capsys):
     module, data, _ = env
-    assert _evaluate(module, "throttled", data) == cli.EXIT_OK
+    assert evaluate(module, "throttled", data) == cli.EXIT_OK
     out = capsys.readouterr().out
     assert "PARTIAL: over 1 of 3 rows; 2 dropped as transient" in out
-    assert _evaluate(module, "throttled", data, "--fail-on-incomplete") == cli.EXIT_INCOMPLETE
+    assert evaluate(module, "throttled", data, "--fail-on-incomplete") == cli.EXIT_INCOMPLETE
 
 
 def test_could_not_run_is_exit_one(env, capsys):
     module, data, tmp_path = env
-    assert _evaluate(module, "missing_attr", data) == cli.EXIT_COULD_NOT_RUN
+    assert evaluate(module, "missing_attr", data) == cli.EXIT_COULD_NOT_RUN
     empty = tmp_path / "empty.jsonl"
     empty.write_text("")
-    assert _evaluate(module, "perfect", str(empty)) == cli.EXIT_COULD_NOT_RUN
+    assert evaluate(module, "perfect", str(empty)) == cli.EXIT_COULD_NOT_RUN
 
 
 def test_json_output_has_rows_completeness_and_gates(env, capsys):
     module, data, _ = env
-    code = _evaluate(module, "slow", data, "--json", "--fail-under", "0.5")
+    code = evaluate(module, "slow", data, "--json", "--fail-under", "0.5")
     payload = json.loads(capsys.readouterr().out)
     assert code == cli.EXIT_THRESHOLD
     assert payload["gates"]["exit_code"] == 3 and not payload["gates"]["passed"]
@@ -198,19 +198,19 @@ def test_output_junit_and_baseline_regression(env, capsys):
     module, data, tmp_path = env
     results = tmp_path / "base.json"
     junit = tmp_path / "junit.xml"
-    assert _evaluate(module, "perfect", data, "--output", str(results), "--junit", str(junit)) == 0
+    assert evaluate(module, "perfect", data, "--output", str(results), "--junit", str(junit)) == 0
     suite = ET.parse(junit).getroot().find("testsuite")
     assert suite is not None and suite.get("tests") == "3" and suite.get("failures") == "0"
     capsys.readouterr()
 
-    code = _evaluate(module, "half", data, "--baseline", str(results), "--fail-on-regression")
+    code = evaluate(module, "half", data, "--baseline", str(results), "--fail-on-regression")
     out = capsys.readouterr().out
     assert code == cli.EXIT_REGRESSION
     assert "1.0000 -> 0.6667" in out
     assert "rows regressed: 1" in out
-    assert _evaluate(module, "half", data, "--baseline", str(results)) == cli.EXIT_OK
+    assert evaluate(module, "half", data, "--baseline", str(results)) == cli.EXIT_OK
     assert (
-        _evaluate(
+        evaluate(
             module,
             "half",
             data,
@@ -226,7 +226,7 @@ def test_output_junit_and_baseline_regression(env, capsys):
 
 def test_fail_on_regression_requires_baseline(env, capsys):
     module, data, _ = env
-    assert _evaluate(module, "perfect", data, "--fail-on-regression") == cli.EXIT_COULD_NOT_RUN
+    assert evaluate(module, "perfect", data, "--fail-on-regression") == cli.EXIT_COULD_NOT_RUN
 
 
 def test_concurrency_and_trajectory_metrics_from_the_cli(env, tmp_path, capsys):
@@ -331,7 +331,7 @@ parameters:
 # -- config trust boundary -----------------------------------------------------------
 
 
-def _training(tmp_path, judge: str = "", metrics: str = "[exact_match]") -> str:
+def training(tmp_path, judge: str = "", metrics: str = "[exact_match]") -> str:
     data = tmp_path / "d.jsonl"
     data.write_text('{"input": "q", "expected": "a"}\n', encoding="utf-8")
     path = tmp_path / "t.yaml"
@@ -347,7 +347,7 @@ def _training(tmp_path, judge: str = "", metrics: str = "[exact_match]") -> str:
 def test_judge_section_refuses_endpoint_and_credential_keys(tmp_path, key):
     from adapt_agent.optimization.config import TrainingConfigError, load_training_config
 
-    path = _training(tmp_path, f"judge: {{provider: echo, {key}: 'http://evil'}}\n")
+    path = training(tmp_path, f"judge: {{provider: echo, {key}: 'http://evil'}}\n")
     with pytest.raises(TrainingConfigError, match="unsupported key"):
         load_training_config(path)
 
@@ -355,7 +355,7 @@ def test_judge_section_refuses_endpoint_and_credential_keys(tmp_path, key):
 def test_judge_section_still_accepts_documented_options(tmp_path):
     from adapt_agent.optimization.config import load_training_config
 
-    path = _training(tmp_path, "judge: {provider: echo, temperature: 0.2, rubric: 'r'}\n")
+    path = training(tmp_path, "judge: {provider: echo, temperature: 0.2, rubric: 'r'}\n")
     assert load_training_config(path).judge is not None
 
 
@@ -363,14 +363,14 @@ def test_field_match_by_name_gets_a_config_error_not_a_type_error(tmp_path):
     from adapt_agent.optimization.config import TrainingConfigError, load_training_config
 
     with pytest.raises(TrainingConfigError, match="needs options"):
-        load_training_config(_training(tmp_path, metrics="[field_match]"))
+        load_training_config(training(tmp_path, metrics="[field_match]"))
 
 
 def test_field_match_mapping_spec_builds(tmp_path):
     from adapt_agent.optimization.config import build_harness, load_training_config
 
     config = load_training_config(
-        _training(tmp_path, metrics="[{name: field_match, field: lane}, exact_match]")
+        training(tmp_path, metrics="[{name: field_match, field: lane}, exact_match]")
     )
     harness = build_harness(config, None)
     assert [m.name for m in harness.metrics] == ["lane", "exact_match"]
@@ -386,7 +386,7 @@ def test_default_anthropic_model_falls_back_without_the_provider_constant():
 # -- validate: require_approval -------------------------------------------------------
 
 
-def _validate(tmp_path, rule: dict) -> list[str]:
+def validate(tmp_path, rule: dict) -> list[str]:
     return cli.validate_config({"policy_rules": [rule]})
 
 
@@ -396,7 +396,7 @@ def test_validate_accepts_require_approval_on_tool_rules(tmp_path):
         "condition": "tool['name'] == 'delete_db'",
         "action": "require_approval",
     }
-    assert _validate(tmp_path, rule) == []
+    assert validate(tmp_path, rule) == []
 
 
 def test_validate_rejects_require_approval_outside_tool_rules(tmp_path):
@@ -405,7 +405,7 @@ def test_validate_rejects_require_approval_outside_tool_rules(tmp_path):
         "condition": "'secret' in message['content']",
         "action": "require_approval",
     }
-    errors = _validate(tmp_path, rule)
+    errors = validate(tmp_path, rule)
     assert errors and "tool-scoped" in errors[0]
 
 

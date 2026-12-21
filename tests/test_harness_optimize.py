@@ -60,7 +60,7 @@ def refund(order_id: str, amount: float) -> str:
     return f"Refunded {amount} on {order_id}."
 
 
-def _turn(request: Any) -> Any:
+def turn(request: Any) -> Any:
     last = request.messages[-1]
     if last.tool_results:
         result = last.tool_results[0]
@@ -80,17 +80,17 @@ def _turn(request: Any) -> Any:
     return reply(f"Order {order_id} is on its way.", usage=(700, 400))
 
 
-def _support(model: str = "scripted", **kw: Any) -> Agent:
+def support(model: str = "scripted", **kw: Any) -> Agent:
     kw.setdefault("system_prompt", PROMPT)
     return Agent(
         name="support",
-        model=ScriptedProvider(_turn, model=model),
+        model=ScriptedProvider(turn, model=model),
         tools=[lookup_order, refund],
         **kw,
     )
 
 
-def _rows(orders: list[str] | None = None) -> list[dict[str, Any]]:
+def make_rows(orders: list[str] | None = None) -> list[dict[str, Any]]:
     return [
         {
             "input": f"Where is order {order_id}?",
@@ -100,7 +100,7 @@ def _rows(orders: list[str] | None = None) -> list[dict[str, Any]]:
     ]
 
 
-def _trials_of(report: TuningReport, prompt: str) -> list[Any]:
+def trials_of(report: TuningReport, prompt: str) -> list[Any]:
     return [
         trial
         for trial in report.result.history
@@ -108,7 +108,7 @@ def _trials_of(report: TuningReport, prompt: str) -> list[Any]:
     ]
 
 
-def _lines(path: Path) -> list[str]:
+def lines(path: Path) -> list[str]:
     return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
 
 
@@ -158,9 +158,9 @@ def test_the_harness_imports_the_optimisers_only_when_tuning() -> None:
 
 
 def test_optimize_keeps_a_significant_change_and_writes_it(tmp_path: Path) -> None:
-    agent = _support(system_prompt_candidates=[LOOK_IT_UP])
+    agent = support(system_prompt_candidates=[LOOK_IT_UP])
     out = tmp_path / "tuned.yaml"
-    report = agent.optimize(_rows(), metrics=["exact_match"], out=out, max_evals=20)
+    report = agent.optimize(make_rows(), metrics=["exact_match"], out=out, max_evals=20)
 
     assert isinstance(report, TuningReport)
     assert report.improved and report.result.significant
@@ -177,13 +177,13 @@ def test_optimize_keeps_a_significant_change_and_writes_it(tmp_path: Path) -> No
 
 def test_a_change_without_significance_is_not_kept(tmp_path: Path) -> None:
     """A candidate that helps one row of eight is not significant."""
-    agent = _support(system_prompt_candidates=[ONE_ORDER])
+    agent = support(system_prompt_candidates=[ONE_ORDER])
     out = tmp_path / "tuned.yaml"
-    report = agent.optimize(_rows(), metrics=["exact_match"], out=out, max_evals=20)
+    report = agent.optimize(make_rows(), metrics=["exact_match"], out=out, max_evals=20)
 
     assert not report.improved
     assert report.best_config == {} and report.config == {}
-    tried = _trials_of(report, ONE_ORDER)
+    tried = trials_of(report, ONE_ORDER)
     assert tried and not any(trial.accepted for trial in tried)
     # Better on the mean, but not shown to be.
     assert any(t.score > report.result.baseline_score and t.significant is False for t in tried)
@@ -195,14 +195,14 @@ def test_a_gain_too_few_rows_could_confirm_is_not_kept_by_default() -> None:
     """Four rows cannot make any gain significant. The library's optimisers keep
     such a change on its point estimate; ``agent.optimize`` does not, unless
     asked to."""
-    rows = _rows(["1040", "1041", "1042", "1043"])
-    agent = _support(system_prompt_candidates=[LOOK_IT_UP])
+    rows = make_rows(["1040", "1041", "1042", "1043"])
+    agent = support(system_prompt_candidates=[LOOK_IT_UP])
     report = agent.optimize(rows, metrics=["exact_match"], max_evals=20)
     assert report.best_config == {} and agent.system_prompt == PROMPT
-    tried = _trials_of(report, LOOK_IT_UP)
+    tried = trials_of(report, LOOK_IT_UP)
     assert tried and all(t.score == 1.0 and not t.accepted for t in tried)
 
-    loose = _support(system_prompt_candidates=[LOOK_IT_UP])
+    loose = support(system_prompt_candidates=[LOOK_IT_UP])
     kept = loose.optimize(rows, metrics=["exact_match"], max_evals=20, allow_small_sample=True)
     assert kept.best_config == {"support.system_prompt": LOOK_IT_UP}
     assert kept.result.significant is False  # kept, but not shown to be a gain
@@ -210,13 +210,13 @@ def test_a_gain_too_few_rows_could_confirm_is_not_kept_by_default() -> None:
 
 def test_optimize_takes_a_dataset_file_and_passes_options_through(tmp_path: Path) -> None:
     data = tmp_path / "golden.jsonl"
-    data.write_text("".join(json.dumps(row) + "\n" for row in _rows()), encoding="utf-8")
+    data.write_text("".join(json.dumps(row) + "\n" for row in make_rows()), encoding="utf-8")
     seen: list[Any] = []
-    agent = _support(system_prompt_candidates=[LOOK_IT_UP])
+    agent = support(system_prompt_candidates=[LOOK_IT_UP])
     report = agent.optimize(str(data), metrics=["exact_match"], max_evals=20, on_trial=seen.append)
     assert report.improved and seen  # on_trial reached the optimiser
     with pytest.raises(TypeError, match="no_such_option"):
-        _support().optimize(_rows(), metrics=["exact_match"], no_such_option=1)
+        support().optimize(make_rows(), metrics=["exact_match"], no_such_option=1)
 
 
 # -- cost limits -----------------------------------------------------------------------------
@@ -224,27 +224,27 @@ def test_optimize_takes_a_dataset_file_and_passes_options_through(tmp_path: Path
 
 def test_max_cost_needs_a_price_for_every_model_that_can_answer(no_prices: None) -> None:
     set_model_prices({"scripted": (1.0, 2.0)})
-    agent = _support(model_candidates=["scripted-large"])
+    agent = support(model_candidates=["scripted-large"])
     with pytest.raises(ValueError, match=r"no price is known for model\(s\) \['scripted-large'\]"):
-        agent.optimize(_rows(), metrics=["exact_match"], max_cost=1.0)
+        agent.optimize(make_rows(), metrics=["exact_match"], max_cost=1.0)
     with pytest.raises(ValueError, match="'cost' constraint"):
-        agent.optimize(_rows(), metrics=["exact_match"], constraints={"cost": ("<=", 1.0)})
+        agent.optimize(make_rows(), metrics=["exact_match"], constraints={"cost": ("<=", 1.0)})
     assert agent.provider.requests == []  # refused before any run
     # A fallback answers too, so its model needs a price as well.
-    backed = _support(fallbacks=[ScriptedProvider(_turn, model="backup")])
+    backed = support(fallbacks=[ScriptedProvider(turn, model="backup")])
     with pytest.raises(ValueError, match="'backup'"):
-        backed.optimize(_rows(), metrics=["exact_match"], max_cost=1.0)
+        backed.optimize(make_rows(), metrics=["exact_match"], max_cost=1.0)
     # A latency constraint needs no price.
-    report = _support().optimize(
-        _rows(), metrics=["exact_match"], max_evals=5, constraints={"latency": ("<=", 10.0)}
+    report = support().optimize(
+        make_rows(), metrics=["exact_match"], max_evals=5, constraints={"latency": ("<=", 10.0)}
     )
     assert report.best_config == {}
 
 
 def test_max_cost_caps_what_the_search_spends(no_prices: None) -> None:
     set_model_prices({"scripted": (1.0, 2.0)})
-    agent = _support(system_prompt_candidates=[LOOK_IT_UP])
-    report = agent.optimize(_rows(), metrics=["exact_match"], max_cost=0.05, max_evals=60)
+    agent = support(system_prompt_candidates=[LOOK_IT_UP])
+    report = agent.optimize(make_rows(), metrics=["exact_match"], max_cost=0.05, max_evals=60)
     assert report.result.budget_exhausted.startswith("max_cost")
     assert report.result.usage["cost_usd"] < 0.06
 
@@ -252,13 +252,13 @@ def test_max_cost_caps_what_the_search_spends(no_prices: None) -> None:
 def test_a_cost_constraint_is_relative_to_the_untuned_agent(no_prices: None) -> None:
     """``{"cost": ("<=", 1.0)}`` means "no dearer than now"."""
     set_model_prices({"scripted": (1.0, 2.0), "scripted-large": (30.0, 60.0)})
-    free = _support(model_candidates=["scripted-large"])
-    report = free.optimize(_rows(), metrics=["exact_match"], max_evals=20)
+    free = support(model_candidates=["scripted-large"])
+    report = free.optimize(make_rows(), metrics=["exact_match"], max_evals=20)
     assert report.best_config == {"support.model": "scripted-large"}  # better, and dearer
 
-    held = _support(model_candidates=["scripted-large"])
+    held = support(model_candidates=["scripted-large"])
     report = held.optimize(
-        _rows(), metrics=["exact_match"], max_evals=20, constraints={"cost": ("<=", 1.0)}
+        make_rows(), metrics=["exact_match"], max_evals=20, constraints={"cost": ("<=", 1.0)}
     )
     assert report.best_config == {} and held.model_id == "scripted"
     broken = [v for trial in report.result.history for v in trial.constraint_violations]
@@ -287,9 +287,9 @@ def test_tool_suggestions_go_into_the_report_and_nothing_is_added() -> None:
             )
         return ""  # no rewrites, no critiques
 
-    agent = _support()
+    agent = support()
     report = agent.optimize(
-        _rows(), metrics=["exact_match"], judge=LLMJudge(complete), max_evals=20
+        make_rows(), metrics=["exact_match"], judge=LLMJudge(complete), max_evals=20
     )
     assert asked, "the judge was never asked for tools"
     assert report.tool_suggestions
@@ -309,14 +309,14 @@ def test_tool_suggestions_go_into_the_report_and_nothing_is_added() -> None:
 
 def test_run_metrics_from_the_agents_own_log_appear_in_the_report(tmp_path: Path) -> None:
     log = tmp_path / "runs.jsonl"
-    agent = _support(run_log=RunLog(log), system_prompt_candidates=[LOOK_IT_UP])
+    agent = support(run_log=RunLog(log), system_prompt_candidates=[LOOK_IT_UP])
     for order_id in ORDERS:
         agent.run(f"Where is order {order_id}?")
     other = Agent(
         name="other", model=ScriptedProvider([reply("hi", usage=(1, 1))]), run_log=RunLog(log)
     )
     other.run("hello")
-    report = agent.optimize(_rows(), metrics=["exact_match"], max_evals=20)
+    report = agent.optimize(make_rows(), metrics=["exact_match"], max_evals=20)
 
     assert report.run_log == str(log)
     assert report.run_metrics["total_executions"] == len(ORDERS)  # not the other agent's run
@@ -350,33 +350,33 @@ def test_run_metrics_read_a_named_log_and_count_failures(tmp_path: Path) -> None
     assert stats == {"total_executions": 3, "avg_execution_time": 7.0, "success_rate": 1 / 3}
     assert [s["metric"] for s in suggestions] == ["execution_time"]
 
-    report = _support().optimize(_rows(), metrics=["exact_match"], max_evals=5, run_log=log)
+    report = support().optimize(make_rows(), metrics=["exact_match"], max_evals=5, run_log=log)
     assert report.run_log == str(log) and report.run_metrics == stats
     with pytest.raises(FileNotFoundError):
-        _support().optimize(_rows(), metrics=["exact_match"], run_log=tmp_path / "missing.jsonl")
+        support().optimize(make_rows(), metrics=["exact_match"], run_log=tmp_path / "missing.jsonl")
     with pytest.raises(TypeError, match="run_log must be"):
-        _support().optimize(_rows(), metrics=["exact_match"], run_log=42)
+        support().optimize(make_rows(), metrics=["exact_match"], run_log=42)
     # No log at all: no run metrics, and no error.
-    assert _support().optimize(_rows(), metrics=["exact_match"], max_evals=5).run_metrics == {}
+    assert support().optimize(make_rows(), metrics=["exact_match"], max_evals=5).run_metrics == {}
 
 
 def test_the_searchs_runs_are_kept_out_of_the_agents_log(tmp_path: Path) -> None:
     log = tmp_path / "runs.jsonl"
     sink = RunLog(log)
-    agent = _support(run_log=sink, system_prompt_candidates=[LOOK_IT_UP])
+    agent = support(run_log=sink, system_prompt_candidates=[LOOK_IT_UP])
     agent.run("Where is order 1040?")
-    assert len(_lines(log)) == 1
-    agent.optimize(_rows(), metrics=["exact_match"], max_evals=20)
-    assert len(_lines(log)) == 1  # none of the search's runs
+    assert len(lines(log)) == 1
+    agent.optimize(make_rows(), metrics=["exact_match"], max_evals=20)
+    assert len(lines(log)) == 1  # none of the search's runs
     assert agent.run_log is sink
     agent.run("Where is order 1041?")
-    assert len(_lines(log)) == 2
+    assert len(lines(log)) == 2
 
     def stop(trial: Any) -> None:
         raise KeyboardInterrupt
 
     with pytest.raises(KeyboardInterrupt):
-        agent.optimize(_rows(), metrics=["exact_match"], max_evals=20, on_trial=stop)
+        agent.optimize(make_rows(), metrics=["exact_match"], max_evals=20, on_trial=stop)
     assert agent.run_log is sink  # put back however the search ends
 
 
@@ -392,7 +392,7 @@ class _Secret:
     __str__ = __repr__
 
 
-def _deps_tool(seen: list[bool], secret: _Secret) -> Any:
+def deps_tool(seen: list[bool], secret: _Secret) -> Any:
     @tool
     def lookup_order(ctx: RunContext[_Secret], order_id: str) -> dict:
         """The status of an order."""
@@ -412,9 +412,9 @@ def test_deps_reach_every_run_of_a_search_and_no_record(tmp_path: Path) -> None:
         built.append(
             Agent(
                 name="support",
-                model=ScriptedProvider(_turn),
+                model=ScriptedProvider(turn),
                 system_prompt=LOOK_IT_UP,  # every run calls the tool
-                tools=[_deps_tool(seen, secret)],
+                tools=[deps_tool(seen, secret)],
                 run_log=RunLog(log),
             )
         )
@@ -423,7 +423,7 @@ def test_deps_reach_every_run_of_a_search_and_no_record(tmp_path: Path) -> None:
     agent = build()
     out, checkpoint = tmp_path / "tuned.yaml", tmp_path / "trials.jsonl"
     report = agent.optimize(
-        _rows(),
+        make_rows(),
         metrics=["exact_match"],
         deps=secret,
         out=out,
@@ -435,7 +435,7 @@ def test_deps_reach_every_run_of_a_search_and_no_record(tmp_path: Path) -> None:
     assert len(seen) > len(ORDERS) and all(seen)
     # The copies agent_factory built ran too, with the deps, and logged nothing.
     assert len(built) == 3 and all(copy.provider.requests for copy in built[1:])
-    assert _lines(log) == []
+    assert lines(log) == []
     for text in (
         out.read_text(encoding="utf-8"),
         checkpoint.read_text(encoding="utf-8"),
@@ -446,32 +446,32 @@ def test_deps_reach_every_run_of_a_search_and_no_record(tmp_path: Path) -> None:
 
     # evaluate_agent, the harness path: every run gets them; no record holds them.
     seen.clear()
-    evaluated = evaluate_agent(agent, _rows(), metrics=["exact_match"], deps=secret)
+    evaluated = evaluate_agent(agent, make_rows(), metrics=["exact_match"], deps=secret)
     assert evaluated.aggregate["exact_match"] == 1.0
     assert len(seen) == len(ORDERS) and all(seen)
     assert "SECRET-DEPS" not in json.dumps(evaluated.to_dict(), default=repr)
     assert "SECRET-DEPS" not in log.read_text(encoding="utf-8")
     with pytest.raises(TypeError, match="harness agent"):
-        evaluate_agent(lambda text: text, _rows(), metrics=["exact_match"], deps=secret)
+        evaluate_agent(lambda text: text, make_rows(), metrics=["exact_match"], deps=secret)
 
 
 # -- loaded at start -------------------------------------------------------------------------
 
 
-def _tuned_file(tmp_path: Path) -> Path:
+def tuned_file(tmp_path: Path) -> Path:
     out = tmp_path / "tuned.yaml"
-    report = _support(system_prompt_candidates=[LOOK_IT_UP]).optimize(
-        _rows(), metrics=["exact_match"], out=out, max_evals=20
+    report = support(system_prompt_candidates=[LOOK_IT_UP]).optimize(
+        make_rows(), metrics=["exact_match"], out=out, max_evals=20
     )
     assert report.improved
     return out
 
 
 def test_a_tuned_config_is_applied_when_the_agent_is_built(tmp_path: Path) -> None:
-    out = _tuned_file(tmp_path)
+    out = tuned_file(tmp_path)
     with warnings.catch_warnings():
         warnings.simplefilter("error")  # nothing drifted, so nothing to warn about
-        agent = _support(tuned=out)
+        agent = support(tuned=out)
     assert agent.system_prompt == LOOK_IT_UP
     assert agent.tuned_config is not None and agent.tuned_config.provenance["schema_version"] == 1
     # ...and it changes what runs.
@@ -479,13 +479,13 @@ def test_a_tuned_config_is_applied_when_the_agent_is_built(tmp_path: Path) -> No
     assert result.trajectory.tool_names == ["lookup_order"]
     assert result.output == "Order 1043 is lost."
     assert agent.provider.requests[0].system == LOOK_IT_UP
-    assert _support().tuned_config is None
+    assert support().tuned_config is None
 
 
 def test_a_drifted_config_warns_and_is_still_applied(tmp_path: Path) -> None:
-    out = _tuned_file(tmp_path)
+    out = tuned_file(tmp_path)
     with pytest.warns(UserWarning, match=r"different baseline: support\.model"):
-        agent = _support(model="scripted-2", tuned=out)
+        agent = support(model="scripted-2", tuned=out)
     assert agent.system_prompt == LOOK_IT_UP  # applied, and not silently
 
 
@@ -493,20 +493,20 @@ def test_applying_a_tuned_config_is_strict(tmp_path: Path) -> None:
     path = tmp_path / "hand.yaml"
     path.write_text("support:\n  temprature: 0.2\n", encoding="utf-8")
     with pytest.raises(ConfigApplyError, match="temprature"):
-        _support(tuned=path)
+        support(tuned=path)
     path.write_text("support:\n  max_turns: 999\n", encoding="utf-8")
     with pytest.raises(ConfigApplyError, match="max_turns"):
-        _support(tuned=path)
+        support(tuned=path)
     # A config tuned for another agent does not fit this one.
     path.write_text("billing:\n  system_prompt: Hello.\n", encoding="utf-8")
     with pytest.raises(ConfigApplyError, match="billing.system_prompt"):
-        _support(tuned=path)
+        support(tuned=path)
     # Nothing is half-applied: a good key beside a bad one is not written either.
     path.write_text("support:\n  system_prompt: New.\n  max_turns: 999\n", encoding="utf-8")
     with pytest.raises(ConfigApplyError):
-        _support(tuned=path)
+        support(tuned=path)
     path.write_text("support:\n  max_turns: 4\n", encoding="utf-8")
-    assert _support(tuned=path).max_turns == 4
+    assert support(tuned=path).max_turns == 4
 
 
 @pytest.mark.parametrize(
@@ -527,7 +527,7 @@ def test_a_tuned_value_of_the_wrong_type_is_refused(tmp_path: Path, line: str) -
     path = tmp_path / "hand.yaml"
     path.write_text(f"support:\n  {line}\n", encoding="utf-8")
     with pytest.raises((ConfigApplyError, ParameterWriteError)):
-        _support(tuned=path)
+        support(tuned=path)
 
 
 def test_tuned_few_shot_messages_are_read_as_the_constructor_reads_them(tmp_path: Path) -> None:
@@ -539,7 +539,7 @@ def test_tuned_few_shot_messages_are_read_as_the_constructor_reads_them(tmp_path
         "    - {role: assistant, content: 'Order 1 is lost.'}\n",
         encoding="utf-8",
     )
-    agent = _support(tuned=path)
+    agent = support(tuned=path)
     assert isinstance(agent.few_shot, list)
     assert all(isinstance(message, Message) for message in agent.few_shot)
     assert [message.role for message in agent.few_shot] == ["user", "assistant"]
@@ -551,9 +551,9 @@ def test_a_tuned_model_needs_a_price_under_a_cost_budget(tmp_path: Path, no_pric
     set_model_prices({"scripted": (1.0, 2.0)})
     path = tmp_path / "tuned.yaml"
     path.write_text("support:\n  model: unpriced-model\n", encoding="utf-8")
-    assert _support(tuned=path).model_id == "unpriced-model"  # no budget, no price needed
+    assert support(tuned=path).model_id == "unpriced-model"  # no budget, no price needed
     with pytest.raises(ValueError, match="no price is known for model 'unpriced-model'"):
-        _support(tuned=path, budget=Budget(cost=1.0))
+        support(tuned=path, budget=Budget(cost=1.0))
 
 
 # -- the example's path, end to end ----------------------------------------------------------
@@ -562,7 +562,7 @@ def test_a_tuned_model_needs_a_price_under_a_cost_budget(tmp_path: Path, no_pric
 def test_from_a_run_log_to_an_agent_that_loads_its_tuned_config(tmp_path: Path) -> None:
     """The M4 loop: run log -> harvested rows -> filled in -> tuned -> loaded."""
     log = tmp_path / "runs.jsonl"
-    serving = _support(run_log=RunLog(log), system_prompt_candidates=[LOOK_IT_UP])
+    serving = support(run_log=RunLog(log), system_prompt_candidates=[LOOK_IT_UP])
     for order_id in ORDERS:
         serving.run(f"Where is order {order_id}?")
     rows = harvest(log)
@@ -574,7 +574,7 @@ def test_from_a_run_log_to_an_agent_that_loads_its_tuned_config(tmp_path: Path) 
     report = serving.optimize(rows, metrics=["exact_match"], out=out, max_evals=20)
     assert report.improved and report.run_metrics["total_executions"] == len(ORDERS)
 
-    restarted = _support(tuned=out)
+    restarted = support(tuned=out)
     assert restarted.run("Where is order 1047?").output == "Order 1047 is cancelled."
 
 

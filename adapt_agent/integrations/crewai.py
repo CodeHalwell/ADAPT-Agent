@@ -142,7 +142,7 @@ _blocked_cls: type[BaseException] | None = None
 _blocked_lock = threading.Lock()
 
 
-def _blocked_class() -> type[BaseException]:
+def blocked_class() -> type[BaseException]:
     """Build :class:`GovernanceBlocked` the first time it is needed.
 
     It must subclass ``crewai.hooks.HookAborted``, which cannot be imported
@@ -174,8 +174,8 @@ def _blocked_class() -> type[BaseException]:
     return _blocked_cls
 
 
-def _blocked(reason: str, threats: Sequence[str]) -> BaseException:
-    return _blocked_class()(reason, list(threats))
+def blocked(reason: str, threats: Sequence[str]) -> BaseException:
+    return blocked_class()(reason, list(threats))
 
 
 # --------------------------------------------------------------------------- #
@@ -225,7 +225,7 @@ _OPEN_SCOPES: ContextVar[tuple[tuple[Any, contextlib.ExitStack], ...]] = Context
 )
 
 
-def _current_run() -> _Run:
+def current_run() -> _Run:
     run = _RUN.get()
     if run is None:
         run = _Run()
@@ -233,7 +233,7 @@ def _current_run() -> _Run:
     return run
 
 
-def _answer(payload: Any) -> Any:
+def answer(payload: Any) -> Any:
     """What a task or crew output *says*, without the transcript behind it.
 
     A ``TaskOutput`` / ``CrewOutput`` also carries the message history and every
@@ -247,7 +247,7 @@ def _answer(payload: Any) -> Any:
     return payload
 
 
-def _role(ctx: Any) -> str:
+def agent_role(ctx: Any) -> str:
     agent = getattr(ctx, "agent", None)
     role = getattr(agent, "role", None) or getattr(ctx, "agent_role", None)
     return role if isinstance(role, str) else ""
@@ -449,7 +449,7 @@ class CrewAIGovernance:
     def _skip(self, ctx: Any) -> bool:
         if self._agents is None:
             return False
-        role = _role(ctx)
+        role = agent_role(ctx)
         return bool(role) and role not in self._agents
 
     def _record(
@@ -470,8 +470,8 @@ class CrewAIGovernance:
         splatted as top-level keys. Inputs sit *under* the fixed keys so a
         kickoff input named ``messages`` cannot replace what is being screened.
         """
-        run = _current_run()
-        extra: dict[str, Any] = {**run.inputs, "agent_role": _role(ctx)}
+        run = current_run()
+        extra: dict[str, Any] = {**run.inputs, "agent_role": agent_role(ctx)}
         task = getattr(ctx, "task", None)
         description = getattr(task, "description", None)
         if isinstance(description, str):
@@ -520,7 +520,7 @@ class CrewAIGovernance:
                 self._record(getattr(fn, "__name__", "hook"), "error", type(exc).__name__)
                 if not self.gate.block_on_violation:
                     return None
-                err = _blocked(
+                err = blocked(
                     f"Governance hook failed closed [{self.gate.agent_id}]: {type(exc).__name__}",
                     ["governance:error"],
                 )
@@ -528,7 +528,7 @@ class CrewAIGovernance:
                     # The tool is refused either way (a hook abort skips it); in raise
                     # mode the run must also stop, which the post hook or the next
                     # seam does once it sees this.
-                    _current_run().pending = err
+                    current_run().pending = err
                 raise err from exc
 
         guarded.__name__ = getattr(fn, "__name__", "hook")
@@ -549,13 +549,13 @@ class CrewAIGovernance:
         return None
 
     def _on_output(self, ctx: Any) -> Any:
-        run = _current_run()
+        run = current_run()
         self._abort_pending(run)
         self._screen_output("output", ctx.payload, "run output")
         return None
 
     def _on_end(self, ctx: Any) -> Any:
-        run = _current_run()
+        run = current_run()
         for kind, key in list(run.spans):
             self._span_close(run, kind, key, "error", "run ended with the call open")
         run.refusals.clear()
@@ -564,13 +564,13 @@ class CrewAIGovernance:
         return None
 
     def _on_pre_step(self, ctx: Any) -> Any:
-        self._abort_pending(_current_run())
+        self._abort_pending(current_run())
         if getattr(ctx, "kind", None) == "flow_method":
             self._screen_input("pre_step", ctx.payload, self._state(ctx), "flow step input")
         return None
 
     def _on_post_step(self, ctx: Any) -> Any:
-        self._abort_pending(_current_run())
+        self._abort_pending(current_run())
         self._screen_output("post_step", ctx.payload, "step output")
         return None
 
@@ -585,29 +585,29 @@ class CrewAIGovernance:
     ) -> None:
         try:
             if history:
-                seen = _current_run().seen
+                seen = current_run().seen
                 threats = review_history(self.gate, payload, seen, state=state)
             else:
                 threats = self.gate.review_input(payload, state=state)
         except SecurityBlockedError as err:
             self._record(point, "block", what, err.threats)
-            raise _blocked(err.reason, err.threats) from None
+            raise blocked(err.reason, err.threats) from None
         if threats:
             self._record(point, "allow", what, threats, report_only=True)
 
     def _screen_output(self, point: str, payload: Any, what: str) -> None:
         try:
-            threats = self.gate.review_output(_answer(payload))
+            threats = self.gate.review_output(answer(payload))
         except SecurityBlockedError as err:
             self._record(point, "block", what, err.threats)
-            raise _blocked(err.reason, err.threats) from None
+            raise blocked(err.reason, err.threats) from None
         if threats:
             self._record(point, "allow", what, threats, report_only=True)
 
     # -- model calls ---------------------------------------------------------
 
     def _on_pre_model(self, ctx: Any) -> Any:
-        run = _current_run()
+        run = current_run()
         self._abort_pending(run)
         messages = getattr(ctx, "messages", None) or []
         # The model's own earlier answers are not input: they were screened as
@@ -632,7 +632,7 @@ class CrewAIGovernance:
         return None
 
     def _on_post_model(self, ctx: Any) -> Any:
-        run = _current_run()
+        run = current_run()
         key = id(getattr(ctx, "messages", None))
         try:
             self._screen_output("post_model_call", ctx.response, "model output")
@@ -645,7 +645,7 @@ class CrewAIGovernance:
     # -- tool calls ----------------------------------------------------------
 
     def _on_pre_tool(self, ctx: Any) -> Any:
-        run = _current_run()
+        run = current_run()
         name = ctx.tool_name
         key = id(ctx.tool_input)
         state = self._state(ctx)
@@ -661,18 +661,18 @@ class CrewAIGovernance:
 
         run.refusals[key] = decision.reason
         if self.on_tool_violation == "raise":
-            err = _blocked(decision.reason, decision.threats)
+            err = blocked(decision.reason, decision.threats)
             run.pending = err
             raise err
         # refuse: HookAborted makes CrewAI skip the tool and tell the model.
-        raise _blocked(decision.reason, decision.threats)
+        raise blocked(decision.reason, decision.threats)
 
     def _ask(self, decision: ToolDecision, ctx: Any) -> ToolDecision:
         """Resolve an ``"ask"`` to ``"allow"`` or ``"block"``; never leave it open."""
         approver = self._approve
         supported = callable(approver) or (approver is True and hasattr(ctx, "request_human_input"))
         if decision.resolve(approvals_supported=supported) != "ask":
-            return _as_block(decision)
+            return as_block(decision)
         try:
             if approver is True:
                 prompt = (
@@ -689,10 +689,10 @@ class CrewAIGovernance:
             return ToolDecision(
                 "allow", decision.tool_name, decision.threats, False, decision.agent_id
             )
-        return _as_block(decision)
+        return as_block(decision)
 
     def _on_post_tool(self, ctx: Any) -> Any:
-        run = _current_run()
+        run = current_run()
         name = ctx.tool_name
         key = id(ctx.tool_input)
         if self.on_tool_violation == "raise":
@@ -712,7 +712,7 @@ class CrewAIGovernance:
         if decision.blocked:
             self._span_close(run, "tool", key, "error", decision.reason)
             if self.on_tool_violation == "raise":
-                raise _blocked(decision.reason, decision.threats)
+                raise blocked(decision.reason, decision.threats)
             return (
                 f"Result of tool {name!r} withheld by ADAPT-Agent [{decision.agent_id}]: "
                 f"{', '.join(decision.threats)}."
@@ -721,7 +721,7 @@ class CrewAIGovernance:
         return None
 
 
-def _as_block(decision: ToolDecision) -> ToolDecision:
+def as_block(decision: ToolDecision) -> ToolDecision:
     return ToolDecision("block", decision.tool_name, decision.threats, False, decision.agent_id)
 
 
@@ -811,7 +811,7 @@ def install_hooks(**kwargs: Any) -> CrewAIGovernance:
 _checkpoint_callbacks: dict[str, _CheckpointCallback] = {}
 
 
-def _slug(agent_id: str) -> str:
+def slug(agent_id: str) -> str:
     digest = hashlib.sha1(agent_id.encode("utf-8")).hexdigest()[:8]  # noqa: S324 - not security
     return f"{re.sub(r'[^0-9A-Za-z_]', '_', agent_id)}_{digest}"
 
@@ -838,7 +838,7 @@ class _CheckpointCallback:
         self._kind = kind
         # An instance attribute, deliberately: `callable_to_string` reads
         # `fn.__qualname__`, and only an instance attribute shadows the class's.
-        self.__qualname__ = f"checkpoint_{kind}_{_slug(gate.agent_id)}"
+        self.__qualname__ = f"checkpoint_{kind}_{slug(gate.agent_id)}"
 
     def __call__(self, value: Any) -> Any:
         if self._kind == "before":
@@ -869,7 +869,7 @@ class _MissingGate:
 def __getattr__(name: str) -> Any:
     """Resolve a checkpointed callback path; also the lazy ``GovernanceBlocked``."""
     if name == "GovernanceBlocked":
-        return _blocked_class()
+        return blocked_class()
     if name.startswith(("checkpoint_before_", "checkpoint_after_")):
         found = _checkpoint_callbacks.get(name)
         return found if found is not None else _MissingGate(name)
@@ -949,10 +949,10 @@ def governance_guardrail(gate: GovernanceGate) -> Callable[[Any], tuple[bool, An
     not survive ``Crew.from_checkpoint``; see the module docstring.
     """
 
-    def _guardrail(output: Any):
+    def guardrail(output: Any):
         # The answer only: a TaskOutput also carries the transcript of earlier
         # attempts, so scanning all of it re-flags the rejected draft forever.
-        threats = gate.scan_output(_answer(output))
+        threats = gate.scan_output(answer(output))
         if threats:
             return False, (
                 f"Output blocked by ADAPT-Agent [{gate.agent_id}]: "
@@ -960,7 +960,7 @@ def governance_guardrail(gate: GovernanceGate) -> Callable[[Any], tuple[bool, An
             )
         return True, output
 
-    return _guardrail
+    return guardrail
 
 
 def tool_inspection_supported() -> bool:

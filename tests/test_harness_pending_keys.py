@@ -8,18 +8,18 @@ from adapt_agent.harness import PendingCall
 from adapt_agent.harness.result import APPROVAL, pending_key, split_key
 
 
-def _call(call_id: str = "call_1", path: tuple[str, ...] = ()) -> PendingCall:
+def make_call(call_id: str = "call_1", path: tuple[str, ...] = ()) -> PendingCall:
     return PendingCall(id=call_id, name="refund", arguments={"amount": 5}, kind=APPROVAL, path=path)
 
 
 def test_a_call_of_the_paused_run_is_named_by_its_id() -> None:
-    call = _call("toolu_01AbC")
+    call = make_call("toolu_01AbC")
     assert call.path == () and call.key == "toolu_01AbC"
     assert "path" not in call.to_dict()
 
 
 def test_a_holding_run_adds_its_part_at_the_front() -> None:
-    inner = _call("call_9")
+    inner = make_call("call_9")
     in_child = inner.within("call_2")  # the parent's call that started the sub-agent
     in_step = in_child.within("writer")  # the composition step that ran the parent
     assert inner.path == () and in_child.path == ("call_2",)

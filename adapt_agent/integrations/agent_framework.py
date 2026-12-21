@@ -148,7 +148,7 @@ _UNSCREENED_INPUT_ROLES = frozenset({"assistant", "system"})
 # -- shared helpers -----------------------------------------------------------
 
 
-def _role_of(message: Any) -> str:
+def role_of(message: Any) -> str:
     role = getattr(message, "role", None)
     role = getattr(role, "value", role)  # older releases used a Role enum
     return role.lower() if isinstance(role, str) else ""
@@ -192,7 +192,7 @@ _CONTENT_KINDS = frozenset(
 #: ``screenshot``) are deliberately absent: they are not text, and decoding
 #: megabytes of base64 to regex-scan it only trips the payload budget. A
 #: ``uri`` that is a link rather than data *is* text and is read (see
-#: :func:`_content_payload`). ``raw_representation`` is the provider's own copy
+#: :func:`content_payload`). ``raw_representation`` is the provider's own copy
 #: of the same content.
 _CONTENT_TEXT_FIELDS = (
     "text",
@@ -265,14 +265,14 @@ _MESSAGE_FIELDS = frozenset(
 )
 
 
-def _framework_type(name: str) -> type | None:
+def framework_type(name: str) -> type | None:
     """A MAF class, if MAF is already imported. Never imports it."""
     module = sys.modules.get("agent_framework")
     cls = getattr(module, name, None) if module is not None else None
     return cls if isinstance(cls, type) else None
 
 
-def _only_fields(value: Any, allowed: frozenset[str]) -> bool:
+def only_fields(value: Any, allowed: frozenset[str]) -> bool:
     """Whether every instance attribute of ``value`` is one of ``allowed``."""
     try:
         attributes = vars(value)
@@ -281,7 +281,7 @@ def _only_fields(value: Any, allowed: frozenset[str]) -> bool:
     return all(name.startswith("_") or name in allowed for name in attributes)
 
 
-def _is_content(value: Any) -> bool:
+def is_content(value: Any) -> bool:
     """Whether ``value`` is a MAF ``Content`` -- the real class, or its exact shape.
 
     A tool may return any object, and ``type`` is a common attribute name. Read
@@ -292,26 +292,26 @@ def _is_content(value: Any) -> bool:
     and tests without the SDK) name a real content kind *and* carry nothing a
     ``Content`` does not. Anything else is handed to the gate whole.
     """
-    cls = _framework_type("Content")
+    cls = framework_type("Content")
     if cls is not None and isinstance(value, cls):
         return True
     kind = getattr(value, "type", None)
-    return isinstance(kind, str) and kind in _CONTENT_KINDS and _only_fields(value, _CONTENT_FIELDS)
+    return isinstance(kind, str) and kind in _CONTENT_KINDS and only_fields(value, _CONTENT_FIELDS)
 
 
-def _is_message(value: Any) -> bool:
+def is_message(value: Any) -> bool:
     """Whether ``value`` is a MAF ``Message`` -- the real class, or its exact shape."""
-    cls = _framework_type("Message")
+    cls = framework_type("Message")
     if cls is not None and isinstance(value, cls):
         return True
     return (
         isinstance(getattr(value, "contents", None), (list, tuple))
         and hasattr(value, "role")
-        and _only_fields(value, _MESSAGE_FIELDS)
+        and only_fields(value, _MESSAGE_FIELDS)
     )
 
 
-def _content_payload(value: Any, depth: int = 0) -> list[Any]:
+def content_payload(value: Any, depth: int = 0) -> list[Any]:
     """Flatten MAF ``Message`` / ``Content`` objects into screenable values.
 
     The gate's generic extractor reads ``Message.text`` but not the
@@ -331,20 +331,20 @@ def _content_payload(value: Any, depth: int = 0) -> list[Any]:
     if isinstance(value, (list, tuple)):
         out: list[Any] = []
         for item in value:
-            out.extend(_content_payload(item, depth + 1))
+            out.extend(content_payload(item, depth + 1))
         return out
-    if _is_message(value):
-        out = _content_payload(list(value.contents), depth + 1)
+    if is_message(value):
+        out = content_payload(list(value.contents), depth + 1)
         author = getattr(value, "author_name", None)
         if isinstance(author, str) and author:
             out.append(author)  # sent to the model as the speaker's name
         return out
-    if _is_content(value):
+    if is_content(value):
         out = []
         for attr in _CONTENT_TEXT_FIELDS:
             inner = getattr(value, attr, None)
             if inner is not None:
-                out.extend(_content_payload(inner, depth + 1))
+                out.extend(content_payload(inner, depth + 1))
         uri = getattr(value, "uri", None)
         if isinstance(uri, str) and uri and not uri[:5].lower() == "data:":
             out.append(uri)  # a link the model is given, not an encoded payload
@@ -360,7 +360,7 @@ _TOOL_REQUEST_KINDS = frozenset(
 )
 
 
-def _output_payload(result: Any, depth: int = 0) -> list[Any]:
+def output_payload(result: Any, depth: int = 0) -> list[Any]:
     """The screenable content of a model or agent response, minus tool requests.
 
     Output screening judges what the agent *says*. A function call in the
@@ -381,29 +381,29 @@ def _output_payload(result: Any, depth: int = 0) -> list[Any]:
     if isinstance(result, (list, tuple)):
         out: list[Any] = []
         for item in result:
-            out.extend(_output_payload(item, depth + 1))
+            out.extend(output_payload(item, depth + 1))
         return out
     messages = getattr(result, "messages", None)
-    if isinstance(messages, (list, tuple)) and _is_response(result):
-        out = _output_payload(list(messages), depth + 1)
+    if isinstance(messages, (list, tuple)) and is_response(result):
+        out = output_payload(list(messages), depth + 1)
         value = getattr(result, "value", None)  # structured output, when present
         if value is not None and not isinstance(value, str):
             out.append(value)
         return out
-    if _is_message(result):
-        out = _output_payload(list(result.contents), depth + 1)
+    if is_message(result):
+        out = output_payload(list(result.contents), depth + 1)
         author = getattr(result, "author_name", None)
         if isinstance(author, str) and author:
             out.append(author)
         return out
-    if _is_content(result):
+    if is_content(result):
         if result.type in _TOOL_REQUEST_KINDS:
             return []
-        return _content_payload(result, depth)
+        return content_payload(result, depth)
     return [with_rendering(result)]
 
 
-def _is_response(value: Any) -> bool:
+def is_response(value: Any) -> bool:
     """Whether ``value`` is an ``AgentResponse`` / ``ChatResponse`` (or shaped like one).
 
     A response is read by its ``messages`` and structured ``value`` only, so --
@@ -411,10 +411,10 @@ def _is_response(value: Any) -> bool:
     class or carries no text-bearing attribute of its own beyond those.
     """
     for name in ("AgentResponse", "ChatResponse"):
-        cls = _framework_type(name)
+        cls = framework_type(name)
         if cls is not None and isinstance(value, cls):
             return True
-    return _only_fields(value, _RESPONSE_FIELDS)
+    return only_fields(value, _RESPONSE_FIELDS)
 
 
 #: Every attribute an ``AgentResponse`` / ``ChatResponse`` has.
@@ -440,16 +440,16 @@ _RESPONSE_FIELDS = frozenset(
 )
 
 
-def _review_output(gate: GovernanceGate) -> Callable[[Any], Any]:
-    """``gate.review_output`` over :func:`_output_payload` of its argument."""
+def review_output(gate: GovernanceGate) -> Callable[[Any], Any]:
+    """``gate.review_output`` over :func:`output_payload` of its argument."""
 
     def review(result: Any) -> Any:
-        return gate.review_output(_output_payload(result))
+        return gate.review_output(output_payload(result))
 
     return review
 
 
-def _arguments_dict(arguments: Any) -> Any:
+def arguments_dict(arguments: Any) -> Any:
     """Return tool arguments as a plain mapping where possible.
 
     MAF hands middleware either a mapping or a pydantic model; the gate scans
@@ -466,7 +466,7 @@ def _arguments_dict(arguments: Any) -> Any:
     return arguments
 
 
-def _blocked_error(reason: str, threats: Iterable[str]) -> SecurityBlockedError:
+def blocked_error(reason: str, threats: Iterable[str]) -> SecurityBlockedError:
     """A ``SecurityBlockedError`` that MAF's tool loop will not swallow.
 
     MAF converts an ordinary exception raised in function middleware into a
@@ -476,14 +476,14 @@ def _blocked_error(reason: str, threats: Iterable[str]) -> SecurityBlockedError:
     ``except SecurityBlockedError`` and read ``.threats``. Without the SDK
     (unit tests) a plain ``SecurityBlockedError`` is returned.
     """
-    cls = _maf_blocked_error_class()
+    cls = maf_blocked_error_class()
     return cls(reason, list(threats))
 
 
 _BLOCKED_ERROR_CLASS: type[SecurityBlockedError] | None = None
 
 
-def _maf_blocked_error_class() -> type[SecurityBlockedError]:
+def maf_blocked_error_class() -> type[SecurityBlockedError]:
     global _BLOCKED_ERROR_CLASS
     if _BLOCKED_ERROR_CLASS is None:
         try:
@@ -498,14 +498,14 @@ def _maf_blocked_error_class() -> type[SecurityBlockedError]:
     return _BLOCKED_ERROR_CLASS
 
 
-def _check_mode(on_tool_violation: str) -> None:
+def check_mode(on_tool_violation: str) -> None:
     if on_tool_violation not in _TOOL_VIOLATION_MODES:
         raise ValueError(
             f"on_tool_violation must be one of {_TOOL_VIOLATION_MODES}, got {on_tool_violation!r}"
         )
 
 
-def _mark(
+def mark(
     decorator_name: str, func: Callable[..., Awaitable[None]]
 ) -> Callable[..., Awaitable[None]]:
     """Tag ``func`` with MAF's own middleware decorator when MAF is importable.
@@ -552,7 +552,7 @@ class _Span:
                 self._observer.end_trace(self._trace_id, status=status, result=result)
 
 
-def _screen_stream_output(
+def screen_stream_output(
     context: Any,
     review: Callable[[Any], Any],
     *,
@@ -584,7 +584,7 @@ def _screen_stream_output(
     if isinstance(factories, list):
 
         @contextlib.contextmanager
-        def _span_scope() -> Iterator[None]:
+        def span_scope() -> Iterator[None]:
             try:
                 yield
             except BaseException as exc:
@@ -592,26 +592,26 @@ def _screen_stream_output(
                 raise
             span.end("completed")
 
-        factories.append(_span_scope)
+        factories.append(span_scope)
 
     if buffer_streams:
         context.stream_buffer_updates = True
 
-        def _result_gate(final: Any) -> None:
+        def result_gate(final: Any) -> None:
             review(final)
 
-        context.stream_result_gates_after.append(_result_gate)
+        context.stream_result_gates_after.append(result_gate)
         return
 
     seen: list[str] = []
 
-    def _update_gate(update: Any) -> None:
+    def update_gate(update: Any) -> None:
         text = getattr(update, "text", None)
         if isinstance(text, str) and text:
             seen.append(text)
         review("".join(seen))
 
-    context.stream_update_gates_after.append(_update_gate)
+    context.stream_update_gates_after.append(update_gate)
 
 
 # -- the three middleware -----------------------------------------------------
@@ -656,7 +656,7 @@ def governance_function_middleware(
         observer: Records one span per governed tool call.
         operation: Span label.
     """
-    _check_mode(on_tool_violation)
+    check_mode(on_tool_violation)
     resolved = build_gate(
         gate=gate,
         firewall=firewall,
@@ -670,9 +670,9 @@ def governance_function_middleware(
         observer=observer,
     )
 
-    def _refuse_or_raise(context: Any, decision: ToolDecision, refusal: str) -> None:
+    def refuse_or_raise(context: Any, decision: ToolDecision, refusal: str) -> None:
         if on_tool_violation == "raise":
-            raise _blocked_error(refusal, decision.threats)
+            raise blocked_error(refusal, decision.threats)
         context.result = refusal
 
     async def adapt_tool_governance(context: Any, call_next: Callable[[], Awaitable[None]]) -> None:
@@ -685,11 +685,11 @@ def governance_function_middleware(
             refusal = resolved._reason("Tool call refused: the tool could not be identified")
             if resolved.block_on_violation:
                 if on_tool_violation == "raise":
-                    raise _blocked_error(refusal, ["tool:unidentified"])
+                    raise blocked_error(refusal, ["tool:unidentified"])
                 context.result = refusal
                 return
         name = str(raw_name or "unknown")
-        arguments = _arguments_dict(getattr(context, "arguments", None))
+        arguments = arguments_dict(getattr(context, "arguments", None))
         state = as_state([], **context_state(context))
         with traced(observer, resolved.agent_id, operation):
             decision = await asyncio.to_thread(
@@ -697,11 +697,11 @@ def governance_function_middleware(
             )
             action = decision.action
             if action == ASK:
-                action = _resolve_ask(context, decision, name, approvals=approvals)
+                action = resolve_ask(context, decision, name, approvals=approvals)
                 if action == ASK:
                     return  # an approval request is now the call's result
             if action == BLOCK:
-                _refuse_or_raise(context, decision, decision.reason)
+                refuse_or_raise(context, decision, decision.reason)
                 return
 
             await call_next()
@@ -709,23 +709,23 @@ def governance_function_middleware(
             result_decision = await asyncio.to_thread(
                 resolved.check_tool_result,
                 name,
-                _content_payload(getattr(context, "result", None)),
+                content_payload(getattr(context, "result", None)),
                 state=state,
             )
             if result_decision.blocked:
-                _refuse_or_raise(context, result_decision, _withheld(result_decision))
+                refuse_or_raise(context, result_decision, withheld(result_decision))
 
-    return _mark("function_middleware", adapt_tool_governance)
+    return mark("function_middleware", adapt_tool_governance)
 
 
-def _withheld(decision: ToolDecision) -> str:
+def withheld(decision: ToolDecision) -> str:
     """Placeholder that replaces a blocked tool result. Labels only, no content."""
     who = f" [{decision.agent_id}]" if decision.agent_id else ""
     found = ", ".join(decision.threats) or "policy"
     return f"Tool result from {decision.tool_name!r} withheld by ADAPT-Agent{who}: {found}."
 
 
-def _approved_replay(context: Any, name: str) -> bool:
+def approved_replay(context: Any, name: str) -> bool:
     """True when this invocation is MAF replaying a call a human approved.
 
     MAF puts the approval response it bound to this call on
@@ -745,9 +745,9 @@ def _approved_replay(context: Any, name: str) -> bool:
     return getattr(call, "name", None) == name
 
 
-def _resolve_ask(context: Any, decision: ToolDecision, name: str, *, approvals: bool) -> str:
+def resolve_ask(context: Any, decision: ToolDecision, name: str, *, approvals: bool) -> str:
     """Turn an ``"ask"`` into ``allow`` (approved replay), ``block``, or a pending request."""
-    if _approved_replay(context, name):
+    if approved_replay(context, name):
         return ALLOW
     metadata = getattr(context, "metadata", None)
     call_id = metadata.get("call_id") if isinstance(metadata, Mapping) else None
@@ -765,7 +765,7 @@ def _resolve_ask(context: Any, decision: ToolDecision, name: str, *, approvals: 
     call = Content.from_function_call(
         call_id=str(call_id),
         name=name,
-        arguments=_arguments_dict(getattr(context, "arguments", None)),
+        arguments=arguments_dict(getattr(context, "arguments", None)),
         id=occurrence,
     )
     context.result = Content.from_function_approval_request(
@@ -836,7 +836,7 @@ def governance_chat_middleware(
     ) -> None:
         messages = list(getattr(context, "messages", []) or [])
         screened = [
-            _content_payload(m) for m in messages if _role_of(m) not in _UNSCREENED_INPUT_ROLES
+            content_payload(m) for m in messages if role_of(m) not in _UNSCREENED_INPUT_ROLES
         ]
         # In a worker: a regex pass over a long history would otherwise stall
         # every other request on the loop.
@@ -860,9 +860,9 @@ def governance_chat_middleware(
             span.end("completed")
             return
         if streaming:
-            _screen_stream_output(
+            screen_stream_output(
                 context,
-                _review_output(model_gate),
+                review_output(model_gate),
                 buffer_streams=buffer_streams,
                 span=span,
             )
@@ -872,14 +872,14 @@ def governance_chat_middleware(
             # layer's to judge -- screening them here aborted the run before a
             # refusal could be returned to the model.
             await asyncio.to_thread(
-                model_gate.review_output, _output_payload(getattr(context, "result", None))
+                model_gate.review_output, output_payload(getattr(context, "result", None))
             )
         except BaseException as exc:
             span.end("error", error_summary(exc))
             raise
         span.end("completed")
 
-    return _mark("chat_middleware", adapt_model_call_governance)
+    return mark("chat_middleware", adapt_model_call_governance)
 
 
 def governance_middleware(
@@ -954,7 +954,7 @@ def governance_middleware(
         without a type annotation; without the SDK the plain callable is
         returned and remains directly unit-testable.
     """
-    _check_mode(on_tool_violation)
+    check_mode(on_tool_violation)
     resolved = build_gate(
         gate=gate,
         firewall=firewall,
@@ -986,7 +986,7 @@ def governance_middleware(
                 observer=observer,
             )
         )
-    return _agent_middleware(
+    return agent_middleware(
         resolved,
         screen_output=screen_output,
         buffer_streams=buffer_streams,
@@ -996,7 +996,7 @@ def governance_middleware(
     )
 
 
-def _agent_middleware(
+def agent_middleware(
     resolved: GovernanceGate,
     *,
     screen_output: bool,
@@ -1013,7 +1013,7 @@ def _agent_middleware(
         # `state=` is required, or a configured policy_enforcer never runs.
         await asyncio.to_thread(
             resolved.review_input,
-            [messages, *_content_payload(messages)],
+            [messages, *content_payload(messages)],
             state=as_state(messages, **context_state(context)),
         )
         if inject:
@@ -1059,9 +1059,9 @@ def _agent_middleware(
             span.end("completed")
             return
         if streaming:
-            _screen_stream_output(
+            screen_stream_output(
                 context,
-                _review_output(resolved),
+                review_output(resolved),
                 buffer_streams=buffer_streams,
                 span=span,
             )
@@ -1070,14 +1070,14 @@ def _agent_middleware(
         # an observer exists to surface.
         try:
             await asyncio.to_thread(
-                resolved.review_output, _output_payload(getattr(context, "result", None))
+                resolved.review_output, output_payload(getattr(context, "result", None))
             )
         except BaseException as exc:
             span.end("error", error_summary(exc))
             raise
         span.end("completed")
 
-    return _mark("agent_middleware", adapt_governance)
+    return mark("agent_middleware", adapt_governance)
 
 
 def governance_bundle(
@@ -1121,7 +1121,7 @@ def governance_bundle(
 
     Arguments are those of :func:`governance_middleware`.
     """
-    _check_mode(on_tool_violation)
+    check_mode(on_tool_violation)
     resolved = build_gate(
         gate=gate,
         firewall=firewall,
@@ -1135,7 +1135,7 @@ def governance_bundle(
         observer=observer,
     )
     members: list[Callable[..., Awaitable[None]]] = [
-        _agent_middleware(
+        agent_middleware(
             resolved,
             screen_output=screen_output,
             buffer_streams=buffer_streams,
@@ -1175,7 +1175,7 @@ def governance_bundle(
 _GLOB_CHARS = frozenset("*?[")
 
 
-def _is_literal(pattern: str) -> bool:
+def is_literal(pattern: str) -> bool:
     return not (_GLOB_CHARS & set(pattern))
 
 
@@ -1222,7 +1222,7 @@ def mcp_tool_options(
         names = list(tool_names)
         options["allowed_tools"] = [n for n in names if tool_policy.verdict(n)[0] != BLOCK]
     elif tool_policy.allow is not None or tool_policy.deny:
-        literal = all(_is_literal(p) for p in (*(tool_policy.allow or ()), *tool_policy.deny))
+        literal = all(is_literal(p) for p in (*(tool_policy.allow or ()), *tool_policy.deny))
         if tool_policy.allow is None or not literal:
             raise ValueError(
                 "mcp_tool_options cannot turn this ToolPolicy into MAF's exact-name "

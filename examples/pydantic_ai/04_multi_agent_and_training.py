@@ -108,11 +108,11 @@ class WriterConfig:
 writer_cfg = WriterConfig()
 
 
-def _country_of(question: str) -> str:
+def country_of(question: str) -> str:
     return question.replace("What is the capital of", "").strip(" ?")
 
 
-def _system_prompt_of(messages: list) -> str:
+def system_prompt_of(messages: list) -> str:
     for message in messages:
         for part in getattr(message, "parts", []):
             if type(part).__name__ == "SystemPromptPart":
@@ -120,7 +120,7 @@ def _system_prompt_of(messages: list) -> str:
     return ""
 
 
-def _user_text_of(messages: list) -> str:
+def user_text_of(messages: list) -> str:
     text = ""
     for message in messages:
         for part in getattr(message, "parts", []):
@@ -133,12 +133,12 @@ def _user_text_of(messages: list) -> str:
 # --------------------------------------------------------------------------- #
 # Two specialist agents backed by offline FunctionModels.                     #
 # --------------------------------------------------------------------------- #
-def _researcher_model(messages: list, info: AgentInfo) -> ModelResponse:
+def researcher_model(messages: list, info: AgentInfo) -> ModelResponse:
     """Echo back the gathered facts (joined). Quality is fine regardless."""
-    return ModelResponse(parts=[TextPart(_user_text_of(messages))])
+    return ModelResponse(parts=[TextPart(user_text_of(messages))])
 
 
-def _writer_model(messages: list, info: AgentInfo) -> ModelResponse:
+def writer_model(messages: list, info: AgentInfo) -> ModelResponse:
     """Compose a final answer; crispness depends on the writer's system prompt.
 
     With a vague prompt the writer parrots the raw facts; once the prompt says to
@@ -148,8 +148,8 @@ def _writer_model(messages: list, info: AgentInfo) -> ModelResponse:
     # The writer is "crisp" when EITHER its Pydantic AI system prompt (tuned by
     # the Python API path) OR its YAML-bound working instruction says to answer
     # with only the city name.
-    system = _system_prompt_of(messages) + " " + writer_cfg.instruction
-    facts_blob = _user_text_of(messages)
+    system = system_prompt_of(messages) + " " + writer_cfg.instruction
+    facts_blob = user_text_of(messages)
     crisp = "ONLY" in system or "city name" in system.lower()
     if crisp:
         # Extract the capital from the first fact like "X is the capital of Y."
@@ -164,7 +164,7 @@ def _writer_model(messages: list, info: AgentInfo) -> ModelResponse:
 
 def build_researcher() -> Agent:
     return Agent(
-        FunctionModel(_researcher_model),
+        FunctionModel(researcher_model),
         system_prompt="Gather relevant facts for the question.",
         name="researcher",
     )
@@ -172,7 +172,7 @@ def build_researcher() -> Agent:
 
 def build_writer() -> Agent:
     return Agent(
-        FunctionModel(_writer_model),
+        FunctionModel(writer_model),
         system_prompt="Write an answer using the facts.",
         name="writer",
     )
@@ -185,7 +185,7 @@ def make_orchestrator(researcher: Agent, writer: Agent):
     """Return a ``run(question) -> answer`` closure binding the two agents."""
 
     def run(question: str) -> str:
-        country = _country_of(question)
+        country = country_of(question)
         facts = _FACTS.get(country, [f"{country} is a place."])
         chosen = facts[: max(1, ROUTING["n_facts"])]
         # 1. Researcher condenses the facts.

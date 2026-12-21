@@ -159,7 +159,7 @@ def test_parse_frontmatter_handles_crlf():
 # -- validation ------------------------------------------------------------------
 
 
-def _skill(name="demo", description="Does a thing.", files=(SKILL_FILE,), declared_name=None):
+def skill(name="demo", description="Does a thing.", files=(SKILL_FILE,), declared_name=None):
     return Skill(
         name=name,
         description=description,
@@ -170,41 +170,41 @@ def _skill(name="demo", description="Does a thing.", files=(SKILL_FILE,), declar
 
 
 def test_validate_flags_missing_skill_file():
-    assert "missing SKILL.md" in validate_skill(_skill(files=("other.md",)))
+    assert "missing SKILL.md" in validate_skill(skill(files=("other.md",)))
 
 
 def test_validate_flags_missing_directory_name():
-    assert "missing skill directory name" in validate_skill(_skill(name=""))
+    assert "missing skill directory name" in validate_skill(skill(name=""))
 
 
 def test_validate_flags_missing_frontmatter_name():
-    assert "missing frontmatter name" in validate_skill(_skill(declared_name=""))
+    assert "missing frontmatter name" in validate_skill(skill(declared_name=""))
 
 
 def test_validate_flags_frontmatter_directory_mismatch():
-    problems = validate_skill(_skill(name="demo", declared_name="something-else"))
+    problems = validate_skill(skill(name="demo", declared_name="something-else"))
     assert any("does not match directory" in p for p in problems)
 
 
 def test_validate_flags_non_conventional_name():
-    problems = validate_skill(_skill(name="Demo Skill"))
+    problems = validate_skill(skill(name="Demo Skill"))
     assert any("lowercase-with-hyphens" in p for p in problems)
 
 
 def test_validate_flags_long_name():
-    problems = validate_skill(_skill(name="a" * (MAX_NAME_LENGTH + 1)))
+    problems = validate_skill(skill(name="a" * (MAX_NAME_LENGTH + 1)))
     assert any("name longer than" in p for p in problems)
 
 
 def test_validate_flags_missing_and_long_description():
-    assert "missing frontmatter description" in validate_skill(_skill(description="   "))
-    problems = validate_skill(_skill(description="x" * (MAX_DESCRIPTION_LENGTH + 1)))
+    assert "missing frontmatter description" in validate_skill(skill(description="   "))
+    problems = validate_skill(skill(description="x" * (MAX_DESCRIPTION_LENGTH + 1)))
     assert any("description longer than" in p for p in problems)
 
 
 def test_validate_accepts_conventional_names():
-    assert validate_skill(_skill(name="a")) == []
-    assert validate_skill(_skill(name="adapt-agent-evals")) == []
+    assert validate_skill(skill(name="a")) == []
+    assert validate_skill(skill(name="adapt-agent-evals")) == []
 
 
 # -- destinations ------------------------------------------------------------------
@@ -415,14 +415,14 @@ _NON_FIRST_PARTY = {
 }
 
 
-def _resolve(spec):
+def resolve(spec):
     import importlib
 
     module_name, _, attr = spec.partition(":")
     return getattr(importlib.import_module(module_name), attr)
 
 
-def _documented_attributes():
+def documented_attributes():
     """Map example variable name -> every attribute/method used on it.
 
     Covers plain attribute access as well as calls: an example reading a field
@@ -436,13 +436,13 @@ def _documented_attributes():
                 continue
             for block in re.findall(r"```python\n(.*?)```", skill.read(relative), re.S):
                 for obj, attr in re.findall(
-                    r"\b([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)", _strip_noise(block)
+                    r"\b([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)", strip_noise(block)
                 ):
                     used.setdefault(obj, set()).add(attr)
     return used
 
 
-def _strip_noise(block: str) -> str:
+def strip_noise(block: str) -> str:
     """Drop import lines and string literals before scanning for attributes.
 
     `from adapt_agent.security import ...` and `"golden.jsonl"` both contain a
@@ -455,7 +455,7 @@ def _strip_noise(block: str) -> str:
     )
 
 
-def _public_names(cls):
+def public_names(cls):
     """Every attribute name valid on ``cls``.
 
     Three sources, because ``hasattr`` alone sees only the first: class
@@ -478,14 +478,14 @@ def _public_names(cls):
 
 def test_skill_examples_only_use_attributes_that_exist():
     missing = []
-    for obj, attributes in _documented_attributes().items():
+    for obj, attributes in documented_attributes().items():
         if obj in _NON_FIRST_PARTY:
             continue
         spec = _EXAMPLE_OBJECTS.get(obj)
         if spec is None:
             continue  # covered by the companion test below
-        cls = _resolve(spec)
-        valid = _public_names(cls)
+        cls = resolve(spec)
+        valid = public_names(cls)
         for attr in sorted(attributes):
             if attr not in valid:
                 missing.append(f"{cls.__name__}.{attr} (documented as {obj}.{attr})")
@@ -496,7 +496,7 @@ def test_every_example_object_is_accounted_for():
     """A new example variable must be mapped to a class or explicitly excused."""
     unknown = sorted(
         obj
-        for obj in _documented_attributes()
+        for obj in documented_attributes()
         if obj not in _EXAMPLE_OBJECTS and obj not in _NON_FIRST_PARTY
     )
     assert not unknown, (
@@ -554,7 +554,7 @@ def test_failed_force_install_preserves_the_existing_skill(tmp_path, monkeypatch
         (destination / SKILL_FILE).write_bytes(b"partial")
         raise OSError("No space left on device")
 
-    monkeypatch.setattr(skills_module, "_materialize", exploding)
+    monkeypatch.setattr(skills_module, "materialize", exploding)
     with pytest.raises(SkillError, match="Could not install skill"):
         install_skill(SKILL_NAME, tmp_path, force=True)
 
@@ -570,7 +570,7 @@ def test_failed_first_install_leaves_no_staging_directory(tmp_path, monkeypatch)
     def exploding(skill, destination):
         raise OSError("boom")
 
-    monkeypatch.setattr(skills_module, "_materialize", exploding)
+    monkeypatch.setattr(skills_module, "materialize", exploding)
     with pytest.raises(SkillError):
         install_skill(SKILL_NAME, tmp_path)
     assert list(tmp_path.iterdir()) == []
@@ -587,7 +587,7 @@ def test_materialize_refuses_unsafe_relative_paths(tmp_path):
         declared_name="x",
     )
     with pytest.raises(SkillError, match="unsafe path"):
-        skills_module._materialize(hostile, tmp_path / "dest")
+        skills_module.materialize(hostile, tmp_path / "dest")
 
 
 # -- documented configs and constructor arguments must be real --------------------
@@ -597,7 +597,7 @@ def test_materialize_refuses_unsafe_relative_paths(tmp_path):
 # wrong, so an agent copying the snippet gets an exception anyway.
 
 
-def _code_blocks(text: str, language: str) -> list[str]:
+def code_blocks(text: str, language: str) -> list[str]:
     return re.findall(rf"```{language}\n(.*?)```", text, re.DOTALL)
 
 
@@ -612,7 +612,7 @@ def test_documented_training_configs_parse():
     for source in skill.files:
         if not source.endswith(".md"):
             continue
-        for block in _code_blocks(skill.read(source), "yaml"):
+        for block in code_blocks(skill.read(source), "yaml"):
             raw = yaml.safe_load(block)
             if not isinstance(raw, dict) or "target" not in raw:
                 continue  # not a training config
@@ -634,7 +634,7 @@ def test_documented_llmjudge_providers_are_registered():
     for source in skill.files:
         if not source.endswith(".md"):
             continue
-        code = "\n".join(_code_blocks(skill.read(source), "python"))
+        code = "\n".join(code_blocks(skill.read(source), "python"))
         for name in re.findall(r'LLMJudge\(\s*"([^"]+)"', code):
             assert name in registered, (
                 f"{source} documents LLMJudge({name!r}), which is not a registered "
@@ -650,7 +650,7 @@ def test_documented_get_judge_providers_resolve():
     for source in skill.files:
         if not source.endswith(".md"):
             continue
-        code = "\n".join(_code_blocks(skill.read(source), "python"))
+        code = "\n".join(code_blocks(skill.read(source), "python"))
         for name in re.findall(r'get_judge\(\s*"([^"]+)"', code):
             assert name in JUDGE_REGISTRY, f"{source}: unknown judge provider {name!r}"
 
@@ -671,7 +671,7 @@ def test_documented_policy_conditions_are_evaluable(caplog):
     for source in skill.files:
         if not source.endswith(".md"):
             continue
-        code = "\n".join(_code_blocks(skill.read(source), "python"))
+        code = "\n".join(code_blocks(skill.read(source), "python"))
         for cond in re.findall(r'condition="([^"]+)"', code):
             conditions.append((source, cond))
     assert conditions, "expected documented policy conditions in the skill"
@@ -711,7 +711,7 @@ def test_adapter_recipe_uses_state_scoped_policy_conditions():
     `message`-scoped condition never fires there.
     """
     skill = get_skill(SKILL_NAME)
-    for block in _code_blocks(skill.read(), "python"):
+    for block in code_blocks(skill.read(), "python"):
         if "wrap_agent(" not in block:
             continue
         for cond in re.findall(r'condition="([^"]+)"', block):
@@ -734,7 +734,7 @@ def test_documented_guarded_agent_recipe_runs_as_written():
     import io
 
     skill = get_skill(SKILL_NAME)
-    blocks = [b for b in _code_blocks(skill.read(), "python") if "wrap_agent(" in b]
+    blocks = [b for b in code_blocks(skill.read(), "python") if "wrap_agent(" in b]
     assert len(blocks) == 1, f"expected one guarded-agent snippet, found {len(blocks)}"
 
     class _StubGraph:
@@ -785,10 +785,10 @@ def test_documented_config_driven_guardrails_recipe_runs_as_written(tmp_path, mo
     skill = get_skill(SKILL_NAME)
     reference = skill.read("references/guardrails.md")
 
-    config = json.loads(_code_blocks(reference, "json")[0])
+    config = json.loads(code_blocks(reference, "json")[0])
     (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
 
-    block = [b for b in _code_blocks(reference, "python") if "config.json" in b]
+    block = [b for b in code_blocks(reference, "python") if "config.json" in b]
     assert len(block) == 1, "expected one config-driven recipe"
 
     monkeypatch.chdir(tmp_path)
@@ -834,7 +834,7 @@ def test_documented_training_config_parameters_reference_declared_components():
     for source in skill.files:
         if not source.endswith(".md"):
             continue
-        for block in _code_blocks(skill.read(source), "yaml"):
+        for block in code_blocks(skill.read(source), "yaml"):
             raw = yaml.safe_load(block)
             if not isinstance(raw, dict) or "target" not in raw:
                 continue
@@ -872,7 +872,7 @@ def test_documented_integration_factories_all_exist():
 def test_documented_field_metrics_recipe_runs_as_written():
     """Execute the structured-scoring block from SKILL.md verbatim."""
     skill = get_skill(SKILL_NAME)
-    blocks = [b for b in _code_blocks(skill.read(), "python") if "field_metrics(" in b]
+    blocks = [b for b in code_blocks(skill.read(), "python") if "field_metrics(" in b]
     assert blocks, "the field_metrics recipe vanished from SKILL.md"
 
     class _Envelope:
@@ -974,7 +974,7 @@ def test_documented_output_extractor_values_are_usable():
 # -- an installed skill has to say which version it is -------------------------
 
 
-def _install(tmp_path):
+def install(tmp_path):
     from adapt_agent.skills import install_skill
 
     return install_skill("adapt-agent", root=tmp_path)
@@ -994,7 +994,7 @@ def test_an_install_records_the_version_that_made_it(tmp_path) -> None:
     from adapt_agent import __version__
     from adapt_agent.skills import installed_skill
 
-    result = _install(tmp_path)
+    result = install(tmp_path)
     assert result.version == __version__
 
     manifest = json.loads((result.path / MANIFEST_FILE).read_text(encoding="utf-8"))
@@ -1015,7 +1015,7 @@ def test_the_manifest_is_not_mistaken_for_skill_content(tmp_path) -> None:
     So it stays out of `files`, and its name keeps it out of the way of any
     agent scanning the directory for `SKILL.md`.
     """
-    result = _install(tmp_path)
+    result = install(tmp_path)
     assert MANIFEST_FILE not in result.files
     assert MANIFEST_FILE.startswith(".")
     assert (result.path / "SKILL.md").exists()
@@ -1038,7 +1038,7 @@ def test_status_separates_the_three_unhappy_answers(tmp_path) -> None:
     assert (missing.present, missing.stale, missing.unknown) == (False, False, False)
     assert not missing.current
 
-    result = _install(tmp_path)
+    result = install(tmp_path)
     fresh = skill_status("adapt-agent", root=tmp_path)
     assert fresh.current
     assert fresh.installed_version == __version__
@@ -1069,7 +1069,7 @@ def test_a_local_edit_is_reported_but_is_not_staleness(tmp_path) -> None:
     from adapt_agent import __version__
     from adapt_agent.skills import skill_status
 
-    result = _install(tmp_path)
+    result = install(tmp_path)
     skill_md = result.path / "SKILL.md"
     skill_md.write_text(skill_md.read_text(encoding="utf-8") + "\nlocal\n", encoding="utf-8")
 
@@ -1090,7 +1090,7 @@ def test_a_file_deleted_since_install_counts_as_modified(tmp_path) -> None:
     """
     from adapt_agent.skills import skill_status
 
-    result = _install(tmp_path)
+    result = install(tmp_path)
     doomed = sorted(f for f in result.skill.files if f != "SKILL.md")[0]
     (result.path / doomed).unlink()
 
@@ -1110,7 +1110,7 @@ def test_a_damaged_manifest_reads_as_unknown_rather_than_raising(tmp_path) -> No
     """
     from adapt_agent.skills import installed_skill, skill_status
 
-    result = _install(tmp_path)
+    result = install(tmp_path)
     path = result.path / MANIFEST_FILE
     for damaged in ("{not json", "[]", '"a string"', "{}", '{"skill": "adapt-agent"}', ""):
         path.write_text(damaged, encoding="utf-8")
@@ -1124,7 +1124,7 @@ def test_reinstalling_replaces_a_stale_manifest(tmp_path) -> None:
 
     from adapt_agent.skills import install_skill, skill_status
 
-    result = _install(tmp_path)
+    result = install(tmp_path)
     path = result.path / MANIFEST_FILE
     manifest = json.loads(path.read_text(encoding="utf-8"))
     manifest["version"] = "0.2.0"

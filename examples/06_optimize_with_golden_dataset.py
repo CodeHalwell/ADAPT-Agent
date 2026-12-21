@@ -105,7 +105,7 @@ def orchestrator(question: str) -> str:
     return specialist_lookup(country)
 
 
-def _response_of(prompt: str) -> str:
+def response_of(prompt: str) -> str:
     """The text inside the judge prompt's ``<response>`` fence."""
     return prompt.split("<response>")[-1].split("</response>")[0].strip()
 
@@ -116,7 +116,7 @@ def scoring_judge_stub(prompt: str, system: str | None = None) -> str:
     Grades higher when the response is a single clean word.
     Real usage: ``LLMJudge("anthropic")`` or any provider.
     """
-    response = _response_of(prompt)
+    response = response_of(prompt)
     score = 9 if response and " " not in response else 2
     return f'{{"score": {score}, "pass": {str(score >= 6).lower()}, "reasoning": "auto"}}'
 

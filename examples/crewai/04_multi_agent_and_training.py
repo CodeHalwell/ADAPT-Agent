@@ -96,7 +96,7 @@ class OfflineLLM(BaseLLM):
         super().__init__(model="offline/echo")
 
     def call(self, messages: Any, *args: Any, **kwargs: Any) -> str:
-        text = _stringify(messages)
+        text = stringify(messages)
         country = next((c for c in _FACTS if c in text), "")
         city = {
             "France": "Paris",
@@ -110,11 +110,11 @@ class OfflineLLM(BaseLLM):
         return f"After much research, the capital appears to be the great city of {city}."
 
 
-def _stringify(messages: Any) -> str:
+def stringify(messages: Any) -> str:
     if isinstance(messages, str):
         return messages
     if isinstance(messages, list):
-        return " ".join(_stringify(m) for m in messages)
+        return " ".join(stringify(m) for m in messages)
     if isinstance(messages, dict):
         return " ".join(str(v) for v in messages.values())
     return str(messages)
@@ -180,7 +180,7 @@ def run(question: str) -> str:
 # --------------------------------------------------------------------------- #
 # Offline judge: a deterministic stub usable both directly and via the YAML.   #
 # --------------------------------------------------------------------------- #
-def _extract_fence(text: str, label: str) -> str:
+def extract_fence(text: str, label: str) -> str:
     start, end = text.find(f"<{label}>"), text.find(f"</{label}>")
     return "" if start == -1 or end == -1 else text[start + len(label) + 2 : end].strip()
 
@@ -202,7 +202,7 @@ def judge_stub(prompt: str, system: str | None = None, **_: Any) -> str:
             'fact against a source", "rationale": "several failures cited the '
             'wrong capital"}]}'
         )
-    response = _extract_fence(prompt, "response")
+    response = extract_fence(prompt, "response")
     score = 9 if ":" in response and len(response.split()) <= 4 else 3
     return f'{{"score": {score}, "pass": {str(score >= 6).lower()}, "reasoning": "auto"}}'
 
@@ -226,7 +226,7 @@ class StubProvider(ModelProvider):
 register_provider("stub", StubProvider)
 
 
-def _reset_crew() -> None:
+def reset_crew() -> None:
     """Rebuild the module-level crew so a fresh run starts from the baseline."""
     global CREW, _LLM, _WRITER
     CREW, _LLM, _WRITER = build_crew()
@@ -298,7 +298,7 @@ def main() -> None:
     # === Part C: the SAME run as a declarative config ====================== #
     print("\n=== Optimize via a declarative training config ===")
     # Reset the crew so the declarative path starts from the loose baseline again.
-    _reset_crew()
+    reset_crew()
 
     from adapt_agent.optimization.config import (
         load_training_config,

@@ -25,10 +25,10 @@ from adapt_agent.optimization.providers import (
     OpenAIResponsesProvider,
     OpenRouterProvider,
     TogetherProvider,
-    _join_text_blocks,
     as_provider,
     available_providers,
     get_provider,
+    join_text_blocks,
     register_provider,
 )
 
@@ -269,11 +269,11 @@ def test_register_provider_rejects_non_type():
         register_provider("bad", lambda: None)
 
 
-# -- _join_text_blocks ---------------------------------------------------------
+# -- join_text_blocks ---------------------------------------------------------
 
 
 def test_join_text_blocks_str():
-    assert _join_text_blocks("hello") == "hello"
+    assert join_text_blocks("hello") == "hello"
 
 
 def test_join_text_blocks_list_of_objects():
@@ -281,11 +281,11 @@ def test_join_text_blocks_list_of_objects():
         def __init__(self, text):
             self.text = text
 
-    assert _join_text_blocks([Block("a"), Block("b")]) == "ab"
+    assert join_text_blocks([Block("a"), Block("b")]) == "ab"
 
 
 def test_join_text_blocks_list_of_dicts():
-    assert _join_text_blocks([{"text": "x"}, {"text": "y"}]) == "xy"
+    assert join_text_blocks([{"text": "x"}, {"text": "y"}]) == "xy"
 
 
 def test_join_text_blocks_mixed_and_skips_non_text():
@@ -294,11 +294,11 @@ def test_join_text_blocks_mixed_and_skips_non_text():
             self.text = text
 
     blocks = [Block("a"), {"text": "b"}, {"no_text": 1}, object()]
-    assert _join_text_blocks(blocks) == "ab"
+    assert join_text_blocks(blocks) == "ab"
 
 
 def test_join_text_blocks_fallback_str():
-    assert _join_text_blocks(42) == "42"
+    assert join_text_blocks(42) == "42"
 
 
 # -- Vendor providers with INJECTED fake clients -------------------------------
@@ -599,7 +599,7 @@ class _Sent(Exception):
     """Stops a fake client once it has recorded the request."""
 
 
-def _claude_turn_with_a_tool_result():
+def claude_turn_with_a_tool_result():
     """A turn Anthropic produced, every block carrying its raw JSON, and its result."""
     from adapt_agent.core.messages import (
         Message,
@@ -639,7 +639,7 @@ def test_responses_requests_are_stateless_and_rebuild_another_providers_turn():
         client=SimpleNamespace(responses=SimpleNamespace(create=create))
     )
     with pytest.raises(_Sent):
-        provider.respond(_claude_turn_with_a_tool_result())
+        provider.respond(claude_turn_with_a_tool_result())
     (request,) = seen
     # Nothing is kept on OpenAI's side unless asked; reasoning comes back encrypted.
     assert request["store"] is False
@@ -721,7 +721,7 @@ def test_gemini_requests_drop_another_providers_raw_blocks():
         client=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
     )
     with pytest.raises(_Sent):
-        provider.respond(_claude_turn_with_a_tool_result())
+        provider.respond(claude_turn_with_a_tool_result())
     (request,) = seen
     assert request["contents"][1] == {
         "role": "model",
@@ -976,7 +976,7 @@ def test_call_with_sampling_retry_helper_strips_only_sampling_keys():
             raise ValueError("400 invalid_request: temperature unsupported")
         return "done"
 
-    result = P._call_with_sampling_retry(fn, {"model": "m", "temperature": 0.3, "max_tokens": 5})
+    result = P.call_with_sampling_retry(fn, {"model": "m", "temperature": 0.3, "max_tokens": 5})
     assert result == "done"
     assert seen[1] == {"model": "m", "max_tokens": 5}
 
@@ -1112,7 +1112,7 @@ def test_join_text_blocks_skips_thinking_and_tool_blocks():
         {"type": "web_search_tool_result", "text": "nor me"},
         _Block("text", text="answer"),
     ]
-    assert _join_text_blocks(blocks) == "answer"
+    assert join_text_blocks(blocks) == "answer"
 
 
 def test_usage_is_recorded_and_accumulated():
@@ -1163,7 +1163,7 @@ class _RejectingCompletions:
         return FakeOpenAIResponse("hello")
 
 
-def _rejecting_openai(rejected):
+def rejecting_openai(rejected):
     client = FakeOpenAIClient()
     client.chat.completions = _RejectingCompletions(rejected)
     return client
@@ -1181,7 +1181,7 @@ def test_openai_prefers_max_completion_tokens_and_gateways_keep_max_tokens():
 
 @pytest.mark.parametrize("rejected", ["max_completion_tokens", "max_tokens"])
 def test_openai_token_param_rejection_is_recovered_and_remembered(rejected):
-    client = _rejecting_openai(rejected)
+    client = rejecting_openai(rejected)
     cls = OpenAIProvider if rejected == "max_completion_tokens" else GroqProvider
     p = cls("some-model", client=client)
     assert p.complete("a") == "hello"
@@ -1192,7 +1192,7 @@ def test_openai_token_param_rejection_is_recovered_and_remembered(rejected):
 
 
 def test_openai_temperature_rejection_is_remembered():
-    client = _rejecting_openai("temperature")
+    client = rejecting_openai("temperature")
     p = OpenAIProvider(client=client)
     p.complete("a")
     p.complete("b")

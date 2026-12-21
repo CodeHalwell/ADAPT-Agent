@@ -27,7 +27,7 @@ from typing import Any, cast
 from adapt_agent.adapters._governed import GovernedAdapter, Runner, _extract_prompt
 
 
-def _is_sdk_client(agent: Any) -> bool:
+def is_sdk_client(agent: Any) -> bool:
     """Whether ``agent`` looks like a ``ClaudeSDKClient`` (duck-typed, no import).
 
     A client's ``query`` only *sends* the prompt and returns ``None``; the answer
@@ -41,7 +41,7 @@ def _is_sdk_client(agent: Any) -> bool:
     )
 
 
-def _client_runner(client: Any) -> Callable[..., AsyncIterator[Any]]:
+def client_runner(client: Any) -> Callable[..., AsyncIterator[Any]]:
     async def run(*, prompt: str, **run_kwargs: Any) -> AsyncIterator[Any]:
         # ``run_kwargs`` are the client's own ``query`` arguments (``session_id``).
         await client.query(prompt, **run_kwargs)
@@ -82,8 +82,8 @@ class ClaudeAgentSDKAdapter(GovernedAdapter):
     operation = "claude_agent.query"
 
     def _resolve_runner(self, agent: Any) -> Runner | None:
-        if _is_sdk_client(agent):
-            return cast(Runner, _client_runner(agent))
+        if is_sdk_client(agent):
+            return cast(Runner, client_runner(agent))
         return super()._resolve_runner(agent)
 
     def _prepare_input(self, payload: dict[str, Any]) -> Any:

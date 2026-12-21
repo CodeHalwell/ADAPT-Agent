@@ -50,7 +50,7 @@ _MAX_ID_LENGTH = 256
 _TRUNCATION_MARK = "...[truncated]"
 
 
-def _escape_char(match: re.Match[str]) -> str:
+def escape_char(match: re.Match[str]) -> str:
     char = match.group()
     named = _NAMED_ESCAPES.get(char)
     if named is not None:
@@ -67,10 +67,10 @@ def escape_text(text: str) -> str:
     """
     if _UNSAFE_CHARS_RE.search(text) is None:  # the common case: nothing to do
         return text
-    return _UNSAFE_CHARS_RE.sub(_escape_char, text)
+    return _UNSAFE_CHARS_RE.sub(escape_char, text)
 
 
-def _truncate(text: str, limit: int) -> str:
+def truncate(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     if limit <= len(_TRUNCATION_MARK):
@@ -136,7 +136,7 @@ def describe_error(exc: BaseException, limit: int = 200) -> str:
 
     name = type(exc).__name__
     if isinstance(exc, SecurityBlockedError):
-        labels = _distinct_labels(getattr(exc, "threats", None))
+        labels = distinct_labels(getattr(exc, "threats", None))
         text = f"{name}: {', '.join(labels)}" if labels else name
         return text[: max(limit, 0)]
     if isinstance(exc, MissingDependencyError):
@@ -150,7 +150,7 @@ def describe_error(exc: BaseException, limit: int = 200) -> str:
 _SAFE_LABEL_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 
 
-def _distinct_labels(threats: Any) -> list[str]:
+def distinct_labels(threats: Any) -> list[str]:
     """Threat labels fit to leave the process, each once, in order."""
     labels: dict[str, None] = {}
     if not isinstance(threats, (list, tuple)):
@@ -165,11 +165,11 @@ def _distinct_labels(threats: Any) -> list[str]:
     return list(labels)
 
 
-def _now() -> str:
+def now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _new_span_id() -> str:
+def new_span_id() -> str:
     # Not a secret: correlation only. getrandbits is what the OpenTelemetry SDK
     # itself uses for span ids, and is several times cheaper than uuid4.
     return f"{random.getrandbits(64):016x}"
@@ -268,11 +268,11 @@ class ChatSpan:
         self.stop_reason = stop if isinstance(stop, str) and stop else None
         usage = getattr(response, "usage", None)
         if usage is not None:
-            self.input_tokens = _count(getattr(usage, "input_tokens", None))
-            self.output_tokens = _count(getattr(usage, "output_tokens", None))
+            self.input_tokens = count(getattr(usage, "input_tokens", None))
+            self.output_tokens = count(getattr(usage, "output_tokens", None))
 
 
-def _count(value: Any) -> int | None:
+def count(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
     return value
@@ -432,14 +432,14 @@ class AgentObserver:
             except Exception:  # noqa: BLE001 - fail closed on a broken hook
                 logger.warning("AgentObserver redactor raised; text withheld", exc_info=True)
                 return "[redaction failed]"
-        return _truncate(escape_text(text), limit)
+        return truncate(escape_text(text), limit)
 
     @staticmethod
     def _clean_id(value: Any) -> str:
         """Escape and cap an identifier. Identifiers are never redacted."""
         if not isinstance(value, str):
             value = AgentObserver._stringify(value)
-        return _truncate(escape_text(value[: _MAX_ID_LENGTH * 2]), _MAX_ID_LENGTH)
+        return truncate(escape_text(value[: _MAX_ID_LENGTH * 2]), _MAX_ID_LENGTH)
 
     @staticmethod
     def _stringify(value: Any) -> str:
@@ -538,11 +538,11 @@ class AgentObserver:
         from_otel = self.otel
         record: dict[str, Any] = {
             "trace_id": self._clean_id(trace_id),
-            "span_id": _new_span_id(),
+            "span_id": new_span_id(),
             "parent_id": None if parent_id is None else self._clean_id(parent_id),
             "agent_id": self._clean_id(agent_id),
             "operation": self._clean_id(operation),
-            "start_time": _now(),
+            "start_time": now(),
             "end_time": None,
             "duration_ms": None,
             "metadata": self._clean_metadata(metadata),
@@ -677,7 +677,7 @@ class AgentObserver:
                 handle = self._spans.pop(trace_id, None)
             else:
                 start_ns = self._clock.pop(trace_id, None)
-                trace["end_time"] = _now()
+                trace["end_time"] = now()
                 if start_ns is not None:
                     trace["duration_ms"] = round((end_ns - start_ns) / 1e6, 3)
                 trace["status"] = self._clean_id(status)
@@ -768,12 +768,12 @@ class AgentObserver:
         labels = self._clean_threats(threats)
         error_type = type(error).__name__ if error is not None else "blocked"
         record: dict[str, Any] = {
-            "span_id": _new_span_id(),
+            "span_id": new_span_id(),
             "parent_id": None if parent_id is None else self._clean_id(parent_id),
             "agent_id": self._clean_id(agent_id),
             "operation": self._clean_id(operation),
             "stage": self._clean_id(stage),
-            "time": _now(),
+            "time": now(),
             "threats": labels,
             "decision": "allow" if report_only else "block",
             "report_only": bool(report_only),
@@ -869,7 +869,7 @@ class AgentObserver:
         handle_span = ToolSpan(
             self._clean_id(agent_id),
             self._clean_id(tool_name),
-            _new_span_id(),
+            new_span_id(),
             None if parent_id is None else self._clean_id(parent_id),
             None if tool_call_id is None else self._clean_id(tool_call_id),
         )
@@ -896,7 +896,7 @@ class AgentObserver:
             ids = self._otel_call(bridge.ids, handle) if handle is not None else None
             if ids is not None:
                 handle_span.span_id = ids[1]
-        started_at = _now()
+        started_at = now()
         start_ns = time.perf_counter_ns()
         try:
             yield handle_span
@@ -992,7 +992,7 @@ class AgentObserver:
             "status": status,
             "error_type": error_type,
             "start_time": started_at,
-            "end_time": _now(),
+            "end_time": now(),
             "duration_ms": round((time.perf_counter_ns() - start_ns) / 1e6, 3),
             "metadata": self._clean_metadata(metadata),
         }
@@ -1080,7 +1080,7 @@ class AgentObserver:
             None if provider is None else self._clean_id(provider),
             self._clean_id(operation),
             None if purpose is None else self._clean_id(purpose),
-            _new_span_id(),
+            new_span_id(),
             None if parent_id is None else self._clean_id(parent_id),
         )
         bridge = self.otel
@@ -1107,7 +1107,7 @@ class AgentObserver:
             ids = self._otel_call(bridge.ids, handle) if handle is not None else None
             if ids is not None:
                 handle_span.span_id = ids[1]
-        started_at = _now()
+        started_at = now()
         start_ns = time.perf_counter_ns()
         try:
             yield handle_span
@@ -1147,7 +1147,7 @@ class AgentObserver:
             "status": status,
             "error_type": error_type,
             "start_time": started_at,
-            "end_time": _now(),
+            "end_time": now(),
             "duration_ms": round((time.perf_counter_ns() - start_ns) / 1e6, 3),
             "metadata": self._clean_metadata(metadata),
         }
@@ -1237,7 +1237,7 @@ class AgentObserver:
         event: dict[str, Any] = {
             "event_type": self._clean_id(event_type),
             "description": self._clean(description, self.max_text_length),
-            "timestamp": _now(),
+            "timestamp": now(),
             "metadata": self._clean_metadata(metadata),
         }
 
@@ -1278,7 +1278,7 @@ class AgentObserver:
             "level": self._clean_id(level),
             "message": self._clean(message, self.max_text_length),
             "agent_id": None if agent_id is None else self._clean_id(agent_id),
-            "timestamp": _now(),
+            "timestamp": now(),
             "metadata": self._clean_metadata(metadata),
         }
         with self._lock:

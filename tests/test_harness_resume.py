@@ -77,21 +77,21 @@ class Desk:
         return [self.lookup, self.refund, self.ask_human]
 
 
-def _gate(**policy: Any) -> GovernanceGate:
+def gate(**policy: Any) -> GovernanceGate:
     policy.setdefault("require_approval", ["refund"])
     return GovernanceGate(tool_policy=ToolPolicy(**policy))
 
 
-def _agent(desk: Desk, script: Any, **kw: Any) -> tuple[Agent, ScriptedProvider]:
+def make_agent(desk: Desk, script: Any, **kw: Any) -> tuple[Agent, ScriptedProvider]:
     model = script if isinstance(script, ScriptedProvider) else ScriptedProvider(script)
     kw.setdefault("tools", desk.tools)
-    kw.setdefault("gate", _gate())
+    kw.setdefault("gate", gate())
     kw.setdefault("approve", DEFER)
     kw.setdefault("name", "desk")
     return Agent(model=model, **kw), model
 
 
-def _refund_turn() -> Any:
+def refund_turn() -> Any:
     return tool_calls(
         call_tool("lookup", {"order_id": "1"}, id="a"),
         call_tool("refund", {"order_id": "1"}, id="b"),
@@ -99,7 +99,7 @@ def _refund_turn() -> Any:
     )
 
 
-def _answered(messages: list[Message]) -> bool:
+def answered(messages: list[Message]) -> bool:
     """Whether every tool call in ``messages`` has exactly one answer, next."""
     for k, message in enumerate(messages):
         if message.role != "assistant" or not message.tool_calls:
@@ -148,7 +148,7 @@ class SecretGate(GovernanceGate):
 
 def test_defer_pauses_a_call_that_needs_approval_and_resume_runs_it() -> None:
     desk = Desk()
-    agent, model = _agent(desk, [_refund_turn(), reply("Refunded.")])
+    agent, model = make_agent(desk, [refund_turn(), reply("Refunded.")])
     paused = agent.run("Refund order 1")
 
     assert paused.stop_reason == "awaiting_approval" and "awaiting_approval" in RUN_STOP_REASONS
@@ -180,7 +180,7 @@ def test_defer_pauses_a_call_that_needs_approval_and_resume_runs_it() -> None:
     answers = model.requests[1].messages[-1].tool_results
     assert [r.tool_use_id for r in answers] == ["a", "b", "c"]
     assert answers[1].content == "refunded 1"
-    assert _answered(done.messages) and len(done.messages) == 4
+    assert answered(done.messages) and len(done.messages) == 4
     assert [c.result for c in done.trajectory.tool_calls] == [
         "order 1 has shipped",
         "refunded 1",
@@ -193,7 +193,7 @@ def test_defer_pauses_a_call_that_needs_approval_and_resume_runs_it() -> None:
 
 def test_a_denied_call_is_answered_as_not_approved() -> None:
     desk = Desk()
-    agent, model = _agent(desk, [_refund_turn(), reply("I could not refund it.")])
+    agent, model = make_agent(desk, [refund_turn(), reply("I could not refund it.")])
     paused = agent.run("Refund order 1")
     done = agent.resume(paused, decisions={"b": False})
     assert ("refund", {"order_id": "1"}) not in desk.ran
@@ -207,7 +207,7 @@ def test_a_denied_call_is_answered_as_not_approved() -> None:
 @pytest.mark.parametrize("approve", [None, False])
 def test_without_defer_an_ask_with_no_approver_is_still_refused(approve: Any) -> None:
     desk = Desk()
-    agent, model = _agent(desk, [_refund_turn(), reply("ok")], approve=approve)
+    agent, model = make_agent(desk, [refund_turn(), reply("ok")], approve=approve)
     result = agent.run("Refund order 1")
     assert result.stop_reason == "end_turn" and result.pending == ()
     assert ("refund", {"order_id": "1"}) not in desk.ran
@@ -270,7 +270,7 @@ def test_calls_that_cannot_be_named_are_answered_rather_than_waiting() -> None:
         ),
         reply("ok"),
     ]
-    agent, model = _agent(desk, script)
+    agent, model = make_agent(desk, script)
     paused = agent.run("go")
     assert [p.id for p in paused.pending] == ["dup"]
     done = agent.resume(paused, decisions={"dup": True})
@@ -290,11 +290,11 @@ def test_a_limit_in_the_paused_turn_answers_the_waiting_call_instead() -> None:
         ),
         reply("ok"),
     ]
-    agent, model = _agent(desk, script, max_tool_calls=1)
+    agent, model = make_agent(desk, script, max_tool_calls=1)
     result = agent.run("go")
     assert result.stop_reason == "max_tool_calls" and result.pending == ()
     assert result.checkpoint is None and desk.ran == []
-    assert _answered(result.messages)
+    assert answered(result.messages)
     refund_answer = result.messages[-1].tool_results[0]
     assert "tool-call limit" in refund_answer.content
     assert [(v.tool_use_id, v.approved) for v in result.decisions] == [("b", False)]
@@ -303,7 +303,7 @@ def test_a_limit_in_the_paused_turn_answers_the_waiting_call_instead() -> None:
 # -- what resume takes --------------------------------------------------------------------
 
 
-def _paused_with_both(desk: Desk) -> tuple[Agent, ScriptedProvider, RunResult]:
+def paused_with_both(desk: Desk) -> tuple[Agent, ScriptedProvider, RunResult]:
     script = [
         tool_calls(
             call_tool("refund", {"order_id": "1"}, id="b"),
@@ -311,7 +311,7 @@ def _paused_with_both(desk: Desk) -> tuple[Agent, ScriptedProvider, RunResult]:
         ),
         reply("done"),
     ]
-    agent, model = _agent(desk, script)
+    agent, model = make_agent(desk, script)
     paused = agent.run("go")
     assert [(p.id, p.kind) for p in paused.pending] == [("b", "approval"), ("h", "deferred")]
     return agent, model, paused
@@ -335,7 +335,7 @@ def test_decisions_and_results_must_answer_exactly_the_waiting_calls(
     decisions: Any, results: Any, words: str
 ) -> None:
     desk = Desk()
-    agent, model, paused = _paused_with_both(desk)
+    agent, model, paused = paused_with_both(desk)
     with pytest.raises(ValueError, match=words):
         agent.resume(paused, decisions=decisions, results=results)
     assert desk.ran == [] and len(model.requests) == 1  # nothing ran
@@ -348,7 +348,7 @@ def test_a_checkpoint_with_nothing_pending_takes_no_decisions() -> None:
     def down(request: Any) -> Any:
         raise ConnectionError("provider down")
 
-    agent, model = _agent(
+    agent, model = make_agent(
         desk,
         [tool_calls(call_tool("lookup", {"order_id": "1"}, id="a")), down, reply("ok")],
         checkpoints=store,
@@ -365,13 +365,13 @@ def test_a_checkpoint_with_nothing_pending_takes_no_decisions() -> None:
 
 def test_only_the_agent_that_ran_it_can_resume_it() -> None:
     desk = Desk()
-    agent, _, paused = _paused_with_both(desk)
+    agent, _, paused = paused_with_both(desk)
     record = paused.checkpoint.to_record()  # type: ignore[union-attr]
 
-    other, _ = _agent(desk, [reply("x")], name="someone-else")
+    other, _ = make_agent(desk, [reply("x")], name="someone-else")
     with pytest.raises(ValueError, match="was run by agent 'desk'"):
         other.resume(record, decisions={"b": True}, results={"h": 1})
-    no_refund, _ = _agent(desk, [reply("x")], tools=[desk.lookup, desk.ask_human])
+    no_refund, _ = make_agent(desk, [reply("x")], tools=[desk.lookup, desk.ask_human])
     with pytest.raises(ValueError, match="does not offer"):
         no_refund.resume(record, decisions={"b": True}, results={"h": 1})
 
@@ -380,7 +380,7 @@ def test_only_the_agent_that_ran_it_can_resume_it() -> None:
         """Not deferred."""
         return "now"
 
-    not_deferred, _ = _agent(desk, [reply("x")], tools=[desk.refund, ask_human])
+    not_deferred, _ = make_agent(desk, [reply("x")], tools=[desk.refund, ask_human])
     with pytest.raises(ValueError, match="not a deferred tool"):
         not_deferred.resume(record, decisions={"b": True}, results={"h": 1})
     assert desk.ran == []
@@ -388,13 +388,13 @@ def test_only_the_agent_that_ran_it_can_resume_it() -> None:
 
 def test_what_cannot_be_resumed_is_refused() -> None:
     desk = Desk()
-    agent, _ = _agent(desk, [reply("hi")])
+    agent, _ = make_agent(desk, [reply("hi")])
     finished = agent.run("hi")
     with pytest.raises(ValueError, match="only a paused run"):
         agent.resume(finished)
     with pytest.raises(TypeError, match="not str"):
         agent.resume("run-id")  # type: ignore[arg-type]
-    _, _, paused = _paused_with_both(desk)
+    _, _, paused = paused_with_both(desk)
     record = paused.checkpoint.to_record()  # type: ignore[union-attr]
     assert (record["format"], record["version"]) == (CHECKPOINT_FORMAT, CHECKPOINT_VERSION)
     with pytest.raises(ValueError, match="version 2 is not supported"):
@@ -426,11 +426,11 @@ def test_an_approved_call_is_checked_by_the_gate_again(
     policy: dict[str, Any], runs: bool, verdict: tuple[str, Any]
 ) -> None:
     desk = Desk()
-    agent, _ = _agent(desk, [_refund_turn()])
+    agent, _ = make_agent(desk, [refund_turn()])
     paused = agent.run("Refund order 1")
     record = paused.checkpoint.to_record()  # type: ignore[union-attr]
     # Resumed by an agent built the same way, whose gate has changed since.
-    later, model = _agent(desk, [reply("done")], gate=_gate(**policy))
+    later, model = make_agent(desk, [reply("done")], gate=gate(**policy))
     done = later.resume(record, decisions={"b": True})
     assert (("refund", {"order_id": "1"}) in desk.ran) is runs
     (call,) = [v for v in done.decisions if v.tool_use_id == "b" and v.phase == "call"]
@@ -452,7 +452,7 @@ def test_the_recheck_sees_the_arguments_the_call_was_paused_with() -> None:
     hooks = Hooks(
         before_tool=lambda ctx, call: {"order_id": "7"} if call.name == "refund" else None
     )
-    agent, _ = _agent(
+    agent, _ = make_agent(
         desk,
         [tool_calls(call_tool("refund", {"order_id": "1"}, id="b")), reply("ok")],
         gate=gate,
@@ -476,9 +476,9 @@ def test_the_restored_history_is_screened_again() -> None:
                 raise SecurityBlockedError("poisoned", ["poison"])
             return super().review_input(input_data, state=state)
 
-    agent, model = _agent(
+    agent, model = make_agent(
         desk,
-        [_refund_turn(), reply("done")],
+        [refund_turn(), reply("done")],
         gate=Poison(tool_policy=ToolPolicy(require_approval=["refund"])),
     )
     paused = agent.run("Refund order 1")
@@ -542,10 +542,10 @@ def test_a_deferred_result_goes_through_the_hooks_and_the_result_check() -> None
 
 def test_the_gate_checks_a_deferred_call_before_it_waits() -> None:
     desk = Desk()
-    agent, model = _agent(
+    agent, model = make_agent(
         desk,
         [tool_calls(call_tool("ask_human", {"question": "q"}, id="h")), reply("ok")],
-        gate=_gate(deny=["ask_human"]),
+        gate=gate(deny=["ask_human"]),
     )
     result = agent.run("go")
     assert result.stop_reason == "end_turn" and result.pending == ()
@@ -554,10 +554,10 @@ def test_the_gate_checks_a_deferred_call_before_it_waits() -> None:
 
 def test_a_deferred_call_that_needs_approval_waits_twice() -> None:
     desk = Desk()
-    agent, model = _agent(
+    agent, model = make_agent(
         desk,
         [tool_calls(call_tool("ask_human", {"question": "q"}, id="h")), reply("ok")],
-        gate=_gate(require_approval=["ask_human"]),
+        gate=gate(require_approval=["ask_human"]),
     )
     paused = agent.run("go")
     assert [(p.id, p.kind) for p in paused.pending] == [("h", "approval")]
@@ -573,10 +573,10 @@ def test_a_deferred_call_that_needs_approval_waits_twice() -> None:
 
 def test_a_deferred_call_an_approver_approves_waits_once() -> None:
     desk = Desk()
-    agent, _ = _agent(
+    agent, _ = make_agent(
         desk,
         [tool_calls(call_tool("ask_human", {"question": "q"}, id="h")), reply("ok")],
-        gate=_gate(require_approval=["ask_human"]),
+        gate=gate(require_approval=["ask_human"]),
         approve=True,
     )
     paused = agent.run("go")
@@ -587,7 +587,7 @@ def test_a_deferred_call_an_approver_approves_waits_once() -> None:
 # -- a sub-agent that does not wait (see test_harness_nested_pause.py for one that does) ---
 
 
-def _parent_of(child: Agent, script_text: str, **kw: Any) -> tuple[Agent, ScriptedProvider]:
+def parent_of(child: Agent, script_text: str, **kw: Any) -> tuple[Agent, ScriptedProvider]:
     model = ScriptedProvider(
         [tool_calls(call_tool("helper", {"input": "do it"}, id="s")), reply(script_text)]
     )
@@ -601,13 +601,13 @@ def test_a_sub_agents_ask_is_refused_when_it_does_not_wait(
     # approve=False keeps a sub-agent refusing under a parent that defers, and
     # without DEFER anywhere an ask with no approver is refused, as at the top.
     desk = Desk()
-    child, child_model = _agent(
+    child, child_model = make_agent(
         desk,
         [tool_calls(call_tool("refund", {"order_id": "1"}, id="b")), reply("could not refund")],
         name="child",
         approve=child_approve,
     )
-    parent, parent_model = _parent_of(child, "done", approve=parent_approve)
+    parent, parent_model = parent_of(child, "done", approve=parent_approve)
     result = parent.run("go")
     assert result.stop_reason == "end_turn" and result.pending == ()
     assert desk.ran == []
@@ -622,7 +622,7 @@ def test_a_checkpoint_is_put_at_each_turn_boundary_and_deleted_at_the_end() -> N
     desk = Desk()
     store = RecordingStore()
     marker = "deps-marker-9f1"
-    agent, _ = _agent(
+    agent, _ = make_agent(
         desk,
         [
             tool_calls(call_tool("lookup", {"order_id": "1"}, id="a")),
@@ -639,7 +639,7 @@ def test_a_checkpoint_is_put_at_each_turn_boundary_and_deleted_at_the_end() -> N
     for record in store.puts:
         checkpoint = Checkpoint(record)
         assert checkpoint.run_id == result.run_id and checkpoint.pending == ()
-        assert _answered(checkpoint.state().messages)
+        assert answered(checkpoint.state().messages)
         assert marker not in json.dumps(record)  # never the deps
     assert store.keys() == [] and store.deleted == [checkpoint_key(result.run_id)]
 
@@ -647,7 +647,7 @@ def test_a_checkpoint_is_put_at_each_turn_boundary_and_deleted_at_the_end() -> N
 def test_a_paused_run_is_kept_in_the_store_and_found_there_by_its_result() -> None:
     desk = Desk()
     store = RecordingStore()
-    agent, _ = _agent(desk, [_refund_turn(), reply("done")], checkpoints=store)
+    agent, _ = make_agent(desk, [refund_turn(), reply("done")], checkpoints=store)
     paused = agent.run("Refund order 1")
     assert store.keys() == [checkpoint_key(paused.run_id)]
     kept = agent.load_checkpoint(paused.run_id)
@@ -667,7 +667,7 @@ def test_a_store_that_fails_fails_the_run(caplog: pytest.LogCaptureFixture) -> N
             raise OSError("disk full")
 
     desk = Desk()
-    agent, _ = _agent(desk, [_refund_turn()], checkpoints=Broken())
+    agent, _ = make_agent(desk, [refund_turn()], checkpoints=Broken())
     with pytest.raises(OSError, match="disk full"):
         agent.run("go")
 
@@ -675,7 +675,7 @@ def test_a_store_that_fails_fails_the_run(caplog: pytest.LogCaptureFixture) -> N
         def delete(self, key: str) -> None:
             raise OSError("read-only")
 
-    agent, _ = _agent(
+    agent, _ = make_agent(
         desk,
         [tool_calls(call_tool("lookup", {"order_id": "1"}, id="a")), reply("done")],
         checkpoints=NoDelete(),
@@ -692,7 +692,7 @@ def test_a_run_that_fails_on_a_provider_error_resumes_from_its_last_checkpoint()
     def down(request: Any) -> Any:
         raise ConnectionError("provider down")
 
-    agent, model = _agent(
+    agent, model = make_agent(
         desk,
         [
             tool_calls(call_tool("lookup", {"order_id": "1"}, id="a"), usage=(10, 5)),
@@ -739,7 +739,7 @@ def test_a_run_whose_tool_crashes_resumes_with_the_spend_it_made() -> None:
             reply("done", usage=(10, 1)),
         ]
     )
-    agent, _ = _agent(
+    agent, _ = make_agent(
         desk, model, tools=[desk.lookup, explode], checkpoints=store, budget=Budget(tokens=1000)
     )
     with pytest.raises(Crash):
@@ -751,7 +751,7 @@ def test_a_run_whose_tool_crashes_resumes_with_the_spend_it_made() -> None:
     assert done.output == "done" and done.trajectory.tool_names == ["lookup"]
     # Every provider call counts, the one whose turn crashed included.
     assert (done.usage.input_tokens, done.usage.calls) == (30, 3)
-    assert _answered(done.messages) and len(done.messages) == 4
+    assert answered(done.messages) and len(done.messages) == 4
 
 
 # -- one run across stretches --------------------------------------------------------------
@@ -759,9 +759,9 @@ def test_a_run_whose_tool_crashes_resumes_with_the_spend_it_made() -> None:
 
 def test_max_turns_covers_the_whole_run() -> None:
     desk = Desk()
-    agent, _ = _agent(
+    agent, _ = make_agent(
         desk,
-        [_refund_turn(), tool_calls(call_tool("lookup", {"order_id": "9"}, id="d")), reply("x")],
+        [refund_turn(), tool_calls(call_tool("lookup", {"order_id": "9"}, id="d")), reply("x")],
         max_turns=2,
     )
     paused = agent.run("go")
@@ -771,7 +771,7 @@ def test_max_turns_covers_the_whole_run() -> None:
 
 def test_the_budget_covers_the_whole_run() -> None:
     desk = Desk()
-    agent, _ = _agent(
+    agent, _ = make_agent(
         desk,
         [
             tool_calls(call_tool("refund", {"order_id": "1"}, id="b"), usage=(40, 0)),
@@ -787,7 +787,7 @@ def test_the_budget_covers_the_whole_run() -> None:
 
 
 def test_max_seconds_bounds_each_stretch_and_waiting_is_not_counted() -> None:
-    turns = [_refund_turn(), reply("done")]
+    turns = [refund_turn(), reply("done")]
 
     def answer(request: Any) -> Any:
         # Long enough to measure on any clock: on Windows before Python 3.13,
@@ -796,7 +796,7 @@ def test_max_seconds_bounds_each_stretch_and_waiting_is_not_counted() -> None:
         return turns.pop(0)
 
     desk = Desk()
-    agent, _ = _agent(desk, answer, max_seconds=0.3)
+    agent, _ = make_agent(desk, answer, max_seconds=0.3)
     paused = agent.run("go")
     time.sleep(0.4)  # a person deciding
     started = time.monotonic()
@@ -821,7 +821,7 @@ def test_the_taint_carries_on_and_the_recheck_sees_it() -> None:
         return "page text"
 
     desk = Desk()
-    agent, _ = _agent(
+    agent, _ = make_agent(
         desk,
         [
             tool_calls(
@@ -844,7 +844,7 @@ def test_each_stretch_writes_one_log_record_and_has_its_own_trace(tmp_path: Path
     desk = Desk()
     observer = AgentObserver()
     log = RunLog(tmp_path / "runs.jsonl")
-    agent, _ = _agent(desk, [_refund_turn(), reply("done")], observer=observer, run_log=log)
+    agent, _ = make_agent(desk, [refund_turn(), reply("done")], observer=observer, run_log=log)
     paused = agent.run("go")
     done = agent.resume(paused, decisions={"b": True})
     lines = [json.loads(line) for line in Path(log.path).read_text().splitlines()]
@@ -872,7 +872,7 @@ def test_a_streamed_pause_resumes_from_the_store_without_withheld_text() -> None
         call_tool("refund", {"order_id": "1"}, id="b"),
         text="The SECRET plan is to refund.",
     )
-    agent, _ = _agent(
+    agent, _ = make_agent(
         desk,
         [turn, reply("Refunded.")],
         gate=SecretGate(tool_policy=ToolPolicy(require_approval=["refund"])),
@@ -901,10 +901,10 @@ def test_a_streamed_pause_resumes_from_the_store_without_withheld_text() -> None
 
 def test_an_agent_that_can_pause_streams_only_with_a_store() -> None:
     desk = Desk()
-    agent, _ = _agent(desk, [reply("x")])
+    agent, _ = make_agent(desk, [reply("x")])
     with pytest.raises(ValueError, match="checkpoint store"):
         agent.astream("go")
-    agent, _ = _agent(desk, [reply("x")], approve=None)  # a deferred tool can pause too
+    agent, _ = make_agent(desk, [reply("x")], approve=None)  # a deferred tool can pause too
     with pytest.raises(ValueError, match="checkpoint store"):
         agent.astream("go")
 
@@ -985,7 +985,7 @@ def test_a_paused_run_is_resumed_by_a_new_agent_in_another_process(tmp_path: Pat
     records.mkdir()
 
     desk = Desk()
-    agent, _ = _agent(
+    agent, _ = make_agent(
         desk,
         [
             tool_calls(

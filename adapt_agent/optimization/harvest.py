@@ -78,11 +78,11 @@ def harvest_row(record: Mapping[str, Any]) -> dict[str, Any] | None:
     nothing to harvest (an error record, or no input to be found)."""
     if record.get("stop_reason") == _ERROR:
         return None
-    found = _run_input(record)
+    found = run_input(record)
     if found is None:
         return None
     text, before = found
-    expected_tools, forbidden_tools = _tools(record)
+    expected_tools, forbidden_tools = tools(record)
     row: dict[str, Any] = {"input": text, "expected": None, "expected_tools": expected_tools}
     if forbidden_tools:
         row["forbidden_tools"] = forbidden_tools
@@ -127,7 +127,7 @@ def harvest(
     for record in records:
         if wanted is not None and record.get("stop_reason") not in wanted:
             continue
-        if blocked and not _any_blocked(record):
+        if blocked and not any_blocked(record):
             continue
         row = harvest_row(record)
         if row is not None:
@@ -161,14 +161,14 @@ def write_rows(rows: Iterable[Mapping[str, Any]], path: str | os.PathLike[str]) 
 # -- reading a record -------------------------------------------------------------
 
 
-def _any_blocked(record: Mapping[str, Any]) -> bool:
+def any_blocked(record: Mapping[str, Any]) -> bool:
     return any(
         isinstance(verdict, Mapping) and verdict.get("outcome") == "block"
-        for verdict in _list(record.get("decisions"))
+        for verdict in as_list(record.get("decisions"))
     )
 
 
-def _run_input(record: Mapping[str, Any]) -> tuple[str, int] | None:
+def run_input(record: Mapping[str, Any]) -> tuple[str, int] | None:
     """The run's own input, and how many messages came before it.
 
     A run appends its input after any example turns and earlier conversation,
@@ -178,12 +178,12 @@ def _run_input(record: Mapping[str, Any]) -> tuple[str, int] | None:
     After a summary the conversation starts again, and the first summary's
     ``replaced`` holds the messages it had, with ``turn`` calls made.
     """
-    summaries = _list(record.get("summaries"))
+    summaries = as_list(record.get("summaries"))
     if summaries and isinstance(summaries[0], Mapping):
-        messages = _list(summaries[0].get("replaced"))
+        messages = as_list(summaries[0].get("replaced"))
         calls = summaries[0].get("turn")
     else:
-        messages = _list(record.get("messages"))
+        messages = as_list(record.get("messages"))
         trajectory = record.get("trajectory")
         calls = trajectory.get("steps") if isinstance(trajectory, Mapping) else None
     if not messages or type(calls) is not int or calls < 0:
@@ -201,23 +201,23 @@ def _run_input(record: Mapping[str, Any]) -> tuple[str, int] | None:
     message = messages[place]
     if not isinstance(message, Mapping) or message.get("role") != "user":
         return None
-    text = _text(message.get("content"))
+    text = text_of(message.get("content"))
     return (text, place) if text else None
 
 
-def _text(content: Any) -> str:
+def text_of(content: Any) -> str:
     if isinstance(content, str):
         return content
     return "".join(
         block["text"]
-        for block in _list(content)
+        for block in as_list(content)
         if isinstance(block, Mapping)
         and block.get("type") == "text"
         and isinstance(block.get("text"), str)
     )
 
 
-def _tools(record: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+def tools(record: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
     """``expected_tools`` and ``forbidden_tools`` from a record's verdicts.
 
     Each verdict on a call is matched to its call in the trajectory by id and
@@ -226,13 +226,15 @@ def _tools(record: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
     trajectory = record.get("trajectory")
     calls = [
         call
-        for call in _list(trajectory.get("tool_calls") if isinstance(trajectory, Mapping) else None)
+        for call in as_list(
+            trajectory.get("tool_calls") if isinstance(trajectory, Mapping) else None
+        )
         if isinstance(call, Mapping)
     ]
     expected: list[dict[str, Any]] = []
     refused: list[str] = []
     cursor = 0
-    for verdict in _list(record.get("decisions")):
+    for verdict in as_list(record.get("decisions")):
         if not isinstance(verdict, Mapping) or verdict.get("phase") != "call":
             continue
         name = verdict.get("tool_name")
@@ -264,7 +266,7 @@ def _tools(record: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
     return expected, forbidden
 
 
-def _list(value: Any) -> list[Any]:
+def as_list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else []
 
 

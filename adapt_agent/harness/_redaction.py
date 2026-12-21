@@ -58,7 +58,7 @@ def hidden(message: Message) -> Hidden | None:
     return entry[1]
 
 
-def _marks(message: Message) -> Hidden:
+def marks_of(message: Message) -> Hidden:
     found = hidden(message)
     if found is not None:
         return found
@@ -76,12 +76,12 @@ def _marks(message: Message) -> Hidden:
 
 def hide_text(message: Message) -> None:
     """Mark ``message`` as a turn whose text the gate withheld."""
-    _marks(message).text = True
+    marks_of(message).text = True
 
 
 def hide_call(message: Message, call: ToolUseBlock) -> None:
     """Mark ``call``, one of ``message``'s blocks, to be shown by name and id only."""
-    _marks(message).calls.update(k for k, block in enumerate(message.content) if block is call)
+    marks_of(message).calls.update(k for k, block in enumerate(message.content) if block is call)
 
 
 def public(message: Message) -> Message:
@@ -153,7 +153,7 @@ def restore(messages: Sequence[Message], data: Any) -> None:
             )
         ):
             raise ValueError(f"a saved session's hidden mark is malformed: {entry!r}")
-        marks = _marks(message)
+        marks = marks_of(message)
         marks.text = marks.text or text
         marks.calls.update(calls)
 

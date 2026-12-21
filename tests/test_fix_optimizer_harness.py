@@ -99,7 +99,7 @@ def test_row_timeout_error_is_importable_from_the_package():
 # -- a metric that cannot run is not a score of zero ---------------------------
 
 
-def _metric(fn, name="m") -> Metric:
+def metric(fn, name="m") -> Metric:
     return Metric(name=name, fn=fn)
 
 
@@ -108,7 +108,7 @@ def test_a_metric_missing_its_dependency_stops_the_run():
         raise ImportError("No module named 'rouge_score'")
 
     with pytest.raises(FatalEvaluationError, match="rouge_score") as info:
-        EvaluationHarness(_metric(needs_package, "rouge")).evaluate(lambda q: q, rows(4))
+        EvaluationHarness(metric(needs_package, "rouge")).evaluate(lambda q: q, rows(4))
     assert info.value.metric == "rouge"
     assert isinstance(info.value.__cause__, ImportError)
 
@@ -121,7 +121,7 @@ def test_a_judge_that_cannot_authenticate_stops_the_run():
         raise AuthenticationError("invalid api key")
 
     with pytest.raises(FatalEvaluationError, match="invalid api key"):
-        EvaluationHarness(_metric(judge, "judge")).evaluate(lambda q: q, rows(4))
+        EvaluationHarness(metric(judge, "judge")).evaluate(lambda q: q, rows(4))
 
 
 def test_an_error_stamped_fatal_stops_the_run_whatever_its_type():
@@ -131,7 +131,7 @@ def test_an_error_stamped_fatal_stops_the_run_whatever_its_type():
         raise exc
 
     with pytest.raises(FatalEvaluationError):
-        EvaluationHarness(_metric(judge)).evaluate(lambda q: q, rows(2))
+        EvaluationHarness(metric(judge)).evaluate(lambda q: q, rows(2))
 
 
 def test_an_ordinary_metric_bug_still_fails_only_its_row():
@@ -140,7 +140,7 @@ def test_an_ordinary_metric_bug_still_fails_only_its_row():
             raise KeyError("missing field")
         return 1.0
 
-    report = EvaluationHarness(_metric(fragile)).evaluate(lambda q: q, rows(3))
+    report = EvaluationHarness(metric(fragile)).evaluate(lambda q: q, rows(3))
     assert report.score == pytest.approx(2 / 3)
     assert not is_fatal_metric_error(KeyError("x"))
     assert is_fatal_metric_error(ImportError("x"))
@@ -168,7 +168,7 @@ def test_a_broken_judge_ends_an_optimization_instead_of_ranking_zeros():
             raise ImportError("judge backend missing")
         return 0.0
 
-    harness = EvaluationHarness(_metric(judge, "judge"))
+    harness = EvaluationHarness(metric(judge, "judge"))
     with pytest.raises(FatalEvaluationError) as info:
         GridSearchOptimizer(harness, detect_nondeterminism=False).optimize(agent, rows(4))
     assert state["a.prompt"] == "BAD"  # restored
@@ -377,7 +377,7 @@ class _AsMetricJudge:
         return metric
 
 
-def _judge_rows(n):
+def judge_rows(n):
     return GoldenDataset(
         [Example(inputs="x" * (i + 1), expected="", metadata={"check": "judge"}) for i in range(n)]
     )
@@ -390,9 +390,7 @@ def test_judge_usage_is_attributed_through_the_checks_dispatcher(concurrency):
     provider = _CountingProvider()
     metric = checks(judge=_AsMetricJudge(provider))
     assert getattr(metric, "judge", None) is None  # nothing advertised on the wrapper
-    report = EvaluationHarness(metric, concurrency=concurrency).evaluate(
-        lambda q: q, _judge_rows(8)
-    )
+    report = EvaluationHarness(metric, concurrency=concurrency).evaluate(lambda q: q, judge_rows(8))
     assert report.usage["judge_input_tokens"] == sum(range(1, 9))
     assert report.usage["judge_output_tokens"] == 8
 
@@ -409,7 +407,7 @@ def test_judge_usage_is_attributed_from_a_declared_judges_list():
             provider(str(output))
             return 1.0
 
-    report = EvaluationHarness(Dispatcher()).evaluate(lambda q: q, _judge_rows(3))
+    report = EvaluationHarness(Dispatcher()).evaluate(lambda q: q, judge_rows(3))
     assert report.usage["judge_input_tokens"] == 1 + 2 + 3
 
 
@@ -437,7 +435,7 @@ class MetricNotApplicable(Exception):
     """Stands in for the metrics module's class; the harness matches by name."""
 
 
-def _reference_metric(name="ref"):
+def reference_metric(name="ref"):
     def score(output, expected):
         if expected is None:
             raise MetricNotApplicable("row has no expected value")
@@ -446,7 +444,7 @@ def _reference_metric(name="ref"):
     return Metric(name=name, fn=score)
 
 
-def _mixed_rows():
+def mixed_rows():
     return GoldenDataset(
         [
             Example(inputs="a", expected="a"),
@@ -458,7 +456,7 @@ def _mixed_rows():
 
 
 def test_a_not_applicable_row_leaves_the_metrics_denominator():
-    report = EvaluationHarness(_reference_metric()).evaluate(lambda q: q, _mixed_rows())
+    report = EvaluationHarness(reference_metric()).evaluate(lambda q: q, mixed_rows())
     assert report.score == pytest.approx(0.5)  # 1 of the 2 rows it applied to
     assert report.metric_samples == {"ref": 2}
     assert report.n_not_applicable == {"ref": 2}
@@ -474,8 +472,8 @@ def test_a_not_applicable_row_leaves_the_metrics_denominator():
 
 def test_not_applicable_is_per_metric_and_the_same_under_concurrency():
     always = Metric(name="always", fn=lambda output, expected: 1.0)
-    harness = EvaluationHarness([always, _reference_metric()], concurrency=3)
-    report = harness.evaluate(lambda q: q, _mixed_rows())
+    harness = EvaluationHarness([always, reference_metric()], concurrency=3)
+    report = harness.evaluate(lambda q: q, mixed_rows())
     assert report.aggregate == {"always": 1.0, "ref": pytest.approx(0.5)}
     assert report.metric_samples == {"always": 4, "ref": 2}
     assert report.n_not_applicable == {"ref": 2}
@@ -484,21 +482,21 @@ def test_not_applicable_is_per_metric_and_the_same_under_concurrency():
 def test_not_applicable_rows_pair_with_nothing():
     from adapt_agent.optimization.significance import row_scores
 
-    report = EvaluationHarness(_reference_metric()).evaluate(lambda q: q, _mixed_rows())
+    report = EvaluationHarness(reference_metric()).evaluate(lambda q: q, mixed_rows())
     assert row_scores(report) == [1.0, 0.0, None, None]
 
 
 def test_a_primary_metric_that_applies_to_no_row_is_an_error():
     data = GoldenDataset([Example(inputs=str(i), expected=None) for i in range(3)])
     with pytest.raises(FatalEvaluationError, match="not applicable to any of the 3"):
-        EvaluationHarness(_reference_metric()).evaluate(lambda q: q, data)
+        EvaluationHarness(reference_metric()).evaluate(lambda q: q, data)
 
 
 def test_a_secondary_metric_that_applies_to_no_row_warns():
     always = Metric(name="always", fn=lambda output, expected: 1.0)
     data = GoldenDataset([Example(inputs=str(i), expected=None) for i in range(3)])
     with pytest.warns(UserWarning, match="'ref' was not applicable to any"):
-        report = EvaluationHarness([always, _reference_metric()]).evaluate(lambda q: q, data)
+        report = EvaluationHarness([always, reference_metric()]).evaluate(lambda q: q, data)
     assert report.score == 1.0
     assert report.n_not_applicable == {"ref": 3}
     assert "ref" not in report.metric_samples
@@ -519,7 +517,7 @@ def test_a_conversation_is_not_applicable_only_when_no_turn_applies():
             Example(inputs="", metadata={"turns": [{"input": "c"}, {"input": "d"}]}),
         ]
     )
-    harness = EvaluationHarness(_reference_metric(), conversation_input="text")
+    harness = EvaluationHarness(reference_metric(), conversation_input="text")
     report = harness.evaluate(lambda q: q, data)
     assert report.results[0].not_applicable == ()
     assert report.results[0].scores["ref"] == 1.0  # the mean over the one turn that applied
@@ -543,7 +541,7 @@ def test_an_optimizer_ignores_rows_the_primary_does_not_apply_to():
     )
     examples = [Example(inputs=f"q{i}", expected=f"q{i}!") for i in range(40)]
     examples += [Example(inputs=f"n{i}", expected=None) for i in range(10)]
-    harness = EvaluationHarness(_reference_metric())
+    harness = EvaluationHarness(reference_metric())
     result = GridSearchOptimizer(harness).optimize(target, GoldenDataset(examples))
     assert result.best_config == {"suffix": "!"}
     assert result.baseline_score == 0.0 and result.best_score == 1.0

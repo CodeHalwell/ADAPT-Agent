@@ -95,7 +95,7 @@ controls_strategy = st.builds(
 # -- the implementation, configured from the model's controls -------------------
 
 
-def _controls_to_impl(controls: model.Controls) -> tuple[Firewall, PolicyEnforcer | None]:
+def controls_to_impl(controls: model.Controls) -> tuple[Firewall, PolicyEnforcer | None]:
     firewall = Firewall(max_content_length=controls.max_length)
     for literal in controls.blocked:
         firewall.add_blocked_pattern(re.escape(literal))
@@ -114,7 +114,7 @@ class _Harness:
     def __init__(self, controls: model.Controls, *, asynchronous: bool = False):
         self.calls = 0
         self.reply: Any = None
-        self.firewall, self.policy = _controls_to_impl(controls)
+        self.firewall, self.policy = controls_to_impl(controls)
         self.observer = AgentObserver()
         self.asynchronous = asynchronous
         adapter = LangGraphAdapter(
@@ -252,7 +252,7 @@ def message_only_payloads(draw: Any) -> dict[str, Any]:
     return payload
 
 
-def _blocked_with(fn: Any) -> tuple[bool, list[str]]:
+def blocked_with(fn: Any) -> tuple[bool, list[str]]:
     try:
         fn()
     except SecurityBlockedError as exc:
@@ -270,7 +270,7 @@ def test_adapter_gate_and_native_hook_reach_the_same_input_decision(controls, pa
     """
 
     def controls_for_one_route() -> dict[str, Any]:
-        firewall, policy = _controls_to_impl(controls)
+        firewall, policy = controls_to_impl(controls)
         return {"firewall": firewall, "defense": AdversarialDefense(), "policy_enforcer": policy}
 
     adapter = LangGraphAdapter(**controls_for_one_route())
@@ -278,27 +278,27 @@ def test_adapter_gate_and_native_hook_reach_the_same_input_decision(controls, pa
     gate = GovernanceGate(**controls_for_one_route())
     node = governance_node(GovernanceGate(**controls_for_one_route()), direction="input")
 
-    via_adapter = _blocked_with(lambda: agent.execute(payload))
-    via_gate = _blocked_with(lambda: gate.review_input(payload, state=payload))
-    via_hook = _blocked_with(lambda: node(payload))
+    via_adapter = blocked_with(lambda: agent.execute(payload))
+    via_gate = blocked_with(lambda: gate.review_input(payload, state=payload))
+    via_hook = blocked_with(lambda: node(payload))
 
     assert via_adapter == via_gate == via_hook
 
 
 @given(controls=_route_controls, reply=_results)
 def test_adapter_gate_and_native_hook_reach_the_same_output_decision(controls, reply):
-    firewall_a, _ = _controls_to_impl(controls)
-    firewall_b, _ = _controls_to_impl(controls)
-    firewall_c, _ = _controls_to_impl(controls)
+    firewall_a, _ = controls_to_impl(controls)
+    firewall_b, _ = controls_to_impl(controls)
+    firewall_c, _ = controls_to_impl(controls)
 
     agent = LangGraphAdapter(firewall=firewall_a).wrap_agent(lambda p: reply)
     gate = GovernanceGate(firewall=firewall_b)
     node = governance_node(GovernanceGate(firewall=firewall_c), direction="output")
 
-    via_adapter = _blocked_with(lambda: agent.execute({"messages": []}))
-    via_gate = _blocked_with(lambda: gate.review_output(reply))
+    via_adapter = blocked_with(lambda: agent.execute({"messages": []}))
+    via_gate = blocked_with(lambda: gate.review_output(reply))
     # The hook screens the state's messages -- which is all `reply` holds.
-    via_hook = _blocked_with(lambda: node(reply))
+    via_hook = blocked_with(lambda: node(reply))
 
     assert via_adapter == via_gate == via_hook
 
@@ -353,14 +353,14 @@ _expressions = st.recursive(
 )
 
 
-def _numbers_only_mul(left: Any, right: Any) -> Any:
+def numbers_only_mul(left: Any, right: Any) -> Any:
     """Python's `*`, minus sequence repetition (the one deliberate restriction)."""
     if isinstance(left, (int, float)) and isinstance(right, (int, float)):
         return left * right
     raise TypeError("`*` is only supported between numbers")
 
 
-def _not_a_bool(value: Any) -> Any:
+def not_a_bool(value: Any) -> Any:
     """Operand of arithmetic or an ordering: a bool is not a quantity there."""
     if isinstance(value, bool):
         raise TypeError("a bool is not a number")
@@ -370,26 +370,26 @@ def _not_a_bool(value: Any) -> Any:
 _ORDERINGS = {"Lt": operator.lt, "LtE": operator.le, "Gt": operator.gt, "GtE": operator.ge}
 
 
-def _kinds_mix(left: Any, right: Any) -> bool:
+def kinds_mix(left: Any, right: Any) -> bool:
     if isinstance(left, bool) == isinstance(right, bool):
         return False
     return isinstance(left, (int, float)) and isinstance(right, (int, float))
 
 
-def _same(names: list[str], thunks: list[Any]) -> bool:
+def same(names: list[str], thunks: list[Any]) -> bool:
     """A comparison chain in which a bool is never taken for a number."""
     left = thunks[0]()
     for name, thunk in zip(names, thunks[1:], strict=True):
         right = thunk()
         if name in _ORDERINGS:
-            holds = _ORDERINGS[name](_not_a_bool(left), _not_a_bool(right))
+            holds = _ORDERINGS[name](not_a_bool(left), not_a_bool(right))
         elif name in ("Eq", "NotEq"):
-            if _kinds_mix(left, right):
+            if kinds_mix(left, right):
                 raise TypeError("a bool is not a number")
             holds = (left == right) == (name == "Eq")
         else:
             if isinstance(right, (list, tuple, set, frozenset, dict)) and any(
-                _kinds_mix(left, member) for member in right
+                kinds_mix(left, member) for member in right
             ):
                 raise TypeError("a bool is not a number")
             holds = (left in right) == (name == "In")
@@ -399,7 +399,7 @@ def _same(names: list[str], thunks: list[Any]) -> bool:
     return True
 
 
-def _quantity(node: ast.expr) -> ast.expr:
+def quantity(node: ast.expr) -> ast.expr:
     return ast.Call(ast.Name("_num", ast.Load()), [node], [])
 
 
@@ -417,7 +417,7 @@ class _RestrictMul(ast.NodeTransformer):
         names = [ast.Constant(type(op).__name__) for op in node.ops]
         return ast.copy_location(
             ast.Call(
-                ast.Name("_same", ast.Load()),
+                ast.Name("same", ast.Load()),
                 [ast.List(names, ast.Load()), ast.List(thunks, ast.Load())],
                 [],
             ),
@@ -426,7 +426,7 @@ class _RestrictMul(ast.NodeTransformer):
 
     def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
         self.generic_visit(node)
-        node.left, node.right = _quantity(node.left), _quantity(node.right)
+        node.left, node.right = quantity(node.left), quantity(node.right)
         if isinstance(node.op, ast.Mult):
             return ast.copy_location(
                 ast.Call(ast.Name("_mul", ast.Load()), [node.left, node.right], []), node
@@ -434,19 +434,19 @@ class _RestrictMul(ast.NodeTransformer):
         return node
 
 
-def _python_outcome(expression: str) -> str:
+def python_outcome(expression: str) -> str:
     try:
         tree = ast.fix_missing_locations(_RestrictMul().visit(ast.parse(expression, mode="eval")))
         value = eval(  # noqa: S307
             compile(tree, "<condition>", "eval"),
-            # One namespace: the thunks `_same` takes are closures, which read
+            # One namespace: the thunks `same` takes are closures, which read
             # globals, not the locals of an `eval`.
             {
                 "__builtins__": {},
                 "state": _STATE,
-                "_mul": _numbers_only_mul,
-                "_num": _not_a_bool,
-                "_same": _same,
+                "_mul": numbers_only_mul,
+                "_num": not_a_bool,
+                "same": same,
             },
         )
     except Exception:
@@ -483,7 +483,7 @@ def test_the_policy_evaluator_agrees_with_python_on_the_supported_grammar(expres
     except ValueError:
         assume(False)  # over the node budget; not what this property is about
 
-    assert enforcer.evaluate_rules(state=_STATE)["r"] == _python_outcome(expression)
+    assert enforcer.evaluate_rules(state=_STATE)["r"] == python_outcome(expression)
 
 
 # -- 4. every bounded store stays bounded, whatever is thrown at it -------------

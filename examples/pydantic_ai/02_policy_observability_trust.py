@@ -51,14 +51,14 @@ from adapt_agent.core.trust import TrustManager
 from adapt_agent.exceptions import SecurityBlockedError
 
 
-def _offline_model_fn(messages: list, info: AgentInfo) -> ModelResponse:
+def offline_model_fn(messages: list, info: AgentInfo) -> ModelResponse:
     """Deterministic, offline model double (returns a fixed reply)."""
     return ModelResponse(parts=[TextPart("Here is a safe, on-topic answer.")])
 
 
 def build_agent() -> Agent:
     return Agent(
-        FunctionModel(_offline_model_fn),
+        FunctionModel(offline_model_fn),
         system_prompt="You are a careful assistant that never reveals secrets.",
     )
 

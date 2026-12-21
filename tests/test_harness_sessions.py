@@ -34,14 +34,14 @@ def lookup(order_id: str) -> dict:
     return {"order_id": order_id, "status": "shipped"}
 
 
-def _agent(script: Any, **kw: Any) -> tuple[Agent, ScriptedProvider]:
+def make_agent(script: Any, **kw: Any) -> tuple[Agent, ScriptedProvider]:
     model = ScriptedProvider(script)
     kw.setdefault("tools", [lookup])
     return Agent(model=model, **kw), model
 
 
 def test_each_run_carries_on_from_the_last() -> None:
-    agent, model = _agent(
+    agent, model = make_agent(
         [tool_calls(("lookup", {"order_id": "1"})), reply("shipped"), reply("Tuesday")]
     )
     session = agent.session()
@@ -59,7 +59,7 @@ def test_each_run_carries_on_from_the_last() -> None:
 
 
 def test_examples_open_the_conversation_once() -> None:
-    agent, model = _agent(
+    agent, model = make_agent(
         [reply("a"), reply("b")],
         few_shot=[{"role": "user", "content": "ping"}, {"role": "assistant", "content": "pong"}],
     )
@@ -78,7 +78,7 @@ def test_the_input_screen_sees_the_whole_conversation_every_run() -> None:
             screened.append(payload)
             return ["injection"] if "ignore" in json.dumps(payload) else []
 
-    agent, _ = _agent([reply("a"), reply("b")], gate=Watching())
+    agent, _ = make_agent([reply("a"), reply("b")], gate=Watching())
     session = agent.session()
     session.run("first")
     session.run("second")
@@ -91,7 +91,7 @@ def test_a_failed_run_leaves_the_conversation_as_it_was() -> None:
         def scan_input(self, payload: Any) -> list[str]:
             return ["injection"] if "ignore" in json.dumps(payload) else []
 
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [reply("fine"), reply("cut off", stop_reason="max_tokens"), reply("still fine")],
         gate=InputGate(),
     )
@@ -117,7 +117,7 @@ def test_a_session_runs_one_turn_at_a_time() -> None:
         await release.wait()
         return "done"
 
-    agent, _ = _agent([tool_calls(("slow", {})), reply("ok"), reply("next")], tools=[slow])
+    agent, _ = make_agent([tool_calls(("slow", {})), reply("ok"), reply("next")], tools=[slow])
     session = agent.session()
 
     async def overlap() -> None:
@@ -136,7 +136,7 @@ def test_a_session_runs_one_turn_at_a_time() -> None:
 
 
 def test_a_streamed_turn_moves_the_session_on_when_it_finishes() -> None:
-    agent, model = _agent(
+    agent, model = make_agent(
         [tool_calls(("lookup", {"order_id": "1"})), reply("shipped"), reply("ok")]
     )
     session = agent.session()
@@ -162,7 +162,7 @@ def test_leaving_a_streamed_turn_early_keeps_the_old_conversation() -> None:
         await asyncio.sleep(5)
         return "done"
 
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [reply("hi"), tool_calls(("slow", {})), reply("never"), reply("ok")], tools=[slow]
     )
     session = agent.session()
@@ -200,7 +200,7 @@ def test_closing_a_streamed_turn_stops_the_run_before_the_session_is_free() -> N
             seen.append("paid")
             return "paid"
 
-        agent, _ = _agent([tool_calls(("pay", {})), reply("never")], tools=[pay])
+        agent, _ = make_agent([tool_calls(("pay", {})), reply("never")], tools=[pay])
         session = agent.session()
         stream = session.astream("go")
         async for event in stream:
@@ -217,7 +217,7 @@ def test_closing_a_streamed_turn_stops_the_run_before_the_session_is_free() -> N
 
 
 def test_a_saved_session_resumes_where_it_left_off(tmp_path: Path) -> None:
-    agent, _ = _agent([reply("first answer")])
+    agent, _ = make_agent([reply("first answer")])
     session = agent.session()
     session.run("hello")
     session._messages = (  # a provider block survives the round trip untouched
@@ -237,7 +237,7 @@ def test_a_saved_session_resumes_where_it_left_off(tmp_path: Path) -> None:
         "agent",
     )
 
-    agent2, model2 = _agent([reply("second answer")], name="desk")
+    agent2, model2 = make_agent([reply("second answer")], name="desk")
     resumed = Session.load(path, agent2)
     assert resumed.messages == session.messages
     assert resumed.run("and again").output == "second answer"
@@ -245,7 +245,7 @@ def test_a_saved_session_resumes_where_it_left_off(tmp_path: Path) -> None:
 
 
 def test_a_save_that_fails_leaves_the_last_one_intact(tmp_path: Path) -> None:
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [reply("first answer"), ModelResponse((TextBlock("x", raw={"sig": b"\\x00"}),), "end_turn")]
     )
     session = agent.session()
@@ -277,7 +277,7 @@ def test_a_bare_file_name_is_saved_through_a_file_beside_it(
         replace(source, target)
 
     monkeypatch.setattr(os, "replace", spy)
-    agent, _ = _agent([reply("first answer")])
+    agent, _ = make_agent([reply("first answer")])
     session = agent.session()
     session.run("hello")
     session.save("session.json")
@@ -295,13 +295,13 @@ def test_a_bare_file_name_is_saved_through_a_file_beside_it(
     ],
 )
 def test_a_saved_session_is_checked(data: Any, match: str) -> None:
-    agent, _ = _agent([])
+    agent, _ = make_agent([])
     with pytest.raises(ValueError, match=match):
         Session.from_dict(data, agent)
 
 
 def test_a_session_can_start_from_given_messages_and_be_reset() -> None:
-    agent, model = _agent([reply("a"), reply("b")])
+    agent, model = make_agent([reply("a"), reply("b")])
     session = Session(
         agent,
         messages=[{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "yes"}],

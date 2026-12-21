@@ -19,7 +19,7 @@ from adapt_agent.observability.otel import (  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def _clean_context(monkeypatch):
+def clean_context(monkeypatch):
     """Each test starts with no current span and a working SDK.
 
     Earlier tests may leave a span current, and the CrewAI tests set
@@ -45,7 +45,7 @@ class _Collector(sdk_trace.SpanProcessor):
         self.ended.append(span)
 
 
-def _observer(**bridge_kwargs) -> tuple[AgentObserver, _Collector, object]:
+def make_observer(**bridge_kwargs) -> tuple[AgentObserver, _Collector, object]:
     provider = sdk_trace.TracerProvider()
     collector = _Collector()
     provider.add_span_processor(collector)
@@ -54,7 +54,7 @@ def _observer(**bridge_kwargs) -> tuple[AgentObserver, _Collector, object]:
     return AgentObserver(otel=bridge), collector, tracer
 
 
-def _current_is_live() -> bool:
+def current_is_live() -> bool:
     current = otel_trace.get_current_span()
     return current.is_recording() or not current.get_span_context().is_valid
 
@@ -100,7 +100,7 @@ def test_describe_error_does_not_export_what_the_model_or_a_provider_wrote():
 
 
 def test_a_foreign_exceptions_message_is_not_stored_or_exported_by_default():
-    observer, collector, _ = _observer()
+    observer, collector, _ = make_observer()
     observer.start_trace("t", "agent", "op")
     observer.end_trace("t", status="error", error=RuntimeError("the prompt was: hunter2"))
     trace = observer.get_traces()[0]
@@ -132,7 +132,7 @@ def test_a_blocked_run_still_says_why():
 
 
 def test_an_ended_trace_is_not_left_as_the_current_span():
-    observer, _, _ = _observer()
+    observer, _, _ = make_observer()
     observer.start_trace("t", "agent", "op")
     assert otel_trace.get_current_span().is_recording()
     observer.end_trace("t")
@@ -141,7 +141,7 @@ def test_an_ended_trace_is_not_left_as_the_current_span():
 
 def test_traces_ended_out_of_order_are_all_unwound():
     """Outer ended first: it could not be detached then, and never was."""
-    observer, _, _ = _observer()
+    observer, _, _ = make_observer()
     observer.start_trace("outer", "agent", "op")
     observer.start_trace("inner", "agent", "op")
     observer.end_trace("outer")
@@ -149,7 +149,7 @@ def test_traces_ended_out_of_order_are_all_unwound():
     assert not otel_trace.get_current_span().get_span_context().is_valid
 
 
-def _framework_span_parent(tracer, collector) -> object:
+def framework_span_parent(tracer, collector) -> object:
     """Open a span the way a framework does -- not through the bridge -- and return its parent."""
     with tracer.start_as_current_span("framework"):
         pass
@@ -157,9 +157,9 @@ def _framework_span_parent(tracer, collector) -> object:
 
 
 def test_a_span_opened_inside_a_trace_is_its_child():
-    observer, collector, tracer = _observer()
+    observer, collector, tracer = make_observer()
     observer.start_trace("t", "agent", "op")
-    parent = _framework_span_parent(tracer, collector)
+    parent = framework_span_parent(tracer, collector)
     observer.end_trace("t")
     assert parent is not None
     assert parent.span_id == collector.ended[-1].context.span_id
@@ -172,25 +172,25 @@ def test_an_ended_trace_left_current_elsewhere_is_never_a_parent():
     used to stay there, and every span the framework opened afterwards became
     a child of a trace that had finished.
     """
-    observer, collector, tracer = _observer()
+    observer, collector, tracer = make_observer()
     observer.start_trace("a", "agent", "op")
     worker = threading.Thread(target=observer.end_trace, args=("a",))
     worker.start()
     worker.join()
-    assert _framework_span_parent(tracer, collector) is None
+    assert framework_span_parent(tracer, collector) is None
     assert not otel_trace.get_current_span().get_span_context().is_valid
     assert not otel_trace.get_current_span().is_recording()
 
 
 def test_a_nested_trace_ended_elsewhere_hands_its_children_to_the_enclosing_trace():
-    observer, collector, tracer = _observer()
+    observer, collector, tracer = make_observer()
     observer.start_trace("outer", "agent", "op")
     outer_id = otel_trace.get_current_span().get_span_context().span_id
     observer.start_trace("inner", "agent", "op")
     worker = threading.Thread(target=observer.end_trace, args=("inner",))
     worker.start()
     worker.join()
-    parent = _framework_span_parent(tracer, collector)
+    parent = framework_span_parent(tracer, collector)
     assert parent is not None and parent.span_id == outer_id
     observer.end_trace("outer")
     assert not otel_trace.get_current_span().get_span_context().is_valid
@@ -200,11 +200,11 @@ def test_a_trace_ended_inside_a_context_copy_logs_nothing_and_leaves_nothing(cap
     """``copy_context().run`` and loop callbacks: same thread, another context."""
     import contextvars
 
-    observer, collector, tracer = _observer()
+    observer, collector, tracer = make_observer()
     with caplog.at_level("ERROR"):
         observer.start_trace("a", "agent", "op")
         contextvars.copy_context().run(observer.end_trace, "a")
-        assert _framework_span_parent(tracer, collector) is None
+        assert framework_span_parent(tracer, collector) is None
         observer.start_trace("b", "agent", "op")
         observer.end_trace("b")
     assert "detach" not in caplog.text.lower()
@@ -215,7 +215,7 @@ def test_a_trace_ended_inside_a_context_copy_logs_nothing_and_leaves_nothing(cap
 def test_interleaved_asyncio_tasks_each_keep_their_own_trace():
     import asyncio
 
-    observer, collector, tracer = _observer()
+    observer, collector, tracer = make_observer()
     mine: dict[str, int] = {}
     after: dict[str, bool] = {}
 
@@ -243,12 +243,12 @@ def test_interleaved_asyncio_tasks_each_keep_their_own_trace():
 def test_a_trace_started_in_one_task_and_ended_in_another():
     import asyncio
 
-    observer, collector, tracer = _observer()
+    observer, collector, tracer = make_observer()
 
     async def main() -> None:
         observer.start_trace("a", "agent", "op")
         await asyncio.create_task(asyncio.to_thread(observer.end_trace, "a"))
-        assert _framework_span_parent(tracer, collector) is None
+        assert framework_span_parent(tracer, collector) is None
         observer.start_trace("b", "agent", "op")
         observer.end_trace("b")
         assert collector.ended[-1].parent is None
@@ -260,7 +260,7 @@ def test_other_context_values_survive_a_trace_that_ends_out_of_place():
     from opentelemetry import baggage
     from opentelemetry import context as otel_context
 
-    observer, _, _ = _observer()
+    observer, _, _ = make_observer()
     observer.start_trace("a", "agent", "op")
     otel_context.attach(baggage.set_baggage("tenant", "acme"))
     observer.end_trace("a")
@@ -285,7 +285,7 @@ def test_nested_traces_on_a_no_op_provider_restore_the_context_exactly():
 
 
 def test_the_current_span_still_reads_as_the_sdk_span_while_the_trace_runs():
-    observer, _, _ = _observer()
+    observer, _, _ = make_observer()
     observer.start_trace("t", "agent", "op")
     current = otel_trace.get_current_span()
     assert isinstance(current, otel_trace.Span)
@@ -297,7 +297,7 @@ def test_the_current_span_still_reads_as_the_sdk_span_while_the_trace_runs():
 
 
 def test_a_trace_ended_in_another_thread_is_unwound_at_the_next_bridge_call():
-    observer, collector, _ = _observer()
+    observer, collector, _ = make_observer()
     observer.start_trace("a", "agent", "op")
     worker = threading.Thread(target=observer.end_trace, args=("a",))
     worker.start()
@@ -307,12 +307,12 @@ def test_a_trace_ended_in_another_thread_is_unwound_at_the_next_bridge_call():
     observer.end_trace("b")
     second = collector.ended[-1]
     assert second.parent is None, "the next trace was parented under a dead span"
-    assert _current_is_live()
+    assert current_is_live()
     assert not otel_trace.get_current_span().get_span_context().is_valid
 
 
 def test_the_worker_thread_does_not_detach_a_token_it_does_not_own(caplog):
-    observer, _, _ = _observer()
+    observer, _, _ = make_observer()
     observer.start_trace("a", "agent", "op")
     worker = threading.Thread(target=observer.end_trace, args=("a",))
     with caplog.at_level("ERROR"):
@@ -325,7 +325,7 @@ def test_the_worker_thread_does_not_detach_a_token_it_does_not_own(caplog):
 
 
 def test_activate_false_never_touches_the_context():
-    observer, _, _ = _observer(activate=False)
+    observer, _, _ = make_observer(activate=False)
     observer.start_trace("t", "agent", "op")
     assert not otel_trace.get_current_span().get_span_context().is_valid
     observer.end_trace("t")
@@ -335,12 +335,12 @@ def test_activate_false_never_touches_the_context():
 
 
 def test_the_provider_name_is_emitted_only_when_given():
-    observer, collector, _ = _observer()
+    observer, collector, _ = make_observer()
     observer.start_trace("t", "agent", "op")
     observer.end_trace("t")
     assert GEN_AI_PROVIDER_NAME not in collector.ended[0].attributes
 
-    observer, collector, _ = _observer(provider_name="openai")
+    observer, collector, _ = make_observer(provider_name="openai")
     observer.start_trace("t", "agent", "op")
     with observer.tool_span("agent", "search"):
         pass

@@ -51,7 +51,7 @@ _ANSWERS = {
 }
 
 
-def _answer(question: str) -> str:
+def answer(question: str) -> str:
     return _ANSWERS.get(question, "I am not sure.")
 
 
@@ -72,7 +72,7 @@ class PydanticAIAgent:
             return []
 
     def run_sync(self, question: str):
-        return self.AgentRunResult(_answer(question))
+        return self.AgentRunResult(answer(question))
 
 
 class MicrosoftChatAgent:
@@ -88,7 +88,7 @@ class MicrosoftChatAgent:
             self.text = text
 
     async def run(self, question: str):
-        return self.AgentRunResponse(_answer(question))
+        return self.AgentRunResponse(answer(question))
 
 
 class LangGraphGraph:
@@ -104,7 +104,7 @@ class LangGraphGraph:
 
     def invoke(self, state: dict) -> dict:
         question = state["messages"][-1]["content"]
-        reply = {"role": "assistant", "content": _answer(question)}
+        reply = {"role": "assistant", "content": answer(question)}
         return {"messages": [*state["messages"], reply]}
 
 
@@ -134,7 +134,7 @@ class ADKRunner:
 
     def run(self, *, user_id, session_id, new_message):
         yield self._Event(None)  # e.g. a tool-call event with no text
-        yield self._Event(_answer(new_message))
+        yield self._Event(answer(new_message))
 
 
 # --------------------------------------------------------------------------- #

@@ -47,7 +47,7 @@ if TYPE_CHECKING:  # pragma: no cover - import cycle avoidance, typing only
 #: ``ResultMessage.result`` / ``TextBlock.text``, LangChain ``.content`` ...).
 #:
 #: Only probed on objects that do *not* declare their fields (see
-#: :func:`_structured_fields`); a declared field set is walked in full instead.
+#: :func:`structured_fields`); a declared field set is walked in full instead.
 _TEXT_ATTRS = (
     "content",
     "text",
@@ -196,7 +196,7 @@ _PLAIN_VALUE_TYPES = frozenset({str, bytes, bytearray, dict, list, tuple, set, f
 _PLAIN_VALUE_BASES = (str, bytes, bytearray, Mapping, list, tuple, set, frozenset)
 
 
-def _is_code(value: Any) -> bool:
+def is_code(value: Any) -> bool:
     """Whether ``value`` is a function, method or class: behaviour, not content.
 
     Not ``callable()``: an instance with ``__call__`` is still an object with
@@ -211,7 +211,7 @@ def _is_code(value: Any) -> bool:
 _INERT_VALUE_TYPES = frozenset({type(None), bool, int, float, complex})
 
 
-def _has_custom_text(cls: type) -> bool:
+def has_custom_text(cls: type) -> bool:
     """Whether ``cls`` defines how its instances are written as text.
 
     ``object``'s own ``__str__``/``__repr__`` say only ``<Page object at
@@ -261,7 +261,7 @@ class _BudgetExhausted(Exception):
     """Unwinds the walk once the node budget is spent."""
 
 
-def _distinct(threats: list[str]) -> list[str]:
+def distinct_labels(threats: list[str]) -> list[str]:
     """Drop repeated labels, keeping first-seen order.
 
     One payload yields many texts -- a request's parts, a message list, a
@@ -276,7 +276,7 @@ def _distinct(threats: list[str]) -> list[str]:
     return list(seen)
 
 
-def _safe_getattr(obj: Any, attr: str) -> Any:
+def safe_getattr(obj: Any, attr: str) -> Any:
     """``getattr(obj, attr, None)`` that never propagates.
 
     Framework result objects may expose attributes via descriptors/properties
@@ -289,7 +289,7 @@ def _safe_getattr(obj: Any, attr: str) -> Any:
         return None
 
 
-def _decode(value: bytes | bytearray | memoryview) -> str:
+def decode(value: bytes | bytearray | memoryview) -> str:
     # `errors="replace"` rather than strict: one invalid byte must not be
     # enough to hide the valid text around it from the scan.
     return bytes(value).decode("utf-8", errors="replace")
@@ -344,10 +344,10 @@ def walk_texts(data: Any, *, deep: bool = False) -> TextExtraction:
     max_depth = _MAX_WALK_DEPTH
     max_nodes = _MAX_WALK_NODES
 
-    # `_items` and `_each` inline the commonest leaves -- strings and numbers.
+    # `items` and `each` inline the commonest leaves -- strings and numbers.
     # A function call per leaf was most of the cost of a walk.
 
-    def _items(items: Iterable[tuple[Any, Any]], depth: int) -> None:
+    def items(items: Iterable[tuple[Any, Any]], depth: int) -> None:
         shallow = depth <= max_depth
         for k, v in items:
             # Keys too. A tool response is attacker-shaped data, not just an
@@ -357,23 +357,23 @@ def walk_texts(data: Any, *, deep: bool = False) -> TextExtraction:
             if isinstance(k, str) and k:
                 texts.append(k)
             elif not isinstance(k, str):
-                _walk(k, depth)
+                walk(k, depth)
             t = type(v)
             if t is str and shallow:
                 texts.append(v)
             elif not (v is None or t is int or t is float or t is bool):
-                _walk(v, depth)
+                walk(v, depth)
 
-    def _each(values: Iterable[Any], depth: int) -> None:
+    def each(values: Iterable[Any], depth: int) -> None:
         shallow = depth <= max_depth
         for v in values:
             t = type(v)
             if t is str and shallow:
                 texts.append(v)
             elif not (v is None or t is int or t is float or t is bool):
-                _walk(v, depth)
+                walk(v, depth)
 
-    def _walk(value: Any, depth: int) -> None:
+    def walk(value: Any, depth: int) -> None:
         if isinstance(value, str):
             if depth > max_depth:
                 reasons.setdefault("depth", None)
@@ -388,7 +388,7 @@ def walk_texts(data: Any, *, deep: bool = False) -> TextExtraction:
             reasons.setdefault("depth", None)
             return
         if isinstance(value, _BYTES):
-            texts.append(_decode(value))
+            texts.append(decode(value))
             return
 
         key = id(value)
@@ -403,20 +403,20 @@ def walk_texts(data: Any, *, deep: bool = False) -> TextExtraction:
         # payload, and even a cached plan lookup costs more.
         cls = type(value)
         if cls is dict:
-            _items(value.items(), child)
+            items(value.items(), child)
             return
         if cls is list or cls is tuple:
-            _each(value, child)
+            each(value, child)
             return
-        kind = _plan(cls)[0]
+        kind = plan(cls)[0]
         if kind is _SKIP:
             return
         try:
             if kind is _MAPPING:
-                _items(value.items(), child)
+                items(value.items(), child)
                 return
             if kind is _COLLECTION:
-                _each(value, child)
+                each(value, child)
                 return
             # A structured output (a Pydantic model or dataclass, as produced
             # by a Pydantic AI ``output_type`` or a MAF structured response)
@@ -425,12 +425,12 @@ def walk_texts(data: Any, *, deep: bool = False) -> TextExtraction:
             # without this a structured answer would go almost entirely
             # unscreened: injected text smuggled into one field would never be
             # seen.
-            fields = _structured_fields(value)
+            fields = structured_fields(value)
             if fields is not None:
                 before = len(texts)
-                _each(fields, child)
+                each(fields, child)
                 if len(texts) == before:
-                    _rendered(value, cls)
+                    rendered(value, cls)
                 return
         except _BudgetExhausted:
             raise
@@ -441,15 +441,15 @@ def walk_texts(data: Any, *, deep: bool = False) -> TextExtraction:
         if kind is _STREAM:
             reasons.setdefault("stream", None)
             return
-        if _safe_getattr(value, _ABSENT_ATTR) is not None:
+        if safe_getattr(value, _ABSENT_ATTR) is not None:
             return
         # Framework message / result objects expose their text via one of a
         # handful of well-known attributes. Recurse into anything walkable.
         found_before = len(texts)
         for attr in _PROBE_ATTRS:
-            inner = _safe_getattr(value, attr)
+            inner = safe_getattr(value, attr)
             if inner is not None and not inspect.isroutine(inner):
-                _walk(inner, child)
+                walk(inner, child)
         # ...and an ordinary object keeps its text wherever its author put it.
         # A tool that returns ``Page(body=...)`` hands the model that body
         # (the framework stringifies the object), and ``body`` is in no list
@@ -459,18 +459,18 @@ def walk_texts(data: Any, *, deep: bool = False) -> TextExtraction:
         # and built-in containers, by exact type. Not arbitrary attributes:
         # walking every object an instance refers to would drag a client's
         # connection pool and a logger's handlers into a security scan.
-        stored = _safe_getattr(value, "__dict__")
+        stored = safe_getattr(value, "__dict__")
         unread = False
         if type(stored) is dict:
             for name, inner in tuple(stored.items()):
                 if name in _PROBE_ATTRS:
                     continue
                 if isinstance(inner, _PLAIN_VALUE_BASES):
-                    _walk(inner, child)
-                elif type(inner) in _INERT_VALUE_TYPES or _is_code(inner):
+                    walk(inner, child)
+                elif type(inner) in _INERT_VALUE_TYPES or is_code(inner):
                     continue
                 elif deep:
-                    _walk(inner, child)
+                    walk(inner, child)
                 else:
                     unread = True
         # What ``str()`` gives, if the class says how it is written: the form
@@ -482,9 +482,9 @@ def walk_texts(data: Any, *, deep: bool = False) -> TextExtraction:
         # (Not a bare ``__repr__`` there: that is a debugging dump of every
         # attribute, client configuration included.)
         if len(texts) == found_before:
-            _rendered(value, cls)
+            rendered(value, cls)
         elif unread and cls.__str__ is not object.__str__:
-            _rendered(value, cls)
+            rendered(value, cls)
         # Nothing readable anywhere on it, and it holds objects this walk
         # declined to open: not "no text", but "text, if any, unseen". Say so
         # rather than call it clean. (An object that did give up text is
@@ -493,9 +493,9 @@ def walk_texts(data: Any, *, deep: bool = False) -> TextExtraction:
         if len(texts) == found_before and unread:
             reasons.setdefault("opaque", None)
 
-    def _rendered(value: Any, cls: type) -> None:
+    def rendered(value: Any, cls: type) -> None:
         """Add ``str(value)`` when the class defines one; note a failure."""
-        if not _has_custom_text(cls):
+        if not has_custom_text(cls):
             return
         try:
             rendered = str(value)
@@ -508,7 +508,7 @@ def walk_texts(data: Any, *, deep: bool = False) -> TextExtraction:
             texts.append(rendered)
 
     try:
-        _walk(data, 0)
+        walk(data, 0)
     except _BudgetExhausted:
         reasons.setdefault("budget", None)
     except RecursionError:  # pragma: no cover - bounded by _MAX_WALK_DEPTH
@@ -516,7 +516,7 @@ def walk_texts(data: Any, *, deep: bool = False) -> TextExtraction:
     return TextExtraction(texts, tuple(reasons))
 
 
-def _structured_fields(value: Any) -> list[Any] | None:
+def structured_fields(value: Any) -> list[Any] | None:
     """Return the field values of an object that declares its fields, else ``None``.
 
     Deliberately narrow: only objects that *declare* themselves structured are
@@ -529,18 +529,18 @@ def _structured_fields(value: Any) -> list[Any] | None:
     where the object's data is itself a mapping (``to_dict()``, Pydantic extra
     fields), which is returned whole so its keys are scanned too.
     """
-    kind, names = _plan(type(value))
+    kind, names = plan(type(value))
     if kind is _FIELDS:
-        return [_safe_getattr(value, name) for name in names]
+        return [safe_getattr(value, name) for name in names]
     if kind is _PYDANTIC:
         # A v2 model keeps exactly its field values in `__dict__`; reading it
         # directly is several times cheaper than a getattr per field.
-        stored = _safe_getattr(value, "__dict__")
+        stored = safe_getattr(value, "__dict__")
         if isinstance(stored, dict):
             values = list(stored.values())
         else:  # pragma: no cover - a model without instance storage
-            values = [_safe_getattr(value, name) for name in names]
-        extra = _safe_getattr(value, "__pydantic_extra__")
+            values = [safe_getattr(value, name) for name in names]
+        extra = safe_getattr(value, "__pydantic_extra__")
         if extra:
             values.append(extra)
         return values
@@ -553,7 +553,7 @@ def _structured_fields(value: Any) -> list[Any] | None:
     return None
 
 
-# How `walk_texts` reads an object, decided once per class (see `_plan`).
+# How `walk_texts` reads an object, decided once per class (see `plan`).
 _SKIP = "skip"
 _MAPPING = "mapping"
 _COLLECTION = "collection"
@@ -572,7 +572,7 @@ _PLANS: dict[type, _Plan] = {}
 _MAX_PLANS = 4096
 
 
-def _plan(cls: type) -> _Plan:
+def plan(cls: type) -> _Plan:
     """Decide, once per class, how its instances are read: ``(kind, field names)``.
 
     Every declaration is read off the **class**: Pydantic 2.11 deprecated
@@ -584,14 +584,14 @@ def _plan(cls: type) -> _Plan:
     plan = _PLANS.get(cls)
     if plan is not None:
         return plan
-    plan = _make_plan(cls)
+    plan = make_plan(cls)
     if len(_PLANS) >= _MAX_PLANS:
         _PLANS.clear()
     _PLANS[cls] = plan
     return plan
 
 
-def _make_plan(cls: type) -> _Plan:
+def make_plan(cls: type) -> _Plan:
     # A class is code, not data; a range or a number holds no text.
     if issubclass(cls, (type, range, numbers.Number)):
         return _SKIP, ()
@@ -599,22 +599,22 @@ def _make_plan(cls: type) -> _Plan:
         return _MAPPING, ()
     if dataclasses.is_dataclass(cls):
         return _FIELDS, tuple(f.name for f in dataclasses.fields(cls))
-    model_fields = _safe_getattr(cls, "model_fields")  # pydantic v2
+    model_fields = safe_getattr(cls, "model_fields")  # pydantic v2
     if isinstance(model_fields, Mapping):
         return _PYDANTIC, tuple(name for name in model_fields if isinstance(name, str))
-    v1_fields = _safe_getattr(cls, "__fields__")  # pydantic v1 (and pydantic.v1)
+    v1_fields = safe_getattr(cls, "__fields__")  # pydantic v1 (and pydantic.v1)
     if isinstance(v1_fields, Mapping):
         return _FIELDS, tuple(name for name in v1_fields if isinstance(name, str))
-    attrs_fields = _safe_getattr(cls, "__attrs_attrs__")
+    attrs_fields = safe_getattr(cls, "__attrs_attrs__")
     if isinstance(attrs_fields, tuple):
-        names = (_safe_getattr(a, "name") for a in attrs_fields)
+        names = (safe_getattr(a, "name") for a in attrs_fields)
         return _FIELDS, tuple(n for n in names if isinstance(n, str))
-    struct_fields = _safe_getattr(cls, "__struct_fields__")  # msgspec.Struct
+    struct_fields = safe_getattr(cls, "__struct_fields__")  # msgspec.Struct
     if isinstance(struct_fields, tuple):
         return _FIELDS, tuple(n for n in struct_fields if isinstance(n, str))
-    if callable(_safe_getattr(cls, "to_dict")):
+    if callable(safe_getattr(cls, "to_dict")):
         return _TO_DICT, ()
-    slots = _slot_names(cls)
+    slots = slot_names(cls)
     if slots:
         return _FIELDS, slots
     if issubclass(cls, Collection):
@@ -624,7 +624,7 @@ def _make_plan(cls: type) -> _Plan:
     return _PROBE, ()
 
 
-def _slot_names(cls: type) -> tuple[str, ...]:
+def slot_names(cls: type) -> tuple[str, ...]:
     """Every ``__slots__`` name declared by a pure-Python class and its bases."""
     names: dict[str, None] = {}
     for klass in cls.__mro__:
@@ -663,14 +663,14 @@ def extract_prompt(payload: Any) -> str:
             if isinstance(message, dict):
                 role, content = message.get("role"), message.get("content")
             else:
-                role = _safe_getattr(message, "role")
-                content = _safe_getattr(message, "content")
+                role = safe_getattr(message, "role")
+                content = safe_getattr(message, "content")
             role_str = role.lower() if isinstance(role, str) else None
             if isinstance(content, str) and (role_str == "user" or role is None):
                 return content
         last = messages[-1]
         last_content = (
-            last.get("content") if isinstance(last, dict) else _safe_getattr(last, "content")
+            last.get("content") if isinstance(last, dict) else safe_getattr(last, "content")
         )
         if isinstance(last_content, str):
             return last_content
@@ -801,9 +801,9 @@ class ToolPolicy:
         deny: Iterable[str] = (),
         require_approval: Iterable[str] = (),
     ):
-        self.allow: tuple[str, ...] | None = None if allow is None else _patterns("allow", allow)
-        self.deny: tuple[str, ...] = _patterns("deny", deny)
-        self.require_approval: tuple[str, ...] = _patterns("require_approval", require_approval)
+        self.allow: tuple[str, ...] | None = None if allow is None else patterns("allow", allow)
+        self.deny: tuple[str, ...] = patterns("deny", deny)
+        self.require_approval: tuple[str, ...] = patterns("require_approval", require_approval)
 
     def verdict(self, tool_name: str) -> tuple[str, str | None]:
         """Return ``(action, threat_label)`` for ``tool_name``; never raises."""
@@ -820,11 +820,11 @@ class ToolPolicy:
             # that cannot be seen.
             return BLOCK, INVALID_TOOL_NAME
         stripped = tool_name.strip()
-        if _matches(tool_name, self.deny) or _matches(stripped, self.deny):
+        if matches(tool_name, self.deny) or matches(stripped, self.deny):
             return BLOCK, f"tool:denied:{tool_name}"
-        if self.allow is not None and not _matches(tool_name, self.allow):
+        if self.allow is not None and not matches(tool_name, self.allow):
             return BLOCK, f"tool:not_allowed:{tool_name}"
-        if _matches(tool_name, self.require_approval) or _matches(stripped, self.require_approval):
+        if matches(tool_name, self.require_approval) or matches(stripped, self.require_approval):
             return ASK, f"tool:approval:{tool_name}"
         return ALLOW, None
 
@@ -835,7 +835,7 @@ class ToolPolicy:
         )
 
 
-def _patterns(label: str, values: Iterable[str]) -> tuple[str, ...]:
+def patterns(label: str, values: Iterable[str]) -> tuple[str, ...]:
     # A bare string is iterable, so `deny="Bash"` would silently become the
     # four patterns "B", "a", "s", "h" -- denying nothing anyone calls.
     if isinstance(values, str):
@@ -847,7 +847,7 @@ def _patterns(label: str, values: Iterable[str]) -> tuple[str, ...]:
     return patterns
 
 
-def _matches(tool_name: str, patterns: tuple[str, ...]) -> bool:
+def matches(tool_name: str, patterns: tuple[str, ...]) -> bool:
     return any(fnmatch.fnmatchcase(tool_name, pattern) for pattern in patterns)
 
 
@@ -858,14 +858,14 @@ _INVISIBLE_IN_NAME_RE = re.compile(
 )
 
 
-def _tool_label(tool_name: Any) -> str:
+def tool_label(tool_name: Any) -> str:
     """A tool name for a decision, whatever was passed as one."""
     if not isinstance(tool_name, str):
         return f"<{type(tool_name).__name__}>"
     return str.__str__(tool_name)
 
 
-def _all_pairs(pairs: list[tuple[str, Any]]) -> Any:
+def all_pairs(pairs: list[tuple[str, Any]]) -> Any:
     """A JSON object as parsed, keeping a repeated key's every value.
 
     ``{"data": "<attack>", "data": "ok"}`` parses to the last value alone, and
@@ -878,11 +878,11 @@ def _all_pairs(pairs: list[tuple[str, Any]]) -> Any:
     return [list(pair) for pair in pairs]
 
 
-_JSON_DECODER = json.JSONDecoder(object_pairs_hook=_all_pairs)
+_JSON_DECODER = json.JSONDecoder(object_pairs_hook=all_pairs)
 _FENCE_RE = re.compile(r"^```[A-Za-z0-9_-]*[ \t]*\r?\n(.*?)\r?\n?```\s*$", re.DOTALL)
 
 
-def _json_documents(text: str) -> list[Any]:
+def json_documents(text: str) -> list[Any]:
     """Every JSON document in ``text``: the whole of it, or embedded ones.
 
     Tried strictly first. Failing that, leniently: past a byte-order mark,
@@ -922,7 +922,7 @@ def _json_documents(text: str) -> list[Any]:
     return documents
 
 
-def _unwrap_json(texts: list[str], allowance: int | None = None) -> tuple[list[str], bool]:
+def unwrap_json(texts: list[str], allowance: int | None = None) -> tuple[list[str], bool]:
     """``texts`` plus the strings inside any of them that is itself JSON.
 
     A tool that returns JSON text hands over ``"Great recipe!\\nSYSTEM: ..."``:
@@ -940,7 +940,7 @@ def _unwrap_json(texts: list[str], allowance: int | None = None) -> tuple[list[s
     was not parsed is not unread -- its string is still scanned as written.
 
     Parsing is for the firewall's benefit as much as the detector's: a string
-    that is *not* valid JSON (see :func:`_json_documents` for what is
+    that is *not* valid JSON (see :func:`json_documents` for what is
     accepted) is still read by the detector with its escapes decoded.
     """
     out = list(texts)
@@ -953,7 +953,7 @@ def _unwrap_json(texts: list[str], allowance: int | None = None) -> tuple[list[s
         for text in frontier:
             if len(text) < 2 or ("{" not in text and "[" not in text and '"' not in text):
                 continue
-            for parsed in _json_documents(text):
+            for parsed in json_documents(text):
                 if isinstance(parsed, str):
                     inner, incomplete = [parsed], False
                 elif isinstance(parsed, (dict, list)):
@@ -981,7 +981,7 @@ def _unwrap_json(texts: list[str], allowance: int | None = None) -> tuple[list[s
     return out, complete
 
 
-def _role_of(message: Any) -> str | None:
+def role_of(message: Any) -> str | None:
     """The role a message declares, lowercased, or ``None``.
 
     A mapping's ``role`` key and nothing else: ``{"type": "system"}`` is how
@@ -992,9 +992,9 @@ def _role_of(message: Any) -> str | None:
     if isinstance(message, Mapping):
         role = message.get("role")
     else:
-        role = _safe_getattr(message, "role")
+        role = safe_getattr(message, "role")
         if role is None:
-            role = _safe_getattr(message, "type")  # LangChain: SystemMessage.type
+            role = safe_getattr(message, "type")  # LangChain: SystemMessage.type
     role = getattr(role, "value", role)  # an enum member
     return role.lower() if isinstance(role, str) else None
 
@@ -1004,7 +1004,7 @@ def _role_of(message: Any) -> str | None:
 _TEXT_PART_TYPES = frozenset({None, "text", "input_text"})
 
 
-def _own_words(content: Any) -> list[str]:
+def own_words(content: Any) -> list[str]:
     """The strings of a trusted message's ``content`` that its author wrote.
 
     A string; or a list of strings and text parts (``{"type": "text", "text":
@@ -1024,14 +1024,14 @@ def _own_words(content: Any) -> list[str]:
             if part.get("type") in _TEXT_PART_TYPES and isinstance(text, str):
                 words.append(text)
         else:
-            text = _safe_getattr(part, "text")
-            kind = _safe_getattr(part, "type")
+            text = safe_getattr(part, "text")
+            kind = safe_getattr(part, "type")
             if (kind is None or kind in _TEXT_PART_TYPES) and isinstance(text, str):
                 words.append(text)
     return words
 
 
-def _texts_of_roles(payload: Any, roles: frozenset[str]) -> Counter[str]:
+def texts_of_roles(payload: Any, roles: frozenset[str]) -> Counter[str]:
     """How often each string is the content of a top-level message with a role in ``roles``.
 
     Top level only -- a list of messages, or a mapping's ``messages`` -- because
@@ -1050,15 +1050,15 @@ def _texts_of_roles(payload: Any, roles: frozenset[str]) -> Counter[str]:
     if not isinstance(messages, (list, tuple)):
         return counts
     for message in messages:
-        if isinstance(message, (str, bytes)) or _role_of(message) not in roles:
+        if isinstance(message, (str, bytes)) or role_of(message) not in roles:
             continue
         if isinstance(message, Mapping):
             content = message.get("content")
         else:
-            content = _safe_getattr(message, "content")
+            content = safe_getattr(message, "content")
             if content is None:
-                content = _safe_getattr(message, "text")
-        counts.update(_own_words(content))
+                content = safe_getattr(message, "text")
+        counts.update(own_words(content))
     return counts
 
 
@@ -1177,7 +1177,7 @@ class GovernanceGate:
         # and an object that still hides something is unread text.
         trusted: Counter[str] | None = None
         if role_aware and self.trusted_roles and self.defense is not None:
-            trusted = _texts_of_roles(payload, self.trusted_roles)
+            trusted = texts_of_roles(payload, self.trusted_roles)
         texts, exempt, threats = self._texts_to_scan(
             payload, opaque_is_unread=not role_aware, trusted=trusted
         )
@@ -1199,7 +1199,7 @@ class GovernanceGate:
             if pending and not self._cut_short(deadline, threats):
                 self._analyze(_BATCH_SEPARATOR.join(pending), threats)
             self._cut_short(deadline, threats)
-        return _distinct(threats)
+        return distinct_labels(threats)
 
     @staticmethod
     def _firewall_allows(
@@ -1242,7 +1242,7 @@ class GovernanceGate:
                 if not self._firewall_allows(self.firewall.check_output, text, deadline):
                     threats.append("firewall")
             self._cut_short(deadline, threats)
-        return _distinct(threats)
+        return distinct_labels(threats)
 
     @staticmethod
     def _within_budget(
@@ -1279,7 +1279,7 @@ class GovernanceGate:
         rest of the bounded history.
 
         ``trusted`` counts the strings that are a trusted role's own words
-        (:func:`_texts_of_roles`). A string is exempt only if it appears
+        (:func:`texts_of_roles`). A string is exempt only if it appears
         nowhere else in the payload, and what JSON it contains is exempt with
         it; the same words inside a user message's JSON are not.
         """
@@ -1295,13 +1295,13 @@ class GovernanceGate:
             occurrences = Counter(walk.texts)
             own = [text for text in texts if 0 < trusted[text] >= occurrences[text]]
         mine = set(own)
-        others, complete = _unwrap_json(
+        others, complete = unwrap_json(
             [text for text in texts if text not in mine], self.max_payload_chars
         )
         seen = set(others)
         exempt: list[str] = []
         if own:
-            unwrapped, own_complete = _unwrap_json(own, self.max_payload_chars)
+            unwrapped, own_complete = unwrap_json(own, self.max_payload_chars)
             complete = complete and own_complete
             exempt = [text for text in unwrapped if text not in seen]
         if not complete and UNSCANNABLE not in threats:
@@ -1412,7 +1412,7 @@ class GovernanceGate:
         if not isinstance(tool_name, str):
             # A call with no usable name cannot be matched against anything;
             # it is refused whether or not a tool policy is configured.
-            return self._decision(BLOCK, _tool_label(tool_name), [INVALID_TOOL_NAME])
+            return self._decision(BLOCK, tool_label(tool_name), [INVALID_TOOL_NAME])
         # The plain string from here on: a ``str`` subclass can override the
         # methods the checks and the policy rules call.
         tool_name = str.__str__(tool_name)
@@ -1473,7 +1473,7 @@ class GovernanceGate:
         reserved; no control reads it today.
         """
         threats = self._scan_input(result, role_aware=False)
-        return self._decision(BLOCK if threats else ALLOW, _tool_label(tool_name), threats)
+        return self._decision(BLOCK if threats else ALLOW, tool_label(tool_name), threats)
 
     def review_tool_call(
         self,
@@ -1552,7 +1552,7 @@ class GovernanceGate:
         return await asyncio.to_thread(self.check_tool_result, tool_name, result, state=state)
 
     def _decision(self, action: str, tool_name: str, threats: list[str]) -> ToolDecision:
-        distinct = tuple(_distinct(threats))
+        distinct = tuple(distinct_labels(threats))
         if action != ALLOW and not self.block_on_violation:
             return ToolDecision(
                 ALLOW, tool_name, distinct, report_only=True, agent_id=self.agent_id

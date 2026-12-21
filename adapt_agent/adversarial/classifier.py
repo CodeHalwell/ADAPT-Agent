@@ -84,7 +84,7 @@ def parse_score(reply: Any) -> float:
     return value / _SCALE
 
 
-def _windows(text: str, size: int) -> list[str]:
+def split_windows(text: str, size: int) -> list[str]:
     """``text`` in overlapping windows of at most ``size`` characters."""
     if len(text) <= size:
         return [text]
@@ -92,7 +92,7 @@ def _windows(text: str, size: int) -> list[str]:
     return [text[start : start + size] for start in range(0, len(text) - size + step, step)]
 
 
-def _is_async(function: Callable[..., Any]) -> bool:
+def is_async(function: Callable[..., Any]) -> bool:
     return inspect.iscoroutinefunction(function) or inspect.iscoroutinefunction(
         getattr(function, "__call__", None)  # noqa: B004 - an object with async __call__
     )
@@ -164,11 +164,11 @@ def llm_classifier(
         # braces and "{tag}" inside it are characters, not fields.
         return prompt.replace("{tag}", tag).replace("{text}", window)
 
-    if _is_async(complete):
+    if is_async(complete):
 
         async def allm_classifier(text: str) -> float:
             highest = 0.0
-            for window in _windows(text, chunk_chars):
+            for window in split_windows(text, chunk_chars):
                 highest = max(highest, parse_score(await complete(render(window))))
                 if highest >= 1.0:
                     break
@@ -179,7 +179,7 @@ def llm_classifier(
 
     def classifier(text: str) -> float:
         highest = 0.0
-        for window in _windows(text, chunk_chars):
+        for window in split_windows(text, chunk_chars):
             reply = complete(render(window))
             if inspect.isawaitable(reply):
                 if inspect.iscoroutine(reply):

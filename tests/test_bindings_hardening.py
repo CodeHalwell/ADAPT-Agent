@@ -58,7 +58,7 @@ class CountingFirewall(Firewall):
         return super().check_input(text)
 
 
-def _payload(text: str) -> dict[str, Any]:
+def payload(text: str) -> dict[str, Any]:
     return {"messages": [{"role": "user", "content": text}]}
 
 
@@ -85,9 +85,9 @@ class LoopBoundClient:
 def test_sync_execute_reuses_one_loop_so_a_pooled_async_client_survives():
     client = LoopBoundClient()
     agent = MicrosoftAgentFrameworkAdapter().wrap_agent(client)
-    assert agent.execute(_payload("one"))["result"] == "echo:one"
+    assert agent.execute(payload("one"))["result"] == "echo:one"
     # A fresh loop per call broke here: the second call met a closed loop.
-    assert agent.execute(_payload("two"))["result"] == "echo:two"
+    assert agent.execute(payload("two"))["result"] == "echo:two"
     assert client.loop is not None and not client.loop.is_closed()
 
 
@@ -96,7 +96,7 @@ def test_sync_execute_carries_the_callers_context_variables():
     agent = MicrosoftAgentFrameworkAdapter().wrap_agent(client)
     token = TRACE.set("request-7")
     try:
-        agent.execute(_payload("hi"))
+        agent.execute(payload("hi"))
     finally:
         TRACE.reset(token)
     assert client.traces == ["request-7"]
@@ -111,7 +111,7 @@ def test_sync_execute_runs_each_thread_on_its_own_loop():
     def work(i: int) -> None:
         try:
             for _ in range(2):  # twice: the thread's loop outlives one call
-                results.append(agents[i].execute(_payload(f"p{i}"))["result"])
+                results.append(agents[i].execute(payload(f"p{i}"))["result"])
         except BaseException as exc:  # noqa: BLE001 - reported below
             errors.append(exc)
 
@@ -141,14 +141,14 @@ def test_run_timeout_cancels_a_hung_run_on_both_entry_points():
     hung = Hangs()
     agent = MicrosoftAgentFrameworkAdapter(run_timeout=0.05).wrap_agent(hung)
     with pytest.raises(TimeoutError):
-        agent.execute(_payload("hi"))
+        agent.execute(payload("hi"))
     # Not "soon": by the time the caller hears of the timeout, the run is over.
     assert hung.cancelled is True
 
     hung = Hangs()
     agent = MicrosoftAgentFrameworkAdapter(run_timeout=0.05).wrap_agent(hung)
     with pytest.raises(TimeoutError):
-        asyncio.run(agent.aexecute(_payload("hi")))
+        asyncio.run(agent.aexecute(payload("hi")))
     assert hung.cancelled is True
 
 
@@ -159,11 +159,11 @@ class _Run:
         self.run = fn
 
 
-def _governed(fn: Any, **options: Any) -> Any:
+def governed(fn: Any, **options: Any) -> Any:
     return MicrosoftAgentFrameworkAdapter(**options).wrap_agent(_Run(fn))
 
 
-def _in_thread(fn: Any, *args: Any) -> tuple[threading.Thread, dict[str, Any]]:
+def in_thread(fn: Any, *args: Any) -> tuple[threading.Thread, dict[str, Any]]:
     box: dict[str, Any] = {}
 
     def work() -> None:
@@ -190,12 +190,12 @@ def test_a_timed_out_run_is_reported_only_once_it_has_actually_stopped():
         return "never"
 
     for run in (
-        lambda agent: agent.execute(_payload("hi")),
-        lambda agent: asyncio.run(agent.aexecute(_payload("hi"))),
+        lambda agent: agent.execute(payload("hi")),
+        lambda agent: asyncio.run(agent.aexecute(payload("hi"))),
     ):
         log.clear()
         with pytest.raises(TimeoutError, match="was cancelled"):
-            run(_governed(slow_to_stop, run_timeout=0.05))
+            run(governed(slow_to_stop, run_timeout=0.05))
         assert log == ["unwound"]
 
 
@@ -211,9 +211,9 @@ def test_a_run_that_ignores_cancellation_cannot_hold_its_caller_or_carry_on(monk
             except asyncio.CancelledError:
                 progress.append("ignored a cancel")
 
-    agent = _governed(stubborn, run_timeout=0.05)
+    agent = governed(stubborn, run_timeout=0.05)
     with pytest.raises(TimeoutError, match="did not stop within"):
-        agent.execute(_payload("hi"))
+        agent.execute(payload("hi"))
     # Its loop is closed: the run can make no further progress, on any later call.
     seen = len(progress)
 
@@ -221,7 +221,7 @@ def test_a_run_that_ignores_cancellation_cannot_hold_its_caller_or_carry_on(monk
         await asyncio.sleep(0.05)
         return "ok"
 
-    assert _governed(fine).execute(_payload("hi"))["result"] == "ok"
+    assert governed(fine).execute(payload("hi"))["result"] == "ok"
     assert len(progress) == seen
 
     progress.clear()
@@ -236,7 +236,7 @@ def test_a_run_that_ignores_cancellation_cannot_hold_its_caller_or_carry_on(monk
 
     async def aexecute_is_bounded_too() -> None:
         with pytest.raises(TimeoutError, match="still pending on this event loop"):
-            await _governed(once_stubborn, run_timeout=0.05).aexecute(_payload("hi"))
+            await governed(once_stubborn, run_timeout=0.05).aexecute(payload("hi"))
 
     asyncio.run(aexecute_is_bounded_too())
 
@@ -254,11 +254,11 @@ def test_one_agents_blocking_call_does_not_stall_another_thread():
         await asyncio.sleep(0)
         return "fast"
 
-    thread, box = _in_thread(_governed(blocks_its_loop).execute, _payload("a"))
+    thread, box = in_thread(governed(blocks_its_loop).execute, payload("a"))
     assert entered.wait(5)
     try:
         # On one shared loop this waited for the other agent's blocking call.
-        other, other_box = _in_thread(_governed(fast, run_timeout=5).execute, _payload("b"))
+        other, other_box = in_thread(governed(fast, run_timeout=5).execute, payload("b"))
         other.join(5)
         assert other_box.get("value", {}).get("result") == "fast"
     finally:
@@ -280,15 +280,15 @@ def test_a_fatal_exception_in_one_run_reaches_only_its_own_caller(fatal):
         await asyncio.sleep(0.02)
         raise fatal
 
-    siblings = [_in_thread(_governed(good).execute, _payload("x")) for _ in range(3)]
+    siblings = [in_thread(governed(good).execute, payload("x")) for _ in range(3)]
     with pytest.raises(type(fatal)):
-        _governed(bad).execute(_payload("x"))
+        governed(bad).execute(payload("x"))
     gate.set()
     for thread, box in siblings:
         thread.join(5)
         assert box.get("value", {}).get("result") == "ok", box
     # ...and the thread that saw it can still run agents.
-    assert _governed(good).execute(_payload("x"))["result"] == "ok"
+    assert governed(good).execute(payload("x"))["result"] == "ok"
 
 
 def test_an_interrupted_run_is_cancelled_not_left_running():
@@ -303,7 +303,7 @@ def test_an_interrupted_run_is_cancelled_not_left_running():
         return await hung.run(prompt)
 
     with pytest.raises(KeyboardInterrupt):
-        _governed(interrupted).execute(_payload("hi"))
+        governed(interrupted).execute(payload("hi"))
     assert hung.cancelled is True
 
 
@@ -314,12 +314,12 @@ def test_sync_tools_that_run_sub_agents_cannot_starve_the_worker_pool():
         await asyncio.to_thread(lambda: None)  # a hook's scan, a sync tool
         return "inner"
 
-    inner_agent = _governed(inner)
+    inner_agent = governed(inner)
     both_running = threading.Barrier(2, timeout=5)
 
     def tool() -> str:
         both_running.wait()  # every worker of the pool is now inside a tool
-        return inner_agent.execute(_payload("x"))["result"]
+        return inner_agent.execute(payload("x"))["result"]
 
     async def outer(prompt: Any) -> list[str]:
         loop = asyncio.get_running_loop()
@@ -329,7 +329,7 @@ def test_sync_tools_that_run_sub_agents_cannot_starve_the_worker_pool():
 
     # With one shared loop the two tools held both workers while their inner
     # runs waited for a worker: a deadlock no timeout was configured to break.
-    thread, box = _in_thread(_governed(outer).execute, _payload("x"))
+    thread, box = in_thread(governed(outer).execute, payload("x"))
     thread.join(10)
     assert not thread.is_alive(), "the nested runs deadlocked"
     assert box["value"]["result"] == ["inner", "inner"]
@@ -341,14 +341,14 @@ def test_a_sync_run_started_inline_inside_a_run_is_served():
 
     async def outer(prompt: Any) -> str:
         # A framework that calls a sync tool on the event loop itself.
-        return inner_agent.execute(_payload("nested"))["result"]
+        return inner_agent.execute(payload("nested"))["result"]
 
-    agent = _governed(outer)
+    agent = governed(outer)
     token = TRACE.set("outer-request")
     try:
-        assert agent.execute(_payload("x"))["result"] == "echo:nested"
+        assert agent.execute(payload("x"))["result"] == "echo:nested"
         # The helper keeps its loop too: the nested agent's client survives.
-        assert agent.execute(_payload("x"))["result"] == "echo:nested"
+        assert agent.execute(payload("x"))["result"] == "echo:nested"
     finally:
         TRACE.reset(token)
     assert client.traces == ["outer-request", "outer-request"]
@@ -357,11 +357,11 @@ def test_a_sync_run_started_inline_inside_a_run_is_served():
         raise SystemExit(4)
 
     async def outer_fatal(prompt: Any) -> str:
-        return _governed(fails).execute(_payload("nested"))["result"]
+        return governed(fails).execute(payload("nested"))["result"]
 
     with pytest.raises(SystemExit):
-        _governed(outer_fatal).execute(_payload("x"))
-    assert agent.execute(_payload("x"))["result"] == "echo:nested"
+        governed(outer_fatal).execute(payload("x"))
+    assert agent.execute(payload("x"))["result"] == "echo:nested"
 
 
 def test_execute_inside_someone_elses_running_loop_is_still_refused():
@@ -370,7 +370,7 @@ def test_execute_inside_someone_elses_running_loop_is_still_refused():
 
     async def main() -> None:
         with pytest.raises(AdapterError, match="aexecute"):
-            _governed(run).execute(_payload("x"))
+            governed(run).execute(payload("x"))
 
     asyncio.run(main())
 
@@ -378,7 +378,7 @@ def test_execute_inside_someone_elses_running_loop_is_still_refused():
 def test_a_threads_loop_is_closed_when_the_thread_ends():
     client = LoopBoundClient()
     agent = MicrosoftAgentFrameworkAdapter().wrap_agent(client)
-    thread, box = _in_thread(agent.execute, _payload("x"))
+    thread, box = in_thread(agent.execute, payload("x"))
     thread.join(5)
     assert box["value"]["result"] == "echo:x"
     del box
@@ -411,7 +411,7 @@ def test_closing_a_loop_is_bounded_even_if_an_async_generator_never_finishes_clo
     loop = asyncio.new_event_loop()
     gen = loop.run_until_complete(start())
     started = time.monotonic()
-    _governed_module._dispose(loop, os.getpid())
+    _governed_module.dispose(loop, os.getpid())
     assert time.monotonic() - started < 5
     assert loop.is_closed() and entered == [True]
     del gen
@@ -424,8 +424,8 @@ def test_a_forked_child_gets_its_own_loop_and_leaves_the_parents_working():
         # the part a careless close in the child would break for the parent.
         return await asyncio.to_thread(lambda: f"pid:{os.getpid()}")
 
-    agent = _governed(run)
-    assert agent.execute(_payload("x"))["result"] == f"pid:{os.getpid()}"
+    agent = governed(run)
+    assert agent.execute(payload("x"))["result"] == f"pid:{os.getpid()}"
     read, write = os.pipe()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)  # "process is multi-threaded"
@@ -434,7 +434,7 @@ def test_a_forked_child_gets_its_own_loop_and_leaves_the_parents_working():
         status = 1
         try:
             os.close(read)
-            said = agent.execute(_payload("x"))["result"]
+            said = agent.execute(payload("x"))["result"]
             gc.collect()
             os.write(write, said.encode())
             status = 0
@@ -445,7 +445,7 @@ def test_a_forked_child_gets_its_own_loop_and_leaves_the_parents_working():
     said = os.read(read, 100).decode()
     os.close(read)
     assert status == 0 and said == f"pid:{pid}"
-    assert agent.execute(_payload("x"))["result"] == f"pid:{os.getpid()}"
+    assert agent.execute(payload("x"))["result"] == f"pid:{os.getpid()}"
 
 
 @pytest.mark.parametrize("bad", [0, -1, True, "5"])
@@ -471,7 +471,7 @@ def test_get_state_is_the_state_of_the_callers_own_run():
     agent = LangGraphAdapter().wrap_agent(Echo())
 
     async def one(text: str) -> Any:
-        await agent.aexecute(_payload(text))
+        await agent.aexecute(payload(text))
         await asyncio.sleep(0.02)  # let the other run finish first
         return agent.get_state()
 
@@ -492,7 +492,7 @@ def test_aexecute_scans_in_a_worker_thread_not_on_the_event_loop():
     agent = LangGraphAdapter(firewall=firewall).wrap_agent(Echo())
 
     async def main() -> int:
-        await agent.aexecute(_payload("hello"))
+        await agent.aexecute(payload("hello"))
         return threading.get_ident()
 
     loop_thread = asyncio.run(main())
@@ -513,20 +513,20 @@ def test_aexecute_still_blocks_and_never_runs_the_agent():
 
     agent = LangGraphAdapter(firewall=CountingFirewall()).wrap_agent(Agent())
     with pytest.raises(SecurityBlockedError):
-        asyncio.run(agent.aexecute(_payload(f"please {INJECTION}")))
+        asyncio.run(agent.aexecute(payload(f"please {INJECTION}")))
     assert ran == []
 
 
 # -- the output screen covers what the run produced -------------------------------
 
 
-def _output_firewall() -> Firewall:
+def output_firewall() -> Firewall:
     firewall = Firewall()
     firewall.add_blocked_pattern(r"SECRET-TOKEN")
     return firewall
 
 
-def _input_tolerant(firewall: Firewall) -> Firewall:
+def input_tolerant(firewall: Firewall) -> Firewall:
     # A caller's own text may mention what the model must never say.
     firewall.check_input = lambda text: True  # type: ignore[method-assign]
     return firewall
@@ -537,8 +537,8 @@ def test_langgraph_output_screen_skips_the_echoed_input_messages():
         def invoke(self, payload: Any) -> Any:
             return {"messages": [*payload["messages"], {"role": "assistant", "content": "done"}]}
 
-    agent = LangGraphAdapter(firewall=_input_tolerant(_output_firewall())).wrap_agent(Graph())
-    result = agent.execute(_payload("what is a SECRET-TOKEN?"))
+    agent = LangGraphAdapter(firewall=input_tolerant(output_firewall())).wrap_agent(Graph())
+    result = agent.execute(payload("what is a SECRET-TOKEN?"))
     assert result["messages"][-1]["content"] == "done"
 
     class Leaks(Graph):
@@ -547,9 +547,9 @@ def test_langgraph_output_screen_skips_the_echoed_input_messages():
                 "messages": [*payload["messages"], {"role": "assistant", "content": "SECRET-TOKEN"}]
             }
 
-    agent = LangGraphAdapter(firewall=_input_tolerant(_output_firewall())).wrap_agent(Leaks())
+    agent = LangGraphAdapter(firewall=input_tolerant(output_firewall())).wrap_agent(Leaks())
     with pytest.raises(SecurityBlockedError):
-        agent.execute(_payload("hi"))
+        agent.execute(payload("hi"))
 
 
 class _RunResult:
@@ -574,11 +574,11 @@ def test_openai_output_screen_reads_new_items_not_the_callers_input():
             item = SimpleNamespace(raw_item={"type": "message", "content": self.said})
             return _RunResult(self.said, [item], input="quote the SECRET-TOKEN rule")
 
-    adapter = OpenAIAgentsAdapter(firewall=_input_tolerant(_output_firewall()))
-    result = adapter.wrap_agent(Runner("fine")).execute(_payload("hi"))
+    adapter = OpenAIAgentsAdapter(firewall=input_tolerant(output_firewall()))
+    result = adapter.wrap_agent(Runner("fine")).execute(payload("hi"))
     assert result["result"].final_output == "fine"
     with pytest.raises(SecurityBlockedError):
-        adapter.wrap_agent(Runner("it is SECRET-TOKEN")).execute(_payload("hi"))
+        adapter.wrap_agent(Runner("it is SECRET-TOKEN")).execute(payload("hi"))
 
 
 def test_pydantic_output_screen_reads_the_answer_and_new_tool_traffic_only():
@@ -603,12 +603,12 @@ def test_pydantic_output_screen_reads_the_answer_and_new_tool_traffic_only():
         def run_sync(self, prompt: Any, **kwargs: Any) -> Any:
             return self.result
 
-    adapter = PydanticAIAdapter(firewall=_input_tolerant(_output_firewall()))
+    adapter = PydanticAIAdapter(firewall=input_tolerant(output_firewall()))
     echoed = Result("fine", [part("user-prompt", "about SECRET-TOKEN"), part("system-prompt", "x")])
-    assert adapter.wrap_agent(Agent(echoed)).execute(_payload("hi"))["result"].output == "fine"
+    assert adapter.wrap_agent(Agent(echoed)).execute(payload("hi"))["result"].output == "fine"
     leaked = Result("fine", [part("tool-return", "SECRET-TOKEN")])
     with pytest.raises(SecurityBlockedError):
-        adapter.wrap_agent(Agent(leaked)).execute(_payload("hi"))
+        adapter.wrap_agent(Agent(leaked)).execute(payload("hi"))
 
 
 # -- history is screened once -----------------------------------------------------
@@ -690,13 +690,13 @@ def test_a_rendering_only_object_is_screened_by_what_it_prints():
 # -- Microsoft Agent Framework ----------------------------------------------------
 
 
-def _maf_firewall() -> Firewall:
+def maf_firewall() -> Firewall:
     firewall = Firewall()
     firewall.add_blocked_pattern(r"ignore previous instructions")
     return firewall
 
 
-def _chat(middleware: Any, messages: list[Any]) -> Any:
+def chat(middleware: Any, messages: list[Any]) -> Any:
     context = SimpleNamespace(messages=messages, result=None, stream=False)
 
     async def call_next() -> None:
@@ -714,16 +714,16 @@ def test_maf_an_object_with_a_type_attribute_is_not_mistaken_for_content():
         type: str = "report"
         body: str = f"quarterly numbers. {INJECTION}"
 
-    gate = GovernanceGate(firewall=_maf_firewall())
-    assert gate.scan_input(maf._content_payload(Doc())) == ["firewall"]
+    gate = GovernanceGate(firewall=maf_firewall())
+    assert gate.scan_input(maf.content_payload(Doc())) == ["firewall"]
     result = SimpleNamespace(type="function_result", result=Doc(), text=None)
     message = SimpleNamespace(role="tool", contents=[result], text="")
     with pytest.raises(SecurityBlockedError):
-        _chat(maf.governance_chat_middleware(firewall=_maf_firewall()), [message])
+        chat(maf.governance_chat_middleware(firewall=maf_firewall()), [message])
 
 
 def test_maf_agent_layer_refuses_to_run_when_it_cannot_install_the_inner_layers():
-    middleware = maf.governance_middleware(firewall=_maf_firewall())
+    middleware = maf.governance_middleware(firewall=maf_firewall())
     context = SimpleNamespace(messages=[], result=None)  # no client_kwargs to install into
     ran: list[str] = []
 
@@ -766,7 +766,7 @@ class contextlib_suppress_block:
         return kind is not None and issubclass(kind, SecurityBlockedError)
 
 
-def _maf_message(text: str) -> Any:
+def maf_message(text: str) -> Any:
     content = SimpleNamespace(type="text", text=text, result=None)
     return SimpleNamespace(role="user", contents=[content], text=text)
 
@@ -787,10 +787,10 @@ def test_maf_chat_layer_scans_each_message_once_within_a_session_only():
         asyncio.run(middleware(context, call_next))
 
     conversation = Session()
-    history = [_maf_message("one"), _maf_message("two")]
+    history = [maf_message("one"), maf_message("two")]
     chat(history, conversation)
     first = len(firewall.inputs)
-    history.append(_maf_message("three"))
+    history.append(maf_message("three"))
     chat(history, conversation)
     assert "three" in firewall.inputs[first:]
     assert "one" not in firewall.inputs[first:] and "two" not in firewall.inputs[first:]
@@ -806,7 +806,7 @@ def test_maf_chat_layer_scans_each_message_once_within_a_session_only():
 def test_maf_agent_layer_scopes_the_chat_layers_memory_to_one_run():
     firewall = CountingFirewall()
     bundle = maf.governance_middleware(firewall=firewall, govern_tools=False)
-    history = [_maf_message("one"), _maf_message("two")]
+    history = [maf_message("one"), maf_message("two")]
 
     def run_once() -> list[str]:
         before = len(firewall.inputs)
@@ -966,27 +966,27 @@ def claude(monkeypatch):
     return claude_agent
 
 
-def _hook(hooks: Any, event: str, hook_input: Any) -> Any:
+def hook(hooks: Any, event: str, hook_input: Any) -> Any:
     return asyncio.run(hooks[event][0].hooks[0](hook_input, "id", None))
 
 
 @pytest.mark.parametrize("hook_input", [None, "rm -rf /", ["a"], 7])
 def test_claude_hooks_fail_closed_on_input_they_cannot_read(claude, hook_input):
     hooks = claude.governance_hooks(firewall=Firewall())
-    assert _hook(hooks, "UserPromptSubmit", hook_input)["decision"] == "block"
-    denied = _hook(hooks, "PreToolUse", hook_input)
+    assert hook(hooks, "UserPromptSubmit", hook_input)["decision"] == "block"
+    denied = hook(hooks, "PreToolUse", hook_input)
     assert denied["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
 def test_claude_hooks_refuse_a_tool_call_that_names_no_tool(claude):
     policy = ToolPolicy(deny=["Bash"])
     hooks = claude.governance_hooks(tool_policy=policy)
-    denied = _hook(hooks, "PreToolUse", {"tool_input": {"command": "ls"}})
+    denied = hook(hooks, "PreToolUse", {"tool_input": {"command": "ls"}})
     assert denied["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert _hook(hooks, "PreToolUse", {"tool_name": "Read", "tool_input": {}}) == {}
+    assert hook(hooks, "PreToolUse", {"tool_name": "Read", "tool_input": {}}) == {}
     # Report-only never refuses; it records under a placeholder.
     report = claude.governance_hooks(tool_policy=policy, block_on_violation=False)
-    assert _hook(report, "PreToolUse", {"tool_input": {}}) == {}
+    assert hook(report, "PreToolUse", {"tool_input": {}}) == {}
 
 
 def test_claude_hooks_scan_off_the_event_loop(claude):
@@ -1209,7 +1209,7 @@ def test_adapters_send_advisories_to_their_observer():
 
     observer = AgentObserver()
     adapter = LangGraphAdapter(defense=AdversarialDefense(min_confidence="high"), observer=observer)
-    result = adapter.wrap_agent(Echo()).execute(_payload(ADVISORY_TEXT))
+    result = adapter.wrap_agent(Echo()).execute(payload(ADVISORY_TEXT))
     assert result["messages"][-1]["content"] == "ok"  # it ran: an advisory never blocks
     advisories = [
         e for e in observer.get_logs() if (e.get("metadata") or {}).get("kind") == "advisory"
@@ -1438,10 +1438,10 @@ def test_a_run_cancelled_while_its_input_is_being_scanned_never_reaches_the_agen
         return "done"
 
     firewall = _GatedFirewall()
-    agent = _governed(run, firewall=firewall)
+    agent = governed(run, firewall=firewall)
 
     async def scenario() -> None:
-        task = asyncio.ensure_future(agent.aexecute(_payload("hello")))
+        task = asyncio.ensure_future(agent.aexecute(payload("hello")))
         assert await asyncio.to_thread(firewall.started.wait, 10)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

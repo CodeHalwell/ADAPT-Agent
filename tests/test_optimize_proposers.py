@@ -399,7 +399,7 @@ def fake_complete_factory(rewrite="REWRITTEN INSTRUCTION"):
     untrusted input/output in the user ``prompt``), so we inspect both.
     """
 
-    def _complete(prompt: str, *, system: str | None = None, **_kw) -> str:
+    def complete(prompt: str, *, system: str | None = None, **_kw) -> str:
         haystack = f"{system or ''}\n{prompt}"
         if "Rewrite the instruction" in haystack:
             return rewrite
@@ -407,7 +407,7 @@ def fake_complete_factory(rewrite="REWRITTEN INSTRUCTION"):
             return "The answer was wrong; be more precise."
         return "ok"
 
-    return _complete
+    return complete
 
 
 def make_judge(rewrite="REWRITTEN INSTRUCTION"):

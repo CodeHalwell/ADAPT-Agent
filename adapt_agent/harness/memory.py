@@ -135,20 +135,20 @@ def scope_prefix(scope: str) -> str:
     if not isinstance(scope, str) or not scope:
         raise ValueError("a memory scope is non-empty text")
     escaped = "".join(
-        char if char in _PLAIN else "".join(f"_{b:02x}" for b in _utf8(char)) for char in scope
+        char if char in _PLAIN else "".join(f"_{b:02x}" for b in utf8(char)) for char in scope
     )
     if len(escaped) > _LONGEST_SCOPE:
-        escaped = "sha256:" + hashlib.sha256(_utf8(scope)).hexdigest()
+        escaped = "sha256:" + hashlib.sha256(utf8(scope)).hexdigest()
     return check_key(STORE_PREFIX + escaped) + "/"
 
 
-def _utf8(text: str) -> bytes:
+def utf8(text: str) -> bytes:
     # A lone surrogate is written as its own three bytes, so it is escaped
     # like any other character rather than refused.
     return text.encode("utf-8", "surrogatepass")
 
 
-def _digest(text: str) -> str:
+def digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
@@ -216,7 +216,7 @@ class Memory(ContextProvider):
                     f"not {type(store).__name__}"
                 )
             capacity = DEFAULT_CAPACITY if capacity is None else capacity
-            _count("capacity", capacity, low=1)
+            count("capacity", capacity, low=1)
         if isinstance(scope, str):
             if not scope:
                 raise ValueError("scope must be non-empty text or a function of the run context")
@@ -224,8 +224,8 @@ class Memory(ContextProvider):
             raise TypeError(
                 f"scope must be text or a function of the run context, not {type(scope).__name__}"
             )
-        _count("recall_limit", recall_limit, low=1)
-        _count("preload", preload, low=0)
+        count("recall_limit", recall_limit, low=1)
+        count("preload", preload, low=0)
         #: The ``MemorySystem`` that keeps the notes, or ``None`` with a store.
         self.memory = memory
         #: The store that keeps the notes, or ``None`` with a ``MemorySystem``.
@@ -307,7 +307,7 @@ class Memory(ContextProvider):
             return
         assert self.memory is not None  # one or the other, checked when built
         self.memory.store_long_term(
-            f"{_KEY_PREFIX}:{scope}:{_digest(text)}",
+            f"{_KEY_PREFIX}:{scope}:{digest(text)}",
             text,
             metadata={"scope": scope, "agent": agent, "run_id": run_id},
         )
@@ -352,7 +352,7 @@ class Memory(ContextProvider):
         found: list[tuple[str, dict[str, Any]]] = []
         for key in store.keys(scope_prefix(scope)):
             record = store.get(key)
-            if _is_note(record) and record["scope"] == scope:
+            if is_note(record) and record["scope"] == scope:
                 found.append((key, record))
         # Two notes saved at once by two processes can share a place; the time
         # they were written, then the key, settles which is newer.
@@ -363,9 +363,9 @@ class Memory(ContextProvider):
         self, store: Store, scope: str, text: str, *, agent: str, run_id: str
     ) -> None:
         capacity = DEFAULT_CAPACITY if self.capacity is None else self.capacity
-        _count("capacity", capacity, low=1)  # set since it was built, perhaps
+        count("capacity", capacity, low=1)  # set since it was built, perhaps
         notes = self._stored(store, scope)
-        key = scope_prefix(scope) + _digest(text)
+        key = scope_prefix(scope) + digest(text)
         kept = next((note for name, note in notes if name == key), None)
         if kept is not None:
             order = kept["order"]  # saved again: it keeps its place
@@ -440,8 +440,8 @@ class Memory(ContextProvider):
     def _count_parameter(self, attr: str, label: str, *, low: int) -> Parameter:
         current = getattr(self, attr)
 
-        def _set(value: Any) -> None:
-            _count(label, value, low=low)
+        def set_value(value: Any) -> None:
+            count(label, value, low=low)
             setattr(self, attr, int(value))
 
         return Parameter(
@@ -451,12 +451,12 @@ class Memory(ContextProvider):
             bounds=(low, max(10, 2 * current)),
             step=1,
             getter=lambda: getattr(self, attr),
-            setter=_set,
+            setter=set_value,
             metadata={"source": f"memory:{attr}"},
         )
 
 
-def _is_note(record: Any) -> TypeGuard[dict[str, Any]]:
+def is_note(record: Any) -> TypeGuard[dict[str, Any]]:
     """Whether ``record`` is a note in the format this release writes."""
     return (
         isinstance(record, dict)
@@ -470,7 +470,7 @@ def _is_note(record: Any) -> TypeGuard[dict[str, Any]]:
     )
 
 
-def _count(label: str, value: Any, *, low: int) -> None:
+def count(label: str, value: Any, *, low: int) -> None:
     if isinstance(value, bool) or not isinstance(value, int) or value < low:
         raise ValueError(f"{label} must be an integer >= {low}, not {value!r}")
 

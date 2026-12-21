@@ -55,7 +55,7 @@ from adapt_agent.optimization.introspection import detect, introspect
 _CAPITALS = {"France": "Paris", "Japan": "Tokyo", "Italy": "Rome", "Egypt": "Cairo"}
 
 
-def _system_prompt_of(messages: list) -> str:
+def system_prompt_of(messages: list) -> str:
     """Pull the current system prompt text out of the message history."""
     for message in messages:
         for part in getattr(message, "parts", []):
@@ -64,7 +64,7 @@ def _system_prompt_of(messages: list) -> str:
     return ""
 
 
-def _latest_user_text(messages: list) -> str:
+def latest_user_text(messages: list) -> str:
     """Pull the most recent user prompt text out of the message history."""
     text = ""
     for message in messages:
@@ -75,15 +75,15 @@ def _latest_user_text(messages: list) -> str:
     return text
 
 
-def _offline_model_fn(messages: list, info: AgentInfo) -> ModelResponse:
+def offline_model_fn(messages: list, info: AgentInfo) -> ModelResponse:
     """An offline model whose answer quality depends on the system prompt.
 
     With a vague prompt it rambles; once the prompt says to answer with ONLY the
     city name it returns the bare capital. This gives the optimizer a real signal
     to chase -- entirely offline.
     """
-    system = _system_prompt_of(messages)
-    question = _latest_user_text(messages)
+    system = system_prompt_of(messages)
+    question = latest_user_text(messages)
     country = question.replace("What is the capital of", "").strip(" ?")
     crisp = "ONLY" in system or "city name" in system.lower()
     if crisp:
@@ -95,11 +95,11 @@ def _offline_model_fn(messages: list, info: AgentInfo) -> ModelResponse:
 
 def build_agent() -> Agent:
     """A single Pydantic AI Agent starting from a deliberately vague prompt."""
-    return Agent(_make_model(), system_prompt="Answer the geography question.")
+    return Agent(make_model(), system_prompt="Answer the geography question.")
 
 
-def _make_model() -> FunctionModel:
-    return FunctionModel(_offline_model_fn)
+def make_model() -> FunctionModel:
+    return FunctionModel(offline_model_fn)
 
 
 def deterministic_judge_stub(prompt: str) -> str:

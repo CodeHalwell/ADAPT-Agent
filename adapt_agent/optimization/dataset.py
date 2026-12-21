@@ -32,7 +32,7 @@ _INPUT_KEYS = ("inputs", "input", "question", "prompt", "query", "request")
 _EXPECTED_KEYS = ("expected", "expected_output", "answer", "label", "target", "gold")
 
 
-def _stable(value: Any) -> str:
+def stable(value: Any) -> str:
     """A deterministic text rendering of a row field, for hashing and grouping."""
     try:
         return json.dumps(value, sort_keys=True, ensure_ascii=False, default=repr)
@@ -40,19 +40,19 @@ def _stable(value: Any) -> str:
         return repr(value)
 
 
-def _metadata_key(name: str) -> Any:
-    def _key(example: Example) -> Any:
+def metadata_key(name: str) -> Any:
+    def key(example: Example) -> Any:
         return example.metadata.get(name)
 
-    return _key
+    return key
 
 
-def _groups(examples: Any, group_by: str | Any) -> list[list[Example]]:
+def group_rows(examples: Any, group_by: str | Any) -> list[list[Example]]:
     """Rows sharing a ``group_by`` key, in order of each group's first row."""
-    key = group_by if callable(group_by) else _metadata_key(group_by)
+    key = group_by if callable(group_by) else metadata_key(group_by)
     groups: dict[str, list[Example]] = {}
     for example in examples:
-        groups.setdefault(_stable(key(example)), []).append(example)
+        groups.setdefault(stable(key(example)), []).append(example)
     return list(groups.values())
 
 
@@ -99,11 +99,11 @@ class Example:
         if input_key is not None:
             inputs = record.pop(input_key, None)
         else:
-            inputs = _pop_first(record, _INPUT_KEYS)
+            inputs = pop_first(record, _INPUT_KEYS)
         if expected_key is not None:
             expected = record.pop(expected_key, None)
         else:
-            expected = _pop_first(record, _EXPECTED_KEYS)
+            expected = pop_first(record, _EXPECTED_KEYS)
         # An explicit metadata mapping is merged with leftover columns.
         meta = record.pop("metadata", None)
         metadata: dict[str, Any] = dict(meta) if isinstance(meta, dict) else {}
@@ -111,7 +111,7 @@ class Example:
         if "turns" in metadata:
             # Validated at load, not at run: a malformed conversation should
             # fail before the first agent call is paid for.
-            metadata["turns"] = _normalise_turns(metadata["turns"])
+            metadata["turns"] = normalise_turns(metadata["turns"])
         return cls(inputs=inputs, expected=expected, metadata=metadata)
 
     @property
@@ -131,7 +131,7 @@ class Example:
         return self.turns is not None
 
 
-def _normalise_turns(raw: Any) -> list[dict[str, Any]]:
+def normalise_turns(raw: Any) -> list[dict[str, Any]]:
     """Validate a ``turns`` list and give every turn ``input`` / ``expected`` keys."""
     if not isinstance(raw, list) or not raw:
         raise ValueError("'turns' must be a non-empty list of turn mappings")
@@ -145,14 +145,14 @@ def _normalise_turns(raw: Any) -> list[dict[str, Any]]:
         turn = dict(turn)
         if not any(key in turn for key in _INPUT_KEYS):
             raise ValueError(f"turns[{position}] has no input (one of {list(_INPUT_KEYS)})")
-        normalised = {"input": _pop_first(turn, _INPUT_KEYS)}
-        normalised["expected"] = _pop_first(turn, _EXPECTED_KEYS)
+        normalised = {"input": pop_first(turn, _INPUT_KEYS)}
+        normalised["expected"] = pop_first(turn, _EXPECTED_KEYS)
         normalised.update(turn)
         turns.append(normalised)
     return turns
 
 
-def _pop_first(record: dict[str, Any], keys: tuple[str, ...]) -> Any:
+def pop_first(record: dict[str, Any], keys: tuple[str, ...]) -> Any:
     for key in keys:
         if key in record:
             return record.pop(key)
@@ -332,17 +332,17 @@ class GoldenDataset:
             cut = int(round(len(source) * train))
             training: list[Example] = []
             holdout: list[Example] = []
-            for members in _groups(source, group_by):
+            for members in group_rows(source, group_by):
                 side = training if len(training) + len(members) <= cut else holdout
                 side.extend(members)
             return GoldenDataset(training), GoldenDataset(holdout)
         if stratify_by is None:
             cut = int(round(len(source) * train))
             return source[:cut], source[cut:]  # type: ignore[return-value]
-        key = stratify_by if callable(stratify_by) else _metadata_key(stratify_by)
+        key = stratify_by if callable(stratify_by) else metadata_key(stratify_by)
         groups: dict[str, list[Example]] = {}
         for example in source:
-            groups.setdefault(_stable(key(example)), []).append(example)
+            groups.setdefault(stable(key(example)), []).append(example)
         # Largest-remainder apportionment: the hold-out has the same size a
         # plain split would give it, and each group's share of it is as close
         # to proportional as whole rows allow. Rounding each group on its own
@@ -416,20 +416,20 @@ class GoldenDataset:
         order = list(range(n))
         random.Random(seed).shuffle(order)
         if stratify_by is not None:
-            key = stratify_by if callable(stratify_by) else _metadata_key(stratify_by)
+            key = stratify_by if callable(stratify_by) else metadata_key(stratify_by)
             groups: dict[str, list[int]] = {}
             for index in order:
-                groups.setdefault(_stable(key(self._examples[index])), []).append(index)
+                groups.setdefault(stable(key(self._examples[index])), []).append(index)
             order = [index for members in groups.values() for index in members]
         folds: list[list[int]] = [[] for _ in range(k)]
         if group_by is None:
             for position, index in enumerate(order):
                 folds[position % k].append(index)
             return [sorted(fold) for fold in folds]
-        key = group_by if callable(group_by) else _metadata_key(group_by)
+        key = group_by if callable(group_by) else metadata_key(group_by)
         together: dict[str, list[int]] = {}
         for index in order:
-            together.setdefault(_stable(key(self._examples[index])), []).append(index)
+            together.setdefault(stable(key(self._examples[index])), []).append(index)
         if len(together) < k:
             raise ValueError(
                 f"cannot cut {n} row(s) into {k} folds without splitting a group: "
@@ -450,7 +450,7 @@ class GoldenDataset:
         """
         digest = hashlib.sha256()
         for example in self._examples:
-            digest.update(_stable([example.inputs, example.expected, example.metadata]).encode())
+            digest.update(stable([example.inputs, example.expected, example.metadata]).encode())
             digest.update(b"\x00")
         return digest.hexdigest()[:16]
 
@@ -463,13 +463,13 @@ class GoldenDataset:
         """
         seen: dict[str, list[int]] = {}
         for index, example in enumerate(self._examples):
-            seen.setdefault(_stable([example.inputs, example.expected]), []).append(index)
+            seen.setdefault(stable([example.inputs, example.expected]), []).append(index)
         return [indices for indices in seen.values() if len(indices) > 1]
 
     def overlap(self, other: GoldenDataset) -> list[int]:
         """Indices of ``other``'s rows whose *input* also appears in this dataset."""
-        mine = {_stable(example.inputs) for example in self._examples}
-        return [i for i, example in enumerate(other) if _stable(example.inputs) in mine]
+        mine = {stable(example.inputs) for example in self._examples}
+        return [i for i, example in enumerate(other) if stable(example.inputs) in mine]
 
     def sample(self, n: int, *, seed: int | None = None) -> GoldenDataset:
         """Return a random subset of up to ``n`` examples (without replacement)."""

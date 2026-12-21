@@ -105,7 +105,7 @@ def to_attributes(values: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _active_span_class(span_base: type) -> type:
+def active_span_class(span_base: type) -> type:
     """The span type the bridge puts in the context, built on OpenTelemetry's ``Span``.
 
     ``start_trace`` and ``end_trace`` are separate calls, possibly in separate
@@ -267,7 +267,7 @@ class OTelBridge:
         self.agent_operation_name = agent_operation_name
         self.activate = activate
         self.provider_name = provider_name
-        self._active_cls = _active_span_class(otel_trace.Span)
+        self._active_cls = active_span_class(otel_trace.Span)
 
     def _unwind(self) -> None:
         """Take every *ended* span of ours off the top of this context.

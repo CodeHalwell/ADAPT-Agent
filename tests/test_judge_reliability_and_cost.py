@@ -41,7 +41,7 @@ from adapt_agent.optimization.providers import (
 
 
 @pytest.fixture(autouse=True)
-def _no_prices():
+def no_prices():
     clear_model_prices()
     yield
     clear_model_prices()
@@ -64,7 +64,7 @@ class _Scripted(ModelProvider):
         return reply
 
 
-def _score(value):
+def score(value):
     return json.dumps({"score": value, "reasoning": f"gave {value}"})
 
 
@@ -72,7 +72,7 @@ def _score(value):
 
 
 def test_samples_average_the_grades_and_report_the_spread():
-    provider = _Scripted([_score(6), _score(8), _score(10)])
+    provider = _Scripted([score(6), score(8), score(10)])
     verdict = LLMJudge(provider, samples=3).score("q", "a")
     assert provider.calls == 3
     assert verdict.score == pytest.approx(0.8)
@@ -87,7 +87,7 @@ def test_samples_average_the_grades_and_report_the_spread():
 
 
 def test_a_failed_sample_is_left_out_and_counted():
-    provider = _Scripted([_score(8), "no verdict here", _score(6)])
+    provider = _Scripted([score(8), "no verdict here", score(6)])
     verdict = LLMJudge(provider, samples=3).score("q", "a")
     assert verdict.score == pytest.approx(0.7)
     assert verdict.metadata["failed_samples"] == 1
@@ -110,7 +110,7 @@ def test_samples_must_be_a_positive_whole_number(samples):
 
 
 def test_an_identical_grading_call_is_served_from_the_cache():
-    provider = _Scripted([_score(8)])
+    provider = _Scripted([score(8)])
     judge = LLMJudge(provider, cache=True)
     first = judge.score("q", "a", "ref")
     second = judge.score("q", "a", "ref")
@@ -122,7 +122,7 @@ def test_an_identical_grading_call_is_served_from_the_cache():
 
 
 def test_anything_that_changes_the_grade_misses_the_cache():
-    provider = _Scripted([_score(8)])
+    provider = _Scripted([score(8)])
     cache = VerdictCache()
     judge = LLMJudge(provider, cache=cache)
     judge.score("q", "a", "ref")
@@ -134,14 +134,14 @@ def test_anything_that_changes_the_grade_misses_the_cache():
     LLMJudge(provider, cache=cache, adversarial=True).score("q", "a", "ref")  # stance
     LLMJudge(provider, cache=cache, scale=5).score("q", "a", "ref")  # scale
     LLMJudge(provider, cache=cache, samples=2).score("q", "a", "ref")  # samples (2 calls)
-    other_model = _Scripted([_score(8)], model="another-model")
+    other_model = _Scripted([score(8)], model="another-model")
     LLMJudge(other_model, cache=cache).score("q", "a", "ref")
     assert provider.calls == 10 and other_model.calls == 1
     assert cache.hits == 0
 
 
 def test_the_pass_mark_is_reapplied_to_a_cached_score():
-    provider = _Scripted([_score(7)])
+    provider = _Scripted([score(7)])
     cache = VerdictCache()
     assert LLMJudge(provider, cache=cache, pass_threshold=0.6).score("q", "a").passed is True
     strict = LLMJudge(provider, cache=cache, pass_threshold=0.9).score("q", "a")
@@ -149,7 +149,7 @@ def test_the_pass_mark_is_reapplied_to_a_cached_score():
 
 
 def test_error_verdicts_are_not_cached():
-    provider = _Scripted(["garbage", _score(8)])
+    provider = _Scripted(["garbage", score(8)])
     judge = LLMJudge(provider, cache=True)
     assert judge.score("q", "a").metadata.get("error") is True
     assert judge.score("q", "a").score == pytest.approx(0.8)
@@ -158,17 +158,17 @@ def test_error_verdicts_are_not_cached():
 
 def test_a_cache_on_disk_survives_the_process_and_a_torn_line(tmp_path):
     path = tmp_path / "verdicts.jsonl"
-    provider = _Scripted([_score(8)])
+    provider = _Scripted([score(8)])
     LLMJudge(provider, cache=path).score("q", "a")
     with open(path, "a", encoding="utf-8") as handle:
         handle.write('{"key": "torn')  # a write cut short
-    fresh = _Scripted([_score(2)])
+    fresh = _Scripted([score(2)])
     verdict = LLMJudge(fresh, cache=str(path)).score("q", "a")
     assert fresh.calls == 0 and verdict.score == pytest.approx(0.8)
 
 
 def test_the_cache_is_safe_under_threads():
-    provider = _Scripted([_score(8)])
+    provider = _Scripted([score(8)])
     judge = LLMJudge(provider, cache=True)
     threads = [
         threading.Thread(target=lambda i=i: judge.score("q", f"a{i % 4}")) for i in range(40)
@@ -267,7 +267,7 @@ def test_calibration_rejects_unusable_rows(rows):
 
 
 def test_calibration_runs_a_real_judge_and_reads_files(tmp_path):
-    provider = _Scripted([_score(9), _score(1)])
+    provider = _Scripted([score(9), score(1)])
     judge = LLMJudge(provider)
     rows = [
         {"input": "2+2?", "output": "4", "label": "pass"},
@@ -319,7 +319,7 @@ def test_malformed_prices_are_refused(prices):
 
 
 def test_provider_usage_carries_cost_once_a_price_is_known():
-    provider = _Scripted([_score(8)])
+    provider = _Scripted([score(8)])
     provider.complete("q")
     assert provider.last_usage.cost_usd is None and provider.usage.cost_usd is None
     set_model_prices({"judge-model": (10.0, 100.0)})
@@ -331,7 +331,7 @@ def test_provider_usage_carries_cost_once_a_price_is_known():
 
 def test_judge_cost_reaches_the_evaluation_report():
     set_model_prices({"judge-model": (10.0, 100.0)})
-    judge = LLMJudge(_Scripted([_score(8)]))
+    judge = LLMJudge(_Scripted([score(8)]))
     harness = EvaluationHarness([judge.as_metric("quality")])
     rows = [Example(inputs=f"q{i}", expected=None) for i in range(5)]
     report = harness.evaluate(lambda text: text, GoldenDataset(rows))
@@ -400,22 +400,22 @@ def test_a_provider_waits_on_its_limiter_and_debits_tokens():
     limiter = RateLimiter(
         requests_per_minute=2, tokens_per_minute=1000, clock=clock.time, sleep=clock.sleep
     )
-    provider = _Scripted([_score(8)], rate_limiter=limiter)
+    provider = _Scripted([score(8)], rate_limiter=limiter)
     provider.complete("q")
     provider.complete("q")
     assert clock.sleeps == []
     provider.complete("q")  # the third call in the minute waits for a request slot
     assert clock.sleeps and clock.sleeps[0] == pytest.approx(30.0)
-    shared = _Scripted([_score(8)], rate_limiter=limiter)
+    shared = _Scripted([score(8)], rate_limiter=limiter)
     assert shared.rate_limiter is provider.rate_limiter
     with pytest.raises(ValueError, match="not both"):
-        _Scripted([_score(8)], rate_limiter=limiter, requests_per_minute=5)
-    assert _Scripted([_score(8)], requests_per_minute=5).rate_limiter.requests_per_minute == 5
+        _Scripted([score(8)], rate_limiter=limiter, requests_per_minute=5)
+    assert _Scripted([score(8)], requests_per_minute=5).rate_limiter.requests_per_minute == 5
 
 
 def test_the_limiter_is_safe_under_threads():
     limiter = RateLimiter(requests_per_minute=6000)
-    provider = _Scripted([_score(8)], rate_limiter=limiter)
+    provider = _Scripted([score(8)], rate_limiter=limiter)
     threads = [threading.Thread(target=provider.complete, args=("q",)) for _ in range(50)]
     for thread in threads:
         thread.start()
@@ -506,22 +506,22 @@ def test_acomplete_falls_back_to_a_thread_when_only_a_sync_client_was_given():
 # -- config --------------------------------------------------------------------
 
 
-def _config(judge):
+def make_config(judge):
     return {
-        "target": {"entrypoint": "tests.test_judge_reliability_and_cost:_agent"},
+        "target": {"entrypoint": "tests.test_judge_reliability_and_cost:agent"},
         "dataset": {"path": "golden.jsonl"},
         "judge": judge,
     }
 
 
-def _agent(text):
+def agent(text):
     return text
 
 
 def test_reliability_options_can_be_set_from_a_training_config(tmp_path):
     cache_path = str(tmp_path / "verdicts.jsonl")
     config = parse_training_config(
-        _config(
+        make_config(
             {
                 "provider": "echo",
                 "samples": 3,
@@ -549,4 +549,4 @@ def test_reliability_options_can_be_set_from_a_training_config(tmp_path):
 )
 def test_bad_reliability_options_are_config_errors(judge):
     with pytest.raises(TrainingConfigError):
-        parse_training_config(_config(judge))
+        parse_training_config(make_config(judge))

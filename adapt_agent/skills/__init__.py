@@ -124,7 +124,7 @@ class Skill:
         if not (directory / SKILL_FILE).is_file():
             raise SkillError(f"{directory} has no {SKILL_FILE}")
         resolved = directory.resolve()
-        header = _inside(resolved, SKILL_FILE)
+        header = inside(resolved, SKILL_FILE)
         if header is None:
             raise SkillError(f"{directory}'s {SKILL_FILE} leads outside the skill's directory")
         frontmatter = parse_frontmatter(header.read_text(encoding="utf-8"))
@@ -133,7 +133,7 @@ class Skill:
         return cls(
             name=resolved.name,
             description=description,
-            files=tuple(_files_on_disk(resolved)),
+            files=tuple(files_on_disk(resolved)),
             metadata=frontmatter,
             declared_name=declared_name,
             root=resolved.parent,
@@ -143,7 +143,7 @@ class Skill:
     def source(self) -> Traversable:
         """The skill's directory: an :mod:`importlib.resources` handle for a
         bundled skill, a :class:`~pathlib.Path` for one loaded from disk."""
-        return (self.root if self.root is not None else _skills_root()) / self.name
+        return (self.root if self.root is not None else skills_root()) / self.name
 
     @property
     def body(self) -> str:
@@ -164,7 +164,7 @@ class Skill:
         if self.root is not None:
             # Checked again now: the file, or a folder above it, may have been
             # swapped for a symlink since the skill was loaded.
-            target = _inside(Path(self.root) / self.name, relative)
+            target = inside(Path(self.root) / self.name, relative)
             if target is None:
                 raise SkillError(
                     f"Skill {self.name!r}'s file {relative!r} now leads outside its directory"
@@ -303,14 +303,14 @@ class SkillStatus:
 # -- discovery -----------------------------------------------------------------
 
 
-def _skills_root() -> Traversable:
+def skills_root() -> Traversable:
     """The packaged ``adapt_agent/skills`` directory."""
     return resources.files(__name__)
 
 
-def _iter_skill_dirs() -> Iterator[Traversable]:
+def iter_skill_dirs() -> Iterator[Traversable]:
     """Yield packaged directories that contain a ``SKILL.md``."""
-    for entry in _skills_root().iterdir():
+    for entry in skills_root().iterdir():
         try:
             if not entry.is_dir():
                 continue
@@ -323,7 +323,7 @@ def _iter_skill_dirs() -> Iterator[Traversable]:
 
 def available_skills() -> list[Skill]:
     """Return every skill bundled with the installed package, sorted by name."""
-    skills = [_load_skill(entry) for entry in _iter_skill_dirs()]
+    skills = [load_skill(entry) for entry in iter_skill_dirs()]
     return sorted(skills, key=lambda s: s.name)
 
 
@@ -340,7 +340,7 @@ def get_skill(name: str) -> Skill:
     raise SkillError(f"Unknown skill {name!r}. Bundled skills: {known}")
 
 
-def _load_skill(directory: Traversable) -> Skill:
+def load_skill(directory: Traversable) -> Skill:
     """Build a :class:`Skill` from a packaged skill directory."""
     text = (directory / SKILL_FILE).read_text(encoding="utf-8")
     frontmatter = parse_frontmatter(text)
@@ -353,7 +353,7 @@ def _load_skill(directory: Traversable) -> Skill:
     return Skill(
         name=directory.name,
         description=description,
-        files=tuple(_relative_files(directory)),
+        files=tuple(relative_files(directory)),
         metadata=frontmatter,
         declared_name=declared_name,
     )
@@ -390,7 +390,7 @@ def find_skills(path: str | os.PathLike[str]) -> list[Skill]:
     return sorted(found, key=lambda skill: skill.name)
 
 
-def _inside(directory: Path, relative: str) -> Path | None:
+def inside(directory: Path, relative: str) -> Path | None:
     """Where ``relative`` really is, if that is a file inside ``directory``
     (a resolved path); ``None`` if it is not a file or a symlink leads it out."""
     try:
@@ -402,7 +402,7 @@ def _inside(directory: Path, relative: str) -> Path | None:
     return target
 
 
-def _files_on_disk(directory: Path) -> list[str]:
+def files_on_disk(directory: Path) -> list[str]:
     """A skill directory's files, as :meth:`Skill.from_path` lists them."""
     found: list[str] = []
     for current, dirnames, filenames in os.walk(directory, followlinks=False):
@@ -412,19 +412,19 @@ def _files_on_disk(directory: Path) -> list[str]:
             if filename.startswith("."):
                 continue
             relative = (base / filename).relative_to(directory).as_posix()
-            if _inside(directory, relative) is not None:
+            if inside(directory, relative) is not None:
                 found.append(relative)
     found.sort(key=lambda relative: (relative != SKILL_FILE, relative))
     return found
 
 
-def _relative_files(directory: Traversable, prefix: str = "") -> list[str]:
+def relative_files(directory: Traversable, prefix: str = "") -> list[str]:
     """List files under a packaged directory, ``SKILL.md`` first then sorted."""
     found: list[str] = []
     for entry in directory.iterdir():
         relative = f"{prefix}{entry.name}"
         if entry.is_dir():
-            found.extend(_relative_files(entry, prefix=f"{relative}/"))
+            found.extend(relative_files(entry, prefix=f"{relative}/"))
         else:
             found.append(relative)
     found.sort(key=lambda path: (path != SKILL_FILE, path))
@@ -451,13 +451,13 @@ def parse_frontmatter(text: str) -> dict[str, Any]:
 
         parsed = yaml.safe_load(block)
     except Exception:
-        return _scan_key_values(block)
+        return scan_key_values(block)
     if not isinstance(parsed, dict):
-        return _scan_key_values(block)
+        return scan_key_values(block)
     return parsed
 
 
-def _scan_key_values(block: str) -> dict[str, Any]:
+def scan_key_values(block: str) -> dict[str, Any]:
     """Fallback frontmatter parse: top-level ``key: value`` lines only."""
     values: dict[str, Any] = {}
     for line in block.splitlines():
@@ -581,8 +581,8 @@ def install_skill(
         staging = Path(tempfile.mkdtemp(prefix=f".{resolved.name}.", dir=skills_dir))
         staged = staging / resolved.name
         previous = staging / "previous"
-        _materialize(resolved, staged)
-        version = _write_manifest(resolved, staged)
+        materialize(resolved, staged)
+        version = write_manifest(resolved, staged)
         if replaced:
             # Move the old install aside rather than deleting it, so a failure
             # during the swap can put it back.
@@ -612,7 +612,7 @@ def install_skill(
     )
 
 
-def _running_version() -> str:
+def running_version() -> str:
     """The version of the library doing the installing.
 
     Imported here rather than at module scope: ``adapt_agent/__init__.py``
@@ -626,20 +626,20 @@ def _running_version() -> str:
     return __version__
 
 
-def _digest(data: bytes) -> str:
+def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _write_manifest(skill: Skill, destination: Path) -> str:
+def write_manifest(skill: Skill, destination: Path) -> str:
     """Record what was installed into ``destination``. Returns the version.
 
     The file list is derived from what was actually written, never restated:
     a hand-kept second list is the failure this whole change exists to close.
     """
-    version = _running_version()
+    version = running_version()
     digests = {}
     for relative in skill.files:
-        digests[relative] = _digest(destination.joinpath(*relative.split("/")).read_bytes())
+        digests[relative] = digest(destination.joinpath(*relative.split("/")).read_bytes())
     manifest = {
         "skill": skill.name,
         "version": version,
@@ -712,7 +712,7 @@ def skill_status(
         Path(destination) if destination is not None else default_destination(target, root=root)
     )
     path = skills_dir / resolved.name
-    running = _running_version()
+    running = running_version()
     if not path.is_dir():
         return SkillStatus(
             name=resolved.name,
@@ -726,7 +726,7 @@ def skill_status(
     if record is not None:
         for relative, expected in sorted(record.digests.items()):
             try:
-                actual = _digest(path.joinpath(*relative.split("/")).read_bytes())
+                actual = digest(path.joinpath(*relative.split("/")).read_bytes())
             except OSError:
                 # Unreadable or gone since install -- a difference from what was
                 # written, which is what `modified` means.
@@ -744,7 +744,7 @@ def skill_status(
     )
 
 
-def _materialize(skill: Skill, destination: Path) -> None:
+def materialize(skill: Skill, destination: Path) -> None:
     """Copy a packaged skill's files to ``destination``.
 
     Reads through the :mod:`importlib.resources` traversable API one file at a

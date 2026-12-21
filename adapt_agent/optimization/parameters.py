@@ -42,7 +42,7 @@ class ParameterKind(str, Enum):  # noqa: UP042 - preserve the public string repr
     SKILL = "skill"  # named skills / plugins (e.g. Semantic-Kernel skills)
 
 
-def _detach(value: Any) -> Any:
+def detach(value: Any) -> Any:
     """A copy of ``value`` that shares no list, dict or set with the original.
 
     Only the built-in containers are rebuilt (recursively); everything inside
@@ -52,11 +52,11 @@ def _detach(value: Any) -> Any:
     """
     kind = type(value)
     if kind is list:
-        return [_detach(v) for v in value]
+        return [detach(v) for v in value]
     if kind is tuple:
-        return tuple(_detach(v) for v in value)
+        return tuple(detach(v) for v in value)
     if kind is dict:
-        return {k: _detach(v) for k, v in value.items()}
+        return {k: detach(v) for k, v in value.items()}
     if kind is set:
         return set(value)
     return value
@@ -169,11 +169,11 @@ class Parameter:
             # A copy, so the agent never holds the caller's object: an agent
             # that appends to its few-shot list would otherwise be editing the
             # candidate in the search space (and the recorded best_config).
-            self.setter(_detach(new_value))
+            self.setter(detach(new_value))
         except Exception as exc:
             self._write_failed = True
             raise ParameterWriteError(
-                f"Parameter {self.name!r}: the setter rejected {_short(new_value)} "
+                f"Parameter {self.name!r}: the setter rejected {short(new_value)} "
                 f"({type(exc).__name__}: {exc})",
                 parameter=self.name,
             ) from exc
@@ -184,17 +184,17 @@ class Parameter:
                 after = _MISSING
             if (
                 after is not _MISSING
-                and not _same(after, new_value)
-                and _same(after, before)
-                and not _same(before, new_value)
+                and not same(after, new_value)
+                and same(after, before)
+                and not same(before, new_value)
             ):
                 # The setter returned normally and nothing changed. (A getter
                 # that reads back some *third* value is a setter normalising
                 # its input, which is fine.)
                 self._write_failed = True
                 raise ParameterWriteError(
-                    f"Parameter {self.name!r}: writing {_short(new_value)} had no effect "
-                    f"(it still reads {_short(after)}); the setter and getter are not bound "
+                    f"Parameter {self.name!r}: writing {short(new_value)} had no effect "
+                    f"(it still reads {short(after)}); the setter and getter are not bound "
                     "to the same live value",
                     parameter=self.name,
                 )
@@ -215,20 +215,20 @@ class Parameter:
         """
         if self.bounds is not None:
             if isinstance(value, bool) or not isinstance(value, (int, float)):
-                return f"{_short(value)} must be a number within bounds {self.bounds!r}"
+                return f"{short(value)} must be a number within bounds {self.bounds!r}"
             low, high = self.bounds
             if value != value or value < low or value > high:  # NaN, or out of range
                 return f"{value!r} is outside bounds [{low!r}, {high!r}]"
             return None
         if self.candidates and self.kind in _CLOSED_CHOICE_KINDS:
-            if any(_same(value, option) for option in self.candidates):
+            if any(same(value, option) for option in self.candidates):
                 return None
             try:
-                if _same(value, self.read()):
+                if same(value, self.read()):
                     return None
             except Exception:
                 pass
-            return f"{_short(value)} is not one of the declared candidates {self.candidates!r}"
+            return f"{short(value)} is not one of the declared candidates {self.candidates!r}"
         return None
 
     def enumerate_candidates(self, *, numeric_points: int = 5) -> list[Any]:
@@ -373,7 +373,7 @@ class SearchSpace:
         that aliased it would silently become whatever was written next, and
         "restore" would then restore the candidate.
         """
-        return {name: _detach(param.read()) for name, param in self._params.items()}
+        return {name: detach(param.read()) for name, param in self._params.items()}
 
     def check(self, config: dict[str, Any]) -> ConfigApplyError | None:
         """Validate ``config`` against this space without writing anything.
@@ -441,7 +441,7 @@ class SearchSpace:
             param = self._params.get(name)
             if param is None or not param.optimizable:
                 continue
-            previous[name] = _detach(param.read())
+            previous[name] = detach(param.read())
             try:
                 param.write(value)
             except ParameterWriteError:
@@ -467,7 +467,7 @@ class SearchSpace:
             try:
                 param.write(value)
             except Exception as exc:
-                if _same(param.read(), value):
+                if same(param.read(), value):
                     # Nothing to restore: the live value is already right (a
                     # frozen attribute that was never changed, say).
                     param._write_failed = False
@@ -507,7 +507,7 @@ class SearchSpace:
 _MISSING: Any = object()
 
 
-def _same(a: Any, b: Any) -> bool:
+def same(a: Any, b: Any) -> bool:
     """Equality that never raises (live objects may compare badly)."""
     if a is b:
         return True
@@ -517,7 +517,7 @@ def _same(a: Any, b: Any) -> bool:
         return False
 
 
-def _short(value: Any, limit: int = 60) -> str:
+def short(value: Any, limit: int = 60) -> str:
     try:
         text = repr(value)
     except Exception:

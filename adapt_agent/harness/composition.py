@@ -123,12 +123,12 @@ from adapt_agent.harness._redaction import public
 from adapt_agent.harness.agent import (
     Agent,
     Approver,
-    _approve_all,
-    _attr,
-    _count,
-    _description,
-    _positive_int,
-    _run_to_completion,
+    approve_all,
+    attr,
+    count,
+    description,
+    positive_int,
+    run_to_completion,
 )
 from adapt_agent.harness.budget import Budget, Spend, require_price
 from adapt_agent.harness.composition_resume import (
@@ -141,7 +141,7 @@ from adapt_agent.harness.composition_resume import (
     to_record,
 )
 from adapt_agent.harness.control import EXIT_LOOP, ControlTool, exit_tool, transfer_tool
-from adapt_agent.harness.loop import _as_text, _Resuming, _Run
+from adapt_agent.harness.loop import _Resuming, _Run, as_text
 from adapt_agent.harness.result import GateVerdict, RunResult, Summary
 from adapt_agent.harness.resume import AWAITING_APPROVAL, DEFER, _Defer, checkpoint_key, claim
 from adapt_agent.harness.stores import Store
@@ -150,7 +150,7 @@ from adapt_agent.harness.taint import CLEAN, Carried, Taint, from_data, to_data
 from adapt_agent.harness.tools import render_result
 from adapt_agent.harness.tuning import TuningReport, apply_tuned, tuning_target
 from adapt_agent.harness.tuning import optimize as _optimize
-from adapt_agent.integrations._common import _end_trace_error, gate_view
+from adapt_agent.integrations._common import end_trace_error, gate_view
 from adapt_agent.optimization.extractors import ToolCall, Trajectory
 from adapt_agent.optimization.parameters import Parameter, ParameterKind
 
@@ -334,7 +334,7 @@ class Composition:
         self.observer = observer
         #: Where each run keeps its checkpoint (see :meth:`resume`), if anywhere.
         self.checkpoints = checkpoints
-        _require_prices(self.budget, members, name)
+        require_prices(self.budget, members, name)
 
     def __repr__(self) -> str:
         return (
@@ -351,7 +351,7 @@ class Composition:
         """The approver in force for its steps, or ``None`` when asks are
         refused, or wait for a person (``approve=DEFER``)."""
         if self.approve is True:
-            return _approve_all
+            return approve_all
         if self.approve is None or self.approve is False or isinstance(self.approve, _Defer):
             return None
         return self.approve
@@ -373,7 +373,7 @@ class Composition:
             ValueError: A cost budget has no price for a model a step can
                 answer with (a tuned model, say).
         """
-        return _run_to_completion(lambda: self._execute(input_data, deps, sync_model=True))
+        return run_to_completion(lambda: self._execute(input_data, deps, sync_model=True))
 
     async def arun(self, input_data: Any, *, deps: Any = None) -> CompositionResult:
         """Async twin of :meth:`run`, using each provider's async client."""
@@ -381,7 +381,7 @@ class Composition:
 
     async def _execute(self, input_data: Any, deps: Any, *, sync_model: bool) -> CompositionResult:
         # Again at each start: a tuned config may have changed a step's model.
-        _require_prices(self.budget, self.agents, self.name)
+        require_prices(self.budget, self.agents, self.name)
         return await _CompositionRun(self, deps=deps, sync_model=sync_model).execute(input_data)
 
     async def _compose(self, run: _CompositionRun, input_data: Any) -> _Ending:
@@ -436,7 +436,7 @@ class Composition:
                 it waits on. Nothing has run.
             SecurityBlockedError: As for :meth:`run`.
         """
-        return _run_to_completion(
+        return run_to_completion(
             lambda: self._carry_on(state, decisions, results, deps, sync_model=True)
         )
 
@@ -473,7 +473,7 @@ class Composition:
         *,
         sync_model: bool,
     ) -> CompositionResult:
-        _require_prices(self.budget, self.agents, self.name)
+        require_prices(self.budget, self.agents, self.name)
         # Everything is checked here, before anything runs.
         resumed = prepare(self, state, decisions, results)
         if self.checkpoints is not None:
@@ -616,7 +616,7 @@ class Composition:
         before = tuning_target(self).snapshot()
         config = apply_tuned(self, tuned)
         try:
-            _require_prices(self.budget, self.agents, self.name)
+            require_prices(self.budget, self.agents, self.name)
             for agent in self.agents:  # each agent's own budget, its sub-agents' models included
                 for model in models_of([agent]):
                     require_price(agent.budget, model, agent=agent.name)
@@ -654,16 +654,16 @@ class Sequential(Composition):
         while index < len(self.steps):
             if run.limit() is not None:
                 break
-            run.at(_at(given, taint, step=index))
+            run.at(position(given, taint, step=index))
             _, result = await run.step(self.steps[index], given, taint=taint)
             results.append(result)
             if result.stop_reason not in FINISHED:
                 break
             # The next step reads this answer, which this step's model wrote.
-            given, taint = result.output, _carried(result)
+            given, taint = result.output, carried(result)
             index += 1
             if index < len(self.steps):
-                await run.save(results, _at(given, taint, step=index))
+                await run.save(results, position(given, taint, step=index))
         return _Ending(results, results[-1] if results else None)
 
 
@@ -706,7 +706,7 @@ class Parallel(Composition):
                     asyncio.ensure_future(run.step(agent, copy.deepcopy(input_data), taint=CLEAN))
                     for agent in self.branches
                 ]
-                results = [result for _, result in await _all(tasks)]
+                results = [result for _, result in await gather_in_order(tasks)]
             else:
                 # Resumed: each paused branch is carried on, in the order given.
                 finished = {result.agent: result for result in run.done}
@@ -734,7 +734,7 @@ class Parallel(Composition):
             # The join agent reads every branch's answer, so it starts with all their taint.
             read = Taint()
             for result in results:
-                read.add(*_carried(result))
+                read.add(*carried(result))
             run.at({"phase": "join"})
             _, joined = await run.step(join, answers, taint=read.carried())
             return _Ending([*results, joined], joined)
@@ -771,7 +771,7 @@ class Loop(Composition):
         exit_description: str | None = None,
         **options: Any,
     ):
-        _positive_int("max_iterations", max_iterations)
+        positive_int("max_iterations", max_iterations)
         if until is not None and not callable(until):
             raise TypeError(f"until must be a function of the answer, not {type(until).__name__}")
         super().__init__([agent], **options)
@@ -807,7 +807,7 @@ class Loop(Composition):
         while rounds < self.max_iterations or run.paused:
             if run.limit() is not None:
                 break
-            run.at(_at(given, taint, round=rounds))
+            run.at(position(given, taint, round=rounds))
             step, result = await run.step(
                 self.agent, given, taint=taint, controls=(self.exit_tool,)
             )
@@ -815,33 +815,33 @@ class Loop(Composition):
             if result.stop_reason not in FINISHED or step.exit_requested:
                 break
             if self.until is not None:
-                held = await run.within(_holds(self.until, result.output))
+                held = await run.within(holds(self.until, result.output))
                 if held is _LATE or held:
                     break
             # The next round reads this answer, which this round's model wrote.
-            given, taint = result.output, _carried(result)
+            given, taint = result.output, carried(result)
             rounds += 1
             if rounds < self.max_iterations:
-                await run.save(results, _at(given, taint, round=rounds))
+                await run.save(results, position(given, taint, round=rounds))
         return _Ending(results, results[-1] if results else None)
 
     def _own_parameters(self) -> list[Parameter]:
         return [
-            _attr(
+            attr(
                 self,
                 "max_iterations",
                 f"{self.name}.max_iterations",
                 ParameterKind.HYPERPARAM,
-                check=_count,
+                check=count,
                 bounds=(1, max(2 * self.max_iterations, 2)),
                 step=1,
             ),
-            _attr(
+            attr(
                 self.exit_tool,
                 "description",
                 f"{self.name}.{EXIT_LOOP}.description",
                 ParameterKind.PROMPT,
-                check=_description,
+                check=description,
             ),
         ]
 
@@ -863,7 +863,7 @@ class Handoff(Composition):
         targets = tuple(to)
         if not targets:
             raise ValueError("a handoff needs at least one agent to hand to")
-        _positive_int("max_handoffs", max_handoffs)
+        positive_int("max_handoffs", max_handoffs)
         super().__init__([agent, *targets], **options)
         given = dict(descriptions or {})
         unknown = [key for key in given if key not in {t.name for t in targets}]
@@ -910,7 +910,7 @@ class Handoff(Composition):
         at = run.start
         if at is None:
             agent, given, taint, handoffs = self.first, input_data, CLEAN, 0
-            transcript = [f"user: {_as_text(input_data)}"]
+            transcript = [f"user: {as_text(input_data)}"]
         else:
             # The agent in charge when the run paused or last kept its checkpoint.
             agent = {member.name: member for member in self.agents}[at["agent"]]
@@ -918,7 +918,9 @@ class Handoff(Composition):
             transcript = list(at["transcript"])
         while run.limit() is None:
             run.at(
-                _at(given, taint, agent=agent.name, handoffs=handoffs, transcript=list(transcript))
+                position(
+                    given, taint, agent=agent.name, handoffs=handoffs, transcript=list(transcript)
+                )
             )
             step, result = await run.step(
                 agent, given, taint=taint, controls=self._offered(agent, handoffs)
@@ -928,7 +930,7 @@ class Handoff(Composition):
                 break
             target = targets[step.handed_to]
             handoffs += 1
-            transcript.extend(_transcript(step, given))
+            transcript.extend(transcript_lines(step, given))
             run.note(
                 "handoff",
                 f"{agent.name} handed the conversation to {target.name}",
@@ -939,21 +941,23 @@ class Handoff(Composition):
             given = HANDOVER.format(
                 source=agent.name, target=target.name, transcript="\n".join(transcript)
             )
-            agent, taint = target, _carried(result)
+            agent, taint = target, carried(result)
             await run.save(
                 results,
-                _at(given, taint, agent=agent.name, handoffs=handoffs, transcript=list(transcript)),
+                position(
+                    given, taint, agent=agent.name, handoffs=handoffs, transcript=list(transcript)
+                ),
             )
         return _Ending(results, results[-1] if results else None)
 
     def _own_parameters(self) -> list[Parameter]:
         return [
-            _attr(
+            attr(
                 tool,
                 "description",
                 f"{self.name}.{tool.name}.description",
                 ParameterKind.PROMPT,
-                check=_description,
+                check=description,
             )
             for tool in self.transfers.values()
         ]
@@ -1325,7 +1329,7 @@ class _CompositionRun:
             result = self._result(ending, duration_s, checkpoint)
         except BaseException as exc:  # CancelledError derives from BaseException
             if observer is not None:
-                _end_trace_error(observer, self.trace_id, exc)
+                end_trace_error(observer, self.trace_id, exc)
             await self._keep_on_failure()
             raise
         if observer is not None:
@@ -1567,7 +1571,7 @@ class _CompositionRun:
         read = Taint()
         read.add(*self.carried)
         for result in results:
-            read.add(*_carried(result))
+            read.add(*carried(result))
         done = [result for result in results if result.stop_reason != AWAITING_APPROVAL]
         return to_record(
             CompositionState(
@@ -1611,7 +1615,7 @@ class _CompositionRun:
             turns += result.trajectory.steps or 0
             decisions.extend(result.decisions)
             summaries.extend(result.summaries)
-            read.add(*_carried(result))
+            read.add(*carried(result))
         level, sources = read.carried()
         output = ending.output if ending.output is not None else (last.output if last else "")
         return CompositionResult(
@@ -1643,19 +1647,19 @@ class _CompositionRun:
 # -- helpers --------------------------------------------------------------------------
 
 
-def _carried(result: RunResult) -> Carried:
+def carried(result: RunResult) -> Carried:
     """What ``result``'s run read, to start a run that reads its answer from."""
     return result.taint_level, result.taint_sources
 
 
-def _at(given: Any, taint: Carried, **where: Any) -> dict[str, Any]:
+def position(given: Any, taint: Carried, **where: Any) -> dict[str, Any]:
     """A position in a run, as its checkpoint keeps it: ``where`` the run is,
     the input the step there is given (as text, as its model reads it), and
     the taint it starts with."""
-    return {**where, "given": _as_text(given), "taint": to_data(taint)}
+    return {**where, "given": as_text(given), "taint": to_data(taint)}
 
 
-def _require_prices(budget: Budget | None, agents: Iterable[Agent], name: str) -> None:
+def require_prices(budget: Budget | None, agents: Iterable[Agent], name: str) -> None:
     """Refuse a cost budget with no known price for a model one of ``agents``,
     or a sub-agent below one, can answer with (or be tuned to)."""
     if budget is None or budget.cost is None:
@@ -1664,7 +1668,7 @@ def _require_prices(budget: Budget | None, agents: Iterable[Agent], name: str) -
         require_price(budget, model, agent=name)
 
 
-async def _all(
+async def gather_in_order(
     tasks: Sequence[asyncio.Future[tuple[_Run, RunResult]]],
 ) -> list[tuple[_Run, RunResult]]:
     """The results of ``tasks``, in order. If one raises, the others are
@@ -1682,14 +1686,14 @@ async def _all(
     return [task.result() for task in tasks]
 
 
-async def _holds(until: Until, output: str) -> bool:
+async def holds(until: Until, output: str) -> bool:
     answer = until(output)
     if inspect.isawaitable(answer):
         answer = await answer
     return bool(answer)
 
 
-def _transcript(run: _Run, given: Any) -> list[str]:
+def transcript_lines(run: _Run, given: Any) -> list[str]:
     """A step's conversation as lines of text, for the agent it was handed to.
 
     Its example turns, and the input it was given (already in the
@@ -1700,7 +1704,7 @@ def _transcript(run: _Run, given: Any) -> list[str]:
     left out, as they mean nothing to another agent.
     """
     messages = run.messages[run._kept :]
-    if messages and messages[0] == Message.user(_as_text(given)):
+    if messages and messages[0] == Message.user(as_text(given)):
         messages = messages[1:]
     name = run.agent.name
     called: dict[str, str] = {}

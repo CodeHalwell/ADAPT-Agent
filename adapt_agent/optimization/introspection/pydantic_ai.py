@@ -28,7 +28,7 @@ from adapt_agent.optimization.introspection import (
 from adapt_agent.optimization.parameters import Parameter, ParameterKind
 
 
-def _predicate(obj: Any) -> bool:
+def predicate(obj: Any) -> bool:
     """Return ``True`` for objects shaped like a Pydantic AI ``Agent``.
 
     A match needs a callable ``run_sync`` and a ``model`` attribute, plus either
@@ -52,7 +52,7 @@ def _predicate(obj: Any) -> bool:
         return False
 
 
-def _component_name(obj: Any) -> str:
+def component_name(obj: Any) -> str:
     """Return the agent's ``name`` if it is a non-empty string, else ``"agent"``."""
     name = getattr(obj, "name", None)
     if isinstance(name, str) and name:
@@ -65,7 +65,7 @@ def _component_name(obj: Any) -> str:
 _PROMPT_FIELDS = (("_system_prompts", tuple), ("_instructions", list))
 
 
-def _is_sourced(item: Any) -> bool:
+def is_sourced(item: Any) -> bool:
     """Whether ``item`` is a ``SourcedInstruction``-style wrapper (newer releases).
 
     Recent releases keep each entry of ``_instructions`` as a dataclass whose
@@ -81,18 +81,18 @@ def _is_sourced(item: Any) -> bool:
     )
 
 
-def _text_of(item: Any) -> str | None:
+def text_of(item: Any) -> str | None:
     """The static text of one prompt entry, or ``None`` for a callable / part.
 
     Looking through the wrapper is what makes an ``instructions=`` agent
     readable at all: testing ``isinstance(item, str)`` on the wrapper matched
     nothing, so the knob bound a getter that always read ``""``.
     """
-    inner = item.instruction if _is_sourced(item) else item
+    inner = item.instruction if is_sourced(item) else item
     return inner if isinstance(inner, str) else None
 
 
-def _string_elements(value: Any) -> list[str]:
+def string_elements(value: Any) -> list[str]:
     """The string members of a prompt sequence, in order.
 
     Either field may hold callables as well as strings: a *dynamic* instruction
@@ -105,15 +105,15 @@ def _string_elements(value: Any) -> list[str]:
     """
     if not isinstance(value, (list, tuple)):
         return []
-    return [text for text in map(_text_of, value) if text is not None]
+    return [text for text in map(text_of, value) if text is not None]
 
 
-def _is_populated(value: Any) -> bool:
+def is_populated(value: Any) -> bool:
     """Whether ``value`` is a non-empty prompt sequence, of anything."""
     return isinstance(value, (list, tuple)) and bool(value)
 
 
-def _first_static_run(value: Any) -> tuple[int, int]:
+def first_static_run(value: Any) -> tuple[int, int]:
     """The half-open index range of the first unbroken run of strings.
 
     A prompt sequence can hold static text on *both* sides of a callable, and
@@ -130,16 +130,16 @@ def _first_static_run(value: Any) -> tuple[int, int]:
     """
     if not isinstance(value, (list, tuple)):
         return (0, 0)
-    start = next((i for i, item in enumerate(value) if _text_of(item) is not None), None)
+    start = next((i for i, item in enumerate(value) if text_of(item) is not None), None)
     if start is None:
         return (0, 0)
     end = start
-    while end < len(value) and _text_of(value[end]) is not None:
+    while end < len(value) and text_of(value[end]) is not None:
         end += 1
     return (start, end)
 
 
-def _with_text(template: Any, value: str) -> Any:
+def with_text(template: Any, value: str) -> Any:
     """A copy of ``template`` carrying ``value``, keeping the entry's own type.
 
     A wrapped entry is rebuilt with ``dataclasses.replace`` so the framework's
@@ -147,14 +147,14 @@ def _with_text(template: Any, value: str) -> Any:
     the new string. Writing a bare ``str`` into a list of wrappers is what made
     the agent's next run die with ``'str' object has no attribute 'instruction'``.
     """
-    if _is_sourced(template):
+    if is_sourced(template):
         return dataclasses.replace(template, instruction=value)
     return value
 
 
-def _new_entry(current: list[Any], value: str) -> Any:
+def new_entry(current: list[Any], value: str) -> Any:
     """An entry introducing ``value`` where the field held no static text yet."""
-    template = next((item for item in current if _is_sourced(item)), None)
+    template = next((item for item in current if is_sourced(item)), None)
     if template is None:
         return value
     # A fresh, unnamed literal: reusing the template's id/name would make two
@@ -162,7 +162,7 @@ def _new_entry(current: list[Any], value: str) -> Any:
     return dataclasses.replace(template, instruction=value, name=None, id=None, dynamic=False)
 
 
-def _sequence_prompt_param(obj: Any, attr: str, wrap: Any, component: str) -> Parameter:
+def sequence_prompt_param(obj: Any, attr: str, wrap: Any, component: str) -> Parameter:
     """Bind the static prompt text held in the sequence at ``obj.<attr>``.
 
     Reads join the first run of static text; writes replace exactly that run,
@@ -170,7 +170,7 @@ def _sequence_prompt_param(obj: Any, attr: str, wrap: Any, component: str) -> Pa
     Replacing the sequence wholesale would delete the agent's dynamic
     instructions, joining it wholesale would raise on the first callable, and
     collapsing every string into one would reorder the sequence and drop
-    whatever sat past the callable. See :func:`_first_static_run`.
+    whatever sat past the callable. See :func:`first_static_run`.
 
     The run is joined with the separator the framework renders it with
     (``"\n\n"`` between wrapped instructions, ``"\n"`` between the plain
@@ -183,46 +183,46 @@ def _sequence_prompt_param(obj: Any, attr: str, wrap: Any, component: str) -> Pa
     write never leaves the agent holding something its next run cannot render.
     """
 
-    def _getter() -> Any:
+    def getter() -> Any:
         prompts = getattr(obj, attr, None)
         if prompts is None:
             return None
-        start, end = _first_static_run(prompts)
+        start, end = first_static_run(prompts)
         run = prompts[start:end]
-        sep = "\n\n" if any(_is_sourced(item) for item in run) else "\n"
-        return sep.join(text for text in map(_text_of, run) if text is not None)
+        sep = "\n\n" if any(is_sourced(item) for item in run) else "\n"
+        return sep.join(text for text in map(text_of, run) if text is not None)
 
-    def _setter(value: Any) -> None:
+    def setter(value: Any) -> None:
         if not isinstance(value, str):
             raise TypeError(f"a prompt must be a str, got {type(value).__name__}")
         original = getattr(obj, attr, None)
         current = list(original or ())
-        start, end = _first_static_run(current)
+        start, end = first_static_run(current)
         if start == end:  # no static text yet: the new prompt goes in front
             # ...unless there is no prompt either. Writing back the empty value
             # a callable-only field reads must leave that field untouched, or
             # the round trip an optimizer performs on every sweep grows an
             # empty instruction each time.
-            replaced = [_new_entry(current, value), *current] if value else list(current)
+            replaced = [new_entry(current, value), *current] if value else list(current)
         else:
-            replaced = [*current[:start], _with_text(current[start], value), *current[end:]]
+            replaced = [*current[:start], with_text(current[start], value), *current[end:]]
         setattr(obj, attr, wrap(replaced))
-        if _getter() != value and not (start == end and not value):
+        if getter() != value and not (start == end and not value):
             setattr(obj, attr, original)
             raise RuntimeError(f"writing {attr} did not change the prompt the agent reads")
 
     return Parameter(
         name="agent.system_prompt",
         kind=ParameterKind.PROMPT,
-        value=_getter(),
-        getter=_getter,
-        setter=_setter,
+        value=getter(),
+        getter=getter,
+        setter=setter,
         component=component,
         metadata={"source": f"attr:{attr}"},
     )
 
 
-def _system_prompt_param(obj: Any, component: str) -> Parameter | None:
+def system_prompt_param(obj: Any, component: str) -> Parameter | None:
     """Build a prompt Parameter for the system prompt(s).
 
     Pydantic AI has *two* prompt fields and an agent uses whichever one it was
@@ -247,13 +247,13 @@ def _system_prompt_param(obj: Any, component: str) -> Parameter | None:
     Neither is bindable through the generic helpers -- a single element of a
     sequence has no working setter -- so the getter/setter are hand-built.
     """
-    for populated in (_string_elements, _is_populated):
+    for populated in (string_elements, is_populated):
         for attr, wrap in _PROMPT_FIELDS:
             if populated(getattr(obj, attr, None)):
-                return _sequence_prompt_param(obj, attr, wrap, component)
+                return sequence_prompt_param(obj, attr, wrap, component)
     for attr, wrap in _PROMPT_FIELDS:
         if hasattr(obj, attr):
-            return _sequence_prompt_param(obj, attr, wrap, component)
+            return sequence_prompt_param(obj, attr, wrap, component)
     if isinstance(getattr(obj, "system_prompt", None), str):
         return bind_attr(
             obj,
@@ -265,7 +265,7 @@ def _system_prompt_param(obj: Any, component: str) -> Parameter | None:
     return None
 
 
-def _model_params(obj: Any, component: str) -> list[Parameter]:
+def model_params(obj: Any, component: str) -> list[Parameter]:
     """Build MODEL (and nested HYPERPARAM) parameters for ``obj.model``.
 
     A string model is bound directly; an object model is introspected for its
@@ -322,7 +322,7 @@ def _model_params(obj: Any, component: str) -> list[Parameter]:
     return [p for p in params if p is not None]
 
 
-def _model_settings_params(obj: Any, component: str) -> list[Parameter]:
+def model_settings_params(obj: Any, component: str) -> list[Parameter]:
     """Bind HYPERPARAM parameters held in the ``model_settings`` dict.
 
     The penalty keys are part of Pydantic AI's common ``ModelSettings`` shape;
@@ -351,7 +351,7 @@ def _model_settings_params(obj: Any, component: str) -> list[Parameter]:
     return [p for p in params if p is not None]
 
 
-def _registry_param(obj: Any, registry: dict[Any, Any], component: str) -> Parameter:
+def registry_param(obj: Any, registry: dict[Any, Any], component: str) -> Parameter:
     """Bind the ``name -> tool`` dict a current-release agent keeps its tools in.
 
     The registry is a dict the agent rebuilds its per-run toolset from, so the
@@ -362,10 +362,10 @@ def _registry_param(obj: Any, registry: dict[Any, Any], component: str) -> Param
     the old one is touched so a bad value raises with the registry intact.
     """
 
-    def _getter() -> Any:
+    def getter() -> Any:
         return list(registry.values())
 
-    def _setter(value: Any) -> None:
+    def setter(value: Any) -> None:
         if not isinstance(value, (list, tuple)):
             raise TypeError(f"tools must be a list, got {type(value).__name__}")
         rebuilt: dict[Any, Any] = {}
@@ -377,20 +377,20 @@ def _registry_param(obj: Any, registry: dict[Any, Any], component: str) -> Param
         registry.clear()
         registry.update(rebuilt)
 
-    current = _getter()
+    current = getter()
     return Parameter(
         name="agent.tools",
         kind=ParameterKind.TOOL,
         value=current,
         candidates=tool_subset_candidates(current),
-        getter=_getter,
-        setter=_setter,
+        getter=getter,
+        setter=setter,
         component=component,
         metadata={"source": "attr:_function_toolset.tools"},
     )
 
 
-def _tool_param(obj: Any, component: str) -> Parameter | None:
+def tool_param(obj: Any, component: str) -> Parameter | None:
     """Expose a TOOL parameter bound to the agent's function-tool registry.
 
     Current releases keep the registry in ``agent._function_toolset.tools`` (a
@@ -401,7 +401,7 @@ def _tool_param(obj: Any, component: str) -> Parameter | None:
     toolset = getattr(obj, "_function_toolset", None)
     registry = getattr(toolset, "tools", None)
     if isinstance(registry, dict):
-        return _registry_param(obj, registry, component)
+        return registry_param(obj, registry, component)
     for attr in ("_function_tools", "tools"):
         if hasattr(obj, attr):
             current = getattr(obj, attr, None)
@@ -418,31 +418,31 @@ def _tool_param(obj: Any, component: str) -> Parameter | None:
     return None
 
 
-def _introspect(obj: Any) -> list[Parameter]:
+def introspect(obj: Any) -> list[Parameter]:
     """Walk a Pydantic AI ``Agent`` and return its tunable parameters.
 
     Best-effort and total: any unexpected shape yields ``[]`` rather than an
     error, and absent attributes simply contribute no parameter.
     """
     try:
-        component = _component_name(obj)
+        component = component_name(obj)
         params: list[Parameter] = []
 
-        prompt = _system_prompt_param(obj, component)
+        prompt = system_prompt_param(obj, component)
         if prompt is not None:
             params.append(prompt)
 
-        params.extend(_model_params(obj, component))
+        params.extend(model_params(obj, component))
 
         # ``model_settings`` only supplies hyperparameters not already exposed by
         # an object model above.
         existing = {p.name for p in params}
-        for param in _model_settings_params(obj, component):
+        for param in model_settings_params(obj, component):
             if param.name not in existing:
                 params.append(param)
                 existing.add(param.name)
 
-        tool = _tool_param(obj, component)
+        tool = tool_param(obj, component)
         if tool is not None:
             params.append(tool)
 
@@ -451,7 +451,7 @@ def _introspect(obj: Any) -> list[Parameter]:
         return []
 
 
-register("pydantic_ai", _predicate, _introspect)
+register("pydantic_ai", predicate, introspect)
 
 
-__all__ = ["_predicate", "_introspect"]
+__all__ = ["predicate", "introspect"]

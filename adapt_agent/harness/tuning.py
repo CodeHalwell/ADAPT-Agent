@@ -233,10 +233,10 @@ def run_metrics(
     for record in mine:
         usage = record.get("usage")
         usage = usage if isinstance(usage, Mapping) else {}
-        tokens = _number(usage.get("input_tokens")) + _number(usage.get("output_tokens"))
+        tokens = number(usage.get("input_tokens")) + number(usage.get("output_tokens"))
         stats = collector.analyze_performance(
             agent,
-            execution_time=_number(record.get("duration_s")),
+            execution_time=number(record.get("duration_s")),
             token_usage=int(tokens),
             success=record.get("stop_reason") in _FINISHED,
         )
@@ -265,33 +265,33 @@ def optimize(
     (see there)."""
     from adapt_agent.harness.composition import Composition
     from adapt_agent.optimization.evals import (
-        _choose_extractor,
-        _coerce_dataset,
-        _coerce_judge,
-        _preflight_judge,
+        choose_extractor,
+        coerce_dataset,
+        coerce_judge,
+        preflight_judge,
     )
     from adapt_agent.optimization.evaluation import EvaluationHarness
     from adapt_agent.optimization.optimizers import make_default_optimizer
 
     require_prices(agent, max_cost=max_cost, constraints=constraints)
-    data = _coerce_dataset(dataset, input_key=None, expected_key=None)
+    data = coerce_dataset(dataset, input_key=None, expected_key=None)
     held_out = (
         None
         if val_dataset is None
-        else _coerce_dataset(val_dataset, input_key=None, expected_key=None)
+        else coerce_dataset(val_dataset, input_key=None, expected_key=None)
     )
-    judge_obj = _coerce_judge(judge)
-    _preflight_judge(judge_obj)
-    metric_list = _metrics(metrics, judge_obj)
+    judge_obj = coerce_judge(judge)
+    preflight_judge(judge_obj)
+    metric_list = search_metrics(metrics, judge_obj)
     harness = EvaluationHarness(
-        metric_list, primary_metric=primary_metric, output_extractor=_choose_extractor(metric_list)
+        metric_list, primary_metric=primary_metric, output_extractor=choose_extractor(metric_list)
     )
     # The agent in use, before the search adds runs of its own.
-    log_path, stats, suggestions = _read_run_metrics(agent, run_log)
+    log_path, stats, suggestions = read_run_metrics(agent, run_log)
 
     factory = options.pop("agent_factory", None)
     if factory is not None:
-        options["agent_factory"] = _worker_factory(factory, deps, like=agent)
+        options["agent_factory"] = worker_factory(factory, deps, like=agent)
     if constraints is not None:
         options["constraints"] = constraints
     optimizer = make_default_optimizer(
@@ -303,7 +303,7 @@ def optimize(
         **options,
     )
     target = tuning_target(agent, deps=deps)
-    with _search_runs_unlogged(agent):
+    with search_runs_unlogged(agent):
         result = optimizer.optimize(target, data, val_dataset=held_out)
     config = result.to_config(os.fspath(out)) if out is not None else result.to_config()
     return TuningReport(
@@ -341,7 +341,7 @@ def require_prices(
     costed = sorted(name for name in (constraints or {}) if name in _COST_MEASURES)
     if max_cost is None and not costed:
         return
-    missing = [model for model in _answering_models(agent) if not _priced(model)]
+    missing = [model for model in answering_models(agent) if not priced(model)]
     if missing:
         limit = "max_cost" if max_cost is not None else f"the {costed[0]!r} constraint"
         what = "composition" if isinstance(agent, Composition) else "agent"
@@ -352,11 +352,11 @@ def require_prices(
         )
 
 
-def _answering_models(agent: Agent | Composition) -> list[str]:
+def answering_models(agent: Agent | Composition) -> list[str]:
     from adapt_agent.harness.composition import Composition
 
     if isinstance(agent, Composition):  # every model any of its agents can answer with
-        every = (model for step in agent.agents for model in _answering_models(step))
+        every = (model for step in agent.agents for model in answering_models(step))
         return list(dict.fromkeys(every))
     models: list[str] = [agent.settings.get("model") or agent.model_id]
     for param in agent.parameters():
@@ -368,7 +368,7 @@ def _answering_models(agent: Agent | Composition) -> list[str]:
     return list(dict.fromkeys(m for m in models if m))
 
 
-def _priced(model: str) -> bool:
+def priced(model: str) -> bool:
     """Whether a price is known for ``model``, or for the model of a
     ``"provider:model"`` name."""
     if model_price(model) is not None:
@@ -377,7 +377,7 @@ def _priced(model: str) -> bool:
     return bool(colon and bare) and model_price(bare) is not None
 
 
-def _metrics(metrics: Any, judge: Any) -> list[Any]:
+def search_metrics(metrics: Any, judge: Any) -> list[Any]:
     """The metrics the search scores with.
 
     As :func:`~adapt_agent.optimization.evals.evaluate_agent` reads them, with
@@ -386,7 +386,7 @@ def _metrics(metrics: Any, judge: Any) -> list[Any]:
     It is not added as a metric of its own, which would grade every row of
     every candidate.
     """
-    from adapt_agent.optimization.evals import _metric_from_spec
+    from adapt_agent.optimization.evals import metric_from_spec
     from adapt_agent.optimization.metrics import checks, coerce_metric
 
     judge_metric = None if judge is None else coerce_metric(judge.as_metric("judge"))
@@ -394,14 +394,14 @@ def _metrics(metrics: Any, judge: Any) -> list[Any]:
         return [judge_metric] if judge_metric is not None else [checks()]
     if isinstance(metrics, Mapping):
         return [
-            _metric_from_spec(spec, judge_metric).renamed(str(name))
+            metric_from_spec(spec, judge_metric).renamed(str(name))
             for name, spec in metrics.items()
         ]
     specs = list(metrics) if isinstance(metrics, (list, tuple)) else [metrics]
-    return [_metric_from_spec(spec, judge_metric) for spec in specs]
+    return [metric_from_spec(spec, judge_metric) for spec in specs]
 
 
-def _read_run_metrics(
+def read_run_metrics(
     agent: Agent | Composition, run_log: RunLog | str | os.PathLike[str] | None
 ) -> tuple[str | None, dict[str, Any], list[dict[str, Any]]]:
     """The run log to read, and the run metrics in it.
@@ -427,7 +427,7 @@ def _read_run_metrics(
     return path, stats, suggestions
 
 
-def _worker_factory(factory: Any, deps: Any, *, like: Agent | Composition) -> Any:
+def worker_factory(factory: Any, deps: Any, *, like: Agent | Composition) -> Any:
     """``agent_factory`` for the optimisers: each copy keeps the parameter
     names of what it copies (``like``: an agent, or a composition), is given
     ``deps``, and neither logs nor checkpoints any of its runs."""
@@ -441,7 +441,7 @@ def _worker_factory(factory: Any, deps: Any, *, like: Agent | Composition) -> An
     def build() -> OptimizableAgent:
         copy = factory()
         if composed:
-            return _composition_worker(copy, deps)
+            return composition_worker(copy, deps)
         if not getattr(type(copy), "_adapt_harness_agent", False):
             raise TypeError(f"agent_factory must return a harness Agent, not {type(copy).__name__}")
         copy.run_log = None
@@ -453,7 +453,7 @@ def _worker_factory(factory: Any, deps: Any, *, like: Agent | Composition) -> An
     return build
 
 
-def _composition_worker(copy: Any, deps: Any) -> OptimizableAgent:
+def composition_worker(copy: Any, deps: Any) -> OptimizableAgent:
     """A composition an ``agent_factory`` built, as a search worker's target:
     given ``deps``, and with every run of it kept out of the run logs and
     checkpoint stores (its agents', their sub-agents' and its own, if it has
@@ -476,7 +476,7 @@ def _composition_worker(copy: Any, deps: Any) -> OptimizableAgent:
 
 
 @contextlib.contextmanager
-def _search_runs_unlogged(agent: Agent | Composition) -> Iterator[None]:
+def search_runs_unlogged(agent: Agent | Composition) -> Iterator[None]:
     """Keep the search's runs out of the agent's run log, and its sub-agents'
     runs out of theirs; for a composition, out of every one of its agents'.
 
@@ -495,8 +495,8 @@ def _search_runs_unlogged(agent: Agent | Composition) -> Iterator[None]:
             # order, so an agent that is a step and also a sub-agent of
             # another step gets its own log back.
             for step in agent.agents:
-                stack.enter_context(_search_runs_unlogged(step))
-            stack.enter_context(_own_records_detached(agent))
+                stack.enter_context(search_runs_unlogged(step))
+            stack.enter_context(own_records_detached(agent))
             yield
         return
     log = agent.run_log
@@ -521,7 +521,7 @@ _OWN_RECORDS = ("run_log", "checkpoints")
 
 
 @contextlib.contextmanager
-def _own_records_detached(composition: Composition) -> Iterator[None]:
+def own_records_detached(composition: Composition) -> Iterator[None]:
     """A composition's own run log and checkpoint store, if it has them, set
     aside while the block runs and put back however it ends."""
     kept = {
@@ -538,7 +538,7 @@ def _own_records_detached(composition: Composition) -> Iterator[None]:
             setattr(composition, name, value)
 
 
-def _number(value: Any) -> float:
+def number(value: Any) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return 0.0
     return float(value) if math.isfinite(value) else 0.0

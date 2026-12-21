@@ -47,7 +47,7 @@ def store(request: pytest.FixtureRequest, make_store: Callable[[str], Store]) ->
     return make_store(request.param)
 
 
-def _link(target: Path, link: Path) -> None:
+def link(target: Path, link: Path) -> None:
     try:
         os.symlink(target, link, target_is_directory=target.is_dir())
     except (OSError, NotImplementedError):  # Windows without the privilege
@@ -399,13 +399,13 @@ def test_elsewhere_a_refused_file_operation_is_not_tried_again(
 
     monkeypatch.setattr(stores, "_SHARING_VIOLATIONS", False)
     with pytest.raises(PermissionError):
-        stores._patiently(refuse, "a.json")
+        stores.patiently(refuse, "a.json")
     assert tries == ["a.json"]
     # Where it is tried again, it is not tried for ever.
     monkeypatch.setattr(stores, "_SHARING_VIOLATIONS", True)
     monkeypatch.setattr(stores, "_PATIENCE", 0.05)
     with pytest.raises(PermissionError):
-        stores._patiently(refuse, "a.json")
+        stores.patiently(refuse, "a.json")
     assert len(tries) > 2
 
 
@@ -432,8 +432,8 @@ def test_a_link_inside_a_file_store_cannot_lead_a_key_outside(tmp_path: Path) ->
     (outside / "secret.json").write_text(json.dumps({"secret": "s3cr3t"}))
     store = FileStore(tmp_path / "store")
     store.put("own", {"v": 1})
-    _link(outside, tmp_path / "store" / "elsewhere")  # a directory link
-    _link(outside / "secret.json", tmp_path / "store" / "secret.json")  # a file link
+    link(outside, tmp_path / "store" / "elsewhere")  # a directory link
+    link(outside / "secret.json", tmp_path / "store" / "secret.json")  # a file link
 
     for key in ("elsewhere/secret", "secret"):
         with pytest.raises(ValueError, match="outside"):
@@ -454,7 +454,7 @@ def test_a_link_inside_a_file_store_cannot_lead_a_key_outside(tmp_path: Path) ->
 def test_a_link_inside_a_file_store_to_its_own_records_is_refused_too(tmp_path: Path) -> None:
     store = FileStore(tmp_path)
     store.put("real/a", {"v": 1})
-    _link(tmp_path / "real", tmp_path / "alias")
+    link(tmp_path / "real", tmp_path / "alias")
     with pytest.raises(ValueError, match="link"):
         store.get("alias/a")
     assert store.keys() == ["real/a"]
@@ -463,7 +463,7 @@ def test_a_link_inside_a_file_store_to_its_own_records_is_refused_too(tmp_path: 
 def test_a_file_store_on_a_linked_directory_uses_where_it_leads(tmp_path: Path) -> None:
     # The store's own directory may be a link; it is resolved once, at the start.
     (tmp_path / "real").mkdir()
-    _link(tmp_path / "real", tmp_path / "link")
+    link(tmp_path / "real", tmp_path / "link")
     store = FileStore(tmp_path / "link")
     store.put("a", {"v": 1})
     assert (tmp_path / "real" / "a.json").exists()

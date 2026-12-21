@@ -57,7 +57,7 @@ _FOREIGN_ATTRS = ("handoffs", "sub_agents", "kickoff", "instructions")
 _FALLBACK_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"]
 
 
-def _effort_levels() -> list[str]:
+def effort_levels() -> list[str]:
     """The ``effort`` values the installed SDK accepts, read from its own type.
 
     Reading the ``EffortLevel`` literal keeps the search space equal to what the
@@ -75,7 +75,7 @@ def _effort_levels() -> list[str]:
     return levels or list(_FALLBACK_EFFORT_LEVELS)
 
 
-def _read_only(
+def read_only(
     obj: Any, attr: str, name: str, kind: ParameterKind, component: str, note: str
 ) -> Parameter | None:
     """Bind ``obj.<attr>`` for reporting only: no setter, never searched.
@@ -96,7 +96,7 @@ def _read_only(
     )
 
 
-def _tighten_only(param: Parameter | None) -> Parameter | None:
+def tighten_only(param: Parameter | None) -> Parameter | None:
     """Restrict a tool-list parameter so a write can only *remove* entries.
 
     ``allowed_tools`` is the list of tools the agent may use without asking, so
@@ -111,7 +111,7 @@ def _tighten_only(param: Parameter | None) -> Parameter | None:
     baseline = frozenset(param.read() or ())
     write = param.setter
 
-    def _setter(value: Any) -> None:
+    def setter(value: Any) -> None:
         if not isinstance(value, (list, tuple)):
             raise ValueError(f"{param.name} must be a list of tool names")
         added = set(value) - baseline
@@ -122,11 +122,11 @@ def _tighten_only(param: Parameter | None) -> Parameter | None:
             )
         write(list(value))
 
-    param.setter = _setter
+    param.setter = setter
     return param
 
 
-def _predicate(obj: Any) -> bool:
+def predicate(obj: Any) -> bool:
     """Return ``True`` when ``obj`` looks like a ``ClaudeAgentOptions`` object.
 
     Carrying both ``system_prompt`` and ``allowed_tools`` is the discriminator,
@@ -150,7 +150,7 @@ def _predicate(obj: Any) -> bool:
         return False
 
 
-def _slug(text: Any) -> str | None:
+def slug(text: Any) -> str | None:
     """Slugify a subagent name (lowercase, spaces -> underscores). ``None`` if empty."""
     if not isinstance(text, str):
         return None
@@ -158,7 +158,7 @@ def _slug(text: Any) -> str | None:
     return slug or None
 
 
-def _definition_params(definition: Any, component: str) -> list[Parameter]:
+def definition_params(definition: Any, component: str) -> list[Parameter]:
     """Bind one subagent definition's tunable fields.
 
     A definition is an ``AgentDefinition`` dataclass in the real SDK, but the
@@ -172,10 +172,10 @@ def _definition_params(definition: Any, component: str) -> list[Parameter]:
     """
     is_mapping = isinstance(definition, dict)
 
-    def _value(field: str) -> Any:
+    def value(field: str) -> Any:
         return definition.get(field) if is_mapping else getattr(definition, field, None)
 
-    def _bind(
+    def bind(
         field: str, name: str, kind: ParameterKind, candidates: list[Any] | None = None
     ) -> Parameter | None:
         if is_mapping:
@@ -186,27 +186,27 @@ def _definition_params(definition: Any, component: str) -> list[Parameter]:
 
     params: list[Parameter] = []
     for field in ("prompt", "description"):
-        if isinstance(_value(field), str):
-            param = _bind(field, f"{component}.{field}", ParameterKind.PROMPT)
+        if isinstance(value(field), str):
+            param = bind(field, f"{component}.{field}", ParameterKind.PROMPT)
             if param is not None:
                 params.append(param)
-    if isinstance(_value("model"), str):
-        param = _bind("model", f"{component}.model", ParameterKind.MODEL)
+    if isinstance(value("model"), str):
+        param = bind("model", f"{component}.model", ParameterKind.MODEL)
         if param is not None:
             params.append(param)
     for field, kind in (("tools", ParameterKind.TOOL), ("skills", ParameterKind.SKILL)):
-        current = _value(field)
+        current = value(field)
         if isinstance(current, (list, tuple)):
-            param = _bind(
+            param = bind(
                 field, f"{component}.{field}", kind, tool_subset_candidates(current) or None
             )
-            tightened = _tighten_only(param) if field == "tools" else param
+            tightened = tighten_only(param) if field == "tools" else param
             if tightened is not None:
                 params.append(tightened)
     return params
 
 
-def _introspect_subagents(obj: Any, params: list[Parameter]) -> None:
+def introspect_subagents(obj: Any, params: list[Parameter]) -> None:
     """Introspect the subagent definitions in ``options.agents``.
 
     Keep existing names for distinct settings. A child with a name that
@@ -217,18 +217,18 @@ def _introspect_subagents(obj: Any, params: list[Parameter]) -> None:
         return
     seen = {p.name for p in params}
     entries = (
-        (_slug(key) or f"subagent_{index}", definition)
+        (slug(key) or f"subagent_{index}", definition)
         for index, (key, definition) in enumerate(definitions.items())
     )
     for component, definition in named_components(entries):
-        for param in _definition_params(definition, component):
+        for param in definition_params(definition, component):
             if param.name in seen:
                 param.name = f"{component}.subagent.{param.name.rsplit('.', 1)[-1]}"
             seen.add(param.name)
             params.append(param)
 
 
-def _introspect_system_prompt(obj: Any, component: str) -> list[Parameter]:
+def introspect_system_prompt(obj: Any, component: str) -> list[Parameter]:
     """Bind the ``system_prompt`` (string, or preset mapping with ``"append"``)."""
     prompt = getattr(obj, "system_prompt", None)
     if isinstance(prompt, str):
@@ -252,7 +252,7 @@ def _introspect_system_prompt(obj: Any, component: str) -> list[Parameter]:
     return []
 
 
-def _introspect(obj: Any) -> list[Parameter]:
+def introspect(obj: Any) -> list[Parameter]:
     """Walk a ``ClaudeAgentOptions`` object and return its tunable parameters.
 
     Best-effort: returns whatever was discovered (possibly ``[]``) on any
@@ -261,7 +261,7 @@ def _introspect(obj: Any) -> list[Parameter]:
     component = "agent"
     params: list[Parameter] = []
     try:
-        params.extend(_introspect_system_prompt(obj, component))
+        params.extend(introspect_system_prompt(obj, component))
 
         # Tool allow-list: when two or more tools are present, offer drop-one
         # ablation candidates so the optimizer can actually search which tools
@@ -279,7 +279,7 @@ def _introspect(obj: Any) -> list[Parameter]:
 
         candidates = [
             bind_attr(obj, "model", f"{component}.model", ParameterKind.MODEL, component=component),
-            _tighten_only(
+            tighten_only(
                 bind_attr(
                     obj,
                     "allowed_tools",
@@ -289,7 +289,7 @@ def _introspect(obj: Any) -> list[Parameter]:
                     candidates=allowed_candidates or None,
                 )
             ),
-            _read_only(
+            read_only(
                 obj,
                 "disallowed_tools",
                 f"{component}.disallowed_tools",
@@ -311,7 +311,7 @@ def _introspect(obj: Any) -> list[Parameter]:
                 f"{component}.effort",
                 ParameterKind.HYPERPARAM,
                 component=component,
-                candidates=_effort_levels() if has_effort else None,
+                candidates=effort_levels() if has_effort else None,
             ),
             (
                 None
@@ -332,7 +332,7 @@ def _introspect(obj: Any) -> list[Parameter]:
             # ``bypassPermissions`` switches checking off entirely. A score-driven
             # search must not choose among them, so the mode is reported, never
             # written.
-            _read_only(
+            read_only(
                 obj,
                 "permission_mode",
                 f"{component}.permission_mode",
@@ -344,13 +344,13 @@ def _introspect(obj: Any) -> list[Parameter]:
         ]
         params.extend(p for p in candidates if p is not None)
 
-        _introspect_subagents(obj, params)
+        introspect_subagents(obj, params)
     except Exception:
         return params
     return params
 
 
-register("claude_agent", _predicate, _introspect)
+register("claude_agent", predicate, introspect)
 
 
-__all__ = ["_predicate", "_introspect"]
+__all__ = ["predicate", "introspect"]

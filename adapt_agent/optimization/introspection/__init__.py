@@ -17,7 +17,7 @@ Design rules (mirroring the rest of ``adapt_agent``):
   when it does not recognise an object, so :func:`introspect` can try each
   registered introspector in turn.
 * **Lazy registration.** The per-framework modules register themselves on first
-  use via :func:`_ensure_loaded`.
+  use via :func:`ensure_loaded`.
 
 Reusable binding helpers (:func:`bind_attr`, :func:`bind_item`,
 :func:`bind_mapping_key`) build the getter/setter pairs; framework modules should
@@ -73,7 +73,7 @@ def register(name: str, predicate: Predicate, introspector: Introspector) -> Non
     _REGISTERED_NAMES.add(name)
 
 
-def _ensure_loaded() -> None:
+def ensure_loaded() -> None:
     global _loaded
     if _loaded:
         return
@@ -90,13 +90,13 @@ def _ensure_loaded() -> None:
 
 def available() -> list[str]:
     """Return the names of all registered framework introspectors."""
-    _ensure_loaded()
+    ensure_loaded()
     return [name for name, _, _ in _REGISTRY]
 
 
 def detect(obj: Any) -> str | None:
     """Return the name of the first introspector matching ``obj`` (or ``None``)."""
-    _ensure_loaded()
+    ensure_loaded()
     for name, predicate, _ in _REGISTRY:
         try:
             if predicate(obj):
@@ -115,7 +115,7 @@ def introspect(obj: Any, *, component: str | None = None) -> list[Parameter]:
     starts with it) and its ``component`` field is set, so parameters from
     several objects can be merged without name clashes.
     """
-    _ensure_loaded()
+    ensure_loaded()
     params: list[Parameter] = []
     label = component or type(obj).__name__
     matched: list[str] = []
@@ -246,10 +246,10 @@ def bind_attr(
         return None
     current = getattr(obj, attr, None)
 
-    def _getter() -> Any:
+    def getter() -> Any:
         return getattr(obj, attr, None)
 
-    def _setter(value: Any) -> None:
+    def setter(value: Any) -> None:
         setattr(obj, attr, value)
 
     return Parameter(
@@ -259,8 +259,8 @@ def bind_attr(
         candidates=candidates,
         bounds=bounds,
         step=step,
-        getter=_getter,
-        setter=_setter,
+        getter=getter,
+        setter=setter,
         component=component,
         metadata={"source": f"attr:{attr}", **(metadata or {})},
     )
@@ -283,13 +283,13 @@ def bind_item(
     except (KeyError, IndexError, TypeError):
         return None
 
-    def _getter() -> Any:
+    def getter() -> Any:
         try:
             return container[key]
         except (KeyError, IndexError, TypeError):
             return None
 
-    def _setter(value: Any) -> None:
+    def setter(value: Any) -> None:
         container[key] = value
 
     return Parameter(
@@ -298,8 +298,8 @@ def bind_item(
         value=current,
         candidates=candidates,
         bounds=bounds,
-        getter=_getter,
-        setter=_setter,
+        getter=getter,
+        setter=setter,
         component=component,
         metadata={"source": f"item:{key}", **(metadata or {})},
     )

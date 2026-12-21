@@ -184,7 +184,7 @@ def pending_key(path: Sequence[str], call_id: str) -> str:
     calls never share a key. A call of the paused run itself, whose id holds
     neither character, is named by its id alone.
     """
-    return "/".join(_escaped(part) for part in (*path, call_id))
+    return "/".join(escaped(part) for part in (*path, call_id))
 
 
 def split_key(key: str) -> tuple[str, ...]:
@@ -196,17 +196,17 @@ def split_key(key: str) -> tuple[str, ...]:
     """
     if not isinstance(key, str) or not key:
         raise ValueError(f"a pending call's key must be a non-empty string, got {key!r}")
-    parts = tuple(_unescaped(part) for part in key.split("/"))
+    parts = tuple(unescaped(part) for part in key.split("/"))
     if not all(parts) or pending_key(parts[:-1], parts[-1]) != key:
         raise ValueError(f"{key!r} is not a pending call's key")
     return parts
 
 
-def _escaped(part: str) -> str:
+def escaped(part: str) -> str:
     return part.replace("%", "%25").replace("/", "%2F")
 
 
-def _unescaped(part: str) -> str:
+def unescaped(part: str) -> str:
     return part.replace("%2F", "/").replace("%25", "%")
 
 

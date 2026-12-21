@@ -63,7 +63,7 @@ def offline_client(responder: Responder) -> Any:
             contents = reply if isinstance(reply, list) else [Content.from_text(str(reply))]
             if stream:
 
-                async def _updates():
+                async def updates():
                     for item in contents:
                         if item.type == "text":
                             for word in item.text.split(" "):
@@ -73,14 +73,14 @@ def offline_client(responder: Responder) -> Any:
                         else:
                             yield ChatResponseUpdate(role="assistant", contents=[item])
 
-                return self._build_response_stream(_updates())
+                return self._build_response_stream(updates())
 
-            async def _response():
+            async def response():
                 return ChatResponse(
                     messages=[Message(role="assistant", contents=contents)], response_id="offline"
                 )
 
-            return _response()
+            return response()
 
     return OfflineChatClient()
 
@@ -127,7 +127,7 @@ def run_sync(awaitable: Any) -> Any:
     """
     import asyncio
 
-    async def _go() -> Any:
+    async def go() -> Any:
         return await awaitable
 
-    return asyncio.run(_go())
+    return asyncio.run(go())

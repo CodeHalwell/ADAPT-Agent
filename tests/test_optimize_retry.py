@@ -31,7 +31,7 @@ from adapt_agent.optimization.retry import (
 FAST = RetryPolicy(attempts=3, initial_backoff=0.001, jitter=0.0)
 
 
-def _dataset() -> GoldenDataset:
+def dataset() -> GoldenDataset:
     return GoldenDataset([Example(inputs=x, expected="ok") for x in ("a", "boom", "c")])
 
 
@@ -182,7 +182,7 @@ def test_a_transient_failure_is_retried_and_recovers() -> None:
                 raise RuntimeError("429 Too Many Requests")
         return "ok"
 
-    report = EvaluationHarness([exact_match()], retry=FAST).evaluate(flaky, _dataset())
+    report = EvaluationHarness([exact_match()], retry=FAST).evaluate(flaky, dataset())
     assert report.score == 1.0
     assert report.n_errors == 0
     assert [r.attempts for r in report.results] == [1, 3, 1]
@@ -200,7 +200,7 @@ def test_an_exhausted_transient_failure_is_excluded_from_the_score() -> None:
             raise RuntimeError("429 Too Many Requests")
         return "ok"
 
-    report = EvaluationHarness([exact_match()], retry=FAST).evaluate(throttled, _dataset())
+    report = EvaluationHarness([exact_match()], retry=FAST).evaluate(throttled, dataset())
     assert report.score == 1.0
     assert report.n_errors == 1
     assert report.n_transient_errors == 1
@@ -221,7 +221,7 @@ def test_a_broken_agent_still_scores_zero_and_is_not_retried() -> None:
             raise ValueError("the model returned malformed JSON")
         return "ok"
 
-    report = EvaluationHarness([exact_match()], retry=FAST).evaluate(broken, _dataset())
+    report = EvaluationHarness([exact_match()], retry=FAST).evaluate(broken, dataset())
     assert report.score == pytest.approx(2 / 3)
     assert report.n_errors == 1
     assert report.n_transient_errors == 0
@@ -239,7 +239,7 @@ def test_attempts_one_still_classifies_without_retrying() -> None:
         return "ok"
 
     harness = EvaluationHarness([exact_match()], retry=RetryPolicy(attempts=1))
-    report = harness.evaluate(throttled, _dataset())
+    report = harness.evaluate(throttled, dataset())
     assert calls["n"] == 3, "attempts=1 means one try per example"
     assert report.n_transient_errors == 1
     assert report.score == 1.0
@@ -279,7 +279,7 @@ def test_async_transient_failure_is_retried_without_blocking_the_loop() -> None:
                 ticks += 1
 
         beat = asyncio.ensure_future(heartbeat())
-        report = await harness.aevaluate(Agent(), _dataset())
+        report = await harness.aevaluate(Agent(), dataset())
         beat.cancel()
         with __import__("contextlib").suppress(asyncio.CancelledError):
             await beat
@@ -299,7 +299,7 @@ def test_async_exhausted_transient_failure_is_excluded_from_the_score() -> None:
             return "ok"
 
     harness = EvaluationHarness([exact_match()], retry=FAST)
-    report = asyncio.run(harness.aevaluate(Agent(), _dataset()))
+    report = asyncio.run(harness.aevaluate(Agent(), dataset()))
     assert report.score == 1.0
     assert report.n_transient_errors == 1
     assert report.failures() == []
@@ -308,7 +308,7 @@ def test_async_exhausted_transient_failure_is_excluded_from_the_score() -> None:
 # -- concurrency default ------------------------------------------------------
 
 
-def _tracking_agent(delay: float = 0.05):
+def tracking_agent(delay: float = 0.05):
     """Return an agent plus a dict recording the peak number in flight."""
     stats = {"live": 0, "peak": 0}
     lock = threading.Lock()
@@ -335,19 +335,19 @@ def test_harness_concurrency_reaches_a_call_site_that_passes_no_kwargs() -> None
     """
     dataset = GoldenDataset([Example(inputs=str(i), expected="ok") for i in range(8)])
 
-    agent, stats = _tracking_agent()
+    agent, stats = tracking_agent()
     EvaluationHarness([exact_match()], concurrency=4).evaluate(agent, dataset)
     assert stats["peak"] > 1, "the harness-level concurrency default never reached evaluate()"
     assert stats["peak"] <= 4
 
-    agent, stats = _tracking_agent()
+    agent, stats = tracking_agent()
     EvaluationHarness([exact_match()]).evaluate(agent, dataset)
     assert stats["peak"] == 1, "the default must stay strictly serial"
 
 
 def test_a_per_call_concurrency_overrides_the_instance_default() -> None:
     dataset = GoldenDataset([Example(inputs=str(i), expected="ok") for i in range(6)])
-    agent, stats = _tracking_agent()
+    agent, stats = tracking_agent()
     EvaluationHarness([exact_match()], concurrency=4).evaluate(agent, dataset, concurrency=1)
     assert stats["peak"] == 1
 
@@ -383,7 +383,7 @@ def test_a_non_positive_concurrency_is_clamped_to_serial() -> None:
 # the agent call does, just by a different route.
 
 
-def _judge_harness(judge_fn, *, retry=FAST):
+def judge_harness(judge_fn, *, retry=FAST):
     from adapt_agent.optimization.judge import LLMJudge
 
     judge = LLMJudge(judge_fn, retry=retry)
@@ -402,7 +402,7 @@ def test_a_transient_judge_failure_is_retried() -> None:
             raise RuntimeError("429 Too Many Requests")
         return GOOD_VERDICT
 
-    report = _judge_harness(judge_fn).evaluate(lambda x: "ok", _dataset())
+    report = judge_harness(judge_fn).evaluate(lambda x: "ok", dataset())
     assert report.score == 1.0
     assert report.n_transient_errors == 0
     assert calls["n"] == 4, "the throttled judge call was not retried"
@@ -417,7 +417,7 @@ def test_an_exhausted_transient_judge_failure_is_excluded_from_the_score() -> No
         return GOOD_VERDICT
 
     dataset = GoldenDataset([Example(inputs=x, expected="ok") for x in ("a", "THROTTLE", "c")])
-    report = _judge_harness(judge_fn).evaluate(lambda x: "ok", dataset)
+    report = judge_harness(judge_fn).evaluate(lambda x: "ok", dataset)
     assert report.score == 1.0, "a throttled judge dragged the candidate's score down"
     assert report.n_transient_errors == 1
     assert report.results[1].transient is True
@@ -426,7 +426,7 @@ def test_an_exhausted_transient_judge_failure_is_excluded_from_the_score() -> No
 
 def test_a_judge_that_reliably_fails_is_still_a_real_failure() -> None:
     """Retrying is for the provider's faults, not a broken judge configuration."""
-    report = _judge_harness(lambda p, **k: "not json at all").evaluate(lambda x: "ok", _dataset())
+    report = judge_harness(lambda p, **k: "not json at all").evaluate(lambda x: "ok", dataset())
     assert report.score == 0.0
     assert report.n_transient_errors == 0
     assert len(report.failures()) == 3
@@ -513,7 +513,7 @@ def test_an_incomplete_trial_is_not_eligible_to_win() -> None:
 # search from a different direction.
 
 
-def _throttle_on(*inputs):
+def throttle_on(*inputs):
     marked = set(inputs)
 
     def agent(payload):
@@ -541,7 +541,7 @@ def test_an_incomplete_baseline_is_re_run_before_seeding_the_search() -> None:
         def evaluate(self, agent, data, **kwargs):
             evaluations["n"] += 1
             # Throttled the first time, healthy on the re-run.
-            target = _throttle_on("hard") if evaluations["n"] == 1 else (lambda p: "ok")
+            target = throttle_on("hard") if evaluations["n"] == 1 else (lambda p: "ok")
             return super().evaluate(target, data, **kwargs)
 
     class _Probe(Optimizer):
@@ -588,7 +588,7 @@ def test_a_baseline_that_stays_incomplete_aborts_the_run() -> None:
 
     harness = EvaluationHarness([exact_match()], retry=RetryPolicy(attempts=1))
     with pytest.raises(IncompleteEvaluationError, match="baseline"):
-        _Probe(harness)._evaluate_baseline(_throttle_on("hard"), dataset)
+        _Probe(harness)._evaluate_baseline(throttle_on("hard"), dataset)
 
 
 def test_an_incomplete_candidate_is_not_bred_from_in_an_evolutionary_search() -> None:
@@ -614,7 +614,7 @@ def test_an_incomplete_candidate_is_not_bred_from_in_an_evolutionary_search() ->
             # First config is throttled on the hard row (scores 1.0 over one
             # row); the second is fully evaluated and imperfect (0.5).
             target = (
-                _throttle_on("hard")
+                throttle_on("hard")
                 if self.calls == 1
                 else (lambda p: "ok" if p == "easy" else "wrong")
             )
@@ -665,7 +665,7 @@ def test_a_provider_backed_custom_metric_is_retried() -> None:
         return 1.0
 
     report = EvaluationHarness([Metric("custom", flaky)], retry=FAST).evaluate(
-        lambda x: "ok", _dataset()
+        lambda x: "ok", dataset()
     )
     assert calls["n"] > 3, "a transient metric failure was classified but never retried"
     assert report.score == 1.0
@@ -687,7 +687,7 @@ def test_a_custom_classifier_governs_metric_failures_too() -> None:
         raise RuntimeError("SQUELCH: provider hiccup")
 
     report = EvaluationHarness([Metric("custom", squelch)], retry=policy).evaluate(
-        lambda x: "ok", _dataset()
+        lambda x: "ok", dataset()
     )
     assert report.n_transient_errors == 3, "the custom classifier was ignored"
 
@@ -696,7 +696,7 @@ def test_a_custom_classifier_governs_metric_failures_too() -> None:
 
     # ...and the converse: the default classifier no longer applies.
     narrow = EvaluationHarness([Metric("custom", plain_429)], retry=policy).evaluate(
-        lambda x: "ok", _dataset()
+        lambda x: "ok", dataset()
     )
     assert narrow.n_transient_errors == 0
     assert len(narrow.failures()) == 3
@@ -848,7 +848,7 @@ def test_a_throttled_secondary_metric_does_not_erase_the_primary() -> None:
     harness = EvaluationHarness(
         [exact_match(), Metric("secondary", throttled)], retry=RetryPolicy(attempts=1)
     )
-    report = harness.evaluate(lambda x: "ok", _dataset())
+    report = harness.evaluate(lambda x: "ok", dataset())
 
     assert report.aggregate["exact_match"] == 1.0
     assert report.score == 1.0
@@ -867,7 +867,7 @@ def test_a_throttled_primary_metric_still_makes_the_row_unusable() -> None:
     harness = EvaluationHarness(
         [Metric("primary", throttled), exact_match()], retry=RetryPolicy(attempts=1)
     )
-    report = harness.evaluate(lambda x: "ok", _dataset())
+    report = harness.evaluate(lambda x: "ok", dataset())
 
     assert report.n_transient_errors == 3
     assert report.is_complete is False
@@ -897,7 +897,7 @@ def test_the_metric_adapter_still_propagates_so_the_row_is_excluded() -> None:
 
     judge = LLMJudge(throttled, retry=RetryPolicy(attempts=1))
     report = EvaluationHarness([judge.as_metric()], retry=RetryPolicy(attempts=1)).evaluate(
-        lambda x: "ok", _dataset()
+        lambda x: "ok", dataset()
     )
     assert report.n_transient_errors == 3, "the metric adapter stopped propagating"
     assert report.failures() == []
@@ -967,7 +967,7 @@ def test_an_incomplete_validation_pass_is_reported_not_hidden() -> None:
             raise NotImplementedError
 
     harness = EvaluationHarness([exact_match()], retry=RetryPolicy(attempts=1))
-    report = _Probe(harness)._evaluate_validation(_throttle_on("hard"), dataset)
+    report = _Probe(harness)._evaluate_validation(throttle_on("hard"), dataset)
 
     assert report.is_complete is False, "a partial validation is still returned"
     assert report.n_transient_errors == 1
@@ -984,7 +984,7 @@ def test_a_validation_pass_that_recovers_on_the_re_run_is_complete() -> None:
     class _Harness(EvaluationHarness):
         def evaluate(self, agent, data, **kwargs):
             evaluations["n"] += 1
-            target = _throttle_on("hard") if evaluations["n"] == 1 else (lambda p: "ok")
+            target = throttle_on("hard") if evaluations["n"] == 1 else (lambda p: "ok")
             return super().evaluate(target, data, **kwargs)
 
     class _Probe(Optimizer):
@@ -1004,7 +1004,7 @@ def test_a_validation_pass_that_recovers_on_the_re_run_is_complete() -> None:
     assert report.is_complete is True
 
 
-def _tunable_agent(throttle_on: set[str], *, throttle_times: int | None = None):
+def tunable_agent(throttle_on: set[str], *, throttle_times: int | None = None):
     """A minimal optimizable agent that throttles on the named inputs.
 
     One prompt knob with two candidates, so the search has something to do and
@@ -1036,7 +1036,7 @@ def _tunable_agent(throttle_on: set[str], *, throttle_times: int | None = None):
     return wrap(runner, runner=runner, parameters=[parameter])
 
 
-def _build_optimizer(name: str, harness):
+def build_optimizer(name: str, harness):
     """`GridSearchOptimizer` directly, and the same wrapped in a pipeline.
 
     Both override `optimize()`, so both need their own validation wiring.
@@ -1062,10 +1062,10 @@ def test_optimize_surfaces_an_incomplete_validation_end_to_end(optimizer_name: s
     val = GoldenDataset(
         [Example(inputs="v_ok", expected="ok"), Example(inputs="v_throttled", expected="ok")]
     )
-    agent = _tunable_agent({"v_throttled"})
+    agent = tunable_agent({"v_throttled"})
     harness = EvaluationHarness([exact_match()], retry=RetryPolicy(attempts=1))
 
-    result = _build_optimizer(optimizer_name, harness).optimize(agent, train, val_dataset=val)
+    result = build_optimizer(optimizer_name, harness).optimize(agent, train, val_dataset=val)
 
     assert result.validation_complete is False, "a partial validation reported as whole"
     assert result.validation_score is not None, "the partial score is still returned"
@@ -1075,10 +1075,10 @@ def test_optimize_surfaces_an_incomplete_validation_end_to_end(optimizer_name: s
 def test_optimize_reports_a_clean_validation_as_complete(optimizer_name: str) -> None:
     train = GoldenDataset([Example(inputs="q0", expected="ok")])
     val = GoldenDataset([Example(inputs="v_ok", expected="ok")])
-    agent = _tunable_agent(set())
+    agent = tunable_agent(set())
     harness = EvaluationHarness([exact_match()], retry=RetryPolicy(attempts=1))
 
-    result = _build_optimizer(optimizer_name, harness).optimize(agent, train, val_dataset=val)
+    result = build_optimizer(optimizer_name, harness).optimize(agent, train, val_dataset=val)
 
     assert result.validation_complete is True
 
@@ -1098,10 +1098,10 @@ def test_optimize_re_runs_a_throttled_validation_pass(optimizer_name: str) -> No
     )
     # `attempts=1` means no in-harness retry, so recovery can only come from the
     # optimizer re-running the whole pass.
-    agent = _tunable_agent({"v_flaky"}, throttle_times=1)
+    agent = tunable_agent({"v_flaky"}, throttle_times=1)
     harness = EvaluationHarness([exact_match()], retry=RetryPolicy(attempts=1))
 
-    result = _build_optimizer(optimizer_name, harness).optimize(agent, train, val_dataset=val)
+    result = build_optimizer(optimizer_name, harness).optimize(agent, train, val_dataset=val)
 
     assert result.validation_complete is True, "validation did not go through _evaluate_validation"
 
@@ -1340,7 +1340,7 @@ def test_the_transient_ratio_denominator_is_documented_as_n_evaluated() -> None:
 # -- the retry policy has to reach every documented judge ----------------------
 
 
-def _provider_judge_classes():
+def provider_judge_classes():
     import adapt_agent.optimization.judges as judges
 
     return [
@@ -1350,7 +1350,7 @@ def _provider_judge_classes():
     ]
 
 
-@pytest.mark.parametrize("judge_cls", _provider_judge_classes(), ids=lambda c: c.__name__)
+@pytest.mark.parametrize("judge_cls", provider_judge_classes(), ids=lambda c: c.__name__)
 def test_every_provider_judge_accepts_the_retry_policy(judge_cls) -> None:
     """`retry=` was silently forwarded to the *provider*, which rejects it.
 
@@ -1368,7 +1368,7 @@ def test_every_provider_judge_accepts_the_retry_policy(judge_cls) -> None:
 def test_judge_and_provider_constructors_share_no_parameter_names() -> None:
     """The invariant the derived `_JUDGE_KW` rests on.
 
-    `_split_kwargs` routes by name, so a name on both constructors would
+    `split_kwargs` routes by name, so a name on both constructors would
     silently go to the judge and never reach the provider. Deriving the list
     makes staleness impossible but not ambiguity -- this pins the rest.
     """
@@ -1557,9 +1557,9 @@ def test_the_message_path_classifies_a_status_the_same_way(status: int) -> None:
     The two are separate spellings of one rule -- a set and a regex alternation
     -- and they drifted apart once already.
     """
-    from adapt_agent.optimization.retry import _status_is_transient
+    from adapt_agent.optimization.retry import status_is_transient
 
-    assert is_transient_error(RuntimeError(f"Error code: {status}")) is _status_is_transient(status)
+    assert is_transient_error(RuntimeError(f"Error code: {status}")) is status_is_transient(status)
 
 
 @pytest.mark.parametrize("message", ["order 429 not found", "shard 529 rebalanced"])
@@ -1570,7 +1570,7 @@ def test_a_bare_5xx_number_still_needs_status_context(message: str) -> None:
 # -- the exhausted marker suppresses a retry, not the harness's judgement ------
 
 
-def _judge_metric_report(judge_policy, harness_policy):
+def judge_metric_report(judge_policy, harness_policy):
     from adapt_agent.optimization.judge import LLMJudge
 
     def timeouts(prompt, **kwargs):
@@ -1590,7 +1590,7 @@ def test_a_harness_that_narrows_transient_is_honoured_after_judge_retries() -> N
     harness they configured -- otherwise the report goes incomplete and an
     optimizer baseline can abort over an error the caller called permanent.
     """
-    report = _judge_metric_report(
+    report = judge_metric_report(
         RetryPolicy(attempts=1),
         RetryPolicy(attempts=1, is_transient=lambda exc: False),
     )
@@ -1600,7 +1600,7 @@ def test_a_harness_that_narrows_transient_is_honoured_after_judge_retries() -> N
 
 
 def test_agreeing_policies_still_exclude_the_row() -> None:
-    report = _judge_metric_report(RetryPolicy(attempts=1), RetryPolicy(attempts=1))
+    report = judge_metric_report(RetryPolicy(attempts=1), RetryPolicy(attempts=1))
     assert report.is_complete is False
     assert report.n_transient_errors == 3
     assert report.failures() == []
@@ -1608,7 +1608,7 @@ def test_agreeing_policies_still_exclude_the_row() -> None:
 
 def test_a_harness_that_widens_transient_is_honoured_too() -> None:
     """The mirror: the judge declines, the harness classifies it as transient."""
-    report = _judge_metric_report(
+    report = judge_metric_report(
         RetryPolicy(attempts=1, is_transient=lambda exc: False),
         RetryPolicy(attempts=1, is_transient=lambda exc: True),
     )
@@ -1899,7 +1899,7 @@ def test_a_declared_fallback_is_clamped() -> None:
 _SHARED_ERROR = ValueError("one singleton error, reused by every metric")
 
 
-def _raises_shared(output, expected):
+def raises_shared(output, expected):
     raise _SHARED_ERROR
 
 
@@ -1910,9 +1910,9 @@ def test_two_metrics_sharing_an_exception_keep_their_own_fallbacks() -> None:
 
     report = EvaluationHarness(
         [
-            Metric("first", _raises_shared, on_error=0.7),
-            Metric("second", _raises_shared, on_error=0.2),
-            Metric("third", _raises_shared),
+            Metric("first", raises_shared, on_error=0.7),
+            Metric("second", raises_shared, on_error=0.2),
+            Metric("third", raises_shared),
         ],
         retry=RetryPolicy(attempts=1),
     ).evaluate(lambda x: "ok", GoldenDataset([Example(inputs="a", expected="ok")]))
@@ -1930,12 +1930,12 @@ def test_a_shared_exception_does_not_carry_a_fallback_between_rows() -> None:
 
     rows = GoldenDataset([Example(inputs=str(i), expected="ok") for i in range(3)])
     poisoner = EvaluationHarness(
-        [Metric("poisoner", _raises_shared, on_error=0.7)], retry=RetryPolicy(attempts=1)
+        [Metric("poisoner", raises_shared, on_error=0.7)], retry=RetryPolicy(attempts=1)
     )
     poisoner.evaluate(lambda x: "ok", rows)
 
     report = EvaluationHarness(
-        [Metric("only", _raises_shared, on_error=0.4)], retry=RetryPolicy(attempts=1)
+        [Metric("only", raises_shared, on_error=0.4)], retry=RetryPolicy(attempts=1)
     ).evaluate(lambda x: "ok", rows)
     assert report.aggregate["only"] == pytest.approx(0.4)
 
@@ -2044,7 +2044,7 @@ def test_a_metric_reusing_a_judges_exception_still_gets_its_retries() -> None:
 _PERMANENT_POLICY = RetryPolicy(attempts=1, is_transient=lambda exc: False)
 
 
-def _leaks_through(first, policy):
+def leaks_through(first, policy):
     """Run one evaluation that takes `first`'s exit, then read what it left.
 
     The second harness classifies the failure as permanent, which is the only
@@ -2082,7 +2082,7 @@ def test_a_successful_retry_leaves_no_note_behind() -> None:
             raise shared
         return 1.0
 
-    score, left = _leaks_through(
+    score, left = leaks_through(
         retry_then_succeed, RetryPolicy(attempts=3, initial_backoff=0.0, jitter=0.0)
     )
     assert score == pytest.approx(0.2)
@@ -2095,7 +2095,7 @@ def test_an_exhausted_mark_transient_exit_leaves_no_note_behind() -> None:
     def marks_exhausted(shared, state):
         raise mark_retries_exhausted(shared)
 
-    score, left = _leaks_through(marks_exhausted, RetryPolicy(attempts=1))
+    score, left = leaks_through(marks_exhausted, RetryPolicy(attempts=1))
     assert score == pytest.approx(0.2)
     assert left is None
 
@@ -2104,7 +2104,7 @@ def test_an_attempts_spent_transient_exit_leaves_no_note_behind() -> None:
     def always_transient(shared, state):
         raise shared
 
-    score, left = _leaks_through(always_transient, RetryPolicy(attempts=1))
+    score, left = leaks_through(always_transient, RetryPolicy(attempts=1))
     assert score == pytest.approx(0.2)
     assert left is None
 
@@ -2115,7 +2115,7 @@ def test_a_permanent_exit_still_consumes_it_too() -> None:
     def always(shared, state):
         raise shared
 
-    score, left = _leaks_through(always, _PERMANENT_POLICY)
+    score, left = leaks_through(always, _PERMANENT_POLICY)
     assert score == pytest.approx(0.2)
     assert left is None
 
@@ -2123,7 +2123,7 @@ def test_a_permanent_exit_still_consumes_it_too() -> None:
 # -- round 39: a note belongs to one propagation, and so to one thread ---------
 
 
-def _crosstalk(note, consume, values):
+def crosstalk(note, consume, values):
     """Every propagation notes, *then* every one reads. What each gets back.
 
     A barrier rather than a sleep, so the interleaving is the one being tested
@@ -2168,7 +2168,7 @@ def test_two_propagations_of_one_instance_do_not_share_a_fallback_note() -> None
         note_declared_fallback,
     )
 
-    got = _crosstalk(note_declared_fallback, consume_declared_fallback, {"a": 0.7, "b": 0.2})
+    got = crosstalk(note_declared_fallback, consume_declared_fallback, {"a": 0.7, "b": 0.2})
     assert got == {"a": 0.7, "b": 0.2}
 
 
@@ -2184,7 +2184,7 @@ def test_two_propagations_of_one_instance_do_not_share_the_exhausted_mark() -> N
         mark_retries_exhausted,
     )
 
-    got = _crosstalk(
+    got = crosstalk(
         lambda exc, _value: mark_retries_exhausted(exc),
         consume_retries_exhausted,
         {"spent": True, "also-spent": True},
@@ -2193,7 +2193,7 @@ def test_two_propagations_of_one_instance_do_not_share_the_exhausted_mark() -> N
 
 
 def test_concurrent_rows_each_score_their_own_declared_fallback() -> None:
-    """End to end, and deterministic for the same reason as `_crosstalk`.
+    """End to end, and deterministic for the same reason as `crosstalk`.
 
     The barrier sits in the dispatcher's own `except`, which is where both
     propagations have noted and neither has yet consumed. Catching and
@@ -2455,7 +2455,7 @@ class _Throttled(Exception):
     status_code = 429
 
 
-def _raised_from(outer: BaseException, inner: BaseException) -> BaseException:
+def raised_from(outer: BaseException, inner: BaseException) -> BaseException:
     """``outer`` with ``inner`` as its explicit ``__cause__``."""
     try:
         raise inner
@@ -2466,7 +2466,7 @@ def _raised_from(outer: BaseException, inner: BaseException) -> BaseException:
             return wrapper
 
 
-def _raised_during(outer: BaseException, inner: BaseException) -> BaseException:
+def raised_during(outer: BaseException, inner: BaseException) -> BaseException:
     """``outer`` raised while handling ``inner``, so only ``__context__`` is set."""
     try:
         raise inner
@@ -2477,7 +2477,7 @@ def _raised_during(outer: BaseException, inner: BaseException) -> BaseException:
             return wrapper
 
 
-def _raised_from_none(outer: BaseException, inner: BaseException) -> BaseException:
+def raised_from_none(outer: BaseException, inner: BaseException) -> BaseException:
     """``outer`` raised while handling ``inner``, with the context suppressed."""
     try:
         raise inner
@@ -2489,10 +2489,10 @@ def _raised_from_none(outer: BaseException, inner: BaseException) -> BaseExcepti
 
 
 WRAPPED_TRANSIENT = [
-    ("explicit cause, timeout", _raised_from, TimeoutError("timed out")),
-    ("explicit cause, 429", _raised_from, _Throttled("slow down")),
-    ("implicit context, timeout", _raised_during, TimeoutError("timed out")),
-    ("implicit context, 429", _raised_during, _Throttled("slow down")),
+    ("explicit cause, timeout", raised_from, TimeoutError("timed out")),
+    ("explicit cause, 429", raised_from, _Throttled("slow down")),
+    ("implicit context, timeout", raised_during, TimeoutError("timed out")),
+    ("implicit context, 429", raised_during, _Throttled("slow down")),
 ]
 
 
@@ -2516,7 +2516,7 @@ def test_the_chain_is_followed_to_any_depth() -> None:
     """A framework wrapping an SDK wrapping a provider is two layers, not one."""
     inner: BaseException = _Throttled("slow down")
     for layer in range(4):
-        inner = _raised_from(RuntimeError(f"layer {layer}"), inner)
+        inner = raised_from(RuntimeError(f"layer {layer}"), inner)
     assert is_transient_error(inner) is True
 
 
@@ -2527,7 +2527,7 @@ def test_raise_from_none_hides_what_it_says_it_hides() -> None:
     exactly the chain a traceback prints. Reading the suppressed context anyway
     would retry a failure whose author said the cause is irrelevant.
     """
-    wrapped = _raised_from_none(RuntimeError("agent invocation failed"), _Throttled("slow down"))
+    wrapped = raised_from_none(RuntimeError("agent invocation failed"), _Throttled("slow down"))
     assert wrapped.__cause__ is None
     assert wrapped.__suppress_context__ is True
     assert is_transient_error(wrapped) is False
@@ -2537,7 +2537,7 @@ STOP_SIGNALS = [KeyboardInterrupt(), SystemExit(1), asyncio.CancelledError()]
 
 
 @pytest.mark.parametrize("signal", STOP_SIGNALS)
-@pytest.mark.parametrize("wrap", [_raised_from, _raised_during])
+@pytest.mark.parametrize("wrap", [raised_from, raised_during])
 def test_a_stop_signal_anywhere_in_the_chain_is_never_transient(wrap, signal) -> None:
     """ "Stop" does not become "try again" by being wrapped, in either position."""
     assert is_transient_error(wrap(RuntimeError("timed out"), signal)) is False
@@ -2555,13 +2555,13 @@ def test_a_wrapped_deterministic_defect_stays_permanent() -> None:
     """
     assert (
         is_transient_error(
-            _raised_from(RuntimeError("agent invocation failed"), ValueError("bad config"))
+            raised_from(RuntimeError("agent invocation failed"), ValueError("bad config"))
         )
         is False
     )
     assert (
         is_transient_error(
-            _raised_from(
+            raised_from(
                 RuntimeError("agent invocation failed"), ValueError("timeout must be positive")
             )
         )
@@ -2569,7 +2569,7 @@ def test_a_wrapped_deterministic_defect_stays_permanent() -> None:
     )
     # ...and a genuinely transient cause under a deterministic wrapper still is
     assert (
-        is_transient_error(_raised_from(ValueError("bad config"), _Throttled("slow down"))) is True
+        is_transient_error(raised_from(ValueError("bad config"), _Throttled("slow down"))) is True
     )
 
 
@@ -2614,10 +2614,10 @@ def test_an_unhashable_link_does_not_break_the_walk() -> None:
     Identity is also the right key on its own terms: two distinct errors that
     compare equal are still two separate links in one chain.
     """
-    wrapped = _raised_from(_Unhashable("wrapper"), _Throttled("slow down"))
+    wrapped = raised_from(_Unhashable("wrapper"), _Throttled("slow down"))
     assert is_transient_error(wrapped) is True
     # ...and an unhashable link deeper in, under a hashable wrapper
-    deeper = _raised_from(RuntimeError("outer"), _raised_from(_Unhashable("mid"), TimeoutError()))
+    deeper = raised_from(RuntimeError("outer"), raised_from(_Unhashable("mid"), TimeoutError()))
     assert is_transient_error(deeper) is True
 
 
@@ -2631,7 +2631,7 @@ def test_the_servers_requested_wait_survives_being_wrapped() -> None:
     inner = _Throttled("slow down")
     inner.retry_after = 7
     assert retry_after_seconds(inner) == 7.0
-    assert retry_after_seconds(_raised_from(RuntimeError("wrapped"), inner)) == 7.0
+    assert retry_after_seconds(raised_from(RuntimeError("wrapped"), inner)) == 7.0
 
 
 def test_a_wrapped_throttle_is_retried_and_left_out_of_the_score() -> None:
@@ -2676,38 +2676,38 @@ def test_a_wrapped_throttle_is_retried_and_left_out_of_the_score() -> None:
 # -- server retry directives ----------------------------------------------------
 
 
-def _throttled(headers: dict) -> RuntimeError:
+def throttled(headers: dict) -> RuntimeError:
     exc = RuntimeError("rate limit exceeded")
     exc.response = _Response(429, headers)  # type: ignore[attr-defined]
     return exc
 
 
 def test_retry_after_ms_is_read_and_preferred() -> None:
-    assert retry_after_seconds(_throttled({"retry-after-ms": "1500"})) == 1.5
-    assert retry_after_seconds(_throttled({"retry-after-ms": "250", "retry-after": "1"})) == 0.25
+    assert retry_after_seconds(throttled({"retry-after-ms": "1500"})) == 1.5
+    assert retry_after_seconds(throttled({"retry-after-ms": "250", "retry-after": "1"})) == 0.25
 
 
 def test_retry_after_http_date_in_the_future_is_honoured() -> None:
     import email.utils
 
     when = email.utils.formatdate(time.time() + 40, usegmt=True)
-    seconds = retry_after_seconds(_throttled({"retry-after": when}))
+    seconds = retry_after_seconds(throttled({"retry-after": when}))
     assert seconds is not None and 35.0 <= seconds <= 41.0
 
 
 def test_a_long_retry_after_is_neither_truncated_nor_slept_through() -> None:
     policy = RetryPolicy(max_backoff=30.0, jitter=0.0)
-    sixty = _throttled({"retry-after": "60"})
+    sixty = throttled({"retry-after": "60"})
     assert policy.delay_for(sixty, 1) == 60.0  # was cut to 30s: a retry too early
     assert policy.should_retry(sixty, 1) is True
-    long_wait = _throttled({"retry-after": "600"})
+    long_wait = throttled({"retry-after": "600"})
     assert retry_after_seconds(long_wait) == 600.0
     assert policy.should_retry(long_wait, 1) is False  # fail fast, no silent sleep
     assert policy.should_retry(long_wait, 0) is True  # still transient: row excluded
 
 
 def test_x_should_retry_false_stops_retrying() -> None:
-    exc = _throttled({"x-should-retry": "false", "retry-after": "1"})
+    exc = throttled({"x-should-retry": "false", "retry-after": "1"})
     assert FAST.should_retry(exc, 1) is False
     assert FAST.should_retry(exc, 0) is True
 
@@ -2722,7 +2722,7 @@ def test_judge_with_sdk_client_makes_one_call_per_policy_attempt() -> None:
     class Messages:
         def create(self, **kwargs: object) -> object:
             calls["n"] += 1
-            raise _throttled({"retry-after": "0"})
+            raise throttled({"retry-after": "0"})
 
     class Client:
         max_retries = 2

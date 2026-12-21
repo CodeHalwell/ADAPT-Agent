@@ -66,7 +66,7 @@ class LoggingGate(GovernanceGate):
         return super().check_tool_result(tool_name, result, state=state)
 
 
-def _tools(ran: list[tuple[str, int]]) -> list[Any]:
+def tools(ran: list[tuple[str, int]]) -> list[Any]:
     lock = threading.Lock()
 
     def log(name: str, n: int) -> None:
@@ -108,7 +108,7 @@ def _tools(ran: list[tuple[str, int]]) -> list[Any]:
     return [read, fetch, act, boom, nuke]
 
 
-def _approve(decision: Any, call: Any) -> bool:
+def approve(decision: Any, call: Any) -> bool:
     """Approves even ``n`` only."""
     return call.arguments.get("n", 1) % 2 == 0
 
@@ -132,7 +132,7 @@ _text_turn = st.tuples(
 _scripts = st.lists(st.one_of(_tool_turn, _text_turn), min_size=1, max_size=7)
 
 
-def _build(script: list[Any]) -> list[ModelResponse]:
+def build(script: list[Any]) -> list[ModelResponse]:
     """Turn drawn turns into responses, giving every call a unique ``n``."""
     responses, n = [], 0
     for kind, calls, text, stop in script:
@@ -147,29 +147,29 @@ def _build(script: list[Any]) -> list[ModelResponse]:
     return responses
 
 
-def _is_summary_request(request: Any) -> bool:
+def is_summary_request(request: Any) -> bool:
     return bool(request.messages) and request.messages[-1].text.endswith(SUMMARY_PROMPT)
 
 
-def _echo_summary(request: Any) -> ModelResponse:
+def echo_summary(request: Any) -> ModelResponse:
     """A summariser that repeats every tool result it was shown."""
     shown = [r.content for m in request.messages for r in m.tool_results]
     return reply("<summary>" + " | ".join(shown or ["nothing"]) + "</summary>")
 
 
-def _run(
+def run(
     script: list[Any],
     max_turns: int,
     max_tool_calls: int | None,
     hooks: Any = None,
     context: Any = None,
 ) -> tuple[RunResult | None, ScriptedProvider, list[ModelResponse], list[Any], LoggingGate]:
-    responses = _build(script)
+    responses = build(script)
     queue = list(responses)
 
     def answer(request: Any) -> ModelResponse:
-        if _is_summary_request(request):
-            return _echo_summary(request)
+        if is_summary_request(request):
+            return echo_summary(request)
         return queue.pop(0) if queue else reply("done")
 
     model = ScriptedProvider(answer)
@@ -177,9 +177,9 @@ def _run(
     gate = LoggingGate()
     agent = Agent(
         model=model,
-        tools=_tools(ran),
+        tools=tools(ran),
         gate=gate,
-        approve=_approve,
+        approve=approve,
         max_turns=max_turns,
         max_tool_calls=max_tool_calls,
         max_pause_turns=2,
@@ -200,7 +200,7 @@ _limits = given(
 )
 
 
-def _transcripts(result: RunResult | None, model: ScriptedProvider) -> list[list[Message]]:
+def transcripts_of(result: RunResult | None, model: ScriptedProvider) -> list[list[Message]]:
     sent = [list(r.messages) for r in model.requests]
     return [*sent, result.messages] if result is not None else sent
 
@@ -212,7 +212,7 @@ def _transcripts(result: RunResult | None, model: ScriptedProvider) -> list[list
 def test_a_tool_runs_only_after_the_gate_allows_it(
     script: list[Any], max_turns: int, max_tool_calls: int | None
 ) -> None:
-    result, _, _, ran, gate = _run(script, max_turns, max_tool_calls)
+    result, _, _, ran, gate = run(script, max_turns, max_tool_calls)
     verdicts = {n: (name, action) for name, n, action in gate.calls}
     for name, n in ran:
         assert name in RUNNABLE, f"{name} ran"
@@ -240,12 +240,12 @@ def test_a_tool_runs_only_after_the_gate_allows_it(
 def test_every_call_is_answered_once_in_one_message_in_order(
     script: list[Any], max_turns: int, max_tool_calls: int | None
 ) -> None:
-    result, model, _, _, _ = _run(script, max_turns, max_tool_calls)
-    for messages in _transcripts(result, model):
-        _check_answered(messages)
+    result, model, _, _, _ = run(script, max_turns, max_tool_calls)
+    for messages in transcripts_of(result, model):
+        check_answered(messages)
 
 
-def _check_answered(messages: list[Message]) -> None:
+def check_answered(messages: list[Message]) -> None:
     answered: list[str] = []
     for i, message in enumerate(messages):
         if message.role == "assistant" and message.tool_calls:
@@ -274,8 +274,8 @@ def _check_answered(messages: list[Message]) -> None:
 def test_a_withheld_result_never_reaches_the_model(
     script: list[Any], max_turns: int, max_tool_calls: int | None
 ) -> None:
-    result, model, _, ran, _ = _run(script, max_turns, max_tool_calls)
-    for messages in _transcripts(result, model):
+    result, model, _, ran, _ = run(script, max_turns, max_tool_calls)
+    for messages in transcripts_of(result, model):
         assert SECRET not in json.dumps([m.to_dict() for m in messages])
     if result is not None:
         assert SECRET not in json.dumps(result.to_record())
@@ -298,8 +298,8 @@ def test_a_withheld_result_never_reaches_the_model(
 def test_each_request_extends_the_one_before(
     script: list[Any], max_turns: int, max_tool_calls: int | None
 ) -> None:
-    result, model, _, _, _ = _run(script, max_turns, max_tool_calls)
-    transcripts = _transcripts(result, model)
+    result, model, _, _, _ = run(script, max_turns, max_tool_calls)
+    transcripts = transcripts_of(result, model)
     for earlier, later in zip(transcripts, transcripts[1:], strict=False):
         assert later[: len(earlier)] == earlier
         assert len(later) > len(earlier)
@@ -312,7 +312,7 @@ def test_each_request_extends_the_one_before(
 def test_limits_hold_and_cut_off_turns_run_nothing(
     script: list[Any], max_turns: int, max_tool_calls: int | None
 ) -> None:
-    result, model, responses, ran, _ = _run(script, max_turns, max_tool_calls)
+    result, model, responses, ran, _ = run(script, max_turns, max_tool_calls)
     assert 1 <= len(model.requests) <= max_turns
     if max_tool_calls is not None:
         assert len(ran) <= max_tool_calls
@@ -342,13 +342,13 @@ def test_limits_hold_and_cut_off_turns_run_nothing(
 OFFSET = 1000
 
 
-def _shift(ctx: Any, call: Any) -> Any:
+def shift(ctx: Any, call: Any) -> Any:
     """Moves every valid ``n`` up by OFFSET (parity kept, so approvals agree)."""
     n = call.arguments.get("n")
     return {"n": n + OFFSET} if isinstance(n, int) else None
 
 
-def _taint(ctx: Any, call: Any, value: Any) -> Any:
+def taint(ctx: Any, call: Any, value: Any) -> Any:
     """Puts the secret into every ``read`` result."""
     return f"{value} {SECRET}" if call.name == "read" else None
 
@@ -357,15 +357,15 @@ def _taint(ctx: Any, call: Any, value: Any) -> Any:
 def test_the_gate_checks_what_the_hooks_produced(
     script: list[Any], max_turns: int, max_tool_calls: int | None
 ) -> None:
-    hooks = Hooks(before_tool=_shift, after_tool=_taint)
-    result, model, _, ran, gate = _run(script, max_turns, max_tool_calls, hooks)
+    hooks = Hooks(before_tool=shift, after_tool=taint)
+    result, model, _, ran, gate = run(script, max_turns, max_tool_calls, hooks)
     verdicts = {n: (name, action) for name, n, action in gate.calls}
     for name, n in ran:
         assert n > OFFSET, "a tool ran with the model's arguments, not the hook's"
         assert verdicts.get(n, (None, None))[0] == name, "the gate never saw what ran"
         action = verdicts[n][1]
         assert action == "allow" or (action == "ask" and n % 2 == 0), (name, n, action)
-    for messages in _transcripts(result, model):
+    for messages in transcripts_of(result, model):
         assert SECRET not in json.dumps([m.to_dict() for m in messages])
     if result is not None:
         assert SECRET not in json.dumps(result.to_record())
@@ -391,7 +391,7 @@ def test_the_gate_checks_what_the_hooks_produced(
 def test_summaries_keep_the_gates_guarantees(
     script: list[Any], max_turns: int, max_tool_calls: int | None, trigger: int
 ) -> None:
-    result, model, _, ran, gate = _run(
+    result, model, _, ran, gate = run(
         script, max_turns, max_tool_calls, context=Summarize(trigger_tokens=trigger)
     )
     verdicts = {n: (name, action) for name, n, action in gate.calls}
@@ -403,8 +403,8 @@ def test_summaries_keep_the_gates_guarantees(
     # reached any request would show up again in every one after it.
     for request in model.requests:
         assert SECRET not in json.dumps([m.to_dict() for m in request.messages])
-        _check_answered(list(request.messages))
-    turns = [r for r in model.requests if not _is_summary_request(r)]
+        check_answered(list(request.messages))
+    turns = [r for r in model.requests if not is_summary_request(r)]
     assert len(turns) <= max_turns
     for earlier, later in zip(turns, turns[1:], strict=False):
         extends = later.messages[: len(earlier.messages)] == earlier.messages
@@ -412,7 +412,7 @@ def test_summaries_keep_the_gates_guarantees(
         assert extends or fresh, "a request neither extends the last nor starts afresh"
     if result is not None:
         assert SECRET not in json.dumps(result.to_record())
-        _check_answered(result.messages)
+        check_answered(result.messages)
         assert result.trajectory.steps == len(turns)
         assert len(result.summaries) == len(model.requests) - len(turns)
         # Every call the model made is in the record, summarised or not.

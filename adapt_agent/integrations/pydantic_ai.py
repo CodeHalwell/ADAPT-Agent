@@ -225,7 +225,7 @@ def governance_capability(
         ValueError: On an unknown ``on_tool_violation``.
         ImportError: If ``pydantic_ai`` is not installed.
     """
-    cls = _capability_class()
+    cls = capability_class()
     return cls(
         gate=gate,
         firewall=firewall,
@@ -251,11 +251,11 @@ def __getattr__(name: str) -> Any:
     # `GovernanceCapability` subclasses a Pydantic AI type, so defining it at
     # import would import the SDK -- and this package must import without it.
     if name == "GovernanceCapability":
-        return _capability_class()
+        return capability_class()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the seam
+def capability_class() -> Any:  # noqa: C901 - one class, its hooks are the seam
     global _CAPABILITY_CLASS
     if _CAPABILITY_CLASS is not None:
         return _CAPABILITY_CLASS
@@ -269,7 +269,7 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
     wrapper = optional_import("pydantic_ai.models.wrapper", "pydantic-ai", "governance_capability")
     tools = optional_import("pydantic_ai.tools", "pydantic-ai", "governance_capability")
 
-    def _part_types(*names: str) -> tuple[type, ...]:
+    def part_types(*names: str) -> tuple[type, ...]:
         found = (getattr(messages, name, None) for name in names)
         return tuple(kind for kind in found if isinstance(kind, type))
 
@@ -278,22 +278,22 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
     # or a provider-hosted one such as web search or code execution, whose
     # return arrives *inside* the model's response and is replayed with the
     # history. System prompts and instructions are the developer's own.
-    tool_return_parts = _part_types(
+    tool_return_parts = part_types(
         "BaseToolReturnPart", "ToolReturnPart", "NativeToolReturnPart", "BuiltinToolReturnPart"
     )
-    hosted_return_parts = _part_types("NativeToolReturnPart", "BuiltinToolReturnPart")
+    hosted_return_parts = part_types("NativeToolReturnPart", "BuiltinToolReturnPart")
     untrusted_parts = (
         messages.UserPromptPart,
         messages.RetryPromptPart,
         *tool_return_parts,
-        *_part_types("RetryFeedbackPart", "CompactionPart", "SpeechPart"),
+        *part_types("RetryFeedbackPart", "CompactionPart", "SpeechPart"),
     )
     # What the model itself wrote in a response, beyond plain text.
     authored_parts = (
         messages.TextPart,
-        *_part_types("ThinkingPart", "CompactionPart", "SpeechPart"),
+        *part_types("ThinkingPart", "CompactionPart", "SpeechPart"),
     )
-    speech_parts = _part_types("SpeechPart")
+    speech_parts = part_types("SpeechPart")
 
     class _ScreenedStreamModel(wrapper.WrapperModel):  # type: ignore[name-defined]
         """Drains a streamed response, screens it, then replays it.
@@ -440,7 +440,7 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
                     if not isinstance(part, untrusted_parts) or id(part) in self._screened:
                         continue
                     pending.append(part)
-                    content = _part_content(part)
+                    content = part_content(part)
                     # A RetryPromptPart's non-string content is Pydantic's own
                     # validation report on the model's arguments, not new input.
                     if isinstance(part, messages.RetryPromptPart) and not isinstance(content, str):
@@ -477,14 +477,14 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
                 ),
                 None,
             )
-            if field is None or not _is_dataclass_instance(parameters):
+            if field is None or not is_dataclass_instance(parameters):
                 return
             offered = list(getattr(parameters, field))
             state = self._state(ctx, [])
 
             def judge() -> list[ToolDecision]:
                 return [
-                    self.gate.check_tool_call(_hosted_tool_name(tool), {}, state=state)
+                    self.gate.check_tool_call(hosted_tool_name(tool), {}, state=state)
                     for tool in offered
                 ]
 
@@ -514,7 +514,7 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
             already read it, so a block here ends the run rather than
             preventing the read; ``on_tool_violation="refuse"`` cannot apply.
             """
-            authored = [*_response_texts(response), *extra]
+            authored = [*response_texts(response), *extra]
             hosted = [
                 part
                 for part in response.parts
@@ -631,20 +631,20 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
                 },
             )
 
-    def _is_dataclass_instance(value: Any) -> bool:
+    def is_dataclass_instance(value: Any) -> bool:
         return dataclasses.is_dataclass(value) and not isinstance(value, type)
 
-    def _hosted_tool_name(tool: Any) -> str:
+    def hosted_tool_name(tool: Any) -> str:
         # `unique_id` is the tool's kind ("web_search"), or the kind and an id
         # where several may be offered ("mcp_server:docs").
         return str(getattr(tool, "unique_id", None) or getattr(tool, "kind", None) or "hosted_tool")
 
-    def _part_content(part: Any) -> Any:
+    def part_content(part: Any) -> Any:
         if isinstance(part, speech_parts):
             return getattr(part, "transcript", None)
         return getattr(part, "content", None)
 
-    def _response_texts(response: Any) -> list[Any]:
+    def response_texts(response: Any) -> list[Any]:
         # Text, and the rest of what the model wrote: thinking (returned to the
         # caller and replayed to the model), a compaction summary, a spoken
         # transcript. Binary file parts carry no text and are not screened.
@@ -652,7 +652,7 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
             content
             for part in response.parts
             if isinstance(part, authored_parts)
-            and isinstance(content := _part_content(part), str)
+            and isinstance(content := part_content(part), str)
             and content
         ]
 
@@ -706,7 +706,7 @@ def governance_output_validator(
         trusted_roles=trusted_roles,
         max_scan_seconds=max_scan_seconds,
     )
-    _reject_unsupported(resolved)
+    reject_unsupported(resolved)
 
     def adapt_governance_validator(output: Any) -> Any:
         resolved.review_output(output)
@@ -715,7 +715,7 @@ def governance_output_validator(
     return adapt_governance_validator
 
 
-def _reject_unsupported(gate: GovernanceGate) -> None:
+def reject_unsupported(gate: GovernanceGate) -> None:
     """Refuse the controls an output validator cannot honour.
 
     An output validator sees only the result, so three of the gate's controls

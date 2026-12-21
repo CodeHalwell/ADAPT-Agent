@@ -16,7 +16,7 @@ from adapt_agent.optimization.retry import RetryPolicy
 _FAST = RetryPolicy(attempts=2, initial_backoff=0.0, jitter=0.0)
 
 
-def _data(n: int = 3, **extra: object) -> GoldenDataset:
+def data(n: int = 3, **extra: object) -> GoldenDataset:
     return GoldenDataset.from_list(
         [{"input": f"q{i}", "expected": f"a{i}", "id": f"r{i}", **extra} for i in range(n)]
     )
@@ -35,7 +35,7 @@ def test_an_agent_raising_its_own_timeout_is_scored_not_dropped() -> None:
             raise ToolTimeout("agent exceeded its step budget")
         return "a0"
 
-    report = EvaluationHarness([exact_match()], retry=_FAST).evaluate(agent, _data())
+    report = EvaluationHarness([exact_match()], retry=_FAST).evaluate(agent, data())
     assert report.n_transient_errors == 0
     assert report.is_complete
     assert report.score == pytest.approx(1 / 3)
@@ -63,7 +63,7 @@ def test_agent_failures_without_infrastructure_evidence_count_against_the_agent(
     def agent(_: str) -> str:
         raise exc
 
-    report = EvaluationHarness([exact_match()], retry=_FAST).evaluate(agent, _data(2))
+    report = EvaluationHarness([exact_match()], retry=_FAST).evaluate(agent, data(2))
     assert report.n_transient_errors == 0
     assert report.n_agent_errors == 2
     assert report.score == 0.0
@@ -79,7 +79,7 @@ def test_provider_shaped_agent_failures_are_still_excused() -> None:
     def agent(_: str) -> str:
         raise RuntimeError("agent invocation failed") from _ProviderError("busy", 429)
 
-    report = EvaluationHarness([exact_match()], retry=_FAST).evaluate(agent, _data(2))
+    report = EvaluationHarness([exact_match()], retry=_FAST).evaluate(agent, data(2))
     assert report.n_transient_errors == 2
     assert not report.is_complete
 
@@ -99,7 +99,7 @@ def test_a_custom_classifier_is_trusted_as_given() -> None:
     def agent(_: str) -> str:
         raise ToolTimeout("x")
 
-    report = EvaluationHarness([exact_match()], retry=policy).evaluate(agent, _data(2))
+    report = EvaluationHarness([exact_match()], retry=policy).evaluate(agent, data(2))
     assert report.n_transient_errors == 2
 
 
@@ -111,7 +111,7 @@ def test_latency_percentiles_and_usage_are_aggregated() -> None:
         return {"output": "a" + x[1:], "usage": {"input_tokens": 10, "output_tokens": 2}}
 
     report = EvaluationHarness([exact_match()], output_extractor=lambda r: r["output"]).evaluate(
-        agent, _data(4)
+        agent, data(4)
     )
     assert report.score == 1.0
     assert report.usage == {"input_tokens": 40.0, "output_tokens": 8.0}
@@ -130,7 +130,7 @@ def test_judge_last_usage_is_attributed_per_row_on_the_serial_path() -> None:
             return '{"score": 8, "reasoning": "ok"}'
 
     judge = LLMJudge(Provider())
-    report = EvaluationHarness([judge.as_metric("judge")]).evaluate(lambda x: "x", _data(2))
+    report = EvaluationHarness([judge.as_metric("judge")]).evaluate(lambda x: "x", data(2))
     assert report.usage == {"judge_input_tokens": 200.0, "judge_output_tokens": 10.0}
 
 
@@ -234,17 +234,17 @@ def test_conversation_input_is_validated() -> None:
 # -- export --------------------------------------------------------------------------
 
 
-def _mixed_report() -> object:
+def mixed_report() -> object:
     def agent(x: str) -> str:
         if x == "q2":
             raise ValueError("boom <&>")
         return "a0" if x == "q0" else "wrong\x01"
 
-    return EvaluationHarness([exact_match()]).evaluate(agent, _data())
+    return EvaluationHarness([exact_match()]).evaluate(agent, data())
 
 
 def test_results_document_round_trips_through_json(tmp_path) -> None:
-    report = _mixed_report()
+    report = mixed_report()
     path = tmp_path / "out" / "results.json"
     reporting.to_json(report, path, metadata={"target": "t"})
     doc = reporting.load_results(path)
@@ -263,7 +263,7 @@ def test_load_results_rejects_other_json(tmp_path) -> None:
 
 
 def test_junit_has_one_case_per_row_and_metric_with_details(tmp_path) -> None:
-    report = _mixed_report()
+    report = mixed_report()
     xml = reporting.to_junit(report, tmp_path / "j.xml")
     root = ET.fromstring(xml.split("\n", 1)[1])
     suite = root.find("testsuite")
@@ -291,7 +291,7 @@ def test_junit_marks_transient_rows_skipped() -> None:
     def agent(_: str) -> str:
         raise _ProviderError("busy", 503)
 
-    report = EvaluationHarness([exact_match()], retry=_FAST).evaluate(agent, _data(1))
+    report = EvaluationHarness([exact_match()], retry=_FAST).evaluate(agent, data(1))
     xml = reporting.to_junit(report)
     assert "<skipped" in xml
 
@@ -301,8 +301,8 @@ def test_junit_marks_transient_rows_skipped() -> None:
 
 def test_compare_runs_reports_deltas_and_moved_rows() -> None:
     harness = EvaluationHarness([exact_match()])
-    base = harness.evaluate(lambda x: "a" + x[1:], _data())
-    cur = harness.evaluate(lambda x: "a0" if x == "q0" else "no", _data())
+    base = harness.evaluate(lambda x: "a" + x[1:], data())
+    cur = harness.evaluate(lambda x: "a0" if x == "q0" else "no", data())
     comparison = reporting.compare_runs(cur, reporting.results_document(base))
     assert comparison.metrics["exact_match"]["delta"] == pytest.approx(-2 / 3)
     assert comparison.regressed_metrics == ["exact_match"]
@@ -332,7 +332,7 @@ def test_a_metric_that_raises_is_counted_as_a_row_error() -> None:
         raise JudgeError("could not grade this row")
 
     report = EvaluationHarness([exact_match(), Metric("judge", broken, on_error=0.7)]).evaluate(
-        lambda x: "a" + x[1:], _data(2)
+        lambda x: "a" + x[1:], data(2)
     )
     assert report.n_metric_errors == 2
     assert report.completeness()["rows_metric_errors"] == 2

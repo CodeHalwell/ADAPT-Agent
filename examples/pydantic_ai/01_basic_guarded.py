@@ -43,7 +43,7 @@ from adapt_agent.adapters import PydanticAIAdapter
 from adapt_agent.exceptions import SecurityBlockedError
 
 
-def _offline_model_fn(messages: list, info: AgentInfo) -> ModelResponse:
+def offline_model_fn(messages: list, info: AgentInfo) -> ModelResponse:
     """A deterministic ``FunctionModel`` callback (no network, no API key).
 
     Pydantic AI calls this with the running conversation (``messages``) and some
@@ -62,7 +62,7 @@ def build_agent() -> Agent:
     string like ``"openai:gpt-4o"`` or ``"anthropic:claude-opus-4-8"``.
     """
     return Agent(
-        FunctionModel(_offline_model_fn),
+        FunctionModel(offline_model_fn),
         system_prompt="You are a concise, accurate geography assistant.",
     )
 

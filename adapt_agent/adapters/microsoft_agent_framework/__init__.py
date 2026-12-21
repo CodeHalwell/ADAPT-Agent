@@ -52,17 +52,17 @@ from adapt_agent.adapters._governed import (
     GovernedAdapter,
     GovernedEnvelope,
     Runner,
-    _close_unawaited,
     _extract_prompt,
+    close_unawaited,
 )
 
 
-def _is_framework_object(value: Any) -> bool:
+def is_framework_object(value: Any) -> bool:
     """A message entry that is not a plain dict -- a MAF ``Message``/``Content``/str."""
     return not isinstance(value, dict)
 
 
-def _to_message(value: Any) -> Any:
+def to_message(value: Any) -> Any:
     """Convert a ``{"role", "content"}`` dict to a MAF ``Message`` where possible.
 
     ``agent.run`` accepts strings, ``Content`` and ``Message`` objects only; a
@@ -127,7 +127,7 @@ class _SurfacedRun:
         return envelope
 
     def close(self) -> None:
-        _close_unawaited(self._inner)
+        close_unawaited(self._inner)
 
 
 class MicrosoftAgentFrameworkAdapter(GovernedAdapter):
@@ -160,8 +160,8 @@ class MicrosoftAgentFrameworkAdapter(GovernedAdapter):
             messages = payload.get("messages")
         else:
             messages = None
-        if isinstance(messages, (list, tuple)) and any(_is_framework_object(m) for m in messages):
-            return [_to_message(m) for m in messages]
+        if isinstance(messages, (list, tuple)) and any(is_framework_object(m) for m in messages):
+            return [to_message(m) for m in messages]
         if messages is not None and not isinstance(messages, (list, tuple, dict, str)):
             return messages  # a single framework Message
         return _extract_prompt(payload)

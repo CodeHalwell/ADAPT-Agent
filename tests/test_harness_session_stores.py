@@ -76,13 +76,13 @@ def count_visits(ctx: RunContext[Any]) -> str:
     return f"visit {ctx.state['visits']} for a {ctx.state.get('tier', 'basic')} customer"
 
 
-def _agent(script: Any, **kw: Any) -> tuple[Agent, ScriptedProvider]:
+def make_agent(script: Any, **kw: Any) -> tuple[Agent, ScriptedProvider]:
     model = ScriptedProvider(script)
     kw.setdefault("tools", [lookup, refund, verify, count_visits, fetch])
     return Agent(model=model, **kw), model
 
 
-def _verified_gate() -> GovernanceGate:
+def verified_gate() -> GovernanceGate:
     """A refund runs only for a session whose state says the user is verified."""
     policy = PolicyEnforcer()
     policy.add_rule(
@@ -154,7 +154,7 @@ def test_a_session_in_a_store_is_saved_after_each_run_and_loaded_when_opened(
     stores: Callable[[str], Store], kind: str
 ) -> None:
     store = stores(kind)
-    agent, _ = _agent([tool_calls(("lookup", {"order_id": "1042"})), reply("It has shipped.")])
+    agent, _ = make_agent([tool_calls(("lookup", {"order_id": "1042"})), reply("It has shipped.")])
     session = agent.session(store=store, key=KEY)
     assert (session.store, session.key) == (store, KEY)
     assert store.get(KEY) is None  # nothing is saved before a run
@@ -163,7 +163,7 @@ def test_a_session_in_a_store_is_saved_after_each_run_and_loaded_when_opened(
     assert store.get(KEY) == session.to_dict()  # the record is exactly to_dict()
     assert store.keys() == [KEY]
 
-    agent2, model2 = _agent([reply("On Tuesday.")], name="desk")
+    agent2, model2 = make_agent([reply("On Tuesday.")], name="desk")
     again = store if kind == "memory" else stores(kind)  # a new store on the same place
     reopened = Session.open(again, KEY, agent2)
     assert reopened.messages == session.messages
@@ -174,7 +174,7 @@ def test_a_session_in_a_store_is_saved_after_each_run_and_loaded_when_opened(
 
 
 def test_opening_a_key_the_store_does_not_hold_starts_a_new_session() -> None:
-    agent, _ = _agent([reply("hi")])
+    agent, _ = make_agent([reply("hi")])
     store = MemoryStore()
     session = Session.open(store, "new", agent)
     assert session.messages == [] and session.state == {} and session.last is None
@@ -184,7 +184,7 @@ def test_opening_a_key_the_store_does_not_hold_starts_a_new_session() -> None:
 
 
 def test_a_session_in_a_store_needs_a_store_and_a_key() -> None:
-    agent, _ = _agent([])
+    agent, _ = make_agent([])
     store = MemoryStore()
     with pytest.raises(TypeError, match="both"):
         agent.session(store=store)
@@ -204,7 +204,7 @@ def test_a_session_in_a_store_needs_a_store_and_a_key() -> None:
 
 
 def test_a_run_that_raises_saves_nothing() -> None:
-    agent, _ = _agent([reply("fine"), reply("SECRET plans")], gate=OutputGate())
+    agent, _ = make_agent([reply("fine"), reply("SECRET plans")], gate=OutputGate())
     store = MemoryStore()
     session = agent.session(store=store, key=KEY)
     session.run("hello")
@@ -215,7 +215,7 @@ def test_a_run_that_raises_saves_nothing() -> None:
 
 
 def test_a_save_that_fails_leaves_the_session_as_the_store_holds_it() -> None:
-    agent, model = _agent(
+    agent, model = make_agent(
         [
             reply("first"),
             tool_calls(("count_visits", {})),
@@ -251,7 +251,7 @@ def test_a_save_that_fails_leaves_the_session_as_the_store_holds_it() -> None:
 
 
 def test_a_run_whose_record_json_cannot_hold_is_not_saved_or_kept() -> None:
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [reply("first"), ModelResponse((TextBlock("x", raw={"sig": b"\\x00"}),), "end_turn")]
     )
     store = MemoryStore()
@@ -265,7 +265,7 @@ def test_a_run_whose_record_json_cannot_hold_is_not_saved_or_kept() -> None:
 
 
 def test_a_streamed_run_is_saved_before_it_finishes() -> None:
-    agent, _ = _agent([reply("streamed"), reply("not kept")])
+    agent, _ = make_agent([reply("streamed"), reply("not kept")])
     store = Failing()
     session = agent.session(store=store, key=KEY)
 
@@ -295,7 +295,7 @@ def test_a_streamed_run_is_saved_before_it_finishes() -> None:
 
 
 def test_save_with_no_path_saves_to_the_store() -> None:
-    agent, _ = _agent([reply("hi")])
+    agent, _ = make_agent([reply("hi")])
     store = MemoryStore()
     session = agent.session(store=store, key=KEY)
     session.run("hello")
@@ -309,7 +309,7 @@ def test_save_with_no_path_saves_to_the_store() -> None:
 
 
 def test_reset_saves_the_new_conversation_or_leaves_the_old_one() -> None:
-    agent, _ = _agent([reply("hi")])
+    agent, _ = make_agent([reply("hi")])
     store = Failing()
     session = agent.session(store=store, key=KEY)
     session.state["tier"] = "gold"
@@ -327,7 +327,7 @@ def test_reset_saves_the_new_conversation_or_leaves_the_old_one() -> None:
 
 
 def test_a_saved_session_in_a_file_store_is_a_saved_session_file(tmp_path: Path) -> None:
-    agent, _ = _agent([reply("hi")])
+    agent, _ = make_agent([reply("hi")])
     store = FileStore(tmp_path)
     session = agent.session(store=store, key="desk/support-1042")
     session.state["tier"] = "gold"
@@ -340,7 +340,7 @@ def test_a_saved_session_in_a_file_store_is_a_saved_session_file(tmp_path: Path)
 
 
 def test_the_state_is_saved_with_the_session(tmp_path: Path) -> None:
-    agent, _ = _agent([reply("hi")])
+    agent, _ = make_agent([reply("hi")])
     session = agent.session(state={"tier": "gold", "seen": [1, 2.5, None, True, {"a": "b"}]})
     session.run("hello")
     assert session.to_dict()["state"] == {"tier": "gold", "seen": [1, 2.5, None, True, {"a": "b"}]}
@@ -361,7 +361,7 @@ def test_the_state_is_saved_with_the_session(tmp_path: Path) -> None:
     ],
 )
 def test_the_state_holds_only_what_json_can(bad: dict[Any, Any], error: type) -> None:
-    agent, model = _agent([reply("hi")])
+    agent, model = make_agent([reply("hi")])
     with pytest.raises(error, match="session.state"):
         agent.session(state=bad)
     session = agent.session()
@@ -379,8 +379,8 @@ def test_the_state_holds_only_what_json_can(bad: dict[Any, Any], error: type) ->
 
 @pytest.mark.parametrize("verified, ran", [(True, True), (False, False), (None, False)])
 def test_a_policy_rule_reads_the_session_state(verified: bool | None, ran: bool) -> None:
-    agent, model = _agent(
-        [tool_calls(("refund", {"order_id": "1042"})), reply("done")], gate=_verified_gate()
+    agent, model = make_agent(
+        [tool_calls(("refund", {"order_id": "1042"})), reply("done")], gate=verified_gate()
     )
     session = agent.session(state={} if verified is None else {"verified": verified})
     result = session.run("Refund order 1042.")
@@ -391,11 +391,11 @@ def test_a_policy_rule_reads_the_session_state(verified: bool | None, ran: bool)
 
 def test_a_run_outside_a_session_sees_an_empty_state() -> None:
     gate = StateGate()
-    agent, _ = _agent([tool_calls(("lookup", {"order_id": "1"})), reply("ok")] * 2, gate=gate)
+    agent, _ = make_agent([tool_calls(("lookup", {"order_id": "1"})), reply("ok")] * 2, gate=gate)
     agent.run("one")
     assert gate.states[-1]["session_state"] == {}
-    blocked, _ = _agent(
-        [tool_calls(("refund", {"order_id": "1042"})), reply("no")], gate=_verified_gate()
+    blocked, _ = make_agent(
+        [tool_calls(("refund", {"order_id": "1042"})), reply("no")], gate=verified_gate()
     )
     assert blocked.run("Refund order 1042.").trajectory.tool_calls[0].result != "refunded 1042"
 
@@ -408,7 +408,7 @@ def test_the_checks_are_given_a_copy_of_the_state() -> None:
             state["session_state"]["tier"] = "platinum"  # changes only its own copy
             return super().check_tool_call(tool_name, arguments, state=state)
 
-    agent, _ = _agent([tool_calls(("count_visits", {})), reply("ok")], gate=Meddling())
+    agent, _ = make_agent([tool_calls(("count_visits", {})), reply("ok")], gate=Meddling())
     session = agent.session(state={"tier": "gold"})
     result = session.run("hi")
     assert result.trajectory.tool_calls[0].result == "visit 1 for a gold customer"
@@ -417,7 +417,7 @@ def test_the_checks_are_given_a_copy_of_the_state() -> None:
 
 def test_tools_read_and_write_the_state_and_the_session_keeps_it() -> None:
     gate = StateGate()
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [
             tool_calls(("count_visits", {})),
             tool_calls(("lookup", {"order_id": "1"})),
@@ -443,14 +443,14 @@ def test_tools_read_and_write_the_state_and_the_session_keeps_it() -> None:
 
 
 def test_a_tool_s_write_lets_a_later_check_pass() -> None:
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [
             tool_calls(("refund", {"order_id": "1"})),
             tool_calls(("verify", {})),
             tool_calls(("refund", {"order_id": "1"})),
             reply("done"),
         ],
-        gate=_verified_gate(),
+        gate=verified_gate(),
     )
     session = agent.session()
     result = session.run("Refund order 1.")
@@ -460,7 +460,7 @@ def test_a_tool_s_write_lets_a_later_check_pass() -> None:
 
 
 def test_a_run_that_raises_drops_what_its_tools_wrote() -> None:
-    agent, _ = _agent([tool_calls(("count_visits", {})), reply("SECRET")], gate=OutputGate())
+    agent, _ = make_agent([tool_calls(("count_visits", {})), reply("SECRET")], gate=OutputGate())
     session = agent.session(state={"tier": "gold"})
     with pytest.raises(SecurityBlockedError):
         session.run("hi")
@@ -477,7 +477,7 @@ def test_a_run_outside_a_session_keeps_nothing_it_wrote() -> None:
         ctx.state["noted"] = True
         return "noted"
 
-    agent, _ = _agent([tool_calls(("note", {})), reply("ok")] * 2, tools=[note])
+    agent, _ = make_agent([tool_calls(("note", {})), reply("ok")] * 2, tools=[note])
     agent.run("one")
     agent.run("two")
     assert seen == [{}, {}]
@@ -497,7 +497,7 @@ def test_an_object_a_tool_puts_in_the_state_ends_the_run() -> None:
         ctx.state["db"] = ctx.deps  # never JSON: never reaches a check or the store
         return "kept"
 
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [tool_calls(("leak", {})), tool_calls(("lookup", {"order_id": "1"})), reply("ok")],
         tools=[leak, lookup],
         gate=gate,
@@ -521,10 +521,10 @@ def test_a_sub_agent_shares_its_parent_s_state() -> None:
     )
     # No gate of its own: it runs under its parent's, whose rule reads the state.
     child = Agent(name="billing", model=child_model, tools=[refund, count_visits])
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [tool_calls(("billing", {"input": "Refund order 1042."})), reply("done")],
         tools=[child.as_tool(description="Handles billing.")],
-        gate=_verified_gate(),
+        gate=verified_gate(),
     )
     session = agent.session(state={"verified": True, "tier": "gold"})
     result = session.run("Refund order 1042.")
@@ -544,14 +544,14 @@ def test_a_sub_agent_shares_its_parent_s_state() -> None:
                 tools=[refund],
             ).as_tool(description="Handles billing.")
         ],
-        gate=_verified_gate(),
+        gate=verified_gate(),
     )
     outcome = unverified.session(state={"verified": False}).run("Refund order 1042.")
     assert "could not" in outcome.trajectory.tool_calls[0].result
 
 
 def test_the_state_stays_out_of_the_run_s_record(tmp_path: Path) -> None:
-    agent, _ = _agent([tool_calls(("count_visits", {})), reply("ok")])
+    agent, _ = make_agent([tool_calls(("count_visits", {})), reply("ok")])
     agent.run_log = RunLog(tmp_path / "runs.jsonl")
     session = agent.session(state={"tier": "gold", "note": "PRIVATE-NOTE"})
     result = session.run("hi")
@@ -562,9 +562,9 @@ def test_the_state_stays_out_of_the_run_s_record(tmp_path: Path) -> None:
 # -- forking ----------------------------------------------------------------------------
 
 
-def _two_runs(**kw: Any) -> tuple[Session, ScriptedProvider, Any]:
+def two_runs(**kw: Any) -> tuple[Session, ScriptedProvider, Any]:
     """A session with two runs: a lookup, then a plain answer."""
-    agent, model = _agent(
+    agent, model = make_agent(
         [
             tool_calls(("lookup", {"order_id": "1"})),
             reply("shipped"),
@@ -580,7 +580,7 @@ def _two_runs(**kw: Any) -> tuple[Session, ScriptedProvider, Any]:
 
 
 def test_a_fork_carries_on_from_the_whole_conversation() -> None:
-    session, model, _ = _two_runs()
+    session, model, _ = two_runs()
     fork = session.fork()
     assert fork.messages == session.messages and fork.state == session.state
     assert fork.last is None and fork.store is None
@@ -591,7 +591,7 @@ def test_a_fork_carries_on_from_the_whole_conversation() -> None:
 
 
 def test_a_fork_at_the_end_of_an_earlier_run_starts_from_there() -> None:
-    session, model, first = _two_runs()
+    session, model, first = two_runs()
     fork = session.fork(at=len(first.messages))
     assert fork.messages == first.messages
     assert fork.run("Something else?").output == "from the fork"
@@ -600,7 +600,7 @@ def test_a_fork_at_the_end_of_an_earlier_run_starts_from_there() -> None:
 
 
 def test_a_fork_between_a_call_and_its_answer_is_refused() -> None:
-    session, _, _ = _two_runs()
+    session, _, _ = two_runs()
     # The messages: the question, the lookup call, its result, the answer, ...
     with pytest.raises(ValueError, match="'lookup' would be left without their answers"):
         session.fork(at=2)  # the call, without its result
@@ -610,13 +610,13 @@ def test_a_fork_between_a_call_and_its_answer_is_refused() -> None:
 
 @pytest.mark.parametrize("at", [-1, 7, True, 1.0, "2"])
 def test_a_fork_point_must_be_in_the_conversation(at: Any) -> None:
-    session, _, _ = _two_runs()
+    session, _, _ = two_runs()
     with pytest.raises(ValueError, match="forked at 0 to 6"):
         session.fork(at=at)
 
 
 def test_a_fork_keeps_what_the_gate_kept_from_view() -> None:
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [
             tool_calls(("lookup", {"order_id": "1"}), text="SECRET plan"),
             reply("shipped"),
@@ -644,7 +644,7 @@ def test_a_fork_keeps_what_the_gate_kept_from_view() -> None:
 @pytest.mark.parametrize("at", [0, 4])
 def test_a_fork_is_never_less_tainted_than_its_conversation(at: int) -> None:
     gate = StateGate()
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [
             tool_calls(("lookup", {"order_id": "1"})),
             reply("shipped"),
@@ -669,7 +669,7 @@ def test_a_fork_is_never_less_tainted_than_its_conversation(at: int) -> None:
 
 
 def test_a_fork_of_a_session_in_a_store_can_be_kept_under_a_new_key() -> None:
-    agent, _ = _agent([reply("hi"), reply("from the fork")])
+    agent, _ = make_agent([reply("hi"), reply("from the fork")])
     store = Failing()
     session = agent.session(store=store, key=KEY)
     session.state["tier"] = "gold"
@@ -708,7 +708,7 @@ def test_a_session_cannot_fork_while_it_runs() -> None:
         await release.wait()
         return "done"
 
-    agent, _ = _agent([tool_calls(("slow", {})), reply("ok")], tools=[slow])
+    agent, _ = make_agent([tool_calls(("slow", {})), reply("ok")], tools=[slow])
     session = agent.session()
 
     async def overlap() -> None:
@@ -724,7 +724,7 @@ def test_a_session_cannot_fork_while_it_runs() -> None:
 
 
 def test_a_fork_of_given_messages_with_a_call_left_unanswered_is_refused() -> None:
-    agent, _ = _agent([])
+    agent, _ = make_agent([])
     session = Session(
         agent,
         messages=[
@@ -738,7 +738,7 @@ def test_a_fork_of_given_messages_with_a_call_left_unanswered_is_refused() -> No
 
 
 def test_a_session_cannot_fork_while_a_streamed_run_goes_on() -> None:
-    agent, _ = _agent([tool_calls(("lookup", {"order_id": "1"})), reply("ok")])
+    agent, _ = make_agent([tool_calls(("lookup", {"order_id": "1"})), reply("ok")])
     session = agent.session()
 
     async def chat() -> None:

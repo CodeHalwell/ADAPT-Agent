@@ -20,7 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 EXAMPLES = sorted((REPO_ROOT / "examples").glob("[0-9][0-9]_*.py"))
 
 
-def _run(script: Path) -> subprocess.CompletedProcess:
+def run_example(script: Path) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     # Run against this checkout, whatever happens to be installed.
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(REPO_ROOT), env.get("PYTHONPATH")]))
@@ -40,7 +40,7 @@ def test_the_examples_were_found():
 
 @pytest.mark.parametrize("script", EXAMPLES, ids=lambda p: p.name)
 def test_example_runs_cleanly(script):
-    result = _run(script)
+    result = run_example(script)
     assert result.returncode == 0, result.stderr[-2000:]
     assert result.stdout.strip(), "the example printed nothing"
     assert "Traceback" not in result.stderr
@@ -53,7 +53,7 @@ def test_every_example_is_listed_in_the_examples_readme():
 
 
 def test_the_optimization_example_actually_optimizes():
-    out = _run(REPO_ROOT / "examples" / "06_optimize_with_golden_dataset.py").stdout
+    out = run_example(REPO_ROOT / "examples" / "06_optimize_with_golden_dataset.py").stdout
     assert "improvement=+1.000" in out
     assert "Answer for France now: Paris" in out
     assert "rejected by the gate: False" in out
@@ -61,13 +61,13 @@ def test_the_optimization_example_actually_optimizes():
 
 def test_the_optimization_example_saves_and_reloads_its_winner():
     """A tuned agent nobody can load again is not a result; the example must show the reload."""
-    out = _run(REPO_ROOT / "examples" / "06_optimize_with_golden_dataset.py").stdout
+    out = run_example(REPO_ROOT / "examples" / "06_optimize_with_golden_dataset.py").stdout
     assert "Golden dataset: 30 rows" in out
     assert "Reloaded from the file, answer for Japan: Tokyo" in out
 
 
 def test_the_harness_example_governs_every_crossing_and_tunes():
-    out = _run(REPO_ROOT / "examples" / "20_harness_offline.py").stdout
+    out = run_example(REPO_ROOT / "examples" / "20_harness_offline.py").stdout
     assert "result read_notes    block" in out
     assert "the result of 'read_notes' was flagged: prompt_injection" in out
     assert "call   refund        block (approved: False)" in out
@@ -79,7 +79,7 @@ def test_the_harness_example_governs_every_crossing_and_tunes():
 
 def test_the_composition_example_shows_one_trace_one_budget_and_a_denied_handoff():
     """M7's "done when": three agents, one trace, one budget, a handoff a policy denies."""
-    out = _out("22_harness_composition.py")
+    out = example_output("22_harness_composition.py")
     assert "answer: I've refunded £45 on order 1045." in out
     assert "steps: [('triage', 'handoff'), ('orders', 'handoff'), ('refunds', 'end_turn')]" in out
     # The denied handoff is refused by triage's own gate, shows in the verdicts
@@ -113,7 +113,7 @@ def test_the_composition_example_shows_one_trace_one_budget_and_a_denied_handoff
 
 
 def test_the_pause_resume_example_carries_a_run_on_in_a_new_agent_and_a_session():
-    out = _out("23_harness_pause_resume.py")
+    out = example_output("23_harness_pause_resume.py")
     assert "stopped: awaiting_approval after 2 model calls" in out
     assert "waiting: ask_1    deferred ask_warehouse" in out
     assert "waiting: refund_1 approval refund" in out
@@ -145,7 +145,7 @@ def test_the_pause_resume_example_carries_a_run_on_in_a_new_agent_and_a_session(
     assert "kept in the database: ['sessions/alice']" in session
 
 
-def _cli(*args: str, cwd: Path) -> subprocess.CompletedProcess:
+def cli(*args: str, cwd: Path) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(REPO_ROOT), env.get("PYTHONPATH")]))
     return subprocess.run(
@@ -161,16 +161,16 @@ def _cli(*args: str, cwd: Path) -> subprocess.CompletedProcess:
 def test_the_example_training_config_runs_as_it_stands(tmp_path):
     """`train.example.yaml` used to name a module and a dataset that did not exist."""
     examples = REPO_ROOT / "examples"
-    check = _cli("train", "train.example.yaml", "--check", cwd=examples)
+    check = cli("train", "train.example.yaml", "--check", cwd=examples)
     assert check.returncode == 0, check.stdout + check.stderr
     # From another directory too: the dataset and the target module are found
     # beside the config, not only in the working directory.
-    elsewhere = _cli("train", str(examples / "train.example.yaml"), "--json", cwd=tmp_path)
+    elsewhere = cli("train", str(examples / "train.example.yaml"), "--json", cwd=tmp_path)
     assert elsewhere.returncode == 0, elsewhere.stdout + elsewhere.stderr
     assert json.loads(elsewhere.stdout)["improved"] is True
 
     tuned = tmp_path / "tuned.json"
-    run = _cli(
+    run = cli(
         "train",
         "train.example.yaml",
         "--save-config",
@@ -187,14 +187,14 @@ def test_the_example_training_config_runs_as_it_stands(tmp_path):
     assert any(key.startswith("router.") for key in saved)
 
 
-def _readme_python_blocks() -> list[str]:
+def readme_python_blocks() -> list[str]:
     text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     return re.findall(r"```python\n(.*?)```", text, flags=re.DOTALL)
 
 
 def test_the_readme_lead_example_runs_and_improves(tmp_path):
     """The first thing a reader copies must work offline and end with a saved, better agent."""
-    lead = _readme_python_blocks()[0]
+    lead = readme_python_blocks()[0]
     script = tmp_path / "readme_lead.py"
     script.write_text(
         lead
@@ -216,7 +216,7 @@ def test_the_readme_lead_example_runs_and_improves(tmp_path):
 
 
 def test_the_guardrail_verification_example_shows_each_outcome():
-    out = _run(REPO_ROOT / "examples" / "09_verifying_your_guardrails.py").stdout
+    out = run_example(REPO_ROOT / "examples" / "09_verifying_your_guardrails.py").stdout
     assert "'SECRET-[A-Z]{40}': 0" in out  # the pattern that never matches
     assert out.count("\n  rejected ") == 3  # three unevaluable rules refused
     assert "default enforcer : ['low_trust']" in out  # fail-closed
@@ -225,14 +225,14 @@ def test_the_guardrail_verification_example_shows_each_outcome():
     assert "state unchanged by the refusal: True" in out
 
 
-def _out(name: str) -> str:
-    result = _run(REPO_ROOT / "examples" / name)
+def example_output(name: str) -> str:
+    result = run_example(REPO_ROOT / "examples" / name)
     assert result.returncode == 0, result.stderr[-2000:]
     return result.stdout
 
 
 def test_the_adversarial_example_is_honest_about_both_sides():
-    out = _out("02_adversarial_defense.py")
+    out = example_output("02_adversarial_defense.py")
     caught, missed = out.split("== 3. What it does NOT catch ==")
     missed = missed.split("== 4.")[0]
     # Everything in section 2 is flagged; everything in section 3 gets through.
@@ -245,7 +245,7 @@ def test_the_adversarial_example_is_honest_about_both_sides():
 
 
 def test_the_trust_taint_memory_example_shows_each_control_biting():
-    out = _out("10_trust_taint_and_memory.py")
+    out = example_output("10_trust_taint_and_memory.py")
     assert "scraper claims 1.00; evaluated at 0.00" in out  # self-report ignored
     assert "policy on scraper    -> ['low_trust']" in out
     assert "policy on researcher -> allowed" in out
@@ -260,7 +260,7 @@ def test_the_trust_taint_memory_example_shows_each_control_biting():
 
 
 def test_the_middleware_async_rollout_example_shows_each_outcome():
-    out = _out("11_middleware_async_and_rollout.py")
+    out = example_output("11_middleware_async_and_rollout.py")
     assert "in : mail me at [email] | tag: support-queue" in out
     assert "caller's copy untouched: True" in out
     assert "fail-open  : continued with unsanitised data" in out
@@ -277,7 +277,7 @@ def test_the_middleware_async_rollout_example_shows_each_outcome():
 
 
 def test_the_multi_framework_example_governs_all_seven_adapters_alike():
-    out = _out("05_multi_framework_adapters.py")
+    out = example_output("05_multi_framework_adapters.py")
     adapters = (
         "LangGraph",
         "Pydantic AI",
@@ -304,7 +304,7 @@ def test_the_multi_framework_example_governs_all_seven_adapters_alike():
 
 
 def test_the_native_hooks_example_shows_what_a_wrapper_misses():
-    out = _out("12_native_framework_hooks.py")
+    out = example_output("12_native_framework_hooks.py")
     assert "outer wrapper       : allowed" in out
     assert "hook before 'writer': BLOCKED ['firewall', 'prompt_injection'] [writer]" in out
     assert "[triage]" in out and "[billing]" in out
@@ -320,7 +320,7 @@ def test_the_native_hooks_example_shows_what_a_wrapper_misses():
 def test_the_native_hooks_example_shows_each_tool_verdict():
     # The parts of example 12 that run with no framework installed; a binding
     # that builds SDK objects prints a skip line instead, so it is not pinned.
-    out = _out("12_native_framework_hooks.py")
+    out = example_output("12_native_framework_hooks.py")
     # The gate's own tool API: allow, block, ask, and an ask that fails closed.
     assert "search                : allow []" in out
     assert "delete_user           : block ['tool:denied:delete_user']" in out
@@ -353,7 +353,7 @@ def test_the_native_hooks_example_shows_each_tool_verdict():
 
 
 def test_the_optimizer_strategies_example_reaches_its_stated_results():
-    out = _out("13_optimizer_strategies.py")
+    out = example_output("13_optimizer_strategies.py")
     lines = {line.split("  ")[1].strip(): line for line in out.splitlines() if " -> " in line}
     for strategy in ("grid", "random", "coordinate ascent", "evolutionary", "default pipeline"):
         assert "0.00 -> 1.00" in lines[strategy], lines[strategy]
@@ -367,7 +367,7 @@ def test_the_optimizer_strategies_example_reaches_its_stated_results():
 
 
 def test_the_end_to_end_example_tells_a_consistent_story():
-    out = _out("14_end_to_end_support_desk.py")
+    out = example_output("14_end_to_end_support_desk.py")
     assert "config errors            : none" in out
     assert out.count("'low_trust': 'violation'") == 1
     assert "'long_thread': 'violation'" in out
@@ -386,7 +386,7 @@ def test_the_end_to_end_example_tells_a_consistent_story():
 
 
 def test_the_cli_tour_runs_every_command():
-    out = _out("15_cli_tour.py")
+    out = example_output("15_cli_tour.py")
     assert "$ adapt-agent validate config.json        (exit 0)" in out
     assert "$ adapt-agent validate bad_config.json        (exit 1)" in out
     assert "Configuration is INVALID (3 error(s))" in out
@@ -399,7 +399,7 @@ def test_the_cli_tour_runs_every_command():
 
 
 def test_component_optimisation_reorders_steps_and_reloads_both_settings():
-    run = _run(REPO_ROOT / "examples" / "18_component_optimisation.py")
+    run = run_example(REPO_ROOT / "examples" / "18_component_optimisation.py")
     assert run.returncode == 0, run.stderr
     assert "{'policy.limit': 500} -> 62.5%" in run.stdout
     assert "Fresh replay on 16 invoices, 12.5% -> 100.0%" in run.stdout

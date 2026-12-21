@@ -80,7 +80,7 @@ _FACTS = {
 }
 
 
-def _ask(options: FakeOptions, role: str, payload: str) -> str:
+def ask(options: FakeOptions, role: str, payload: str) -> str:
     """Deterministic stand-in for one ``query(prompt, options=options)`` pass.
 
     Each sub-agent does its best work only under a *precise* system prompt; the
@@ -110,9 +110,9 @@ def orchestrator(prompt: str) -> str:
     real SDK's ``query(prompt=...)``).
     """
     country = prompt.replace("What is the capital of", "").strip(" ?")
-    research = _ask(RESEARCHER, "researcher", country)
-    draft = _ask(WRITER, "writer", research)
-    final = _ask(REVIEWER, "reviewer", draft)
+    research = ask(RESEARCHER, "researcher", country)
+    draft = ask(WRITER, "writer", research)
+    final = ask(REVIEWER, "reviewer", draft)
     return final
 
 

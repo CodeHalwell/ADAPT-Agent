@@ -129,7 +129,7 @@ def run_system(question: str) -> str:
     return value if terse else f"The answer is probably {value}, give or take."
 
 
-def _extract_fence(prompt: str, label: str) -> str:
+def extract_fence(prompt: str, label: str) -> str:
     """Pull the text inside a <label>...</label> fence the judge builds."""
     start = prompt.find(f"<{label}>")
     end = prompt.find(f"</{label}>")
@@ -154,7 +154,7 @@ def deterministic_judge_stub(prompt: str) -> str:
             '"description": "Look up a country\'s currency", '
             '"rationale": "finance questions currently fail"}]}'
         )
-    response = _extract_fence(prompt, "response")
+    response = extract_fence(prompt, "response")
     score = 9 if response and len(response.split()) <= 3 else 3
     return f'{{"score": {score}, "pass": {str(score >= 6).lower()}, "reasoning": "auto"}}'
 

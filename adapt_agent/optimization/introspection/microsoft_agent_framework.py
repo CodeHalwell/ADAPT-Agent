@@ -60,7 +60,7 @@ _CLIENT_ATTRS = ("chat_client", "client")
 _OPTIONS_ATTR = "default_options"
 
 
-def _client_of(obj: Any) -> Any:
+def client_of(obj: Any) -> Any:
     """Return the agent's chat client under whichever attribute holds it."""
     for attr in _CLIENT_ATTRS:
         client = getattr(obj, attr, None)
@@ -69,7 +69,7 @@ def _client_of(obj: Any) -> Any:
     return None
 
 
-def _options_of(obj: Any) -> dict[str, Any] | None:
+def options_of(obj: Any) -> dict[str, Any] | None:
     """Return the ``default_options`` mapping when the agent carries one."""
     options = getattr(obj, _OPTIONS_ATTR, None)
     return options if isinstance(options, dict) else None
@@ -91,7 +91,7 @@ def workflow_of(obj: Any) -> Any:
     return None
 
 
-def _predicate(obj: Any) -> bool:
+def predicate(obj: Any) -> bool:
     return workflow_of(obj) is not None or is_chat_agent(obj)
 
 
@@ -119,9 +119,9 @@ def is_chat_agent(obj: Any) -> bool:
         for foreign in ("handoffs", "sub_agents", "agents", "kickoff"):
             if hasattr(obj, foreign):
                 return False
-        if _client_of(obj) is None:
+        if client_of(obj) is None:
             return False
-        if not hasattr(obj, "instructions") and _options_of(obj) is None:
+        if not hasattr(obj, "instructions") and options_of(obj) is None:
             return False
         if not callable(getattr(obj, "run", None)):
             return False
@@ -130,7 +130,7 @@ def is_chat_agent(obj: Any) -> bool:
         return False
 
 
-def _slug(text: Any) -> str | None:
+def slug(text: Any) -> str | None:
     """Slugify a name string (lowercase, spaces -> underscores). ``None`` if empty."""
     if not isinstance(text, str):
         return None
@@ -148,7 +148,7 @@ _HYPERPARAMS: tuple[tuple[str, tuple[float, float]], ...] = (
 )
 
 
-def _introspect_hyperparams(source: Any, component: str) -> list[Parameter]:
+def introspect_hyperparams(source: Any, component: str) -> list[Parameter]:
     """Introspect temperature/top_p/max_tokens as attributes of ``source``."""
     candidates = [
         bind_attr(
@@ -164,7 +164,7 @@ def _introspect_hyperparams(source: Any, component: str) -> list[Parameter]:
     return [p for p in candidates if p is not None]
 
 
-def _introspect_option_hyperparams(obj: Any, component: str) -> list[Parameter]:
+def introspect_option_hyperparams(obj: Any, component: str) -> list[Parameter]:
     """Introspect the same sampling knobs as ``default_options`` keys.
 
     Current releases keep sampling settings in the options mapping rather than
@@ -185,7 +185,7 @@ def _introspect_option_hyperparams(obj: Any, component: str) -> list[Parameter]:
     return [p for p in candidates if p is not None]
 
 
-def _bind_tool_like(obj: Any, attr: str, component: str, kind: ParameterKind) -> Parameter | None:
+def bind_tool_like(obj: Any, attr: str, component: str, kind: ParameterKind) -> Parameter | None:
     """Bind a ``tools``/``skills`` list/tuple attribute as an optimizable parameter.
 
     When the attribute holds a list/tuple with >=2 entries, attach drop-one
@@ -205,7 +205,7 @@ def _bind_tool_like(obj: Any, attr: str, component: str, kind: ParameterKind) ->
         )
 
     # Current releases keep tools in ``default_options`` rather than on the agent.
-    options = _options_of(obj)
+    options = options_of(obj)
     if options is None or not isinstance(options.get(attr), (list, tuple)):
         return None
     return bind_mapping_key(
@@ -220,11 +220,11 @@ def _bind_tool_like(obj: Any, attr: str, component: str, kind: ParameterKind) ->
 
 
 def client_parameters(obj: Any, component: str, clients: set[int]) -> list[Parameter]:
-    client = _client_of(obj)
+    client = client_of(obj)
     params: list[Parameter] = []
     if client is not None and id(client) not in clients:
         clients.add(id(client))
-        params.extend(_introspect_hyperparams(client, component))
+        params.extend(introspect_hyperparams(client, component))
         for attr in _MODEL_ATTRS:
             model = bind_attr(
                 client, attr, f"{component}.model", ParameterKind.MODEL, component=component
@@ -259,14 +259,14 @@ def agent_parameters(obj: Any, component: str, clients: set[int]) -> list[Parame
         params.extend(client_parameters(obj, component, clients))
         seen = {p.name for p in params}
         for param in (
-            *_introspect_hyperparams(obj, component),
-            *_introspect_option_hyperparams(obj, component),
+            *introspect_hyperparams(obj, component),
+            *introspect_option_hyperparams(obj, component),
         ):
             if param.name not in seen:
                 params.append(param)
                 seen.add(param.name)
         for attr, kind in (("tools", ParameterKind.TOOL), ("skills", ParameterKind.SKILL)):
-            selection = _bind_tool_like(obj, attr, component, kind)
+            selection = bind_tool_like(obj, attr, component, kind)
             if selection is not None:
                 params.append(selection)
     except Exception:
@@ -284,7 +284,7 @@ def check_fresh(graph: Any, executors: list[Any]) -> None:
         )
 
 
-def _isolate_session(owner: Any, agent: Any, memo: dict[int, Any]) -> None:
+def isolate_session(owner: Any, agent: Any, memo: dict[int, Any]) -> None:
     """Replace clean sessions on the copy, including their history-store keys."""
     session = getattr(owner, "_session", None)
     if session is None or id(session) in memo:
@@ -304,12 +304,12 @@ def _isolate_session(owner: Any, agent: Any, memo: dict[int, Any]) -> None:
     memo[id(session)] = fresh
 
 
-def _executor_agent(executor: Any, memo: dict[int, Any] | None) -> Any:
+def executor_agent(executor: Any, memo: dict[int, Any] | None) -> Any:
     # GroupChat's orchestrator and Magentic's manager expose no public agent property.
     owner = getattr(executor, "_manager", executor)
     agent = getattr(owner, "agent", None) or getattr(owner, "_agent", None)
     if memo is not None and agent is not None:
-        _isolate_session(owner, agent, memo)
+        isolate_session(owner, agent, memo)
     return agent
 
 
@@ -326,7 +326,7 @@ def workflow_agents(workflow: Any, *, memo: dict[int, Any] | None = None) -> lis
         if memo is not None:
             check_fresh(graph, executors)
         for executor in executors:
-            agent = _executor_agent(executor, memo)
+            agent = executor_agent(executor, memo)
             if is_chat_agent(agent):
                 agents[id(agent)] = agent
             else:
@@ -344,14 +344,14 @@ def check_isolatable(obj: Any) -> None:
     row, which the harness records as a zero-scored row error rather than a stop.
     Checking once, when the runner is built, turns that into one clear error.
     """
-    _isolated_copy(obj)
+    isolated_copy(obj)
 
 
-def _isolated_copy(obj: Any) -> Any:
+def isolated_copy(obj: Any) -> Any:
     workflow = workflow_of(obj)
     memo: dict[int, Any] = {}
     for agent in workflow_agents(workflow, memo=memo):
-        client = _client_of(agent)
+        client = client_of(agent)
         memo[id(client)] = client
     try:
         isolated = deepcopy(obj, memo)
@@ -367,20 +367,20 @@ def _isolated_copy(obj: Any) -> Any:
 
 def run_workflow(obj: Any, data: Any) -> Any:
     """Run a row with private workflow sessions and the live model clients."""
-    from adapt_agent.adapters._governed import _resolve_result
+    from adapt_agent.adapters._governed import resolve_result
 
-    return _resolve_result(_isolated_copy(obj).run(data))
+    return resolve_result(isolated_copy(obj).run(data))
 
 
-def _introspect(obj: Any) -> list[Parameter]:
+def introspect(obj: Any) -> list[Parameter]:
     workflow = workflow_of(obj)
     if workflow is None:
-        return agent_parameters(obj, _slug(getattr(obj, "name", None)) or "agent", set())
+        return agent_parameters(obj, slug(getattr(obj, "name", None)) or "agent", set())
 
     params: list[Parameter] = []
     clients: set[int] = set()
     entries = (
-        (_slug(getattr(agent, "name", None)) or f"agent_{index}", agent)
+        (slug(getattr(agent, "name", None)) or f"agent_{index}", agent)
         for index, agent in enumerate(workflow_agents(workflow), start=1)
     )
     for component, agent in named_components(entries):
@@ -388,7 +388,7 @@ def _introspect(obj: Any) -> list[Parameter]:
     return params
 
 
-register("microsoft_agent_framework", _predicate, _introspect)
+register("microsoft_agent_framework", predicate, introspect)
 
 
-__all__ = ["_predicate", "_introspect"]
+__all__ = ["predicate", "introspect"]

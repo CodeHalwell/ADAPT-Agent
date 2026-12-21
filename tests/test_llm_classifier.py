@@ -20,8 +20,8 @@ from adapt_agent import AdversarialDefense, AgentObserver, GovernanceGate
 from adapt_agent.adversarial import CLASSIFIER, CLASSIFIER_ERROR, llm_classifier
 from adapt_agent.adversarial.classifier import (
     DEFAULT_CLASSIFIER_PROMPT,
-    _windows,
     parse_score,
+    split_windows,
 )
 from adapt_agent.exceptions import SecurityBlockedError
 
@@ -162,12 +162,12 @@ def test_arguments_are_validated():
 def test_long_text_is_read_whole_in_overlapping_windows():
     for size, length in ((10, 95), (7, 20), (1000, 2001), (3, 3), (5, 6)):
         text = "".join(chr(97 + index % 26) for index in range(length))
-        windows = _windows(text, size)
+        windows = split_windows(text, size)
         assert all(len(window) <= size for window in windows)
         assert windows[0] == text[:size] and text.endswith(windows[-1])
         # Every pair of neighbouring characters is whole in some window.
         assert all(any(text[i : i + 2] in window for window in windows) for i in range(length - 1))
-    assert _windows("short", 100) == ["short"]
+    assert split_windows("short", 100) == ["short"]
 
 
 def test_an_attack_in_the_middle_of_a_long_text_is_found():
@@ -253,7 +253,7 @@ def test_a_completion_that_raises_fails_closed():
 # -- the threads a timed classifier call runs on ------------------------------------------
 
 
-def _classifier_threads() -> list[threading.Thread]:
+def classifier_threads() -> list[threading.Thread]:
     return [thread for thread in threading.enumerate() if thread.name == "adapt-classifier"]
 
 
@@ -271,7 +271,7 @@ def test_a_timed_out_classifier_runs_on_a_daemon_thread_that_cannot_block_exit()
         report = defense.analyze_input("hello")
         assert report["threats_detected"] == [CLASSIFIER_ERROR]
         assert started.is_set()
-        workers = _classifier_threads()
+        workers = classifier_threads()
         assert workers and all(worker.daemon for worker in workers)
     finally:
         release.set()
@@ -338,7 +338,7 @@ def test_when_every_worker_is_stuck_later_calls_time_out_and_fail_closed(monkeyp
     try:
         for _ in range(4):  # two take the workers, two find none free
             assert defense.analyze_input("hello")["threats_detected"] == [CLASSIFIER_ERROR]
-        assert len([t for t in _classifier_threads() if t.is_alive()]) <= 2
+        assert len([t for t in classifier_threads() if t.is_alive()]) <= 2
 
         async def run() -> dict:
             return await defense.aanalyze_input("hello")
@@ -346,7 +346,7 @@ def test_when_every_worker_is_stuck_later_calls_time_out_and_fail_closed(monkeyp
         assert asyncio.run(run())["threats_detected"] == [CLASSIFIER_ERROR]
     finally:
         release.set()
-    for worker in _classifier_threads():
+    for worker in classifier_threads():
         worker.join(10)
     # The workers are free again once the calls return.
     defense.classifier = lambda text: False

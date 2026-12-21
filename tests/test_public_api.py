@@ -42,7 +42,7 @@ PUBLIC_MODULES = (
 )
 
 
-def _parameters(obj: Any) -> list[str] | None:
+def parameters(obj: Any) -> list[str] | None:
     """Parameter names of a callable, in order; ``None`` when it has no signature."""
     target = obj.__init__ if inspect.isclass(obj) else obj
     try:
@@ -61,7 +61,7 @@ def _parameters(obj: Any) -> list[str] | None:
     return names
 
 
-def _exports(module_name: str) -> dict[str, Any]:
+def exports(module_name: str) -> dict[str, Any]:
     module = importlib.import_module(module_name)
     names = getattr(module, "__all__", None)
     if names is None:
@@ -82,22 +82,22 @@ def _exports(module_name: str) -> dict[str, Any]:
             # spelling changes between Python versions.
             out[name] = {"kind": "class", "parameters": None}
         elif inspect.isclass(value):
-            out[name] = {"kind": "class", "parameters": _parameters(value)}
+            out[name] = {"kind": "class", "parameters": parameters(value)}
         elif callable(value):
-            out[name] = {"kind": "function", "parameters": _parameters(value)}
+            out[name] = {"kind": "function", "parameters": parameters(value)}
         else:
             out[name] = {"kind": "value"}
     return out
 
 
-def _cli() -> dict[str, Any]:
+def cli() -> dict[str, Any]:
     import argparse
 
     from adapt_agent import cli
 
     parser = cli.build_parser()
     commands: dict[str, Any] = {}
-    for name, sub in sorted(cli._subcommands(parser).items()):
+    for name, sub in sorted(cli.subcommands(parser).items()):
         flags: list[str] = []
         positionals: list[str] = []
         for action in sub._actions:
@@ -118,24 +118,24 @@ def _cli() -> dict[str, Any]:
 
 def current_surface() -> dict[str, Any]:
     return {
-        "modules": {name: _exports(name) for name in PUBLIC_MODULES},
-        "cli": _cli(),
+        "modules": {name: exports(name) for name in PUBLIC_MODULES},
+        "cli": cli(),
     }
 
 
-def _flatten(value: Any, prefix: str = "") -> dict[str, Any]:
+def flatten(value: Any, prefix: str = "") -> dict[str, Any]:
     """``{"modules.adapt_agent.Firewall.parameters": [...]}``: one line per fact."""
     if isinstance(value, dict) and value:
         flat: dict[str, Any] = {}
         for key, inner in value.items():
-            flat.update(_flatten(inner, f"{prefix}.{key}" if prefix else str(key)))
+            flat.update(flatten(inner, f"{prefix}.{key}" if prefix else str(key)))
         return flat
     return {prefix: value}
 
 
 def describe_changes(recorded: dict[str, Any], current: dict[str, Any]) -> list[str]:
     """Human-readable differences, breaking ones first."""
-    old, new = _flatten(recorded), _flatten(current)
+    old, new = flatten(recorded), flatten(current)
     removed = [f"REMOVED  {key}" for key in sorted(set(old) - set(new))]
     changed = []
     for key in sorted(set(old) & set(new)):

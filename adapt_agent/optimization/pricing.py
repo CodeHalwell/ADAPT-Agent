@@ -58,7 +58,7 @@ _PRICES: dict[str, ModelPrice] = {}
 _LOCK = threading.Lock()
 
 
-def _coerce_price(model: str, raw: Any) -> ModelPrice:
+def coerce_price(model: str, raw: Any) -> ModelPrice:
     if isinstance(raw, ModelPrice):
         pair: tuple[Any, Any] = (raw.input_per_mtok, raw.output_per_mtok)
     elif isinstance(raw, Mapping):
@@ -83,12 +83,12 @@ def _coerce_price(model: str, raw: Any) -> ModelPrice:
     return ModelPrice(float(pair[0]), float(pair[1]))
 
 
-def _coerce_table(prices: Mapping[str, Any]) -> dict[str, ModelPrice]:
+def coerce_table(prices: Mapping[str, Any]) -> dict[str, ModelPrice]:
     table: dict[str, ModelPrice] = {}
     for model, raw in prices.items():
         if not isinstance(model, str) or not model.strip():
             raise ValueError(f"a price needs a model name, got {model!r}")
-        table[model.strip().lower()] = _coerce_price(model, raw)
+        table[model.strip().lower()] = coerce_price(model, raw)
     return table
 
 
@@ -103,7 +103,7 @@ def set_model_prices(prices: Mapping[str, Any], *, replace: bool = False) -> Non
         replace: Drop every price registered before; by default the new
             entries are added to (and override) the existing ones.
     """
-    table = _coerce_table(prices)
+    table = coerce_table(prices)
     with _LOCK:
         if replace:
             _PRICES.clear()
@@ -119,7 +119,7 @@ def clear_model_prices() -> None:
 def model_price(model: str | None, prices: Mapping[str, Any] | None = None) -> ModelPrice | None:
     """The price registered for ``model`` (or the ``"*"`` default), else ``None``."""
     if prices is not None:
-        table = _coerce_table(prices)
+        table = coerce_table(prices)
     else:
         with _LOCK:
             table = dict(_PRICES)
@@ -128,7 +128,7 @@ def model_price(model: str | None, prices: Mapping[str, Any] | None = None) -> M
     return table.get(DEFAULT_PRICE_KEY)
 
 
-def _count(usage: Any, names: tuple[str, ...]) -> float:
+def count(usage: Any, names: tuple[str, ...]) -> float:
     for name in names:
         raw = usage.get(name) if isinstance(usage, Mapping) else getattr(usage, name, None)
         if isinstance(raw, bool) or not isinstance(raw, (int, float)):
@@ -158,7 +158,7 @@ def usage_cost(
     price = model_price(model, prices)
     if price is None or usage is None:
         return None
-    return price.cost(_count(usage, _INPUT_NAMES), _count(usage, _OUTPUT_NAMES))
+    return price.cost(count(usage, _INPUT_NAMES), count(usage, _OUTPUT_NAMES))
 
 
 __all__ = [

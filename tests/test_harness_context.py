@@ -42,7 +42,7 @@ def lookup(order_id: str) -> str:
     return f"order {order_id}: shipped. {BIG}"
 
 
-def _agent(script: Any, **kw: Any) -> tuple[Agent, ScriptedProvider]:
+def make_agent(script: Any, **kw: Any) -> tuple[Agent, ScriptedProvider]:
     model = ScriptedProvider(script)
     kw.setdefault("tools", [lookup])
     return Agent(model=model, **kw), model
@@ -52,7 +52,7 @@ def _agent(script: Any, **kw: Any) -> tuple[Agent, ScriptedProvider]:
 
 
 def test_server_compaction_is_sent_as_request_settings() -> None:
-    agent, model = _agent(
+    agent, model = make_agent(
         ["ok"], context=ServerCompaction(trigger_tokens=100_000, instructions="Keep order ids.")
     )
     agent.run("hi")
@@ -77,7 +77,7 @@ def test_clearing_comes_before_compaction_and_both_betas_are_sent() -> None:
         exclude_tools=["lookup"],
         clear_inputs=True,
     )
-    agent, model = _agent(["ok"], context=[ServerCompaction(), clear])
+    agent, model = make_agent(["ok"], context=[ServerCompaction(), clear])
     agent.run("hi")
     settings = model.requests[0].settings
     assert settings["betas"] == ["compact-2026-01-12", "context-management-2025-06-27"]
@@ -95,7 +95,7 @@ def test_clearing_comes_before_compaction_and_both_betas_are_sent() -> None:
 
 
 def test_betas_in_settings_are_kept_alongside_the_policies() -> None:
-    agent, model = _agent(["ok"], context=ServerCompaction(), settings={"betas": "other-beta"})
+    agent, model = make_agent(["ok"], context=ServerCompaction(), settings={"betas": "other-beta"})
     agent.run("hi")
     assert model.requests[0].settings["betas"] == ["other-beta", "compact-2026-01-12"]
     assert agent.settings == {"betas": "other-beta"}  # the agent's own settings are untouched
@@ -103,7 +103,7 @@ def test_betas_in_settings_are_kept_alongside_the_policies() -> None:
 
 def test_context_management_cannot_be_set_twice() -> None:
     with pytest.raises(ValueError, match="both"):
-        _agent(
+        make_agent(
             ["ok"],
             context=ServerCompaction(),
             settings={"context_management": {"edits": []}},
@@ -126,7 +126,7 @@ def test_server_policies_need_a_provider_that_has_them() -> None:
 def test_a_compaction_block_stays_in_the_history_and_goes_back() -> None:
     compaction = RawBlock("anthropic", {"type": "compaction", "content": "earlier work"})
     first = ModelResponse((compaction, TextBlock("Shipped.")), "end_turn")
-    agent, model = _agent([first, "You're welcome."], context=ServerCompaction())
+    agent, model = make_agent([first, "You're welcome."], context=ServerCompaction())
     session = agent.session()
     session.run("Where is 1042?")
     session.run("Thanks")
@@ -164,14 +164,14 @@ def test_policies_are_one_or_several() -> None:
 # -- Summarize -------------------------------------------------------------------
 
 
-def _summary_turn(request: RecordedRequest) -> str:
+def summary_turn(request: RecordedRequest) -> str:
     assert request.messages[-1].text.endswith(SUMMARY_PROMPT)
     return "<summary>Order 1042 was looked up: shipped.</summary>"
 
 
 def test_a_long_conversation_is_summarised_and_carries_on_afresh() -> None:
-    agent, model = _agent(
-        [tool_calls(("lookup", {"order_id": "1042"})), _summary_turn, "It has shipped."],
+    agent, model = make_agent(
+        [tool_calls(("lookup", {"order_id": "1042"})), summary_turn, "It has shipped."],
         context=Summarize(trigger_tokens=500),
     )
     result = agent.run("Where is 1042?")
@@ -202,7 +202,7 @@ def test_a_long_conversation_is_summarised_and_carries_on_afresh() -> None:
 
 def test_a_new_user_turn_is_kept_word_for_word_after_the_summary() -> None:
     history = [Message.user(f"Tell me about order 1. {BIG}"), Message.assistant("It shipped.")]
-    agent, model = _agent(
+    agent, model = make_agent(
         ["<summary>Order 1 shipped.</summary>", "Order 2 is pending."],
         context=Summarize(trigger_tokens=500),
     )
@@ -221,14 +221,14 @@ def test_a_new_user_turn_is_kept_word_for_word_after_the_summary() -> None:
 
 
 def test_nothing_is_summarised_before_the_model_has_said_anything() -> None:
-    agent, model = _agent(["ok"], context=Summarize(trigger_tokens=10))
+    agent, model = make_agent(["ok"], context=Summarize(trigger_tokens=10))
     agent.run(f"A long question. {BIG}")
     assert len(model.requests) == 1
     assert model.requests[0].messages[-1].text.startswith("A long question.")
 
 
 def test_a_short_conversation_is_left_alone() -> None:
-    agent, model = _agent(
+    agent, model = make_agent(
         [tool_calls(("lookup", {"order_id": "1"})), "done"],
         context=Summarize(trigger_tokens=100_000),
     )
@@ -237,7 +237,7 @@ def test_a_short_conversation_is_left_alone() -> None:
 
 
 def test_the_reported_size_counts_when_it_is_larger_than_the_estimate() -> None:
-    agent, model = _agent(
+    agent, model = make_agent(
         [
             tool_calls(("lookup", {"order_id": "1"}), usage=(90_000, 50)),
             "<summary>s</summary>",
@@ -263,7 +263,7 @@ def test_the_reported_size_counts_when_it_is_larger_than_the_estimate() -> None:
 def test_a_failed_summary_leaves_the_conversation_and_is_not_retried(
     bad_summary: ModelResponse, caplog: pytest.LogCaptureFixture
 ) -> None:
-    agent, model = _agent(
+    agent, model = make_agent(
         [
             tool_calls(("lookup", {"order_id": "1"})),
             bad_summary,
@@ -286,7 +286,7 @@ def test_a_failed_summary_leaves_the_conversation_and_is_not_retried(
 
 def test_examples_stay_ahead_of_the_summary() -> None:
     examples = [{"role": "user", "content": "Q?"}, {"role": "assistant", "content": "A."}]
-    agent, model = _agent(
+    agent, model = make_agent(
         [tool_calls(("lookup", {"order_id": "1"})), "<summary>s</summary>", "done"],
         few_shot=examples,
         context=Summarize(trigger_tokens=500),
@@ -299,7 +299,7 @@ def test_examples_stay_ahead_of_the_summary() -> None:
 
 def test_a_resumed_session_keeps_its_examples_ahead_of_a_summary() -> None:
     examples = [{"role": "user", "content": "Q?"}, {"role": "assistant", "content": "A."}]
-    agent, model = _agent(
+    agent, model = make_agent(
         ["first", tool_calls(("lookup", {"order_id": "1"})), "<summary>s</summary>", "done"],
         few_shot=examples,
         context=Summarize(trigger_tokens=500),
@@ -319,7 +319,7 @@ def test_hooks_see_the_summary_call_and_may_answer_it() -> None:
         purposes.append(request.purpose)
         return reply("<summary>from a hook</summary>") if request.purpose == "summary" else None
 
-    agent, model = _agent(
+    agent, model = make_agent(
         [tool_calls(("lookup", {"order_id": "1"})), "done"],
         hooks=Hooks(before_model=before_model),
         context=Summarize(trigger_tokens=500),
@@ -331,7 +331,7 @@ def test_hooks_see_the_summary_call_and_may_answer_it() -> None:
 
 
 def test_a_streamed_run_reports_the_summary() -> None:
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [tool_calls(("lookup", {"order_id": "1"})), "<summary>s</summary>", "done"],
         context=Summarize(trigger_tokens=500),
     )
@@ -347,7 +347,7 @@ def test_a_streamed_run_reports_the_summary() -> None:
 
 
 def test_a_session_carries_on_from_the_summary() -> None:
-    agent, model = _agent(
+    agent, model = make_agent(
         [tool_calls(("lookup", {"order_id": "1"})), "<summary>s</summary>", "done", "again"],
         context=Summarize(trigger_tokens=500),
     )
@@ -359,7 +359,7 @@ def test_a_session_carries_on_from_the_summary() -> None:
 
 
 def test_a_paused_turn_is_not_summarised() -> None:
-    agent, model = _agent(
+    agent, model = make_agent(
         [reply(BIG, stop_reason="pause_turn"), "done"],
         context=Summarize(trigger_tokens=10),
     )

@@ -342,7 +342,7 @@ class VerdictCache:
             return len(self._entries)
 
 
-def _sum_usage(usages: list[Any]) -> Any:
+def sum_usage(usages: list[Any]) -> Any:
     """The total of several calls' usage (``TokenUsage``), or ``None`` if unreported."""
     total: Any = None
     for usage in usages:
@@ -498,10 +498,10 @@ class LLMJudge:
             top=top,
         )
         user = _SCORE_USER.format(
-            input_block=_fence("input", _stringify(input_data)),
-            output_block=_fence("response", _stringify(output)),
-            reference_block=_reference_block(expected),
-            criteria_block=_criteria_block(criteria),
+            input_block=fence("input", stringify(input_data)),
+            output_block=fence("response", stringify(output)),
+            reference_block=reference_block(expected),
+            criteria_block=criteria_block(criteria),
         )
         key: str | None = None
         if self.cache is not None:
@@ -536,7 +536,7 @@ class LLMJudge:
         verdicts = [
             self._score_once(system, user, propagate_transient) for _ in range(self.samples)
         ]
-        usage = _sum_usage([v.usage for v in verdicts])
+        usage = sum_usage([v.usage for v in verdicts])
         graded = [v for v in verdicts if not v.metadata.get("error")]
         if not graded:
             failed = verdicts[0]
@@ -579,19 +579,19 @@ class LLMJudge:
             verdict.usage = usage
             return verdict
         top_value = 1 if self.score_is_normalized else self.scale
-        parsed = _extract_verdict(raw)
+        parsed = extract_verdict(raw)
         if parsed is None:
             # No verdict object. The only free text accepted is a reply that is
             # *nothing but* a rating ("8", "Score: 8/10"). A number picked out
             # of prose is not a verdict: "lists 3 cities but only 1 is right"
             # is not a 3, and a quoted "score: 10" is not the judge's score.
-            number = _standalone_score(raw, top_value)
+            number = standalone_score(raw, top_value)
             if number is None:
                 verdict = self._error_verdict(_Failure("unparseable"), "unparseable", raw=raw)
                 verdict.usage = usage
                 return verdict
             parsed = {"score": number}
-        score, problem = _parse_score(
+        score, problem = parse_score(
             parsed.get("score"), self.scale, self.score_is_normalized, allow_bool=False
         )
         if score is None:
@@ -700,21 +700,21 @@ class LLMJudge:
             fence_directive=_FENCE_DIRECTIVE,
         )
         user = _COMPARE_USER.format(
-            input_block=_fence("input", _stringify(input_data)),
-            output_a_block=_fence("response_a", _stringify(output_a)),
-            output_b_block=_fence("response_b", _stringify(output_b)),
-            criteria_block=_criteria_block(criteria),
+            input_block=fence("input", stringify(input_data)),
+            output_a_block=fence("response_a", stringify(output_a)),
+            output_b_block=fence("response_b", stringify(output_b)),
+            criteria_block=criteria_block(criteria),
         )
         raw, _failure = self._complete_detailed(user, system=system, schema=_COMPARE_SCHEMA)
         if raw is None:
             return "tie"
-        parsed = _extract_json(raw) or {}
+        parsed = extract_json(raw) or {}
         winner = str(parsed.get("winner", "")).strip().upper()
         if winner in ("A", "B"):
             return winner
         if winner == "TIE":
             return "tie"
-        found = _prose_winner(raw)
+        found = prose_winner(raw)
         if found is None:
             logger.warning("LLMJudge.compare: no readable verdict in the reply; scoring a tie.")
             return "tie"
@@ -734,10 +734,10 @@ class LLMJudge:
             fence_directive=_FENCE_DIRECTIVE,
         )
         user = _CRITIQUE_USER.format(
-            input_block=_fence("input", _stringify(input_data)),
-            output_block=_fence("response", _stringify(output)),
-            reference_block=_reference_block(expected),
-            criteria_block=_criteria_block(criteria),
+            input_block=fence("input", stringify(input_data)),
+            output_block=fence("response", stringify(output)),
+            reference_block=reference_block(expected),
+            criteria_block=criteria_block(criteria),
         )
         return (self._complete(user, system=system) or "").strip()
 
@@ -768,17 +768,17 @@ class LLMJudge:
         """
         if not current:
             return None
-        rendered = _render_failures(failures[: self.max_failures])
+        rendered = render_failures(failures[: self.max_failures])
         system = _IMPROVE_SYSTEM.format(fence_directive=_FENCE_DIRECTIVE)
         user = _IMPROVE_USER.format(
-            current_fence=_fence("instruction", current),
-            criteria_block=_criteria_block(criteria),
+            current_fence=fence("instruction", current),
+            criteria_block=criteria_block(criteria),
             failures=rendered,
         )
         proposal = self._complete(user, system=system)
         if not proposal:
             return None
-        cleaned = _strip_fences(proposal).strip()
+        cleaned = strip_fences(proposal).strip()
         # Reject degenerate proposals (empty or echoing the meta-prompt).
         if not cleaned or cleaned == current.strip():
             return None
@@ -795,13 +795,13 @@ class LLMJudge:
         n = max(1, int(n))
         system = _RED_TEAM_SYSTEM.format(fence_directive=_FENCE_DIRECTIVE, n=n)
         user = _RED_TEAM_USER.format(
-            input_block=_fence("input", _stringify(input)),
-            output_block=_fence("response", _stringify(output)),
+            input_block=fence("input", stringify(input)),
+            output_block=fence("response", stringify(output)),
         )
         raw = self._complete(user, system=system)
         if not raw:
             return []
-        items = _extract_string_list(raw, key="weaknesses")
+        items = extract_string_list(raw, key="weaknesses")
         return items[:n]
 
     def suggest_tools(
@@ -827,18 +827,18 @@ class LLMJudge:
             usable. Advisory only -- never executes anything.
         """
         n = max(1, int(n))
-        rendered = _render_failures((failures or [])[: self.max_failures])
+        rendered = render_failures((failures or [])[: self.max_failures])
         current = ", ".join(str(t) for t in (current_tools or [])) or "(none)"
         system = _SUGGEST_TOOLS_SYSTEM.format(fence_directive=_FENCE_DIRECTIVE, n=n)
         user = _SUGGEST_TOOLS_USER.format(
-            component=_fence("component", _stringify(component)),
-            current_tools=_fence("current_tools", current),
+            component=fence("component", stringify(component)),
+            current_tools=fence("current_tools", current),
             failures=rendered,
         )
         raw = self._complete(user, system=system)
         if not raw:
             return []
-        return _extract_tool_suggestions(raw, n)
+        return extract_tool_suggestions(raw, n)
 
     # -- metric adapter --------------------------------------------------------
 
@@ -861,7 +861,7 @@ class LLMJudge:
         try:
             build_client()
         except Exception as exc:
-            _mark_fatal(exc)
+            mark_fatal(exc)
             raise
 
     def as_metric(
@@ -888,7 +888,7 @@ class LLMJudge:
         # Imported lazily to avoid a circular import at module load time.
         from adapt_agent.optimization.metrics import Metric
 
-        def _fn(output: Any, expected: Any, example: Any = None) -> float:
+        def fn(output: Any, expected: Any, example: Any = None) -> float:
             ex_criteria = criteria
             input_data: Any = ""
             if example is not None:
@@ -907,7 +907,7 @@ class LLMJudge:
                 raise JudgeError(verdict)
             return verdict.score
 
-        metric = Metric(name, _fn, needs_example=True, on_error=self.on_error)
+        metric = Metric(name, fn, needs_example=True, on_error=self.on_error)
         # So an optimizer can tell that the judge scoring candidates is the one
         # also writing them -- see `Optimizer(proposer_judge=...)`.
         metric.judge = self
@@ -993,7 +993,7 @@ class LLMJudge:
                 name = type(exc).__name__
                 if any(tag in name for tag in ("Authentication", "Permission", "InvalidAPIKey")):
                     logger.error("Judge completion failed with auth/permission error: %s", exc)
-                    _mark_fatal(exc)
+                    mark_fatal(exc)
                     raise
                 if type(exc) in _CONFIGURATION_ERRORS:
                     logger.error(
@@ -1002,12 +1002,12 @@ class LLMJudge:
                         name,
                         exc,
                     )
-                    _mark_fatal(exc)
+                    mark_fatal(exc)
                     raise
                 if (
                     use_schema is not None
                     and self._structured_ok
-                    and _is_structured_output_rejection(exc)
+                    and is_structured_output_rejection(exc)
                 ):
                     # The endpoint refused the structured-output request (an
                     # older model or API version). Free text still works and
@@ -1087,7 +1087,7 @@ class LLMJudge:
         schema-constrained :meth:`~adapt_agent.optimization.providers.ModelProvider.complete_json`
         is used instead.
         """
-        from adapt_agent.optimization.providers import ModelProvider, _accepts_keyword
+        from adapt_agent.optimization.providers import ModelProvider, accepts_keyword
 
         fn = self.complete
         if (
@@ -1101,7 +1101,7 @@ class LLMJudge:
             return fn.complete_json(prompt, schema, system=system)
         if system is None:
             return fn(prompt)
-        if isinstance(fn, ModelProvider) or _accepts_keyword(fn, "system"):
+        if isinstance(fn, ModelProvider) or accepts_keyword(fn, "system"):
             return fn(prompt, system=system)
         # A bare callable that does not accept a ``system`` kwarg: it is
         # used positionally, and the rubric/instructions this call would
@@ -1128,7 +1128,7 @@ _CONFIGURATION_ERRORS = frozenset(
 )
 
 
-def _mark_fatal(exc: BaseException) -> None:
+def mark_fatal(exc: BaseException) -> None:
     """Stamp ``exc`` as fatal to the whole run (``exc.adapt_fatal = True``).
 
     An authentication failure or a missing SDK fails every row identically.
@@ -1142,11 +1142,11 @@ def _mark_fatal(exc: BaseException) -> None:
         pass
 
 
-def _is_bad_request(exc: BaseException) -> bool:
+def is_bad_request(exc: BaseException) -> bool:
     """Whether ``exc`` is an HTTP 400 (the request shape was refused)."""
-    from adapt_agent.optimization.retry import _status_of
+    from adapt_agent.optimization.retry import status_of
 
-    return _status_of(exc) == 400 or "BadRequest" in type(exc).__name__
+    return status_of(exc) == 400 or "BadRequest" in type(exc).__name__
 
 
 #: What a 400 has to mention before it is read as "this endpoint does not do
@@ -1166,14 +1166,14 @@ _STRUCTURED_REJECTION_HINTS = (
 )
 
 
-def _is_structured_output_rejection(exc: BaseException) -> bool:
+def is_structured_output_rejection(exc: BaseException) -> bool:
     """Whether ``exc`` is a 400 that names the structured-output parameter.
 
     Only that downgrades the judge to free text. Downgrading on *any* 400 let
     one oversize row switch the rest of the run to the weaker free-text parser,
     so rows of the same evaluation were graded two different ways.
     """
-    if not _is_bad_request(exc):
+    if not is_bad_request(exc):
         return False
     text = str(exc).lower()
     body = getattr(exc, "body", None)
@@ -1185,7 +1185,7 @@ def _is_structured_output_rejection(exc: BaseException) -> bool:
 # -- parsing / formatting helpers ---------------------------------------------
 
 
-def _stringify(value: Any) -> str:
+def stringify(value: Any) -> str:
     if isinstance(value, str):
         return value
     try:
@@ -1196,7 +1196,7 @@ def _stringify(value: Any) -> str:
 
 #: Fence tag names used to delimit untrusted data. A payload that contains one of
 #: these tags (e.g. a closing ``</response>``) could otherwise break out of its
-#: fence, so :func:`_fence` neutralizes them in the content.
+#: fence, so :func:`fence` neutralizes them in the content.
 _FENCE_LABELS = (
     "input",
     "response",
@@ -1221,7 +1221,7 @@ _FENCE_TAG_RE = re.compile(
 )
 
 
-def _fence(label: str, text: str) -> str:
+def fence(label: str, text: str) -> str:
     """Wrap untrusted ``text`` in delimited ``<label>...</label>`` fences.
 
     The surrounding system prompt declares that fenced content is data, never
@@ -1235,20 +1235,20 @@ def _fence(label: str, text: str) -> str:
     return f"\n<{label}>\n{safe}\n</{label}>\n"
 
 
-def _reference_block(expected: Any) -> str:
+def reference_block(expected: Any) -> str:
     if expected is None:
         return ""
-    return _fence("reference", _stringify(expected))
+    return fence("reference", stringify(expected))
 
 
-def _criteria_block(criteria: str | None) -> str:
+def criteria_block(criteria: str | None) -> str:
     """Fence task criteria too: they can come from a dataset row, not the operator."""
     if not criteria:
         return ""
-    return f"\nTASK-SPECIFIC CRITERIA:{_fence('criteria', _stringify(criteria))}"
+    return f"\nTASK-SPECIFIC CRITERIA:{fence('criteria', stringify(criteria))}"
 
 
-def _scan_balanced_object(text: str) -> str | None:
+def scan_balanced_object(text: str) -> str | None:
     """Return the FIRST balanced ``{...}`` object substring, or None.
 
     A brace-depth scanner that respects JSON string literals and escapes, so a
@@ -1284,7 +1284,7 @@ def _scan_balanced_object(text: str) -> str | None:
     return None
 
 
-def _top_level_objects(text: str) -> list[tuple[int, int]]:
+def top_level_objects(text: str) -> list[tuple[int, int]]:
     """``(start, end)`` spans of every balanced top-level ``{...}`` in ``text``."""
     spans: list[tuple[int, int]] = []
     start = -1
@@ -1326,7 +1326,7 @@ _JSON_DECODER = json.JSONDecoder()
 _MAX_VERDICT_CANDIDATES = 256
 
 
-def _with_score_key(obj: Any) -> dict[str, Any] | None:
+def with_score_key(obj: Any) -> dict[str, Any] | None:
     """``obj`` with its verdict keys lower-cased, if it is a dict carrying a score."""
     if not isinstance(obj, dict):
         return None
@@ -1345,7 +1345,7 @@ def _with_score_key(obj: Any) -> dict[str, Any] | None:
 _VERDICT_TAIL_RE = re.compile(r"[ \t`.;,!)\]}\"']*(?:</[\w:-]+>)?[ \t`.;,!)\]}\"']*(?:\r?\n|\Z)")
 
 
-def _verdict_objects(text: str) -> list[tuple[dict[str, Any], int]]:
+def verdict_objects(text: str) -> list[tuple[dict[str, Any], int]]:
     """Every JSON object in ``text`` that carries a ``score``, outermost first.
 
     Returned with the offset just past each. Each ``{`` is tried as the start of an object with ``raw_decode``, so an
@@ -1364,27 +1364,27 @@ def _verdict_objects(text: str) -> list[tuple[dict[str, Any], int]]:
             obj, end = _JSON_DECODER.raw_decode(text, start)
         except ValueError:
             continue
-        verdict = _with_score_key(obj)
+        verdict = with_score_key(obj)
         if verdict is not None:
             found.append((verdict, end))
             covered = end
     if found:
         return found
     # Not JSON, but perhaps a Python-style dict: single quotes, a trailing comma.
-    for start, end in _top_level_objects(text)[-8:]:
+    for start, end in top_level_objects(text)[-8:]:
         if end - start > 20_000:
             continue
         try:
             literal = ast.literal_eval(text[start:end])
         except (ValueError, SyntaxError, MemoryError, RecursionError):
             continue
-        verdict = _with_score_key(literal)
+        verdict = with_score_key(literal)
         if verdict is not None:
             found.append((verdict, end))
     return found
 
 
-def _extract_verdict(text: str) -> dict[str, Any] | None:
+def extract_verdict(text: str) -> dict[str, Any] | None:
     """The grading verdict in a free-text reply, or ``None``.
 
     The verdict is a JSON object carrying a ``score``. Reasoning before it, a
@@ -1397,8 +1397,8 @@ def _extract_verdict(text: str) -> dict[str, Any] | None:
     object with words after it on the same line: that is a sentence about a
     score, not a verdict.
     """
-    stripped = _strip_fences(text)
-    found = _verdict_objects(stripped)
+    stripped = strip_fences(text)
+    found = verdict_objects(stripped)
     if not found:
         return None
     last, end = found[-1]
@@ -1410,9 +1410,9 @@ def _extract_verdict(text: str) -> dict[str, Any] | None:
     return last
 
 
-def _extract_json(text: str) -> dict[str, Any] | None:
+def extract_json(text: str) -> dict[str, Any] | None:
     """Best-effort extraction of the first JSON object from a completion."""
-    text = _strip_fences(text)
+    text = strip_fences(text)
     # Fast path: the whole string is JSON.
     try:
         obj = json.loads(text)
@@ -1420,7 +1420,7 @@ def _extract_json(text: str) -> dict[str, Any] | None:
     except Exception:
         pass
     # Otherwise locate the first *balanced* {...} object (ignores trailing prose).
-    span = _scan_balanced_object(text)
+    span = scan_balanced_object(text)
     if span is None:
         return None
     try:
@@ -1430,7 +1430,7 @@ def _extract_json(text: str) -> dict[str, Any] | None:
         return None
 
 
-def _strip_fences(text: str) -> str:
+def strip_fences(text: str) -> str:
     """Remove ```json ... ``` / ``` ... ``` markdown fences if present."""
     stripped = text.strip()
     if stripped.startswith("```"):
@@ -1440,7 +1440,7 @@ def _strip_fences(text: str) -> str:
     return stripped.strip()
 
 
-def _first_number(text: str) -> float | None:
+def first_number(text: str) -> float | None:
     match = re.search(r"-?\d+(?:\.\d+)?", text)
     return float(match.group(0)) if match else None
 
@@ -1460,11 +1460,11 @@ class _StatedScale(float):
     """A score whose own text stated its scale (``8/10``, ``0.8 out of 1``).
 
     Already rescaled to the judge's range; the marker tells
-    :func:`_parse_score` there is nothing ambiguous left about it.
+    :func:`parse_score` there is nothing ambiguous left about it.
     """
 
 
-def _scaled(match: re.Match[str], scale: int) -> float:
+def scaled(match: re.Match[str], scale: int) -> float:
     """The match's value on ``0..scale``; ``n/m`` is rescaled from ``0..m``."""
     value = float(match.group(1))
     denominator = match.group(2)
@@ -1473,7 +1473,7 @@ def _scaled(match: re.Match[str], scale: int) -> float:
     return value
 
 
-def _labeled_or_bare_score(text: str, scale: int) -> float | None:
+def labeled_or_bare_score(text: str, scale: int) -> float | None:
     """Extract a numeric score from free text.
 
     An explicitly labeled rating wins over any other number in the prose, and
@@ -1486,12 +1486,12 @@ def _labeled_or_bare_score(text: str, scale: int) -> float | None:
     """
     labeled = list(_LABELED_SCORE_RE.finditer(text))
     if labeled:
-        value = _scaled(labeled[-1], scale)
+        value = scaled(labeled[-1], scale)
         return value if 0.0 <= value <= scale else None
     bare = _BARE_SCORE_RE.search(text)
     if bare is None:
         return None
-    value = _scaled(bare, scale)
+    value = scaled(bare, scale)
     return value if 0.0 <= value <= scale else None
 
 
@@ -1519,7 +1519,7 @@ _RATING_LEAD_RE = re.compile(
 _EMPHASIS_RE = re.compile(r"[*_`#>]+")
 
 
-def _line_rating(match: re.Match[str] | None, scale: int) -> float | None:
+def line_rating(match: re.Match[str] | None, scale: int) -> float | None:
     if match is None:
         return None
     number, denominator = (
@@ -1531,7 +1531,7 @@ def _line_rating(match: re.Match[str] | None, scale: int) -> float | None:
     return value if 0.0 <= value <= scale else None
 
 
-def _standalone_score(text: str, scale: int) -> float | None:
+def standalone_score(text: str, scale: int) -> float | None:
     """The score of a reply whose rating stands on its own, else ``None``.
 
     Accepted: a reply that is *only* a rating (``"8"``, ``"8/10"``,
@@ -1543,24 +1543,24 @@ def _standalone_score(text: str, scale: int) -> float | None:
     A number in the middle of prose is not a verdict: ``lists 3 cities but
     only 1 is right`` is not a 3 (see :meth:`LLMJudge.score`).
     """
-    plain = _EMPHASIS_RE.sub("", _strip_fences(text)).strip()
+    plain = _EMPHASIS_RE.sub("", strip_fences(text)).strip()
     match = _STANDALONE_SCORE_RE.match(plain)
     if match is not None:
-        value = _scaled(match, scale)
+        value = scaled(match, scale)
         return value if 0.0 <= value <= scale else None
     lines = [line.strip() for line in plain.splitlines() if line.strip()]
     if not lines:
         return None
-    first = _line_rating(_RATING_LINE_RE.match(lines[0]), scale)
+    first = line_rating(_RATING_LINE_RE.match(lines[0]), scale)
     if first is None:
-        first = _line_rating(_RATING_LEAD_RE.match(lines[0]), scale)
-    last = _line_rating(_RATING_LINE_RE.match(lines[-1]), scale) if len(lines) > 1 else None
+        first = line_rating(_RATING_LEAD_RE.match(lines[0]), scale)
+    last = line_rating(_RATING_LINE_RE.match(lines[-1]), scale) if len(lines) > 1 else None
     if first is not None and last is not None and first != last:
         return None
     return first if first is not None else last
 
 
-def _parse_score(
+def parse_score(
     raw: Any, scale: int, is_normalized: bool = False, *, allow_bool: bool = True
 ) -> tuple[float | None, str | None]:
     """Normalize a raw model score to ``[0, 1]``; ``(None, why)`` when it is unusable.
@@ -1596,7 +1596,7 @@ def _parse_score(
         match = _BARE_SCORE_RE.search(raw)
         if match is None:
             return None, "unparseable"
-        value = _scaled(match, top)
+        value = scaled(match, top)
         stated = isinstance(value, _StatedScale)
     else:
         return None, "unparseable"
@@ -1609,9 +1609,9 @@ def _parse_score(
     return value / top, None
 
 
-def _normalize_score(raw: Any, scale: int, default: float, is_normalized: bool = False) -> float:
-    """:func:`_parse_score`, with ``default`` for a score that cannot be used."""
-    value, _problem = _parse_score(raw, scale, is_normalized)
+def normalize_score(raw: Any, scale: int, default: float, is_normalized: bool = False) -> float:
+    """:func:`parse_score`, with ``default`` for a score that cannot be used."""
+    value, _problem = parse_score(raw, scale, is_normalized)
     return default if value is None else value
 
 
@@ -1635,7 +1635,7 @@ _PROSE_WINNER_RES = (
 )
 
 
-def _prose_winner(text: str) -> str | None:
+def prose_winner(text: str) -> str | None:
     """The winner a prose verdict names, or ``None`` when it names none or both.
 
     Only explicit "X is better"-shaped statements count. A reply that names
@@ -1648,14 +1648,14 @@ def _prose_winner(text: str) -> str | None:
     return found.pop() if len(found) == 1 else None
 
 
-def _extract_string_list(text: str, *, key: str) -> list[str]:
+def extract_string_list(text: str, *, key: str) -> list[str]:
     """Pull a list of strings out of a completion under ``key`` (best-effort).
 
     Accepts a JSON object ``{"<key>": [...]}``, a bare JSON array, or falls back
     to splitting numbered/bulleted lines.
     """
-    cleaned = _strip_fences(text)
-    parsed = _extract_json(cleaned)
+    cleaned = strip_fences(text)
+    parsed = extract_json(cleaned)
     candidates: Any = None
     if isinstance(parsed, dict):
         candidates = parsed.get(key)
@@ -1686,10 +1686,10 @@ def _extract_string_list(text: str, *, key: str) -> list[str]:
     return items
 
 
-def _extract_tool_suggestions(text: str, n: int) -> list[dict[str, Any]]:
+def extract_tool_suggestions(text: str, n: int) -> list[dict[str, Any]]:
     """Parse ``{"tools": [{name, description, rationale}, ...]}`` (best-effort)."""
-    cleaned = _strip_fences(text)
-    parsed = _extract_json(cleaned)
+    cleaned = strip_fences(text)
+    parsed = extract_json(cleaned)
     raw_list: Any = None
     if isinstance(parsed, dict):
         raw_list = parsed.get("tools")
@@ -1721,7 +1721,7 @@ def _extract_tool_suggestions(text: str, n: int) -> list[dict[str, Any]]:
     return out
 
 
-def _render_failures(failures: list[dict[str, Any]]) -> str:
+def render_failures(failures: list[dict[str, Any]]) -> str:
     """Render failure records with every field fenced as data.
 
     Each record is a ``<failure index="n">`` fence whose fields are fenced in
@@ -1733,14 +1733,14 @@ def _render_failures(failures: list[dict[str, Any]]) -> str:
     blocks: list[str] = []
     for i, f in enumerate(failures, 1):
         parts = [
-            "INPUT:" + _fence("input", _stringify(f.get("input"))),
-            "PRODUCED:" + _fence("produced", _stringify(f.get("output"))),
+            "INPUT:" + fence("input", stringify(f.get("input"))),
+            "PRODUCED:" + fence("produced", stringify(f.get("output"))),
         ]
         if f.get("expected") is not None:
-            parts.append("EXPECTED:" + _fence("expected", _stringify(f.get("expected"))))
+            parts.append("EXPECTED:" + fence("expected", stringify(f.get("expected"))))
         if f.get("critique"):
-            parts.append("CRITIQUE:" + _fence("critique", _stringify(f["critique"])))
-        # Not `_fence`: the fields inside are already neutralized one by one,
+            parts.append("CRITIQUE:" + fence("critique", stringify(f["critique"])))
+        # Not `fence`: the fields inside are already neutralized one by one,
         # and their own fence tags must survive.
         inner = "".join(parts).strip("\n")
         blocks.append(f'\n<failure index="{i}">\n{inner}\n</failure>\n')

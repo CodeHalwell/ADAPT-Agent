@@ -84,7 +84,7 @@ from adapt_agent.core.middleware import Middleware
 from adapt_agent.core.policy import PolicyEnforcer
 from adapt_agent.core.types import Agent, AgentState
 from adapt_agent.exceptions import AdapterError, SecurityBlockedError
-from adapt_agent.integrations._common import _end_trace_error, gate_view, record_refusal
+from adapt_agent.integrations._common import end_trace_error, gate_view, record_refusal
 from adapt_agent.observability import AgentObserver
 from adapt_agent.security.firewall import Firewall
 
@@ -93,7 +93,7 @@ from adapt_agent.security.firewall import Firewall
 Runner = Callable[..., Any]
 
 
-def _resolve_result(value: Any, timeout: float | None = None) -> Any:
+def resolve_result(value: Any, timeout: float | None = None) -> Any:
     """Materialise a sync/async framework result into a concrete value.
 
     * Coroutines are run to completion on the calling thread's own long-lived
@@ -117,7 +117,7 @@ def _resolve_result(value: Any, timeout: float | None = None) -> Any:
         # right reading of a sync call, so `__iter__` wins here.
         if isinstance(value, Iterable):
             return list(value)
-        return _run_coro(_drain_async_gen(value), value, timeout)
+        return run_coro(drain_async_gen(value), value, timeout)
     if inspect.isawaitable(value):
         # Through the async resolver rather than a bare await, for two reasons.
         # The awaited value may itself be a stream -- an async run method often
@@ -125,16 +125,16 @@ def _resolve_result(value: Any, timeout: float | None = None) -> Any:
         # same task as the await. Sharing the resolver also stops the sync and
         # async paths drifting apart, which is how this bug reached only one of
         # them.
-        return _run_coro(_aresolve_result(value), value, timeout)
+        return run_coro(aresolve_result(value), value, timeout)
     if inspect.isgenerator(value):
         return list(value)
     return value
 
 
-async def _aresolve_result(value: Any) -> Any:
+async def aresolve_result(value: Any) -> Any:
     """Await/drain a framework result *inside the caller's event loop*.
 
-    The async counterpart of :func:`_resolve_result`. Because the caller already
+    The async counterpart of :func:`resolve_result`. Because the caller already
     owns a running loop, nothing is blocked and no new loop is created -- so
     ``contextvars`` set by the caller (OpenTelemetry's active span, request-scoped
     state) remain visible to the framework call.
@@ -146,7 +146,7 @@ async def _aresolve_result(value: Any) -> Any:
         # stream rather than being one, and stopping at the first await handed
         # the live generator to output screening -- which found no text, and to
         # the caller, which got a generator where the envelope documents a list.
-        return await _aresolve_result(await value)
+        return await aresolve_result(await value)
     if inspect.isgenerator(value):
         # In a worker: a sync generator from a streaming SDK does blocking work
         # *between* yields, so draining it here would stall the loop even though
@@ -155,11 +155,11 @@ async def _aresolve_result(value: Any) -> Any:
     return value
 
 
-async def _await(value: Any) -> Any:
+async def await_value(value: Any) -> Any:
     return await value
 
 
-async def _drain_async_gen(gen: Any) -> list[Any]:
+async def drain_async_gen(gen: Any) -> list[Any]:
     return [item async for item in gen]
 
 
@@ -175,7 +175,7 @@ class _RunTimeout(TimeoutError):
         self.stuck = stuck
 
 
-def _timeout_error(timeout: float, *, stuck: bool, sync: bool) -> _RunTimeout:
+def timeout_error(timeout: float, *, stuck: bool, sync: bool) -> _RunTimeout:
     if not stuck:
         return _RunTimeout(
             f"The agent run did not finish within {timeout} seconds and was cancelled. "
@@ -194,7 +194,7 @@ def _timeout_error(timeout: float, *, stuck: bool, sync: bool) -> _RunTimeout:
     )
 
 
-async def _settle_cancelled(task: "asyncio.Future[Any]") -> bool:
+async def settle_cancelled(task: "asyncio.Future[Any]") -> bool:
     """Cancel ``task`` and wait, for a bounded time, until it has unwound."""
     task.cancel()
     await asyncio.wait({task}, timeout=CANCEL_GRACE_SECONDS)
@@ -205,7 +205,7 @@ async def _settle_cancelled(task: "asyncio.Future[Any]") -> bool:
     return True
 
 
-async def _run_bounded(coro: Any, timeout: float, *, sync: bool = False) -> Any:
+async def run_bounded(coro: Any, timeout: float, *, sync: bool = False) -> Any:
     """Await ``coro`` for at most ``timeout`` seconds, then cancel it.
 
     Unlike ``asyncio.wait_for`` the wait for the cancellation to land is itself
@@ -217,15 +217,15 @@ async def _run_bounded(coro: Any, timeout: float, *, sync: bool = False) -> Any:
         done, _ = await asyncio.wait({task}, timeout=timeout)
     except BaseException:
         # The caller was cancelled: the run must not outlive it un-awaited.
-        await _settle_cancelled(task)
+        await settle_cancelled(task)
         raise
     if done:
         return task.result()
-    stopped = await _settle_cancelled(task)
-    raise _timeout_error(timeout, stuck=not stopped, sync=sync)
+    stopped = await settle_cancelled(task)
+    raise timeout_error(timeout, stuck=not stopped, sync=sync)
 
 
-def _discard_inherited(loop: asyncio.AbstractEventLoop) -> None:
+def discard_inherited(loop: asyncio.AbstractEventLoop) -> None:
     """Close a loop inherited through ``fork`` without touching the parent's.
 
     The child shares the parent's epoll instance: a normal ``close`` would
@@ -253,13 +253,13 @@ def _discard_inherited(loop: asyncio.AbstractEventLoop) -> None:
 _INHERITED: list[Any] = []
 
 
-def _dispose(loop: asyncio.AbstractEventLoop, pid: int) -> None:
+def dispose(loop: asyncio.AbstractEventLoop, pid: int) -> None:
     """Cancel whatever is left on ``loop`` and close it. Never raises."""
     try:
         if loop.is_closed():
             return
         if pid != os.getpid():
-            _discard_inherited(loop)
+            discard_inherited(loop)
             return
         if loop.is_running():
             return
@@ -347,7 +347,7 @@ class _ThreadLoop:
         nested, self.nested = self.nested, None
         if nested is not None and self.pid == os.getpid():
             nested.stop()
-        _dispose(self.loop, self.pid)
+        dispose(self.loop, self.pid)
 
     def __del__(self) -> None:  # the owning thread ended, or the loop was replaced
         self.close()
@@ -408,7 +408,7 @@ class _Bridge:
         """Run ``coro`` on this thread's loop and return its result."""
         mine = self._mine()
         loop = mine.loop
-        main = loop.create_task(coro if timeout is None else _run_bounded(coro, timeout, sync=True))
+        main = loop.create_task(coro if timeout is None else run_bounded(coro, timeout, sync=True))
         try:
             return loop.run_until_complete(main)
         except _RunTimeout as exc:
@@ -463,7 +463,7 @@ class _Bridge:
         loops, self._all = list(self._all), weakref.WeakSet()
         for mine in loops:
             mine.nested = None
-            _discard_inherited(mine.loop)
+            discard_inherited(mine.loop)
         self._local = threading.local()
 
 
@@ -471,7 +471,7 @@ class _Bridge:
 _BRIDGE = _Bridge()
 
 
-def _run_coro(coro: Any, source: Any = None, timeout: float | None = None) -> Any:
+def run_coro(coro: Any, source: Any = None, timeout: float | None = None) -> Any:
     try:
         running = asyncio.get_running_loop()
     except RuntimeError:
@@ -488,7 +488,7 @@ def _run_coro(coro: Any, source: Any = None, timeout: float | None = None) -> An
     # by calling the run method and is now never awaited; without this Python
     # emits a spurious "coroutine was never awaited" RuntimeWarning that
     # points at the framework rather than at the real problem below.
-    _close_unawaited(source)
+    close_unawaited(source)
     raise AdapterError(
         "Cannot synchronously run an async agent from inside a running event "
         "loop. Use `await agent.aexecute(...)` (the async twin of execute, "
@@ -498,7 +498,7 @@ def _run_coro(coro: Any, source: Any = None, timeout: float | None = None) -> An
     )
 
 
-def _close_unawaited(value: Any) -> None:
+def close_unawaited(value: Any) -> None:
     """Release a coroutine that will now never be awaited.
 
     A coroutine must be closed explicitly or Python emits "coroutine was never
@@ -508,7 +508,7 @@ def _close_unawaited(value: Any) -> None:
     An **async generator has no synchronous ``close()``** -- only ``aclose()``,
     itself a coroutine that cannot be awaited from here. That is deliberately
     fine: one reaching this path has never been started, because
-    :func:`_resolve_result` raises before iterating it, so it holds no suspended
+    :func:`resolve_result` raises before iterating it, so it holds no suspended
     frame and needs no finalization. Scheduling an ``aclose()`` task into a loop
     that is about to unwind would trade a warning we do not have for a
     "Task was destroyed but it is pending" that we would. Asserted by
@@ -523,7 +523,7 @@ def _close_unawaited(value: Any) -> None:
         # framework's run method.
         for held in list(value.cr_frame.f_locals.values()):
             if inspect.iscoroutine(held):
-                _close_unawaited(held)
+                close_unawaited(held)
     close = getattr(value, "close", None)
     if callable(close):
         try:
@@ -912,7 +912,7 @@ class _GovernedAgent:
         try:
             self._adapter._screen_run_content(run_kwargs)
             raw = self._adapter._call_runner(self._runner, payload, **run_kwargs)
-            result = _resolve_result(raw, self._adapter.run_timeout)
+            result = resolve_result(raw, self._adapter.run_timeout)
         except BaseException as exc:  # close the span on KeyboardInterrupt too
             self._trace_error(trace_id, exc)
             raise
@@ -952,7 +952,7 @@ class _GovernedAgent:
             if timeout is None:
                 result = await self._arun(payload, run_kwargs)
             else:
-                result = await _run_bounded(self._arun(payload, run_kwargs), timeout)
+                result = await run_bounded(self._arun(payload, run_kwargs), timeout)
         except BaseException as exc:
             # BaseException, not Exception: `asyncio.CancelledError` derives from
             # BaseException, so a cancelled request would otherwise leave the
@@ -963,7 +963,7 @@ class _GovernedAgent:
 
     async def _arun(self, payload: Any, run_kwargs: dict[str, Any]) -> Any:
         raw = await self._acall_runner(payload, **run_kwargs)
-        return await _aresolve_result(raw)
+        return await aresolve_result(raw)
 
     async def _acall_runner(self, payload: Any, **run_kwargs: Any) -> Any:
         """Invoke the async-preferred runner without blocking the caller's loop.
@@ -995,7 +995,7 @@ class _GovernedAgent:
 
     def _before(self, input_data: Any) -> tuple[str, Any]:
         """Stages 1-3: input screening, policy, pre-middleware. Opens the trace."""
-        payload = _drive(self._input_stages(input_data), self._adapter._screen_input)
+        payload = drive(self._input_stages(input_data), self._adapter._screen_input)
         return self._open_trace(), payload
 
     async def _abefore(self, input_data: Any) -> tuple[str, Any]:
@@ -1003,9 +1003,9 @@ class _GovernedAgent:
         adapter = self._adapter
         stages = self._input_stages(input_data)
         if adapter.firewall is None and adapter.defense is None:
-            payload = _drive(stages, adapter._screen_input)  # nothing to scan: no hop
+            payload = drive(stages, adapter._screen_input)  # nothing to scan: no hop
         else:
-            payload = await _adrive(stages, adapter._screen_input)
+            payload = await adrive(stages, adapter._screen_input)
         return self._open_trace(), payload
 
     def _open_trace(self) -> str:
@@ -1109,7 +1109,7 @@ class _GovernedAgent:
 
     def _trace_error(self, trace_id: str, exc: BaseException) -> None:
         if self._adapter.observer is not None:
-            _end_trace_error(self._adapter.observer, trace_id, exc)
+            end_trace_error(self._adapter.observer, trace_id, exc)
 
     def _refused(self, threats: list[str], *, stage: str) -> None:
         """Tell the observer about a refusal made before any span was opened.
@@ -1133,7 +1133,7 @@ class _GovernedAgent:
         result echoes it (see :meth:`GovernedAdapter._output_view`).
         """
         try:
-            result = _drive(self._output_stages(result, input_data), self._adapter._screen_output)
+            result = drive(self._output_stages(result, input_data), self._adapter._screen_output)
         except BaseException as exc:  # CancelledError derives from BaseException
             self._trace_error(trace_id, exc)
             raise
@@ -1147,9 +1147,9 @@ class _GovernedAgent:
         stages = self._output_stages(result, input_data)
         try:
             if adapter.firewall is None:
-                result = _drive(stages, adapter._screen_output)  # nothing to scan: no hop
+                result = drive(stages, adapter._screen_output)  # nothing to scan: no hop
             else:
-                result = await _adrive(stages, adapter._screen_output)
+                result = await adrive(stages, adapter._screen_output)
         except BaseException as exc:
             self._trace_error(trace_id, exc)
             raise
@@ -1184,7 +1184,7 @@ class _GovernedAgent:
         output_payload = result if isinstance(result, dict) else GovernedEnvelope(result=result)
         state = adapter.extract_state(output_payload)
         self._last_state = state
-        _remember_state(self, state)
+        remember_state(self, state)
         return output_payload
 
     def get_state(self) -> AgentState:
@@ -1196,7 +1196,7 @@ class _GovernedAgent:
         its own run rather than whichever request happened to finish last. From
         a context that has run nothing, it is the last run to finish overall.
         """
-        mine = _recalled_state(self)
+        mine = recalled_state(self)
         return self._last_state if mine is None else mine
 
 
@@ -1210,7 +1210,7 @@ _RUN_STATES: contextvars.ContextVar[tuple[tuple[int, Any, AgentState], ...]] = (
 _MAX_REMEMBERED = 32
 
 
-def _remember_state(agent: Any, state: AgentState) -> None:
+def remember_state(agent: Any, state: AgentState) -> None:
     key = id(agent)
     try:
         ref: Any = weakref.ref(agent)
@@ -1220,7 +1220,7 @@ def _remember_state(agent: Any, state: AgentState) -> None:
     _RUN_STATES.set((*kept[-(_MAX_REMEMBERED - 1) :], (key, ref, state)))
 
 
-def _recalled_state(agent: Any) -> AgentState | None:
+def recalled_state(agent: Any) -> AgentState | None:
     key = id(agent)
     for entry_key, ref, state in _RUN_STATES.get():
         if entry_key == key and ref() is agent:
@@ -1228,7 +1228,7 @@ def _recalled_state(agent: Any) -> AgentState | None:
     return None
 
 
-def _drive(stages: Generator[Any, list[str], Any], scan: Callable[[Any], list[str]]) -> Any:
+def drive(stages: Generator[Any, list[str], Any], scan: Callable[[Any], list[str]]) -> Any:
     """Run governance ``stages`` to completion, scanning inline."""
     try:
         payload = next(stages)
@@ -1238,7 +1238,7 @@ def _drive(stages: Generator[Any, list[str], Any], scan: Callable[[Any], list[st
         return done.value
 
 
-async def _adrive(stages: Generator[Any, list[str], Any], scan: Callable[[Any], list[str]]) -> Any:
+async def adrive(stages: Generator[Any, list[str], Any], scan: Callable[[Any], list[str]]) -> Any:
     """Run governance ``stages`` to completion, scanning in a worker thread."""
     try:
         payload = next(stages)
@@ -1255,7 +1255,7 @@ __all__ = [
     "GovernedAdapter",
     "GovernedEnvelope",
     "_GovernedAgent",
-    "_aresolve_result",
+    "aresolve_result",
     "_extract_prompt",
     "_extract_texts",
 ]

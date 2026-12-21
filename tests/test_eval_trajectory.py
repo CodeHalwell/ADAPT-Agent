@@ -31,7 +31,7 @@ from adapt_agent.optimization.trajectory import (
 )
 
 
-def _calls(trajectory: Trajectory) -> list[tuple[str, dict]]:
+def calls(trajectory: Trajectory) -> list[tuple[str, dict]]:
     return [(c.name, c.arguments) for c in trajectory.tool_calls]
 
 
@@ -48,7 +48,7 @@ def test_custom_dict_form_is_extracted() -> None:
         "steps": 3,
     }
     trajectory = extract_trajectory(result)
-    assert _calls(trajectory) == [("search", {"q": "weather"}), ("fetch", {"url": "u"})]
+    assert calls(trajectory) == [("search", {"q": "weather"}), ("fetch", {"url": "u"})]
     assert trajectory.tool_calls[0].result == "r1"
     assert trajectory.steps == 3
 
@@ -66,7 +66,7 @@ def test_openai_chat_completions_messages_pair_results_by_id() -> None:
         {"role": "assistant", "content": "done"},
     ]
     trajectory = extract_trajectory({"messages": messages})
-    assert _calls(trajectory) == [("s", {"a": 1})]
+    assert calls(trajectory) == [("s", {"a": 1})]
     assert trajectory.tool_calls[0].result == "found"
     assert trajectory.steps == 2
 
@@ -88,35 +88,37 @@ _RUN = Trajectory(
 )
 
 
-def _row(**meta: object) -> Example:
+def make_row(**meta: object) -> Example:
     return Example(inputs="q", expected="a", metadata=dict(meta))
 
 
 def test_tool_called_fixed_name_and_row_declared() -> None:
-    assert tool_called("fetch")(_RUN, None, _row()) == 1.0
-    assert tool_called("delete")(_RUN, None, _row()) == 0.0
-    assert tool_called("search", min_times=3)(_RUN, None, _row()) == 0.0
-    row = _row(expected_tools=["search", "missing"])
+    assert tool_called("fetch")(_RUN, None, make_row()) == 1.0
+    assert tool_called("delete")(_RUN, None, make_row()) == 0.0
+    assert tool_called("search", min_times=3)(_RUN, None, make_row()) == 0.0
+    row = make_row(expected_tools=["search", "missing"])
     assert tool_called()(_RUN, None, row) == 0.5
 
 
 def test_args_match_is_a_subset_with_text_matchers() -> None:
     metric = tool_call_args_match()
     # Subset (extra `limit` ignored) and normalised text (case, edge punctuation).
-    row = _row(expected_tools=[{"name": "search", "args": {"q": "weather in paris."}}])
+    row = make_row(expected_tools=[{"name": "search", "args": {"q": "weather in paris."}}])
     assert metric(_RUN, None, row) == 1.0
-    row = _row(
+    row = make_row(
         expected_tools=[{"name": "search", "args": {"q": {"$check": "contains", "value": "paris"}}}]
     )
     assert metric(_RUN, None, row) == 1.0
-    row = _row(expected_tools=[{"name": "search", "args": {"q": "Berlin"}}])
+    row = make_row(expected_tools=[{"name": "search", "args": {"q": "Berlin"}}])
     assert metric(_RUN, None, row) == 0.0
     # Each actual call satisfies one expectation only.
-    row = _row(expected_tools=[{"name": "fetch", "args": {}}, {"name": "fetch", "args": {}}])
+    row = make_row(expected_tools=[{"name": "fetch", "args": {}}, {"name": "fetch", "args": {}}])
     assert metric(_RUN, None, row) == 0.5
     # A bool expectation does not match an int argument.
     run = Trajectory([ToolCall("t", {"flag": 1})])
-    assert metric(run, None, _row(expected_tools=[{"name": "t", "args": {"flag": True}}])) == 0.0
+    assert (
+        metric(run, None, make_row(expected_tools=[{"name": "t", "args": {"flag": True}}])) == 0.0
+    )
 
 
 @pytest.mark.parametrize(
@@ -134,31 +136,33 @@ def test_args_match_is_a_subset_with_text_matchers() -> None:
     ],
 )
 def test_tool_sequence_modes(mode: str, expected_tools: list[str], score: float) -> None:
-    assert tool_sequence(mode=mode)(_RUN, None, _row(expected_tools=expected_tools)) == score
+    assert tool_sequence(mode=mode)(_RUN, None, make_row(expected_tools=expected_tools)) == score
 
 
 def test_tool_sequence_can_check_arguments() -> None:
-    row = _row(expected_tools=[{"name": "search", "args": {"q": "London"}}])
+    row = make_row(expected_tools=[{"name": "search", "args": {"q": "London"}}])
     assert tool_sequence(check_args=True)(_RUN, None, row) == 1.0
-    row = _row(expected_tools=[{"name": "search", "args": {"q": "Rome"}}])
+    row = make_row(expected_tools=[{"name": "search", "args": {"q": "Rome"}}])
     assert tool_sequence(check_args=True)(_RUN, None, row) == 0.0
     assert tool_sequence(check_args=False)(_RUN, None, row) == 1.0
 
 
 def test_forbidden_tools_and_budgets() -> None:
-    assert no_forbidden_tools(["delete_*"])(_RUN, None, _row()) == 1.0
-    assert no_forbidden_tools()(_RUN, None, _row(forbidden_tools=["fet*"])) == 0.0
-    assert tool_call_budget(3)(_RUN, None, _row()) == 1.0
-    assert tool_call_budget(2)(_RUN, None, _row()) == 0.0
-    assert tool_call_budget(max_steps=3)(_RUN, None, _row()) == 0.0
-    assert tool_call_budget()(_RUN, None, _row(max_tool_calls=5, max_steps=4)) == 1.0
+    assert no_forbidden_tools(["delete_*"])(_RUN, None, make_row()) == 1.0
+    assert no_forbidden_tools()(_RUN, None, make_row(forbidden_tools=["fet*"])) == 0.0
+    assert tool_call_budget(3)(_RUN, None, make_row()) == 1.0
+    assert tool_call_budget(2)(_RUN, None, make_row()) == 0.0
+    assert tool_call_budget(max_steps=3)(_RUN, None, make_row()) == 0.0
+    assert tool_call_budget()(_RUN, None, make_row(max_tool_calls=5, max_steps=4)) == 1.0
     with pytest.raises(ValueError, match="step count"):
-        tool_call_budget(max_steps=3)(Trajectory([ToolCall("a")]), None, _row())
+        tool_call_budget(max_steps=3)(Trajectory([ToolCall("a")]), None, make_row())
 
 
 def test_a_row_without_expectations_is_an_error_not_a_pass() -> None:
     harness = EvaluationHarness([tool_sequence()])
-    report = harness.evaluate(lambda x: {"output": "x", "tool_calls": []}, GoldenDataset([_row()]))
+    report = harness.evaluate(
+        lambda x: {"output": "x", "tool_calls": []}, GoldenDataset([make_row()])
+    )
     assert report.score == 0.0
     assert "tool_sequence" in report.results[0].metric_errors
     assert report.n_metric_errors == 1
@@ -257,7 +261,7 @@ def test_langgraph_react_agent_trajectory() -> None:
         graph = create_react_agent(model, [search])
         state = graph.invoke({"messages": [{"role": "user", "content": "weather?"}]})
     trajectory = extract_trajectory(state)
-    assert _calls(trajectory) == [("search", {"q": "weather"})]
+    assert calls(trajectory) == [("search", {"q": "weather"})]
     assert trajectory.tool_calls[0].result == "result for weather"
     assert trajectory.steps == 2
     assert extract_usage(state) == {"input_tokens": 7.0, "output_tokens": 3.0, "total_tokens": 10.0}
@@ -287,7 +291,7 @@ def test_pydantic_ai_trajectory() -> None:
 
     result = agent.run_sync("weather?")
     trajectory = extract_trajectory(result)
-    assert _calls(trajectory) == [("search", {"q": "weather"})]
+    assert calls(trajectory) == [("search", {"q": "weather"})]
     assert trajectory.tool_calls[0].result == "r:weather"
     assert trajectory.steps == 2
     usage = extract_usage(result)
@@ -319,7 +323,7 @@ def test_openai_agents_trajectory() -> None:
     )
     result = Runner.run_sync(agent, "hi")
     trajectory = extract_trajectory(result)
-    assert _calls(trajectory) == [("search", {"q": "weather"})]
+    assert calls(trajectory) == [("search", {"q": "weather"})]
     assert trajectory.tool_calls[0].result == "r:weather"
     assert trajectory.steps == 2
 
@@ -366,7 +370,7 @@ def test_google_adk_trajectory() -> None:
     finally:
         logging.disable(logging.NOTSET)
     trajectory = extract_trajectory(events)
-    assert _calls(trajectory) == [("search", {"q": "weather"})]
+    assert calls(trajectory) == [("search", {"q": "weather"})]
     assert trajectory.tool_calls[0].result == {"body": "r:weather"}
     assert trajectory.steps == 2
 
@@ -383,12 +387,12 @@ def test_microsoft_agent_framework_trajectory() -> None:
             step = self.script.pop(0)
             contents = step if isinstance(step, list) else [af.Content.from_text(step)]
 
-            async def _respond():  # type: ignore[no-untyped-def]
+            async def respond():  # type: ignore[no-untyped-def]
                 return af.ChatResponse(
                     messages=[af.Message(role="assistant", contents=contents)], response_id="r"
                 )
 
-            return _respond()
+            return respond()
 
     @af.tool
     def search(q: str) -> str:
@@ -399,7 +403,7 @@ def test_microsoft_agent_framework_trajectory() -> None:
     agent = af.Agent(FakeClient([[call], "sunny"]), "be nice", name="a", tools=[search])
     response = asyncio.run(agent.run("hi"))
     trajectory = extract_trajectory(response)
-    assert _calls(trajectory) == [("search", {"q": "weather"})]
+    assert calls(trajectory) == [("search", {"q": "weather"})]
     assert trajectory.tool_calls[0].result == "r:weather"
     assert trajectory.steps == 2
 
@@ -429,7 +433,7 @@ def test_claude_agent_sdk_trajectory() -> None:
         ),
     ]
     trajectory = extract_trajectory(stream)
-    assert _calls(trajectory) == [("Read", {"file_path": "/a"})]
+    assert calls(trajectory) == [("Read", {"file_path": "/a"})]
     assert trajectory.tool_calls[0].result == "contents"
     assert trajectory.steps == 2
     assert extract_usage(stream) == {"input_tokens": 5.0, "output_tokens": 2.0, "cost_usd": 0.01}
@@ -447,17 +451,17 @@ def test_an_unconstrained_expectation_does_not_take_the_call_another_one_needs()
     loose_first = [{"name": "search"}, {"name": "search", "args": {"q": "Paris"}}]
     strict_first = list(reversed(loose_first))
     for expected in (loose_first, strict_first):
-        row = _row(expected_tools=expected)
+        row = make_row(expected_tools=expected)
         assert tool_call_args_match()(_TWO_SEARCHES, None, row) == 1.0
         assert tool_sequence(mode="any_order", check_args=True)(_TWO_SEARCHES, None, row) == 1.0
         assert tool_sequence(mode="no_extra", check_args=True)(_TWO_SEARCHES, None, row) == 1.0
 
 
 def test_matching_still_needs_one_real_call_per_expectation() -> None:
-    twice = _row(expected_tools=[{"name": "search", "args": {"q": "Paris"}}] * 2)
+    twice = make_row(expected_tools=[{"name": "search", "args": {"q": "Paris"}}] * 2)
     assert tool_call_args_match()(_TWO_SEARCHES, None, twice) == 0.5
     assert tool_sequence(mode="any_order", check_args=True)(_TWO_SEARCHES, None, twice) == 0.0
-    three = _row(expected_tools=["search", "search", "search"])
+    three = make_row(expected_tools=["search", "search", "search"])
     assert tool_sequence(mode="any_order")(_TWO_SEARCHES, None, three) == 0.0
 
 
@@ -470,7 +474,7 @@ def test_a_chain_of_overlapping_expectations_is_fully_assigned() -> None:
             ToolCall("t", {"a": 1}),
         ]
     )
-    row = _row(
+    row = make_row(
         expected_tools=[
             {"name": "t", "args": {"a": 1}},
             {"name": "t", "args": {"a": 1, "b": 1}},

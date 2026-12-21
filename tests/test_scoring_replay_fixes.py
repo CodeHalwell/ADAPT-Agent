@@ -79,7 +79,7 @@ def test_cli_json_export_detects_drift_in_an_untuned_parameter(tmp_path):
         baseline_fingerprint={"agent.model": fingerprint_value("original")},
     )
     path = tmp_path / "config.json"
-    assert cli._save_tuned_config(result, str(path)) == []
+    assert cli.save_tuned_config(result, str(path)) == []
     assert json.loads(path.read_text())["agent.prompt"] == "tuned"
     agent = SimpleNamespace(snapshot=lambda: {"agent.model": "changed"})
     with pytest.warns(UserWarning, match="agent.model"):

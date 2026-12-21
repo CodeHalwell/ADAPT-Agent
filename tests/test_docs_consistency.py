@@ -42,21 +42,21 @@ _FENCE = re.compile(r"^([ \t]*)(`{3,})[ \t]*([\w+-]*)[^\n]*\n(.*?)^\1\2[ \t]*$",
 _LINK = re.compile(r"(?<!!)\[[^\]\n]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 
 
-def _rel(path: Path) -> str:
+def rel(path: Path) -> str:
     return path.relative_to(ROOT).as_posix()
 
 
-def _param(check: str, path: Path) -> object:
-    reason = KNOWN_FAILURES.get((check, _rel(path)))
+def param(check: str, path: Path) -> object:
+    reason = KNOWN_FAILURES.get((check, rel(path)))
     marks = [pytest.mark.xfail(reason=reason, strict=False)] if reason else []
-    return pytest.param(path, id=_rel(path), marks=marks)
+    return pytest.param(path, id=rel(path), marks=marks)
 
 
-def _params(check: str) -> list[object]:
-    return [_param(check, p) for p in DOC_FILES]
+def params(check: str) -> list[object]:
+    return [param(check, p) for p in DOC_FILES]
 
 
-def _python_blocks(text: str) -> list[tuple[int, str]]:
+def python_blocks(text: str) -> list[tuple[int, str]]:
     blocks = []
     for m in _FENCE.finditer(text):
         indent, lang, body = m.group(1), m.group(3).lower(), m.group(4)
@@ -70,23 +70,23 @@ def _python_blocks(text: str) -> list[tuple[int, str]]:
     return blocks
 
 
-def _prose(text: str) -> str:
+def prose_only(text: str) -> str:
     """The text with fenced code blocks blanked (line numbers preserved)."""
     return _FENCE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
 
 
-@pytest.mark.parametrize("path", _params("compile"))
+@pytest.mark.parametrize("path", params("compile"))
 def test_python_snippets_compile(path: Path) -> None:
     problems = []
-    for line, body in _python_blocks(path.read_text(encoding="utf-8")):
+    for line, body in python_blocks(path.read_text(encoding="utf-8")):
         try:
             ast.parse(body)
         except SyntaxError as exc:
             problems.append(f"line {line}: {exc.msg} (snippet line {exc.lineno})")
-    assert not problems, f"{_rel(path)}: python snippets that do not parse: {problems}"
+    assert not problems, f"{rel(path)}: python snippets that do not parse: {problems}"
 
 
-def _resolve(module: str, name: str | None) -> str | None:
+def resolve(module: str, name: str | None) -> str | None:
     """None if ``module`` (and ``name`` on it) resolve, else what is missing."""
     try:
         mod = importlib.import_module(module)
@@ -104,10 +104,10 @@ def _resolve(module: str, name: str | None) -> str | None:
     return None
 
 
-@pytest.mark.parametrize("path", _params("imports"))
+@pytest.mark.parametrize("path", params("imports"))
 def test_adapt_agent_imports_in_snippets_resolve(path: Path) -> None:
     missing = []
-    for line, body in _python_blocks(path.read_text(encoding="utf-8")):
+    for line, body in python_blocks(path.read_text(encoding="utf-8")):
         try:
             tree = ast.parse(body)
         except SyntaxError:
@@ -115,34 +115,34 @@ def test_adapt_agent_imports_in_snippets_resolve(path: Path) -> None:
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("adapt_agent"):
                 for alias in node.names:
-                    found = _resolve(node.module or "", alias.name)
+                    found = resolve(node.module or "", alias.name)
                     if found:
                         missing.append(f"line {line}: {found}")
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     if alias.name.startswith("adapt_agent"):
-                        found = _resolve(alias.name, None)
+                        found = resolve(alias.name, None)
                         if found:
                             missing.append(f"line {line}: {found}")
-    assert not missing, f"{_rel(path)}: snippets import names that do not exist: {missing}"
+    assert not missing, f"{rel(path)}: snippets import names that do not exist: {missing}"
 
 
-def _slug(heading: str) -> str:
+def slug(heading: str) -> str:
     """The anchor MkDocs' ``toc`` extension (and GitHub) give a heading."""
     text = re.sub(r"`|\*|_(?=\W)|(?<=\W)_", "", heading.strip()).lower()
     text = re.sub(r"[^\w\- ]", "", text)
     return re.sub(r"\s+", "-", text.strip())
 
 
-def _anchors(path: Path) -> set[str]:
-    prose = _prose(path.read_text(encoding="utf-8"))
-    return {_slug(h) for h in re.findall(r"^#{1,6}\s+(.+?)\s*#*\s*$", prose, re.M)}
+def anchors(path: Path) -> set[str]:
+    prose = prose_only(path.read_text(encoding="utf-8"))
+    return {slug(h) for h in re.findall(r"^#{1,6}\s+(.+?)\s*#*\s*$", prose, re.M)}
 
 
-@pytest.mark.parametrize("path", _params("links"))
+@pytest.mark.parametrize("path", params("links"))
 def test_relative_links_resolve(path: Path) -> None:
     broken = []
-    prose = _prose(path.read_text(encoding="utf-8"))
+    prose = prose_only(path.read_text(encoding="utf-8"))
     for target in _LINK.findall(prose):
         if re.match(r"[a-z][a-z0-9+.-]*:", target):  # http:, https:, mailto:, ...
             continue
@@ -151,13 +151,13 @@ def test_relative_links_resolve(path: Path) -> None:
         if not dest.exists():
             broken.append(target)
             continue
-        if anchor and dest.suffix == ".md" and anchor not in _anchors(dest):
+        if anchor and dest.suffix == ".md" and anchor not in anchors(dest):
             broken.append(f"{target} (no such heading)")
-    assert not broken, f"{_rel(path)}: broken relative links: {broken}"
+    assert not broken, f"{rel(path)}: broken relative links: {broken}"
 
 
 @pytest.mark.skipif(sys.version_info < (3, 11), reason="tomllib needs Python 3.11+")
-@pytest.mark.parametrize("path", _params("extras"))
+@pytest.mark.parametrize("path", params("extras"))
 def test_install_extras_exist(path: Path) -> None:
     import tomllib
 
@@ -170,7 +170,7 @@ def test_install_extras_exist(path: Path) -> None:
     for group in re.findall(r"adapt-agent\[([^\]]+)\]", path.read_text(encoding="utf-8")):
         named |= {part.strip() for part in group.split(",")}
     unknown = named - extras - {"extra", "extras", "<extra>", "..."}
-    assert not unknown, f"{_rel(path)} names extras pyproject.toml does not define: {unknown}"
+    assert not unknown, f"{rel(path)} names extras pyproject.toml does not define: {unknown}"
 
 
 #: Names and ids that are retired upstream or here, shown as if current. Kept
@@ -189,7 +189,7 @@ RETIRED: dict[str, str] = {
 }
 
 
-@pytest.mark.parametrize("path", _params("retired"))
+@pytest.mark.parametrize("path", params("retired"))
 def test_no_retired_names(path: Path) -> None:
     text = path.read_text(encoding="utf-8")
     hits = []
@@ -197,12 +197,12 @@ def test_no_retired_names(path: Path) -> None:
         for m in re.finditer(pattern, text):
             line = text[: m.start()].count("\n") + 1
             hits.append(f"line {line}: {m.group(0)!r} -- {why}")
-    assert not hits, f"{_rel(path)}: {hits}"
+    assert not hits, f"{rel(path)}: {hits}"
 
 
 def test_every_doc_page_is_in_the_mkdocs_nav_once() -> None:
     nav = re.findall(r":\s*([\w/.-]+\.md)\s*$", (ROOT / "mkdocs.yml").read_text(), re.M)
-    pages = sorted(_rel(p).removeprefix("docs/") for p in (ROOT / "docs").rglob("*.md"))
+    pages = sorted(rel(p).removeprefix("docs/") for p in (ROOT / "docs").rglob("*.md"))
     assert sorted(nav) == pages, "mkdocs.yml nav must list every docs/ page exactly once"
 
 
@@ -226,17 +226,17 @@ _LIVE_MARKER = "<!-- docs-test: needs-live-model -->"
 LIVE_ONLY_BLOCKS = {"README.md": 1, "docs/quickstart.md": 0, "docs/production.md": 0}
 
 
-def _split_live_blocks(text: str) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+def split_live_blocks(text: str) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
     lines = text.splitlines()
     offline, live = [], []
-    for line, body in _python_blocks(text):
+    for line, body in python_blocks(text):
         # `line` is the fence's own 1-based line; the marker sits directly above.
         before = lines[line - 2].strip() if line >= 2 else ""
         (live if before == _LIVE_MARKER else offline).append((line, body))
     return offline, live
 
 
-def _imports_only(body: str) -> str:
+def imports_only(body: str) -> str:
     import ast
 
     tree = ast.parse(body)
@@ -249,14 +249,14 @@ def test_the_python_on_this_page_runs(page: str, tmp_path: Path) -> None:
     import os
     import subprocess
 
-    offline, live = _split_live_blocks((ROOT / page).read_text(encoding="utf-8"))
+    offline, live = split_live_blocks((ROOT / page).read_text(encoding="utf-8"))
     assert offline, f"{page} has no Python to run"
     assert len(live) == LIVE_ONLY_BLOCKS[page], (
         f"{page} marks {len(live)} block(s) as needing a live model; "
         f"{LIVE_ONLY_BLOCKS[page]} are allowed. Make the new block run offline."
     )
     parts = [(line, body) for line, body in offline]
-    parts += [(line, _imports_only(body)) for line, body in live]
+    parts += [(line, imports_only(body)) for line, body in live]
     script = tmp_path / "page.py"
     script.write_text(
         "\n\n".join(f"# --- {page}, line {line}\n{body}" for line, body in sorted(parts)),
@@ -287,7 +287,7 @@ def test_the_readme_block_that_needs_a_model_matches_the_api() -> None:
         make_default_optimizer,
     )
 
-    _, live = _split_live_blocks((ROOT / "README.md").read_text(encoding="utf-8"))
+    _, live = split_live_blocks((ROOT / "README.md").read_text(encoding="utf-8"))
     ((_, body),) = live
     for call in (
         "LLMJudge(",
@@ -304,7 +304,7 @@ def test_the_readme_block_that_needs_a_model_matches_the_api() -> None:
     assert callable(LLMJudge.as_metric)
 
 
-def _shell_commands(text: str) -> list[tuple[int, list[str]]]:
+def shell_commands(text: str) -> list[tuple[int, list[str]]]:
     """Every `adapt` / `adapt-agent` invocation in the page's shell blocks."""
     import shlex
 
@@ -333,7 +333,7 @@ def test_every_documented_command_line_is_one_the_cli_accepts(page: str, capsys)
     """A flag that was renamed or never existed fails here, not in a reader's terminal."""
     from adapt_agent import cli
 
-    commands = _shell_commands((ROOT / page).read_text(encoding="utf-8"))
+    commands = shell_commands((ROOT / page).read_text(encoding="utf-8"))
     problems = []
     for line, words in commands:
         if any(w in ("|", ">", "<", ";") for w in words):
@@ -354,7 +354,7 @@ def test_every_documented_command_line_is_one_the_cli_accepts(page: str, capsys)
 def test_the_command_line_check_is_not_vacuous() -> None:
     """The pages that teach the CLI must actually contain commands for it to check."""
     found = {
-        page: len(_shell_commands((ROOT / page).read_text(encoding="utf-8")))
+        page: len(shell_commands((ROOT / page).read_text(encoding="utf-8")))
         for page in CLI_CHECKED_PAGES
     }
     assert found["docs/cli.md"] >= 20, found

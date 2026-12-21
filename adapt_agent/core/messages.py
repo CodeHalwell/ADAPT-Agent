@@ -101,7 +101,7 @@ class ToolUseBlock:
             "type": "tool_use",
             "id": self.id,
             "name": self.name,
-            "arguments": _jsonable(dict(self.arguments)),
+            "arguments": jsonable(dict(self.arguments)),
         }
         if self.raw is not None:
             out["raw"] = self.raw
@@ -353,14 +353,14 @@ def messages_from_dicts(data: Iterable[Mapping[str, Any] | Message]) -> list[Mes
     return [item if isinstance(item, Message) else Message.from_dict(item) for item in data]
 
 
-def _jsonable(value: Any) -> Any:
+def jsonable(value: Any) -> Any:
     """``value`` with anything JSON cannot hold turned into text."""
     if value is None or isinstance(value, (str, bool, int, float)):
         return value
     if isinstance(value, Mapping):
-        return {str(k): _jsonable(v) for k, v in value.items()}
+        return {str(k): jsonable(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_jsonable(v) for v in value]
+        return [jsonable(v) for v in value]
     return str(value)
 
 

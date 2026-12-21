@@ -48,7 +48,7 @@ _TRANSIENT_STATUS = frozenset({408, 409, 425, 429})
 _PERMANENT_5XX = frozenset({501, 505})  # Not Implemented, HTTP Version Not Supported
 
 
-def _status_is_transient(status: int) -> bool:
+def status_is_transient(status: int) -> bool:
     """Return ``True`` when ``status`` is worth another attempt.
 
     The 5xx family is matched as a *range*, not a hand-listed subset. The list
@@ -111,7 +111,7 @@ _TRANSIENT_MESSAGE_FRAGMENTS = (
 #: A status number in *status context* -- "Error code: 429", "HTTP 503",
 #: "429 Too Many Requests". A bare number is not enough: "order 500 not found"
 #: and "expected 429 items, got 3" are application errors, not throttling.
-#: The same rule as :func:`_status_is_transient`, spelled for a regex: the
+#: The same rule as :func:`status_is_transient`, spelled for a regex: the
 #: non-5xx codes, plus 5xx except the two deterministic ones. Kept in step
 #: with it by a test, because a message saying "Error code: 529" has to
 #: classify the same way as a response object carrying ``status_code=529``.
@@ -161,7 +161,7 @@ _DETERMINISTIC_TYPES = frozenset(
 )
 
 
-def _status_of(exc: BaseException) -> int | None:
+def status_of(exc: BaseException) -> int | None:
     """Return an HTTP status carried by ``exc`` (directly or on a response)."""
     for source in (exc, getattr(exc, "response", None)):
         if source is None:
@@ -188,12 +188,12 @@ def _status_of(exc: BaseException) -> int | None:
     return None
 
 
-def _type_names(exc: BaseException) -> list[str]:
+def type_names(exc: BaseException) -> list[str]:
     """Lowercased class names of ``exc`` and its bases, punctuation stripped."""
     return [cls.__name__.replace("_", "").lower() for cls in type(exc).__mro__]
 
 
-def _exception_chain(exc: BaseException) -> list[BaseException]:
+def exception_chain(exc: BaseException) -> list[BaseException]:
     """``exc`` and everything it was raised from, outermost first.
 
     A provider error almost never reaches the harness bare. An SDK or a
@@ -243,7 +243,7 @@ def _exception_chain(exc: BaseException) -> list[BaseException]:
 def is_transient_error(exc: BaseException) -> bool:
     """Return ``True`` when ``exc`` looks like throttling or a transient fault.
 
-    Asked of every link in :func:`_exception_chain`, because a wrapper carries
+    Asked of every link in :func:`exception_chain`, because a wrapper carries
     none of the evidence its cause does. Any link that looks transient makes
     the failure transient; a *stop* signal anywhere makes it permanent, since
     "stop" does not become "try again" by being wrapped.
@@ -252,7 +252,7 @@ def is_transient_error(exc: BaseException) -> bool:
     status, then the exception's type name, then its message. Never imports a
     provider SDK.
     """
-    chain = _exception_chain(exc)
+    chain = exception_chain(exc)
     for link in chain:
         # `stop` does not become `try again` by being wrapped, so this vetoes
         # from anywhere in the chain rather than only from the outermost link.
@@ -260,10 +260,10 @@ def is_transient_error(exc: BaseException) -> bool:
             return False
         if type(link).__name__ == "CancelledError":
             return False
-    return any(_link_is_transient(link) for link in chain)
+    return any(link_is_transient(link) for link in chain)
 
 
-def _link_is_transient(exc: BaseException) -> bool:
+def link_is_transient(exc: BaseException) -> bool:
     """Whether this one exception, read alone, looks transient.
 
     The message is only consulted for exceptions that could plausibly be
@@ -276,11 +276,11 @@ def _link_is_transient(exc: BaseException) -> bool:
     wrapping a `ValueError("bad config")` must stay permanent, and reading the
     two together would let either one's wording speak for the other.
     """
-    status = _status_of(exc)
+    status = status_of(exc)
     if status is not None:
-        return _status_is_transient(status)
+        return status_is_transient(status)
 
-    names = _type_names(exc)
+    names = type_names(exc)
     if any(fragment in name for name in names for fragment in _TRANSIENT_TYPE_FRAGMENTS):
         return True
 
@@ -303,7 +303,7 @@ def _link_is_transient(exc: BaseException) -> bool:
 _MAX_SANE_RETRY_AFTER = 86_400.0
 
 
-def _header(headers: Any, name: str) -> Any:
+def header(headers: Any, name: str) -> Any:
     """``headers[name]`` case-insensitively, tolerating odd header objects."""
     try:
         value = headers.get(name)
@@ -314,7 +314,7 @@ def _header(headers: Any, name: str) -> Any:
         return None
 
 
-def _parse_retry_after(value: Any, *, milliseconds: bool = False) -> float | None:
+def parse_retry_after(value: Any, *, milliseconds: bool = False) -> float | None:
     """Seconds from a delay-seconds value, a millisecond value, or an HTTP-date."""
     if isinstance(value, bool) or value is None:
         return None
@@ -360,16 +360,16 @@ def retry_after_seconds(exc: BaseException) -> float | None:
     # SDK raises from it carries neither the attribute nor the response. Losing
     # it is quieter than losing the classification -- the backoff falls back to
     # its own guess and retries sooner than asked -- but it is the same bug.
-    for link in _exception_chain(exc):
-        found = _parse_retry_after(getattr(link, "retry_after", None))
+    for link in exception_chain(exc):
+        found = parse_retry_after(getattr(link, "retry_after", None))
         if found is not None:
             return found
         headers = getattr(getattr(link, "response", None), "headers", None)
         if headers is None:
             continue
-        found = _parse_retry_after(_header(headers, "retry-after-ms"), milliseconds=True)
+        found = parse_retry_after(header(headers, "retry-after-ms"), milliseconds=True)
         if found is None:
-            found = _parse_retry_after(_header(headers, "retry-after"))
+            found = parse_retry_after(header(headers, "retry-after"))
         if found is not None:
             return found
     return None
@@ -381,11 +381,11 @@ def server_says_do_not_retry(exc: BaseException) -> bool:
     The Anthropic and OpenAI APIs send it when a retry cannot succeed, and their
     SDKs obey it; a retry layer above them should too.
     """
-    for link in _exception_chain(exc):
+    for link in exception_chain(exc):
         headers = getattr(getattr(link, "response", None), "headers", None)
         if headers is None:
             continue
-        value = _header(headers, "x-should-retry")
+        value = header(headers, "x-should-retry")
         if isinstance(value, str) and value.strip().lower() == "false":
             return True
     return False
@@ -651,14 +651,14 @@ class _ExceptionNote:
                 pass
             key = id(exc)
 
-            def _forget(_dead: object, key: int = key) -> None:
+            def forget(_dead: object, key: int = key) -> None:
                 # Deliberately takes no lock: it runs at collection time, from
                 # whatever thread happens to drop the last reference, and a
                 # single `pop` needs none.
                 self._by_identity.pop(key, None)
 
             try:
-                self._by_identity[key] = (weakref.ref(exc, _forget), fresh)
+                self._by_identity[key] = (weakref.ref(exc, forget), fresh)
                 return fresh
             except TypeError:  # no `__weakref__` slot *and* no settable attribute
                 return None

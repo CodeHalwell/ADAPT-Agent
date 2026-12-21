@@ -99,7 +99,7 @@ _HTTP_STATUS_IN_TEXT = re.compile(
 )
 
 
-def _cause_chain(exc: BaseException) -> list[BaseException]:
+def cause_chain(exc: BaseException) -> list[BaseException]:
     chain: list[BaseException] = []
     seen: set[int] = set()
     pending: list[BaseException] = [exc]
@@ -116,7 +116,7 @@ def _cause_chain(exc: BaseException) -> list[BaseException]:
     return chain
 
 
-def _carries_http_status(exc: BaseException) -> bool:
+def carries_http_status(exc: BaseException) -> bool:
     for source in (exc, getattr(exc, "response", None)):
         if source is None:
             continue
@@ -136,8 +136,8 @@ def is_infrastructure_error(exc: BaseException) -> bool:
     ``"503 Service Unavailable"``). The harness uses this to decide whether an
     exception raised *by the agent under test* may be excused as transient.
     """
-    for link in _cause_chain(exc):
-        if _carries_http_status(link):
+    for link in cause_chain(exc):
+        if carries_http_status(link):
             return True
         root = (type(link).__module__ or "").split(".", 1)[0]
         if root in INFRASTRUCTURE_MODULES:
@@ -244,7 +244,7 @@ def is_fatal_metric_error(exc: BaseException) -> bool:
     permission failure. Such an error is the same on every row, so the harness
     stops rather than scoring each row ``on_error``.
     """
-    for link in _cause_chain(exc):
+    for link in cause_chain(exc):
         if getattr(link, "adapt_fatal", False) is True:
             return True
         if isinstance(link, ImportError):
@@ -255,7 +255,7 @@ def is_fatal_metric_error(exc: BaseException) -> bool:
     return False
 
 
-def _call_with_timeout(
+def call_with_timeout(
     runner: Callable[[Any], Any],
     payload: Any,
     timeout: float,
@@ -272,13 +272,13 @@ def _call_with_timeout(
     context = contextvars.copy_context()
     box: dict[str, Any] = {}
 
-    def _work() -> None:
+    def work() -> None:
         try:
             box["value"] = context.run(runner, payload)
         except BaseException as exc:  # noqa: BLE001 -- re-raised on the caller's thread
             box["error"] = exc
 
-    worker = threading.Thread(target=_work, daemon=True, name="adapt-eval-row")
+    worker = threading.Thread(target=work, daemon=True, name="adapt-eval-row")
     worker.start()
     worker.join(timeout)
     if worker.is_alive():
@@ -290,13 +290,13 @@ def _call_with_timeout(
     return box.get("value")
 
 
-def _row_id(example: Example) -> str | None:
+def row_id(example: Example) -> str | None:
     meta = example.metadata if isinstance(example.metadata, dict) else {}
     value = meta.get("id")
     return None if value is None else str(value)
 
 
-def _is_not_applicable(exc: BaseException) -> bool:
+def is_not_applicable(exc: BaseException) -> bool:
     """Whether ``exc`` is a metric declaring itself not applicable to a row.
 
     Matched by class name through the MRO rather than by import, so a metric
@@ -306,7 +306,7 @@ def _is_not_applicable(exc: BaseException) -> bool:
     return any(cls.__name__ == "MetricNotApplicable" for cls in type(exc).__mro__)
 
 
-def _percentile(values: list[float], q: float) -> float:
+def percentile(values: list[float], q: float) -> float:
     """Nearest-rank percentile; ``0.0`` for no values."""
     if not values:
         return 0.0
@@ -358,16 +358,16 @@ def resolve_runner(agent: Any) -> Callable[[Any], Any]:
     :class:`TypeError` when nothing runnable is found.
     """
     if is_pydantic_graph(agent):
-        return _resolving_runner(lambda value: agent.run(inputs=value))
+        return resolving_runner(lambda value: agent.run(inputs=value))
     for name in _RUN_METHOD_NAMES:
         method = getattr(agent, name, None)
         if callable(method):
-            return _resolving_runner(method)
+            return resolving_runner(method)
     if callable(agent):
         return cast("Callable[[Any], Any]", agent)
     execute = getattr(agent, "execute", None)
     if callable(execute):
-        return _resolving_runner(execute)
+        return resolving_runner(execute)
     raise TypeError(
         "Cannot evaluate object: expected a callable, an object with a callable "
         "run method (run_sync/invoke/kickoff/run), or a governed agent with "
@@ -394,13 +394,13 @@ def aresolve_runner(agent: Any) -> Callable[[Any], Awaitable[Any]]:
     :meth:`EvaluationHarness.evaluate` with ``concurrency``, which uses threads.
     """
     if is_pydantic_graph(agent):
-        return _aresolving_runner(lambda value: agent.run(inputs=value))
+        return aresolving_runner(lambda value: agent.run(inputs=value))
     for name in _ARUN_METHOD_NAMES:
         method = getattr(agent, name, None)
         if callable(method):
-            return _aresolving_runner(method)
+            return aresolving_runner(method)
     if callable(agent):
-        return _aresolving_runner(cast("Callable[[Any], Any]", agent))
+        return aresolving_runner(cast("Callable[[Any], Any]", agent))
     raise TypeError(
         "Cannot evaluate object: expected a callable, an object with a callable "
         "run method (aexecute/arun/ainvoke/run/invoke/kickoff/run_sync), or a "
@@ -408,26 +408,26 @@ def aresolve_runner(agent: Any) -> Callable[[Any], Awaitable[Any]]:
     )
 
 
-def _resolving_runner(method: Callable[[Any], Any]) -> Callable[[Any], Any]:
+def resolving_runner(method: Callable[[Any], Any]) -> Callable[[Any], Any]:
     """Wrap a framework run method so sync/async results are materialized."""
     # Imported lazily; reuses the adapters' result resolver (coroutines awaited,
     # async/sync generators drained). Importing it pulls in no framework SDK.
-    from adapt_agent.adapters._governed import _resolve_result
+    from adapt_agent.adapters._governed import resolve_result
 
-    def _runner(input_data: Any) -> Any:
-        return _resolve_result(method(input_data))
+    def runner(input_data: Any) -> Any:
+        return resolve_result(method(input_data))
 
-    return _runner
+    return runner
 
 
-def _aresolving_runner(method: Callable[[Any], Any]) -> Callable[[Any], Awaitable[Any]]:
+def aresolving_runner(method: Callable[[Any], Any]) -> Callable[[Any], Awaitable[Any]]:
     """Wrap a run method so its result is awaited/drained in the caller's loop."""
-    from adapt_agent.adapters._governed import _aresolve_result
+    from adapt_agent.adapters._governed import aresolve_result
 
-    async def _runner(input_data: Any) -> Any:
-        return await _aresolve_result(method(input_data))
+    async def runner(input_data: Any) -> Any:
+        return await aresolve_result(method(input_data))
 
-    return _runner
+    return runner
 
 
 @dataclass
@@ -1018,7 +1018,7 @@ class EvaluationHarness:
         examples = enumerate(dataset)
         guard = _ROW_GUARD.get()
 
-        async def _worker() -> None:
+        async def work_through_rows() -> None:
             while True:
                 if guard is not None:
                     guard.before_row()
@@ -1033,7 +1033,7 @@ class EvaluationHarness:
                     guard.after_row(result)
                 accumulator.add(result)
 
-        workers = [asyncio.ensure_future(_worker()) for _ in range(max(1, concurrency))]
+        workers = [asyncio.ensure_future(work_through_rows()) for _ in range(max(1, concurrency))]
         try:
             await asyncio.gather(*workers)
         except BaseException:
@@ -1112,7 +1112,7 @@ class EvaluationHarness:
                     return require_finished(runner(payload)), attempt, None
                 self._check_hung_calls(timeout)
                 return (
-                    require_finished(_call_with_timeout(runner, payload, timeout, self._abandoned)),
+                    require_finished(call_with_timeout(runner, payload, timeout, self._abandoned)),
                     attempt,
                     None,
                 )
@@ -1265,7 +1265,7 @@ class EvaluationHarness:
             transient_metrics=tuple(m.name for m in self.metrics) if transient else (),
             attempts=attempts,
             error_type=type(exc).__name__,
-            row_id=_row_id(example),
+            row_id=row_id(example),
         )
 
     def _score_one(
@@ -1296,7 +1296,7 @@ class EvaluationHarness:
             attempts=attempts,
             metric_errors=scored["metric_errors"],
             usage=scored["usage"],
-            row_id=_row_id(example),
+            row_id=row_id(example),
         )
 
     def _score_output(self, index: int, example: Example, raw: Any) -> dict[str, Any]:
@@ -1326,7 +1326,7 @@ class EvaluationHarness:
                         metric, output, example, index
                     )
                 except Exception as exc:
-                    if not _is_not_applicable(exc):
+                    if not is_not_applicable(exc):
                         raise
                     # The metric has nothing to say about this row. Its slot
                     # holds a placeholder zero that no aggregate reads.
@@ -1364,32 +1364,32 @@ class EvaluationHarness:
         found: list[Any] = []
         seen: set[int] = set()
 
-        def _add_judge(judge: Any) -> None:
+        def add_judge(judge: Any) -> None:
             provider = getattr(judge, "complete", None)
             if provider is not None and id(provider) not in seen:
                 seen.add(id(provider))
                 found.append(provider)
 
-        def _walk(obj: Any, depth: int) -> None:
+        def walk(obj: Any, depth: int) -> None:
             if obj is None or id(obj) in seen:
                 return
             seen.add(id(obj))
             judge = getattr(obj, "judge", None)
             if judge is not None:
-                _add_judge(judge)
+                add_judge(judge)
             try:
                 listed = list(getattr(obj, "judges", None) or ())
             except TypeError:
                 listed = []
             for judge in listed:
-                _add_judge(judge)
+                add_judge(judge)
             if callable(getattr(obj, "complete", None)) and hasattr(obj, "as_metric"):
-                _add_judge(obj)
+                add_judge(obj)
             if depth <= 0:
                 return
             fn = getattr(obj, "fn", None)
             # A callable object wrapped into a Metric keeps its own attributes.
-            _walk(fn, depth - 1)
+            walk(fn, depth - 1)
             for holder in (obj, fn):
                 for cell in getattr(holder, "__closure__", None) or ():
                     try:
@@ -1398,14 +1398,14 @@ class EvaluationHarness:
                         continue
                     if isinstance(inner, (list, tuple)):
                         for item in inner:
-                            _walk(item, depth - 1)
+                            walk(item, depth - 1)
                     elif isinstance(inner, dict):
                         for item in inner.values():
-                            _walk(item, depth - 1)
+                            walk(item, depth - 1)
                     else:
-                        _walk(inner, depth - 1)
+                        walk(inner, depth - 1)
 
-        _walk(metric, 3)
+        walk(metric, 3)
         return found
 
     def _begin_metric_usage(self, metric: Metric) -> None:
@@ -1438,7 +1438,7 @@ class EvaluationHarness:
         with the previous reading so a metric that made no call is not billed
         for the last one.
         """
-        from adapt_agent.optimization.extractors import _usage_numbers
+        from adapt_agent.optimization.extractors import usage_numbers
 
         total: dict[str, float] = {}
         for provider in self._providers_of(metric):
@@ -1446,7 +1446,7 @@ class EvaluationHarness:
             read = getattr(provider, "_thread_usage", None)
             if callable(read):
                 try:
-                    found = _usage_numbers(read()) or {}
+                    found = usage_numbers(read()) or {}
                 except Exception:  # noqa: BLE001 -- usage is telemetry, never fatal
                     found = {}
             elif self._attribute_judge_usage:
@@ -1454,7 +1454,7 @@ class EvaluationHarness:
                 key = (id(metric), id(provider))
                 if last is not None and self._last_judge_usage.get(key) is not last:
                     self._last_judge_usage[key] = last
-                    found = _usage_numbers(last) or {}
+                    found = usage_numbers(last) or {}
             for name, value in found.items():
                 total[name] = total.get(name, 0.0) + value
         return total if any(v > 0 for v in total.values()) else None
@@ -1629,7 +1629,7 @@ class EvaluationHarness:
                 {k: v for k, v in r.items() if k not in ("transient_metrics", "not_applicable")}
                 for r in records
             ],
-            row_id=_row_id(example),
+            row_id=row_id(example),
         )
 
     def _conversation_error(
@@ -1682,7 +1682,7 @@ class EvaluationHarness:
         # a name -- a caller's own object is not required to have the field.
         declared = getattr(metric, "on_error", None)
 
-        def _permanent(carried: float | None) -> float:
+        def permanent(carried: float | None) -> float:
             # What the failure itself carries wins over what the outermost
             # metric declares. A metric can dispatch to another, and the
             # harness only ever holds the wrapper: `checks` routing a row to
@@ -1713,7 +1713,7 @@ class EvaluationHarness:
                 # Consuming at the single entrance rather than at each exit is
                 # what makes that unable to recur.
                 carried = consume_declared_fallback(exc)
-                if _is_not_applicable(exc):
+                if is_not_applicable(exc):
                     # Not a failure of any kind: the metric is saying this row
                     # is outside its remit. The caller records that.
                     consume_retries_exhausted(exc)
@@ -1746,7 +1746,7 @@ class EvaluationHarness:
                             index,
                             exc,
                         )
-                        return _permanent(carried), False, f"{type(exc).__name__}: {exc}"
+                        return permanent(carried), False, f"{type(exc).__name__}: {exc}"
                     logger.warning(
                         "Metric %s failed transiently on example %d (its own retries "
                         "were already spent); excluded from the score: %s",
@@ -1785,7 +1785,7 @@ class EvaluationHarness:
                     )
                     return 0.0, True, None
                 logger.warning("Metric %s raised on example %d: %s", metric.name, index, exc)
-                return _permanent(carried), False, f"{type(exc).__name__}: {exc}"
+                return permanent(carried), False, f"{type(exc).__name__}: {exc}"
 
     def _build_report(self, results_iter: Any) -> EvaluationReport:
         """Aggregate a stream of per-example results into a report."""
@@ -1888,8 +1888,8 @@ class _Accumulator:
             transient_by_metric=dict(self._transient_by_metric),
             total_latency=self._total_latency,
             failure_threshold=self._harness.failure_threshold,
-            latency_p50=_percentile(self._latencies, 50),
-            latency_p95=_percentile(self._latencies, 95),
+            latency_p50=percentile(self._latencies, 50),
+            latency_p95=percentile(self._latencies, 95),
             usage=dict(self._usage),
             n_metric_errors=self._n_metric_errors,
             n_agent_calls=self._n_agent_calls,

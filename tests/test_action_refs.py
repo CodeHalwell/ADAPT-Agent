@@ -18,7 +18,7 @@ SCRIPT = REPO_ROOT / "scripts" / "check_action_refs.py"
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 
 
-def _load_script():
+def load_script():
     spec = importlib.util.spec_from_file_location("check_action_refs", SCRIPT)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -28,10 +28,10 @@ def _load_script():
 
 @pytest.fixture
 def script():
-    return _load_script()
+    return load_script()
 
 
-def _refs_in_workflows(module) -> set[str]:
+def refs_in_workflows(module) -> set[str]:
     found = set()
     for workflow in WORKFLOWS.glob("*.y*ml"):
         text = workflow.read_text(encoding="utf-8")
@@ -41,31 +41,31 @@ def _refs_in_workflows(module) -> set[str]:
 
 def test_parser_still_sees_the_real_workflow_refs(script):
     """Guards against the gate quietly becoming a no-op."""
-    found = _refs_in_workflows(script)
+    found = refs_in_workflows(script)
     assert found, "no action refs parsed -- the check would pass vacuously"
     # Both `- uses:` (list item) and `uses:` (mapping key) forms must match.
     assert any(ref.startswith("actions/checkout@") for ref in found)
     assert any(ref.startswith("astral-sh/setup-uv@") for ref in found)
 
 
-def _labelled_uses(module) -> list[tuple[str, str, str]]:
+def labelled_uses(module) -> list[tuple[str, str, str]]:
     found = []
     for workflow in WORKFLOWS.glob("*.y*ml"):
         found += module.USES_LABELLED.findall(workflow.read_text(encoding="utf-8"))
     return found
 
 
-def _honest_remote(module):
+def honest_remote(module):
     """A fake remote in which every labelled pin is exactly what its label says."""
     table: dict[str, dict[str, set[str]]] = {}
-    for repo, ref, label in _labelled_uses(module):
+    for repo, ref, label in labelled_uses(module):
         table.setdefault(repo, {}).setdefault(label or ref, set()).add(ref)
     return lambda repo: table.get(repo)
 
 
 def test_every_action_is_pinned_to_a_commit_with_its_release_named(script):
     """A tag can be moved after review; a commit cannot. The comment says which release."""
-    uses = _labelled_uses(script)
+    uses = labelled_uses(script)
     assert uses
     for repo, ref, label in uses:
         assert script.SHA.match(ref), f"{repo}@{ref} is pinned by tag, not by commit SHA"
@@ -82,7 +82,7 @@ def test_setup_uv_is_pinned_to_a_full_version(script):
     'Prepare all required actions' before any step executes. With commit pins
     the release lives in the trailing comment, which must still be a full one.
     """
-    labels = {label for repo, _, label in _labelled_uses(script) if repo == "astral-sh/setup-uv"}
+    labels = {label for repo, _, label in labelled_uses(script) if repo == "astral-sh/setup-uv"}
     assert labels, "release.yml no longer references setup-uv"
     for label in labels:
         assert label.count(".") == 2, (
@@ -91,7 +91,7 @@ def test_setup_uv_is_pinned_to_a_full_version(script):
         )
 
 
-def _one_workflow(monkeypatch, script, tmp_path, line: str) -> None:
+def one_workflow(monkeypatch, script, tmp_path, line: str) -> None:
     workflows = tmp_path / "workflows"
     workflows.mkdir()
     (workflows / "w.yml").write_text(
@@ -101,7 +101,7 @@ def _one_workflow(monkeypatch, script, tmp_path, line: str) -> None:
 
 
 def test_missing_ref_fails_and_names_the_newest_version(script, monkeypatch, tmp_path, capsys):
-    _one_workflow(monkeypatch, script, tmp_path, "astral-sh/setup-uv@v10")
+    one_workflow(monkeypatch, script, tmp_path, "astral-sh/setup-uv@v10")
     monkeypatch.setattr(
         script, "remote_refs", lambda repo: {"v7": {"a"}, "v10.0.1": {"b"}, "main": {"c"}}
     )
@@ -112,7 +112,7 @@ def test_missing_ref_fails_and_names_the_newest_version(script, monkeypatch, tmp
 
 
 def test_all_resolvable_refs_pass(script, monkeypatch, capsys):
-    monkeypatch.setattr(script, "remote_refs", _honest_remote(script))
+    monkeypatch.setattr(script, "remote_refs", honest_remote(script))
     assert script.main() == 0
     out = capsys.readouterr().out
     assert "MISSING" not in out
@@ -122,7 +122,7 @@ def test_all_resolvable_refs_pass(script, monkeypatch, capsys):
 def test_a_commit_pin_that_is_not_the_labelled_release_fails(script, monkeypatch, tmp_path, capsys):
     """The comment is verified, not trusted: a wrong label is a wrong pin."""
     sha = "a" * 40
-    _one_workflow(monkeypatch, script, tmp_path, f"actions/checkout@{sha} # v7.0.1")
+    one_workflow(monkeypatch, script, tmp_path, f"actions/checkout@{sha} # v7.0.1")
     monkeypatch.setattr(script, "remote_refs", lambda repo: {"v7.0.1": {"b" * 40}})
     assert script.main() == 1
     out = capsys.readouterr().out
@@ -133,7 +133,7 @@ def test_a_commit_pin_that_is_not_the_labelled_release_fails(script, monkeypatch
 def test_a_commit_pin_labelled_with_a_tag_that_does_not_exist_fails(
     script, monkeypatch, tmp_path, capsys
 ):
-    _one_workflow(monkeypatch, script, tmp_path, "actions/checkout@" + "a" * 40 + " # v99.0.0")
+    one_workflow(monkeypatch, script, tmp_path, "actions/checkout@" + "a" * 40 + " # v99.0.0")
     monkeypatch.setattr(script, "remote_refs", lambda repo: {"v7.0.1": {"a" * 40}})
     assert script.main() == 1
     assert "does not exist" in capsys.readouterr().out
@@ -143,7 +143,7 @@ def test_a_commit_pin_matches_the_peeled_commit_of_an_annotated_tag(
     script, monkeypatch, tmp_path, capsys
 ):
     sha = "c" * 40
-    _one_workflow(monkeypatch, script, tmp_path, f"actions/checkout@{sha} # v7.0.1")
+    one_workflow(monkeypatch, script, tmp_path, f"actions/checkout@{sha} # v7.0.1")
     monkeypatch.setattr(script, "remote_refs", lambda repo: {"v7.0.1": {"d" * 40, sha}})
     assert script.main() == 0
 
@@ -178,7 +178,7 @@ def test_unlabelled_commit_pins_need_no_network(script, monkeypatch, tmp_path, c
         raise AssertionError("an unlabelled commit pin has nothing to check remotely")
 
     monkeypatch.setattr(script, "remote_refs", explode)
-    _one_workflow(monkeypatch, script, tmp_path, "actions/checkout@" + "a" * 40)
+    one_workflow(monkeypatch, script, tmp_path, "actions/checkout@" + "a" * 40)
     assert script.main() == 0
     assert "commit pin" in capsys.readouterr().out
 
@@ -188,7 +188,7 @@ def test_an_action_in_a_subdirectory_of_its_repository_is_checked(
 ):
     """`github/codeql-action/init@...` was invisible to the parser, so it was never verified."""
     sha = "1" * 40
-    _one_workflow(monkeypatch, script, tmp_path, f"github/codeql-action/init@{sha} # v4.0.0")
+    one_workflow(monkeypatch, script, tmp_path, f"github/codeql-action/init@{sha} # v4.0.0")
     asked = []
 
     def remote(repo):

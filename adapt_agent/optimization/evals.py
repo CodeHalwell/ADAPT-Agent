@@ -165,10 +165,10 @@ def evaluate_agent(
     Returns:
         The :class:`~adapt_agent.optimization.evaluation.EvaluationReport`.
     """
-    dataset = _coerce_dataset(data, input_key=input_key, expected_key=expected_key)
-    judge_obj = _coerce_judge(judge)
-    _preflight_judge(judge_obj)
-    metric_list = _resolve_metrics(metrics, judge_obj, criteria=judge_criteria, rubric=judge_rubric)
+    dataset = coerce_dataset(data, input_key=input_key, expected_key=expected_key)
+    judge_obj = coerce_judge(judge)
+    preflight_judge(judge_obj)
+    metric_list = resolve_metrics(metrics, judge_obj, criteria=judge_criteria, rubric=judge_rubric)
     extractor: Callable[[Any], Any] | None
     if isinstance(output_extractor, str):
         if output_extractor != AUTO_EXTRACTOR:
@@ -176,7 +176,7 @@ def evaluate_agent(
                 f"output_extractor must be a callable, None, or {AUTO_EXTRACTOR!r}, "
                 f"got {output_extractor!r}"
             )
-        extractor = _choose_extractor(metric_list)
+        extractor = choose_extractor(metric_list)
     else:
         extractor = output_extractor
     harness = EvaluationHarness(
@@ -188,12 +188,12 @@ def evaluate_agent(
         output_extractor=extractor,
         conversation_input=conversation_input,
     )
-    target = agent if deps is None else _with_deps(agent, deps)
+    target = agent if deps is None else with_deps(agent, deps)
     runner = framework_runner(target, input_adapter=input_adapter, output_extractor=None)
     return harness.evaluate(runner, dataset, concurrency=concurrency)
 
 
-def _with_deps(agent: Any, deps: Any) -> Callable[..., Any]:
+def with_deps(agent: Any, deps: Any) -> Callable[..., Any]:
     """A harness agent's (or composition's) ``run`` with ``deps`` given to every call."""
     # The harness marks its Agent and Composition classes, so they are
     # recognised without importing it.
@@ -210,7 +210,7 @@ def _with_deps(agent: Any, deps: Any) -> Callable[..., Any]:
     return partial(agent.run, deps=deps)
 
 
-def _choose_extractor(metrics: list[Any]) -> Callable[[Any], Any]:
+def choose_extractor(metrics: list[Any]) -> Callable[[Any], Any]:
     """Pick text vs payload extraction from the resolved metrics.
 
     Payload extraction is used only when *every* metric is structural: a metric
@@ -225,7 +225,7 @@ def _choose_extractor(metrics: list[Any]) -> Callable[[Any], Any]:
 # -- coercion helpers -----------------------------------------------------------
 
 
-def _coerce_dataset(data: Any, *, input_key: str | None, expected_key: str | None) -> GoldenDataset:
+def coerce_dataset(data: Any, *, input_key: str | None, expected_key: str | None) -> GoldenDataset:
     """Accept a GoldenDataset, a file path, or an iterable of records."""
     if isinstance(data, GoldenDataset):
         return data
@@ -247,7 +247,7 @@ def _coerce_dataset(data: Any, *, input_key: str | None, expected_key: str | Non
     )
 
 
-def _coerce_judge(judge: Any) -> Any:
+def coerce_judge(judge: Any) -> Any:
     """Coerce ``judge`` into something exposing ``as_metric`` (or ``None``)."""
     if judge is None:
         return None
@@ -265,7 +265,7 @@ def _coerce_judge(judge: Any) -> Any:
     )
 
 
-def _preflight_judge(judge_obj: Any) -> None:
+def preflight_judge(judge_obj: Any) -> None:
     """Check the judge can be built before spending a run on the agent.
 
     Without this a judge whose SDK is not installed fails on every row *after*
@@ -276,7 +276,7 @@ def _preflight_judge(judge_obj: Any) -> None:
         check()
 
 
-def _metric_from_spec(spec: Any, judge_metric: Metric | None) -> Metric:
+def metric_from_spec(spec: Any, judge_metric: Metric | None) -> Metric:
     if isinstance(spec, Metric):
         return spec
     if isinstance(spec, str):
@@ -300,7 +300,7 @@ def _metric_from_spec(spec: Any, judge_metric: Metric | None) -> Metric:
     raise TypeError(f"Unsupported metric specification: {spec!r}")
 
 
-def _resolve_metrics(
+def resolve_metrics(
     metrics: Any, judge_obj: Any, *, criteria: str | None, rubric: str | None
 ) -> list[Metric]:
     """Configure the judge once for direct grading and per-row checks."""
@@ -316,11 +316,11 @@ def _resolve_metrics(
     if isinstance(metrics, dict):
         raw_specs = list(metrics.values())
         resolved = [
-            _metric_from_spec(spec, judge_metric).renamed(name) for name, spec in metrics.items()
+            metric_from_spec(spec, judge_metric).renamed(name) for name, spec in metrics.items()
         ]
     else:
         raw_specs = list(metrics) if isinstance(metrics, (list, tuple)) else [metrics]
-        resolved = [_metric_from_spec(spec, judge_metric) for spec in raw_specs]
+        resolved = [metric_from_spec(spec, judge_metric) for spec in raw_specs]
     names = (spec.name if isinstance(spec, Metric) else spec for spec in raw_specs)
     if judge_metric is not None and not any(name in (*_JUDGE_NAMES, "checks") for name in names):
         resolved.append(judge_metric)

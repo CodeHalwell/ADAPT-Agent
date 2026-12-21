@@ -13,7 +13,7 @@ from typing import Any, TypeVar, cast
 _F = TypeVar("_F", bound=Callable[..., Any])
 
 
-def _locked(method: _F) -> _F:
+def locked(method: _F) -> _F:
     """Run a :class:`MemorySystem` method under the instance lock."""
 
     @wraps(method)
@@ -96,7 +96,7 @@ class MemorySystem:
                 del self._long_term[key]
                 return
 
-    @_locked
+    @locked
     def store_short_term(
         self,
         key: str,
@@ -122,7 +122,7 @@ class MemorySystem:
         # deque(maxlen=...) evicts the oldest item automatically on overflow.
         self._short_term_memory.append(memory_item)
 
-    @_locked
+    @locked
     def store_long_term(
         self,
         key: str,
@@ -177,7 +177,7 @@ class MemorySystem:
         if len(self._long_term) > self.long_term_capacity:
             self._evict_least_accessed()
 
-    @_locked
+    @locked
     def retrieve(
         self,
         key: str,
@@ -208,7 +208,7 @@ class MemorySystem:
 
         return None
 
-    @_locked
+    @locked
     def search(
         self,
         query: str,
@@ -256,7 +256,7 @@ class MemorySystem:
 
         return results
 
-    @_locked
+    @locked
     def consolidate(self) -> int:
         """Consolidate short-term memory into long-term memory.
 
@@ -290,18 +290,18 @@ class MemorySystem:
 
         return consolidated
 
-    @_locked
+    @locked
     def clear_short_term(self) -> None:
         """Clear all short-term memory."""
         self._short_term_memory.clear()
 
-    @_locked
+    @locked
     def clear_long_term(self) -> None:
         """Clear all long-term memory."""
         self._long_term.clear()
         self._eviction_heap.clear()
 
-    @_locked
+    @locked
     def get_stats(self) -> dict[str, Any]:
         """Get memory statistics.
 

@@ -80,7 +80,7 @@ def build_agent() -> Agent:
     )
 
 
-def _names(candidates: Any) -> Any:
+def names(candidates: Any) -> Any:
     """Tool-list candidates print as tool names, not object reprs."""
     if not isinstance(candidates, list):
         return candidates
@@ -92,7 +92,7 @@ def run_agent(agent: Agent, question: str) -> str:
     return str(run_sync(agent.run(question)).text)
 
 
-def _fenced(prompt: str, label: str) -> str:
+def fenced(prompt: str, label: str) -> str:
     """Pull the text out of a ``<label>...</label>`` fence the judge uses."""
     start = prompt.find(f"<{label}>")
     end = prompt.find(f"</{label}>")
@@ -116,7 +116,7 @@ def deterministic_judge_stub(prompt: str, system: str | None = None) -> str:
     """
     if "CURRENT INSTRUCTION" in prompt:
         return "Answer with ONLY the capital city name, nothing else."
-    response = _fenced(prompt, "response")
+    response = fenced(prompt, "response")
     score = 9 if response and " " not in response and response != "unknown" else 2
     return f'{{"score": {score}, "pass": {str(score >= 6).lower()}, "reasoning": "auto"}}'
 
@@ -146,7 +146,7 @@ def main() -> None:
     print("detect(agent) =", detect(agent))
     print("Introspected parameters:")
     for p in introspect(agent):
-        print(f"  - {p.name:<32} kind={p.kind.value:<10} candidates={_names(p.candidates)}")
+        print(f"  - {p.name:<32} kind={p.kind.value:<10} candidates={names(p.candidates)}")
 
     # 3. Judge + harness. exact_match is the headline metric; the judge adds a
     #    quality score and also drives prompt rewrites during optimization.

@@ -105,7 +105,7 @@ _ATTR_NAMES = (
 # -- built-in unwrappers -------------------------------------------------------
 
 
-def _is_harness_result(value: Any) -> bool:
+def is_harness_result(value: Any) -> bool:
     """``adapt_agent.harness.RunResult``, marked by a class attribute.
 
     Checked by marker rather than by import, so this module never loads the
@@ -116,11 +116,11 @@ def _is_harness_result(value: Any) -> bool:
     return getattr(type(value), "_adapt_harness_result", False) is True
 
 
-def _unwrap_harness_result(value: Any) -> Any:
+def unwrap_harness_result(value: Any) -> Any:
     return value.output
 
 
-def _is_pydantic_ai_result(value: Any) -> bool:
+def is_pydantic_ai_result(value: Any) -> bool:
     """Pydantic AI ``AgentRunResult``: run output plus a message-history API."""
     if not (hasattr(value, "output") or hasattr(value, "data")):
         return False
@@ -129,22 +129,22 @@ def _is_pydantic_ai_result(value: Any) -> bool:
     )
 
 
-def _unwrap_pydantic_ai_result(value: Any) -> Any:
+def unwrap_pydantic_ai_result(value: Any) -> Any:
     if hasattr(value, "output"):
         return getattr(value, "output", None)
     return getattr(value, "data", None)
 
 
-def _is_openai_agents_result(value: Any) -> bool:
+def is_openai_agents_result(value: Any) -> bool:
     """OpenAI Agents SDK ``RunResult``: carries ``final_output``."""
     return hasattr(value, "final_output")
 
 
-def _unwrap_openai_agents_result(value: Any) -> Any:
+def unwrap_openai_agents_result(value: Any) -> Any:
     return getattr(value, "final_output", None)
 
 
-def _is_crewai_output(value: Any) -> bool:
+def is_crewai_output(value: Any) -> bool:
     """CrewAI returns CrewOutput for a crew and LiteAgentOutput for a single agent."""
     return hasattr(value, "raw") and (
         hasattr(value, "tasks_output")
@@ -152,11 +152,11 @@ def _is_crewai_output(value: Any) -> bool:
     )
 
 
-def _unwrap_crewai_output(value: Any) -> Any:
+def unwrap_crewai_output(value: Any) -> Any:
     return getattr(value, "raw", None)
 
 
-def _is_openai_agents_item(value: Any) -> bool:
+def is_openai_agents_item(value: Any) -> bool:
     """OpenAI Agents SDK run item: wraps a Responses item as ``raw_item``."""
     return (
         not isinstance(value, Mapping)
@@ -165,11 +165,11 @@ def _is_openai_agents_item(value: Any) -> bool:
     )
 
 
-def _unwrap_openai_agents_item(value: Any) -> Any:
+def unwrap_openai_agents_item(value: Any) -> Any:
     return value.raw_item
 
 
-def _is_crewai_task_output(value: Any) -> bool:
+def is_crewai_task_output(value: Any) -> bool:
     """CrewAI ``TaskOutput``: one task's raw text plus the task it answers."""
     return (
         isinstance(getattr(value, "raw", None), str)
@@ -178,14 +178,14 @@ def _is_crewai_task_output(value: Any) -> bool:
     )
 
 
-def _is_model_response(value: Any) -> bool:
+def is_model_response(value: Any) -> bool:
     """Pydantic AI ``ModelResponse``: ``kind == "response"`` plus ``parts``."""
     return getattr(value, "kind", None) == "response" and isinstance(
         getattr(value, "parts", None), Sequence
     )
 
 
-def _unwrap_model_response(value: Any) -> Any:
+def unwrap_model_response(value: Any) -> Any:
     """Join the text parts; tool calls and thinking parts are not the answer."""
     texts = [
         part.content
@@ -212,7 +212,7 @@ def _unwrap_model_response(value: Any) -> Any:
     return ""
 
 
-def _is_claude_result_message(value: Any) -> bool:
+def is_claude_result_message(value: Any) -> bool:
     """Claude Agent SDK ``ResultMessage``: final ``result`` text + ``subtype``.
 
     An *error* result (``is_error`` set, or an ``error_*`` subtype such as
@@ -222,10 +222,10 @@ def _is_claude_result_message(value: Any) -> bool:
     if not hasattr(value, "subtype"):
         return False
     result = getattr(value, "result", None)
-    return isinstance(result, str) or _is_error_result(value)
+    return isinstance(result, str) or is_error_result(value)
 
 
-def _is_error_result(value: Any) -> bool:
+def is_error_result(value: Any) -> bool:
     """A terminal run-result message reporting that the run failed.
 
     Shape-based (Claude Agent SDK ``ResultMessage``): a ``subtype`` *and* a
@@ -241,8 +241,8 @@ def _is_error_result(value: Any) -> bool:
     return isinstance(subtype, str) and subtype.lower().startswith("error")
 
 
-def _unwrap_claude_result_message(value: Any) -> Any:
-    if _is_error_result(value):
+def unwrap_claude_result_message(value: Any) -> Any:
+    if is_error_result(value):
         return ""
     return getattr(value, "result", None)
 
@@ -285,7 +285,7 @@ _OTHER_ROLES = frozenset(
 )
 
 
-def _role_token(raw: Any) -> str | None:
+def role_token(raw: Any) -> str | None:
     """Normalise a role-ish value (string or enum) to a known role token."""
     raw = getattr(raw, "value", raw)
     if not isinstance(raw, str):
@@ -300,7 +300,7 @@ def _role_token(raw: Any) -> str | None:
     return None
 
 
-def _message_role(item: Any) -> str | None:
+def message_role(item: Any) -> str | None:
     """Classify a stream element as ``"assistant"``, ``"other"`` or unknown.
 
     ``"other"`` covers every speaker whose text is *not* the agent's answer:
@@ -330,7 +330,7 @@ def _message_role(item: Any) -> str | None:
         if not ("content" in item or "parts" in item):
             return None
         for key in ("role", "type"):
-            role = _role_token(item.get(key))
+            role = role_token(item.get(key))
             if role is not None:
                 return role
         return None
@@ -339,7 +339,7 @@ def _message_role(item: Any) -> str | None:
         if raw_item is not None and hasattr(item, "agent"):
             # OpenAI Agents SDK run item (MessageOutputItem, ToolCallItem, ...):
             # the role is the wrapped Responses item's.
-            return _message_role(raw_item)
+            return message_role(raw_item)
         if getattr(item, "type", None) in _TOOL_ITEM_TYPES:
             return "other"
         if getattr(item, "type", None) in _TOOL_CALL_ITEM_TYPES and hasattr(item, "call_id"):
@@ -350,33 +350,33 @@ def _message_role(item: Any) -> str | None:
         class_name = type(item).__name__.lower()
         # Only ``*Message`` class names: a record class that happens to be
         # called ``Model`` or ``Tool`` is not a conversation turn.
-        by_class = _role_token(class_name) if class_name.endswith("message") else None
+        by_class = role_token(class_name) if class_name.endswith("message") else None
         content = getattr(item, "content", None)
         if content is None and not hasattr(item, "parts"):
             # No content at all: a Claude ``SystemMessage`` is still a turn
             # (by class), anything else is not a message.
-            return by_class if not hasattr(item, "content") else (by_class or _role_of_attrs(item))
+            return by_class if not hasattr(item, "content") else (by_class or role_of_attrs(item))
         if hasattr(content, "parts"):  # Google ADK event wrapping a GenAI Content
-            role = _role_token(getattr(content, "role", None))
+            role = role_token(getattr(content, "role", None))
             if role is not None:
                 return role
-            if _role_token(getattr(item, "author", None)) == "other":
+            if role_token(getattr(item, "author", None)) == "other":
                 return "other"
             return by_class
-        return _role_of_attrs(item) or by_class
+        return role_of_attrs(item) or by_class
     except Exception:
         return None
 
 
-def _role_of_attrs(item: Any) -> str | None:
+def role_of_attrs(item: Any) -> str | None:
     for name in ("role", "type"):
-        role = _role_token(getattr(item, name, None))
+        role = role_token(getattr(item, name, None))
         if role is not None:
             return role
     return None
 
 
-def _turn_is_empty(item: Any) -> bool:
+def turn_is_empty(item: Any) -> bool:
     """Whether an assistant turn is *recognisably* empty, not merely unreadable.
 
     True for ``content`` that is ``None``, blank, or a list of parts with no
@@ -386,14 +386,14 @@ def _turn_is_empty(item: Any) -> bool:
     """
     raw_item = None if isinstance(item, Mapping) else getattr(item, "raw_item", None)
     if raw_item is not None and hasattr(item, "agent"):
-        return _turn_is_empty(raw_item)
+        return turn_is_empty(raw_item)
     item_type = item.get("type") if isinstance(item, Mapping) else getattr(item, "type", None)
     if item_type in _TOOL_CALL_ITEM_TYPES:
         return True
-    if not isinstance(item, Mapping) and _is_model_response(item):
+    if not isinstance(item, Mapping) and is_model_response(item):
         # Pydantic AI: a response whose only part is the output-tool call is
         # a structured answer, not an empty turn.
-        return bool(_unwrap_model_response(item) == "")
+        return bool(unwrap_model_response(item) == "")
     if isinstance(item, Mapping):
         if "content" not in item and "parts" not in item:
             return False
@@ -411,11 +411,11 @@ def _turn_is_empty(item: Any) -> bool:
     if isinstance(content, str):
         return not content.strip()
     if isinstance(content, Sequence) and not isinstance(content, bytes):
-        return not _parts_text(content)
+        return not parts_text(content)
     return False
 
 
-def _is_maf_response(value: Any) -> bool:
+def is_maf_response(value: Any) -> bool:
     """Microsoft Agent Framework ``AgentResponse`` / ``ChatResponse``.
 
     ``AgentResponse`` was called ``AgentRunResponse`` before agent-framework
@@ -429,13 +429,13 @@ def _is_maf_response(value: Any) -> bool:
     return not callable(getattr(value, "text", None))
 
 
-def _unwrap_maf_response(value: Any) -> Any:
+def unwrap_maf_response(value: Any) -> Any:
     messages = getattr(value, "messages", None)
     # ``text`` concatenates every message. A response normally holds only the
     # agent's own, but if a user or tool message is in there the message list
     # is read instead, so the role rules apply and the prompt is not scored.
     if isinstance(messages, Sequence) and not isinstance(messages, (str, bytes)):
-        if any(_message_role(message) == "other" for message in messages):
+        if any(message_role(message) == "other" for message in messages):
             return messages
     text = getattr(value, "text", None)
     if isinstance(text, str) and text.strip():
@@ -443,7 +443,7 @@ def _unwrap_maf_response(value: Any) -> Any:
     return messages
 
 
-def _is_chat_message(value: Any) -> bool:
+def is_chat_message(value: Any) -> bool:
     """A chat message: ``content`` plus a ``role``/``type`` discriminator.
 
     Covers LangChain ``BaseMessage`` (``content`` + ``type``), Anthropic SDK
@@ -457,40 +457,40 @@ def _is_chat_message(value: Any) -> bool:
     return type(value).__name__.lower().endswith("message")
 
 
-def _unwrap_chat_message(value: Any) -> Any:
+def unwrap_chat_message(value: Any) -> Any:
     content = getattr(value, "content", None)
     if isinstance(content, str):
         return content
     if isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
-        return _parts_text(content)
+        return parts_text(content)
     return content
 
 
-def _is_adk_event(value: Any) -> bool:
+def is_adk_event(value: Any) -> bool:
     """Google ADK ``Event``: wraps a GenAI ``Content`` under ``.content``."""
     content = getattr(value, "content", None)
     return content is not None and hasattr(content, "parts")
 
 
-def _unwrap_adk_event(value: Any) -> Any:
+def unwrap_adk_event(value: Any) -> Any:
     return getattr(value, "content", None)
 
 
-def _is_content_parts(value: Any) -> bool:
+def is_content_parts(value: Any) -> bool:
     """A GenAI ``Content``-like object: a ``parts`` list of text-bearing parts."""
     parts = getattr(value, "parts", None)
     return isinstance(parts, Sequence) and not isinstance(parts, (str, bytes))
 
 
-def _unwrap_content_parts(value: Any) -> Any:
-    return _parts_text(getattr(value, "parts", ()))
+def unwrap_content_parts(value: Any) -> Any:
+    return parts_text(getattr(value, "parts", ()))
 
 
-def _is_mapping(value: Any) -> bool:
+def is_mapping(value: Any) -> bool:
     return isinstance(value, Mapping)
 
 
-def _unwrap_mapping(value: Any) -> Any:
+def unwrap_mapping(value: Any) -> Any:
     for key in _MAPPING_KEYS:
         if key not in value:
             continue
@@ -501,11 +501,11 @@ def _unwrap_mapping(value: Any) -> Any:
     return None
 
 
-def _is_object(value: Any) -> bool:
+def is_object(value: Any) -> bool:
     return True
 
 
-def _unwrap_object_attrs(value: Any) -> Any:
+def unwrap_object_attrs(value: Any) -> Any:
     for name in _ATTR_NAMES:
         try:
             candidate = getattr(value, name, None)
@@ -535,7 +535,7 @@ _NON_ANSWER_PART_TYPES = frozenset(
 )
 
 
-def _is_message_mapping(value: Any) -> bool:
+def is_message_mapping(value: Any) -> bool:
     """A chat message as a plain dict: a speaker plus ``content`` or ``parts``.
 
     ``{"role": "assistant", "content": [...]}`` (OpenAI / Anthropic),
@@ -549,18 +549,18 @@ def _is_message_mapping(value: Any) -> bool:
     return "content" in value or "parts" in value
 
 
-def _unwrap_message_mapping(value: Any) -> Any:
+def unwrap_message_mapping(value: Any) -> Any:
     content = value.get("content", value.get("parts"))
     if isinstance(content, str):
         return content
     if isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
-        return _parts_text(content)
+        return parts_text(content)
     if isinstance(content, Mapping) and isinstance(content.get("parts"), Sequence):
-        return _parts_text(content["parts"])
+        return parts_text(content["parts"])
     return None
 
 
-def _parts_text(parts: Sequence[Any]) -> str | None:
+def parts_text(parts: Sequence[Any]) -> str | None:
     """Join the text carried by content parts (dicts, part objects, or strings).
 
     Returns ``None`` when no part carries text, so callers can fall through to
@@ -592,21 +592,21 @@ def _parts_text(parts: Sequence[Any]) -> str | None:
 # Built-in entries, most-specific first. Each is (name, predicate, unwrap); an
 # unwrap returning ``None`` means "no extraction" and the next entry is tried.
 _BUILTIN_EXTRACTORS: list[tuple[str, ExtractorPredicate, ExtractorFn]] = [
-    ("adapt_harness_result", _is_harness_result, _unwrap_harness_result),
-    ("pydantic_ai_result", _is_pydantic_ai_result, _unwrap_pydantic_ai_result),
-    ("openai_agents_result", _is_openai_agents_result, _unwrap_openai_agents_result),
-    ("openai_agents_item", _is_openai_agents_item, _unwrap_openai_agents_item),
-    ("crewai_output", _is_crewai_output, _unwrap_crewai_output),
-    ("crewai_task_output", _is_crewai_task_output, _unwrap_crewai_output),
-    ("pydantic_ai_model_response", _is_model_response, _unwrap_model_response),
-    ("claude_result_message", _is_claude_result_message, _unwrap_claude_result_message),
-    ("microsoft_agent_framework_response", _is_maf_response, _unwrap_maf_response),
-    ("chat_message", _is_chat_message, _unwrap_chat_message),
-    ("chat_message_mapping", _is_message_mapping, _unwrap_message_mapping),
-    ("google_adk_event", _is_adk_event, _unwrap_adk_event),
-    ("content_parts", _is_content_parts, _unwrap_content_parts),
-    ("mapping_keys", _is_mapping, _unwrap_mapping),
-    ("object_attrs", _is_object, _unwrap_object_attrs),
+    ("adapt_harness_result", is_harness_result, unwrap_harness_result),
+    ("pydantic_ai_result", is_pydantic_ai_result, unwrap_pydantic_ai_result),
+    ("openai_agents_result", is_openai_agents_result, unwrap_openai_agents_result),
+    ("openai_agents_item", is_openai_agents_item, unwrap_openai_agents_item),
+    ("crewai_output", is_crewai_output, unwrap_crewai_output),
+    ("crewai_task_output", is_crewai_task_output, unwrap_crewai_output),
+    ("pydantic_ai_model_response", is_model_response, unwrap_model_response),
+    ("claude_result_message", is_claude_result_message, unwrap_claude_result_message),
+    ("microsoft_agent_framework_response", is_maf_response, unwrap_maf_response),
+    ("chat_message", is_chat_message, unwrap_chat_message),
+    ("chat_message_mapping", is_message_mapping, unwrap_message_mapping),
+    ("google_adk_event", is_adk_event, unwrap_adk_event),
+    ("content_parts", is_content_parts, unwrap_content_parts),
+    ("mapping_keys", is_mapping, unwrap_mapping),
+    ("object_attrs", is_object, unwrap_object_attrs),
 ]
 
 #: User-registered entries; always tried before the built-ins.
@@ -647,7 +647,7 @@ def extract_output_text(value: Any) -> Any:
     event streams and drained async generators (e.g. Claude Agent SDK messages)
     present the final response.
     """
-    return _extract(value, _MAX_DEPTH)
+    return extract(value, _MAX_DEPTH)
 
 
 def extract_output_payload(value: Any) -> Any:
@@ -679,24 +679,24 @@ def extract_output_payload(value: Any) -> Any:
     :func:`~adapt_agent.optimization.evals.evaluate_agent` selects it
     automatically when the metrics you asked for are structural.
     """
-    unwrapped = _unwrap_envelope(value, _MAX_DEPTH)
+    unwrapped = unwrap_envelope(value, _MAX_DEPTH)
     if isinstance(unwrapped, Mapping) or (
         isinstance(unwrapped, Sequence) and not isinstance(unwrapped, (str, bytes))
     ):
         return unwrapped
-    as_dict = _model_to_dict(unwrapped)
+    as_dict = model_to_dict(unwrapped)
     if as_dict is not None:
         return as_dict
 
     text = extract_output_text(unwrapped)
     if isinstance(text, str):
-        parsed = _parse_json(text)
+        parsed = parse_json(text)
         if parsed is not None:
             return parsed
     return text
 
 
-def _unwrap_envelope(value: Any, depth: int) -> Any:
+def unwrap_envelope(value: Any, depth: int) -> Any:
     """Peel framework wrappers off ``value`` without collapsing it to text.
 
     Applies the same registered extractors as :func:`extract_output_text`, but
@@ -716,10 +716,10 @@ def _unwrap_envelope(value: Any, depth: int) -> Any:
         # must not put the wrapper back in front of the answer.
         if getattr(value, _GOVERNED_ENVELOPE_MARKER, False):
             if _GOVERNED_ENVELOPE_KEY in value:
-                return _unwrap_envelope(value[_GOVERNED_ENVELOPE_KEY], depth - 1)
+                return unwrap_envelope(value[_GOVERNED_ENVELOPE_KEY], depth - 1)
             if len(value) == 1:
                 (key,) = value.keys()
-                return _unwrap_envelope(value[key], depth - 1)
+                return unwrap_envelope(value[key], depth - 1)
         # A governed adapter returns an envelope -- ``execute`` wraps a non-dict
         # framework result as ``{"result": <payload>}``. Returning that as the
         # payload makes every structural metric score 0.0 against the real
@@ -737,14 +737,14 @@ def _unwrap_envelope(value: Any, depth: int) -> Any:
         # ordinary field name, and peeling ``{"structured_response": {...},
         # "request_id": "42"}`` would lose the sibling columns -- the mistake the
         # multi-key rule exists to avoid.
-        if _is_graph_state(value):
+        if is_graph_state(value):
             declared = value.get(_STRUCTURED_STATE_KEY)
-            if declared is not None and not _is_scalar(declared):
-                return _unwrap_envelope(declared, depth - 1)
+            if declared is not None and not is_scalar(declared):
+                return unwrap_envelope(declared, depth - 1)
         if len(value) == 1:
             (key,) = value.keys()
             inner = value[key]
-            if key in _MAPPING_KEYS and not _is_scalar(inner):
+            if key in _MAPPING_KEYS and not is_scalar(inner):
                 # An envelope wraps something that still needs unwrapping. If
                 # the value inside is already the final payload, the mapping is
                 # a one-field *answer* and peeling it deletes the column a
@@ -753,14 +753,14 @@ def _unwrap_envelope(value: Any, depth: int) -> Any:
                 # and wraps only a non-dict, so `{"result": {...}}` is never an
                 # envelope, and `{"result": ["A", "B"]}` is one only when those
                 # elements are framework messages rather than plain values.
-                peeled = _unwrap_envelope(inner, depth - 1)
+                peeled = unwrap_envelope(inner, depth - 1)
                 if peeled is not inner:
                     return peeled
         return value
     if isinstance(value, Sequence):
-        return _unwrap_stream(value, depth)
+        return unwrap_stream(value, depth)
     for _, predicate, unwrap in (*_CUSTOM_EXTRACTORS, *_BUILTIN_EXTRACTORS):
-        if unwrap is _unwrap_object_attrs:
+        if unwrap is unwrap_object_attrs:
             # The catch-all matches everything, so it runs last -- after the
             # declared-model check below. Order matters in both directions and
             # each side has a real failure: run it first and a dataclass
@@ -781,20 +781,20 @@ def _unwrap_envelope(value: Any, depth: int) -> Any:
             continue
         if inner is None or inner is value:
             continue
-        return _unwrap_envelope(inner, depth - 1)
+        return unwrap_envelope(inner, depth - 1)
     # No framework wrapper recognised. A *declared* structured output -- a
     # Pydantic model or dataclass -- is the payload itself, so convert it
     # rather than letting the catch-all peel one of its fields.
-    declared = _declared_model_to_dict(value)
+    declared = declared_model_to_dict(value)
     if declared is not None:
         return declared
-    inner = _unwrap_object_attrs(value)
+    inner = unwrap_object_attrs(value)
     if inner is not None and inner is not value:
-        return _unwrap_envelope(inner, depth - 1)
+        return unwrap_envelope(inner, depth - 1)
     return value
 
 
-def _unwrap_stream(value: Sequence[Any], depth: int) -> Any:
+def unwrap_stream(value: Sequence[Any], depth: int) -> Any:
     """Find the final payload in a drained message/event stream.
 
     An async framework's result is materialised into a *list* -- a Claude Agent
@@ -802,7 +802,7 @@ def _unwrap_stream(value: Sequence[Any], depth: int) -> Any:
     payload makes every structural metric score 0.0 against the real fields,
     because the answer is still inside the last message.
 
-    Scanned from the end, like :func:`_extract_sequence`, and only elements that
+    Scanned from the end, like :func:`extract_sequence`, and only elements that
     a registered extractor actually *recognises* count: a genuine structured
     list (a list of records the dataset expects) contains nothing recognisable
     and is returned unchanged.
@@ -810,11 +810,11 @@ def _unwrap_stream(value: Sequence[Any], depth: int) -> Any:
     for item in reversed(value):
         if item is None or isinstance(item, (str, bytes, int, float, bool)):
             continue
-        if _is_error_result(item):
+        if is_error_result(item):
             # The run failed: there is no payload, and what an earlier turn
             # said on the way to the failure is not one.
             return ""
-        role = _message_role(item)
+        role = message_role(item)
         if role == "other":
             # The user's prompt or a tool result is never the agent's answer.
             continue
@@ -823,29 +823,29 @@ def _unwrap_stream(value: Sequence[Any], depth: int) -> Any:
             # When it cannot be peeled here (a plain ``{"role", "content"}``
             # dict), the stream goes back whole and text extraction -- which
             # applies the same role rules -- reads the answer out of it.
-            if _turn_is_empty(item):
+            if turn_is_empty(item):
                 return ""  # the run stopped on a tool call, or said nothing
-            unwrapped = _unwrap_envelope(item, depth - 1)
+            unwrapped = unwrap_envelope(item, depth - 1)
             if unwrapped is item or unwrapped is None or unwrapped == "":
                 return value
             return unwrapped
-        if _is_declared_model(item) and not _is_recognised_wrapper(item):
+        if is_declared_model(item) and not is_recognised_wrapper(item):
             # A list of declared *records* is the answer, not a stream with the
             # answer in its last element. Converting one and returning it would
             # silently drop every other row.
             return value
-        unwrapped = _unwrap_envelope(item, depth - 1)
+        unwrapped = unwrap_envelope(item, depth - 1)
         if unwrapped is not item and unwrapped is not None and unwrapped != "":
             return unwrapped
     return value
 
 
-def _is_scalar(value: Any) -> bool:
+def is_scalar(value: Any) -> bool:
     """Values that cannot themselves be a wrapped payload."""
     return value is None or isinstance(value, (str, bytes, int, float, bool))
 
 
-def _is_recognised_wrapper(value: Any) -> bool:
+def is_recognised_wrapper(value: Any) -> bool:
     """Whether a *specific* framework extractor claims ``value``.
 
     Excludes the generic attribute catch-all, which matches everything. Used to
@@ -853,7 +853,7 @@ def _is_recognised_wrapper(value: Any) -> bool:
     is a Pydantic model) from a plain record of the same kind.
     """
     for _, predicate, unwrap in (*_CUSTOM_EXTRACTORS, *_BUILTIN_EXTRACTORS):
-        if unwrap is _unwrap_object_attrs:
+        if unwrap is unwrap_object_attrs:
             continue
         try:
             if predicate(value):
@@ -863,7 +863,7 @@ def _is_recognised_wrapper(value: Any) -> bool:
     return False
 
 
-def _is_graph_state(value: Mapping[Any, Any]) -> bool:
+def is_graph_state(value: Mapping[Any, Any]) -> bool:
     """Whether ``value`` is a LangGraph state rather than an answer of that shape.
 
     ``messages`` alone is too weak a signal -- a structured answer may have a
@@ -881,10 +881,10 @@ def _is_graph_state(value: Mapping[Any, Any]) -> bool:
     messages = value.get(_MESSAGES_KEY)
     if not isinstance(messages, Sequence) or isinstance(messages, (str, bytes)):
         return False
-    return bool(messages) and all(_is_chat_message(item) for item in messages)
+    return bool(messages) and all(is_chat_message(item) for item in messages)
 
 
-def _is_declared_model(value: Any) -> bool:
+def is_declared_model(value: Any) -> bool:
     """Whether ``value`` *advertises* its own fields -- a dataclass or a model.
 
     Deliberately narrower than "has a ``dict()`` method": a framework result
@@ -899,19 +899,19 @@ def _is_declared_model(value: Any) -> bool:
     return hasattr(cls, "model_fields") or hasattr(cls, "__fields__")  # pydantic v2 / v1
 
 
-def _declared_model_to_dict(value: Any) -> dict[str, Any] | None:
+def declared_model_to_dict(value: Any) -> dict[str, Any] | None:
     """Convert an object that declares itself structured, else ``None``."""
-    if not _is_declared_model(value):
+    if not is_declared_model(value):
         return None
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         try:
             return {f.name: getattr(value, f.name, None) for f in dataclasses.fields(value)}
         except Exception:
             return None
-    return _model_to_dict(value)
+    return model_to_dict(value)
 
 
-def _model_to_dict(value: Any) -> dict[str, Any] | None:
+def model_to_dict(value: Any) -> dict[str, Any] | None:
     """Convert a Pydantic (v1 or v2) model or dataclass-like object to a dict."""
     for attr in ("model_dump", "dict"):
         method = getattr(value, attr, None)
@@ -925,7 +925,7 @@ def _model_to_dict(value: Any) -> dict[str, Any] | None:
     return None
 
 
-def _parse_json(text: str) -> Any | None:
+def parse_json(text: str) -> Any | None:
     """Parse ``text`` as JSON, tolerating a ``` fence. ``None`` if it is not JSON."""
     candidate = text.strip()
     if candidate.startswith("```"):
@@ -942,7 +942,7 @@ def _parse_json(text: str) -> Any | None:
         return None
 
 
-def _extract(value: Any, depth: int) -> Any:
+def extract(value: Any, depth: int) -> Any:
     if value is None:
         return ""
     if isinstance(value, str):
@@ -952,9 +952,9 @@ def _extract(value: Any, depth: int) -> Any:
     if depth <= 0:
         return value
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-        return _extract_sequence(value, depth)
+        return extract_sequence(value, depth)
     for _, predicate, unwrap in (*_CUSTOM_EXTRACTORS, *_BUILTIN_EXTRACTORS):
-        if unwrap is _unwrap_object_attrs:
+        if unwrap is unwrap_object_attrs:
             continue  # the catch-all runs last, after the declared-model check
         try:
             if not predicate(value):
@@ -964,7 +964,7 @@ def _extract(value: Any, depth: int) -> Any:
             continue
         if inner is None or inner is value:
             continue
-        return _extract(inner, depth - 1)
+        return extract(inner, depth - 1)
     # A declared structured output is not a wrapper around text, so it comes
     # back **unchanged** -- the documented behaviour for anything unrecognised,
     # and what lets a per-row `field_match` still see its fields. Only the
@@ -974,37 +974,37 @@ def _extract(value: Any, depth: int) -> Any:
     # check sits after the specific extractors because plenty of recognised
     # shapes are declared too -- a LangChain `AIMessage` is a Pydantic model,
     # and it must still be peeled to its content.
-    if _is_declared_model(value):
+    if is_declared_model(value):
         return value
-    inner = _unwrap_object_attrs(value)
+    inner = unwrap_object_attrs(value)
     if inner is not None and inner is not value:
-        return _extract(inner, depth - 1)
+        return extract(inner, depth - 1)
     return value
 
 
-def _extract_sequence(value: Sequence[Any], depth: int) -> Any:
+def extract_sequence(value: Sequence[Any], depth: int) -> Any:
     """Scan a message/event stream from the end for the final extractable text."""
     if not value:
         return ""
     conversation = False
     unreadable = False
     for item in reversed(value):
-        if _is_error_result(item):
+        if is_error_result(item):
             # The run ended in an error result (e.g. Claude ``error_max_turns``):
             # there is no answer, and interim text from an earlier turn must
             # not be scored as one.
             return ""
-        role = _message_role(item)
+        role = message_role(item)
         if role == "other":
             # A user prompt, system prompt or tool result is never the answer.
             # Scoring it would let an agent that said nothing "answer" with
             # the question, or with whatever a tool returned.
             conversation = True
             continue
-        extracted = _extract(item, depth - 1)
+        extracted = extract(item, depth - 1)
         if isinstance(extracted, str) and extracted.strip():
             return extracted
-        if role == "assistant" and _turn_is_empty(item):
+        if role == "assistant" and turn_is_empty(item):
             # The *final* assistant turn is the answer. If it is empty (the
             # run stopped on a tool call, or the model returned nothing), the
             # output is empty -- an earlier turn's text is not the answer.
@@ -1087,7 +1087,7 @@ class _TrajectoryBuilder:
         cid = str(call_id) if call_id not in (None, "") else None
         if cid is not None and cid in self.by_id:
             return  # the same call surfaced twice (e.g. a streamed event)
-        call = ToolCall(name=name, arguments=_coerce_arguments(arguments), id=cid)
+        call = ToolCall(name=name, arguments=coerce_arguments(arguments), id=cid)
         if cid is not None:
             self.by_id[cid] = call
             if cid in self.pending_results:
@@ -1120,7 +1120,7 @@ class _TrajectoryBuilder:
         return Trajectory(tool_calls=self.calls, steps=steps)
 
 
-def _coerce_arguments(arguments: Any) -> dict[str, Any]:
+def coerce_arguments(arguments: Any) -> dict[str, Any]:
     if arguments is None:
         return {}
     if isinstance(arguments, Mapping):
@@ -1134,13 +1134,13 @@ def _coerce_arguments(arguments: Any) -> dict[str, Any]:
         except ValueError:
             return {"_raw": arguments}
         return dict(parsed) if isinstance(parsed, Mapping) else {"_raw": parsed}
-    dumped = _model_to_dict(arguments)
+    dumped = model_to_dict(arguments)
     if dumped is not None:
         return dumped
     return {"_raw": arguments}
 
 
-def _get(value: Any, name: str) -> Any:
+def get(value: Any, name: str) -> Any:
     if isinstance(value, Mapping):
         return value.get(name)
     try:
@@ -1178,11 +1178,11 @@ def extract_trajectory(value: Any) -> Trajectory:
     builder = _TrajectoryBuilder()
     # `seen` holds the objects themselves, not just their ids: walking creates
     # temporary lists, and a freed temporary's id can be reused by the next one.
-    _walk_trajectory(value, builder, _MAX_DEPTH + 4, {})
+    walk_trajectory(value, builder, _MAX_DEPTH + 4, {})
     return builder.build()
 
 
-def _walk_trajectory(value: Any, b: _TrajectoryBuilder, depth: int, seen: dict[int, Any]) -> None:
+def walk_trajectory(value: Any, b: _TrajectoryBuilder, depth: int, seen: dict[int, Any]) -> None:
     if value is None or isinstance(value, (str, bytes, int, float, bool)) or depth <= 0:
         return
     if isinstance(value, Trajectory):
@@ -1201,53 +1201,53 @@ def _walk_trajectory(value: Any, b: _TrajectoryBuilder, depth: int, seen: dict[i
     # A result that already carries its trajectory (the ADAPT-Agent harness's
     # RunResult): use it as recorded, blocked calls and step count included,
     # rather than re-deriving it from the transcript.
-    recorded = None if isinstance(value, Mapping) else _get(value, "trajectory")
+    recorded = None if isinstance(value, Mapping) else get(value, "trajectory")
     if isinstance(recorded, Trajectory):
-        _walk_trajectory(recorded, b, nxt, seen)
+        walk_trajectory(recorded, b, nxt, seen)
         return
 
     if isinstance(value, Mapping):
-        _walk_mapping(value, b, nxt, seen)
+        walk_mapping(value, b, nxt, seen)
         return
     if isinstance(value, Sequence):
         for item in value:
-            _walk_trajectory(item, b, nxt, seen)
+            walk_trajectory(item, b, nxt, seen)
         return
 
     # Pydantic AI AgentRunResult: the message history is behind a method.
-    all_messages = _get(value, "all_messages")
+    all_messages = get(value, "all_messages")
     if callable(all_messages) and (hasattr(value, "output") or hasattr(value, "data")):
         try:
             history = all_messages()
         except Exception:
             history = None
         if isinstance(history, Sequence):
-            _walk_trajectory(list(history), b, nxt, seen)
+            walk_trajectory(list(history), b, nxt, seen)
             return
 
     # OpenAI Agents SDK RunResult.
-    new_items = _get(value, "new_items")
+    new_items = get(value, "new_items")
     if isinstance(new_items, Sequence) and not isinstance(new_items, (str, bytes)):
-        raw_responses = _get(value, "raw_responses")
+        raw_responses = get(value, "raw_responses")
         if isinstance(raw_responses, Sequence):
             b.explicit_steps = (b.explicit_steps or 0) + len(raw_responses)
         for item in new_items:
-            _walk_openai_agents_item(item, b)
+            walk_openai_agents_item(item, b)
         return
 
     # One element of a message/event/part stream.
-    if _walk_element(value, b, nxt, seen):
+    if walk_element(value, b, nxt, seen):
         return
 
     # Envelopes: a result object carrying the run under a conventional name.
     for name in ("messages", "events", "result", "output", "final_output"):
-        inner = _get(value, name)
+        inner = get(value, name)
         if inner is not None and not isinstance(inner, (str, bytes)) and not callable(inner):
-            _walk_trajectory(inner, b, nxt, seen)
+            walk_trajectory(inner, b, nxt, seen)
             return
 
 
-def _walk_mapping(
+def walk_mapping(
     value: Mapping[Any, Any], b: _TrajectoryBuilder, depth: int, seen: dict[int, Any]
 ) -> None:
     # Custom-agent form and OpenAI chat-completions assistant messages.
@@ -1256,13 +1256,13 @@ def _walk_mapping(
         if value.get("role") in ("assistant", "ai", "model"):
             b.model_turn()
         for entry in tool_calls:
-            _record_call_entry(entry, b)
+            record_call_entry(entry, b)
         steps = value.get("steps")
         if isinstance(steps, int) and not isinstance(steps, bool):
             b.explicit_steps = (b.explicit_steps or 0) + steps
         messages = value.get("messages")
         if isinstance(messages, Sequence) and not isinstance(messages, (str, bytes)):
-            _walk_trajectory(messages, b, depth, seen)
+            walk_trajectory(messages, b, depth, seen)
         return
     kind = value.get("type")
     if kind in ("tool_use", "server_tool_use"):
@@ -1286,155 +1286,153 @@ def _walk_mapping(
     for key in ("messages", "events", "content", "result", "output"):
         inner = value.get(key)
         if inner is not None and not isinstance(inner, (str, bytes)):
-            _walk_trajectory(inner, b, depth, seen)
+            walk_trajectory(inner, b, depth, seen)
             return
 
 
-def _record_call_entry(entry: Any, b: _TrajectoryBuilder) -> None:
+def record_call_entry(entry: Any, b: _TrajectoryBuilder) -> None:
     """One entry of a ``tool_calls`` list, in whichever dialect it is written."""
     if isinstance(entry, ToolCall):
         b.call(entry.name, entry.arguments, entry.id)
         if entry.result is not None:
             b.result(entry.id, entry.result, entry.name)
         return
-    function = _get(entry, "function")
+    function = get(entry, "function")
     if function is not None:  # OpenAI chat-completions
-        b.call(_get(function, "name"), _get(function, "arguments"), _get(entry, "id"))
+        b.call(get(function, "name"), get(function, "arguments"), get(entry, "id"))
         return
     args = None
     for key in ("arguments", "args", "input", "parameters"):
-        args = _get(entry, key)
+        args = get(entry, key)
         if args is not None:
             break
-    call_id = _get(entry, "id") or _get(entry, "call_id") or _get(entry, "tool_call_id")
-    b.call(_get(entry, "name") or _get(entry, "tool_name"), args, call_id)
+    call_id = get(entry, "id") or get(entry, "call_id") or get(entry, "tool_call_id")
+    b.call(get(entry, "name") or get(entry, "tool_name"), args, call_id)
     for key in ("result", "output", "response"):
-        result = _get(entry, key)
+        result = get(entry, key)
         if result is not None:
-            b.result(call_id, result, _get(entry, "name"))
+            b.result(call_id, result, get(entry, "name"))
             break
 
 
-def _walk_openai_agents_item(item: Any, b: _TrajectoryBuilder) -> None:
-    raw = _get(item, "raw_item")
+def walk_openai_agents_item(item: Any, b: _TrajectoryBuilder) -> None:
+    raw = get(item, "raw_item")
     item_type = type(item).__name__
-    if item_type == "ToolCallOutputItem" or _get(raw, "type") == "function_call_output":
-        output = _get(item, "output")
-        b.result(_get(raw, "call_id"), output if output is not None else _get(raw, "output"))
+    if item_type == "ToolCallOutputItem" or get(raw, "type") == "function_call_output":
+        output = get(item, "output")
+        b.result(get(raw, "call_id"), output if output is not None else get(raw, "output"))
         return
-    if item_type == "ToolCallItem" or _get(raw, "type") == "function_call":
-        name = _get(raw, "name") or _get(raw, "type")
-        args = _get(raw, "arguments")
+    if item_type == "ToolCallItem" or get(raw, "type") == "function_call":
+        name = get(raw, "name") or get(raw, "type")
+        args = get(raw, "arguments")
         if args is None:
-            args = _get(raw, "action") or _get(raw, "query")
-        b.call(name, args, _get(raw, "call_id") or _get(raw, "id"))
+            args = get(raw, "action") or get(raw, "query")
+        b.call(name, args, get(raw, "call_id") or get(raw, "id"))
 
 
-def _walk_element(value: Any, b: _TrajectoryBuilder, depth: int, seen: dict[int, Any]) -> bool:
+def walk_element(value: Any, b: _TrajectoryBuilder, depth: int, seen: dict[int, Any]) -> bool:
     """Handle one message, event, part or block. ``True`` when it was one."""
     # Pydantic AI message parts.
-    part_kind = _get(value, "part_kind")
+    part_kind = get(value, "part_kind")
     if part_kind in ("tool-call", "builtin-tool-call"):
-        args_as_dict = _get(value, "args_as_dict")
+        args_as_dict = get(value, "args_as_dict")
         try:
-            args = args_as_dict() if callable(args_as_dict) else _get(value, "args")
+            args = args_as_dict() if callable(args_as_dict) else get(value, "args")
         except Exception:
-            args = _get(value, "args")
-        b.call(_get(value, "tool_name"), args, _get(value, "tool_call_id"))
+            args = get(value, "args")
+        b.call(get(value, "tool_name"), args, get(value, "tool_call_id"))
         return True
     if part_kind in ("tool-return", "builtin-tool-return"):
-        b.result(_get(value, "tool_call_id"), _get(value, "content"), _get(value, "tool_name"))
+        b.result(get(value, "tool_call_id"), get(value, "content"), get(value, "tool_name"))
         return True
     # Pydantic AI messages: ModelResponse / ModelRequest with `parts`.
-    msg_kind = _get(value, "kind")
-    if msg_kind in ("response", "request") and isinstance(_get(value, "parts"), Sequence):
+    msg_kind = get(value, "kind")
+    if msg_kind in ("response", "request") and isinstance(get(value, "parts"), Sequence):
         if msg_kind == "response":
             b.model_turn()
-        _walk_trajectory(list(_get(value, "parts")), b, depth, seen)
+        walk_trajectory(list(get(value, "parts")), b, depth, seen)
         return True
 
     # Google GenAI Part (ADK events): function_call / function_response.
-    function_call = _get(value, "function_call")
-    function_response = _get(value, "function_response")
+    function_call = get(value, "function_call")
+    function_response = get(value, "function_response")
     if function_call is not None or function_response is not None:
         if function_call is not None:
-            b.call(
-                _get(function_call, "name"), _get(function_call, "args"), _get(function_call, "id")
-            )
+            b.call(get(function_call, "name"), get(function_call, "args"), get(function_call, "id"))
         if function_response is not None:
             b.result(
-                _get(function_response, "id"),
-                _get(function_response, "response"),
-                _get(function_response, "name"),
+                get(function_response, "id"),
+                get(function_response, "response"),
+                get(function_response, "name"),
             )
         return True
 
     # Microsoft Agent Framework Content.
-    content_type = _get(value, "type")
+    content_type = get(value, "type")
     if content_type == "function_call" and hasattr(value, "call_id"):
-        b.call(_get(value, "name"), _get(value, "arguments"), _get(value, "call_id"))
+        b.call(get(value, "name"), get(value, "arguments"), get(value, "call_id"))
         return True
     if content_type == "function_result" and hasattr(value, "call_id"):
-        b.result(_get(value, "call_id"), _get(value, "result"))
+        b.result(get(value, "call_id"), get(value, "result"))
         return True
 
     # Claude Agent SDK / Anthropic blocks.
     if hasattr(value, "tool_use_id") and not hasattr(value, "tool_calls"):
-        b.result(_get(value, "tool_use_id"), _get(value, "content"))
+        b.result(get(value, "tool_use_id"), get(value, "content"))
         return True
     if hasattr(value, "input") and hasattr(value, "name") and hasattr(value, "id"):
         if not hasattr(value, "content"):
-            b.call(_get(value, "name"), _get(value, "input"), _get(value, "id"))
+            b.call(get(value, "name"), get(value, "input"), get(value, "id"))
             return True
 
     # LangChain messages: AIMessage.tool_calls / ToolMessage.
-    lc_type = _get(value, "type")
-    tool_calls = _get(value, "tool_calls")
+    lc_type = get(value, "type")
+    tool_calls = get(value, "tool_calls")
     if isinstance(tool_calls, Sequence) and not isinstance(tool_calls, (str, bytes)):
-        if lc_type == "ai" or _get(value, "role") == "assistant":
+        if lc_type == "ai" or get(value, "role") == "assistant":
             b.model_turn()
         for entry in tool_calls:
-            _record_call_entry(entry, b)
+            record_call_entry(entry, b)
         return True
     if hasattr(value, "tool_call_id") and lc_type == "tool":
-        b.result(_get(value, "tool_call_id"), _get(value, "content"), _get(value, "name"))
+        b.result(get(value, "tool_call_id"), get(value, "content"), get(value, "name"))
         return True
     if lc_type == "ai":
         b.model_turn()
         return True
 
     # MAF Message (role + contents) and ChatResponse/AgentResponse.
-    contents = _get(value, "contents")
+    contents = get(value, "contents")
     if isinstance(contents, Sequence) and not isinstance(contents, (str, bytes)):
-        role = _get(value, "role")
+        role = get(value, "role")
         if str(getattr(role, "value", role)) == "assistant":
             b.model_turn()
-        _walk_trajectory(list(contents), b, depth, seen)
+        walk_trajectory(list(contents), b, depth, seen)
         return True
 
     # ADK Event (author + content.parts) and GenAI Content.
-    content = _get(value, "content")
-    if content is not None and isinstance(_get(content, "parts"), Sequence):
-        if _get(content, "role") == "model" and not _get(value, "partial"):
+    content = get(value, "content")
+    if content is not None and isinstance(get(content, "parts"), Sequence):
+        if get(content, "role") == "model" and not get(value, "partial"):
             b.model_turn()
-        _walk_trajectory(list(_get(content, "parts") or ()), b, depth, seen)
+        walk_trajectory(list(get(content, "parts") or ()), b, depth, seen)
         return True
-    parts = _get(value, "parts")
+    parts = get(value, "parts")
     if (
         isinstance(parts, Sequence)
         and not isinstance(parts, (str, bytes))
         and hasattr(value, "role")
     ):
-        if _get(value, "role") == "model":
+        if get(value, "role") == "model":
             b.model_turn()
-        _walk_trajectory(list(parts), b, depth, seen)
+        walk_trajectory(list(parts), b, depth, seen)
         return True
 
     # Claude Agent SDK AssistantMessage / UserMessage: `content` block lists.
     if isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
-        if type(value).__name__ == "AssistantMessage" or _get(value, "role") == "assistant":
+        if type(value).__name__ == "AssistantMessage" or get(value, "role") == "assistant":
             b.model_turn()
-        _walk_trajectory(list(content), b, depth, seen)
+        walk_trajectory(list(content), b, depth, seen)
         return True
     return False
 
@@ -1454,13 +1452,13 @@ _USAGE_FIELDS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _usage_numbers(source: Any) -> dict[str, float]:
+def usage_numbers(source: Any) -> dict[str, float]:
     out: dict[str, float] = {}
     if source is None:
         return out
     for key, names in _USAGE_FIELDS.items():
         for name in names:
-            raw = _get(source, name)
+            raw = get(source, name)
             if isinstance(raw, bool) or not isinstance(raw, (int, float)):
                 continue
             out[key] = float(raw)
@@ -1468,7 +1466,7 @@ def _usage_numbers(source: Any) -> dict[str, float]:
     return out
 
 
-def _merge_usage(total: dict[str, float], part: dict[str, float]) -> None:
+def merge_usage(total: dict[str, float], part: dict[str, float]) -> None:
     for key, value in part.items():
         total[key] = total.get(key, 0.0) + value
 
@@ -1493,13 +1491,13 @@ def extract_usage(value: Any) -> dict[str, float] | None:
     work for it too.
     """
     try:
-        usage = _extract_usage(value, 3)
+        usage = find_usage(value, 3)
         if (
             usage
             and "cost_usd" not in usage
             and ("input_tokens" in usage or "output_tokens" in usage)
         ):
-            cost = usage_cost(_run_model(value), usage)
+            cost = usage_cost(run_model(value), usage)
             if cost is not None:
                 usage["cost_usd"] = cost
         return usage
@@ -1507,66 +1505,66 @@ def extract_usage(value: Any) -> dict[str, float] | None:
         return None
 
 
-def _run_model(value: Any) -> str | None:
+def run_model(value: Any) -> str | None:
     """The model a run result names (``model`` / ``model_name``), if any."""
     for name in ("model", "model_name"):
-        raw = _get(value, name)
+        raw = get(value, name)
         if isinstance(raw, str) and raw.strip():
             return raw
     return None
 
 
-def _extract_usage(value: Any, depth: int) -> dict[str, float] | None:
+def find_usage(value: Any, depth: int) -> dict[str, float] | None:
     if value is None or isinstance(value, (str, bytes, int, float, bool)) or depth <= 0:
         return None
     if isinstance(value, Mapping):
-        if _is_graph_state(value):
-            return _extract_usage(value.get(_MESSAGES_KEY), depth - 1)
+        if is_graph_state(value):
+            return find_usage(value.get(_MESSAGES_KEY), depth - 1)
         usage = value.get("usage")
-        nums = _usage_numbers(usage) if usage is not None else {}
+        nums = usage_numbers(usage) if usage is not None else {}
         if "cost_usd" not in nums:
-            nums.update({k: v for k, v in _usage_numbers(value).items() if k == "cost_usd"})
+            nums.update({k: v for k, v in usage_numbers(value).items() if k == "cost_usd"})
         if nums:
             return nums
         inner = value.get("result")
-        return _extract_usage(inner, depth - 1) if inner is not None else None
+        return find_usage(inner, depth - 1) if inner is not None else None
     if isinstance(value, Sequence):
-        summaries = [item for item in value if _get(item, "total_cost_usd") is not None]
+        summaries = [item for item in value if get(item, "total_cost_usd") is not None]
         if summaries:
-            return _element_usage(summaries[-1]) or None
+            return element_usage(summaries[-1]) or None
         total: dict[str, float] = {}
         for item in value:
-            _merge_usage(total, _element_usage(item))
+            merge_usage(total, element_usage(item))
         return total or None
-    nums = _element_usage(value)
+    nums = element_usage(value)
     if nums:
         return nums
     for name in ("messages", "events"):
-        inner = _get(value, name)
+        inner = get(value, name)
         if isinstance(inner, Sequence) and not isinstance(inner, (str, bytes)):
-            return _extract_usage(inner, depth - 1)
+            return find_usage(inner, depth - 1)
     return None
 
 
-def _element_usage(value: Any) -> dict[str, float]:
-    usage = _get(value, "usage")
-    nums = _usage_numbers(usage)
+def element_usage(value: Any) -> dict[str, float]:
+    usage = get(value, "usage")
+    nums = usage_numbers(usage)
     if not nums and callable(usage):
         # Older Pydantic AI exposes `usage()` as a method; newer releases make
         # it a value that is still callable (and warns when called), so the
         # value is read first and the call is the fallback.
         try:
-            nums = _usage_numbers(usage())
+            nums = usage_numbers(usage())
         except Exception:
             nums = {}
     if not nums:
-        wrapper = _get(value, "context_wrapper")
-        nums = _usage_numbers(_get(wrapper, "usage")) if wrapper is not None else {}
+        wrapper = get(value, "context_wrapper")
+        nums = usage_numbers(get(wrapper, "usage")) if wrapper is not None else {}
     if not nums:
-        nums = _usage_numbers(_get(value, "usage_details"))
+        nums = usage_numbers(get(value, "usage_details"))
     if not nums:
-        nums = _usage_numbers(_get(value, "usage_metadata"))
-    cost = _get(value, "total_cost_usd")
+        nums = usage_numbers(get(value, "usage_metadata"))
+    cost = get(value, "total_cost_usd")
     if isinstance(cost, (int, float)) and not isinstance(cost, bool):
         nums["cost_usd"] = float(cost)
     return nums

@@ -46,7 +46,7 @@ class FakeLlmAgent:
             self.global_instruction = global_instruction
 
 
-def _make_agent():
+def make_agent():
     child = FakeLlmAgent(
         name="researcher",
         instruction="Research the topic thoroughly.",
@@ -66,12 +66,12 @@ def _make_agent():
 
 
 def test_registry_routes_adk_agent():
-    agent = _make_agent()
+    agent = make_agent()
     assert detect(agent) == "google_adk"
 
 
 def test_introspect_names_and_kinds():
-    agent = _make_agent()
+    agent = make_agent()
     params = introspect(agent)
     by_name = {p.name: p for p in params}
 
@@ -91,7 +91,7 @@ def test_introspect_names_and_kinds():
 
 
 def test_recursion_into_sub_agent():
-    agent = _make_agent()
+    agent = make_agent()
     params = introspect(agent)
     names = {p.name for p in params}
 
@@ -105,7 +105,7 @@ def test_recursion_into_sub_agent():
 
 
 def test_prompt_setter_round_trips():
-    agent = _make_agent()
+    agent = make_agent()
     params = introspect(agent)
     prompt = next(p for p in params if p.name == "coordinator_agent.instruction")
     prompt.write("New coordinator instruction.")
@@ -149,7 +149,7 @@ def test_two_nameless_sub_agents_do_not_collide():
 
 
 def test_tools_are_optimizable_with_drop_one_candidates():
-    agent = _make_agent()  # parent has tools ["search", "calc"]
+    agent = make_agent()  # parent has tools ["search", "calc"]
     params = introspect(agent)
     tools = next(p for p in params if p.name == "coordinator_agent.tools")
 
@@ -172,7 +172,7 @@ def test_single_tool_has_no_ablation_candidates():
 
 
 def test_max_output_tokens_is_bounded():
-    agent = _make_agent()
+    agent = make_agent()
     params = introspect(agent)
     mot = next(p for p in params if p.name == "coordinator_agent.max_output_tokens")
     assert mot.bounds == (1, 32000)
@@ -191,7 +191,7 @@ def test_top_k_bound_when_present():
 
 
 def test_predicate_rejects_unrelated_object():
-    assert adk._predicate(object()) is False
+    assert adk.predicate(object()) is False
 
 
 def test_predicate_rejects_foreign_frameworks():
@@ -200,7 +200,7 @@ def test_predicate_rejects_foreign_frameworks():
         sub_agents: list = []
         kickoff = lambda self: None  # noqa: E731
 
-    assert adk._predicate(CrewishAgent()) is False
+    assert adk.predicate(CrewishAgent()) is False
 
 
 # -- real ADK objects ----------------------------------------------------------
@@ -209,7 +209,7 @@ def test_predicate_rejects_foreign_frameworks():
 # so a release that moves a field, or deprecates a knob, fails here.
 
 
-def _real_adk():
+def real_adk():
     import warnings
 
     import pytest
@@ -235,13 +235,13 @@ def _real_adk():
 
 
 def test_real_global_instruction_is_not_offered_where_the_framework_deprecates_it():
-    LlmAgent, Llm = _real_adk()
-    from adapt_agent.optimization.introspection.google_adk import _global_instruction_deprecated
+    LlmAgent, Llm = real_adk()
+    from adapt_agent.optimization.introspection.google_adk import global_instruction_deprecated
 
     agent = LlmAgent(name="root", model=Llm(model="fake"), instruction="i", global_instruction="G")
     names = {p.name for p in introspect(agent)}
     assert "root.instruction" in names
-    assert _global_instruction_deprecated(agent)
+    assert global_instruction_deprecated(agent)
     assert "root.global_instruction" not in names
 
 
@@ -252,7 +252,7 @@ def test_global_instruction_is_kept_where_the_framework_does_not_deprecate_it():
 
 
 def test_real_workflow_agents_and_workflow_are_detected_and_their_children_introspected():
-    LlmAgent, Llm = _real_adk()
+    LlmAgent, Llm = real_adk()
     from google.adk.agents import LoopAgent, ParallelAgent, SequentialAgent
     from google.adk.workflow import Workflow
 
@@ -276,7 +276,7 @@ def test_real_workflow_agents_and_workflow_are_detected_and_their_children_intro
 
 
 def test_real_agent_instruction_write_reaches_the_model_on_the_next_run():
-    LlmAgent, Llm = _real_adk()
+    LlmAgent, Llm = real_adk()
     from adapt_agent.optimization.runners import framework_runner
 
     model = Llm(model="fake")

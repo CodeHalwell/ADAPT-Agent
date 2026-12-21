@@ -88,7 +88,7 @@ class SecretGate(GovernanceGate):
         return super().review_output(output)
 
 
-def _agent(desk: Desk, script: list[Any], **kw: Any) -> Agent:
+def make_agent(desk: Desk, script: list[Any], **kw: Any) -> Agent:
     kw.setdefault("tools", desk.tools)
     kw.setdefault("gate", SecretGate())
     kw.setdefault("approve", DEFER)
@@ -96,7 +96,7 @@ def _agent(desk: Desk, script: list[Any], **kw: Any) -> Agent:
     return Agent(model=ScriptedProvider(script), **kw)
 
 
-def _refund_turn(order_id: str = "1", call_id: str = "b", text: str = "") -> Any:
+def refund_turn(order_id: str = "1", call_id: str = "b", text: str = "") -> Any:
     return tool_calls(
         call_tool("lookup", {"order_id": order_id}, id="a"),
         call_tool("refund", {"order_id": order_id}, id=call_id),
@@ -104,18 +104,18 @@ def _refund_turn(order_id: str = "1", call_id: str = "b", text: str = "") -> Any
     )
 
 
-def _down(request: Any) -> Any:
+def down(request: Any) -> Any:
     raise ConnectionError("provider down")
 
 
-def _collect(events: AsyncIterator[Event]) -> list[Event]:
+def collect(events: AsyncIterator[Event]) -> list[Event]:
     async def go() -> list[Event]:
         return [event async for event in events]
 
     return asyncio.run(go())
 
 
-def _finished(events: list[Event]) -> RunResult:
+def finished(events: list[Event]) -> RunResult:
     last = events[-1]
     assert isinstance(last, RunFinished)
     return last.result
@@ -138,20 +138,20 @@ def store(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Store]:
 
 def test_a_consumer_that_only_saw_events_resumes_and_finishes(store: Store) -> None:
     desk = Desk()
-    agent = _agent(
+    agent = make_agent(
         desk,
         [
-            _refund_turn(text="The SECRET plan is to refund."),
+            refund_turn(text="The SECRET plan is to refund."),
             tool_calls(call_tool("lookup", {"order_id": "2"}, id="c"), text="A SECRET ledger."),
             reply("Refunded."),
         ],
         checkpoints=store,
     )
-    paused = _finished(_collect(agent.astream("Refund order 1")))
+    paused = finished(collect(agent.astream("Refund order 1")))
     assert paused.stop_reason == "awaiting_approval" and paused.checkpoint is None
     assert [call.id for call in paused.pending] == ["b"]
 
-    events = _collect(agent.astream_resume(paused, decisions={"b": True}))
+    events = collect(agent.astream_resume(paused, decisions={"b": True}))
     assert "SECRET" not in repr(events)
     # The call the run waited on comes first, as it is answered; then the turns.
     assert [type(event) for event in events] == [
@@ -170,7 +170,7 @@ def test_a_consumer_that_only_saw_events_resumes_and_finishes(store: Store) -> N
         "c",
     ]
     assert events[1].result.content == "refunded 1"  # type: ignore[union-attr]
-    done = _finished(events)
+    done = finished(events)
     assert (done.run_id, done.stop_reason, done.output) == (paused.run_id, "end_turn", "Refunded.")
     assert done.checkpoint is None and done.trajectory.steps == 3
     assert "SECRET" not in json.dumps(done.to_record()) and "SECRET" not in repr(done.messages)
@@ -181,19 +181,19 @@ def test_a_consumer_that_only_saw_events_resumes_and_finishes(store: Store) -> N
 def test_a_streamed_resume_yields_the_public_copy_whatever_it_resumes() -> None:
     desk = Desk()
     store = MemoryStore()
-    agent = _agent(
+    agent = make_agent(
         desk,
-        [_refund_turn(text="The SECRET plan is to refund."), reply("Refunded.")],
+        [refund_turn(text="The SECRET plan is to refund."), reply("Refunded.")],
         checkpoints=store,
     )
-    paused = _finished(_collect(agent.astream("Refund order 1")))
+    paused = finished(collect(agent.astream("Refund order 1")))
     checkpoint = agent.load_checkpoint(paused.run_id)
     assert checkpoint is not None
     assert "SECRET" in json.dumps(checkpoint.to_record())  # the replay record keeps it
 
-    events = _collect(agent.astream_resume(checkpoint, decisions={"b": True}))
+    events = collect(agent.astream_resume(checkpoint, decisions={"b": True}))
     assert "SECRET" not in repr(events)
-    done = _finished(events)
+    done = finished(events)
     assert done.output == "Refunded." and done.checkpoint is None
     assert [m.role for m in done.messages] == ["user", "assistant", "user", "assistant"]
     assert done.messages[1].text.startswith("[withheld by ADAPT-Agent")
@@ -202,24 +202,24 @@ def test_a_streamed_resume_yields_the_public_copy_whatever_it_resumes() -> None:
 def test_a_streamed_resume_that_pauses_again_ends_as_a_streamed_pause() -> None:
     desk = Desk()
     store = MemoryStore()
-    agent = _agent(
+    agent = make_agent(
         desk,
         [
-            _refund_turn(),
+            refund_turn(),
             tool_calls(call_tool("refund", {"order_id": "2"}, id="d")),
             reply("Both refunded."),
         ],
         checkpoints=store,
     )
-    paused = _finished(_collect(agent.astream("Refund orders 1 and 2")))
-    again = _finished(_collect(agent.astream_resume(paused, decisions={"b": True})))
+    paused = finished(collect(agent.astream("Refund orders 1 and 2")))
+    again = finished(collect(agent.astream_resume(paused, decisions={"b": True})))
     assert again.stop_reason == "awaiting_approval" and again.checkpoint is None
     assert [call.id for call in again.pending] == ["d"] and again.run_id == paused.run_id
     assert store.keys() == [checkpoint_key(paused.run_id)]
     # The first pause is spent: the run has moved on from it.
     with pytest.raises(ValueError, match="resumed, or has moved on"):
         agent.resume(paused, decisions={"b": True})
-    done = _finished(_collect(agent.astream_resume(again, decisions={"d": True})))
+    done = finished(collect(agent.astream_resume(again, decisions={"d": True})))
     assert done.output == "Both refunded." and done.trajectory.steps == 3
     assert desk.ran == [("lookup", "1"), ("refund", "1"), ("refund", "2")]
     assert store.keys() == []
@@ -228,13 +228,13 @@ def test_a_streamed_resume_that_pauses_again_ends_as_a_streamed_pause() -> None:
 def test_a_streamed_resume_is_refused_before_anything_runs() -> None:
     desk = Desk()
     store = MemoryStore()
-    agent = _agent(desk, [_refund_turn(), reply("Refunded.")], checkpoints=store)
+    agent = make_agent(desk, [refund_turn(), reply("Refunded.")], checkpoints=store)
     paused = agent.run("Refund order 1")
     key = checkpoint_key(paused.run_id)
     kept = store.get(key)
     # An agent that can pause streams only with a store, as for astream.
     with pytest.raises(ValueError, match="checkpoint store"):
-        _agent(Desk(), []).astream_resume(paused, decisions={"b": True})
+        make_agent(Desk(), []).astream_resume(paused, decisions={"b": True})
 
     seen: list[Event] = []
 
@@ -248,16 +248,16 @@ def test_a_streamed_resume_is_refused_before_anything_runs() -> None:
         asyncio.run(consume({}))
     # Nothing ran, and the store still keeps the paused state as it was.
     assert seen == [] and desk.ran == [("lookup", "1")] and store.get(key) == kept
-    done = _finished(_collect(agent.astream_resume(paused, decisions={"b": True})))
+    done = finished(collect(agent.astream_resume(paused, decisions={"b": True})))
     assert done.output == "Refunded." and desk.ran[-1] == ("refund", "1")
 
 
 def test_closing_a_streamed_resume_early_stops_the_run() -> None:
     desk = Desk()
     store = MemoryStore()
-    agent = _agent(
+    agent = make_agent(
         desk,
-        [_refund_turn(), tool_calls(call_tool("lookup", {"order_id": "2"}, id="c")), "never"],
+        [refund_turn(), tool_calls(call_tool("lookup", {"order_id": "2"}, id="c")), "never"],
         checkpoints=store,
     )
     paused = agent.run("Refund order 1")
@@ -275,28 +275,28 @@ def test_closing_a_streamed_resume_early_stops_the_run() -> None:
 
 def test_a_session_streams_its_resumed_run() -> None:
     desk = Desk()
-    agent = _agent(
+    agent = make_agent(
         desk,
         [
-            _refund_turn(text="The SECRET plan is to refund."),
+            refund_turn(text="The SECRET plan is to refund."),
             tool_calls(call_tool("refund", {"order_id": "2"}, id="d")),
             reply("Both refunded."),
             reply("You're welcome."),
         ],
     )
     session = agent.session(state={"verified": True})
-    started = _finished(_collect(session.astream("Refund orders 1 and 2")))
+    started = finished(collect(session.astream("Refund orders 1 and 2")))
     assert [call.id for call in session.pending] == ["b"]
 
-    events = _collect(session.astream_resume(decisions={"b": True}))
+    events = collect(session.astream_resume(decisions={"b": True}))
     assert "SECRET" not in repr(events)
-    again = _finished(events)
+    again = finished(events)
     # It paused again: the session holds the run again, without a checkpoint store.
     assert again.stop_reason == "awaiting_approval" and [c.id for c in session.pending] == ["d"]
     assert session.last is not again and session.last is not None
     assert session.last.checkpoint is not None  # the session keeps the full record
 
-    done = _finished(_collect(session.astream_resume(decisions={"d": True})))
+    done = finished(collect(session.astream_resume(decisions={"d": True})))
     assert (done.output, done.run_id) == ("Both refunded.", started.run_id)
     assert session.pending == () and session.last is not None
     assert session.last.output == "Both refunded." and len(session.messages) == 6
@@ -309,7 +309,7 @@ def test_a_session_streams_its_resumed_run() -> None:
 
 def test_a_paused_state_is_resumed_once(store: Store) -> None:
     desk = Desk()
-    agent = _agent(desk, [_refund_turn(), reply("Refunded."), "never"], checkpoints=store)
+    agent = make_agent(desk, [refund_turn(), reply("Refunded."), "never"], checkpoints=store)
     paused = agent.run("Refund order 1")
     assert agent.resume(paused, decisions={"b": True}).output == "Refunded."
     with pytest.raises(ValueError, match="no longer keeps it"):
@@ -334,8 +334,8 @@ def test_two_resumes_of_one_paused_state_at_once_run_it_once(store: Store) -> No
             release.wait(10)
         return f"refunded {order_id}"
 
-    agent = _agent(
-        desk, [_refund_turn(), reply("Refunded.")], tools=[desk.lookup, refund], checkpoints=store
+    agent = make_agent(
+        desk, [refund_turn(), reply("Refunded.")], tools=[desk.lookup, refund], checkpoints=store
     )
     paused = agent.run("Refund order 1")
     results: list[Any] = []
@@ -376,10 +376,10 @@ def test_a_streamed_pause_is_resumed_once(store: Store) -> None:
                 tried.append(str(exc))
         return f"refunded {order_id}"
 
-    agent = _agent(
-        desk, [_refund_turn(), reply("Refunded.")], tools=[desk.lookup, refund], checkpoints=store
+    agent = make_agent(
+        desk, [refund_turn(), reply("Refunded.")], tools=[desk.lookup, refund], checkpoints=store
     )
-    paused = _finished(_collect(agent.astream("Refund order 1")))
+    paused = finished(collect(agent.astream("Refund order 1")))
     copies.append(paused)
     done = agent.resume(paused, decisions={"b": True})
     assert done.output == "Refunded."
@@ -391,7 +391,7 @@ def test_a_streamed_pause_is_resumed_once(store: Store) -> None:
 
 def test_a_resume_that_raised_is_carried_on_from_what_the_store_keeps(store: Store) -> None:
     desk = Desk(crashes=1)
-    agent = _agent(desk, [_refund_turn(), reply("Refunded.")], checkpoints=store)
+    agent = make_agent(desk, [refund_turn(), reply("Refunded.")], checkpoints=store)
     paused = agent.run("Refund order 1")
     with pytest.raises(Crash):
         agent.resume(paused, decisions={"b": True})
@@ -409,7 +409,7 @@ def test_a_resume_that_raised_is_carried_on_from_what_the_store_keeps(store: Sto
 
 def test_without_a_store_resuming_once_is_the_callers() -> None:
     desk = Desk()
-    agent = _agent(desk, [_refund_turn(), reply("Refunded."), reply("Refunded again.")])
+    agent = make_agent(desk, [refund_turn(), reply("Refunded."), reply("Refunded again.")])
     paused = agent.run("Refund order 1")
     assert agent.resume(paused, decisions={"b": True}).output == "Refunded."
     assert agent.resume(paused, decisions={"b": True}).output == "Refunded again."
@@ -450,7 +450,7 @@ def test_a_store_without_swap_is_read_compared_and_written() -> None:
     assert swap(plain, "k", {"n": 0}, {"n": 2}) is False and plain.get("k") == {"n": 1}
 
     desk = Desk()
-    agent = _agent(desk, [_refund_turn(), reply("Refunded.")], checkpoints=plain)
+    agent = make_agent(desk, [refund_turn(), reply("Refunded.")], checkpoints=plain)
     paused = agent.run("Refund order 1")
     assert agent.resume(paused, decisions={"b": True}).output == "Refunded."
     with pytest.raises(ValueError, match="no longer keeps it"):
@@ -458,7 +458,7 @@ def test_a_store_without_swap_is_read_compared_and_written() -> None:
     assert desk.ran.count(("refund", "1")) == 1
 
 
-def _contend(store: Store, key: str, expected: dict[str, Any], threads: int) -> list[int]:
+def contend(store: Store, key: str, expected: dict[str, Any], threads: int) -> list[int]:
     """Swap ``expected`` under ``key`` from ``threads`` threads at once; the
     numbers of those whose swap succeeded."""
     barrier = threading.Barrier(threads)
@@ -483,7 +483,7 @@ def test_of_swaps_from_one_record_at_once_exactly_one_succeeds(
     key = "checkpoints/run"
     for round in range(10):
         store.put(key, {"round": round})
-        won = _contend(store, key, {"round": round}, 6)
+        won = contend(store, key, {"round": round}, 6)
         assert len(won) == 1
         assert store.get(key) == {"round": round, "by": won[0]}
     assert store.keys() == [key]
@@ -500,7 +500,7 @@ def test_a_write_while_a_file_swap_compares_waits_for_it(
 
     store = FileStore(str(tmp_path))
     store.put("checkpoints/run", {"n": 0})
-    read = stores._read
+    read = stores.read
     writers: list[threading.Thread] = []
     seen: list[str | None] = []
 
@@ -518,7 +518,7 @@ def test_a_write_while_a_file_swap_compares_waits_for_it(
             seen.append(read(path))
         return read(path)
 
-    monkeypatch.setattr(stores, "_read", racing)
+    monkeypatch.setattr(stores, "read", racing)
     assert swap(store, "checkpoints/run", {"n": 0}, {"n": 1}) is True
     writers[0].join(10)
     assert seen == [encode({"n": 0})]  # nothing was written while it compared
@@ -581,9 +581,9 @@ def test_a_sessions_failed_run_is_carried_on_in_the_session(tmp_path: Path) -> N
     sessions = FileStore(tmp_path / "sessions")
     checkpoints = SQLiteStore(tmp_path / "checkpoints.db")
     desk = Desk()
-    agent = _agent(
+    agent = make_agent(
         desk,
-        [tool_calls(call_tool("lookup", {"order_id": "1"}, id="a")), _down],
+        [tool_calls(call_tool("lookup", {"order_id": "1"}, id="a")), down],
         checkpoints=checkpoints,
     )
     session = agent.session(store=sessions, key="support/ada")
@@ -600,7 +600,7 @@ def test_a_sessions_failed_run_is_carried_on_in_the_session(tmp_path: Path) -> N
 
     # Another process carries it on, with a new agent and stores.
     checkpoints, later = SQLiteStore(tmp_path / "checkpoints.db"), Desk()
-    again = _agent(
+    again = make_agent(
         later, [reply("Order 1 has shipped."), reply("You're welcome.")], checkpoints=checkpoints
     )
     reopened = Session.open(FileStore(tmp_path / "sessions"), "support/ada", again)
@@ -626,8 +626,8 @@ def test_a_sessions_failed_run_is_carried_on_in_the_session(tmp_path: Path) -> N
 def test_a_session_carries_on_only_a_checkpoint_that_starts_from_it() -> None:
     store = MemoryStore()
     desk = Desk()
-    script = [tool_calls(call_tool("lookup", {"order_id": "1"}, id="a")), _down]
-    agent = _agent(
+    script = [tool_calls(call_tool("lookup", {"order_id": "1"}, id="a")), down]
+    agent = make_agent(
         desk, script + [reply("Shipped."), reply("Hello."), reply("x")], checkpoints=store
     )
     ada = agent.session(state={"verified": True})
@@ -645,7 +645,7 @@ def test_a_session_carries_on_only_a_checkpoint_that_starts_from_it() -> None:
     with pytest.raises(ValueError, match="does not start from this session"):
         bob.resume(kept.to_record())
     # A run no session started.
-    plain = _agent(Desk(), script, checkpoints=store)
+    plain = make_agent(Desk(), script, checkpoints=store)
     with pytest.raises(ConnectionError):
         plain.run("Where is order 1?")
     [other] = [key for key in store.keys() if key != checkpoint_key(run_id)]
@@ -674,12 +674,12 @@ def test_a_session_saved_before_its_run_failed_carries_the_run_on(tmp_path: Path
     sessions = MemoryStore()
     checkpoints = MemoryStore()
     desk = Desk()
-    agent = _agent(
+    agent = make_agent(
         desk,
         [
             reply("Hello."),
             tool_calls(call_tool("lookup", {"order_id": "1"}, id="a")),
-            _down,
+            down,
             reply("Order 1 has shipped."),
         ],
         checkpoints=checkpoints,
@@ -708,9 +708,9 @@ def test_a_session_saved_before_its_run_failed_carries_the_run_on(tmp_path: Path
 def test_a_sessions_resume_that_raised_holds_what_the_store_keeps() -> None:
     store = MemoryStore()
     desk = Desk(crashes=1)
-    agent = _agent(
+    agent = make_agent(
         desk,
-        [_refund_turn(), _down, reply("Refunded."), reply("Bye.")],
+        [refund_turn(), down, reply("Refunded."), reply("Bye.")],
         checkpoints=store,
     )
     session = agent.session(state={"verified": True})
@@ -744,7 +744,7 @@ def test_a_sessions_resume_that_raised_holds_what_the_store_keeps() -> None:
 def test_a_session_holding_a_failed_run_takes_new_input_and_forgets_it() -> None:
     store = MemoryStore()
     lookup = tool_calls(call_tool("lookup", {"order_id": "1"}, id="a"))
-    agent = _agent(Desk(), [lookup, _down, reply("Hello."), lookup, _down], checkpoints=store)
+    agent = make_agent(Desk(), [lookup, down, reply("Hello."), lookup, down], checkpoints=store)
     session = agent.session()
     with pytest.raises(ConnectionError):
         session.run("Where is order 1?")
@@ -766,9 +766,9 @@ def test_a_session_holding_a_failed_run_takes_new_input_and_forgets_it() -> None
 
 
 def test_a_session_whose_agent_keeps_no_checkpoints_holds_no_failed_run() -> None:
-    agent = _agent(
+    agent = make_agent(
         Desk(),
-        [tool_calls(call_tool("lookup", {"order_id": "1"}, id="a")), _down, reply("Hello.")],
+        [tool_calls(call_tool("lookup", {"order_id": "1"}, id="a")), down, reply("Hello.")],
     )
     session = agent.session()
     with pytest.raises(ConnectionError):
@@ -780,7 +780,7 @@ def test_a_session_whose_agent_keeps_no_checkpoints_holds_no_failed_run() -> Non
 
 
 def test_a_saved_sessions_failed_run_is_checked_when_loaded() -> None:
-    agent = _agent(Desk(), [], checkpoints=MemoryStore())
+    agent = make_agent(Desk(), [], checkpoints=MemoryStore())
     data = agent.session().to_dict()
     assert isinstance(data["id"], str) and data["id"]
     assert Session.from_dict({**data, "failed": "run-1"}, agent).failed == "run-1"
@@ -795,8 +795,8 @@ def test_a_saved_sessions_failed_run_is_checked_when_loaded() -> None:
 
 def test_a_checkpoint_from_a_stream_copy_resumed_through_a_session_is_refused() -> None:
     store = MemoryStore()
-    agent = _agent(Desk(), [_refund_turn(), reply("Refunded.")], checkpoints=store)
-    paused = _finished(_collect(agent.astream("Refund order 1")))
+    agent = make_agent(Desk(), [refund_turn(), reply("Refunded.")], checkpoints=store)
+    paused = finished(collect(agent.astream("Refund order 1")))
     session = agent.session()
     kept = agent.load_checkpoint(paused.run_id)
     assert isinstance(kept, Checkpoint)
@@ -834,7 +834,7 @@ class CountingSwaps(MemoryStore):
 
 def test_two_sessions_opened_from_one_record_resume_its_paused_run_once(store: Store) -> None:
     desk = Desk()
-    agent = _agent(desk, [_refund_turn(), reply("Refunded.")])  # no checkpoint store
+    agent = make_agent(desk, [refund_turn(), reply("Refunded.")])  # no checkpoint store
     first = agent.session(store=store, key="sessions/s1")
     assert first.run("Refund order 1").stop_reason == "awaiting_approval"
     one, two = (Session.open(store, "sessions/s1", agent) for _ in range(2))
@@ -865,7 +865,7 @@ def test_a_session_opened_while_its_run_is_taken_up_does_not_resume_it() -> None
         return f"refunded {order_id}"
 
     desk = Desk()
-    agent = _agent(desk, [_refund_turn(), reply("Refunded.")], tools=[desk.lookup, refund])
+    agent = make_agent(desk, [refund_turn(), reply("Refunded.")], tools=[desk.lookup, refund])
     session = agent.session(store=store, key="s")
     session.run("Refund order 1")
     assert session.resume(decisions={"b": True}).output == "Refunded."
@@ -876,7 +876,7 @@ def test_a_session_opened_while_its_run_is_taken_up_does_not_resume_it() -> None
 
 def test_a_stored_sessions_resume_that_raises_puts_its_record_back(store: Store) -> None:
     desk = Desk(crashes=1)
-    agent = _agent(desk, [_refund_turn(), reply("Refunded.")])
+    agent = make_agent(desk, [refund_turn(), reply("Refunded.")])
     session = agent.session(store=store, key="s")
     session.run("Refund order 1")
     before = store.get("s")
@@ -892,7 +892,7 @@ def test_a_stored_sessions_resume_that_raises_puts_its_record_back(store: Store)
 def test_a_stored_sessions_resume_refused_for_its_answers_changes_nothing() -> None:
     store = CountingSwaps()
     desk = Desk()
-    agent = _agent(desk, [_refund_turn(), reply("Refunded.")])
+    agent = make_agent(desk, [refund_turn(), reply("Refunded.")])
     session = agent.session(store=store, key="s")
     session.run("Refund order 1")
     before = store.get("s")
@@ -907,7 +907,7 @@ def test_a_stored_sessions_resume_refused_for_its_answers_changes_nothing() -> N
 def test_a_session_whose_save_fails_after_a_resume_lets_the_run_go(checkpoints: bool) -> None:
     desk, kept = Desk(), FailingPuts()
     extra: dict[str, Any] = {"checkpoints": MemoryStore()} if checkpoints else {}
-    agent = _agent(desk, [_refund_turn(), reply("Refunded."), reply("Hello.")], **extra)
+    agent = make_agent(desk, [refund_turn(), reply("Refunded."), reply("Hello.")], **extra)
     session = agent.session(store=kept, key="s")
     session.run("Refund order 1")
     kept.failing = True
@@ -940,8 +940,8 @@ def test_a_resumed_call_cut_off_by_the_time_limit_keeps_its_one_verdict() -> Non
         return f"refunded {order_id}"
 
     desk = Desk()
-    agent = _agent(
-        desk, [_refund_turn(), reply("unused")], tools=[desk.lookup, refund], max_seconds=0.3
+    agent = make_agent(
+        desk, [refund_turn(), reply("unused")], tools=[desk.lookup, refund], max_seconds=0.3
     )
     paused = agent.run("Refund order 1")
     try:

@@ -129,7 +129,7 @@ def test_an_assistant_turn_that_cannot_be_read_falls_back_to_the_scan():
 # -- Claude Agent SDK ----------------------------------------------------------
 
 
-def _claude():
+def claude():
     sdk = pytest.importorskip("claude_agent_sdk")
 
     def result(**overrides):
@@ -152,7 +152,7 @@ def _claude():
 
 
 def test_claude_stream_with_and_without_a_result_message():
-    sdk, assistant, result = _claude()
+    sdk, assistant, result = claude()
     init = sdk.SystemMessage(subtype="init", data={})
     text = sdk.TextBlock(text="Paris")
     assert extract_output_text([init, assistant(text), result(result="Paris")]) == "Paris"
@@ -165,7 +165,7 @@ def test_claude_stream_with_and_without_a_result_message():
 
 
 def test_claude_tool_round_trip_and_error_result():
-    sdk, assistant, result = _claude()
+    sdk, assistant, result = claude()
     stream = [
         assistant(sdk.TextBlock(text="checking"), sdk.ToolUseBlock(id="1", name="f", input={})),
         sdk.UserMessage(content=[sdk.ToolResultBlock(tool_use_id="1", content="42")]),
@@ -229,7 +229,7 @@ def test_pydantic_ai_run_result(monkeypatch):
 # -- Google ADK / google-genai -------------------------------------------------
 
 
-def _adk():
+def adk():
     events = pytest.importorskip("google.adk.events")
     types = pytest.importorskip("google.genai.types")
 
@@ -240,7 +240,7 @@ def _adk():
 
 
 def test_adk_event_streams():
-    events, types, event = _adk()
+    events, types, event = adk()
     question = event("user", "user", types.Part(text="q"))
     answer = event("agent", "model", types.Part(text="Paris"))
     assert extract_output_text([question, answer]) == "Paris"
@@ -252,7 +252,7 @@ def test_adk_event_streams():
 
 
 def test_adk_thought_parts_and_tool_endings():
-    _events, types, event = _adk()
+    _events, types, event = adk()
     thought = event(
         "agent", "model", types.Part(text="thinking..", thought=True), types.Part(text="Paris")
     )
@@ -279,7 +279,7 @@ def test_genai_content_objects():
 # -- OpenAI SDK / OpenAI Agents SDK --------------------------------------------
 
 
-def _responses_message(text="Paris"):
+def responses_message(text="Paris"):
     responses = pytest.importorskip("openai.types.responses")
     return responses.ResponseOutputMessage(
         id="m",
@@ -295,18 +295,18 @@ def test_openai_sdk_messages_and_response_items():
     responses = pytest.importorskip("openai.types.responses")
     message = chat.ChatCompletionMessage(role="assistant", content="Paris")
     assert extract_output_text(message) == "Paris"
-    output = _responses_message()
+    output = responses_message()
     assert extract_output_text([output]) == "Paris"
     call = responses.ResponseFunctionToolCall(
         type="function_call", name="f", arguments="{}", call_id="c"
     )
-    assert extract_output_text([_responses_message("Let me check"), call]) == ""
+    assert extract_output_text([responses_message("Let me check"), call]) == ""
 
 
 def test_openai_agents_run_items_and_input_list():
     agents = pytest.importorskip("agents")
     items = pytest.importorskip("agents.items")
-    message = _responses_message()
+    message = responses_message()
     run_item = items.MessageOutputItem(agent=agents.Agent(name="x"), raw_item=message)
     assert extract_output_text([run_item]) == "Paris"
     assert extract_output_text([{"role": "user", "content": "q"}, message.model_dump()]) == "Paris"

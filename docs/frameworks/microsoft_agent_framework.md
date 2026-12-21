@@ -45,7 +45,7 @@ The names below are the 1.x ones; several changed from the pre-1.0 previews.
   `AgentResponse` -- or, with `stream=True`, a `ResponseStream` you iterate for
   `AgentResponseUpdate`s and then `await stream.get_final_response()`. `run` is
   no longer declared `async def` (it returns an awaitable object), so wrap it
-  when you need a coroutine: `asyncio.run(_go())` with `async def _go(): return
+  when you need a coroutine: `asyncio.run(main())` with `async def main(): return
   await agent.run(...)`.
 - **Tools** are functions decorated with `@tool` (or plain callables);
   `@tool(approval_mode="always_require")` makes every call pause for approval.
@@ -489,10 +489,10 @@ from adapt_agent.optimization import (
     OptimizableAgent, exact_match,
 )
 
-async def _ask(q):
+async def ask(q):
     return (await agent.run(q)).text
 
-target = OptimizableAgent.from_agent(agent, runner=lambda q: asyncio.run(_ask(q)),
+target = OptimizableAgent.from_agent(agent, runner=lambda q: asyncio.run(ask(q)),
                                      component_name="capital_expert")
 data = GoldenDataset.from_list([{"input": "What is the capital of France?", "expected": "Paris"}])
 judge = LLMJudge(my_completion_fn)               # any str -> str callable, or a provider

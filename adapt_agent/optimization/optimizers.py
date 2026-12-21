@@ -75,7 +75,7 @@ from adapt_agent.exceptions import (
     NoTunableParametersError,
     ParameterWriteError,
 )
-from adapt_agent.optimization.dataset import Example, GoldenDataset, _stable
+from adapt_agent.optimization.dataset import Example, GoldenDataset, stable
 from adapt_agent.optimization.evaluation import (
     EvaluationHarness,
     EvaluationReport,
@@ -164,7 +164,7 @@ class Trial:
         }
         data["metrics"] = dict(self.metrics)
         data["constraint_violations"] = list(self.constraint_violations)
-        return {"config": _jsonable(self.config), **data}
+        return {"config": jsonable(self.config), **data}
 
 
 #: Version of the exported-config layout (the ``_provenance`` block).
@@ -514,24 +514,24 @@ class OptimizationResult:
                 # reloads -- and in JSON would be overwritten by the real
                 # provenance. Described, so the loss is visible rather than
                 # silent.
-                unexportable[name] = _describe(value)
+                unexportable[name] = describe(value)
             elif not knob and name in namespaces:
-                unexportable[name] = _describe(value)
+                unexportable[name] = describe(value)
             elif not knob and isinstance(value, dict):
                 # A bare name written as a top-level mapping is indistinguishable
                 # from a component section on reload, so `load_tuned_config`
                 # would return it as "<name>.<key>" and `apply()` would skip it.
                 # Ambiguous beats wrong: describe it rather than export a value
                 # that cannot come back as itself.
-                unexportable[name] = _describe(value)
-            elif not _is_exportable(value):
+                unexportable[name] = describe(value)
+            elif not is_exportable(value):
                 # A TOOL/SKILL parameter holds live callables or SDK objects. They
                 # cannot be written to YAML/JSON, and a string standing in for one
                 # would corrupt the agent if `apply()` later wrote it back over the
                 # real tool list. So they are described, not exported -- the file
                 # records which were selected, for review, and stays safely
                 # reloadable.
-                unexportable[name] = _describe(value)
+                unexportable[name] = describe(value)
             elif knob:
                 nested.setdefault(component, {})[knob] = value
             else:
@@ -589,7 +589,7 @@ class OptimizationResult:
                         f"{provenance['duration_seconds']:.1f}s.\n"
                         f"# significant={provenance['significant']} "
                         f"verified={provenance['verified']} "
-                        f"p={_fmt_p(provenance['p_value'])} n_rows={provenance['n_rows']} "
+                        f"p={fmt_p(provenance['p_value'])} n_rows={provenance['n_rows']} "
                         f"repeats={provenance['repeats']} "
                         f"basis={provenance['significance_basis'] or 'none'} "
                         f"comparisons={provenance['n_comparisons']}.\n"
@@ -715,9 +715,7 @@ class OptimizationResult:
     def __repr__(self) -> str:  # pragma: no cover - cosmetic
         verdict = ""
         if self.significant is not None:
-            verdict = (
-                f", significant={self.significant} (p={_fmt_p(self.p_value)}, n={self.n_rows})"
-            )
+            verdict = f", significant={self.significant} (p={fmt_p(self.p_value)}, n={self.n_rows})"
             verdict += f", basis={self.significance_basis or 'none'}"
         headline = ""
         if self.significance_basis.startswith("held_out") and self.delta is not None:
@@ -990,7 +988,7 @@ class _MeteredJudge:
         return call
 
     def _charge(self, fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
-        from adapt_agent.optimization.extractors import _usage_numbers
+        from adapt_agent.optimization.extractors import usage_numbers
 
         budget = self._budget
         budget.check_cancelled()
@@ -1016,11 +1014,11 @@ class _MeteredJudge:
             spent: dict[str, float] = {}
             try:
                 if callable(read):
-                    spent = dict(_usage_numbers(read()) or {})
+                    spent = dict(usage_numbers(read()) or {})
                 else:
                     last = getattr(provider, "last_usage", None)
                     if last is not None and last is not before:
-                        spent = dict(_usage_numbers(last) or {})
+                        spent = dict(usage_numbers(last) or {})
             except Exception:
                 spent = {}
             spent["calls"] = 1.0
@@ -1304,11 +1302,11 @@ class Optimizer:
         checkpoint_path: str | Path | None = None,
         checkpoint_tag: str | None = None,
     ):
-        _check_budget("max_evals", max_evals)
+        check_budget("max_evals", max_evals)
         if max_agent_calls is not None:
-            _check_budget("max_agent_calls", max_agent_calls)
+            check_budget("max_agent_calls", max_agent_calls)
         if max_tokens is not None:
-            _check_budget("max_tokens", max_tokens)
+            check_budget("max_tokens", max_tokens)
         for label, limit in (("max_seconds", max_seconds), ("max_cost", max_cost)):
             if limit is not None and (
                 isinstance(limit, bool) or not isinstance(limit, (int, float)) or not limit > 0
@@ -1321,10 +1319,10 @@ class Optimizer:
         if not 0.0 < alpha < 1.0:
             raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
         if repeats is not None:
-            _check_budget("repeats", repeats)
+            check_budget("repeats", repeats)
         if not 0.0 <= holdout_fraction < 1.0:
             raise ValueError(f"holdout_fraction must be in [0, 1), got {holdout_fraction!r}")
-        _check_budget("min_holdout_rows", min_holdout_rows)
+        check_budget("min_holdout_rows", min_holdout_rows)
         if min_improvement < 0:
             raise ValueError(f"min_improvement must be >= 0, got {min_improvement!r}")
         if validation_tolerance is not None:
@@ -1356,10 +1354,10 @@ class Optimizer:
         self.verify = verify
         self.cv_folds = cv_folds
         self._cv_inner = False
-        self.constraints = _parse_constraints(constraints)
+        self.constraints = parse_constraints(constraints)
         if agent_factory is not None and not callable(agent_factory):
             raise ValueError("agent_factory must be a callable returning a fresh agent")
-        _check_budget("candidate_workers", candidate_workers)
+        check_budget("candidate_workers", candidate_workers)
         self.agent_factory = agent_factory
         self.candidate_workers = candidate_workers
         self._workers: list[OptimizableAgent] | None = None
@@ -1859,7 +1857,7 @@ class Optimizer:
         if tag is not None:
             mark["checkpoint_tag"] = str(tag)
         try:
-            mark["harness"] = _harness_signature(self.harness)
+            mark["harness"] = harness_signature(self.harness)
         except Exception:
             pass
         if target is not None:
@@ -2161,7 +2159,7 @@ class Optimizer:
 
         with ThreadPoolExecutor(max_workers=len(workers)) as pool:
             reports = list(pool.map(measure, [live for _, live in jobs]))
-        if any(not _same(before[name], value) for name, value in target.snapshot().items()):
+        if any(not same(before[name], value) for name, value in target.snapshot().items()):
             raise ValueError(
                 "agent_factory returned an agent that shares state with the one being "
                 "optimized: writing a candidate to a copy changed the original. Each call "
@@ -2184,7 +2182,7 @@ class Optimizer:
         """The untuned agent's value for every constrained measure."""
         base: dict[str, float] = {}
         for name in getattr(self, "constraints", None) or {}:
-            value = _measure(report, name)
+            value = measure(report, name)
             if value is None:
                 raise ValueError(
                     f"constraint {name!r} cannot be checked: the baseline run reported no such "
@@ -2204,7 +2202,7 @@ class Optimizer:
             return []
         broken: list[str] = []
         for name, (op, limit, relative) in constraints.items():
-            values = [v for v in (_measure(r, name) for r in reports) if v is not None]
+            values = [v for v in (measure(r, name) for r in reports) if v is not None]
             if not values:
                 broken.append(f"{name} was not reported by this trial")
                 continue
@@ -2254,9 +2252,9 @@ class Optimizer:
         try:
             # Rows with the same input share a fold: one on each side would
             # score a configuration on an input its search already saw.
-            folds = dataset.fold_indices(k, seed=self._stat_seed, group_by=_input_of)
+            folds = dataset.fold_indices(k, seed=self._stat_seed, group_by=input_of)
         except ValueError:
-            distinct = len({_stable(example.inputs) for example in dataset})
+            distinct = len({stable(example.inputs) for example in dataset})
             raise ValueError(
                 f"verify='cv' with cv_folds={k} cannot keep repeated inputs apart: the "
                 f"{len(dataset)} rows have only {distinct} distinct input(s), so some fold "
@@ -2442,9 +2440,9 @@ class Optimizer:
             and comparison.delta > self.min_improvement
         )
         applied = dict(final.best_config)
-        wanted = _config_key(applied)
+        wanted = config_key(applied)
         agreement = (
-            sum(1 for config in fold_configs if _config_key(config) == wanted) / len(fold_configs)
+            sum(1 for config in fold_configs if config_key(config) == wanted) / len(fold_configs)
             if fold_configs
             else None
         )
@@ -2498,7 +2496,7 @@ class Optimizer:
             final,
             baseline_score=baseline_score,
             baseline_config=dict(baseline_snapshot),
-            recommendations=_dedup(recommendations),
+            recommendations=dedup(recommendations),
             duration_seconds=time.perf_counter() - started,
             validation_score=cv_tuned if applied else cv_untuned,
             validation_baseline_score=cv_untuned,
@@ -2527,7 +2525,7 @@ class Optimizer:
             agent_calls=budget.agent_calls if budget is not None else 0,
             usage=dict(budget.usage) if budget is not None else {},
             budget_exhausted=budget.reason if budget is not None else "",
-            baseline_fingerprint=_fingerprint(baseline_snapshot),
+            baseline_fingerprint=fingerprint(baseline_snapshot),
             cv_folds=k,
             cv_agreement=agreement,
             **changes,
@@ -2611,7 +2609,7 @@ class Optimizer:
                 budget_exhausted=budget.reason if budget is not None else "",
                 interrupted=type(exc).__name__,
                 restore_failed=restore_failed,
-                baseline_fingerprint=_fingerprint(baseline_snapshot),
+                baseline_fingerprint=fingerprint(baseline_snapshot),
             )
             exc.partial_result = partial  # type: ignore[attr-defined]
         except Exception:  # an exception type that takes no attributes
@@ -2670,7 +2668,7 @@ class Optimizer:
             agent_calls=budget.agent_calls if budget is not None else 0,
             usage=dict(budget.usage) if budget is not None else {},
             budget_exhausted=budget.reason if budget is not None else "",
-            baseline_fingerprint=_fingerprint(baseline_snapshot),
+            baseline_fingerprint=fingerprint(baseline_snapshot),
         )
 
     # -- measurement mode --------------------------------------------------------
@@ -2727,7 +2725,7 @@ class Optimizer:
                 "rows."
             )
             return dataset, None, False
-        train, holdout = dataset.split(1.0 - fraction, seed=self._stat_seed, group_by=_input_of)
+        train, holdout = dataset.split(1.0 - fraction, seed=self._stat_seed, group_by=input_of)
         if min(len(train), len(holdout)) < floor:
             # One input fills so much of the set that no split keeps repeats
             # apart. The plain split overlaps, and the validation gate then
@@ -2898,7 +2896,7 @@ class Optimizer:
         rows: set[int] = set()
         for state in states:
             for name, value in state.items():
-                found = registry.get((name, _value_key(value)))
+                found = registry.get((name, value_key(value)))
                 if found:
                     rows.update(found)
         return frozenset(rows)
@@ -2912,7 +2910,7 @@ class Optimizer:
         if registry is None:
             registry = self._demo_rows = {}
         for value, rows in demo_rows.items():
-            registry[(param.name, _value_key(value))] = frozenset(rows)
+            registry[(param.name, value_key(value))] = frozenset(rows)
 
     def _measure_config(
         self,
@@ -3032,8 +3030,8 @@ class Optimizer:
         tuned_reports, base_reports = self._paired_passes(
             target, baseline_snapshot, best_config, holdout
         )
-        tuned_score = _mean_score(tuned_reports)
-        base_score = _mean_score(base_reports)
+        tuned_score = mean_score(tuned_reports)
+        base_score = mean_score(base_reports)
         base_complete = all(r.is_complete for r in base_reports)
         complete = base_complete and all(r.is_complete for r in tuned_reports)
         comparison = self._compare(
@@ -3141,7 +3139,7 @@ class Optimizer:
         chance of crowning a no-effect winner at ``alpha`` without throwing
         away the power a plain division of the level would.
         """
-        exclude = self._excluded_rows(_compose(baseline_snapshot, state.best_config))
+        exclude = self._excluded_rows(compose(baseline_snapshot, state.best_config))
         n_comparisons = self._n_comparisons(state.history, baseline_snapshot)
         alpha_used = self.alpha
         fresh = self._fresh_measurements()
@@ -3251,9 +3249,9 @@ class Optimizer:
         for trial in history:
             if trial.error is not None:
                 continue
-            if all(_same(v, baseline_snapshot.get(k)) for k, v in trial.config.items()):
+            if all(same(v, baseline_snapshot.get(k)) for k, v in trial.config.items()):
                 continue  # the baseline itself, re-measured
-            seen.add(_config_key(trial.config))
+            seen.add(config_key(trial.config))
         return max(1, len(seen))
 
     def _verdict_notes(
@@ -3323,7 +3321,7 @@ class Optimizer:
             if not any(
                 t.error is None
                 and name in t.config
-                and not _same(t.config[name], snapshot.get(name))
+                and not same(t.config[name], snapshot.get(name))
                 for t in history
             )
         ]
@@ -3400,8 +3398,8 @@ class Optimizer:
         left out), for strategies that rank a population.
         """
         exclude = self._excluded_rows(
-            _compose(self._current_baseline, config),
-            _compose(self._current_baseline, state.best_config),
+            compose(self._current_baseline, config),
+            compose(self._current_baseline, state.best_config),
         )
         try:
             reports, incumbent, challenger = self._measure_trial(target, state, config, dataset)
@@ -3409,7 +3407,7 @@ class Optimizer:
             return self._record_unwritable(target, state, config, exc), float("-inf")
         repeats = self._repeats()
         comparison = self._compare(incumbent, challenger, exclude=exclude, repeats=repeats)
-        rank = _mean_score(reports)
+        rank = mean_score(reports)
         compared: float | None = None
         if challenger is not None:
             kept = [v for i, v in enumerate(challenger) if v is not None and i not in exclude]
@@ -3494,7 +3492,7 @@ class Optimizer:
         logger.warning(
             "[%s] candidate %r could not be applied and was not evaluated: %s",
             self.strategy_name,
-            _jsonable(config),
+            jsonable(config),
             exc,
         )
         trial = Trial(
@@ -3614,10 +3612,10 @@ class Optimizer:
         """
         try:
             state = target.snapshot()
-            if not all(_is_plain_data(v) for v in state.values()):
+            if not all(is_plain_data(v) for v in state.values()):
                 return None
             rendered = json.dumps(
-                {name: _jsonable(state[name]) for name in sorted(state)}, sort_keys=True
+                {name: jsonable(state[name]) for name in sorted(state)}, sort_keys=True
             )
             metrics = ",".join(m.name for m in getattr(self.harness, "metrics", []))
             primary = getattr(self.harness, "primary_metric", "")
@@ -3836,7 +3834,7 @@ class Optimizer:
         """
         measured = list(reports) if reports else [report]
         complete = all(r.is_complete for r in measured)
-        score = _mean_score(measured)
+        score = mean_score(measured)
         if reports is None:
             rows = row_scores(report)
             comparison = self._compare(row_scores(state.best_report), rows)
@@ -3848,7 +3846,7 @@ class Optimizer:
             score=score,
             strategy=self.strategy_name,
             accepted=accepted,
-            metrics=_mean_aggregate(measured),
+            metrics=mean_aggregate(measured),
             complete=complete,
             n_transient_errors=sum(r.n_transient_errors for r in measured),
             delta=getattr(comparison, "delta", None),
@@ -4036,7 +4034,7 @@ class _SearchState:
 
 
 # A tiny helper so strategies can set the baseline snapshot on the optimizer.
-def _bind_baseline(opt: Optimizer, snapshot: dict[str, Any]) -> None:
+def bind_baseline(opt: Optimizer, snapshot: dict[str, Any]) -> None:
     opt._baseline_snapshot = snapshot
 
 
@@ -4063,8 +4061,8 @@ class GridSearchOptimizer(Optimizer):
         **kw: Any,
     ):
         super().__init__(harness, **kw)
-        _check_budget("numeric_points", numeric_points)
-        _check_budget("max_configs", max_configs)
+        check_budget("numeric_points", numeric_points)
+        check_budget("max_configs", max_configs)
         self.numeric_points = numeric_points
         self.max_configs = max_configs
 
@@ -4082,7 +4080,7 @@ class GridSearchOptimizer(Optimizer):
     def _search(
         self, target: OptimizableAgent, dataset: GoldenDataset, state: _SearchState
     ) -> None:
-        _bind_baseline(self, state.baseline_snapshot)
+        bind_baseline(self, state.baseline_snapshot)
         knobs = self._knobs(target)
         if not knobs:
             return
@@ -4125,7 +4123,7 @@ class GridSearchOptimizer(Optimizer):
         candidate list); later passes spend any remainder on untried values.
         """
         pending = {
-            name: [o for o in options if not _same(o, state.baseline_snapshot.get(name))]
+            name: [o for o in options if not same(o, state.baseline_snapshot.get(name))]
             for name, options in knobs
         }
         order = [name for name, _ in knobs]
@@ -4140,7 +4138,7 @@ class GridSearchOptimizer(Optimizer):
                     continue
                 if first_pass:
                     knobs_left = sum(1 for n in order[position:] if pending[n])
-                    chosen = _spread(len(queue), max(1, remaining // knobs_left))
+                    chosen = spread(len(queue), max(1, remaining // knobs_left))
                 else:
                     chosen = list(range(len(queue)))
                 self._prefetch(
@@ -4174,7 +4172,7 @@ class RandomSearchOptimizer(Optimizer):
     def _search(
         self, target: OptimizableAgent, dataset: GoldenDataset, state: _SearchState
     ) -> None:
-        _bind_baseline(self, state.baseline_snapshot)
+        bind_baseline(self, state.baseline_snapshot)
         if not target.search_space.optimizable():
             return
         # Every draw comes from the seeded RNG and none depends on a score,
@@ -4285,7 +4283,7 @@ class CoordinateAscentOptimizer(Optimizer):
             except Exception as exc:  # a flaky proposer must not abort the run
                 logger.warning("Proposer %s failed for %s: %s", proposer.name, param.name, exc)
         self._register_demo_rows(param, ctx)
-        return _dedup(candidates)
+        return dedup(candidates)
 
     def _coordinate_trials(
         self,
@@ -4318,7 +4316,7 @@ class CoordinateAscentOptimizer(Optimizer):
     def _search(
         self, target: OptimizableAgent, dataset: GoldenDataset, state: _SearchState
     ) -> None:
-        _bind_baseline(self, state.baseline_snapshot)
+        bind_baseline(self, state.baseline_snapshot)
         params = self._params(target)
         if not params:
             return
@@ -4394,13 +4392,13 @@ class EvolutionaryOptimizer(Optimizer):
     def _search(
         self, target: OptimizableAgent, dataset: GoldenDataset, state: _SearchState
     ) -> None:
-        _bind_baseline(self, state.baseline_snapshot)
+        bind_baseline(self, state.baseline_snapshot)
         params = target.search_space.optimizable()
         if not params:
             return
         # The baseline joins the population with the score it already has:
         # re-recording it would spend a budgeted evaluation to learn nothing.
-        seen: set[str] = {_config_key({})}
+        seen: set[str] = {config_key({})}
         population: list[dict[str, Any]] = []
         for _ in range(self.population - 1):
             population.append(target.search_space.sample_config(self._rng))
@@ -4475,13 +4473,11 @@ class EvolutionaryOptimizer(Optimizer):
         # The members of one generation do not depend on each other's scores,
         # so with ``agent_factory`` they are measured side by side first; the
         # loop below then reads each one back in its usual order.
-        self._prefetch(
-            target, state, [c for c in population if _config_key(c) not in seen], dataset
-        )
+        self._prefetch(target, state, [c for c in population if config_key(c) not in seen], dataset)
         for config in population:
             if self._out_of_budget(state):
                 break
-            key = _config_key(config)
+            key = config_key(config)
             if key in seen:
                 continue
             seen.add(key)
@@ -4812,7 +4808,7 @@ class PipelineOptimizer(Optimizer):
                 baseline_score,
                 baseline_snapshot,
                 gate,
-                _dedup(combined_recommendations),
+                dedup(combined_recommendations),
                 untuned,
             )
             if self.verbose:
@@ -4908,7 +4904,7 @@ def make_default_optimizer(
     ``correct_multiple_comparisons``, ...) is passed to every stage and the
     pipeline, so an unknown one fails as a ``TypeError`` naming it.
     """
-    _check_budget("max_evals", max_evals)
+    check_budget("max_evals", max_evals)
     per_stage = max(5, max_evals // 4)
     common: dict[str, Any] = {"seed": seed, "judge": judge, "verbose": verbose}
     if proposer_judge is not None:
@@ -4961,7 +4957,7 @@ def make_default_optimizer(
     )
 
 
-def _check_budget(name: str, value: Any) -> None:
+def check_budget(name: str, value: Any) -> None:
     """Refuse a budget that is not a positive integer, before any work starts.
 
     ``max_evals=-1`` used to run as if unbounded for a grid, and ``0`` as "do
@@ -4972,14 +4968,14 @@ def _check_budget(name: str, value: Any) -> None:
         raise ValueError(f"{name} must be a positive integer, got {value!r}")
 
 
-def _compose(snapshot: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+def compose(snapshot: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
     """The live state ``config`` produces on top of ``snapshot``."""
     if not config:
         return snapshot
     return {**snapshot, **config}
 
 
-def _same(a: Any, b: Any) -> bool:
+def same(a: Any, b: Any) -> bool:
     """Equality that never raises (live objects may compare badly)."""
     try:
         return bool(a == b)
@@ -4987,12 +4983,12 @@ def _same(a: Any, b: Any) -> bool:
         return a is b
 
 
-def _input_of(example: Example) -> Any:
+def input_of(example: Example) -> Any:
     """The grouping key that matches :meth:`GoldenDataset.overlap`: the row's input."""
     return example.inputs
 
 
-def _is_plain_data(value: Any) -> bool:
+def is_plain_data(value: Any) -> bool:
     """Whether ``value`` is plain data all the way down (tuples included).
 
     Only such a value means the same thing in another process. A container
@@ -5002,24 +4998,24 @@ def _is_plain_data(value: Any) -> bool:
     if value is None or isinstance(value, (str, bool, int, float)):
         return True
     if isinstance(value, (list, tuple)):
-        return all(_is_plain_data(v) for v in value)
+        return all(is_plain_data(v) for v in value)
     if isinstance(value, dict):
-        return all(isinstance(k, str) and _is_plain_data(v) for k, v in value.items())
+        return all(isinstance(k, str) and is_plain_data(v) for k, v in value.items())
     return False
 
 
-def _jsonable(value: Any) -> Any:
+def jsonable(value: Any) -> Any:
     """``value`` as plain JSON data; anything else becomes its description."""
     if value is None or isinstance(value, (str, bool, int, float)):
         return value
     if isinstance(value, (list, tuple)):
-        return [_jsonable(v) for v in value]
+        return [jsonable(v) for v in value]
     if isinstance(value, dict):
-        return {str(k): _jsonable(v) for k, v in value.items()}
-    return _describe(value)
+        return {str(k): jsonable(v) for k, v in value.items()}
+    return describe(value)
 
 
-def _fingerprint(snapshot: dict[str, Any] | None) -> dict[str, str]:
+def fingerprint(snapshot: dict[str, Any] | None) -> dict[str, str]:
     """``{parameter: short hash}`` for the plain-data values of a snapshot.
 
     Live objects (tools) are left out: they render by identity, so their hash
@@ -5035,16 +5031,16 @@ def _fingerprint(snapshot: dict[str, Any] | None) -> dict[str, str]:
 
 def fingerprint_value(value: Any) -> str | None:
     """A short stable hash of a plain-data parameter value, else ``None``."""
-    if not (_is_exportable(value) or isinstance(value, tuple)):
+    if not (is_exportable(value) or isinstance(value, tuple)):
         return None
     try:
-        text = json.dumps(_canonical(_jsonable(value)), sort_keys=True, ensure_ascii=False)
+        text = json.dumps(canonical(jsonable(value)), sort_keys=True, ensure_ascii=False)
     except (TypeError, ValueError):
         return None
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
-def _canonical(value: Any) -> Any:
+def canonical(value: Any) -> Any:
     """``value`` with whole numbers written one way, for hashing.
 
     ``0`` and ``0.0`` are the same temperature. JSON writes them differently,
@@ -5056,9 +5052,9 @@ def _canonical(value: Any) -> Any:
     if isinstance(value, float) and value.is_integer() and abs(value) < 2**53:
         return int(value)
     if isinstance(value, list):
-        return [_canonical(v) for v in value]
+        return [canonical(v) for v in value]
     if isinstance(value, dict):
-        return {k: _canonical(v) for k, v in value.items()}
+        return {k: canonical(v) for k, v in value.items()}
     return value
 
 
@@ -5107,14 +5103,14 @@ class TunedConfig(dict[str, Any]):
         return sorted(drifted)
 
 
-def _value_key(value: Any) -> str:
+def value_key(value: Any) -> str:
     try:
         return repr(value)
     except Exception:
         return f"<{type(value).__name__}@{id(value)}>"
 
 
-def _parse_constraints(constraints: Any) -> dict[str, tuple[str, float, bool]]:
+def parse_constraints(constraints: Any) -> dict[str, tuple[str, float, bool]]:
     """Normalise ``constraints`` to ``{measure: (op, limit, relative)}``."""
     if not constraints:
         return {}
@@ -5141,7 +5137,7 @@ def _parse_constraints(constraints: Any) -> dict[str, tuple[str, float, bool]]:
     return parsed
 
 
-def _measure(report: EvaluationReport, name: str) -> float | None:
+def measure(report: EvaluationReport, name: str) -> float | None:
     """A secondary measure of one dataset pass, by constraint name."""
     if name == "latency":
         return float(report.avg_latency)
@@ -5195,11 +5191,11 @@ def _measure(report: EvaluationReport, name: str) -> float | None:
     return None
 
 
-def _config_key(config: dict[str, Any]) -> str:
+def config_key(config: dict[str, Any]) -> str:
     return repr(sorted(config.items(), key=lambda kv: kv[0]))
 
 
-def _spread(n: int, k: int) -> list[int]:
+def spread(n: int, k: int) -> list[int]:
     """``k`` indices spread evenly over ``range(n)`` (all of them when ``k >= n``)."""
     if k >= n:
         return list(range(n))
@@ -5209,15 +5205,15 @@ def _spread(n: int, k: int) -> list[int]:
     return picked
 
 
-def _fmt_p(p_value: float | None) -> str:
+def fmt_p(p_value: float | None) -> str:
     return "n/a" if p_value is None else f"{p_value:.4g}"
 
 
-def _mean_score(reports: Sequence[EvaluationReport]) -> float:
+def mean_score(reports: Sequence[EvaluationReport]) -> float:
     return sum(r.score for r in reports) / len(reports) if reports else 0.0
 
 
-def _mean_aggregate(reports: Sequence[EvaluationReport]) -> dict[str, float]:
+def mean_aggregate(reports: Sequence[EvaluationReport]) -> dict[str, float]:
     if len(reports) == 1:
         return dict(reports[0].aggregate)
     names = {name for r in reports for name in r.aggregate}
@@ -5227,7 +5223,7 @@ def _mean_aggregate(reports: Sequence[EvaluationReport]) -> dict[str, float]:
     }
 
 
-def _dedup(values: list[Any]) -> list[Any]:
+def dedup(values: list[Any]) -> list[Any]:
     """Order-preserving de-duplication tolerant of unhashable values."""
     out: list[Any] = []
     seen_hashable: set[Any] = set()
@@ -5243,7 +5239,7 @@ def _dedup(values: list[Any]) -> list[Any]:
     return out
 
 
-def _is_exportable(value: Any) -> bool:
+def is_exportable(value: Any) -> bool:
     """Can ``value`` survive a YAML/JSON round trip **as itself**?
 
     Note the tuple exclusion. Both encoders write a tuple as a sequence and read
@@ -5257,16 +5253,16 @@ def _is_exportable(value: Any) -> bool:
     if isinstance(value, tuple):
         return False
     if isinstance(value, list):
-        return all(_is_exportable(v) for v in value)
+        return all(is_exportable(v) for v in value)
     if isinstance(value, dict):
-        return all(isinstance(k, str) and _is_exportable(v) for k, v in value.items())
+        return all(isinstance(k, str) and is_exportable(v) for k, v in value.items())
     return False
 
 
-def _describe(value: Any) -> str:
+def describe(value: Any) -> str:
     """A stable, readable identifier for a live object, for the review diff."""
     if isinstance(value, (list, tuple)):
-        return "[" + ", ".join(_describe(v) for v in value) + "]"
+        return "[" + ", ".join(describe(v) for v in value) + "]"
     module = getattr(value, "__module__", None)
     name = getattr(value, "__qualname__", None) or getattr(value, "__name__", None)
     if name:
@@ -5474,7 +5470,7 @@ class _Checkpoint:
     def write_evaluation(self, key: str | None, report: EvaluationReport) -> None:
         if key is None or key in self._evaluations:
             return
-        data = _report_to_data(report)
+        data = report_to_data(report)
         self._evaluations[key] = data
         self._append({"type": "evaluation", "key": key, "report": data})
 
@@ -5483,33 +5479,33 @@ class _Checkpoint:
         if data is None:
             return None
         try:
-            return _report_from_data(data)
+            return report_from_data(data)
         except Exception:  # an unreadable record is a miss, never a crash
             logger.debug("unreadable checkpoint record", exc_info=True)
             return None
 
 
-def _metric_signature(metric: Any) -> tuple[Any, ...]:
+def metric_signature(metric: Any) -> tuple[Any, ...]:
     return (
         getattr(metric, "name", type(metric).__name__),
         getattr(metric, "on_error", None),
         getattr(metric, "needs_example", False),
         getattr(metric, "structural", False),
-        _callable_signature(getattr(metric, "fn", metric)),
+        callable_signature(getattr(metric, "fn", metric)),
     )
 
 
-def _captured_setting(value: Any) -> Any:
+def captured_setting(value: Any) -> Any:
     if isinstance(value, _MetricCache):
         return {}
     if isinstance(value, Metric):
-        return _metric_signature(value)
-    if _is_plain_data(value):
+        return metric_signature(value)
+    if is_plain_data(value):
         return value
     return type(value).__qualname__
 
 
-def _callable_signature(fn: Any) -> str:
+def callable_signature(fn: Any) -> str:
     """Hash the implementation and bound scoring options without persisting their values."""
     if fn is None:
         return "none"
@@ -5522,23 +5518,23 @@ def _callable_signature(fn: Any) -> str:
     code = getattr(target, "__code__", None)
     if code is not None:
         settings = [target.__defaults__, target.__kwdefaults__]
-        settings.extend(_cell_value(cell) for cell in target.__closure__ or ())
+        settings.extend(cell_value(cell) for cell in target.__closure__ or ())
         encoded = json.dumps(
-            [_code_identity(code), [_captured_setting(v) for v in settings]], sort_keys=True
+            [code_identity(code), [captured_setting(v) for v in settings]], sort_keys=True
         )
         digest = hashlib.sha256(encoded.encode()).hexdigest()
         return f"{name}#{digest}"
     return name
 
 
-def _cell_value(cell: Any) -> Any:
+def cell_value(cell: Any) -> Any:
     try:
         return cell.cell_contents
     except ValueError:  # a closure variable not assigned yet
         return "<empty cell>"
 
 
-def _code_identity(code: types.CodeType) -> list[Any]:
+def code_identity(code: types.CodeType) -> list[Any]:
     """The parts of a code object that decide what it computes.
 
     Deliberately not ``marshal.dumps(code)``: that also records the file name,
@@ -5553,9 +5549,9 @@ def _code_identity(code: types.CodeType) -> list[Any]:
     return [
         code.co_code.hex(),
         list(code.co_names),
-        [_constant_identity(c) for c in code.co_consts],
+        [constant_identity(c) for c in code.co_consts],
         [code.co_argcount, code.co_posonlyargcount, code.co_kwonlyargcount],
-        list(code.co_varnames[: _bound_argument_count(code)]),
+        list(code.co_varnames[: bound_argument_count(code)]),
         code.co_flags & _CALLING_FLAGS,
     ]
 
@@ -5572,27 +5568,27 @@ _CALLING_FLAGS = (
 )
 
 
-def _bound_argument_count(code: types.CodeType) -> int:
+def bound_argument_count(code: types.CodeType) -> int:
     """How many leading ``co_varnames`` are parameters, ``*args`` and ``**kwargs`` included."""
     count = code.co_argcount + code.co_kwonlyargcount
     count += bool(code.co_flags & inspect.CO_VARARGS)
     return count + bool(code.co_flags & inspect.CO_VARKEYWORDS)
 
 
-def _constant_identity(value: Any) -> Any:
+def constant_identity(value: Any) -> Any:
     if isinstance(value, types.CodeType):
-        return ["code", _code_identity(value)]
+        return ["code", code_identity(value)]
     if isinstance(value, (frozenset, set)):
         # Iteration order follows string hashing, which is randomised per process.
-        return ["set", sorted(json.dumps(_constant_identity(v)) for v in value)]
+        return ["set", sorted(json.dumps(constant_identity(v)) for v in value)]
     if isinstance(value, tuple):
-        return ["tuple", [_constant_identity(v) for v in value]]
+        return ["tuple", [constant_identity(v) for v in value]]
     if isinstance(value, bytes):
         return ["bytes", value.hex()]
     return [type(value).__name__, repr(value)]
 
 
-def _harness_signature(harness: Any) -> str:
+def harness_signature(harness: Any) -> str:
     """What about a harness changes the scores it produces, as a short hash.
 
     Metric names and their functions' code, the primary metric, the output
@@ -5601,15 +5597,13 @@ def _harness_signature(harness: Any) -> str:
     """
     parts: list[str] = [str(getattr(harness, "primary_metric", ""))]
     for metric in getattr(harness, "metrics", None) or []:
-        parts.append(repr(_metric_signature(metric)))
-    parts.append(f"extractor={_callable_signature(getattr(harness, 'output_extractor', None))}")
-    parts.append(
-        f"conversation={_callable_signature(getattr(harness, 'conversation_input', None))}"
-    )
+        parts.append(repr(metric_signature(metric)))
+    parts.append(f"extractor={callable_signature(getattr(harness, 'output_extractor', None))}")
+    parts.append(f"conversation={callable_signature(getattr(harness, 'conversation_input', None))}")
     return hashlib.sha256("|".join(parts).encode()).hexdigest()[:12]
 
 
-def _report_to_data(report: EvaluationReport) -> dict[str, Any]:
+def report_to_data(report: EvaluationReport) -> dict[str, Any]:
     data = {f.name: getattr(report, f.name) for f in dataclasses.fields(report)}
     data["results"] = [
         {f.name: getattr(result, f.name) for f in dataclasses.fields(result)}
@@ -5618,7 +5612,7 @@ def _report_to_data(report: EvaluationReport) -> dict[str, Any]:
     return json.loads(json.dumps(data, ensure_ascii=False, default=repr))  # type: ignore[no-any-return]
 
 
-def _report_from_data(data: dict[str, Any]) -> EvaluationReport:
+def report_from_data(data: dict[str, Any]) -> EvaluationReport:
     result_fields = {f.name for f in dataclasses.fields(ExampleResult)}
     results = []
     for raw in data.get("results", []):

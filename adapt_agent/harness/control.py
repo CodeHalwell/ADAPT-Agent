@@ -82,7 +82,7 @@ class ControlTool(Tool):
         return f"ControlTool(name={self.name!r})"
 
 
-def _outside_a_composition() -> None:
+def outside_a_composition() -> None:
     raise RuntimeError("a control tool is handled by the loop of a composition's step, not called")
 
 
@@ -95,9 +95,9 @@ def transfer_tool(agent: str, description: str | None = None) -> ControlTool:
     text = TRANSFER_DESCRIPTION.format(agent=agent) if description is None else description
     try:
         return ControlTool(
-            fn=_outside_a_composition,
+            fn=outside_a_composition,
             name=f"{TRANSFER_PREFIX}{agent}",
-            description=_description(text),
+            description=checked_description(text),
             input_schema=copy.deepcopy(NO_ARGUMENTS),
             target=agent,
         )
@@ -111,14 +111,14 @@ def transfer_tool(agent: str, description: str | None = None) -> ControlTool:
 def exit_tool(description: str | None = None) -> ControlTool:
     """The ``exit_loop`` tool."""
     return ControlTool(
-        fn=_outside_a_composition,
+        fn=outside_a_composition,
         name=EXIT_LOOP,
-        description=_description(EXIT_DESCRIPTION if description is None else description),
+        description=checked_description(EXIT_DESCRIPTION if description is None else description),
         input_schema=copy.deepcopy(NO_ARGUMENTS),
     )
 
 
-def _description(text: Any) -> str:
+def checked_description(text: Any) -> str:
     if not isinstance(text, str) or not text.strip():
         raise ValueError("a control tool's description must be non-empty text")
     return text

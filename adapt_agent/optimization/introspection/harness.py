@@ -34,18 +34,18 @@ from adapt_agent.optimization.parameters import Parameter
 _MARKERS = ("_adapt_harness_agent", "_adapt_harness_composition")
 
 
-def _predicate(obj: Any) -> bool:
+def predicate(obj: Any) -> bool:
     kind = type(obj)
     return any(getattr(kind, marker, False) for marker in _MARKERS) and callable(
         getattr(obj, "parameters", None)
     )
 
 
-def _introspect(obj: Any) -> list[Parameter]:
+def introspect(obj: Any) -> list[Parameter]:
     params = obj.parameters()
     return [p for p in params if isinstance(p, Parameter)]
 
 
-register("adapt_harness", _predicate, _introspect)
+register("adapt_harness", predicate, introspect)
 
 __all__: list[str] = []

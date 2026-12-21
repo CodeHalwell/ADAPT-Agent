@@ -61,7 +61,7 @@ from adapt_agent.integrations.google_adk import reraise_security_blocks
 DEFAULT_USER_ID = "user"
 
 
-def _is_runner(obj: Any) -> bool:
+def is_runner(obj: Any) -> bool:
     return (
         callable(getattr(obj, "run_async", None))
         and hasattr(obj, "session_service")
@@ -69,9 +69,9 @@ def _is_runner(obj: Any) -> bool:
     )
 
 
-def _is_app(obj: Any) -> bool:
+def is_app(obj: Any) -> bool:
     return (
-        not _is_runner(obj)
+        not is_runner(obj)
         and hasattr(obj, "root_agent")
         and isinstance(getattr(obj, "name", None), str)
         and hasattr(obj, "plugins")
@@ -120,24 +120,24 @@ class _RunnerCall:
             yield event
 
 
-async def _unwrap_async(stream: AsyncIterable[Any]) -> AsyncIterator[Any]:
+async def unwrap_async(stream: AsyncIterable[Any]) -> AsyncIterator[Any]:
     with reraise_security_blocks():
         async for item in stream:
             yield item
 
 
-def _unwrap_sync(stream: Iterator[Any]) -> Iterator[Any]:
+def unwrap_sync(stream: Iterator[Any]) -> Iterator[Any]:
     with reraise_security_blocks():
         yield from stream
 
 
-async def _unwrap_awaitable(value: Any) -> Any:
+async def unwrap_awaitable(value: Any) -> Any:
     with reraise_security_blocks():
         result = await value
-    return _unwrapping(result)
+    return unwrapping(result)
 
 
-def _unwrapping(value: Any) -> Any:
+def unwrapping(value: Any) -> Any:
     """Wrap a framework result so a plugin's block surfaces as itself.
 
     The run happens while the adapter *drains* the result, after
@@ -145,11 +145,11 @@ def _unwrapping(value: Any) -> Any:
     enough: each lazy shape is wrapped so the unwrap happens where it runs.
     """
     if isinstance(value, AsyncIterable):
-        return _unwrap_async(value)
+        return unwrap_async(value)
     if inspect.isawaitable(value):
-        return _unwrap_awaitable(value)
+        return unwrap_awaitable(value)
     if inspect.isgenerator(value):
-        return _unwrap_sync(value)
+        return unwrap_sync(value)
     return value
 
 
@@ -188,9 +188,9 @@ class GoogleADKAdapter(GovernedAdapter):
         return runner
 
     def _resolve_runner(self, agent: Any) -> Runner | None:
-        if _is_runner(agent):
+        if is_runner(agent):
             return _RunnerCall(agent).__call__
-        if _is_app(agent):
+        if is_app(agent):
             return _RunnerCall(self._runner_for_app(agent)).__call__
         return super()._resolve_runner(agent)
 
@@ -210,7 +210,7 @@ class GoogleADKAdapter(GovernedAdapter):
         """
         with reraise_security_blocks():
             raw = runner(self._prepare_input(payload), **run_kwargs)
-        return _unwrapping(raw)
+        return unwrapping(raw)
 
 
 __all__ = ["DEFAULT_USER_ID", "GoogleADKAdapter"]
