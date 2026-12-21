@@ -1856,8 +1856,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-group-runs-on-after-raise",
         _HARNESS_LOOP,
-        "                    if self._batch_failed:\n"
-        "                        raise asyncio.CancelledError\n",
+        "            if self._batch_failed:\n                raise asyncio.CancelledError\n",
         "",
         "after a raised block, no later call in a concurrent group is checked or started",
         tests=_TESTS_HARNESS,
@@ -1993,8 +1992,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-hook-replaced-call-yielded",
         _HARNESS_LOOP,
-        "if not did_run or ran.arguments != call.arguments:",
-        "if not did_run:",
+        "if not did_run or ran.arguments != made.arguments:",
+        "if not did_run or (slot is not None and ran.arguments != made.arguments):",
         "a call whose arguments a hook replaced is shown by name and id in a stream's messages",
         tests=_TESTS_HARNESS,
     ),
@@ -2048,8 +2047,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-summary-shown-unscreened",
         _HARNESS_LOOP,
-        "                    await self.gate.areview_output(text)\n",
-        "                    await " + _ANO_OP + "text)\n",
+        "                await self.gate.areview_output(text)\n",
+        "                await " + _ANO_OP + "text)\n",
         "a streamed run screens a summary with the output check before showing it",
         tests=_TESTS_HARNESS,
     ),
@@ -2250,8 +2249,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-wrap-fallback-uncounted",
         _HARNESS_LOOP,
-        "                    self._fell_back(link, self.chain[index - 1], failure)\n",
-        "                    pass\n",
+        "                self._fell_back(link, self.chain[index - 1], failure)\n",
+        "                pass\n",
         "a call a fallback answered is counted in the result and noted on the trace",
         tests=("tests/test_harness_wrap.py",),
     ),
@@ -2298,8 +2297,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-budget-turn-uncounted",
         _HARNESS_LOOP,
-        "            self.turns += 1\n            self._count(response)\n",
-        "            self.turns += 1\n",
+        "        self.turns += 1\n        self._count(response)\n",
+        "        self.turns += 1\n",
         "every model call's tokens and cost count against the run's budget",
         tests=("tests/test_harness_budget.py",),
     ),
@@ -2346,8 +2345,9 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-budget-unpriced-run",
         _HARNESS_LOOP,
-        "        require_price(self.budget, self.requested_model, agent=agent.name)\n",
-        "",
+        "            require_price(budget, self.requested_model, agent=agent.name)\n",
+        "            if budget is not self.budget:\n"
+        "                require_price(budget, self.requested_model, agent=agent.name)\n",
         "a run under a cost budget does not start when its model has no known price",
         tests=("tests/test_harness_budget.py",),
     ),
@@ -2389,9 +2389,9 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-budget-unmetered-not-recorded",
         _HARNESS_LOOP,
+        "            self._made.append((link.model, response.usage))\n",
+        "            if response.usage is not None:\n"
         "                self._made.append((link.model, response.usage))\n",
-        "                if response.usage is not None:\n"
-        "                    self._made.append((link.model, response.usage))\n",
         "every provider call is recorded for the budget, whether or not it reported usage",
         tests=("tests/test_harness_budget.py",),
     ),
@@ -2460,17 +2460,19 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-budget-fallback-unpriced-run",
         _HARNESS_LOOP,
-        "        for fallback in agent.fallbacks:\n"
-        "            require_price(self.budget, fallback.model, agent=agent.name)\n",
-        "",
+        "            for fallback in agent.fallbacks:\n"
+        "                require_price(budget, fallback.model, agent=agent.name)\n",
+        "            for fallback in agent.fallbacks:\n"
+        "                if budget is not self.budget:\n"
+        "                    require_price(budget, fallback.model, agent=agent.name)\n",
         "a run under a cost budget does not start when a fallback's model has no known price",
         tests=("tests/test_harness_integration.py",),
     ),
     Mutant(
         "harness-budget-wrapper-calls-past-budget",
         _HARNESS_LOOP,
-        "                if self._made_reaches_budget():\n"
-        "                    raise _BudgetReached from last\n",
+        "            if self._made_reaches_budget():\n"
+        "                raise _BudgetReached from last\n",
         "",
         "an around_model hook's call_next makes no call once the run's budget is spent",
         tests=("tests/test_harness_integration.py",),
@@ -2478,34 +2480,33 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-budget-wrapper-rejected-retried",
         _HARNESS_LOOP,
-        "                if self._made_reaches_budget():\n",
-        "                if self._made and self._made_reaches_budget():\n",
+        "            if self._made_reaches_budget():\n",
+        "            if self._made and self._made_reaches_budget():\n",
         "a hook that catches a rejected reply cannot call again once its usage spends the budget",
         tests=("tests/test_harness_budget.py",),
     ),
     Mutant(
         "harness-budget-retried-past-budget",
         _HARNESS_LOOP,
-        "        for index, link in enumerate(self.chain):\n"
-        "            began = time.monotonic()\n"
-        "            attempt = 1\n"
-        "            while True:\n"
-        "                if self._made_reaches_budget():\n"
-        "                    raise _BudgetReached from last\n",
-        "        if self._made_reaches_budget():\n"
-        "            raise _BudgetReached from last\n"
-        "        for index, link in enumerate(self.chain):\n"
-        "            began = time.monotonic()\n"
-        "            attempt = 1\n"
-        "            while True:\n",
+        "            if self._made_reaches_budget():\n"
+        "                raise _BudgetReached from last\n",
+        "",
         "no retry is tried once the budget is spent, by a rejected reply or a sibling sub-agent",
+        extra=(
+            (
+                "        for index, link in enumerate(self.chain):\n",
+                "        if self._made_reaches_budget():\n"
+                "            raise _BudgetReached from None\n"
+                "        for index, link in enumerate(self.chain):\n",
+            ),
+        ),
         tests=("tests/test_harness_budget.py", "tests/test_harness_subagents.py"),
     ),
     Mutant(
         "harness-budget-falls-back-past-budget",
         _HARNESS_LOOP,
-        "                if self._made_reaches_budget():\n",
-        "                if attempt > 1 and self._made_reaches_budget():\n",
+        "            if self._made_reaches_budget():\n",
+        "            if attempt > 1 and self._made_reaches_budget():\n",
         "no fallback is tried once a rejected reply's usage reaches the budget",
         tests=("tests/test_harness_budget.py",),
     ),
@@ -2599,8 +2600,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-typed-answer-text-unscreened",
         _HARNESS_LOOP,
-        "        # tool-call turn's is: screened first.\n        await self._show(message)\n",
-        "        # tool-call turn's is: screened first.\n",
+        "        await self._show(message)\n        final = next(",
+        "        final = next(",
         "text beside a typed answer is screened before a stream or a run log shows it",
         tests=("tests/test_harness_integration.py",),
     ),
@@ -2916,7 +2917,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-subagent-price-unchecked-at-start",
         _HARNESS_LOOP,
-        "                require_price(each, model, agent=agent.name)",
+        "                require_price(budget, model, agent=agent.name)",
         "                pass",
         "a cost budget fails closed when a run starts on a sub-agent's unpriced model",
         tests=("tests/test_harness_subagents.py",),
@@ -3154,9 +3155,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-composition-resumed-transfer-ignored",
         _HARNESS_LOOP,
-        "        if limit is None and self.handed_to is not None:\n"
-        '            limit = "handoff"  # an approved transfer: the run ends here, as it would have\n',
-        "",
+        "        if limit is None and self.handed_to is not None:\n",
+        "        if limit is None and self.handed_to is not None and self._paused is None:\n",
         "a transfer approved on resume ends the step's run and hands the conversation over",
         tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
     ),
@@ -3188,8 +3188,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "harness-taint-withheld-result-taints",
         _HARNESS_LOOP,
         "        if tool.untrusted:\n"
-        "            # Only now that the check has passed it, and before any later call\n"
-        "            # is checked: the model will read this result.\n"
+        "            # Only once the check has passed it, and before any later call is checked.\n"
         "            self.taint.read(call.name)\n",
         "",
         "only a result the gate's result check passed taints the run; a withheld one does not",
@@ -3453,9 +3452,10 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-checkpoint-call-unanswered",
         _HARNESS_LOOP,
-        "            message = response.to_message()\n            self.messages.append(message)\n",
-        "            message = response.to_message()\n            self.messages.append(message)\n"
-        "            await self._save()\n",
+        "        return await self._act_on(response, self._take(response))\n",
+        "        message = self._take(response)\n"
+        "        await self._save()\n"
+        "        return await self._act_on(response, message)\n",
         "a checkpoint is written only where every tool call in the history has its answer",
         tests=_TESTS_HARNESS_RESUME,
     ),
@@ -3948,10 +3948,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-after-run-sees-pause",
         _HARNESS_LOOP,
-        "            if checkpoint is None:\n"
-        "                # Once the output screen has passed the answer, and only for\n",
-        "            if True:\n"
-        "                # Once the output screen has passed the answer, and only for\n",
+        "            if checkpoint is None:\n                await self._after_run(result)\n",
+        "            if True:\n                await self._after_run(result)\n",
         "after_run sees the result a run ends with, once: never a paused run's",
         tests=_TESTS_HARNESS_MEET,
     ),
