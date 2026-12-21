@@ -1914,8 +1914,10 @@ that is answered as not run.
 
 ## Memory and context providers
 
-`Memory` gives an agent notes it keeps from one run to the next. It wraps an
-`adapt_agent.core.memory.MemorySystem` and gives the agent two tools:
+`Memory` gives an agent notes it keeps from one run to the next. It keeps them
+in an `adapt_agent.core.memory.MemorySystem`, in the process's memory, or in a
+[store](#notes-in-a-store), where they outlast the process, and gives the
+agent two tools:
 `remember(text)` saves a note, and `recall(query)` returns the newest notes
 that contain the query (the newest notes of all, for an empty query), at most
 `recall_limit` of them (5 by default).
@@ -1983,11 +1985,70 @@ print(result.taint_sources)  # ('recall',)
 `<name>.memory.recall_limit`, and `<name>.memory.preload` when preloading is
 on, are [parameters](#the-search-space) of the agent, bounded so that a tuned
 config cannot turn either off, and `OptimizableAgent.apply` and `tuned=` set
-them like any other. The notes live in the `MemorySystem`, in the process's
-memory, for as long as you keep it; when its long-term store is full, it drops
-the least-accessed item, as it always does. They are not kept in a
-[store](#sessions-in-a-store), so they do not outlast the process, and a run
-resumed in another process recalls only what that process's memory holds.
+them like any other. In a `MemorySystem`, the notes live in the process's
+memory for as long as you keep it; when its long-term store is full, it drops
+the least-accessed item, whichever scope it belongs to, as it always does. A
+run resumed in another process recalls only what that process's memory holds.
+
+### Notes in a store
+
+Give `Memory` a [store](#sessions-in-a-store) instead, and its notes outlast
+the process: a new `Memory` over the same store, in this process or another,
+recalls what the first saved.
+
+```python
+from adapt_agent.harness import Agent, FileStore, Memory, ScriptedProvider
+from adapt_agent.harness.testing import reply, tool_calls
+
+first = Agent(
+    model=ScriptedProvider(
+        [tool_calls(("remember", {"text": "Prefers delivery on Saturdays."})), reply("Noted.")]
+    ),
+    context_providers=[Memory(store=FileStore("notes"), scope="u1")],
+)
+first.run("Please deliver on Saturdays from now on.")
+
+# Later, perhaps in another process: a new store object, memory and agent.
+later = Agent(
+    model=ScriptedProvider([tool_calls(("recall", {"query": "delivery"})), reply("Saturdays.")]),
+    context_providers=[Memory(store=FileStore("notes"), scope="u1")],
+)
+result = later.run("When do I like my deliveries?")
+print(result.trajectory.tool_calls[0].result)  # ['Prefers delivery on Saturdays.']
+print(len(FileStore("notes").keys("memory/u1/")))  # 1
+```
+
+Everything above holds as it does for a `MemorySystem`: the gate checks and
+screens both tools, recalled and preloaded notes taint the run, and a run
+recalls only the notes of its own scope.
+
+- **One record per note,** under `memory/<scope>/<sha256 of the note>`. The
+  scope is escaped: every character but lower-case letters, digits and `-` is
+  written as `_` and the hex of its UTF-8 bytes (`Ann/b` is `_41nn_2fb`), and
+  a scope that would then be longer than 100 characters as `sha256:` and its
+  digest. So whatever a scope holds, its keys are ones every store accepts,
+  and no scope's keys run into another's. `scope_prefix(scope)`, from
+  `adapt_agent.harness.memory`, gives what they start with: to forget a
+  user's notes, delete the keys the store lists under it.
+- **A record holds** the note's text, its scope, the agent's name, the run's
+  id, when it was written and its place in its scope's order. Never the deps.
+- **Recall finds what a `MemorySystem` would** for the same notes and query:
+  the notes whose text contains the query, ignoring case, newest first. A
+  note saved again in the same scope is kept once, in its first place.
+- **Capacity is per scope.** Each scope keeps at most `capacity=` notes (1000
+  by default), and a save that would go past it drops that scope's oldest. A
+  recall only reads, and only its own scope's records; a save reads, writes
+  and drops only its own scope's. So one user's notes can never push
+  another's out, as they can in a `MemorySystem`. A recall reads every note
+  of its scope, so a smaller capacity makes it quicker. Saves through one
+  `Memory` are made one at a time; when two processes save to one scope at
+  once, it may keep a note past its capacity until its next save.
+- **The store is trusted for its keys and format,** as it is for
+  [sessions](#sessions-in-a-store) and [checkpoints](#checkpoints): keep it
+  where only your application can write. A record under a scope's keys that
+  is not a note of that scope, in this format, is passed over. What a note
+  says is never trusted, whichever process wrote it: a recalled or preloaded
+  note taints the run.
 
 ### Context providers
 
@@ -2667,5 +2728,4 @@ Planned, and listed in the design's roadmap:
 - compositions nested as steps of other compositions;
 - carrying a session's failed run on back into its session (today
   `agent.resume(agent.load_checkpoint(run_id))` carries it on outside the
-  session);
-- a `Memory` kept in a store, so its notes outlast the process.
+  session).

@@ -3452,6 +3452,32 @@ MUTANTS: tuple[Mutant, ...] = (
         "a sub-agent with an untrusted context provider counts as reading untrusted content",
         tests=_TESTS_MEMORY,
     ),
+    # A memory kept in a store.
+    Mutant(
+        "harness-memory-store-scope-crossed",
+        "adapt_agent/harness/memory.py",
+        "for key in store.keys(scope_prefix(scope)):",
+        "for key in store.keys(STORE_PREFIX):",
+        "a memory in a store reads, recalls and drops only the notes of the run's own scope",
+        extra=(('if _is_note(record) and record["scope"] == scope:', "if _is_note(record):"),),
+        tests=("tests/test_harness_memory_store.py",),
+    ),
+    Mutant(
+        "harness-memory-store-recall-trusted",
+        "adapt_agent/harness/memory.py",
+        "            untrusted=True,\n",
+        "            untrusted=False,\n",
+        "a note recalled from a store taints the run, whichever process wrote it",
+        tests=("tests/test_harness_memory_store.py",),
+    ),
+    Mutant(
+        "harness-memory-preload-trusted",
+        "adapt_agent/harness/memory.py",
+        "    untrusted = True\n",
+        "    untrusted = False\n",
+        "notes a memory preloads, from a store or a MemorySystem, taint the run from its start",
+        tests=("tests/test_harness_memory_store.py",),
+    ),
     # Where M6 and M7 meet: the run's state through a pause, a session's paused
     # run, composition steps' shared state, and run hooks on a resumed run.
     Mutant(

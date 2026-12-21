@@ -251,6 +251,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `before_run` hooks again; its providers' `before_run` and the
     instructions are called again for each resumed stretch, and screened
     again; `after_run` never sees a paused result, only the final one, once.
+  - **Memory in a store** (`Memory(store=..., scope=...)`). A memory's notes
+    can be kept in any `Store`, such as `FileStore` or `SQLiteStore`, one JSON
+    record per note under `memory/<escaped scope>/<sha256 of the note>`, so a
+    new `Memory` over the same store, in this process or another, recalls
+    them. A recall finds the notes a `MemorySystem` would for the same notes
+    and query. Each scope keeps at most `capacity=` notes (1000 by default),
+    and a save past it drops that scope's oldest; a recall or a save reads,
+    writes and drops only its own scope's records, so one user's notes can
+    never push another's out. A record holds the note's text, scope, agent,
+    run id, time and place in order, never the deps, and a recalled or
+    preloaded note taints the run whichever process wrote it.
   - **Composition** (`sequence`, `parallel`, `handoff`, and `loop` from
     `adapt_agent.harness.composition`): several harness agents run as one.
     A sequence gives each agent the answer of the one before; a parallel runs
