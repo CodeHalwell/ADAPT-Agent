@@ -26,6 +26,17 @@ Token usage is recorded without changing the ``-> str`` contract:
 it (Anthropic, OpenAI and OpenAI-compatible, Gemini, Bedrock, Mistral, Cohere,
 Hugging Face).
 
+The default model identifiers live in one place in this module, and ``judges.py``
+imports them, so a refresh is one edit. Change one only on evidence of the
+vendor's *current* ID, never from memory. Good evidence, in order: the vendor's
+own model list (Anthropic ``client.models.list()``, the OpenAI ``ChatModel``
+literal in ``openai/types/shared/chat_model.py``), then a default the vendor's
+own SDK ships (``agents.models.default_models.get_default_model()`` in the
+OpenAI Agents SDK, ``google.adk.agents.llm_agent.LlmAgent.DEFAULT_MODEL`` in
+Google ADK). Then run ``tests/test_provider_sdk_contracts.py`` with the SDKs
+installed. A value marked "unverified" was carried forward without such
+evidence and may be stale.
+
 Examples::
 
     from adapt_agent.optimization.providers import get_provider, CallableProvider
@@ -77,57 +88,31 @@ from adapt_agent.optimization.pricing import usage_cost
 
 logger = logging.getLogger(__name__)
 
-# -- default model identifiers -------------------------------------------------
-#
-# The single place every default model ID lives; ``judges.py`` imports these
-# rather than repeating them, so a refresh is one edit.
-#
-# How to refresh: only change a value on evidence of the vendor's *current* ID,
-# never from memory. Good evidence, in order: the vendor's own model list
-# (Anthropic ``client.models.list()``, the OpenAI ``ChatModel`` literal in
-# ``openai/types/shared/chat_model.py``), then a default the vendor's own SDK
-# ships (``agents.models.default_models.get_default_model()`` in the OpenAI
-# Agents SDK, ``google.adk.agents.llm_agent.LlmAgent.DEFAULT_MODEL`` in Google
-# ADK). Then run ``tests/test_provider_sdk_contracts.py`` with the SDKs installed.
-# Values marked "unverified" were carried forward because no such evidence was
-# available when this table was last refreshed; they may be stale.
+# -- default model identifiers (how to refresh them: see the module docstring) --
 
 #: Anthropic: Claude Opus 5.5, the current Opus.
 ANTHROPIC_DEFAULT_MODEL = "claude-opus-5-5"
-#: OpenAI: the OpenAI Agents SDK's own default model; listed in the openai
-#: SDK's ``ChatModel`` type (openai 3.66).
+#: OpenAI: the OpenAI Agents SDK's default, listed in the openai SDK's ``ChatModel`` (3.66).
 OPENAI_DEFAULT_MODEL = "gpt-5.6-luna"
-#: Azure OpenAI takes a *deployment* name the operator chose, so there is no
-#: default: pass ``model=`` or set ``AZURE_OPENAI_DEPLOYMENT``.
+#: No default: pass the Azure *deployment* name as ``model=`` or set AZURE_OPENAI_DEPLOYMENT.
 AZURE_OPENAI_DEFAULT_DEPLOYMENT: str | None = None
-#: Google: the current Flash model. ``gemini-3.5-flash`` (the previous default
-#: here) is deprecated and silently re-routed to another model by the API, so
-#: a run "on 3.5" was no longer a run on 3.5.
+#: Google: the current Flash; the API silently re-routes the deprecated ``gemini-3.5-flash``.
 GEMINI_DEFAULT_MODEL = "gemini-3.8-flash"
 #: Mistral: the rolling alias the mistralai SDK's own examples use (3.11).
 MISTRAL_DEFAULT_MODEL = "mistral-large-latest"
 #: Cohere: Command A, the model the cohere SDK's own v2 chat reference uses.
 COHERE_DEFAULT_MODEL = "command-a-03-2025"
-#: No default. Groq's catalogue turns over quickly and the id that used to be
-#: the default here (``llama-3.3-70b-versatile``) has been reported retired;
-#: a guessed id fails every call with a 404. Pass ``model=``.
+#: No default: Groq's catalogue turns over quickly, and a stale id fails every call with a 404.
 GROQ_DEFAULT_MODEL: str | None = None
-#: No default. Together retired the previous default
-#: (``meta-llama/Llama-3.3-70B-Instruct-Turbo``) from serverless. Pass ``model=``.
+#: No default: Together retired the previous one from serverless. Pass ``model=``.
 TOGETHER_DEFAULT_MODEL: str | None = None
-#: No default: OpenRouter is a gateway to other vendors' models, so there is
-#: no model that is "OpenRouter's". Pass ``model=`` (``vendor/model``).
+#: No default: OpenRouter serves other vendors' models. Pass ``model=`` (``vendor/model``).
 OPENROUTER_DEFAULT_MODEL: str | None = None
 #: No default: an Ollama server serves whatever was pulled onto it. Pass ``model=``.
 OLLAMA_DEFAULT_MODEL: str | None = None
-#: Bedrock (``bedrock-runtime`` Converse): Claude Opus 5.5 through the global
-#: cross-region inference profile, as listed in Anthropic's Bedrock model
-#: table. Current models are not invocable by bare model id (on-demand
-#: throughput is refused), so the id carries a profile prefix; use
-#: ``us.``/``eu.``/... instead of ``global.`` to pin a geography.
+#: Bedrock: Claude Opus 5.5 through the global cross-region profile (see :class:`BedrockProvider`).
 BEDROCK_DEFAULT_MODEL = "global.anthropic.claude-opus-5-5"
-#: No default: which Hub models are served depends on the inference provider
-#: behind the account, so no single id is safe to assume. Pass ``model=``.
+#: No default: which Hub models are served depends on the account's inference provider.
 HUGGINGFACE_DEFAULT_MODEL: str | None = None
 
 #: The default model of every provider that has one, keyed by provider name.
@@ -140,8 +125,7 @@ DEFAULT_MODELS: dict[str, str] = {
     "bedrock": BEDROCK_DEFAULT_MODEL,
 }
 
-#: Providers with no default model: constructing one without ``model=`` raises
-#: ``ValueError`` rather than sending a guessed id that fails on every call.
+#: Providers with no default model; one built without ``model=`` raises ``ValueError``.
 MODEL_REQUIRED_PROVIDERS: frozenset[str] = frozenset(
     {"azure_openai", "groq", "together", "openrouter", "ollama", "huggingface"}
 )
@@ -158,16 +142,7 @@ def require_model(provider: str, model: str | None, hint: str) -> str:
     )
 
 
-#: Substrings identifying Anthropic models that reject user-set sampling
-#: parameters (``temperature`` / ``top_p`` / ``top_k``) with a 400 error.
-#:
-#: This is the *secondary* guard. The primary one is the installed SDK itself:
-#: a sampling parameter is only sent when the SDK's ``messages.create`` accepts
-#: it (see :func:`accepts_keyword`), and current SDKs accept none of them. The
-#: list only matters for an older SDK that still takes ``temperature`` while
-#: the model behind it refuses it. It covers Opus 4.7 and later, the whole
-#: Fable / Mythos line, and the 5-series Sonnet and Haiku (which reject any
-#: non-default value).
+#: Substrings of the Anthropic models that reject user-set sampling parameters with a 400.
 _NO_SAMPLING_MODEL_MARKERS: tuple[str, ...] = (
     "opus-4-7",
     "opus-4-8",
@@ -182,7 +157,15 @@ _NO_SAMPLING_MODEL_MARKERS: tuple[str, ...] = (
 def model_rejects_sampling(model: str | None) -> bool:
     """Return ``True`` if ``model`` rejects user-set sampling parameters.
 
-    Matched case-insensitively against :data:`_NO_SAMPLING_MODEL_MARKERS`.
+    Matched case-insensitively against :data:`_NO_SAMPLING_MODEL_MARKERS`,
+    which covers Opus 4.7 and later, the whole Fable / Mythos line, and the
+    5-series Sonnet and Haiku (which reject any non-default value).
+
+    This is the *secondary* guard. The primary one is the installed SDK itself:
+    a sampling parameter (``temperature`` / ``top_p`` / ``top_k``) is only sent
+    when the SDK's ``messages.create`` accepts it (see :func:`accepts_keyword`),
+    and current SDKs accept none of them. The list only matters for an older
+    SDK that still takes ``temperature`` while the model behind it refuses it.
     """
     if not model:
         return False
@@ -412,15 +395,16 @@ class TokenUsage:
     """Token counts for one call (``last_usage``) or a running total (``usage``).
 
     ``output_tokens`` includes reasoning / thinking tokens where the vendor
-    bills them as output.
+    bills them as output. ``cost_usd`` is what the tokens cost, in USD, when a
+    price is registered for the model
+    (:func:`adapt_agent.optimization.pricing.set_model_prices`), and ``None``
+    otherwise: an unknown cost is not a cost of zero.
     """
 
     input_tokens: int = 0
     output_tokens: int = 0
     calls: int = 0
-    #: What the tokens cost, in USD, when a price is registered for the model
-    #: (:func:`adapt_agent.optimization.pricing.set_model_prices`); ``None``
-    #: otherwise -- an unknown cost is not a cost of zero.
+    #: Cost in USD, or ``None`` when no price is registered for the model.
     cost_usd: float | None = None
 
     @property
@@ -611,6 +595,11 @@ class ModelProvider(ABC):
         tokens_per_minute: The same for tokens (input + output).
         rate_limiter: A :class:`RateLimiter` to use instead -- share one
             between providers that draw on the same account limit.
+
+    :attr:`context_editing` names, by wire format (``"anthropic"``), the
+    server-side context management (compaction, context editing) that
+    :meth:`respond` can ask for. The agent harness reads it before sending its
+    own ``context_management`` settings.
     """
 
     name: str = "provider"
@@ -622,17 +611,13 @@ class ModelProvider(ABC):
             if callable(fn) and not getattr(fn, "_adapt_rate_limited", False):
                 setattr(cls, method, rate_limited(fn))
 
-    #: Highest sampling temperature this provider's API accepts. Requested
-    #: temperatures are clamped into ``[0, max_temperature]`` before the call.
+    #: Highest temperature the API accepts; a requested one is clamped into ``[0, this]``.
     max_temperature: float = 2.0
 
     #: Output-token budget when the caller sets none.
     default_max_tokens: int = 1024
 
-    #: The server-side context management (compaction, context editing) this
-    #: provider's API can be asked for in :meth:`respond`, named by wire
-    #: format (``"anthropic"``), or ``None`` when it has none. The agent
-    #: harness reads it before sending its own ``context_management`` settings.
+    #: Wire format of the server-side context management :meth:`respond` takes, or ``None``.
     context_editing: str | None = None
 
     def __init__(
@@ -667,19 +652,16 @@ class ModelProvider(ABC):
         self.max_tokens = self.default_max_tokens if max_tokens is None else max_tokens
         self.system = system
         self.timeout = None if timeout is None else float(timeout)
-        #: Per-thread usage accumulator, so a caller can attribute tokens to
-        #: its own call under concurrency (``last_usage`` is shared).
+        #: Usage per thread, so a caller can tell its own call's tokens (``last_usage`` is shared).
         self._thread_local = threading.local()
         #: Usage of the most recent completed call, or ``None``.
         self.last_usage: TokenUsage | None = None
         #: Running total across every call on this instance.
         self.usage = TokenUsage()
         self._usage_lock = threading.Lock()
-        #: Set once the API rejected a sampling parameter for this model, so
-        #: later calls stop sending it instead of paying a failed request each.
+        #: Set once the API rejects a sampling parameter, so later calls stop sending it.
         self._sampling_rejected = False
-        #: Set once the API rejected this instance's output-token parameter
-        #: name; the alternative it accepted is used from then on.
+        #: The output-token parameter name the API accepted after rejecting the other one.
         self._token_key_override: str | None = None
 
     @abstractmethod
@@ -1167,11 +1149,8 @@ class EchoProvider(ModelProvider):
         self.template = template
 
     def complete(self, prompt: str, **overrides: Any) -> str:
-        # Only substitute when the placeholder is present, so templates that
-        # contain literal braces (e.g. JSON) pass through untouched.
-        if "{prompt}" in self.template:
-            return self.template.replace("{prompt}", prompt)
-        return self.template
+        """The template with ``{prompt}`` replaced; other braces, as in JSON, are left alone."""
+        return self.template.replace("{prompt}", prompt)
 
 
 class AnthropicProvider(ModelProvider):
@@ -1194,8 +1173,7 @@ class AnthropicProvider(ModelProvider):
     name = "anthropic"
     max_temperature = 1.0
     context_editing = "anthropic"
-    #: Current models always think, and thinking counts against
-    #: ``max_tokens``; a small budget truncates the answer.
+    #: Current models always think, and thinking counts against ``max_tokens``.
     default_max_tokens = 16000
 
     def __init__(
@@ -1503,8 +1481,7 @@ class OpenAIProvider(ModelProvider):
     default_max_tokens = 16000
     #: Env var consulted for the API key (overridden by OpenAI-compatible subclasses).
     api_key_env = "OPENAI_API_KEY"
-    #: Default base URL (``None`` -> the SDK default). Subclasses point this at
-    #: OpenAI-compatible gateways (Groq, Together, Ollama, OpenRouter, ...).
+    #: Base URL, or ``None`` for the SDK's; each OpenAI-compatible gateway sets its own.
     default_base_url: str | None = None
     #: Preferred name for the output-token limit.
     token_limit_param = "max_completion_tokens"
@@ -1551,10 +1528,12 @@ class OpenAIProvider(ModelProvider):
         return kwargs
 
     def _require_api_key(self) -> None:
+        """Refuse to go on without this provider's own key.
+
+        Given ``api_key=None`` the openai SDK falls back to ``OPENAI_API_KEY``,
+        which would send the user's OpenAI key to another company's endpoint.
+        """
         if not self._api_key and self.api_key_env != "OPENAI_API_KEY":
-            # Given api_key=None the openai SDK falls back to OPENAI_API_KEY --
-            # which would send the user's OpenAI key to another company's
-            # endpoint. Refuse instead.
             raise ValueError(
                 f"The {self.name!r} provider needs an API key: set {self.api_key_env} "
                 "or pass api_key=. (OPENAI_API_KEY is not used for this provider.)"
@@ -2189,8 +2168,7 @@ class GeminiProvider(ModelProvider):
     """
 
     name = "gemini"
-    #: Thinking counts toward ``max_output_tokens``; Google's guidance for an
-    #: existing app with a lower limit is to raise it to 32,768.
+    #: Thinking counts toward ``max_output_tokens``; Google advises raising a lower limit to this.
     default_max_tokens = 32768
 
     def __init__(
@@ -2354,10 +2332,7 @@ class GeminiProvider(ModelProvider):
                 partial_text=text,
             )
         if finish is not None and finish != "STOP":
-            # Allow-list, not block-list: Gemini keeps adding finish reasons
-            # (MALFORMED_FUNCTION_CALL, UNEXPECTED_TOOL_CALL, MALFORMED_RESPONSE,
-            # OTHER, ...) and each new one used to pass as a normal answer,
-            # partial text and all.
+            # Allow-list, not block-list: Gemini keeps adding finish reasons, none an answer.
             raise self._response_error(
                 ProviderResponseError,
                 f"did not finish normally (finish_reason={finish})",
@@ -2544,13 +2519,11 @@ class MistralProvider(ModelProvider):
     def _get_client(self) -> Any:
         if self._client is None:
             if not self._api_key:
-                # The SDK builds a client without a key and fails on the first
-                # request; say so before a run starts.
+                # The SDK would build a client without a key and fail on the first request.
                 raise ValueError(
                     "The 'mistral' provider needs an API key: set MISTRAL_API_KEY or pass api_key=."
                 )
-            # mistralai 2.x moved the client to ``mistralai.client``; 1.x has
-            # it at the top level.
+            # mistralai 2.x moved the client to ``mistralai.client``; 1.x has it at the top.
             try:
                 module = importlib.import_module("mistralai.client")
                 mistral_cls = module.Mistral
@@ -2885,19 +2858,16 @@ class CohereProvider(ModelProvider):
 
 # -- Mistral and Cohere wire formats -----------------------------------------------
 
-#: Mistral finish reasons, normalised. ``error`` is left out on purpose: it
-#: raises. ``content_filter`` is not in the current SDK's list, but
-#: :meth:`MistralProvider.complete` has always treated it as a refusal.
+#: Mistral finish reasons, normalised; ``error`` is left out, as it raises.
 _MISTRAL_FINISH_REASONS: dict[str, str] = {
     "stop": "end_turn",
     "tool_calls": "tool_use",
     "length": "max_tokens",
     "model_length": "context_window_exceeded",
-    "content_filter": "refusal",
+    "content_filter": "refusal",  # not in the current SDK's list; always a refusal here
 }
 
-#: Cohere v2 finish reasons, normalised. ``ERROR`` and ``TIMEOUT`` are left
-#: out on purpose: they raise.
+#: Cohere v2 finish reasons, normalised; ``ERROR`` and ``TIMEOUT`` are left out, as they raise.
 _COHERE_FINISH_REASONS: dict[str, str] = {
     "COMPLETE": "end_turn",
     "TOOL_CALL": "tool_use",
@@ -2905,8 +2875,7 @@ _COHERE_FINISH_REASONS: dict[str, str] = {
     "MAX_TOKENS": "max_tokens",
 }
 
-#: A tool-call id as Mistral writes it. Its API has been known to refuse ids
-#: of any other form (other client libraries rewrite them the same way).
+#: A tool-call id as Mistral writes it; its API has been known to refuse any other form.
 _MISTRAL_CALL_ID = re.compile(r"[A-Za-z0-9]{9}")
 
 _BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
@@ -3143,6 +3112,12 @@ class BedrockProvider(ModelProvider):
     :meth:`respond` sends tools in ``toolConfig``. boto3 has no async client,
     so :meth:`arespond` runs :meth:`respond` on a worker thread.
 
+    The default model is Claude Opus 5.5 through the global cross-region
+    inference profile, as Anthropic's Bedrock model table lists it. Current
+    models cannot be invoked by bare model id (on-demand throughput is
+    refused), so the id carries a profile prefix; use ``us.``, ``eu.`` and so
+    on in place of ``global.`` to pin a geography.
+
     Args:
         sdk_max_retries: Retries botocore itself makes (default ``0``, so its
             retry layer does not stack under the library's
@@ -3180,8 +3155,7 @@ class BedrockProvider(ModelProvider):
                 options["read_timeout"] = self.timeout
                 options["connect_timeout"] = min(self.timeout, 60.0)
             if self._sdk_max_retries is not None:
-                # `total_max_attempts` counts the first request, unlike the
-                # legacy-mode `max_attempts`.
+                # Unlike legacy mode's `max_attempts`, this counts the first request.
                 options["retries"] = {
                     "total_max_attempts": self._sdk_max_retries + 1,
                     "mode": "standard",
@@ -3191,9 +3165,7 @@ class BedrockProvider(ModelProvider):
                 config_cls = importlib.import_module("botocore.config").Config
                 client_kwargs["config"] = config_cls(**options)
             if not os.environ.get("AWS_BEARER_TOKEN_BEDROCK"):
-                # boto3 builds a client without credentials and fails on the
-                # first request; resolve them now (environment, profile, SSO,
-                # container or instance role) so a run stops before it starts.
+                # boto3 would build a client without credentials and fail on the first request.
                 if boto3.Session().get_credentials() is None:
                     raise ValueError(
                         "The 'bedrock' provider found no AWS credentials: set "
@@ -3423,8 +3395,7 @@ class HuggingFaceProvider(ModelProvider):
         self._async_client = async_client
 
     def _client_kwargs(self) -> dict[str, Any]:
-        # No ``model``: a client bound to one sends it in place of the model a
-        # request names.
+        """The client keywords; no ``model``, which would replace the model a request names."""
         kwargs: dict[str, Any] = {"token": self._api_key}
         if self.timeout is not None:
             kwargs["timeout"] = self.timeout
@@ -3928,14 +3899,10 @@ _ANTHROPIC_STOP_REASONS: dict[str, str] = {
     "model_context_window_exceeded": "context_window_exceeded",
     "refusal": "refusal",
     "stop_sequence": "stop_sequence",
-    # Server-side compaction with ``pause_after_compaction``: the turn stopped
-    # after the compaction block, and continues when the history (that block
-    # included) is sent back -- what ``pause_turn`` means.
-    "compaction": "pause_turn",
+    "compaction": "pause_turn",  # paused after compacting; resumed when the history is sent
 }
 
-#: Chat Completions finish reasons, normalised. ``eos`` and ``end_turn`` are
-#: what some OpenAI-compatible gateways report for a normal stop.
+#: Chat Completions finish reasons, normalised; some gateways report ``eos`` or ``end_turn``.
 _OPENAI_FINISH_REASONS: dict[str, str] = {
     "stop": "end_turn",
     "eos": "end_turn",
@@ -4145,9 +4112,7 @@ def gemini_function_response(
     return answer
 
 
-#: Converse ``stopReason`` values, normalised. ``malformed_model_output`` and
-#: ``malformed_tool_use`` are left out on purpose: they mean the call went
-#: wrong, and :meth:`BedrockProvider.respond` raises for them.
+#: Converse ``stopReason`` values, normalised; the ``malformed_*`` ones are left out, as they raise.
 _BEDROCK_STOP_REASONS: dict[str, str] = {
     "end_turn": "end_turn",
     "tool_use": "tool_use",
@@ -4168,19 +4133,16 @@ def bedrock_sampling(sampling: Mapping[str, Any]) -> dict[str, Any]:
     return {names[key]: value for key, value in sampling.items() if key in names}
 
 
-#: Converse request fields :meth:`BedrockProvider.respond` builds from its own
-#: arguments (``messages`` and ``system`` cannot be settings at all).
+#: Converse fields :meth:`BedrockProvider.respond` builds from its own arguments.
 _BEDROCK_OWN_FIELDS: frozenset[str] = frozenset({"modelId", "toolConfig"})
 
 #: Keys whose value in a Converse content block is binary (a blob).
 _BEDROCK_BLOB_KEYS: frozenset[str] = frozenset({"bytes", "redactedContent"})
 
-#: Keys whose value in a Converse content block is a JSON document written by
-#: the model or a tool: carried as it is, never read for blobs.
+#: Converse keys holding a JSON document from the model or a tool, never read for blobs.
 _BEDROCK_DOCUMENT_KEYS: frozenset[str] = frozenset({"input", "json"})
 
-#: Chat completion finish reasons, normalised: the OpenAI ones, plus what Text
-#: Generation Inference reports (``eos_token``, ``stop_sequence``).
+#: Chat completion finish reasons, normalised: OpenAI's and Text Generation Inference's.
 _HUGGINGFACE_FINISH_REASONS: dict[str, str] = {
     "stop": "end_turn",
     "eos": "end_turn",
@@ -4521,9 +4483,12 @@ def openai_item_json(item: Any) -> dict[str, Any]:
 
 
 def responses_tool(spec: ToolSpec) -> dict[str, Any]:
-    # ``strict`` is a required field of a Responses function tool, so it is
-    # always sent as the spec says: a schema with optional parameters is not
-    # held to strict mode unless the tool asked for it.
+    """A tool spec as a Responses API function tool.
+
+    ``strict`` is a required field there, so it is always sent as the spec
+    says: a schema with optional parameters is not held to strict mode unless
+    the tool asked for it.
+    """
     return {
         "type": "function",
         "name": spec.name,
