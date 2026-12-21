@@ -221,16 +221,16 @@ def test_the_searchs_runs_are_kept_out_of_every_run_log(tmp_path: Path) -> None:
     pipeline.run("Where is order 1040?")
     assert len(_lines(research_log)) == 1 and len(_lines(write_log)) == 1
 
-    # Where a composition would keep a store of its own, were it given one.
+    # The composition's own checkpoint store is set aside too.
     own = MemoryStore()
-    pipeline.checkpoints = own  # type: ignore[attr-defined]
+    pipeline.checkpoints = own
     during: list[tuple[Any, ...]] = []
 
     def look(trial: Any) -> None:
         during.append((researcher.run_log, writer.run_log, researcher.checkpoints, own_now()))
 
     def own_now() -> Any:
-        return pipeline.checkpoints  # type: ignore[attr-defined]
+        return pipeline.checkpoints
 
     report = pipeline.optimize(_rows(), metrics=["exact_match"], max_evals=20, on_trial=look)
     assert report.improved

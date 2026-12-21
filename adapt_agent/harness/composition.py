@@ -143,7 +143,7 @@ from adapt_agent.harness.composition_resume import (
 from adapt_agent.harness.control import EXIT_LOOP, ControlTool, exit_tool, transfer_tool
 from adapt_agent.harness.loop import _as_text, _Resuming, _Run
 from adapt_agent.harness.result import GateVerdict, RunResult, Summary
-from adapt_agent.harness.resume import AWAITING_APPROVAL, DEFER, _Defer, checkpoint_key
+from adapt_agent.harness.resume import AWAITING_APPROVAL, DEFER, _Defer, checkpoint_key, claim
 from adapt_agent.harness.stores import Store
 from adapt_agent.harness.subagents import FINISHED, ParentRun, models_of
 from adapt_agent.harness.taint import CLEAN, Carried, Taint, from_data, to_data
@@ -476,6 +476,10 @@ class Composition:
         _require_prices(self.budget, self.agents, self.name)
         # Everything is checked here, before anything runs.
         resumed = prepare(self, state, decisions, results)
+        if self.checkpoints is not None:
+            # Taken up in the store once, as an agent's paused state is: a
+            # second resume of the same state is refused, with nothing run.
+            resumed.record = await asyncio.to_thread(claim, self.checkpoints, resumed.record)
         run = _CompositionRun(self, deps=deps, sync_model=sync_model, resume=resumed)
         return await run.execute(None)
 

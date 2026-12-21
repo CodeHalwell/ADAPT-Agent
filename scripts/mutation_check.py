@@ -219,7 +219,7 @@ _TESTS_HARNESS_MCP = _tests("harness_mcp")
 _TESTS_HARNESS_OPTIMIZE = _tests("harness_optimize")
 _TESTS_HARNESS_TAINT = _tests("harness_taint")
 # Run-level hooks, context providers and memory.
-_TESTS_MEMORY = _tests("harness_memory")
+_TESTS_HARNESS_MEMORY = _tests("harness_memory")
 _TESTS_HARNESS_COMPOSITION = _tests("harness_composition")
 # A composition as one optimisation target, and paused runs in evaluation.
 _TESTS_HARNESS_COMPOSITION_TUNING = _tests("harness_composition_tuning")
@@ -3655,7 +3655,7 @@ MUTANTS: tuple[Mutant, ...] = (
         '                self.hooks["before_run"], self._run_hook_ctx(history), input_data\n'
         "            )\n",
         "the gate's input check screens the input a before_run hook returned",
-        tests=_TESTS_MEMORY,
+        tests=_TESTS_HARNESS_MEMORY,
     ),
     Mutant(
         "harness-before-run-input-shared",
@@ -3663,7 +3663,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "answer = await _result(hook.before_run(ctx, copy.deepcopy(input_data)))",
         "answer = await _result(hook.before_run(ctx, input_data))",
         "a before_run hook is given a copy of the input",
-        tests=_TESTS_MEMORY,
+        tests=_TESTS_HARNESS_MEMORY,
     ),
     Mutant(
         "harness-after-run-result-shared",
@@ -3671,7 +3671,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "answer = await _result(hook.after_run(ctx, copy.deepcopy(result)))",
         "answer = await _result(hook.after_run(ctx, result))",
         "an after_run hook is given a copy of the result, so it cannot change it",
-        tests=_TESTS_MEMORY,
+        tests=_TESTS_HARNESS_MEMORY,
     ),
     Mutant(
         "harness-after-run-sees-withheld",
@@ -3679,7 +3679,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "        shown = self.public(result)\n        for provider in providers:",
         "        shown = result\n        for provider in providers:",
         "after_run is given the public result, never what the gate kept from view",
-        tests=_TESTS_MEMORY,
+        tests=_TESTS_HARNESS_MEMORY,
     ),
     Mutant(
         "harness-provider-text-unscreened",
@@ -3687,7 +3687,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "await self.gate.areview_input(provided, state=self._state(0, history))",
         "await " + _ANO_OP + "provided, state=self._state(0, history))",
         "a context provider's text passes the gate's input check before the model sees it",
-        tests=_TESTS_MEMORY,
+        tests=_TESTS_HARNESS_MEMORY,
     ),
     Mutant(
         "harness-provider-text-untainted",
@@ -3695,15 +3695,16 @@ MUTANTS: tuple[Mutant, ...] = (
         "            if provider.untrusted:\n                self.taint.read(provider.name)\n",
         "",
         "an untrusted provider's text, preloaded notes included, taints the run from its start",
-        tests=_TESTS_MEMORY,
+        tests=_TESTS_HARNESS_MEMORY,
     ),
     Mutant(
         "harness-memory-recall-trusted",
         "adapt_agent/harness/memory.py",
         "            untrusted=True,\n",
         "            untrusted=False,\n",
-        "a recalled note taints the run once the gate's result check passes it",
-        tests=_TESTS_MEMORY,
+        "a recalled note taints the run once the gate's result check passes it, a note "
+        "recalled from a store included, whichever process wrote it",
+        tests=(*_TESTS_HARNESS_MEMORY, "tests/test_harness_memory_store.py"),
     ),
     Mutant(
         "harness-memory-scope-ignored",
@@ -3711,7 +3712,7 @@ MUTANTS: tuple[Mutant, ...] = (
         'if metadata.get("scope") != scope or not isinstance(item.get("value"), str):',
         'if not isinstance(item.get("value"), str):',
         "a memory recalls and preloads only the notes of the run's own scope",
-        tests=_TESTS_MEMORY,
+        tests=_TESTS_HARNESS_MEMORY,
     ),
     Mutant(
         "harness-subagent-provider-untrusted-ignored",
@@ -3720,7 +3721,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "            return True\n",
         "",
         "a sub-agent with an untrusted context provider counts as reading untrusted content",
-        tests=_TESTS_MEMORY,
+        tests=_TESTS_HARNESS_MEMORY,
     ),
     # A memory kept in a store.
     Mutant(
@@ -3733,20 +3734,33 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=("tests/test_harness_memory_store.py",),
     ),
     Mutant(
-        "harness-memory-store-recall-trusted",
-        "adapt_agent/harness/memory.py",
-        "            untrusted=True,\n",
-        "            untrusted=False,\n",
-        "a note recalled from a store taints the run, whichever process wrote it",
-        tests=("tests/test_harness_memory_store.py",),
-    ),
-    Mutant(
         "harness-memory-preload-trusted",
         "adapt_agent/harness/memory.py",
         "    untrusted = True\n",
         "    untrusted = False\n",
         "notes a memory preloads, from a store or a MemorySystem, taint the run from its start",
         tests=("tests/test_harness_memory_store.py",),
+    ),
+    # Where the second wave of M6 and M7 meets: a nested pause resumed through
+    # its parent once, and a composition kept in a store resumed once.
+    Mutant(
+        "harness-nested-resume-taken-up-below",
+        _HARNESS_LOOP,
+        "    store = agent.checkpoints if parent is None else None\n",
+        "    store = agent.checkpoints\n",
+        "a sub-agent's paused run is carried on with its parent's, which was taken up once; "
+        "the sub-agent's own checkpoint store, which keeps nothing of it, is not asked",
+        tests=("tests/test_harness_integration.py",),
+    ),
+    Mutant(
+        "harness-composition-resume-twice-accepted",
+        _HARNESS_COMPOSITION,
+        "            resumed.record = await asyncio.to_thread("
+        "claim, self.checkpoints, resumed.record)\n",
+        "            resumed.record = dict(resumed.record)\n",
+        "a composition kept in a store is resumed from a paused state once: a second resume "
+        "is refused before anything runs",
+        tests=("tests/test_harness_integration.py", *_TESTS_HARNESS_COMPOSITION_PAUSE),
     ),
     # Where M6 and M7 meet: the run's state through a pause, a session's paused
     # run, composition steps' shared state, and run hooks on a resumed run.

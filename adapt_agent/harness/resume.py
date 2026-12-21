@@ -622,7 +622,7 @@ def claim(
     taken = claimed(record, origin=origin, state=state)
     if not swap(store, checkpoint_key(run_id), record, taken):
         raise ValueError(
-            f"run {run_id} cannot be resumed from this state: the agent's checkpoint store "
+            f"run {run_id} cannot be resumed from this state: the checkpoint store "
             "no longer keeps it (the run has been resumed already, has finished or has moved "
             f"on since, or was kept elsewhere); load what it keeps with load_checkpoint({run_id!r})"
         )

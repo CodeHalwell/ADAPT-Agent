@@ -322,7 +322,8 @@ person's approval, and a question to the warehouse waits for its answer, so
 the run pauses with its state in an SQLite database. A new `Agent` object, as
 a new process would build it, loads the checkpoint, has a wrongly keyed answer
 refused, then carries the run on with a decision and a result keyed by
-`PendingCall.key`. Then a session kept in the same database holds its paused
+`PendingCall.key`; the same checkpoint, resumed a second time, is refused
+before anything runs. Then a session kept in the same database holds its paused
 run, refuses new input, and `Session.resume` finishes it. A scripted model
 stands in for a real one, so it runs offline in a temporary folder. The
 harness is experimental.

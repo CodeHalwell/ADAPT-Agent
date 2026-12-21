@@ -234,6 +234,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `SessionBusyError` until `session.resume()` (or `aresume()`) carries the
     run on with the session's state as it is now, and moves on when the run
     ends. A streamed session run can pause without a checkpoint store.
+  - **Streamed resumes, resuming once, and a session's failed run.**
+    `agent.astream_resume()` and `session.astream_resume()` carry a paused run
+    on as a stream of the same screened events, ending with a `RunFinished`
+    whose result leaves out what the gate withheld, so a consumer that has
+    only seen events can resume the run and see it finish. Where the agent
+    keeps checkpoints, a resume takes the stored paused state up before any
+    waiting call runs, so a second resume of the same state, or of one its
+    store does not keep, raises `ValueError`: of two at once, one goes ahead,
+    across processes with a `FileStore` on a local file system or an
+    `SQLiteStore`, within one process with a `MemoryStore`, through the
+    stores' new `swap()`. There is no lease. A session whose run raises, with
+    a checkpoint store, holds the run in `Session.failed` and saves it, and
+    `session.resume()` carries it on, at least once; a checkpoint that does
+    not start from the session as it stands (another session's, or one from
+    before the session moved on) is refused.
   - **Sub-agents pause with their parent.** A sub-agent's call to a deferred
     tool waits, as a top-level run's does, and so does its ask when it would
     go up to an agent with `DEFER`, at any depth: the parent's call to the
@@ -249,7 +264,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     every budget above it, its gate checks its approved calls again, and its
     answer passes the parent's `after_tool` hooks, result check and taint
     rules as any sub-agent's does. A sub-agent with its own approver, or with
-    `approve=False`, asks or refuses as before.
+    `approve=False`, asks or refuses as before. A session holds and resumes
+    such a run as any paused run, streamed or not; a resume takes up the
+    parent's checkpoint once, which covers the sub-agent's paused run (the
+    sub-agent's own store keeps nothing and is never asked); and in a
+    composition, a step's sub-agent pauses the composition, its calls keyed
+    `"<step>/<call id>/<the sub-agent's call id>"`.
   - **Run hooks, context providers and memory.** `Hooks` gains `before_run`,
     whose replacement input the gate's input check then screens, and
     `after_run`, given a copy of the result (without withheld text) once the
@@ -277,21 +297,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     never push another's out. A record holds the note's text, scope, agent,
     run id, time and place in order, never the deps, and a recalled or
     preloaded note taints the run whichever process wrote it.
-  - **Streamed resumes, resuming once, and a session's failed run.**
-    `agent.astream_resume()` and `session.astream_resume()` carry a paused run
-    on as a stream of the same screened events, ending with a `RunFinished`
-    whose result leaves out what the gate withheld, so a consumer that has
-    only seen events can resume the run and see it finish. Where the agent
-    keeps checkpoints, a resume takes the stored paused state up before any
-    waiting call runs, so a second resume of the same state raises
-    `ValueError`: of two at once, one goes ahead, across processes with a
-    `FileStore` on a local file system or an `SQLiteStore`, within one process
-    with a `MemoryStore`, through the stores' new `swap()`. There is no lease.
-    A session whose run raises, with a checkpoint store, holds the run in
-    `Session.failed` and saves it, and `session.resume()` carries it on, at
-    least once; a checkpoint that does not start from the session as it
-    stands (another session's, or one from before the session moved on) is
-    refused.
   - **Composition** (`sequence`, `parallel`, `handoff`, and `loop` from
     `adapt_agent.harness.composition`): several harness agents run as one.
     A sequence gives each agent the answer of the one before; a parallel runs
@@ -317,9 +322,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     composition's, which now takes `DEFER`; a deferred tool), and the
     composition pauses with it: `stop_reason="awaiting_approval"`, each
     waiting call in `pending` under its step's name (`"<agent>/<call id>"`),
-    and a `CompositionCheckpoint`, JSON with a format of its own that never
-    holds the deps. `composition.resume()` (or `aresume()`) checks the keys,
-    and that the composition is the one that ran it, before anything runs,
+    and a `CompositionCheckpoint` (exported from `adapt_agent.harness`), JSON
+    with a format of its own that never holds the deps. `composition.resume()`
+    (or `aresume()`) checks the keys, and that the composition is the one that
+    ran it, before anything runs,
     carries each paused step on through its agent's resume machinery, then
     the composition from where it was, as the same run: its spend counts
     against the budget, its taint never goes down, its steps share their
@@ -327,7 +333,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     each step has finished and when it pauses, deletes it once the run
     finishes, and keeps it when the run raises, so `load_checkpoint(run_id)`
     and a composition built the same way carry it on from its last finished
-    step. A transfer approved on resume hands the conversation over, as one
+    step; a resume takes that checkpoint up once, as an agent's resume does,
+    so a second resume of the same state raises `ValueError` with nothing
+    run. A transfer approved on resume hands the conversation over, as one
     that passed at once does.
   - **Tuning a composition in one call.** `composition.optimize(rows,
     out="tuned.yaml")` tunes every step's parameters and the composition's
@@ -353,8 +361,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     it, and its one budget. `examples/23_harness_pause_resume.py` pauses a run
     for an approval and a deferred tool, with its checkpoint in an
     `SQLiteStore`, carries it on from a new `Agent` with answers keyed by
-    `PendingCall.key`, and resumes a paused run that a session in the same
-    store holds. Both run offline on scripted models.
+    `PendingCall.key`, shows that a checkpoint once resumed cannot be resumed
+    again, and resumes a paused run that a session in the same store holds.
+    Both run offline on scripted models.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,

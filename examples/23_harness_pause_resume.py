@@ -7,7 +7,8 @@ instead of being refused, the warehouse question waits for its answer, and the
 run pauses with ``stop_reason="awaiting_approval"``. Its state is kept in an
 SQLite database, so a new ``Agent`` object, as a new process would build it,
 loads the checkpoint and carries the run on with the decision and the answer,
-each named by the waiting call's ``PendingCall.key``.
+each named by the waiting call's ``PendingCall.key``. A checkpoint is taken up
+once: resuming the same state again is refused.
 
 Then the same with a session kept in the store: the session holds its paused
 run, refuses new input until the run is carried on, and ``Session.resume``
@@ -133,6 +134,14 @@ def second_process(database: Path, run_id: str) -> None:
         sent = [result.content for result in model.requests[0].messages[-1].tool_results]
         print(f"the model was sent: {sent}")
         print(f"kept in the database once it finished: {store.keys()}")
+
+        # A checkpoint is taken up once: resuming the same state again, here or
+        # in another process at the same time, is refused before anything runs.
+        try:
+            agent.resume(checkpoint, decisions=decisions, results=results)
+        except ValueError as exc:
+            reason = str(exc).replace(run_id, "<run id>").split(" (")[0]
+            print(f"the same checkpoint again -> ValueError: {reason}")
 
 
 def a_session(database: Path) -> None:

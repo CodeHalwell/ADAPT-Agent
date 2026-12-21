@@ -131,6 +131,11 @@ def test_the_pause_resume_example_carries_a_run_on_in_a_new_agent_and_a_session(
         "the model was sent: ['Yes, the courier lost it.', 'Refunded £45.00 on order 1045.']" in out
     )
     assert "kept in the database once it finished: []" in out
+    # A checkpoint is taken up once: the same state, resumed again, is refused.
+    assert (
+        "the same checkpoint again -> ValueError: run <run id> cannot be resumed from this "
+        "state: the checkpoint store no longer keeps it"
+    ) in out
     # A session in the store holds its paused run and refuses new input until it is resumed.
     session = out.split("== 3. A session holds its paused run ==")[1]
     assert "the session waits on: ['refund_9']" in session

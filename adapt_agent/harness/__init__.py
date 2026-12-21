@@ -42,6 +42,7 @@ from adapt_agent.harness.composition import (
     parallel,
     sequence,
 )
+from adapt_agent.harness.composition_resume import CompositionCheckpoint
 from adapt_agent.harness.context import ClearToolResults, ServerCompaction, Summarize
 from adapt_agent.harness.context_providers import ContextProvider
 from adapt_agent.harness.events import (
@@ -79,6 +80,7 @@ __all__ = [
     "Checkpoint",
     "ClearToolResults",
     "Composition",
+    "CompositionCheckpoint",
     "CompositionResult",
     "ContextProvider",
     "Event",
