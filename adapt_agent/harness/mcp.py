@@ -74,8 +74,7 @@ logger = logging.getLogger(__name__)
 #: What every MCP tool's name starts with: ``mcp__<server>__<tool>``.
 PREFIX = "mcp__"
 
-#: A server's name: letters, digits and ``-``, with single underscores between
-#: them, so ``mcp__<server>__<tool>`` reads one way only.
+#: A server's name, with single underscores only, so ``mcp__<server>__<tool>`` splits one way.
 _SERVER_NAME = re.compile(r"^[A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*$")
 
 #: A harness tool name (see :class:`~adapt_agent.harness.tools.Tool`).
@@ -84,14 +83,11 @@ _TOOL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 #: Most pages of tools read from one server before the listing is refused.
 _MAX_PAGES = 100
 
-#: The HTTP timeouts the MCP SDK's own client uses: 30 seconds, 300 for reads,
-#: since a server may hold a response stream open.
+#: The MCP SDK's own HTTP timeouts; reads get longer, as a server may hold a stream open.
 _HTTP_TIMEOUT = 30.0
 _HTTP_READ_TIMEOUT = 300.0
 
-#: ``connect()`` returns an async context manager that yields a connected
-#: client: an ``mcp.Client``, or anything with its ``list_tools(cursor=...)``
-#: and ``call_tool(name, arguments)``.
+#: Returns an async context manager that yields a connected client (see :class:`MCPServer`).
 Connector = Callable[[], AbstractAsyncContextManager[Any]]
 
 
@@ -133,7 +129,8 @@ class MCPServer:
     Usually made with :meth:`stdio` or :meth:`http`. Construct one directly to
     connect another way: ``connect`` is called at the start of each run and
     returns an async context manager that yields a connected client (an
-    ``mcp.Client``, or anything with its ``list_tools`` and ``call_tool``).
+    ``mcp.Client``, or anything with its ``list_tools(cursor=...)`` and
+    ``call_tool(name, arguments)``).
 
     Args:
         name: The server's name, the middle of each tool's name
@@ -351,29 +348,60 @@ async def open_toolsets(
     for server in servers:
         link = await connect(server, stack)
         listed = await listing(server, link.client)
-        seen: set[str] = set()
-        for item in listed:
-            mcp_name = field(item, "name")
-            if not isinstance(mcp_name, str):
-                continue
-            seen.add(mcp_name)
-            if server.tools is not None and mcp_name not in server.tools:
-                continue  # not on the allowlist
-            loaded, verdict = await load(server, link, item, mcp_name, gate, names, on_block, agent)
-            if verdict is not None:
-                verdicts.append(verdict)
-            if loaded is not None:
-                names.add(loaded.name)
-                tools.append(loaded)
-        missing = [t for t in server.tools or () if t not in seen]
-        if missing:
-            logger.warning(
-                "%sMCP server %r has no tools named %s; check its tools= list",
-                who(agent),
-                server.name,
-                ", ".join(repr(t) for t in missing),
-            )
+        loaded, found = await load_listed(server, link, listed, gate, names, on_block, agent)
+        tools.extend(loaded)
+        verdicts.extend(found)
+        warn_missing(server, listed, agent)
     return tools, verdicts
+
+
+async def load_listed(
+    server: MCPServer,
+    link: _Link,
+    listed: list[Any],
+    gate: GovernanceGate,
+    names: set[str],
+    on_block: str,
+    agent: str,
+) -> tuple[list[Tool], list[GateVerdict]]:
+    """The tools to offer from one server's listing, with the gate's verdicts.
+
+    Each tool loaded has its name added to ``names``, so no later tool takes it.
+    """
+    tools: list[Tool] = []
+    verdicts: list[GateVerdict] = []
+    for item in listed:
+        mcp_name = listed_name(item)
+        if mcp_name is None:
+            continue
+        if server.tools is not None and mcp_name not in server.tools:
+            continue  # not on the allowlist
+        loaded, verdict = await load(server, link, item, mcp_name, gate, names, on_block, agent)
+        if verdict is not None:
+            verdicts.append(verdict)
+        if loaded is not None:
+            names.add(loaded.name)
+            tools.append(loaded)
+    return tools, verdicts
+
+
+def listed_name(item: Any) -> str | None:
+    """The server's own name for a listed tool; ``None`` if it gave none."""
+    name = field(item, "name")
+    return name if isinstance(name, str) else None
+
+
+def warn_missing(server: MCPServer, listed: list[Any], agent: str) -> None:
+    """Log the names on ``server``'s allowlist that it did not list."""
+    seen = {listed_name(item) for item in listed}
+    missing = [t for t in server.tools or () if t not in seen]
+    if missing:
+        logger.warning(
+            "%sMCP server %r has no tools named %s; check its tools= list",
+            who(agent),
+            server.name,
+            ", ".join(repr(t) for t in missing),
+        )
 
 
 def tool_name(server: str, tool: str) -> str:
@@ -547,18 +575,22 @@ def render_block(block: Any) -> str:
         mime = field(block, "mime_type", "mimeType") or "unknown type"
         return f"[{kind}: {mime}, {decoded_size(field(block, 'data'))} bytes, not shown]"
     if kind == "resource":
-        resource = field(block, "resource")
-        uri = field(resource, "uri") or "(no uri)"
-        mime = field(resource, "mime_type", "mimeType")
-        text = field(resource, "text")
-        if isinstance(text, str):
-            return f"[resource {uri}" + (f" ({mime})" if mime else "") + f"]\n{text}"
-        size = decoded_size(field(resource, "blob"))
-        return f"[resource {uri}: {mime or 'unknown type'}, {size} bytes, not shown]"
+        return render_resource(field(block, "resource"))
     if kind == "resource_link":
         label = field(block, "name") or ""
         return f"[resource link: {label} {field(block, 'uri') or '(no uri)'}]".replace("  ", " ")
     return f"[{kind if isinstance(kind, str) else 'unknown'} content, not shown]"
+
+
+def render_resource(resource: Any) -> str:
+    """An embedded resource: its text with its URI, or a blob described by type and size."""
+    uri = field(resource, "uri") or "(no uri)"
+    mime = field(resource, "mime_type", "mimeType")
+    text = field(resource, "text")
+    if isinstance(text, str):
+        return f"[resource {uri}" + (f" ({mime})" if mime else "") + f"]\n{text}"
+    size = decoded_size(field(resource, "blob"))
+    return f"[resource {uri}: {mime or 'unknown type'}, {size} bytes, not shown]"
 
 
 def decoded_size(data: Any) -> int:

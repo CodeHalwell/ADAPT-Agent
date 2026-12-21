@@ -856,7 +856,7 @@ def check_ref(
 def matches_any_of(
     schema: Mapping[str, Any], value: Any, root: Mapping[str, Any], depth: int
 ) -> bool:
-    """Whether ``value`` matches one of the schema's ``anyOf`` (or ``oneOf``) forms, if it lists any."""
+    """Whether ``value`` matches one of the schema's ``anyOf`` (or ``oneOf``) forms, if any."""
     options = schema.get("anyOf") or schema.get("oneOf")
     if not isinstance(options, list) or not options:
         return True
@@ -864,7 +864,7 @@ def matches_any_of(
 
 
 def form_problem(schema: Mapping[str, Any], value: Any) -> str | None:
-    """What is wrong with ``value`` by the schema's ``enum``, ``const`` and ``type``, if anything."""
+    """What is wrong with ``value`` by the schema's ``enum``, ``const`` and ``type``, if any."""
     if "enum" in schema and not any(same(value, allowed) for allowed in schema["enum"]):
         return f"must be one of {short(schema['enum'])}"
     if "const" in schema and not same(value, schema["const"]):
@@ -1189,7 +1189,7 @@ def to_jsonable(value: Any, _depth: int = 0) -> Any:
 
 
 def structure_to_jsonable(value: Any, depth: int) -> Any:
-    """A model (by its ``model_dump()``), mapping or collection as JSON data; anything else as text."""
+    """A model (by ``model_dump()``), mapping or collection as JSON data; anything else as text."""
     dump = getattr(value, "model_dump", None)
     if callable(dump) and not isinstance(value, type):
         try:
