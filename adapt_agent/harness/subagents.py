@@ -80,10 +80,7 @@ if TYPE_CHECKING:
     from adapt_agent.harness.agent import Agent
     from adapt_agent.harness.result import RunResult
 
-#: How deep sub-agents may nest: a top-level run is at depth 0, the runs of its
-#: sub-agents at 1, and so on. A sub-agent call from a run at this depth is not
-#: run (the model is told why), which stops a cycle made after the agents were
-#: built.
+#: How deep sub-agents nest (a top-level run is 0); a deeper call is not run, so no cycle loops.
 MAX_DEPTH = 5
 
 #: The arguments of an agent tool: the task, as text.
@@ -210,7 +207,7 @@ class ParentRun:
     defer: bool = False
 
 
-def _outside_a_run(input: str) -> str:
+def outside_a_run(input: str) -> str:
     raise RuntimeError(
         "an agent tool runs only as a tool of a harness Agent, whose run counts its spend"
     )
@@ -228,7 +225,7 @@ def agent_tool(
         raise ToolDefinitionError("an agent tool's description must be non-empty text")
     try:
         return AgentTool(
-            fn=_outside_a_run,
+            fn=outside_a_run,
             name=agent.name if name is None else name,
             description=description,
             input_schema=copy.deepcopy(INPUT_SCHEMA),
@@ -251,7 +248,7 @@ def sub_agents(tools: Iterable[Tool]) -> list[Agent]:
     return list(found.values())
 
 
-def _children(agent: Agent) -> list[Agent]:
+def children(agent: Agent) -> list[Agent]:
     return sub_agents([*agent.toolbox.values(), *agent.tools])
 
 
@@ -278,7 +275,7 @@ def check_tree(agent: Agent) -> None:
             return
         path.append(node)
         named: dict[str, Agent] = {}
-        for child in _children(node):
+        for child in children(node):
             if named.setdefault(child.name, child) is not child:
                 raise ValueError(
                     f"agent {node.name!r} has two different sub-agents named {child.name!r}; "
@@ -304,7 +301,7 @@ def below(tools: Iterable[Tool]) -> Iterator[Agent]:
             continue
         seen.add(id(node))
         yield node
-        stack.extend(reversed(_children(node)))
+        stack.extend(reversed(children(node)))
 
 
 def models_below(tools: Iterable[Tool], *, candidates: bool = False) -> list[str]:
@@ -313,7 +310,7 @@ def models_below(tools: Iterable[Tool], *, candidates: bool = False) -> list[str
     With ``candidates``, each one's ``model_candidates`` too, which tuning its
     ``<name>.model`` may switch it to. A cost budget above them needs a price
     for each."""
-    return _models(below(tools), candidates=candidates)
+    return models(below(tools), candidates=candidates)
 
 
 def models_of(agents: Iterable[Agent], *, candidates: bool = False) -> list[str]:
@@ -325,10 +322,10 @@ def models_of(agents: Iterable[Agent], *, candidates: bool = False) -> list[str]
         every.setdefault(id(agent), agent)
         for each in below(agent.toolbox.values()):
             every.setdefault(id(each), each)
-    return _models(every.values(), candidates=candidates)
+    return models(every.values(), candidates=candidates)
 
 
-def _models(agents: Iterable[Agent], *, candidates: bool) -> list[str]:
+def models(agents: Iterable[Agent], *, candidates: bool) -> list[str]:
     models: dict[str, None] = {}
     for agent in agents:
         asked = agent.request_settings().get("model") or agent.model_id or agent.provider.model

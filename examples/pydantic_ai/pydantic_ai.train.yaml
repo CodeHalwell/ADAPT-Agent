@@ -56,17 +56,12 @@ parameters:
     candidates:
       - "Write an answer using the facts."
       - "Answer with ONLY the capital city name, nothing else."
-  # An attribute-bound hyperparameter (clamped to the provider max with a warning):
-  # - name: writer.temperature
-  #   kind: hyperparam
-  #   component: writer
-  #   attr_path: model_settings.temperature
-  #   bounds: [0.0, 1.0]
+  # A temperature in the writer's `model_settings` dict is introspected already: no entry needed.
 
 # --- Real (online) judge: uncomment and set provider credentials ------------ #
 # judge:
 #   provider: anthropic        # anthropic | openai | gemini | mistral | ...
-#   model: claude-opus-4-8
+#   model: claude-opus-5-5
 #   adversarial: true          # grade as a harsh critic; resist reward hacking
 #   criteria: "correct, concise, and exactly the capital city name"
 #   metric_name: quality

@@ -8,7 +8,7 @@ from adapt_agent import __version__
 from adapt_agent.cli import load_config, main, validate_config
 
 
-def _write_json(tmp_path, name, data):
+def write_json(tmp_path, name, data):
     """Helper: write ``data`` as JSON to ``tmp_path/name`` and return the path string."""
     path = tmp_path / name
     if isinstance(data, str):
@@ -18,7 +18,7 @@ def _write_json(tmp_path, name, data):
     return str(path)
 
 
-def _valid_config():
+def valid_config():
     return {
         "policy_rules": [
             {
@@ -38,9 +38,9 @@ def _valid_config():
     }
 
 
-# ---------------------------------------------------------------------------
-# main() top-level behaviour
-# ---------------------------------------------------------------------------
+# -- main() top-level behaviour ------------------------------------------------
+
+
 def test_main_no_args_prints_help(capsys):
     assert main([]) == 0
     out = capsys.readouterr().out
@@ -68,11 +68,11 @@ def test_version_output(capsys):
     assert __version__ in out
 
 
-# ---------------------------------------------------------------------------
-# validate_config: valid configuration
-# ---------------------------------------------------------------------------
+# -- validate_config: valid configuration --------------------------------------
+
+
 def test_validate_config_valid_returns_empty():
-    assert validate_config(_valid_config()) == []
+    assert validate_config(valid_config()) == []
 
 
 def test_validate_config_empty_dict_is_valid():
@@ -80,39 +80,39 @@ def test_validate_config_empty_dict_is_valid():
     assert validate_config({}) == []
 
 
-# ---------------------------------------------------------------------------
-# validate_config: error cases
-# ---------------------------------------------------------------------------
+# -- validate_config: error cases ----------------------------------------------
+
+
 def test_validate_config_missing_rule_name():
-    config = _valid_config()
+    config = valid_config()
     del config["policy_rules"][0]["name"]
     errors = validate_config(config)
     assert any("name" in e for e in errors)
 
 
 def test_validate_config_missing_condition():
-    config = _valid_config()
+    config = valid_config()
     del config["policy_rules"][0]["condition"]
     errors = validate_config(config)
     assert any("condition" in e and "missing" in e for e in errors)
 
 
 def test_validate_config_blank_condition():
-    config = _valid_config()
+    config = valid_config()
     config["policy_rules"][0]["condition"] = ""
     errors = validate_config(config)
     assert any("condition" in e and "missing" in e for e in errors)
 
 
 def test_validate_config_non_string_condition():
-    config = _valid_config()
+    config = valid_config()
     config["policy_rules"][0]["condition"] = 123
     errors = validate_config(config)
     assert any("condition must be a string" in e for e in errors)
 
 
 def test_validate_config_condition_too_long():
-    config = _valid_config()
+    config = valid_config()
     # A long but syntactically valid string literal expression.
     config["policy_rules"][0]["condition"] = "'" + ("a" * 1100) + "'"
     errors = validate_config(config)
@@ -120,109 +120,109 @@ def test_validate_config_condition_too_long():
 
 
 def test_validate_config_condition_syntax_error():
-    config = _valid_config()
+    config = valid_config()
     config["policy_rules"][0]["condition"] = "this is not valid python !!!"
     errors = validate_config(config)
     assert any("not a valid expression" in e for e in errors)
 
 
 def test_validate_config_invalid_action():
-    config = _valid_config()
+    config = valid_config()
     config["policy_rules"][0]["action"] = "explode"
     errors = validate_config(config)
     assert any("action" in e and "invalid" in e for e in errors)
 
 
 def test_validate_config_invalid_severity():
-    config = _valid_config()
+    config = valid_config()
     config["policy_rules"][0]["severity"] = "apocalyptic"
     errors = validate_config(config)
     assert any("severity" in e and "invalid" in e for e in errors)
 
 
 def test_validate_config_invalid_regex_blocked_patterns():
-    config = _valid_config()
+    config = valid_config()
     config["firewall"]["blocked_patterns"] = ["[unclosed"]
     errors = validate_config(config)
     assert any("blocked_patterns" in e and "regex" in e for e in errors)
 
 
 def test_validate_config_non_list_policy_rules():
-    config = _valid_config()
+    config = valid_config()
     config["policy_rules"] = {"not": "a list"}
     errors = validate_config(config)
     assert any("'policy_rules' must be a list" in e for e in errors)
 
 
 def test_validate_config_non_int_max_content_length():
-    config = _valid_config()
+    config = valid_config()
     config["firewall"]["max_content_length"] = "lots"
     errors = validate_config(config)
     assert any("max_content_length must be a positive integer" in e for e in errors)
 
 
 def test_validate_config_negative_max_content_length():
-    config = _valid_config()
+    config = valid_config()
     config["firewall"]["max_content_length"] = -5
     errors = validate_config(config)
     assert any("max_content_length must be a positive integer" in e for e in errors)
 
 
 def test_validate_config_non_string_attack_patterns():
-    config = _valid_config()
+    config = valid_config()
     config["adversarial"]["attack_patterns"] = ["ok", 42]
     errors = validate_config(config)
     assert any("attack_patterns must contain only strings" in e for e in errors)
 
 
-# ---------------------------------------------------------------------------
-# load_config
-# ---------------------------------------------------------------------------
+# -- load_config ---------------------------------------------------------------
+
+
 def test_load_config_missing_file_raises(tmp_path):
     with pytest.raises(FileNotFoundError):
         load_config(str(tmp_path / "does_not_exist.json"))
 
 
 def test_load_config_invalid_json_raises(tmp_path):
-    path = _write_json(tmp_path, "bad.json", "{not valid json")
+    path = write_json(tmp_path, "bad.json", "{not valid json")
     with pytest.raises(ValueError):
         load_config(path)
 
 
 def test_load_config_array_root_raises(tmp_path):
-    path = _write_json(tmp_path, "array.json", [1, 2, 3])
+    path = write_json(tmp_path, "array.json", [1, 2, 3])
     with pytest.raises(ValueError):
         load_config(path)
 
 
 def test_load_config_valid_returns_dict(tmp_path):
-    path = _write_json(tmp_path, "good.json", _valid_config())
+    path = write_json(tmp_path, "good.json", valid_config())
     config = load_config(path)
     assert isinstance(config, dict)
     assert "policy_rules" in config
 
 
-# ---------------------------------------------------------------------------
-# main validate command
-# ---------------------------------------------------------------------------
+# -- main validate command -----------------------------------------------------
+
+
 def test_main_validate_valid_file_returns_zero(tmp_path, capsys):
-    path = _write_json(tmp_path, "valid.json", _valid_config())
+    path = write_json(tmp_path, "valid.json", valid_config())
     assert main(["validate", path]) == 0
     out = capsys.readouterr().out
     assert "valid" in out.lower()
 
 
 def test_main_validate_invalid_file_returns_one(tmp_path, capsys):
-    config = _valid_config()
+    config = valid_config()
     config["policy_rules"][0]["action"] = "explode"
-    path = _write_json(tmp_path, "invalid.json", config)
+    path = write_json(tmp_path, "invalid.json", config)
     assert main(["validate", path]) == 1
     out = capsys.readouterr().out
     assert "INVALID" in out
 
 
 def test_main_validate_json_valid(tmp_path, capsys):
-    path = _write_json(tmp_path, "valid.json", _valid_config())
+    path = write_json(tmp_path, "valid.json", valid_config())
     assert main(["validate", path, "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["valid"] is True
@@ -230,9 +230,9 @@ def test_main_validate_json_valid(tmp_path, capsys):
 
 
 def test_main_validate_json_invalid(tmp_path, capsys):
-    config = _valid_config()
+    config = valid_config()
     config["policy_rules"][0]["severity"] = "nope"
-    path = _write_json(tmp_path, "invalid.json", config)
+    path = write_json(tmp_path, "invalid.json", config)
     assert main(["validate", path, "--json"]) == 1
     payload = json.loads(capsys.readouterr().out)
     assert payload["valid"] is False
@@ -255,9 +255,9 @@ def test_main_validate_missing_file_json(tmp_path, capsys):
     assert payload["errors"]
 
 
-# ---------------------------------------------------------------------------
-# main monitor command
-# ---------------------------------------------------------------------------
+# -- main monitor command ------------------------------------------------------
+
+
 def test_main_monitor_returns_zero_and_prints_status(capsys):
     assert main(["monitor", "--agent-id", "a1"]) == 0
     out = capsys.readouterr().out
@@ -276,7 +276,7 @@ def test_main_monitor_json(capsys):
 
 
 def test_main_monitor_with_valid_config_reflects_counts(tmp_path, capsys):
-    path = _write_json(tmp_path, "valid.json", _valid_config())
+    path = write_json(tmp_path, "valid.json", valid_config())
     assert main(["monitor", "--agent-id", "a1", "--config", path, "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     controls = payload["controls"]
@@ -287,9 +287,9 @@ def test_main_monitor_with_valid_config_reflects_counts(tmp_path, capsys):
 
 
 def test_main_monitor_with_invalid_config_returns_one(tmp_path, capsys):
-    config = _valid_config()
+    config = valid_config()
     config["policy_rules"][0]["action"] = "explode"
-    path = _write_json(tmp_path, "invalid.json", config)
+    path = write_json(tmp_path, "invalid.json", config)
     assert main(["monitor", "--agent-id", "a1", "--config", path]) == 1
     out = capsys.readouterr().out
     assert "ERROR" in out

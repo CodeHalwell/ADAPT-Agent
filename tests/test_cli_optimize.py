@@ -1,5 +1,6 @@
 """Tests for the ``adapt-agent evaluate`` / ``optimize`` CLI commands."""
 
+import importlib
 import json
 
 import pytest
@@ -66,6 +67,62 @@ def test_evaluate_text_output(agent_env, capsys):
     assert "3 example" in out
 
 
+@pytest.fixture
+def judge_without_a_key(monkeypatch):
+    """Have every ``--judge`` build a judge whose client cannot be made."""
+    from adapt_agent.optimization import LLMJudge, judges
+
+    class NoKey:
+        def _get_client(self):
+            raise ValueError("set the key")
+
+        def __call__(self, prompt, system=None):
+            raise AssertionError("the judge was asked to grade")
+
+    monkeypatch.setattr(judges, "get_judge", lambda provider, **options: LLMJudge(NoKey()))
+
+
+@pytest.fixture
+def agent_calls(agent_env, monkeypatch):
+    calls = []
+    monkeypatch.setattr(importlib.import_module(agent_env[0]), "run", calls.append)
+    return calls
+
+
+@pytest.mark.usefixtures("judge_without_a_key")
+@pytest.mark.parametrize("command", ["evaluate", "optimize"])
+def test_a_judge_that_cannot_grade_stops_the_run_before_the_agent_is_called(
+    agent_env, agent_calls, capsys, command
+):
+    """Without the check, `optimize` paid for every agent call and then exited 0."""
+    module_name, data, _ = agent_env
+    code = main([command, f"{module_name}:build()", "--data", data, "--judge", "claude"])
+    assert code == 1
+    assert agent_calls == []
+    assert "ERROR: ValueError: set the key" in capsys.readouterr().out
+
+
+@pytest.mark.usefixtures("judge_without_a_key")
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"input": "hi", "check": "judge"},
+        {"input": "hi", "checks": ["exact_match", {"name": "llm_judge"}], "expected": "hi"},
+        {"turns": [{"input": "hi", "expected": "hi"}, {"input": "bye", "check": "judge"}]},
+    ],
+    ids=["check", "list", "turn"],
+)
+def test_evaluate_checks_the_judge_first_when_a_row_asks_for_it(
+    agent_env, agent_calls, tmp_path, capsys, row
+):
+    data = tmp_path / "judged.jsonl"
+    data.write_text(json.dumps(row), encoding="utf-8")
+    args = ["evaluate", f"{agent_env[0]}:build()", "--data", str(data), "--metric", "checks"]
+    assert main([*args, "--judge", "claude"]) == 1
+    assert agent_calls == []
+    assert "ERROR: ValueError: set the key" in capsys.readouterr().out
+
+
 def test_evaluate_json_output(agent_env, capsys):
     module_name, data, _ = agent_env
     code = main(
@@ -118,9 +175,7 @@ def test_optimize_json_output(agent_env, capsys):
     )
     assert code == 0
     payload = json.loads(capsys.readouterr().out)
-    # The better prompt is found and applied, but three rows cannot support a
-    # claim of improvement: 3/3 rows gaining has p = 0.125 under the paired
-    # test, so the run reports the gain without calling it one.
+    # The better prompt is applied, but 3/3 rows gaining has p = 0.125: a gain, not an improvement.
     assert payload["best_score"] == 1.0
     assert payload["improved"] is False
     assert payload["significant"] is False
@@ -248,8 +303,7 @@ def orchestrate(q):
         encoding="utf-8",
     )
     monkeypatch.syspath_prepend(str(tmp_path))
-    # target is the runner; component supplies an object (no introspectable params
-    # here, so optimization is a no-op but the wiring must succeed).
+    # The target is the runner; the component has no knobs, but the wiring must work.
     code = main(
         [
             "evaluate",

@@ -50,10 +50,11 @@ python examples/google_adk/05_tools_approvals_streaming.py
 
 Each script prints what it ran, what passed, what
 was blocked and why (the `SecurityBlockedError` threat labels), and exits 0. The
-optimization examples print an `OptimizationResult` line such as
-`baseline=0.200, best=0.900, ..., significant=False (p=0.0625, n=4)`: the gain is
-applied, but on a handful of rows no outcome can pass the paired significance
-test, so `improved` stays `False` -- use a larger golden set for a real verdict.
+optimization examples print the improvement and the best configuration. In 03 the
+gain is applied, but on four rows no outcome can pass the paired significance
+test, so `improved` stays `False`. In 04 only two of the five rows can improve,
+which is not a significant gain, so nothing is applied and it prints
+`improvement: 0.0`. Use a larger golden set for a real verdict.
 
 Every example runs offline (no API key, no network): 01 and 05 drive a real ADK
 `Runner` with a scripted `BaseLlm` stand-in, and print a skip message (exit 0)
@@ -84,7 +85,7 @@ plus baseline-to-best improvement. Fully offline.
 ### `04_multi_agent_and_training.py`
 A coordinator `LlmAgent` with two specialist `sub_agents`, wrapped as ONE
 governed/optimizable unit. `make_default_optimizer` runs the full pipeline
-(few-shot to prompts to models/hparams to tools/skills) with the adversarial
+(few-shot to prompts to models/hparams to tools/skills) with the
 judge proposing new tools on `result.recommendations`. Also shows the parallel
 **YAML training** path (`run_training`) mirroring
 [`google_adk.train.yaml`](./google_adk.train.yaml). Fully offline.
@@ -102,6 +103,6 @@ is caught on the aggregate with `buffer_stream=True` -- nothing of it delivered.
 |---|---|---|
 | `instruction`, `global_instruction` | PROMPT | only when plain strings (not instruction-provider callables); `global_instruction` only on releases that do not deprecate it (ADK 2.x does) |
 | `model` | MODEL | a string id, or a model object's `model` / `model_name` |
-| `generate_content_config.temperature` / `top_p` / `max_output_tokens` | HYPERPARAM | bounds clamped to provider max with a warning |
+| `generate_content_config.temperature` / `top_p` / `top_k` / `max_output_tokens` | HYPERPARAM | fixed search bounds, listed in the [guide](../../docs/frameworks/google_adk.md) |
 | `tools` | TOOL | drop-one ablation candidates when 2+ tools |
 | `sub_agents` | ROUTING | walked **recursively**; nested knobs namespaced under the parent |

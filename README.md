@@ -14,7 +14,7 @@ ADAPT-Agent is a Python library for making an LLM agent measurably better and ke
 3. **Keep** the result as a reviewable config file, and **gate** CI on the score so it does not quietly regress.
 4. **Guard** the agent in production with a firewall, policy rules and tool-call governance.
 
-It works with agents built on LangGraph / LangChain, Pydantic AI, CrewAI, the OpenAI Agents SDK, the Claude Agent SDK, Google ADK and Microsoft Agent Framework — or any Python callable. Frameworks and model SDKs are imported lazily, so the core install is two small dependencies.
+It works with agents built on LangGraph / LangChain, Pydantic AI, CrewAI, the OpenAI Agents SDK, the Claude Agent SDK, Google ADK and Microsoft Agent Framework — or any Python callable. If you don't have an agent yet, you can build one here: the library includes [an agent harness of its own](#build-the-agent-here-the-harness-experimental) (experimental), with the guardrails and measurements built into the loop. Frameworks and model SDKs are imported lazily, so the core install is two small dependencies.
 
 > The name stands for *Agent Development, Assessment, Protection & Tuning*. The library began as a guardrails toolkit, when ADAPT stood for *Adversarial Defense & Policy Training*; evaluation and optimisation are now the larger half, and the guardrails are still here.
 
@@ -129,6 +129,54 @@ adapt train train.yaml --save-config tuned.yaml
 
 A complete training config that runs offline is in [`examples/train.example.yaml`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/train.example.yaml). Targets and configs are imported and run, so treat them as code. Full reference: [docs/cli.md](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/cli.md).
 
+## Build the agent here: the harness (experimental)
+
+The integrations govern a loop that a framework runs. With `adapt_agent.harness`, ADAPT-Agent runs the loop itself, so the governance gate checks the input, every tool call, every approval, every tool result and the final answer, and your code cannot route around it. This runs as it stands, on a scripted model:
+
+```python
+from adapt_agent.core import GovernanceGate, ToolPolicy
+from adapt_agent.harness import Agent, ScriptedProvider, tool
+from adapt_agent.harness.testing import reply, tool_calls
+
+@tool
+def lookup_order(order_id: str) -> dict:
+    """The status of an order. Call this before discussing any order."""
+    return {"order_id": order_id, "status": "delayed"}
+
+@tool
+def refund(order_id: str, amount: float) -> str:
+    """Refund an order. Call this only once the customer has confirmed the amount."""
+    return f"Refunded £{amount:.2f} on order {order_id}."
+
+support = Agent(
+    name="support",
+    model=ScriptedProvider([             # for a real model: model="anthropic"
+        tool_calls(("lookup_order", {"order_id": "1042"})),
+        tool_calls(("refund", {"order_id": "1042", "amount": 30})),
+        reply("Order 1042 is delayed, so I've refunded your £30."),
+    ]),
+    system_prompt="You are a concise support agent.",
+    tools=[lookup_order, refund],
+    gate=GovernanceGate(tool_policy=ToolPolicy(require_approval=["refund"])),
+    approve=lambda decision, call: call.arguments["amount"] <= 50,   # or ask a person
+)
+
+run = support.run("Order 1042 is late. Can I have my £30 back?")
+print(run.output)                        # Order 1042 is delayed, so I've refunded your £30.
+print(run.trajectory.tool_names)         # ['lookup_order', 'refund']
+print([(v.phase, v.tool_name, v.outcome) for v in run.decisions])   # every verdict the gate gave
+```
+
+`support` needs no adapter for the rest of the library: `evaluate_agent(support, data)` scores it, and `support.optimize(data, out="tuned.yaml")` tunes it. The harness also has:
+
+- **Models** — Anthropic, OpenAI (Chat Completions and Responses), Gemini, Mistral, Cohere, Bedrock, Hugging Face and OpenAI-compatible servers such as Ollama, with retries and fallbacks.
+- **Tools** — typed Python functions, MCP servers, skills, and other agents as sub-agents.
+- **Control** — approvals that can pause a run and resume it in another process, budgets on tokens and cost, taint tracking of untrusted content, and hooks.
+- **Conversations** — streaming, sessions kept in files or SQLite, memory, typed output and context management.
+- **Several agents as one** — `sequence`, `parallel`, `loop` and `handoff`, under one trace and one budget.
+
+Its API may change before it is declared stable. Start with the [harness guide](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/harness.md) and [the eleven harness examples](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/README.md#building-an-agent-on-the-harness), which all run offline.
+
 ## What is in the box
 
 ### Evaluation
@@ -195,6 +243,7 @@ Start with the [governance quick start](https://github.com/CodeHalwell/ADAPT-Age
 | Claude Agent SDK | `claude-agent` | yes | `claude_agent.governance_hooks()` |
 | Google ADK | `google-adk` | yes | `google_adk.governance_plugin()` |
 | Microsoft Agent Framework | `microsoft-agent-framework` | yes | `agent_framework.governance_bundle()` |
+| ADAPT-Agent's own [harness](#build-the-agent-here-the-harness-experimental) | none (`mcp` for MCP tools) | yes | built into the loop: `Agent(gate=...)` |
 
 Each framework has a guide with runnable examples under [docs/frameworks/](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/frameworks/index.md). These frameworks move quickly and the bindings track recent releases; the minimum versions are in [`pyproject.toml`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/pyproject.toml).
 
@@ -212,8 +261,9 @@ See [docs/skill.md](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/sk
 
 - [Quick start](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/quickstart.md) — evaluate and optimise an agent, step by step.
 - [Running evals](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/evals.md) · [Optimisation](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/optimization.md) · [CLI](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/cli.md) · [API reference](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/api.md)
+- [Agent harness](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/harness.md) — build an agent on ADAPT-Agent's own loop.
 - [Governance quick start](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/governance-quickstart.md) · [Security model](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/security.md) · [Policy](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/policy.md) · [Observability](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/observability.md)
-- [examples/](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/README.md) — runnable, offline examples indexed by capability. Start with [`06_optimize_with_golden_dataset.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/06_optimize_with_golden_dataset.py) and [`08_agent_evals.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/08_agent_evals.py).
+- [examples/](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/README.md) — runnable, offline examples indexed by capability. Start with [`06_optimize_with_golden_dataset.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/06_optimize_with_golden_dataset.py) and [`08_agent_evals.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/08_agent_evals.py), or [`20_harness_offline.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/20_harness_offline.py) for the harness.
 - [CHANGELOG](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/CHANGELOG.md) · [CONTRIBUTING](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/CONTRIBUTING.md) · [SECURITY](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/SECURITY.md) · [Code of conduct](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/CODE_OF_CONDUCT.md) · [Releasing](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/releasing.md)
 
 ## Development

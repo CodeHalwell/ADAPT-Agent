@@ -110,11 +110,9 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from adapt_agent.security.firewall import Firewall
 
 
-#: Attribute set on every callable this module installs into the SDK, so a
-#: second :func:`govern_tools` replaces rather than stacks, and the hooks can
-#: tell a tool that is already governed at its own seam from one that is not.
+#: Set on every callable this module installs, so governing again replaces rather than stacks.
 _MARKER = "__adapt_agent_governance__"
-#: On a marked callback: the :func:`_controls_key` of the gate behind it.
+#: On a marked callback: the :func:`controls_key` of the gate behind it.
 _CONTROLS = "__adapt_agent_controls__"
 #: On a marked tool guardrail: the agents it was attached for (:class:`_Owners`).
 _OWNERS = "__adapt_agent_owners__"
@@ -159,13 +157,7 @@ _TEXT_EVENT_TYPES = frozenset(
 )
 #: Output items whose ``added``/``done`` events carry model text.
 _TEXT_ITEM_TYPES = frozenset({"message", "reasoning"})
-#: Raw stream events known to carry no model-authored text to a reader: run
-#: lifecycle, tool-call progress, and a function or MCP call's argument
-#: fragments (a call's arguments are judged at the tool seam, before it runs).
-#: This is an **allow-list**: an event type that is not here -- including one a
-#: later SDK release adds -- is held until its response has been screened.
-#: Binary media (``response.audio.delta``, image partials) cannot be read as
-#: text and passes through; its transcript is held.
+#: Raw stream events known to carry no model text: an allow-list (see :func:`is_text_event`).
 _PASS_EVENT_TYPES = frozenset(
     {
         "error",
@@ -205,8 +197,7 @@ _PASS_EVENT_TYPES = frozenset(
         "response.mcp_list_tools.failed",
     }
 )
-#: Output items that are a *request to run a client-side tool*: their
-#: ``added``/``done`` events pass through, as the call is judged before it runs.
+#: Output items that request a client-side tool: they pass, as the call is judged before it runs.
 _PASS_ITEM_TYPES = frozenset(
     {
         "function_call",
@@ -220,12 +211,7 @@ _PASS_ITEM_TYPES = frozenset(
         "tool_search_call",
     }
 )
-#: Input items that are the model's own request to run a tool. A call the model
-#: made *in this run* is judged at the tool seam, which can refuse the one call
-#: and let the run go on; screened again as model *input* on the next step, a
-#: refused call aborted the run it had just been allowed to continue. Only
-#: those are left out: an item of this type that the caller or a session put in
-#: the input was judged by nobody, and is screened like any other input.
+#: Input items that are the model's own request to run a tool (see :func:`screenable_items`).
 _TOOL_REQUEST_ITEM_TYPES = frozenset(
     {
         "function_call",
@@ -238,10 +224,7 @@ _TOOL_REQUEST_ITEM_TYPES = frozenset(
 )
 #: Raw stream events that close one model response.
 _RESPONSE_END_TYPES = frozenset({"response.completed", "response.failed", "response.incomplete"})
-#: Run-item events that carry no model-authored text of their own: tool calls
-#: (judged at the tool seam), tool outputs (screened there as results) and
-#: handoff / approval bookkeeping. Any other run item -- a message, a reasoning
-#: item, a kind a later SDK adds -- is model output.
+#: Run-item events that carry no model text of their own (see :func:`run_item_text`).
 _PASS_RUN_ITEM_NAMES = frozenset(
     {
         "handoff_requested",
@@ -263,13 +246,13 @@ _PASS_RUN_ITEM_NAMES = frozenset(
 _F = TypeVar("_F", bound=Callable[..., Any])
 
 
-def _mark(fn: _F, controls: Any = None) -> _F:
+def mark(fn: _F, controls: Any = None) -> _F:
     setattr(fn, _MARKER, True)
     setattr(fn, _CONTROLS, controls)
     return fn
 
 
-def _is_ours(obj: Any, controls: Any = None) -> bool:
+def is_ours(obj: Any, controls: Any = None) -> bool:
     """Whether ``obj`` is a callback of this module -- under ``controls``, if given."""
     fn = getattr(obj, "guardrail_function", obj)
     if not getattr(fn, _MARKER, False):
@@ -277,7 +260,7 @@ def _is_ours(obj: Any, controls: Any = None) -> bool:
     return controls is None or getattr(fn, _CONTROLS, None) == controls
 
 
-def _controls_key(gate: GovernanceGate) -> tuple[Any, ...]:
+def controls_key(gate: GovernanceGate) -> tuple[Any, ...]:
     """What decides a tool call under ``gate``: equal keys judge alike.
 
     The firewall, detector and policy enforcer by identity (a tapped detector
@@ -300,18 +283,42 @@ def _controls_key(gate: GovernanceGate) -> tuple[Any, ...]:
     )
 
 
-def _check_tool_mode(on_tool_violation: str) -> None:
+def check_tool_mode(on_tool_violation: str) -> None:
     if on_tool_violation not in _TOOL_VIOLATION_MODES:
         raise ValueError(
             f"on_tool_violation must be one of {_TOOL_VIOLATION_MODES!r}, not {on_tool_violation!r}"
         )
 
 
-async def _maybe_await(value: Any) -> Any:
+async def maybe_await(value: Any) -> Any:
     return await value if inspect.isawaitable(value) else value
 
 
-def _parse_arguments(raw: Any) -> Any:
+async def setting_value(setting: Any, *args: Any) -> bool:
+    """An SDK setting that may be a flag or a callable: the flag, or the call's (awaited) answer."""
+    if callable(setting):
+        return bool(await maybe_await(setting(*args)))
+    return bool(setting)
+
+
+def raise_if_refused(decision: ToolDecision) -> None:
+    """Raise unless ``decision`` lets the call run, at a seam with no approval flow.
+
+    There an ask nobody can answer is a block, and a seam with no refusal
+    channel can only abort the run.
+    """
+    if decision.resolve(approvals_supported=False) == BLOCK:
+        raise SecurityBlockedError(decision.reason, list(decision.threats))
+
+
+def raise_unless_approved(decision: ToolDecision, context: Any, tool_name: str) -> None:
+    """Like :func:`raise_if_refused`, but an ask the SDK has an approval on record for runs."""
+    if decision.needs_approval and is_approved(context, tool_name, tool_call_id(context)):
+        return
+    raise_if_refused(decision)
+
+
+def parse_arguments(raw: Any) -> Any:
     """The SDK hands tool arguments over as a JSON string; scan the parsed form.
 
     Parsed, a rule can read ``tool['arguments']['amount']``. A string that is not
@@ -330,7 +337,7 @@ def _parse_arguments(raw: Any) -> Any:
     return raw
 
 
-def _tool_state(context: Any) -> dict[str, Any]:
+def tool_state(context: Any) -> dict[str, Any]:
     """Policy state at the tool seam: the run context's keys, and no messages.
 
     A tool hook sees one call, not the conversation, so ``state['messages']`` is
@@ -340,7 +347,7 @@ def _tool_state(context: Any) -> dict[str, Any]:
     return as_state([], **context_state(context))
 
 
-def _info(decision: ToolDecision) -> dict[str, Any]:
+def info(decision: ToolDecision) -> dict[str, Any]:
     """``output_info`` for a tool guardrail: what a caught tripwire reports."""
     return {
         "agent_id": decision.agent_id,
@@ -351,7 +358,7 @@ def _info(decision: ToolDecision) -> dict[str, Any]:
     }
 
 
-def _traced_decision(
+def traced_decision(
     observer: Any, agent_id: str, operation: str, check: Callable[[], ToolDecision]
 ) -> ToolDecision:
     """Run ``check`` inside an observer span that records a refusal as an error.
@@ -372,12 +379,12 @@ def _traced_decision(
     return decision
 
 
-def _call_id(context: Any) -> str | None:
+def tool_call_id(context: Any) -> str | None:
     value = getattr(context, "tool_call_id", None)
     return value if isinstance(value, str) else None
 
 
-def _call_key(tool_name: str, call_id: str, arguments: Any) -> tuple[str, str, str]:
+def call_key(tool_name: str, call_id: str, arguments: Any) -> tuple[str, str, str]:
     """Identify one call by its tool, its id *and* its arguments.
 
     A call id is model-generated and one governor serves every tool on an
@@ -388,13 +395,13 @@ def _call_key(tool_name: str, call_id: str, arguments: Any) -> tuple[str, str, s
     ``nuke`` was never evaluated.
     """
     try:
-        rendered = json.dumps(_parse_arguments(arguments), sort_keys=True, default=repr)
+        rendered = json.dumps(parse_arguments(arguments), sort_keys=True, default=repr)
     except (TypeError, ValueError):
         rendered = repr(arguments)
     return tool_name, call_id, rendered
 
 
-def _same_state(left: Any, right: Any) -> bool:
+def same_state(left: Any, right: Any) -> bool:
     """Whether two policy states are equal, treating an uncomparable pair as not."""
     try:
         return bool(left == right)
@@ -419,7 +426,7 @@ class _Bounded(OrderedDict[Any, Any]):
             self.popitem(last=False)
 
 
-def _approved(context: Any, tool_name: str, call_id: str | None) -> bool:
+def is_approved(context: Any, tool_name: str, call_id: str | None) -> bool:
     """Whether the SDK has a human (or app) approval on record for this call."""
     if call_id is None:
         return False
@@ -432,14 +439,14 @@ def _approved(context: Any, tool_name: str, call_id: str | None) -> bool:
         return False
 
 
-def _tool_name(tool: Any) -> str:
+def tool_name(tool: Any) -> str:
     name = getattr(tool, "name", None)
     if isinstance(name, str):
         return name
     return tool if isinstance(tool, str) else type(tool).__name__
 
 
-def _rule_can_ask(condition: str, tool_name: str) -> bool:
+def rule_can_ask(condition: str, tool_name: str) -> bool:
     """Whether a ``require_approval`` rule could fire for ``tool_name``.
 
     A rule that pins ``tool['name']`` to literals can only fire for the tools it
@@ -452,7 +459,7 @@ def _rule_can_ask(condition: str, tool_name: str) -> bool:
     return f"'{tool_name}'" in condition or f'"{tool_name}"' in condition
 
 
-def _gate_can_ask(gate: GovernanceGate, tool_name: str) -> bool:
+def gate_can_ask(gate: GovernanceGate, tool_name: str) -> bool:
     """Whether this gate could ever answer "ask" for ``tool_name``.
 
     Installing a callable ``needs_approval`` is not free in this SDK. For a
@@ -475,7 +482,7 @@ def _gate_can_ask(gate: GovernanceGate, tool_name: str) -> bool:
         return True
     return any(
         rule.get("action") == "require_approval"
-        and _rule_can_ask(str(rule.get("condition", "")), tool_name)
+        and rule_can_ask(str(rule.get("condition", "")), tool_name)
         for rule in rules
     )
 
@@ -491,6 +498,14 @@ class _ToolGovernor:
     not be refused by the guardrail while it is waiting to be asked (the SDK can
     run tool input guardrails before approval, via
     ``ToolExecutionConfig(pre_approval_tool_input_guardrails=True)``).
+
+    ``_decisions`` maps a call to the decision ``needs_approval`` reached and
+    the policy state it was reached under; the guardrail reuses it, so one call
+    is evaluated (and its violations recorded) once. A verdict is a function of
+    the tool, its arguments and that state, so it is reused only when all three
+    match: an entry left behind by an abandoned run cannot answer for a later
+    one whose session state has changed. ``_asked`` holds the calls
+    ``needs_approval`` sent for approval and not yet seen approved.
     """
 
     def __init__(
@@ -502,42 +517,35 @@ class _ToolGovernor:
         approvals: bool,
         screen_results: bool,
     ) -> None:
-        _check_tool_mode(on_tool_violation)
+        check_tool_mode(on_tool_violation)
         self.gate = gate
-        self.controls = _controls_key(gate)
+        self.controls = controls_key(gate)
         self.observer = observer
         self.on_tool_violation = on_tool_violation
         self.approvals = approvals
         self.screen_results = screen_results
-        # call -> (decision, the policy state it was reached under), set by
-        # `needs_approval` and reused by the guardrail so one call is evaluated
-        # (and its violations recorded) once. A verdict is a function of the
-        # tool, its arguments and that state, so it is reused only when all
-        # three match: an entry left behind by an abandoned run cannot answer
-        # for a later one whose session state has changed.
         self._decisions: _Bounded = _Bounded()
-        # calls `needs_approval` sent for approval and not yet seen approved.
         self._asked: _Bounded = _Bounded()
 
     # -- the gate, traced ------------------------------------------------------
 
     def call_decision(self, tool_name: str, arguments: Any, context: Any) -> ToolDecision:
-        return _traced_decision(
+        return traced_decision(
             self.observer,
             self.gate.agent_id,
             _OP_TOOL_CALL,
             lambda: self.gate.check_tool_call(
-                tool_name, _parse_arguments(arguments), state=_tool_state(context)
+                tool_name, parse_arguments(arguments), state=tool_state(context)
             ),
         )
 
     def result_decision(self, tool_name: str, result: Any, context: Any) -> ToolDecision:
-        return _traced_decision(
+        return traced_decision(
             self.observer,
             self.gate.agent_id,
             _OP_TOOL_RESULT,
             lambda: self.gate.check_tool_result(
-                tool_name, with_rendering(result), state=_tool_state(context)
+                tool_name, with_rendering(result), state=tool_state(context)
             ),
         )
 
@@ -546,50 +554,19 @@ class _ToolGovernor:
     def _refusal(self, agents: Any, decision: ToolDecision, message: str) -> Any:
         output = agents.ToolGuardrailFunctionOutput
         if self.on_tool_violation == RAISE:
-            return output.raise_exception(_info(decision))
-        return output.reject_content(message, _info(decision))
+            return output.raise_exception(info(decision))
+        return output.reject_content(message, info(decision))
 
     def guardrails(self) -> dict[str, list[Any]]:
         agents = optional_import("agents", "openai-agents", "governance_tool_guardrails")
 
         async def adapt_tool_input(data: Any) -> Any:
-            ctx = data.context
-            name = ctx.tool_name
-            call_id = _call_id(ctx)
-            key = _call_key(name, call_id, ctx.tool_arguments) if call_id is not None else None
-            entry = self._decisions.pop(key, None) if key is not None else None
-            cached = entry[0] if entry and _same_state(entry[1], _tool_state(ctx)) else None
-            if cached is not None:
-                decision = _traced_decision(
-                    self.observer, self.gate.agent_id, _OP_TOOL_CALL, lambda: cached
-                )
-            else:
-                # In a worker: screening large arguments must not stall the loop.
-                decision = await asyncio.to_thread(
-                    self.call_decision, name, ctx.tool_arguments, ctx
-                )
-            action = decision.action
-            if action == ASK:
-                if _approved(ctx, name, call_id):
-                    self._asked.pop(key, None)
-                    action = ALLOW
-                elif key is not None and key in self._asked:
-                    # Pre-approval guardrail pass: `needs_approval` already sent
-                    # this call for approval, and refusing it here would replace
-                    # the human's decision with ours.
-                    action = ALLOW
-                else:
-                    # An ask with no approval on record and none pending: the
-                    # tool would run unseen. Fail closed.
-                    action = decision.resolve(approvals_supported=False)
-            if action == ALLOW:
-                return agents.ToolGuardrailFunctionOutput.allow(_info(decision))
-            return self._refusal(agents, decision, decision.reason)
+            return await self._judge_call(agents, data.context)
 
         guardrails: dict[str, list[Any]] = {
             "tool_input_guardrails": [
                 agents.ToolInputGuardrail(
-                    _mark(adapt_tool_input, self.controls), name=_GUARDRAIL_NAME
+                    mark(adapt_tool_input, self.controls), name=_GUARDRAIL_NAME
                 )
             ],
             "tool_output_guardrails": [],
@@ -597,26 +574,63 @@ class _ToolGovernor:
         if self.screen_results:
 
             async def adapt_tool_output(data: Any) -> Any:
-                ctx = data.context
-                decision = await asyncio.to_thread(
-                    self.result_decision, ctx.tool_name, data.output, ctx
-                )
-                if decision.allowed:
-                    return agents.ToolGuardrailFunctionOutput.allow(_info(decision))
-                # The withheld result is replaced, not merely flagged: the model
-                # is told a result was refused, never what it said.
-                message = (
-                    f"Tool result from {decision.tool_name!r} withheld by ADAPT-Agent: "
-                    f"{', '.join(decision.threats)}."
-                )
-                return self._refusal(agents, decision, message)
+                return await self._judge_result(agents, data)
 
             guardrails["tool_output_guardrails"].append(
                 agents.ToolOutputGuardrail(
-                    _mark(adapt_tool_output, self.controls), name=_GUARDRAIL_NAME
+                    mark(adapt_tool_output, self.controls), name=_GUARDRAIL_NAME
                 )
             )
         return guardrails
+
+    async def _judge_call(self, agents: Any, ctx: Any) -> Any:
+        """The input guardrail's verdict on one tool call."""
+        name = ctx.tool_name
+        call_id = tool_call_id(ctx)
+        key = call_key(name, call_id, ctx.tool_arguments) if call_id is not None else None
+        decision = self._decided_earlier(key, ctx)
+        if decision is None:
+            # In a worker: screening large arguments must not stall the loop.
+            decision = await asyncio.to_thread(self.call_decision, name, ctx.tool_arguments, ctx)
+        if self._call_action(decision, ctx, name, call_id, key) == ALLOW:
+            return agents.ToolGuardrailFunctionOutput.allow(info(decision))
+        return self._refusal(agents, decision, decision.reason)
+
+    def _decided_earlier(self, key: Any, ctx: Any) -> ToolDecision | None:
+        """The decision ``needs_approval`` reached for this call, if it still applies."""
+        entry = self._decisions.pop(key, None) if key is not None else None
+        if not entry or not same_state(entry[1], tool_state(ctx)):
+            return None
+        cached: ToolDecision = entry[0]
+        return traced_decision(self.observer, self.gate.agent_id, _OP_TOOL_CALL, lambda: cached)
+
+    def _call_action(
+        self, decision: ToolDecision, ctx: Any, name: str, call_id: str | None, key: Any
+    ) -> str:
+        """What the input guardrail does with ``decision``: an ask runs only once approved."""
+        if decision.action != ASK:
+            return decision.action
+        if is_approved(ctx, name, call_id):
+            self._asked.pop(key, None)
+            return ALLOW
+        if key is not None and key in self._asked:
+            # Pre-approval pass: refusing a call already sent for approval would overrule the human.
+            return ALLOW
+        # No approval on record and none pending: the tool would run unseen, so fail closed.
+        return decision.resolve(approvals_supported=False)
+
+    async def _judge_result(self, agents: Any, data: Any) -> Any:
+        """The output guardrail's verdict on one tool result."""
+        ctx = data.context
+        decision = await asyncio.to_thread(self.result_decision, ctx.tool_name, data.output, ctx)
+        if decision.allowed:
+            return agents.ToolGuardrailFunctionOutput.allow(info(decision))
+        # Replaced, not merely flagged: the model is told a result was refused, never what it said.
+        message = (
+            f"Tool result from {decision.tool_name!r} withheld by ADAPT-Agent: "
+            f"{', '.join(decision.threats)}."
+        )
+        return self._refusal(agents, decision, message)
 
     # -- approvals --------------------------------------------------------------
 
@@ -631,15 +645,12 @@ class _ToolGovernor:
         original = getattr(original, "__adapt_agent_original__", original)
 
         async def needs_approval(run_context: Any, params: Any, call_id: str) -> bool:
-            if callable(original):
-                own = bool(await _maybe_await(original(run_context, params, call_id)))
-            else:
-                own = bool(original)
-            state = _tool_state(run_context)
+            own = await setting_value(original, run_context, params, call_id)
+            state = tool_state(run_context)
             decision = await asyncio.to_thread(
                 self.gate.check_tool_call, tool_name, params, state=state
             )
-            key = _call_key(tool_name, call_id, params)
+            key = call_key(tool_name, call_id, params)
             self._decisions[key] = (decision, state)
             if decision.blocked:
                 return False  # the guardrail refuses it; a human could change nothing
@@ -649,7 +660,7 @@ class _ToolGovernor:
             return False
 
         needs_approval.__adapt_agent_original__ = original  # type: ignore[attr-defined]
-        return _mark(needs_approval, self.controls)
+        return mark(needs_approval, self.controls)
 
     def approval_pair(
         self, tool_name: str, original_needs: Any, original_on_approval: Any
@@ -662,23 +673,21 @@ class _ToolGovernor:
         is asked. An "ask" is left for a human (or the app's own
         ``on_approval``). ``on_tool_violation="raise"`` raises from
         ``on_approval``, which aborts the run.
+
+        The pair shares a store of this tool's decisions keyed by call id
+        alone: the approval item handed to ``on_approval`` does not carry the
+        action ``needs_approval`` judged, so there is nothing else to match on.
+        The SDK always asks ``needs_approval`` before ``on_approval`` for a
+        call, which overwrites whatever an earlier run left under the same id.
         """
         original_needs = getattr(original_needs, "__adapt_agent_original__", original_needs)
         original_on_approval = getattr(
             original_on_approval, "__adapt_agent_original__", original_on_approval
         )
-        # This tool's own store, keyed by call id alone: the approval item
-        # handed to `on_approval` does not carry the action `needs_approval`
-        # judged, so there is nothing else to match on. The SDK always asks
-        # `needs_approval` before `on_approval` for a call, which overwrites
-        # whatever an earlier run left under the same id.
         decisions: _Bounded = _Bounded()
 
         async def needs_approval(run_context: Any, payload: Any, call_id: str) -> bool:
-            if callable(original_needs):
-                own = bool(await _maybe_await(original_needs(run_context, payload, call_id)))
-            else:
-                own = bool(original_needs)
+            own = await setting_value(original_needs, run_context, payload, call_id)
             decision = self.call_decision(tool_name, payload, run_context)
             decisions[call_id] = decision
             return own or not decision.allowed
@@ -690,20 +699,28 @@ class _ToolGovernor:
                 decision = self.call_decision(
                     tool_name, getattr(approval_item, "arguments", None), run_context
                 )
-            action = decision.action
-            if action == ASK and not self.approvals:
-                action = decision.resolve(approvals_supported=False)
-            if action == BLOCK:
-                if self.on_tool_violation == RAISE:
-                    raise SecurityBlockedError(decision.reason, list(decision.threats))
-                return {"approve": False, "reason": decision.reason}
+            rejection = self._rejection(decision)
+            if rejection is not None:
+                return rejection
             if original_on_approval is not None:
-                return await _maybe_await(original_on_approval(run_context, approval_item))
+                return await maybe_await(original_on_approval(run_context, approval_item))
             return {}  # no verdict: the SDK surfaces an interruption for a human
 
         needs_approval.__adapt_agent_original__ = original_needs  # type: ignore[attr-defined]
         on_approval.__adapt_agent_original__ = original_on_approval  # type: ignore[attr-defined]
-        return _mark(needs_approval, self.controls), _mark(on_approval, self.controls)
+        return mark(needs_approval, self.controls), mark(on_approval, self.controls)
+
+    def _rejection(self, decision: ToolDecision) -> dict[str, Any] | None:
+        """An approval callback's refusal of ``decision``, or ``None`` to let it go on.
+
+        A block is refused, and so is an ask when approvals are off; in
+        ``"raise"`` mode the refusal is raised instead.
+        """
+        if decision.resolve(approvals_supported=self.approvals) != BLOCK:
+            return None
+        if self.on_tool_violation == RAISE:
+            raise SecurityBlockedError(decision.reason, list(decision.threats))
+        return {"approve": False, "reason": decision.reason}
 
     # -- handoffs ----------------------------------------------------------------
 
@@ -750,28 +767,25 @@ class _ToolGovernor:
             if policy is not None and gate.block_on_violation:
                 if policy.verdict(tool_name)[0] != ALLOW:
                     return False
-            if callable(original_enabled):
-                return bool(await _maybe_await(original_enabled(ctx, agent)))
-            return bool(original_enabled)
+            return await setting_value(original_enabled, ctx, agent)
 
         async def on_invoke_handoff(ctx: Any, input_json: Any = None) -> Any:
-            decision = _traced_decision(
+            decision = traced_decision(
                 self.observer,
                 gate.agent_id,
                 _OP_HANDOFF,
                 lambda: gate.check_tool_call(
-                    tool_name, _parse_arguments(input_json or ""), state=_tool_state(ctx)
+                    tool_name, parse_arguments(input_json or ""), state=tool_state(ctx)
                 ),
             )
-            if decision.resolve(approvals_supported=False) == BLOCK:
-                raise SecurityBlockedError(decision.reason, list(decision.threats))
-            return await _maybe_await(original_invoke(ctx, input_json))
+            raise_if_refused(decision)
+            return await maybe_await(original_invoke(ctx, input_json))
 
         is_enabled.__adapt_agent_original__ = original_enabled  # type: ignore[attr-defined]
         on_invoke_handoff.__adapt_agent_original__ = original_invoke  # type: ignore[attr-defined]
         governed = copy.copy(handoff)
-        governed.is_enabled = _mark(is_enabled, self.controls)
-        governed.on_invoke_handoff = _mark(on_invoke_handoff, self.controls)
+        governed.is_enabled = mark(is_enabled, self.controls)
+        governed.on_invoke_handoff = mark(on_invoke_handoff, self.controls)
         return governed
 
     def hosted_mcp_approval(self, original: Any) -> Callable[..., Awaitable[Any]]:
@@ -784,17 +798,16 @@ class _ToolGovernor:
             decision = self.call_decision(
                 name, getattr(data, "arguments", None), getattr(request, "ctx_wrapper", None)
             )
-            if not decision.allowed and not (decision.needs_approval and self.approvals):
-                if self.on_tool_violation == RAISE:
-                    raise SecurityBlockedError(decision.reason, list(decision.threats))
-                return {"approve": False, "reason": decision.reason}
-            return await _maybe_await(original(request))
+            rejection = self._rejection(decision)
+            if rejection is not None:
+                return rejection
+            return await maybe_await(original(request))
 
         on_approval_request.__adapt_agent_original__ = original  # type: ignore[attr-defined]
-        return _mark(on_approval_request, self.controls)
+        return mark(on_approval_request, self.controls)
 
 
-def _tool_gate(
+def tool_gate(
     *,
     gate: GovernanceGate | None,
     firewall: Firewall | None,
@@ -807,10 +820,12 @@ def _tool_gate(
     max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
     observer: Any = None,
 ) -> GovernanceGate:
-    """`build_gate`, refusing a ``tool_policy`` it would silently drop."""
+    """`build_gate`, refusing a ``tool_policy`` it would silently drop.
+
+    ``build_gate`` keeps a supplied gate's own controls, so a ``tool_policy``
+    given alongside ``gate`` would be accepted and do nothing.
+    """
     if gate is not None and tool_policy is not None:
-        # `build_gate` keeps a supplied gate's own controls; a tool_policy given
-        # alongside it would be accepted and do nothing.
         raise ValueError(
             "Pass tool_policy on the GovernanceGate itself, not alongside gate=: "
             "a supplied gate carries its own controls."
@@ -866,7 +881,7 @@ class _Owners:
         return sum(1 for _ in self)
 
 
-def _owners(guardrail: Any) -> _Owners:
+def owners(guardrail: Any) -> _Owners:
     """The agents whose governance attached ``guardrail`` (kept on its function)."""
     fn = getattr(guardrail, "guardrail_function", guardrail)
     owners: _Owners | None = getattr(fn, _OWNERS, None)
@@ -876,7 +891,7 @@ def _owners(guardrail: Any) -> _Owners:
     return owners
 
 
-def _merge(
+def merge(
     existing: Iterable[Any] | None, ours: list[Any], controls: Any, owner: Any = None
 ) -> list[Any]:
     """Add our guardrails to a tool's; the app's stay first.
@@ -892,23 +907,23 @@ def _merge(
     kept: list[Any] = []
     relying: list[Any] = [] if owner is None else [owner]
     for guardrail in existing or []:
-        if _is_ours(guardrail) and not _is_ours(guardrail, controls):
-            others = _owners(guardrail)
+        if is_ours(guardrail) and not is_ours(guardrail, controls):
+            others = owners(guardrail)
             if owner is not None:
                 others.discard(owner)
             if not len(others):
                 continue
-        elif _is_ours(guardrail):
+        elif is_ours(guardrail):
             # Same controls: replaced, and whoever relied on it now relies on ours.
-            relying.extend(_owners(guardrail))
+            relying.extend(owners(guardrail))
             continue
         kept.append(guardrail)
     for guardrail in ours:
-        _owners(guardrail).update(relying)
+        owners(guardrail).update(relying)
     return kept + ours
 
 
-def _governor(
+def make_governor(
     *,
     gate: GovernanceGate | None,
     firewall: Firewall | None,
@@ -925,7 +940,7 @@ def _governor(
     screen_results: bool,
 ) -> _ToolGovernor:
     return _ToolGovernor(
-        _tool_gate(
+        tool_gate(
             gate=gate,
             firewall=firewall,
             defense=defense,
@@ -1013,7 +1028,7 @@ def governance_tool_guardrails(
         ImportError: If ``openai-agents`` is not installed.
         ValueError: On an unknown ``on_tool_violation``.
     """
-    return _governor(
+    return make_governor(
         gate=gate,
         firewall=firewall,
         defense=defense,
@@ -1030,7 +1045,7 @@ def governance_tool_guardrails(
     ).guardrails()
 
 
-def _is_mcp_server(obj: Any) -> bool:
+def is_mcp_server(obj: Any) -> bool:
     return (
         hasattr(obj, "tool_input_guardrails")
         and hasattr(obj, "list_tools")
@@ -1073,10 +1088,10 @@ def govern_tools(
     gate then fails closed). Give each agent its own tool object if they need
     independent policies. A shell, apply_patch, custom or hosted MCP tool
     carries one gate only; governing a shared one again under other controls
-    replaces the first and says so in a ``RuntimeWarning``. An agent's **handoffs** are not edited in place: the
-    agent gets a new ``handoffs`` list holding governed copies, because
-    ``Agent.clone()`` shares that list and one ``Handoff`` is often given to
-    several agents.
+    replaces the first and says so in a ``RuntimeWarning``. An agent's
+    **handoffs** are not edited in place: the agent gets a new ``handoffs``
+    list holding governed copies, because ``Agent.clone()`` shares that list
+    and one ``Handoff`` is often given to several agents.
 
     **Later additions are governed when the agent runs.** Every agent reached
     gets an ``AgentHooks`` object on ``Agent.hooks`` (the app's own hooks, if
@@ -1135,7 +1150,7 @@ def govern_tools(
         ``target``, governed.
     """
     agents = optional_import("agents", "openai-agents", "govern_tools")
-    governor = _governor(
+    governor = make_governor(
         gate=gate,
         firewall=firewall,
         defense=defense,
@@ -1150,201 +1165,217 @@ def govern_tools(
         approvals=approvals,
         screen_results=screen_results,
     )
-    guardrails = governor.guardrails()
-    seen: set[int] = set()
-    uncovered: list[str] = []
-    unreached: list[str] = []
-    regoverned: list[str] = []
-    # Tools with no per-call seam that a pass has already warned about, by
-    # identity (held, so an id cannot be reused by another tool): the run-time
-    # check below must not take them for new arrivals on every turn.
-    seamless: dict[int, Any] = {}
-    late = _LateAdditions(governor)
+    walk = _GovernPass(agents, governor, approvals=approvals)
+    with walk.late.lock:
+        walk.visit(target)
+        walk.report(stacklevel=3)
+    return target
 
-    def govern_tool(tool: Any, owner: Any = None) -> None:
-        if isinstance(tool, agents.FunctionTool):
-            tool.tool_input_guardrails = _merge(
-                tool.tool_input_guardrails,
-                guardrails["tool_input_guardrails"],
-                governor.controls,
-                owner,
-            )
-            tool.tool_output_guardrails = _merge(
-                tool.tool_output_guardrails,
-                guardrails["tool_output_guardrails"],
-                governor.controls,
-                owner,
-            )
-            original = getattr(tool.needs_approval, "__adapt_agent_original__", None)
-            if original is None:
-                original = tool.needs_approval
-            if approvals and (original is not False or _gate_can_ask(governor.gate, tool.name)):
-                tool.needs_approval = governor.needs_approval(tool.name, original)
-            else:
-                tool.needs_approval = original
-            if getattr(tool, "_is_agent_tool", False) and not hasattr(tool, "_agent_instance"):
-                # An agent behind `Agent.as_tool()`: its own tools are reached
-                # through this attribute. If the SDK no longer has it they would
-                # be skipped without a word, so say so instead.
-                raise RuntimeError(
-                    f"govern_tools cannot reach the agent behind the tool {tool.name!r}: this "
-                    "openai-agents release has no FunctionTool._agent_instance. Call "
-                    "govern_tools() on that agent directly, and report the SDK version."
-                )
-            inner_agent = getattr(tool, "_agent_instance", None)
-            if inner_agent is not None:
-                visit(inner_agent)
-        elif isinstance(tool, (agents.ShellTool, agents.ApplyPatchTool, agents.CustomTool)):
-            environment = getattr(tool, "environment", None)
-            if (
-                isinstance(tool, agents.ShellTool)
-                and isinstance(environment, Mapping)
-                and environment.get("type", "local") != "local"
-            ):
-                # A hosted shell runs server-side; the SDK refuses approvals on it.
-                if id(tool) not in seamless:
-                    uncovered.append(_tool_name(tool))
-                seamless[id(tool)] = tool
-                return
-            if _is_ours(tool.on_approval) and not _is_ours(tool.on_approval, governor.controls):
-                regoverned.append(_tool_name(tool))
-            tool.needs_approval, tool.on_approval = governor.approval_pair(
-                _tool_name(tool), tool.needs_approval, tool.on_approval
-            )
-        elif isinstance(tool, agents.HostedMCPTool) and tool.on_approval_request is not None:
-            request = tool.on_approval_request
-            if _is_ours(request) and not _is_ours(request, governor.controls):
-                regoverned.append(_tool_name(tool))
-            tool.on_approval_request = governor.hosted_mcp_approval(request)
-        else:
-            if id(tool) not in seamless:
-                uncovered.append(_tool_name(tool))
-            seamless[id(tool)] = tool
 
-    def govern_server(server: Any, owner: Any = None) -> None:
-        server.tool_input_guardrails = _merge(
-            server.tool_input_guardrails,
-            guardrails["tool_input_guardrails"],
-            governor.controls,
-            owner,
-        )
-        server.tool_output_guardrails = _merge(
-            server.tool_output_guardrails,
-            guardrails["tool_output_guardrails"],
-            governor.controls,
-            owner,
-        )
+class _GovernPass:
+    """The work of one :func:`govern_tools` call, and what it met on the way.
 
-    def adopt(obj: Any, owner: Any) -> None:
-        # Seen already in this call (a tool two of these agents share): it
-        # carries this call's guardrails; record that `owner` relies on them.
-        # And `owner` no longer relies on what an earlier call attached for it.
-        for attr in ("tool_input_guardrails", "tool_output_guardrails"):
-            current = getattr(obj, attr, None)
-            if current and any(g is ours for g in current for ours in guardrails[attr]):
-                setattr(obj, attr, _merge(current, guardrails[attr], governor.controls, owner))
+    The same object governs again at run time (:meth:`resolve`), when an agent
+    it reached has gained a tool, MCP server or handoff since. ``seamless``
+    holds the tools with no per-call seam that a pass has already warned
+    about, so the run-time check does not take them for new arrivals on every
+    turn; they are held, not just their ids, so an id cannot be reused by
+    another tool.
+    """
 
-    def visit(obj: Any, owner: Any = None) -> None:
+    _GUARDRAIL_ATTRS = ("tool_input_guardrails", "tool_output_guardrails")
+
+    def __init__(self, agents: Any, governor: _ToolGovernor, *, approvals: bool) -> None:
+        self.agents = agents
+        self.governor = governor
+        self.approvals = approvals
+        self.guardrails = governor.guardrails()
+        self.seen: set[int] = set()
+        self.uncovered: list[str] = []
+        self.unreached: list[str] = []
+        self.regoverned: list[str] = []
+        self.seamless: dict[int, Any] = {}
+        self.late = _LateAdditions(agents, governor)
+
+    def visit(self, obj: Any, owner: Any = None) -> None:
+        """Govern ``obj`` and everything reachable from it, each object once."""
         if obj is None:
             return
-        if id(obj) in seen:
+        if id(obj) in self.seen:
             if owner is not None:
-                adopt(obj, owner)
+                self._adopt(obj, owner)
             return
-        seen.add(id(obj))
+        self.seen.add(id(obj))
         if isinstance(obj, (list, tuple)):
             for item in obj:
-                visit(item, owner)
-        elif isinstance(obj, agents.Agent):
-            for tool in obj.tools:
-                visit(tool, obj)
-            for server in getattr(obj, "mcp_servers", None) or []:
-                visit(server, obj)
-            handoffs: list[Any] = []
-            for handoff in list(obj.handoffs):
-                if isinstance(handoff, agents.Handoff):
-                    if not hasattr(handoff, "_agent_ref"):
-                        raise RuntimeError(
-                            f"govern_tools cannot reach the agent behind the handoff "
-                            f"{handoff.tool_name!r}: this openai-agents release has no "
-                            "Handoff._agent_ref. Call govern_tools() on the target agent "
-                            "directly, and report the SDK version."
-                        )
-                    handoffs.append(governor.governed_handoff(handoff))
-                    ref = handoff._agent_ref
-                    target = ref() if callable(ref) else None
-                    if target is None:
-                        # Built by hand rather than by `handoff()`: the handoff
-                        # itself is governed, the agent behind it is out of reach.
-                        unreached.append(handoff.tool_name)
-                    visit(target)
-                    continue
-                if governor.judges_handoffs() and isinstance(handoff, agents.Agent):
-                    # A bare agent in `handoffs` has no seam of its own; the SDK
-                    # turns it into a `Handoff` on every turn. Doing that once,
-                    # here, gives the gate the handoff's two seams. Behaviour is
-                    # otherwise identical: same tool name, same description.
-                    handoffs.append(governor.governed_handoff(agents.handoff(handoff)))
-                else:
-                    handoffs.append(handoff)
-                visit(handoff)
-            # A new list, never the old one edited: `Agent.clone()` shares the
-            # list with its source, and two agents may share one `Handoff`.
-            obj.handoffs = handoffs
-            # And whatever is added to this agent later is governed when it runs.
-            obj.hooks = late.hooks(agents, resolve, getattr(obj, "hooks", None))
-        elif _is_mcp_server(obj):
-            govern_server(obj, owner)
+                self.visit(item, owner)
+        elif isinstance(obj, self.agents.Agent):
+            self._visit_agent(obj)
+        elif is_mcp_server(obj):
+            self._attach_guardrails(obj, owner)
         else:
-            govern_tool(obj, owner)
+            self._govern_tool(obj, owner)
 
-    def report(stacklevel: int) -> None:
-        if unreached:
+    def _visit_agent(self, agent: Any) -> None:
+        for tool in agent.tools:
+            self.visit(tool, agent)
+        for server in getattr(agent, "mcp_servers", None) or []:
+            self.visit(server, agent)
+        # A new list, never the old one edited: `Agent.clone()` shares the list with its source.
+        handoffs = [self._govern_handoff(entry) for entry in list(agent.handoffs)]
+        agent.handoffs = handoffs
+        agent.hooks = self.late.hooks(self.resolve, getattr(agent, "hooks", None))
+
+    def _govern_handoff(self, entry: Any) -> Any:
+        """The governed form of one ``agent.handoffs`` entry; the agent behind it is visited."""
+        agents = self.agents
+        if isinstance(entry, agents.Handoff):
+            return self._govern_handoff_object(entry)
+        governed = entry
+        if self.governor.judges_handoffs() and isinstance(entry, agents.Agent):
+            # A bare agent has no seam: the SDK makes it a `Handoff` every turn, so make one here.
+            governed = self.governor.governed_handoff(agents.handoff(entry))
+        self.visit(entry)
+        return governed
+
+    def _govern_handoff_object(self, handoff: Any) -> Any:
+        if not hasattr(handoff, "_agent_ref"):
+            raise RuntimeError(
+                f"govern_tools cannot reach the agent behind the handoff "
+                f"{handoff.tool_name!r}: this openai-agents release has no "
+                "Handoff._agent_ref. Call govern_tools() on the target agent "
+                "directly, and report the SDK version."
+            )
+        governed = self.governor.governed_handoff(handoff)
+        ref = handoff._agent_ref
+        target = ref() if callable(ref) else None
+        if target is None:
+            # Built by hand, not by `handoff()`: the agent behind it is out of reach.
+            self.unreached.append(handoff.tool_name)
+        self.visit(target)
+        return governed
+
+    def _govern_tool(self, tool: Any, owner: Any) -> None:
+        agents = self.agents
+        if isinstance(tool, agents.FunctionTool):
+            self._govern_function_tool(tool, owner)
+        elif isinstance(tool, (agents.ShellTool, agents.ApplyPatchTool, agents.CustomTool)):
+            self._govern_approval_tool(tool)
+        elif isinstance(tool, agents.HostedMCPTool) and tool.on_approval_request is not None:
+            request = tool.on_approval_request
+            self._note_regoverned(tool, request)
+            tool.on_approval_request = self.governor.hosted_mcp_approval(request)
+        else:
+            self._note_seamless(tool)
+
+    def _govern_function_tool(self, tool: Any, owner: Any) -> None:
+        governor = self.governor
+        self._attach_guardrails(tool, owner)
+        original = getattr(tool.needs_approval, "__adapt_agent_original__", None)
+        if original is None:
+            original = tool.needs_approval
+        if self.approvals and (original is not False or gate_can_ask(governor.gate, tool.name)):
+            tool.needs_approval = governor.needs_approval(tool.name, original)
+        else:
+            tool.needs_approval = original
+        if getattr(tool, "_is_agent_tool", False) and not hasattr(tool, "_agent_instance"):
+            # Without it, the tools of the agent behind `Agent.as_tool()` would be skipped unseen.
+            raise RuntimeError(
+                f"govern_tools cannot reach the agent behind the tool {tool.name!r}: this "
+                "openai-agents release has no FunctionTool._agent_instance. Call "
+                "govern_tools() on that agent directly, and report the SDK version."
+            )
+        self.visit(getattr(tool, "_agent_instance", None))
+
+    def _govern_approval_tool(self, tool: Any) -> None:
+        """Shell, apply_patch and custom tools: governed through their approval callbacks."""
+        environment = getattr(tool, "environment", None)
+        if (
+            isinstance(tool, self.agents.ShellTool)
+            and isinstance(environment, Mapping)
+            and environment.get("type", "local") != "local"
+        ):
+            # A hosted shell runs server-side; the SDK refuses approvals on it.
+            self._note_seamless(tool)
+            return
+        self._note_regoverned(tool, tool.on_approval)
+        tool.needs_approval, tool.on_approval = self.governor.approval_pair(
+            tool_name(tool), tool.needs_approval, tool.on_approval
+        )
+
+    def _attach_guardrails(self, obj: Any, owner: Any) -> None:
+        for attr in self._GUARDRAIL_ATTRS:
+            setattr(
+                obj,
+                attr,
+                merge(getattr(obj, attr), self.guardrails[attr], self.governor.controls, owner),
+            )
+
+    def _adopt(self, obj: Any, owner: Any) -> None:
+        """Record that ``owner`` relies on the guardrails this call already gave ``obj``.
+
+        A tool two of the agents share is met twice. ``owner`` also stops
+        relying on what an earlier call attached for it.
+        """
+        for attr in self._GUARDRAIL_ATTRS:
+            current = getattr(obj, attr, None)
+            ours = self.guardrails[attr]
+            if current and any(g is mine for g in current for mine in ours):
+                setattr(obj, attr, merge(current, ours, self.governor.controls, owner))
+
+    def _note_seamless(self, tool: Any) -> None:
+        if id(tool) not in self.seamless:
+            self.uncovered.append(tool_name(tool))
+        self.seamless[id(tool)] = tool
+
+    def _note_regoverned(self, tool: Any, callback: Any) -> None:
+        if is_ours(callback) and not is_ours(callback, self.governor.controls):
+            self.regoverned.append(tool_name(tool))
+
+    def report(self, stacklevel: int) -> None:
+        if self.unreached:
             warnings.warn(
                 "ADAPT-Agent governed these handoffs but cannot reach the agents behind "
                 f"them (the Handoff was not built by agents.handoff()): "
-                f"{sorted(set(unreached))}. Call govern_tools() on those agents directly.",
+                f"{sorted(set(self.unreached))}. Call govern_tools() on those agents directly.",
                 RuntimeWarning,
                 stacklevel=stacklevel,
             )
-        if regoverned:
+        if self.regoverned:
             warnings.warn(
                 "These tools were already governed by ADAPT-Agent under different controls, "
-                f"which this call replaced: {sorted(set(regoverned))}. A shell, apply_patch, "
+                f"which this call replaced: {sorted(set(self.regoverned))}. A shell, apply_patch, "
                 "custom or hosted MCP tool carries one gate (its approval callbacks); give "
                 "each agent its own tool object to govern them differently.",
                 RuntimeWarning,
                 stacklevel=stacklevel,
             )
-        if uncovered:
+        if self.uncovered:
             warnings.warn(
                 "ADAPT-Agent cannot govern these tools per call (no client-side tool "
-                f"seam in the SDK): {sorted(set(uncovered))}. Pass governance_run_hooks() "
+                f"seam in the SDK): {sorted(set(self.uncovered))}. Pass governance_run_hooks() "
                 "to Runner.run(hooks=...) to screen their results and apply the tool "
                 "policy to them by name.",
                 RuntimeWarning,
                 stacklevel=stacklevel,
             )
 
-    def resolve(agent: Any) -> list[str]:
-        """Govern what was added to ``agent`` since; the handoffs that were new."""
-        with late.lock:
-            added = late.additions(agent, seamless)
+    def resolve(self, agent: Any) -> list[str]:
+        """Govern what was added to ``agent`` since; the handoffs that were new.
+
+        Exactly what calling :func:`govern_tools` on ``agent`` again would do.
+        """
+        with self.late.lock:
+            added = self.late.additions(agent, self.seamless)
             if added is None:
                 return []
-            # Exactly what calling govern_tools(agent) again would do.
-            seen.clear()
-            uncovered.clear()
-            unreached.clear()
-            regoverned.clear()
-            visit(agent)
-            report(stacklevel=3)
+            self.seen.clear()
+            self.uncovered.clear()
+            self.unreached.clear()
+            self.regoverned.clear()
+            self.visit(agent)
+            self.report(stacklevel=3)
             return added
-
-    with late.lock:
-        visit(target)
-        report(stacklevel=3)
-    return target
 
 
 class _LateAdditions:
@@ -1354,135 +1385,152 @@ class _LateAdditions:
     append to or replace at any time, and the SDK reads them afresh on every
     turn. The only seam that fires for an agent whatever its lists hold is its
     own ``AgentHooks``, so that is where the lists are read again.
+
+    What it cannot wrap in time it judges itself: a handoff taken on the turn
+    it was added (:meth:`judge_late_handoffs`), and a function tool that
+    reaches execution without the guardrail -- an MCP server's, listed before
+    the server was governed (:meth:`tool_start`, :meth:`tool_end`).
     """
 
-    def __init__(self, governor: _ToolGovernor) -> None:
+    def __init__(self, agents: Any, governor: _ToolGovernor) -> None:
+        self.agents = agents
         self.governor = governor
         self.controls = governor.controls
-        # Passes mutate the tool objects; two runs on two threads must not interleave.
+        #: Passes mutate the tool objects; two runs on two threads must not interleave.
         self.lock = threading.RLock()
-        # Per run: the handoffs governed too late for the turn in progress.
+        #: Per run: the handoffs governed too late for the turn in progress.
         self.pending: RunScoped[set[str]] = RunScoped(set)
 
     def additions(self, agent: Any, seamless: Mapping[int, Any]) -> list[str] | None:
         """``None`` if everything on ``agent`` is governed; else the new handoffs' names."""
-        controls = self.controls
-        changed = False
-        for tool in getattr(agent, "tools", None) or []:
-            if (
-                _is_governed_tool(tool, result=False, controls=controls)
-                or _is_ours(getattr(tool, "on_approval_request", None), controls)
-                or seamless.get(id(tool)) is tool
-            ):
-                continue
-            changed = True
-        for server in getattr(agent, "mcp_servers", None) or []:
-            if not any(
-                _is_ours(g, controls) for g in getattr(server, "tool_input_guardrails", None) or []
-            ):
-                changed = True
+        changed = self._has_new_tools(agent, seamless)
+        names = self._new_handoffs(agent)
+        if not changed and not names:
+            return None
+        return names
+
+    def _has_new_tools(self, agent: Any, seamless: Mapping[int, Any]) -> bool:
+        tools = getattr(agent, "tools", None) or []
+        servers = getattr(agent, "mcp_servers", None) or []
+        return any(not self._knows_tool(tool, seamless) for tool in tools) or any(
+            not self._governs_server(server) for server in servers
+        )
+
+    def _knows_tool(self, tool: Any, seamless: Mapping[int, Any]) -> bool:
+        """Whether ``tool`` is governed under these controls, or known to have no seam."""
+        return (
+            is_governed_tool(tool, result=False, controls=self.controls)
+            or is_ours(getattr(tool, "on_approval_request", None), self.controls)
+            or seamless.get(id(tool)) is tool
+        )
+
+    def _governs_server(self, server: Any) -> bool:
+        guardrails = getattr(server, "tool_input_guardrails", None) or []
+        return any(is_ours(g, self.controls) for g in guardrails)
+
+    def _new_handoffs(self, agent: Any) -> list[str]:
         names: list[str] = []
         judged = self.governor.judges_handoffs()
         for entry in getattr(agent, "handoffs", None) or []:
             seam = getattr(entry, "on_invoke_handoff", None)
             if seam is not None:
-                if not _is_ours(seam, controls):
+                if not is_ours(seam, self.controls):
                     names.append(str(getattr(entry, "tool_name", "")))
-            elif judged or not _is_ours(getattr(entry, "hooks", None), controls):
-                # A bare agent: needs a governed `Handoff` if the gate can judge
-                # one, and in any case its own tools governed.
-                names.append(_default_handoff_name(entry))
-        if not changed and not names:
-            return None
+            elif judged or not is_ours(getattr(entry, "hooks", None), self.controls):
+                # A bare agent: a `Handoff` if the gate can judge one, and its tools in any case.
+                names.append(default_handoff_name(entry))
         return names
 
-    def hooks(self, agents: Any, resolve: Callable[[Any], list[str]], inner: Any) -> Any:
+    def judge_late_handoffs(self, context: Any, response: Any) -> None:
+        """Judge a handoff the model took on the turn it was added, before it was governed."""
+        names = self.pending.for_run(context)
+        if not names:
+            return
+        taken = [
+            item
+            for item in getattr(response, "output", None) or []
+            if item_field(item, "name") in names
+        ]
+        names.clear()
+        gate = self.governor.gate
+        for item in taken:
+            name = str(item_field(item, "name"))
+            arguments = parse_arguments(item_field(item, "arguments") or "")
+
+            def judge(name: str = name, arguments: Any = arguments) -> ToolDecision:
+                return gate.check_tool_call(name, arguments, state=tool_state(context))
+
+            decision = traced_decision(self.governor.observer, gate.agent_id, _OP_HANDOFF, judge)
+            raise_if_refused(decision)
+
+    def _unguarded(self, tool: Any, *, result: bool) -> bool:
+        return isinstance(tool, self.agents.FunctionTool) and not is_governed_tool(
+            tool, result=result, controls=self.controls
+        )
+
+    async def tool_start(self, context: Any, tool: Any) -> None:
+        if not self._unguarded(tool, result=False):
+            return
+        arguments = getattr(context, "tool_arguments", None)
+        decision = await asyncio.to_thread(
+            self.governor.call_decision, tool_name(tool), arguments, context
+        )
+        raise_unless_approved(decision, context, tool_name(tool))
+
+    async def tool_end(self, context: Any, tool: Any, result: Any) -> None:
+        if not (self.governor.screen_results and self._unguarded(tool, result=True)):
+            return
+        decision = await asyncio.to_thread(
+            self.governor.result_decision, tool_name(tool), result, context
+        )
+        if decision.blocked:
+            raise SecurityBlockedError(decision.reason, list(decision.threats))
+
+    def hooks(self, resolve: Callable[[Any], list[str]], inner: Any) -> Any:
         """``AgentHooks`` that re-resolve the agent's tools and handoffs as it runs."""
-        if _is_ours(inner):
+        if is_ours(inner):
             inner = getattr(inner, "__adapt_agent_original__", None)
-        governor = self.governor
-        gate = governor.gate
-        pending = self.pending
-        controls = self.controls
-        base: Any = agents.AgentHooks
-
-        def judge_late_handoffs(context: Any, response: Any) -> None:
-            names = pending.for_run(context)
-            if not names:
-                return
-            taken = [
-                item
-                for item in getattr(response, "output", None) or []
-                if _item_field(item, "name") in names
-            ]
-            names.clear()
-            for item in taken:
-                name = str(_item_field(item, "name"))
-                arguments = _parse_arguments(_item_field(item, "arguments") or "")
-
-                def judge(name: str = name, arguments: Any = arguments) -> ToolDecision:
-                    return gate.check_tool_call(name, arguments, state=_tool_state(context))
-
-                decision = _traced_decision(governor.observer, gate.agent_id, _OP_HANDOFF, judge)
-                if decision.resolve(approvals_supported=False) == BLOCK:
-                    raise SecurityBlockedError(decision.reason, list(decision.threats))
-
-        def unguarded(tool: Any, *, result: bool) -> bool:
-            # A function tool about to run (or just run) without this gate's
-            # guardrail: listed from an MCP server before the server was governed.
-            return isinstance(tool, agents.FunctionTool) and not _is_governed_tool(
-                tool, result=result, controls=controls
-            )
+        late = self
+        base: Any = self.agents.AgentHooks
 
         class AdaptLateGovernanceHooks(base):
             async def on_start(self, context: Any, agent: Any) -> None:
                 # Before the SDK reads the agent's tools and handoffs for the turn.
                 resolve(agent)
-                if inner is not None and hasattr(inner, "on_start"):
-                    await inner.on_start(context, agent)
+                await call_inner(inner, "on_start", context, agent, if_defined=True)
 
             async def on_llm_start(
                 self, context: Any, agent: Any, system_prompt: Any, input_items: Any
             ) -> None:
-                # After the SDK read them: a tool governed here is governed for
-                # this turn (the object is the same); a handoff is not.
-                pending.for_run(context).update(resolve(agent))
-                if inner is not None and hasattr(inner, "on_llm_start"):
-                    await inner.on_llm_start(context, agent, system_prompt, input_items)
+                # After the SDK read them: a tool governed now is used this turn, a handoff is not.
+                late.pending.for_run(context).update(resolve(agent))
+                await call_inner(
+                    inner,
+                    "on_llm_start",
+                    context,
+                    agent,
+                    system_prompt,
+                    input_items,
+                    if_defined=True,
+                )
 
             async def on_llm_end(self, context: Any, agent: Any, response: Any) -> None:
-                await asyncio.to_thread(judge_late_handoffs, context, response)
-                if inner is not None and hasattr(inner, "on_llm_end"):
-                    await inner.on_llm_end(context, agent, response)
+                await asyncio.to_thread(late.judge_late_handoffs, context, response)
+                await call_inner(inner, "on_llm_end", context, agent, response, if_defined=True)
 
             async def on_tool_start(self, context: Any, agent: Any, tool: Any) -> None:
-                if unguarded(tool, result=False):
-                    arguments = getattr(context, "tool_arguments", None)
-                    decision = await asyncio.to_thread(
-                        governor.call_decision, _tool_name(tool), arguments, context
-                    )
-                    action = decision.action
-                    if action == ASK:
-                        approved = _approved(context, _tool_name(tool), _call_id(context))
-                        action = ALLOW if approved else decision.resolve(approvals_supported=False)
-                    if action == BLOCK:
-                        raise SecurityBlockedError(decision.reason, list(decision.threats))
-                if inner is not None and hasattr(inner, "on_tool_start"):
-                    await inner.on_tool_start(context, agent, tool)
+                await late.tool_start(context, tool)
+                await call_inner(inner, "on_tool_start", context, agent, tool, if_defined=True)
 
             async def on_tool_end(self, context: Any, agent: Any, tool: Any, result: Any) -> None:
-                if governor.screen_results and unguarded(tool, result=True):
-                    decision = await asyncio.to_thread(
-                        governor.result_decision, _tool_name(tool), result, context
-                    )
-                    if decision.blocked:
-                        raise SecurityBlockedError(decision.reason, list(decision.threats))
-                if inner is not None and hasattr(inner, "on_tool_end"):
-                    await inner.on_tool_end(context, agent, tool, result)
+                await late.tool_end(context, tool, result)
+                await call_inner(
+                    inner, "on_tool_end", context, agent, tool, result, if_defined=True
+                )
 
         hooks = AdaptLateGovernanceHooks()
         if inner is not None:
-            _forward_inner(
+            forward_inner(
                 hooks,
                 base,
                 inner,
@@ -1490,14 +1538,14 @@ class _LateAdditions:
             )
         hooks.__adapt_agent_original__ = inner
         setattr(hooks, _MARKER, True)
-        setattr(hooks, _CONTROLS, controls)
+        setattr(hooks, _CONTROLS, self.controls)
         return hooks
 
 
 # -- model-call hooks -----------------------------------------------------------
 
 
-def _is_governed_tool(tool: Any, *, result: bool, controls: Any = None) -> bool:
+def is_governed_tool(tool: Any, *, result: bool, controls: Any = None) -> bool:
     """Whether ``tool`` is already governed at its own seam by this module.
 
     With ``controls``, only a seam under those same controls counts: a hook is
@@ -1505,16 +1553,23 @@ def _is_governed_tool(tool: Any, *, result: bool, controls: Any = None) -> bool:
     any gate at all (one with a firewall only knows nothing of the hook's tool
     policy).
     """
-    if _is_ours(getattr(tool, "on_approval", None), controls):
-        # Shell / apply_patch / custom: the call is governed by the approval
-        # pair; their result has no seam of its own, so the hook still screens it.
+    if is_ours(getattr(tool, "on_approval", None), controls):
+        # Shell, apply_patch, custom: the approval pair governs the call; the result has no seam.
         return not result
     attr = "tool_output_guardrails" if result else "tool_input_guardrails"
-    return any(_is_ours(g, controls) for g in getattr(tool, attr, None) or [])
+    return any(is_ours(g, controls) for g in getattr(tool, attr, None) or [])
 
 
 class _HookGovernance:
-    """The checks shared by :func:`governance_agent_hooks` and :func:`governance_run_hooks`."""
+    """The checks shared by :func:`governance_agent_hooks` and :func:`governance_run_hooks`.
+
+    Every model call is handed the whole conversation so far, so ``runs``
+    remembers, per run (the SDK's ``RunContextWrapper``, one per
+    ``Runner.run``), which items were screened clean and need not be read
+    again. ``judged`` holds the ids of the tool calls the model made in a run
+    that a tool seam of this module judges: the only tool requests
+    :meth:`model_input` may leave unread.
+    """
 
     def __init__(
         self,
@@ -1525,38 +1580,35 @@ class _HookGovernance:
         govern_tool_calls: bool,
     ) -> None:
         self.gate = gate
-        self.controls = _controls_key(gate)
+        self.controls = controls_key(gate)
         self.observer = observer
         self.screen_output = screen_output
         self.govern_tool_calls = govern_tool_calls
-        # Every model call is handed the whole conversation so far: an item
-        # screened clean on an earlier call of the same run is not read again.
-        # The run is the SDK's `RunContextWrapper`, one per `Runner.run`.
         self.runs = RunScreens()
-        # The ids of the tool calls the model made in a run and that a tool
-        # seam of this module judges: the only tool requests `model_input`
-        # may leave unread.
         self.judged: RunScoped[set[str]] = RunScoped(set)
 
     def model_response(self, context: Any, agent: Any, response: Any) -> None:
         """Note which tool calls of this model response a tool seam will judge."""
         judged = self.judged.for_run(context)
         for item in getattr(response, "output", None) or []:
-            if _item_type(item) not in _TOOL_REQUEST_ITEM_TYPES:
+            if item_type(item) not in _TOOL_REQUEST_ITEM_TYPES:
                 continue
-            call_id = _item_call_id(item)
-            if call_id is not None and (self.govern_tool_calls or _judged_at_its_seam(agent, item)):
+            call_id = item_call_id(item)
+            if call_id is not None and (self.govern_tool_calls or judged_at_its_seam(agent, item)):
                 judged.add(call_id)
 
     def model_input(self, context: Any, input_items: Any) -> None:
-        # Policy state: the items about to reach the model as `messages`, plus
-        # the run context's keys -- never the raw SDK wrapper, which a
-        # fail-closed enforcer would read as "every key missing".
+        """Screen the items about to reach the model.
+
+        Policy state is those items as ``messages`` plus the run context's keys
+        -- never the raw SDK wrapper, which a fail-closed enforcer would read as
+        "every key missing".
+        """
         resolved = self.gate
         with traced(self.observer, resolved.agent_id, _OP_MODEL_INPUT):
             review_history(
                 resolved,
-                _screenable_items(input_items, self.judged.for_run(context)),
+                screenable_items(input_items, self.judged.for_run(context)),
                 self.runs.for_run(context),
                 state=as_state(input_items, **context_state(context)),
             )
@@ -1578,40 +1630,35 @@ class _HookGovernance:
         so only the tool policy (by name) and tool rules that do not read
         arguments can decide them here.
         """
-        if not self.govern_tool_calls or _is_governed_tool(
+        if not self.govern_tool_calls or is_governed_tool(
             tool, result=False, controls=self.controls
         ):
             return
-        name = _tool_name(tool)
+        name = tool_name(tool)
         arguments = getattr(context, "tool_arguments", None)
-        decision = _traced_decision(
+        decision = traced_decision(
             self.observer,
             self.gate.agent_id,
             _OP_TOOL_CALL,
             lambda: self.gate.check_tool_call(
-                name, _parse_arguments(arguments), state=_tool_state(context)
+                name, parse_arguments(arguments), state=tool_state(context)
             ),
         )
-        action = decision.action
-        if action == ASK:
-            approved = _approved(context, name, _call_id(context))
-            action = ALLOW if approved else decision.resolve(approvals_supported=False)
-        if action == BLOCK:
-            raise SecurityBlockedError(decision.reason, list(decision.threats))
+        raise_unless_approved(decision, context, name)
 
     def tool_end(self, context: Any, tool: Any, result: Any) -> None:
         """Abort before a poisoned result from an ungoverned tool reaches the model."""
-        if not self.govern_tool_calls or _is_governed_tool(
+        if not self.govern_tool_calls or is_governed_tool(
             tool, result=True, controls=self.controls
         ):
             return
-        name = _tool_name(tool)
-        decision = _traced_decision(
+        name = tool_name(tool)
+        decision = traced_decision(
             self.observer,
             self.gate.agent_id,
             _OP_TOOL_RESULT,
             lambda: self.gate.check_tool_result(
-                name, with_rendering(result), state=_tool_state(context)
+                name, with_rendering(result), state=tool_state(context)
             ),
         )
         if decision.blocked:
@@ -1629,67 +1676,69 @@ class _HookGovernance:
         """
         if not self.govern_tool_calls:
             return
-        name, seam = _handoff_tool_name(from_agent, to_agent)
-        if _is_ours(seam, self.controls):
+        name, seam = handoff_tool_name(from_agent, to_agent)
+        if is_ours(seam, self.controls):
             return
-        decision = _traced_decision(
+        decision = traced_decision(
             self.observer,
             self.gate.agent_id,
             _OP_HANDOFF,
-            lambda: self.gate.check_tool_call(name, {}, state=_tool_state(context)),
+            lambda: self.gate.check_tool_call(name, {}, state=tool_state(context)),
         )
-        if decision.resolve(approvals_supported=False) == BLOCK:
-            raise SecurityBlockedError(decision.reason, list(decision.threats))
+        raise_if_refused(decision)
 
 
-def _item_type(item: Any) -> Any:
+def item_type(item: Any) -> Any:
     return item.get("type") if isinstance(item, Mapping) else getattr(item, "type", None)
 
 
-def _item_field(item: Any, name: str) -> Any:
+def item_field(item: Any, name: str) -> Any:
     return item.get(name) if isinstance(item, Mapping) else getattr(item, name, None)
 
 
-def _item_call_id(item: Any) -> str | None:
+def item_call_id(item: Any) -> str | None:
     """The id that ties a tool request to its output: ``call_id``, else ``id``."""
     for name in ("call_id", "id"):
-        value = _item_field(item, name)
+        value = item_field(item, name)
         if isinstance(value, str) and value:
             return value
     return None
 
 
-def _judged_at_its_seam(agent: Any, item: Any) -> bool:
+def judged_at_its_seam(agent: Any, item: Any) -> bool:
     """Whether the tool (or handoff) ``item`` calls is governed at its own seam.
 
     Resolved by name against the tools and handoffs the agent declares. A tool
     that cannot be found there (an MCP server's, listed at run time) is not
     known to be governed, so its request is screened as input.
     """
-    name = _item_field(item, "name")
+    name = item_field(item, "name")
     if not isinstance(name, str):
         # Shell, apply_patch, computer: one tool of the kind per agent.
-        kind = str(_item_type(item)).removesuffix("_call")
+        kind = str(item_type(item)).removesuffix("_call")
         return any(
-            _is_governed_tool(tool, result=False)
+            is_governed_tool(tool, result=False)
             for tool in getattr(agent, "tools", None) or []
-            if kind in _tool_name(tool)
+            if kind in tool_name(tool)
         )
     for tool in getattr(agent, "tools", None) or []:
-        if _tool_name(tool) == name:
-            return _is_governed_tool(tool, result=False)
+        if tool_name(tool) == name:
+            return is_governed_tool(tool, result=False)
     for entry in getattr(agent, "handoffs", None) or []:
         if getattr(entry, "tool_name", None) == name:
-            return _is_ours(getattr(entry, "on_invoke_handoff", None))
+            return is_ours(getattr(entry, "on_invoke_handoff", None))
     return False
 
 
-def _screenable_items(input_items: Any, judged: Any = frozenset()) -> list[Any]:
+def screenable_items(input_items: Any, judged: Any = frozenset()) -> list[Any]:
     """The input items to screen as model input: all but tool requests already judged.
 
-    ``judged`` holds the call ids of the tool requests the model made in this
-    run and a tool seam decides (see :data:`_TOOL_REQUEST_ITEM_TYPES`).
-    Everything else is screened -- messages, tool *outputs* (the
+    ``judged`` holds the call ids of the tool requests (see
+    :data:`_TOOL_REQUEST_ITEM_TYPES`) the model made in this run and a tool
+    seam decides. Such a call is judged at that seam, which can refuse the one
+    call and let the run go on; screened again as model input on the next
+    step, a refused call would abort the run it had just been allowed to
+    continue. Everything else is screened -- messages, tool *outputs* (the
     indirect-injection carrier), reasoning, hosted-tool items that carry their
     own results, and any tool request this run did not produce: one supplied in
     the caller's input or replayed from a session is text an attacker may have
@@ -1700,11 +1749,11 @@ def _screenable_items(input_items: Any, judged: Any = frozenset()) -> list[Any]:
     return [
         item
         for item in input_items
-        if _item_type(item) not in _TOOL_REQUEST_ITEM_TYPES or _item_call_id(item) not in judged
+        if item_type(item) not in _TOOL_REQUEST_ITEM_TYPES or item_call_id(item) not in judged
     ]
 
 
-def _handoff_tool_name(from_agent: Any, to_agent: Any) -> tuple[str, Any]:
+def handoff_tool_name(from_agent: Any, to_agent: Any) -> tuple[str, Any]:
     """The tool name the model called to hand off, and the handoff's invoke seam.
 
     A handoff declared as a bare agent gets the SDK's default name; one declared
@@ -1715,24 +1764,39 @@ def _handoff_tool_name(from_agent: Any, to_agent: Any) -> tuple[str, Any]:
         tool_name = getattr(entry, "tool_name", None)
         if isinstance(tool_name, str) and getattr(entry, "agent_name", None) == target:
             return tool_name, getattr(entry, "on_invoke_handoff", None)
-    return _default_handoff_name(to_agent), None
+    return default_handoff_name(to_agent), None
 
 
-def _default_handoff_name(agent: Any) -> str:
+def default_handoff_name(agent: Any) -> str:
     """``Handoff.default_tool_name`` without importing the SDK: ``transfer_to_<name>``."""
     name = str(getattr(agent, "name", "") or "")
     cleaned = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in name.replace(" ", "_"))
     return f"transfer_to_{cleaned.lower()}"
 
 
-def _forward_inner(hooks: Any, base: type, inner: Any, governed: set[str]) -> None:
-    # Every *other* lifecycle hook belongs to the app. `__getattr__` cannot
-    # forward them: the base class defines them, so lookup never misses and the
-    # app's would be silently shadowed by the SDK's no-ops -- configured, and
-    # doing nothing. Bind them on the instance, where they win.
+def forward_inner(hooks: Any, base: type, inner: Any, governed: set[str]) -> None:
+    """Bind every lifecycle hook of ``inner`` that governance does not wrap onto ``hooks``.
+
+    Those hooks belong to the app. ``__getattr__`` cannot forward them: the
+    base class defines them, so lookup never misses and the app's would be
+    silently shadowed by the SDK's no-ops -- configured, and doing nothing.
+    Bound on the instance, they win.
+    """
     for name in dir(base):
         if name.startswith("on_") and name not in governed and hasattr(inner, name):
             setattr(hooks, name, getattr(inner, name))
+
+
+async def call_inner(inner: Any, name: str, *args: Any, if_defined: bool = False) -> None:
+    """Pass a lifecycle event on to the app's own hooks object, if there is one.
+
+    With ``if_defined``, an ``inner`` that lacks the hook (one written for an
+    older SDK) is skipped; otherwise the missing hook raises, as calling it
+    directly would.
+    """
+    if inner is None or (if_defined and not hasattr(inner, name)):
+        return
+    await getattr(inner, name)(*args)
 
 
 def governance_agent_hooks(
@@ -1804,7 +1868,7 @@ def governance_agent_hooks(
     """
     agents = optional_import("agents", "openai-agents", "governance_agent_hooks")
     governance = _HookGovernance(
-        _tool_gate(
+        tool_gate(
             gate=gate,
             firewall=firewall,
             defense=defense,
@@ -1824,48 +1888,38 @@ def governance_agent_hooks(
     base: Any = agents.AgentHooks  # resolved at call time; never imported at module load
 
     class AdaptGovernanceHooks(base):
-        # Each check runs in a worker thread: a regex pass over a long
-        # conversation would otherwise stall every other run on the loop.
+        # Each check runs in a worker: a regex pass over a long conversation stalls the loop.
         async def on_llm_start(
             self, context: Any, agent: Any, system_prompt: Any, input_items: Any
         ) -> None:
             await asyncio.to_thread(governance.model_input, context, input_items)
-            if inner is not None:
-                await inner.on_llm_start(context, agent, system_prompt, input_items)
+            await call_inner(inner, "on_llm_start", context, agent, system_prompt, input_items)
 
         async def on_llm_end(self, context: Any, agent: Any, response: Any) -> None:
             governance.model_response(context, agent, response)
-            if inner is not None and hasattr(inner, "on_llm_end"):
-                await inner.on_llm_end(context, agent, response)
+            await call_inner(inner, "on_llm_end", context, agent, response, if_defined=True)
 
         async def on_end(self, context: Any, agent: Any, output: Any) -> None:
-            # The other half of the seam. Guardrails give a handoff target
-            # neither input *nor* output screening; covering only the input made
-            # this factory the very thing it was added to replace -- a control
-            # that looks complete and is half missing.
+            # Guardrails screen neither a handoff target's input nor its output: this is the output.
             await asyncio.to_thread(governance.model_output, output)
-            if inner is not None:
-                await inner.on_end(context, agent, output)
+            await call_inner(inner, "on_end", context, agent, output)
 
         async def on_tool_start(self, context: Any, agent: Any, tool: Any) -> None:
             await asyncio.to_thread(governance.tool_start, context, tool)
-            if inner is not None and hasattr(inner, "on_tool_start"):
-                await inner.on_tool_start(context, agent, tool)
+            await call_inner(inner, "on_tool_start", context, agent, tool, if_defined=True)
 
         async def on_tool_end(self, context: Any, agent: Any, tool: Any, result: Any) -> None:
             await asyncio.to_thread(governance.tool_end, context, tool, result)
-            if inner is not None and hasattr(inner, "on_tool_end"):
-                await inner.on_tool_end(context, agent, tool, result)
+            await call_inner(inner, "on_tool_end", context, agent, tool, result, if_defined=True)
 
         async def on_handoff(self, context: Any, agent: Any, source: Any) -> None:
             # AgentHooks.on_handoff fires on the agent being handed *to*.
             governance.handoff(context, source, agent)
-            if inner is not None and hasattr(inner, "on_handoff"):
-                await inner.on_handoff(context, agent, source)
+            await call_inner(inner, "on_handoff", context, agent, source, if_defined=True)
 
     hooks = AdaptGovernanceHooks()
     if inner is not None:
-        _forward_inner(
+        forward_inner(
             hooks,
             base,
             inner,
@@ -1937,7 +1991,7 @@ def governance_run_hooks(
     """
     agents = optional_import("agents", "openai-agents", "governance_run_hooks")
     governance = _HookGovernance(
-        _tool_gate(
+        tool_gate(
             gate=gate,
             firewall=firewall,
             defense=defense,
@@ -1961,37 +2015,31 @@ def governance_run_hooks(
             self, context: Any, agent: Any, system_prompt: Any, input_items: Any
         ) -> None:
             await asyncio.to_thread(governance.model_input, context, input_items)
-            if inner is not None:
-                await inner.on_llm_start(context, agent, system_prompt, input_items)
+            await call_inner(inner, "on_llm_start", context, agent, system_prompt, input_items)
 
         async def on_llm_end(self, context: Any, agent: Any, response: Any) -> None:
             governance.model_response(context, agent, response)
-            if inner is not None:
-                await inner.on_llm_end(context, agent, response)
+            await call_inner(inner, "on_llm_end", context, agent, response)
 
         async def on_agent_end(self, context: Any, agent: Any, output: Any) -> None:
             await asyncio.to_thread(governance.model_output, output)
-            if inner is not None:
-                await inner.on_agent_end(context, agent, output)
+            await call_inner(inner, "on_agent_end", context, agent, output)
 
         async def on_tool_start(self, context: Any, agent: Any, tool: Any) -> None:
             await asyncio.to_thread(governance.tool_start, context, tool)
-            if inner is not None:
-                await inner.on_tool_start(context, agent, tool)
+            await call_inner(inner, "on_tool_start", context, agent, tool)
 
         async def on_tool_end(self, context: Any, agent: Any, tool: Any, result: Any) -> None:
             await asyncio.to_thread(governance.tool_end, context, tool, result)
-            if inner is not None:
-                await inner.on_tool_end(context, agent, tool, result)
+            await call_inner(inner, "on_tool_end", context, agent, tool, result)
 
         async def on_handoff(self, context: Any, from_agent: Any, to_agent: Any) -> None:
             governance.handoff(context, from_agent, to_agent)
-            if inner is not None:
-                await inner.on_handoff(context, from_agent, to_agent)
+            await call_inner(inner, "on_handoff", context, from_agent, to_agent)
 
     hooks = AdaptGovernanceRunHooks()
     if inner is not None:
-        _forward_inner(
+        forward_inner(
             hooks,
             base,
             inner,
@@ -2010,7 +2058,7 @@ def governance_run_hooks(
 # -- central model-input filter -----------------------------------------------
 
 
-def _redacted(item: Any, placeholder: str) -> Any | None:
+def redacted_item(item: Any, placeholder: str) -> Any | None:
     """A copy of one input item with its flagged text replaced, or ``None``.
 
     Only the two shapes whose text is the whole point of the item are redacted:
@@ -2026,6 +2074,27 @@ def _redacted(item: Any, placeholder: str) -> Any | None:
     if "role" in item and "content" in item and item.get("type") in (None, "message"):
         return {**item, "content": placeholder}
     return None
+
+
+def input_blocked(gate: GovernanceGate) -> str:
+    return f"Model input blocked by security controls [{gate.agent_id}]"
+
+
+def redacted_items(gate: GovernanceGate, items: list[Any]) -> list[Any]:
+    """``items`` with each flagged one redacted; one that cannot be redacted raises."""
+    redacted = []
+    for item in items:
+        found = gate.scan_input(item)
+        if not found:
+            redacted.append(item)
+            continue
+        replacement = redacted_item(
+            item, f"[withheld by ADAPT-Agent: {', '.join(dict.fromkeys(found))}]"
+        )
+        if replacement is None:
+            raise SecurityBlockedError(input_blocked(gate), found)
+        redacted.append(replacement)
+    return redacted
 
 
 def governance_model_input_filter(
@@ -2096,7 +2165,7 @@ def governance_model_input_filter(
     async def adapt_model_input_filter(data: Any) -> Any:
         model_data = data.model_data
         if inner is not None:
-            model_data = await _maybe_await(inner(data))
+            model_data = await maybe_await(inner(data))
         items = list(model_data.input)
         runtime = data.context if isinstance(data.context, Mapping) else {}
         with traced(observer, filter_gate.agent_id, _OP_MODEL_INPUT):
@@ -2106,47 +2175,35 @@ def governance_model_input_filter(
             if not (threats or violations) or not filter_gate.block_on_violation:
                 return model_data
             if on_violation == RAISE or violations:
-                raise SecurityBlockedError(
-                    f"Model input blocked by security controls [{filter_gate.agent_id}]",
-                    threats + violations,
-                )
-            redacted = []
-            for item in items:
-                found = filter_gate.scan_input(item)
-                if not found:
-                    redacted.append(item)
-                    continue
-                replacement = _redacted(
-                    item, f"[withheld by ADAPT-Agent: {', '.join(dict.fromkeys(found))}]"
-                )
-                if replacement is None:
-                    raise SecurityBlockedError(
-                        f"Model input blocked by security controls [{filter_gate.agent_id}]",
-                        found,
-                    )
-                redacted.append(replacement)
+                raise SecurityBlockedError(input_blocked(filter_gate), threats + violations)
+            redacted = redacted_items(filter_gate, items)
             return run_config.ModelInputData(input=redacted, instructions=model_data.instructions)
 
-    return _mark(adapt_model_input_filter)
+    return mark(adapt_model_input_filter)
 
 
 # -- streaming --------------------------------------------------------------------
 
 
-def _raw_type(event: Any) -> str | None:
+def raw_type(event: Any) -> str | None:
     if getattr(event, "type", None) != "raw_response_event":
         return None
     kind = getattr(getattr(event, "data", None), "type", None)
     return kind if isinstance(kind, str) else None
 
 
-def _is_text_event(event: Any, kind: str) -> bool:
+def is_text_event(event: Any, kind: str) -> bool:
     """Whether a raw event must be held until its response has been screened.
 
     Everything is held unless it is known not to carry text (see
     :data:`_PASS_EVENT_TYPES`): a transcript, interpreter code, a hosted
-    shell's output, or an event type this module has never heard of is held
-    rather than delivered live on the assumption that it is harmless.
+    shell's output, or an event type this module has never heard of -- one a
+    later SDK release adds included -- is held rather than delivered live on
+    the assumption that it is harmless. What passes is run lifecycle, tool-call
+    progress and a function or MCP call's argument fragments (a call's
+    arguments are judged at the tool seam, before it runs). Binary media
+    (``response.audio.delta``, image partials) cannot be read as text and
+    passes too; its transcript is held.
     """
     if kind in _TEXT_EVENT_TYPES:
         return True
@@ -2158,14 +2215,13 @@ def _is_text_event(event: Any, kind: str) -> bool:
     return True
 
 
-def _event_text(event: Any, kind: str) -> list[Any]:
+def event_text(event: Any, kind: str) -> list[Any]:
     data = event.data
     if kind not in _TEXT_EVENT_TYPES and kind not in (
         "response.output_item.added",
         "response.output_item.done",
     ):
-        # An event held because it is not known to be safe: its text may be in
-        # any field, so the whole event is screened.
+        # Held because it is not known to be safe: its text may be in any field, so screen it all.
         return [data]
     found: list[Any] = []
     for attr in ("delta", "text", "refusal"):
@@ -2179,7 +2235,7 @@ def _event_text(event: Any, kind: str) -> list[Any]:
     return found
 
 
-def _response_output(event: Any) -> list[Any]:
+def response_output(event: Any) -> list[Any]:
     """The output items of a response-end event that are the model's own text.
 
     Only ``response.output``: the response object also echoes the request (the
@@ -2190,11 +2246,18 @@ def _response_output(event: Any) -> list[Any]:
     output = getattr(response, "output", None)
     if not isinstance(output, (list, tuple)):
         return []
-    return [item for item in output if _item_type(item) not in _PASS_ITEM_TYPES]
+    return [item for item in output if item_type(item) not in _PASS_ITEM_TYPES]
 
 
-def _run_item_text(event: Any) -> list[Any]:
-    """What a run-item event says, if it is model output (see ``_PASS_RUN_ITEM_NAMES``)."""
+def run_item_text(event: Any) -> list[Any]:
+    """What a run-item event says, if it is model output.
+
+    Tool calls (judged at the tool seam), tool outputs (screened there as
+    results) and handoff and approval bookkeeping, as named in
+    :data:`_PASS_RUN_ITEM_NAMES`, carry no model text of their own. Any other
+    run item -- a message, a reasoning item, a kind a later SDK adds -- is
+    model output.
+    """
     if getattr(event, "type", None) != "run_item_stream_event":
         return []
     if getattr(event, "name", None) in _PASS_RUN_ITEM_NAMES:
@@ -2225,7 +2288,7 @@ class _HeldResponse:
 
     def add(self, event: Any, kind: str) -> None:
         self.events.append(event)
-        self._texts.extend(_event_text(event, kind))
+        self._texts.extend(event_text(event, kind))
         delta = getattr(event.data, "delta", None)
         if isinstance(delta, str) and delta:
             data = event.data
@@ -2310,68 +2373,93 @@ class GovernedStream:
         try:
             await asyncio.to_thread(self._scan, texts)
         except SecurityBlockedError:
-            cancel = getattr(self.result, "cancel", None)
-            if callable(cancel):
-                cancel()
+            self._cancel()
             raise
+
+    def _cancel(self) -> None:
+        cancel = getattr(self.result, "cancel", None)
+        if callable(cancel):
+            cancel()
 
     async def stream_events(self) -> AsyncIterator[Any]:
         """The governed event stream."""
-        held = _HeldResponse()
-        # Whether the run items now arriving belong to a response whose end
-        # event -- which repeats the whole output -- has been screened.
-        covered = False
+        stream = _HeldStream(self._screen)
         try:
             async for event in self.result.stream_events():
-                kind = _raw_type(event)
-                if kind in _RESPONSE_END_TYPES:
-                    # The end event carries the complete output itself, and is
-                    # all there is from a provider that streams nothing else:
-                    # it is screened whether or not any text event was held.
-                    await self._screen(held.screenable() + _response_output(event))
-                    for released in held.events:
-                        yield released
-                    held = _HeldResponse()
-                    covered = True
-                    yield event
-                    continue
-                if kind is not None:
-                    covered = False  # the next response has begun
-                    if _is_text_event(event, kind):
-                        held.add(event, kind)
-                        continue
-                    yield event
-                    continue
-                if held:
-                    # A run item for a response whose end event never came: the
-                    # response is over, so screen what it said before moving on.
-                    await self._screen(held.screenable())
-                    for released in held.events:
-                        yield released
-                    held = _HeldResponse()
-                if not covered:
-                    # No screened end event stands behind this item (a model
-                    # that does not stream raw events at all): judge it here.
-                    texts = _run_item_text(event)
-                    if texts:
-                        await self._screen(texts)
-                yield event
-            if held:
-                await self._screen(held.screenable())
-                for released in held.events:
+                kind = raw_type(event)
+                for released in await stream.release(kind, event):
                     yield released
+                if await stream.admit(kind, event):
+                    yield event
+            for released in await stream.flush():
+                yield released
         except BaseException as exc:
-            if isinstance(exc, (GeneratorExit, asyncio.CancelledError)):
-                # The consumer stopped reading: stop the run too, or it keeps
-                # calling the model (and tools) for an answer nobody will see.
-                cancel = getattr(self.result, "cancel", None)
-                if callable(cancel):
-                    cancel()
-            if self._on_error is not None:
-                self._on_error(exc)
+            self._stopped(exc)
             raise
         if self._on_finish is not None:
             self._on_finish()
+
+    def _stopped(self, exc: BaseException) -> None:
+        if isinstance(exc, (GeneratorExit, asyncio.CancelledError)):
+            # The consumer stopped reading: stop the run too, or it calls the model for nobody.
+            self._cancel()
+        if self._on_error is not None:
+            self._on_error(exc)
+
+
+class _HeldStream:
+    """One pass over a governed stream: the response held back, and what is already screened.
+
+    ``covered`` says whether the run items now arriving belong to a response
+    whose end event -- which repeats the whole output -- has been screened.
+    """
+
+    def __init__(self, screen: Callable[[list[Any]], Awaitable[None]]) -> None:
+        self._screen = screen
+        self.held = _HeldResponse()
+        self.covered = False
+
+    async def release(self, kind: str | None, event: Any) -> list[Any]:
+        """The held events to deliver before ``event``, screened, if ``event`` ends a response."""
+        if kind in _RESPONSE_END_TYPES:
+            # The end event carries the whole output and may be all a provider streams: screen it.
+            return await self._take(response_output(event))
+        if kind is None and self.held:
+            # A run item for a response whose end event never came: that response is over.
+            return await self._take([])
+        return []
+
+    async def admit(self, kind: str | None, event: Any) -> bool:
+        """Whether ``event`` itself is delivered now; a text event is held instead."""
+        if kind in _RESPONSE_END_TYPES:
+            self.covered = True
+            return True
+        if kind is None:
+            await self._screen_run_item(event)
+            return True
+        self.covered = False  # the next response has begun
+        if is_text_event(event, kind):
+            self.held.add(event, kind)
+            return False
+        return True
+
+    async def _screen_run_item(self, event: Any) -> None:
+        if self.covered:
+            return
+        # No screened end event stands behind this item (a model that streams no raw events).
+        texts = run_item_text(event)
+        if texts:
+            await self._screen(texts)
+
+    async def flush(self) -> list[Any]:
+        """At the end of the stream: whatever is still held, screened."""
+        return await self._take([]) if self.held else []
+
+    async def _take(self, extra: list[Any]) -> list[Any]:
+        await self._screen(self.held.screenable() + extra)
+        events = self.held.events
+        self.held = _HeldResponse()
+        return events
 
 
 def govern_stream(
@@ -2494,9 +2582,7 @@ def governance_guardrails(
             integrations this one must build real ``InputGuardrail`` objects.
     """
     agents = optional_import("agents", "openai-agents", "governance_guardrails")
-
-    # Scanning must not raise here: the SDK's tripwire is the refusal mechanism,
-    # so the gate reports threats and the guardrail converts them.
+    # Never raise here: the SDK's tripwire is the refusal, so the guardrail converts the threats.
     resolved = build_gate(
         gate=gate,
         firewall=firewall,
@@ -2514,9 +2600,7 @@ def governance_guardrails(
     async def adapt_input_guardrail(context: Any, agent: Any, agent_input: Any) -> Any:
         with traced(observer, resolved.agent_id, _OP_MODEL_INPUT):
             threats = resolved.scan_input(agent_input)
-            # The runtime context must be merged in: a rule gating on
-            # `state['trust_score']` reads what the caller passed to
-            # `Runner.run(..., context=...)`, not the agent input.
+            # A rule on `state['trust_score']` reads `Runner.run(..., context=...)`: merge it in.
             state = as_state(agent_input, **context_state(context))
             threats.extend(f"policy:{n}" for n in resolved.policy_violations(state))
         return agents.GuardrailFunctionOutput(

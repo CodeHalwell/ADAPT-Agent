@@ -87,13 +87,10 @@ from adapt_agent.security.taint_tracker import TaintLevel, TaintTracker
 #: The level a result from an untrusted tool taints the run at.
 UNTRUSTED = TaintLevel.HIGH
 
-#: A source label for a tool result, in a history of unknown provenance, that
-#: answers no call in that history. No tool can be named this.
+#: The source of a result answering no call, in a history of unknown provenance; no tool's name.
 UNKNOWN = "<unknown>"
 
-#: A source label for a summary the harness wrote, in a history of unknown
-#: provenance: the turns it replaced, and what they read, cannot be seen. No
-#: tool can be named this.
+#: The source of a summary, whose replaced turns cannot be seen, in such a history; no tool's name.
 SUMMARY = "<summary>"
 
 #: A run's taint as it is carried from run to run: its level and its sources.
@@ -127,8 +124,7 @@ class Taint:
         #: The registry behind it, one per run.
         self.tracker = TaintTracker()
         self._lock = threading.Lock()
-        # Each source's name, with the highest level it was read at, in the
-        # order the sources were first read.
+        # Each source's highest level read, in the order the sources were first read.
         self._sources: dict[str, TaintLevel] = {}
 
     def __repr__(self) -> str:

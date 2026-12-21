@@ -48,7 +48,6 @@ from adapt_agent.optimization import (
 )
 from adapt_agent.optimization.config import parse_training_config, run_training
 
-_OPUS = "claude-opus-4-8"
 _HAIKU = "claude-haiku-4-5"
 
 
@@ -80,7 +79,7 @@ _FACTS = {
 }
 
 
-def _ask(options: FakeOptions, role: str, payload: str) -> str:
+def ask(options: FakeOptions, role: str, payload: str) -> str:
     """Deterministic stand-in for one ``query(prompt, options=options)`` pass.
 
     Each sub-agent does its best work only under a *precise* system prompt; the
@@ -110,9 +109,9 @@ def orchestrator(prompt: str) -> str:
     real SDK's ``query(prompt=...)``).
     """
     country = prompt.replace("What is the capital of", "").strip(" ?")
-    research = _ask(RESEARCHER, "researcher", country)
-    draft = _ask(WRITER, "writer", research)
-    final = _ask(REVIEWER, "reviewer", draft)
+    research = ask(RESEARCHER, "researcher", country)
+    draft = ask(WRITER, "writer", research)
+    final = ask(REVIEWER, "reviewer", draft)
     return final
 
 
@@ -153,23 +152,30 @@ def build_dataset() -> GoldenDataset:
 
 
 def optimize_in_code() -> None:
-    """Path A: optimize the whole multi-agent system via the Python API."""
+    """Path A: optimize the whole multi-agent system via the Python API.
+
+    All three agents are registered as components, so every agent's knobs are
+    tuned, and ``runner=orchestrator`` drives the whole pipeline for each
+    evaluation. Introspection has already made the researcher's
+    ``allowed_tools`` a drop-one ablation search space, so it is not declared
+    again (that would bind the same list twice). To show declaring a knob the
+    framework does NOT expose, a higher-level SKILL allow-list is added; its
+    candidates are the full set first, then each drop-one subset. The default
+    optimizer runs the full pipeline (few-shot, prompts, models and
+    hyperparameters, tools and skills), and ``suggest_tools=True`` has the
+    judge propose new tools.
+    """
     print("================ Path A: optimize via the Python API ================")
     data = build_dataset()
 
-    # Register all three agents as components so EVERY agent's knobs are tuned.
-    # `runner=orchestrator` drives the whole pipeline for each evaluation.
+    # Every agent is a component, so EVERY agent's knobs are tuned.
     agent = OptimizableAgent.from_components(
         components={"researcher": RESEARCHER, "writer": WRITER, "reviewer": REVIEWER},
         runner=orchestrator,
         name="claude-research-team",
     )
 
-    # Introspection ALREADY made the researcher's `allowed_tools` a drop-one
-    # ablation search space, so we don't redeclare it (that would bind the same
-    # list twice). To show declaring a knob the framework does NOT expose, add a
-    # higher-level SKILL allow-list we maintain ourselves -- candidates are the
-    # full set first, then each drop-one subset.
+    # A SKILL allow-list the framework does not expose (allowed_tools already is a knob).
     skills = {"researcher": ["web_search", "summarize"]}
     agent.add_tool_parameter(
         "researcher.skills",
@@ -193,8 +199,7 @@ def optimize_in_code() -> None:
     print("\nBaseline:", harness.evaluate(agent, data))
     print("Baseline answer for France:", orchestrator("What is the capital of France?"))
 
-    # The full pipeline: few-shot -> prompts -> models/hparams -> tools/skills,
-    # with judge-driven new-tool suggestions enabled by `suggest_tools=True`.
+    # The full pipeline, with judge-driven new-tool suggestions.
     optimizer = make_default_optimizer(
         harness, judge=judge, max_evals=40, seed=0, suggest_tools=True
     )
@@ -227,7 +232,8 @@ def train_from_config() -> None:
 
     Here we keep the judge offline by selecting metric-driven optimization
     (``primary_metric: token_f1``) and tuning the writer prompt over explicit
-    candidates -- a deterministic signal that needs no model.
+    candidates -- a deterministic signal that needs no model. The bundled YAML
+    shows the adversarial-judge variant.
     """
     import json
     import tempfile
@@ -253,8 +259,7 @@ def train_from_config() -> None:
                 },
             },
             "dataset": {"path": str(data_path), "format": "jsonl"},
-            # Judge omitted here so the run stays fully offline; token_f1 drives
-            # the search. The bundled YAML shows the adversarial-judge variant.
+            # No judge, so the run stays fully offline: token_f1 drives the search.
             "metrics": ["token_f1", "exact_match"],
             "primary_metric": "token_f1",
             "optimizer": {"type": "default", "max_evals": 40, "seed": 0},
@@ -282,13 +287,15 @@ def train_from_config() -> None:
 
 
 def guard_the_whole_system() -> None:
-    """Bonus: guard the entire orchestrator as a single governed unit."""
+    """Bonus: guard the entire orchestrator as a single governed unit.
+
+    The orchestrator takes a prompt string; the adapter derives it from the
+    payload's latest user message and screens the pipeline's output.
+    """
     print("\n============ Bonus: guard the orchestrator as ONE unit ============")
     firewall = Firewall(max_content_length=10_000)
     firewall.add_blocked_pattern(r"(?i)ignore[\w ]*?instructions")
     adapter = ClaudeAgentSDKAdapter(firewall=firewall, agent_id="claude-team")
-    # The orchestrator takes a prompt string; the adapter derives it from the
-    # payload's latest user message and screens the pipeline's output.
     guarded = adapter.wrap_agent(orchestrator)
     out = guarded.execute(
         {"messages": [{"role": "user", "content": "What is the capital of Italy?"}]}

@@ -113,11 +113,11 @@ def test_resolve_runner_resolves_async_run_method():
 # -- metric helpers -----------------------------------------------------------
 
 
-def _const_metric(name, value):
+def const_metric(name, value):
     return Metric(name, lambda output, expected: value)
 
 
-def _echo_match():
+def echo_match():
     return Metric("echo", lambda output, expected: 1.0 if output == expected else 0.0)
 
 
@@ -125,13 +125,13 @@ def _echo_match():
 
 
 def test_harness_single_metric():
-    h = EvaluationHarness(_echo_match())
+    h = EvaluationHarness(echo_match())
     assert [m.name for m in h.metrics] == ["echo"]
     assert h.primary_metric == "echo"
 
 
 def test_harness_list_of_metrics_and_default_primary():
-    h = EvaluationHarness([_const_metric("a", 0.5), _const_metric("b", 1.0)])
+    h = EvaluationHarness([const_metric("a", 0.5), const_metric("b", 1.0)])
     assert [m.name for m in h.metrics] == ["a", "b"]
     assert h.primary_metric == "a"  # first one by default
 
@@ -162,18 +162,18 @@ def test_harness_dict_preserves_needs_example_flag():
 
 
 def test_harness_explicit_primary_metric():
-    h = EvaluationHarness([_const_metric("a", 0.1), _const_metric("b", 0.9)], primary_metric="b")
+    h = EvaluationHarness([const_metric("a", 0.1), const_metric("b", 0.9)], primary_metric="b")
     assert h.primary_metric == "b"
 
 
 def test_harness_invalid_primary_raises():
     with pytest.raises(ValueError):
-        EvaluationHarness([_const_metric("a", 1.0)], primary_metric="nope")
+        EvaluationHarness([const_metric("a", 1.0)], primary_metric="nope")
 
 
 def test_harness_duplicate_names_raises():
     with pytest.raises(ValueError):
-        EvaluationHarness([_const_metric("dup", 1.0), _const_metric("dup", 0.0)])
+        EvaluationHarness([const_metric("dup", 1.0), const_metric("dup", 0.0)])
 
 
 def test_harness_empty_metrics_raises():
@@ -186,7 +186,7 @@ def test_harness_empty_metrics_raises():
 # -- evaluate() ---------------------------------------------------------------
 
 
-def _dataset():
+def dataset():
     return GoldenDataset(
         [
             Example(inputs="hi", expected="hi"),
@@ -196,8 +196,8 @@ def _dataset():
 
 
 def test_evaluate_aggregate_means_and_per_example_results():
-    h = EvaluationHarness(_echo_match())
-    report = h.evaluate(lambda x: x, _dataset())
+    h = EvaluationHarness(echo_match())
+    report = h.evaluate(lambda x: x, dataset())
     # First example matches (1.0), second does not (0.0) -> mean 0.5
     assert report.aggregate["echo"] == 0.5
     assert report.score == 0.5
@@ -213,8 +213,8 @@ def test_evaluate_aggregate_means_and_per_example_results():
 
 
 def test_evaluate_multiple_metrics_aggregate():
-    h = EvaluationHarness([_const_metric("a", 0.25), _const_metric("b", 0.75)])
-    report = h.evaluate(lambda x: x, _dataset())
+    h = EvaluationHarness([const_metric("a", 0.25), const_metric("b", 0.75)])
+    report = h.evaluate(lambda x: x, dataset())
     assert report.aggregate["a"] == 0.25
     assert report.aggregate["b"] == 0.75
 
@@ -223,8 +223,8 @@ def test_evaluate_runner_raises_records_error_scores_zero():
     def boom(x):
         raise RuntimeError("kaboom")
 
-    h = EvaluationHarness(_const_metric("a", 1.0))
-    report = h.evaluate(boom, _dataset())
+    h = EvaluationHarness(const_metric("a", 1.0))
+    report = h.evaluate(boom, dataset())
     assert report.n_errors == 2
     assert report.aggregate["a"] == 0.0
     for r in report.results:
@@ -240,7 +240,7 @@ def test_evaluate_metric_raises_scores_zero_but_no_error():
         raise ValueError("metric blew up")
 
     h = EvaluationHarness(Metric("bad", bad_metric))
-    report = h.evaluate(lambda x: x, _dataset())
+    report = h.evaluate(lambda x: x, dataset())
     # Runner did not error, so n_errors stays 0; metric scores 0.
     assert report.n_errors == 0
     assert report.aggregate["bad"] == 0.0
@@ -261,7 +261,7 @@ def test_evaluate_object_with_run():
 
 
 def test_evaluate_all_metrics_present_even_when_no_examples():
-    h = EvaluationHarness([_const_metric("a", 1.0), _const_metric("b", 1.0)])
+    h = EvaluationHarness([const_metric("a", 1.0), const_metric("b", 1.0)])
     report = h.evaluate(lambda x: x, GoldenDataset([]))
     assert report.aggregate == {"a": 0.0, "b": 0.0}
     assert report.n == 0
@@ -271,8 +271,8 @@ def test_evaluate_all_metrics_present_even_when_no_examples():
 
 
 def test_capture_output_false_drops_io():
-    h = EvaluationHarness(_echo_match(), capture_output=False)
-    report = h.evaluate(lambda x: x, _dataset())
+    h = EvaluationHarness(echo_match(), capture_output=False)
+    report = h.evaluate(lambda x: x, dataset())
     for r in report.results:
         assert r.inputs is None
         assert r.output is None
@@ -284,8 +284,8 @@ def test_capture_output_false_on_error_path():
     def boom(x):
         raise RuntimeError("x")
 
-    h = EvaluationHarness(_const_metric("a", 1.0), capture_output=False)
-    report = h.evaluate(boom, _dataset())
+    h = EvaluationHarness(const_metric("a", 1.0), capture_output=False)
+    report = h.evaluate(boom, dataset())
     for r in report.results:
         assert r.inputs is None
         assert r.output is None
@@ -294,7 +294,7 @@ def test_capture_output_false_on_error_path():
 
 def test_max_results_bounds_stored_results_but_not_aggregate():
     ds = GoldenDataset([Example(inputs=str(i), expected=str(i)) for i in range(5)])
-    h = EvaluationHarness(_echo_match(), max_results=2)
+    h = EvaluationHarness(echo_match(), max_results=2)
     report = h.evaluate(lambda x: x, ds)
     # Only 2 results stored ...
     assert len(report.results) == 2
@@ -307,8 +307,8 @@ def test_max_results_bounds_stored_results_but_not_aggregate():
 
 
 def test_report_failures_default_primary_threshold():
-    h = EvaluationHarness(_echo_match())
-    report = h.evaluate(lambda x: x, _dataset())
+    h = EvaluationHarness(echo_match())
+    report = h.evaluate(lambda x: x, dataset())
     fails = report.failures()
     # Second example scored 0.0 < 1.0 default threshold.
     assert len(fails) == 1
@@ -316,16 +316,16 @@ def test_report_failures_default_primary_threshold():
 
 
 def test_report_failures_custom_threshold():
-    h = EvaluationHarness(_const_metric("a", 0.6))
-    report = h.evaluate(lambda x: x, _dataset())
+    h = EvaluationHarness(const_metric("a", 0.6))
+    report = h.evaluate(lambda x: x, dataset())
     assert report.failures(threshold=0.5) == []  # 0.6 >= 0.5
     assert len(report.failures(threshold=0.7)) == 2  # 0.6 < 0.7
 
 
 def test_harness_failure_threshold_default_is_one():
     # Unconfigured harness keeps the historical "perfect-only passes" behaviour.
-    h = EvaluationHarness(_const_metric("a", 0.6))
-    report = h.evaluate(lambda x: x, _dataset())
+    h = EvaluationHarness(const_metric("a", 0.6))
+    report = h.evaluate(lambda x: x, dataset())
     assert report.failure_threshold == 1.0
     # 0.6 < 1.0 -> every example is a failure by default.
     assert len(report.failures()) == 2
@@ -333,8 +333,8 @@ def test_harness_failure_threshold_default_is_one():
 
 def test_harness_configurable_failure_threshold_propagates_to_report():
     # A tunable threshold avoids flooding failures() for continuous metrics.
-    h = EvaluationHarness(_const_metric("a", 0.6), failure_threshold=0.5)
-    report = h.evaluate(lambda x: x, _dataset())
+    h = EvaluationHarness(const_metric("a", 0.6), failure_threshold=0.5)
+    report = h.evaluate(lambda x: x, dataset())
     assert report.failure_threshold == 0.5
     # 0.6 >= 0.5 -> no failures when relying on the harness default.
     assert report.failures() == []
@@ -349,8 +349,8 @@ def test_harness_failure_threshold_does_not_drop_errors():
             raise RuntimeError("boom")
         return x
 
-    h = EvaluationHarness(_const_metric("a", 1.0), failure_threshold=0.0)
-    report = h.evaluate(runner, _dataset())
+    h = EvaluationHarness(const_metric("a", 1.0), failure_threshold=0.0)
+    report = h.evaluate(runner, dataset())
     fails = report.failures()
     assert len(fails) == 1
     assert fails[0].error is not None
@@ -368,8 +368,8 @@ def test_report_below_named_metric_excludes_errors():
             raise RuntimeError("boom")
         return x
 
-    h = EvaluationHarness([_echo_match(), _const_metric("always", 1.0)])
-    report = h.evaluate(runner, _dataset())
+    h = EvaluationHarness([echo_match(), const_metric("always", 1.0)])
+    report = h.evaluate(runner, dataset())
     # 'always' scores 1.0 for the surviving example and 0.0 for the errored one.
     below = report.below("always", 0.5)
     # Only the errored example scores below 0.5; it is included via its 0.0 score.
@@ -388,10 +388,10 @@ def test_harness_cache_flag_is_deprecated_and_reevaluates():
         return x
 
     with pytest.warns(DeprecationWarning, match="cache=True"):
-        h = EvaluationHarness(_echo_match(), cache=True)
+        h = EvaluationHarness(echo_match(), cache=True)
     assert h.cache is True
-    h.evaluate(runner, _dataset())
-    h.evaluate(runner, _dataset())
+    h.evaluate(runner, dataset())
+    h.evaluate(runner, dataset())
     # Each evaluate ran both examples again (no memoization).
     assert len(calls) == 4
 
@@ -402,10 +402,9 @@ def test_report_failures_specific_metric_and_errors_included():
             raise RuntimeError("boom")
         return x
 
-    h = EvaluationHarness([_echo_match(), _const_metric("always", 1.0)])
-    report = h.evaluate(runner, _dataset())
-    # On 'always' metric nothing is below threshold, but the errored example
-    # is always included.
+    h = EvaluationHarness([echo_match(), const_metric("always", 1.0)])
+    report = h.evaluate(runner, dataset())
+    # Nothing is below threshold on 'always', but the errored example is always included.
     fails = report.failures(metric="always")
     assert len(fails) == 1
     assert fails[0].error is not None
@@ -429,8 +428,8 @@ def test_report_avg_latency_empty():
 
 
 def test_report_to_dict():
-    h = EvaluationHarness(_echo_match())
-    report = h.evaluate(lambda x: x, _dataset())
+    h = EvaluationHarness(echo_match())
+    report = h.evaluate(lambda x: x, dataset())
     d = report.to_dict()
     assert d == {
         "score": report.score,
@@ -453,8 +452,8 @@ def test_report_to_dict():
 
 
 def test_report_repr_contains_key_fields():
-    h = EvaluationHarness(_echo_match())
-    report = h.evaluate(lambda x: x, _dataset())
+    h = EvaluationHarness(echo_match())
+    report = h.evaluate(lambda x: x, dataset())
     text = repr(report)
     assert "EvaluationReport" in text
     assert "echo" in text
@@ -537,14 +536,15 @@ def test_harness_output_extractor_applies_per_example_checks():
 
 
 # -- renaming a metric carries everything it holds -----------------------------
-#
-# The mapping form renames each entry after its key. Both places that do it
-# used to rebuild the metric from a hand-written list of fields, and that list
-# went stale twice: `structural` once, then `on_error` the round it was added.
 
 
 def test_renaming_carries_every_field_a_metric_has() -> None:
     """Exhaustive by construction, so a field added later is covered too.
+
+    The mapping form renames each entry after its key. Both places that do it
+    used to rebuild the metric from a hand-written list of fields, and that
+    list went stale twice: ``structural`` once, then ``on_error`` the round it
+    was added.
 
     Comparing the whole instance dict rather than naming the fields is the
     point: a list of fields in the test would go stale exactly as the list in
@@ -611,22 +611,23 @@ def test_a_renamed_judge_metric_scores_its_own_fallback() -> None:
 
 
 # -- a fallback belongs to the failure, not to the wrapper around it -----------
-#
-# `checks` routes each row to the scorer that row declares, so the harness only
-# ever holds the dispatcher, whose `on_error` says nothing about the metric
-# that actually raised.
 
 
-def _always_raises(output, expected):
+def always_raises(output, expected):
     raise ValueError("this check is broken")
 
 
 def test_checks_carries_the_dispatched_metrics_fallback() -> None:
+    """``checks`` routes each row to the scorer that row declares.
+
+    The harness only ever holds the dispatcher, whose ``on_error`` says
+    nothing about the metric that actually raised.
+    """
     from adapt_agent.optimization.metrics import checks
     from adapt_agent.optimization.retry import RetryPolicy
 
     report = EvaluationHarness(
-        [checks(default=Metric("inner", _always_raises, on_error=0.4))],
+        [checks(default=Metric("inner", always_raises, on_error=0.4))],
         retry=RetryPolicy(attempts=1),
     ).evaluate(lambda x: "ok", GoldenDataset([Example(inputs="a", expected="ok")]))
     assert report.score == 0.4
@@ -661,7 +662,7 @@ def test_a_dispatched_metric_with_no_fallback_still_scores_zero() -> None:
     from adapt_agent.optimization.retry import RetryPolicy
 
     report = EvaluationHarness(
-        [checks(default=Metric("inner", _always_raises))], retry=RetryPolicy(attempts=1)
+        [checks(default=Metric("inner", always_raises))], retry=RetryPolicy(attempts=1)
     ).evaluate(lambda x: "ok", GoldenDataset([Example(inputs="a", expected="ok")]))
     assert report.score == 0.0
 
@@ -674,11 +675,11 @@ def test_the_innermost_declaration_answers_for_the_failure() -> None:
     policy = RetryPolicy(attempts=1)
     rows = GoldenDataset([Example(inputs="a", expected="ok")])
 
-    inner_wins = checks(default=Metric("inner", _always_raises, on_error=0.4))
+    inner_wins = checks(default=Metric("inner", always_raises, on_error=0.4))
     inner_wins.on_error = 0.9
     assert EvaluationHarness([inner_wins], retry=policy).evaluate(lambda x: "ok", rows).score == 0.4
 
-    outer_only = checks(default=Metric("inner", _always_raises))
+    outer_only = checks(default=Metric("inner", always_raises))
     outer_only.on_error = 0.9
     assert EvaluationHarness([outer_only], retry=policy).evaluate(lambda x: "ok", rows).score == 0.9
 
@@ -691,7 +692,7 @@ def test_a_carried_fallback_is_clamped_like_any_other_score() -> None:
     policy = RetryPolicy(attempts=1)
     rows = GoldenDataset([Example(inputs="a", expected="ok")])
 
-    inner = Metric("inner", _always_raises)
+    inner = Metric("inner", always_raises)
     inner.on_error = 5.0
     assert (
         EvaluationHarness([checks(default=inner)], retry=policy)
@@ -715,7 +716,7 @@ def test_a_permanent_failure_is_still_a_failure_with_a_fallback() -> None:
     from adapt_agent.optimization.retry import RetryPolicy
 
     report = EvaluationHarness(
-        [checks(default=Metric("inner", _always_raises, on_error=0.4))],
+        [checks(default=Metric("inner", always_raises, on_error=0.4))],
         retry=RetryPolicy(attempts=1),
     ).evaluate(lambda x: "ok", GoldenDataset([Example(inputs="a", expected="ok")]))
     assert report.n_transient_errors == 0

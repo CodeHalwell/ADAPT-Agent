@@ -22,8 +22,7 @@ def test_add_blocked_pattern_blocks_and_records_redacted_event():
     assert event["severity"] == "high"
     assert "blocked pattern" in event["description"].lower()
 
-    # The recorded snippet must be redacted: no raw secret leaked. It is the
-    # same form every path stores -- a short scrubbed prefix and a hash.
+    # Redacted as on every path, a short scrubbed prefix and a hash: no raw secret leaks.
     snippet = event["metadata"]["content_snippet"]
     assert "SECRET-12345" not in snippet
     assert "sha256:" in snippet
@@ -41,8 +40,7 @@ def test_block_first_allowed_pattern_cannot_override_block():
     firewall.add_blocked_pattern(r"password")
     firewall.add_allowed_pattern(r"password")
 
-    # Block-first default: the blocked pattern wins even on an exact allowed
-    # fullmatch. A broad allow pattern must never silently nullify the blocklist.
+    # Block-first: the blocked pattern wins even on an exact allowed fullmatch.
     assert firewall.check_input("password") is False
     assert firewall.check_input("my password is here") is False
 
@@ -69,12 +67,10 @@ def test_whitelist_mode_preserves_allow_short_circuit():
     firewall.add_blocked_pattern(r"password")
     firewall.add_allowed_pattern(r"password")
 
-    # Strict allowlist: an exact allowed fullmatch short-circuits to allowed,
-    # before block checks run.
+    # Strict allowlist: an exact allowed fullmatch is allowed before block checks run.
     assert firewall.check_input("password") is True
 
-    # Merely containing the allowed substring is NOT a fullmatch, so it remains
-    # subject to block rules and is blocked.
+    # Merely containing the allowed substring is NOT a fullmatch, so the block applies.
     assert firewall.check_input("my password is here") is False
 
 
@@ -232,8 +228,7 @@ def test_max_events_bounding():
 
     events = firewall.get_security_events()
     assert len(events) == 3
-    # Oldest events were evicted; the newest survive. The blocked pattern
-    # itself is redacted in the snippet, but the trailing index remains.
+    # The newest survive; the snippet redacts the pattern but keeps the trailing index.
     assert events[-1]["metadata"]["content_snippet"].startswith("[REDACTED] 9…(sha256:")
 
 
@@ -263,8 +258,7 @@ def test_blocked_pattern_with_ignorecase_flag():
     assert firewall.check_input("SECRET value") is False
 
 
-# -- regression tests for historical fixes that scripts/mutation_check.py found
-# -- no test would have noticed being reverted ---------------------------------
+# -- regressions that scripts/mutation_check.py found no test would notice reverted --
 
 
 def test_event_snippet_redacts_a_secret_spanning_the_truncation_boundary():
@@ -300,8 +294,7 @@ def test_truncate_escaped_never_exceeds_its_bound_or_splits_an_escape(text):
     out = Firewall._truncate_escaped(text, 20)
     assert len(out) <= 20
     assert "\n" not in out and "\r" not in out
-    # Escaping doubles a control character into two; the cut must not land
-    # between them and leave a dangling backslash.
+    # An escape is two characters; the cut must not split one and leave a backslash.
     assert not out.endswith("\\")
 
 
@@ -317,7 +310,7 @@ def test_whitelist_mode_cannot_waive_the_length_cap():
 # -- dry_run / pattern hits: showing a pattern is not vacuous -------------------
 
 
-def _configured():
+def configured():
     fw = Firewall(max_content_length=50)
     fw.add_blocked_pattern(r"\b\d{16}\b")
     fw.add_blocked_pattern(r"never-matches-anything-\d{99}")
@@ -335,12 +328,12 @@ def _configured():
     ],
 )
 def test_dry_run_reports_the_decision_and_why(content, expected):
-    result = _configured().dry_run(content)
+    result = configured().dry_run(content)
     assert {k: result[k] for k in expected} == expected
 
 
 def test_dry_run_names_the_pattern_and_records_nothing():
-    fw = _configured()
+    fw = configured()
     result = fw.dry_run("card 4111111111111111")
     assert result["pattern"] == r"\b\d{16}\b"
     assert fw.get_security_events() == []
@@ -374,7 +367,7 @@ def test_dry_run_always_agrees_with_check_input(whitelist_mode):
 
 
 def test_pattern_hits_expose_a_pattern_that_never_matches():
-    fw = _configured()
+    fw = configured()
     for content in ["card 4111111111111111", "pin 0000000000000000", "nothing to see"]:
         fw.check_input(content)
     assert fw.get_pattern_hits() == {r"\b\d{16}\b": 2, r"never-matches-anything-\d{99}": 0}

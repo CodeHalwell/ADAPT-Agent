@@ -17,7 +17,7 @@ Design rules (mirroring the rest of ``adapt_agent``):
   when it does not recognise an object, so :func:`introspect` can try each
   registered introspector in turn.
 * **Lazy registration.** The per-framework modules register themselves on first
-  use via :func:`_ensure_loaded`.
+  use via :func:`ensure_loaded`.
 
 Reusable binding helpers (:func:`bind_attr`, :func:`bind_item`,
 :func:`bind_mapping_key`) build the getter/setter pairs; framework modules should
@@ -41,8 +41,7 @@ Introspector = Callable[[Any], list[Parameter]]
 #: Predicate deciding whether an introspector applies to an object.
 Predicate = Callable[[Any], bool]
 
-# Each entry is (name, predicate, introspector). Order matters: the first
-# matching, non-empty introspector wins in :func:`introspect`.
+#: ``(name, predicate, introspector)`` entries; in :func:`introspect` the first non-empty match wins.
 _REGISTRY: list[tuple[str, Predicate, Introspector]] = []
 _REGISTERED_NAMES: set[str] = set()
 
@@ -73,7 +72,13 @@ def register(name: str, predicate: Predicate, introspector: Introspector) -> Non
     _REGISTERED_NAMES.add(name)
 
 
-def _ensure_loaded() -> None:
+def ensure_loaded() -> None:
+    """Import each framework module once, so that it registers its introspector.
+
+    A module that cannot be imported is skipped. Any other exception (a real bug
+    in a first-party introspector, say) propagates, so it is seen rather than
+    swallowed.
+    """
     global _loaded
     if _loaded:
         return
@@ -82,28 +87,62 @@ def _ensure_loaded() -> None:
         try:
             importlib.import_module(module)
         except ImportError:
-            # A genuinely missing/unimportable optional module is skipped; other
-            # exceptions (e.g. a real bug in a first-party introspector) propagate
-            # so they are visible rather than silently swallowed.
             continue
 
 
 def available() -> list[str]:
     """Return the names of all registered framework introspectors."""
-    _ensure_loaded()
+    ensure_loaded()
     return [name for name, _, _ in _REGISTRY]
 
 
 def detect(obj: Any) -> str | None:
     """Return the name of the first introspector matching ``obj`` (or ``None``)."""
-    _ensure_loaded()
+    ensure_loaded()
     for name, predicate, _ in _REGISTRY:
-        try:
-            if predicate(obj):
-                return name
-        except Exception:
-            continue
+        if accepts(predicate, obj):
+            return name
     return None
+
+
+def accepts(predicate: Predicate, obj: Any) -> bool:
+    """Whether ``predicate`` matches ``obj``; a predicate that raises does not."""
+    try:
+        return bool(predicate(obj))
+    except Exception:
+        return False
+
+
+def discover(name: str, introspector: Introspector, obj: Any, label: str) -> list[Parameter]:
+    """Run one introspector, logging a failure and returning ``[]`` in its place.
+
+    One bad introspector must not sink a run, but it is never silent either: a
+    framework release that moves an attribute would otherwise leave the
+    optimizer with nothing to tune and no hint why.
+    """
+    try:
+        return introspector(obj)
+    except Exception as exc:  # noqa: BLE001 - one bad introspector must not sink a run
+        logger.warning(
+            "introspecting %s (%s) with the %r introspector failed: %s: %s; "
+            "no parameters were discovered by it. Declare the knobs explicitly "
+            "if this persists.",
+            label,
+            type(obj).__name__,
+            name,
+            type(exc).__name__,
+            exc,
+        )
+        return []
+
+
+def namespace_params(params: list[Parameter], component: str) -> None:
+    """Prefix each name with ``"<component>."`` unless it has it, and fill in a missing component."""
+    for p in params:
+        if not p.name.startswith(f"{component}."):
+            p.name = f"{component}.{p.name}"
+        if p.component is None:
+            p.component = component
 
 
 def introspect(obj: Any, *, component: str | None = None) -> list[Parameter]:
@@ -115,34 +154,15 @@ def introspect(obj: Any, *, component: str | None = None) -> list[Parameter]:
     starts with it) and its ``component`` field is set, so parameters from
     several objects can be merged without name clashes.
     """
-    _ensure_loaded()
+    ensure_loaded()
     params: list[Parameter] = []
     label = component or type(obj).__name__
     matched: list[str] = []
     for name, predicate, introspector in _REGISTRY:
-        try:
-            if not predicate(obj):
-                continue
-        except Exception:
+        if not accepts(predicate, obj):
             continue
         matched.append(name)
-        try:
-            found = introspector(obj)
-        except Exception as exc:  # noqa: BLE001 - one bad introspector must not sink a run
-            # Not fatal, but never silent: a framework release that moves an
-            # attribute would otherwise leave the optimizer with nothing to
-            # tune and no hint why.
-            logger.warning(
-                "introspecting %s (%s) with the %r introspector failed: %s: %s; "
-                "no parameters were discovered by it. Declare the knobs explicitly "
-                "if this persists.",
-                label,
-                type(obj).__name__,
-                name,
-                type(exc).__name__,
-                exc,
-            )
-            continue
+        found = discover(name, introspector, obj, label)
         if found:
             params = found
             break
@@ -156,11 +176,7 @@ def introspect(obj: Any, *, component: str | None = None) -> list[Parameter]:
             "/".join(matched),
         )
     if component:
-        for p in params:
-            if not p.name.startswith(f"{component}."):
-                p.name = f"{component}.{p.name}"
-            if p.component is None:
-                p.component = component
+        namespace_params(params, component)
     return params
 
 
@@ -219,7 +235,27 @@ def tool_subset_candidates(tools: list | tuple, *, max_candidates: int = 8) -> l
     return candidates
 
 
+def slug(text: Any) -> str | None:
+    """Slugify a name (lowercase, spaces -> underscores); ``None`` if empty or not a string."""
+    if not isinstance(text, str):
+        return None
+    return text.strip().lower().replace(" ", "_") or None
+
+
 # -- binding helpers ----------------------------------------------------------
+
+#: The sampling knobs most frameworks share, with the range each is searched in.
+SAMPLING_KNOBS: tuple[tuple[str, tuple[float, float]], ...] = (
+    ("temperature", (0.0, 2.0)),
+    ("top_p", (0.0, 1.0)),
+    ("max_tokens", (1, 32000)),
+)
+
+#: The OpenAI-style penalties some frameworks add to :data:`SAMPLING_KNOBS`.
+PENALTY_KNOBS: tuple[tuple[str, tuple[float, float]], ...] = (
+    ("frequency_penalty", (-2.0, 2.0)),
+    ("presence_penalty", (-2.0, 2.0)),
+)
 
 
 def bind_attr(
@@ -246,10 +282,10 @@ def bind_attr(
         return None
     current = getattr(obj, attr, None)
 
-    def _getter() -> Any:
+    def getter() -> Any:
         return getattr(obj, attr, None)
 
-    def _setter(value: Any) -> None:
+    def setter(value: Any) -> None:
         setattr(obj, attr, value)
 
     return Parameter(
@@ -259,11 +295,51 @@ def bind_attr(
         candidates=candidates,
         bounds=bounds,
         step=step,
-        getter=_getter,
-        setter=_setter,
+        getter=getter,
+        setter=setter,
         component=component,
         metadata={"source": f"attr:{attr}", **(metadata or {})},
     )
+
+
+def bind_text(
+    obj: Any, attr: str, component: str, kind: ParameterKind = ParameterKind.PROMPT
+) -> Parameter | None:
+    """Bind ``obj.<attr>`` as ``<component>.<attr>``, but only while it holds a plain string.
+
+    A prompt field may hold a callable that computes the text per run instead;
+    that is not a text knob, so it binds nothing.
+    """
+    if not isinstance(getattr(obj, attr, None), str):
+        return None
+    return bind_attr(obj, attr, f"{component}.{attr}", kind, component=component)
+
+
+def bind_hyperparams(
+    source: Any,
+    component: str,
+    knobs: tuple[tuple[str, tuple[float, float]], ...] = SAMPLING_KNOBS,
+    *,
+    prefix: str | None = None,
+) -> list[Parameter]:
+    """Bind each ``(attr, bounds)`` knob that ``source`` has as ``<prefix>.<attr>``.
+
+    ``prefix`` defaults to ``component``. Every knob is bounded: without bounds
+    it has no search space, so it would sit in every report as a parameter the
+    optimizer could never move.
+    """
+    params = [
+        bind_attr(
+            source,
+            attr,
+            f"{prefix or component}.{attr}",
+            ParameterKind.HYPERPARAM,
+            component=component,
+            bounds=bounds,
+        )
+        for attr, bounds in knobs
+    ]
+    return [p for p in params if p is not None]
 
 
 def bind_item(
@@ -283,13 +359,13 @@ def bind_item(
     except (KeyError, IndexError, TypeError):
         return None
 
-    def _getter() -> Any:
+    def getter() -> Any:
         try:
             return container[key]
         except (KeyError, IndexError, TypeError):
             return None
 
-    def _setter(value: Any) -> None:
+    def setter(value: Any) -> None:
         container[key] = value
 
     return Parameter(
@@ -298,8 +374,8 @@ def bind_item(
         value=current,
         candidates=candidates,
         bounds=bounds,
-        getter=_getter,
-        setter=_setter,
+        getter=getter,
+        setter=setter,
         component=component,
         metadata={"source": f"item:{key}", **(metadata or {})},
     )

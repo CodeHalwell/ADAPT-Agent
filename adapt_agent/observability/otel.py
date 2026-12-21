@@ -13,6 +13,15 @@ This module imports without ``opentelemetry`` installed: only constructing an
 one unless asked to. Nothing here is a security control, so a failure inside
 the OpenTelemetry pipeline (a broken processor, an exporter that raises) is
 counted and logged by the observer rather than allowed to fail the request.
+
+The ``GEN_AI_*`` and ``ERROR_TYPE`` names are the OpenTelemetry GenAI semantic
+conventions, checked against the constants in
+``opentelemetry-semantic-conventions`` 0.66b2
+(``opentelemetry.semconv._incubating.attributes.gen_ai_attributes`` and the
+stable ``error_attributes``); ``tests/test_observability_otel.py`` re-checks them
+whenever that package is importable. The GenAI conventions are still
+"development" status and have renamed attributes before, which is why they are
+defined here in one place rather than imported from the incubating package.
 """
 
 from __future__ import annotations
@@ -20,16 +29,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-# --------------------------------------------------------------------------- #
-# Attribute names
-# --------------------------------------------------------------------------- #
-# OpenTelemetry GenAI semantic conventions. Checked against the constants in
-# ``opentelemetry-semantic-conventions`` 0.66b2
-# (``opentelemetry.semconv._incubating.attributes.gen_ai_attributes`` and the
-# stable ``error_attributes``); ``tests/test_observability_otel.py`` re-checks
-# them whenever that package is importable. The GenAI conventions are still
-# "development" status and have renamed attributes before, which is why they
-# live in one block and are not imported from the (incubating) package itself.
+# OpenTelemetry GenAI semantic conventions (see the module docstring).
 GEN_AI_OPERATION_NAME = "gen_ai.operation.name"
 GEN_AI_PROVIDER_NAME = "gen_ai.provider.name"
 GEN_AI_AGENT_ID = "gen_ai.agent.id"
@@ -50,8 +50,7 @@ OPERATION_GENERATE_CONTENT = "generate_content"
 #: The convention's fallback ``error.type`` when no more specific type is known.
 ERROR_TYPE_OTHER = "_OTHER"
 
-# Governance-specific attributes. The GenAI conventions have no vocabulary for
-# a policy verdict, so these use the library's own namespace.
+# The GenAI conventions have no vocabulary for a policy verdict, so these use our own namespace.
 ADAPT_TRACE_ID = "adapt_agent.trace_id"
 ADAPT_OPERATION = "adapt_agent.operation"
 ADAPT_STATUS = "adapt_agent.status"
@@ -61,14 +60,12 @@ ADAPT_THREATS = "adapt_agent.threats"
 ADAPT_POLICY_RULES = "adapt_agent.policy.rules"
 ADAPT_REPORT_ONLY = "adapt_agent.report_only"
 ADAPT_DESCRIPTION = "adapt_agent.description"
-#: Why the harness called the model: ``"turn"``, or ``"summary"`` for the
-#: call that summarises a long conversation.
+#: Why the harness called the model: ``"turn"``, or ``"summary"`` to summarise a conversation.
 ADAPT_PURPOSE = "adapt_agent.purpose"
 #: Span event added when a trace or tool span closes carrying threat labels.
 EVENT_THREAT_DETECTED = "adapt_agent.threat_detected"
 
-#: ``error.type`` for a run refused by a governance control without an
-#: exception object to name (the exception, when there is one, names itself).
+#: ``error.type`` for a run a governance control refused without an exception to name.
 ERROR_TYPE_BLOCKED = "blocked"
 
 #: Threat labels of the form ``policy:<rule>`` name the policy rule that fired.
@@ -105,7 +102,7 @@ def to_attributes(values: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _active_span_class(span_base: type) -> type:
+def active_span_class(span_base: type) -> type:
     """The span type the bridge puts in the context, built on OpenTelemetry's ``Span``.
 
     ``start_trace`` and ``end_trace`` are separate calls, possibly in separate
@@ -163,8 +160,7 @@ def _active_span_class(span_base: type) -> type:
             self._target().record_exception(*args, **kwargs)
 
         def __getattr__(self, name: str) -> Any:
-            # ``name``, ``attributes``, ``context``: whatever the SDK's span
-            # offers beyond the API, for code that reads the current span.
+            """Whatever the SDK's span offers beyond the API (``name``, ``attributes``...)."""
             if name.startswith("__"):
                 raise AttributeError(name)
             return getattr(self._target(), name)
@@ -267,7 +263,7 @@ class OTelBridge:
         self.agent_operation_name = agent_operation_name
         self.activate = activate
         self.provider_name = provider_name
-        self._active_cls = _active_span_class(otel_trace.Span)
+        self._active_cls = active_span_class(otel_trace.Span)
 
     def _unwind(self) -> None:
         """Take every *ended* span of ours off the top of this context.
@@ -275,20 +271,19 @@ class OTelBridge:
         Called wherever the bridge already runs (``start`` and ``end``). Not
         with a token: a token can only be reset in the context that made it,
         and this may be a different thread, task or context copy. The span
-        key is set back instead, which works in any of them.
+        key is set back instead, which works in any of them: if nothing else
+        changed since, the very context that was current before the trace
+        started is put back; otherwise only the span is moved back, keeping
+        values set meanwhile (baggage, a framework's own keys). Another bridge's
+        stand-in is left to that bridge.
         """
         while True:
             current: Any = self._trace.get_current_span()
-            # Ours, and ended? (Another bridge's stand-in is left to it.)
             if getattr(current, "_bridge", None) is not self or not current._ended:
                 return
             if self._context.get_current() is current._attached:
-                # Nothing else changed since: put back the very context that
-                # was current before the trace started.
                 self._context.attach(current._before)
             else:
-                # Other values were set meanwhile (baggage, a framework's
-                # own keys): keep them, and move only the span back.
                 self._context.attach(self._trace.set_span_in_context(current._previous))
 
     def start(

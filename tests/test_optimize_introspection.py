@@ -21,7 +21,7 @@ from adapt_agent.optimization.parameters import Parameter, ParameterKind
 def clean_registry():
     """Snapshot the global registry and restore it after the test.
 
-    Also forces ``_loaded`` so ``_ensure_loaded`` is a no-op during the test
+    Also forces ``_loaded`` so ``ensure_loaded`` is a no-op during the test
     (the real framework modules already register themselves) and restores it.
     """
     saved_registry = list(intro._REGISTRY)
@@ -39,7 +39,7 @@ def clean_registry():
 # -- register / detect / introspect routing -----------------------------------
 
 
-def _make_dummy_introspector(marker):
+def make_dummy_introspector(marker):
     def predicate(obj):
         return getattr(obj, "_dummy_marker", None) == marker
 
@@ -55,7 +55,7 @@ class _Dummy:
 
 
 def test_register_and_detect(clean_registry):
-    pred, ins = _make_dummy_introspector("m")
+    pred, ins = make_dummy_introspector("m")
     register("dummy", pred, ins)
     assert "dummy" in available()
     assert detect(_Dummy("m")) == "dummy"
@@ -64,7 +64,7 @@ def test_register_and_detect(clean_registry):
 def test_detect_non_matching_returns_none(clean_registry):
     intro._REGISTRY = []
     intro._REGISTERED_NAMES = set()
-    pred, ins = _make_dummy_introspector("m")
+    pred, ins = make_dummy_introspector("m")
     register("dummy", pred, ins)
     assert detect(object()) is None
 
@@ -72,7 +72,7 @@ def test_detect_non_matching_returns_none(clean_registry):
 def test_introspect_routes_to_registered(clean_registry):
     intro._REGISTRY = []
     intro._REGISTERED_NAMES = set()
-    pred, ins = _make_dummy_introspector("m")
+    pred, ins = make_dummy_introspector("m")
     register("dummy", pred, ins)
     params = introspect(_Dummy("m"))
     assert [p.name for p in params] == ["knob"]
@@ -81,7 +81,7 @@ def test_introspect_routes_to_registered(clean_registry):
 def test_introspect_non_matching_returns_empty(clean_registry):
     intro._REGISTRY = []
     intro._REGISTERED_NAMES = set()
-    pred, ins = _make_dummy_introspector("m")
+    pred, ins = make_dummy_introspector("m")
     register("dummy", pred, ins)
     assert introspect(object()) == []
 
@@ -179,10 +179,9 @@ def test_introspect_components_namespacing_and_dedupe(clean_registry):
 
 
 def test_introspect_components_dedupes_duplicate_names(clean_registry):
+    """Two params with the SAME name under one component collide once prefixed; one is dropped."""
     intro._REGISTRY = []
     intro._REGISTERED_NAMES = set()
-    # Introspector returns two params with the SAME name under one component;
-    # after prefixing they collide and the duplicate is dropped.
     register(
         "dummy",
         lambda o: True,
@@ -385,9 +384,7 @@ def test_ensure_loaded_swallows_bad_module(monkeypatch):
 
 
 def test_available_includes_real_frameworks():
-    # No clean_registry fixture: this exercises the real lazy-load path.
+    """No clean_registry fixture: the real lazy load registers the shipped introspectors."""
     names = available()
-    # The package ships several framework introspectors; at least one should
-    # have registered on lazy load.
     assert isinstance(names, list)
     assert "crewai" in names

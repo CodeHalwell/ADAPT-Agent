@@ -42,7 +42,7 @@ class FakeCrew:
         return None
 
 
-def _make_crew() -> FakeCrew:
+def make_crew() -> FakeCrew:
     researcher = FakeAgent(
         role="Senior Researcher",
         goal="Find facts",
@@ -64,7 +64,7 @@ def _make_crew() -> FakeCrew:
 
 
 def test_detect_routes_to_crewai() -> None:
-    assert detect(_make_crew()) == "crewai"
+    assert detect(make_crew()) == "crewai"
 
 
 def test_predicate_false_for_unrelated_object() -> None:
@@ -84,9 +84,10 @@ def test_predicate_false_for_other_framework() -> None:
 
 
 def test_predicate_false_for_microsoft_chat_agent_like_object() -> None:
-    # A Microsoft Agent Framework ``ChatAgent`` (``chat_client`` + callable
-    # ``run``) might expose an ``agents`` list; the crewai introspector (registered
-    # earlier) must never hijack it.
+    """A Microsoft Agent Framework ``ChatAgent`` (``chat_client`` + callable
+    ``run``) might expose an ``agents`` list; the crewai introspector (registered
+    earlier) must never hijack it."""
+
     class FakeChatAgent:
         def __init__(self) -> None:
             self.agents = []
@@ -103,7 +104,7 @@ def test_predicate_false_for_microsoft_chat_agent_like_object() -> None:
 
 
 def test_introspect_param_names_and_kinds() -> None:
-    params = introspect(_make_crew())
+    params = introspect(make_crew())
     by_name = {p.name: p for p in params}
 
     # Researcher: object LLM -> model/temperature/max_tokens introspected.
@@ -129,7 +130,7 @@ def test_introspect_param_names_and_kinds() -> None:
 
 
 def test_prompt_setter_round_trip() -> None:
-    crew = _make_crew()
+    crew = make_crew()
     params = introspect(crew)
     by_name = {p.name: p for p in params}
 
@@ -140,7 +141,7 @@ def test_prompt_setter_round_trip() -> None:
 
 
 def test_string_llm_setter_round_trip() -> None:
-    crew = _make_crew()
+    crew = make_crew()
     params = introspect(crew)
     by_name = {p.name: p for p in params}
 
@@ -170,13 +171,13 @@ def test_agent_tools_param_is_optimizable_with_drop_one_candidates() -> None:
 
 
 def test_agent_tools_param_not_searchable_with_single_tool() -> None:
-    # The default researcher in ``_make_crew`` has a single tool.
-    by_name = {p.name: p for p in introspect(_make_crew())}
+    # The default researcher in ``make_crew`` has a single tool.
+    by_name = {p.name: p for p in introspect(make_crew())}
     assert by_name["senior_researcher.tools"].candidates == []
 
 
 def test_max_tokens_bounds_present() -> None:
-    by_name = {p.name: p for p in introspect(_make_crew())}
+    by_name = {p.name: p for p in introspect(make_crew())}
     assert by_name["senior_researcher.max_tokens"].bounds == (1, 32000)
 
 
@@ -286,7 +287,7 @@ def test_task_name_colliding_with_positional_fallback_is_disambiguated() -> None
 # -- a real Crew: a written value reaches the model on the next kickoff ----------
 
 
-def _real_crew(monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-untyped-def]
+def real_crew(monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-untyped-def]
     """A real ``Crew`` backed by an offline ``BaseLLM`` that records its messages.
 
     ``crewai.LLM`` is a provider-routing factory that needs a real ``model``; a
@@ -335,7 +336,7 @@ def _real_crew(monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-untyped-def]
 def test_a_real_crew_is_introspected_and_written_prompts_reach_the_llm(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    crew, llm = _real_crew(monkeypatch)
+    crew, llm = real_crew(monkeypatch)
     assert detect(crew) == "crewai"
     params = {p.name: p for p in introspect(crew)}
     assert params["geographer.goal"].read() == "Answer {topic}"
@@ -344,8 +345,7 @@ def test_a_real_crew_is_introspected_and_written_prompts_reach_the_llm(
 
     crew.kickoff(inputs={"topic": "France"})
     assert "Answer France" in llm.seen[-1]
-    # CrewAI renders the live field in place; the knob must still read the template,
-    # and must write through the stash the next kickoff renders from.
+    # CrewAI renders the field in place; the knob still reads, and writes, the stashed template.
     assert params["geographer.goal"].read() == "Answer {topic}"
 
     assert params["geographer.goal"].setter is not None

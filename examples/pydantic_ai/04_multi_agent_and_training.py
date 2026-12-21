@@ -66,9 +66,7 @@ from adapt_agent.optimization.config import (
     run_training,
 )
 
-# --------------------------------------------------------------------------- #
-# A tiny offline "knowledge base" the researcher draws on.                    #
-# --------------------------------------------------------------------------- #
+# A tiny offline "knowledge base" the researcher draws on.
 _FACTS = {
     "France": [
         "Paris is the capital of France.",
@@ -89,8 +87,7 @@ _FACTS = {
 }
 _CAPITALS = {"France": "Paris", "Japan": "Tokyo", "Italy": "Rome", "Egypt": "Cairo"}
 
-# A routing knob the framework does not expose: how many facts to gather. The
-# orchestrator reads it live, so the optimizer can tune it in place.
+# How many facts to gather: a routing knob the orchestrator reads live, so it can be tuned.
 ROUTING = {"n_facts": 1}
 
 
@@ -108,11 +105,11 @@ class WriterConfig:
 writer_cfg = WriterConfig()
 
 
-def _country_of(question: str) -> str:
+def country_of(question: str) -> str:
     return question.replace("What is the capital of", "").strip(" ?")
 
 
-def _system_prompt_of(messages: list) -> str:
+def system_prompt_of(messages: list) -> str:
     for message in messages:
         for part in getattr(message, "parts", []):
             if type(part).__name__ == "SystemPromptPart":
@@ -120,7 +117,7 @@ def _system_prompt_of(messages: list) -> str:
     return ""
 
 
-def _user_text_of(messages: list) -> str:
+def user_text_of(messages: list) -> str:
     text = ""
     for message in messages:
         for part in getattr(message, "parts", []):
@@ -130,26 +127,24 @@ def _user_text_of(messages: list) -> str:
     return text
 
 
-# --------------------------------------------------------------------------- #
-# Two specialist agents backed by offline FunctionModels.                     #
-# --------------------------------------------------------------------------- #
-def _researcher_model(messages: list, info: AgentInfo) -> ModelResponse:
+# Two specialist agents backed by offline FunctionModels.
+def researcher_model(messages: list, info: AgentInfo) -> ModelResponse:
     """Echo back the gathered facts (joined). Quality is fine regardless."""
-    return ModelResponse(parts=[TextPart(_user_text_of(messages))])
+    return ModelResponse(parts=[TextPart(user_text_of(messages))])
 
 
-def _writer_model(messages: list, info: AgentInfo) -> ModelResponse:
+def writer_model(messages: list, info: AgentInfo) -> ModelResponse:
     """Compose a final answer; crispness depends on the writer's system prompt.
 
     With a vague prompt the writer parrots the raw facts; once the prompt says to
     answer with ONLY the capital city name it extracts the bare city. That is the
     signal the optimizer chases when it rewrites the writer's prompt.
+
+    Either instruction can make it crisp: its Pydantic AI system prompt (tuned on
+    the Python API path, Part B) or its YAML-bound working instruction (Part C).
     """
-    # The writer is "crisp" when EITHER its Pydantic AI system prompt (tuned by
-    # the Python API path) OR its YAML-bound working instruction says to answer
-    # with only the city name.
-    system = _system_prompt_of(messages) + " " + writer_cfg.instruction
-    facts_blob = _user_text_of(messages)
+    system = system_prompt_of(messages) + " " + writer_cfg.instruction
+    facts_blob = user_text_of(messages)
     crisp = "ONLY" in system or "city name" in system.lower()
     if crisp:
         # Extract the capital from the first fact like "X is the capital of Y."
@@ -164,7 +159,7 @@ def _writer_model(messages: list, info: AgentInfo) -> ModelResponse:
 
 def build_researcher() -> Agent:
     return Agent(
-        FunctionModel(_researcher_model),
+        FunctionModel(researcher_model),
         system_prompt="Gather relevant facts for the question.",
         name="researcher",
     )
@@ -172,20 +167,18 @@ def build_researcher() -> Agent:
 
 def build_writer() -> Agent:
     return Agent(
-        FunctionModel(_writer_model),
+        FunctionModel(writer_model),
         system_prompt="Write an answer using the facts.",
         name="writer",
     )
 
 
-# --------------------------------------------------------------------------- #
-# The orchestrator function: route -> researcher -> writer.                    #
-# --------------------------------------------------------------------------- #
+# The orchestrator function: route -> researcher -> writer.
 def make_orchestrator(researcher: Agent, writer: Agent):
     """Return a ``run(question) -> answer`` closure binding the two agents."""
 
     def run(question: str) -> str:
-        country = _country_of(question)
+        country = country_of(question)
         facts = _FACTS.get(country, [f"{country} is a place."])
         chosen = facts[: max(1, ROUTING["n_facts"])]
         # 1. Researcher condenses the facts.
@@ -196,10 +189,13 @@ def make_orchestrator(researcher: Agent, writer: Agent):
     return run
 
 
-def deterministic_judge_stub(prompt: str) -> str:
+def deterministic_judge_stub(prompt: str, system: str | None = None) -> str:
     """Offline judge: high score for a single clean word; rewrites vague prompts.
 
-    Real usage: ``LLMJudge(ClaudeJudge(model="claude-opus-4-8"), adversarial=True)``.
+    It accepts ``system`` so the judge sends its rubric rather than dropping it
+    with a warning; the stub only reads ``prompt``.
+
+    Real usage: ``LLMJudge(ClaudeJudge(model="claude-opus-5-5"), adversarial=True)``.
     """
     if "CURRENT TOOLS/SKILLS" in prompt or "COMPONENT:" in prompt:
         # Advisory new-tool suggestions surfaced on result.recommendations.
@@ -228,10 +224,14 @@ def golden() -> GoldenDataset:
     )
 
 
-# --------------------------------------------------------------------------- #
-# Part A: guard the whole orchestrator as ONE governed unit.                   #
-# --------------------------------------------------------------------------- #
+# Part A: guard the whole orchestrator as ONE governed unit.
 def demo_guard() -> None:
+    """Screen and trace the whole pipeline through one ``PydanticAIAdapter``.
+
+    The adapter wraps any object with a callable ``run_sync`` / ``run``. The
+    orchestrator is a plain function, so it goes in on a tiny shim that gives it
+    a ``run_sync`` method.
+    """
     print("=== Part A: guard the whole multi-agent system ===")
     researcher, writer = build_researcher(), build_writer()
     orchestrator = make_orchestrator(researcher, writer)
@@ -246,8 +246,6 @@ def demo_guard() -> None:
         agent_id="pydantic-ai-research-team",
         block_on_violation=True,
     )
-    # The adapter wraps any object with a callable run_sync/run. Our orchestrator
-    # is a function, so we expose it on a tiny shim with a run_sync method.
     guarded = adapter.wrap_agent(_RunSyncShim(orchestrator))
 
     out = guarded.execute(
@@ -268,10 +266,22 @@ class _RunSyncShim:
         return self._fn(prompt)
 
 
-# --------------------------------------------------------------------------- #
-# Part B: optimize the whole system + per-agent knobs (Python API).           #
-# --------------------------------------------------------------------------- #
+# Part B: optimize the whole system + per-agent knobs (Python API).
 def demo_optimize() -> None:
+    """Tune the team as one target, with each specialist's knobs alongside.
+
+    1. Wrap the system as a multi-component target: each specialist is
+       introspected and its knobs are namespaced (``researcher.*``,
+       ``writer.*``), while the orchestrator function drives the whole run.
+    2. Declare the routing knob the framework can't expose (the number of
+       facts), bound live to the ``ROUTING`` dict so it is tuned in place.
+    3. Make the writer's tool set optimizable by drop-one ablation. The offline
+       writer has no real tools, so a small pool held in a live list stands in,
+       which exercises the ablation and the new-tool recommendations.
+    4. Run the full pipeline: few-shot -> prompts -> models/hparams ->
+       tools/skills. With a judge set, ``suggest_tools`` turns on by itself and
+       surfaces advisory new tools on ``result.recommendations``.
+    """
     print("\n=== Part B: optimize the whole system (make_default_optimizer) ===")
     # Quiet the harmless 'read-only model_name' warnings from FunctionModel.
     logging.getLogger("adapt_agent.optimization.parameters").setLevel(logging.ERROR)
@@ -279,16 +289,14 @@ def demo_optimize() -> None:
     researcher, writer = build_researcher(), build_writer()
     orchestrator = make_orchestrator(researcher, writer)
 
-    # Wrap as a multi-component target. Each specialist is introspected and its
-    # knobs are namespaced (researcher.*, writer.*). The runner drives the system.
+    # 1. A multi-component target, with knobs namespaced per specialist.
     target = OptimizableAgent.from_components(
         components={"researcher": researcher, "writer": writer},
         runner=orchestrator,
         name="research-team",
     )
 
-    # Declare the routing knob the framework can't expose (number of facts), bound
-    # live to the ROUTING dict so the optimizer can tune it in place.
+    # 2. The routing knob, bound live to ROUTING.
     target.add_parameter(
         Parameter(
             name="orchestrator.n_facts",
@@ -302,9 +310,7 @@ def demo_optimize() -> None:
         )
     )
 
-    # Make the writer's TOOL set optimizable via drop-one ablation. (Our offline
-    # writer has no real tools; we model a small pool so the ablation + new-tool
-    # *recommendations* path is exercised. getter/setter bind to a live list.)
+    # 3. The writer's tool set, tuned by drop-one ablation over a stand-in pool.
     writer_tools = {"tools": ["summarize", "format_city"]}
     target.add_tool_parameter(
         "writer.tools",
@@ -328,8 +334,7 @@ def demo_optimize() -> None:
     print("\nBaseline:", harness.evaluate(target, golden()))
     print("Baseline answer:", orchestrator("What is the capital of France?"))
 
-    # The full pipeline: few-shot -> prompts -> models/hparams -> tools/skills.
-    # suggest_tools auto-enables (a judge is set), surfacing advisory new tools.
+    # 4. The full pipeline; with a judge set it also suggests new tools.
     optimizer = make_default_optimizer(harness, judge=judge, max_evals=40, seed=0)
     result = optimizer.optimize(target, golden())
 
@@ -343,10 +348,7 @@ def demo_optimize() -> None:
             print("  -", tip)
 
 
-# --------------------------------------------------------------------------- #
-# Part C: the SAME training from a declarative YAML config.                    #
-# --------------------------------------------------------------------------- #
-# These module-level objects are what the YAML resolves via "module:attribute".
+# Part C: the SAME training from a YAML config, which names these objects as "module:attribute".
 researcher = build_researcher()
 writer = build_writer()
 yaml_orchestrator = make_orchestrator(researcher, writer)
@@ -358,21 +360,27 @@ def yaml_run(question: str) -> str:
 
 
 def demo_yaml() -> None:
+    """Run the same training from a declarative config.
+
+    The shipped ``pydantic_ai.train.yaml`` is a real-world template that points
+    at *your* importable module (``myapp.agents:...``). It is loaded only to
+    validate its structure: ``load_training_config`` parses without importing
+    the target, so it never tries to resolve ``myapp``.
+
+    To actually run it offline, the equivalent config is built in-process,
+    pointing at this example's module-level objects. That works because the
+    script runs as ``__main__``; a checked-in config should target an
+    importable module path instead, as the template does.
+    """
     print("\n=== Part C: the same training as a declarative config ===")
     logging.getLogger("adapt_agent.optimization.parameters").setLevel(logging.ERROR)
 
-    # The shipped pydantic_ai.train.yaml is a REAL-WORLD TEMPLATE that points at
-    # YOUR importable module (myapp.agents:...). We load it only to validate its
-    # structure -- load_training_config parses without importing the target, so it
-    # never tries to resolve `myapp`:
+    # The template: parsed to validate it, without importing its target.
     template = Path(__file__).with_name("pydantic_ai.train.yaml")
     parsed = load_training_config(template)
     print(f"Template parses OK (optimizer={parsed.optimizer.type}, metrics={parsed.metrics}).")
 
-    # To actually RUN it offline here, we build the equivalent config in-process,
-    # pointing at THIS example's module-level objects. This is valid because the
-    # script runs as `__main__`; a checked-in config should instead target an
-    # importable module path (as the template above does).
+    # To run it offline: the equivalent config, against this module's objects.
     data_path = template.with_name("_golden.jsonl")
     data_path.write_text(
         "\n".join(

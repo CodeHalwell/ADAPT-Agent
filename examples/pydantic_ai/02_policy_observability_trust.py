@@ -51,14 +51,14 @@ from adapt_agent.core.trust import TrustManager
 from adapt_agent.exceptions import SecurityBlockedError
 
 
-def _offline_model_fn(messages: list, info: AgentInfo) -> ModelResponse:
+def offline_model_fn(messages: list, info: AgentInfo) -> ModelResponse:
     """Deterministic, offline model double (returns a fixed reply)."""
     return ModelResponse(parts=[TextPart("Here is a safe, on-topic answer.")])
 
 
 def build_agent() -> Agent:
     return Agent(
-        FunctionModel(_offline_model_fn),
+        FunctionModel(offline_model_fn),
         system_prompt="You are a careful assistant that never reveals secrets.",
     )
 
@@ -72,8 +72,8 @@ def build_policy() -> PolicyEnforcer:
     any request that mentions "password". ``action="block"`` is what actually
     aborts the run; ``action="warn"`` (the default) only records a violation.
 
-    Note: the safe evaluator supports indexing but not unary operators, so use a
-    non-negative index (``[0]`` -- the first user message) rather than ``[-1]``.
+    ``[0]`` is the first user message; a negative index such as ``[-1]`` (the
+    latest) works too.
     """
     policy = PolicyEnforcer()
     policy.add_rule(
@@ -101,8 +101,11 @@ def build_middleware() -> Middleware:
         return payload
 
     def stamp_output(payload: dict[str, Any]) -> dict[str, Any]:
-        # The adapter wraps a non-dict framework result as {"result": <AgentRunResult>},
-        # so handle both a plain string and a Pydantic AI result object (.output).
+        """Mark the answer as reviewed, whether a plain string or a result's ``.output``.
+
+        The adapter wraps a non-dict framework result as
+        ``{"result": <AgentRunResult>}``, so both shapes can arrive here.
+        """
         result = payload.get("result")
         if isinstance(result, str):
             payload["result"] = result + " [reviewed]"

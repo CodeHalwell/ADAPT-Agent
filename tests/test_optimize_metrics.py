@@ -189,8 +189,7 @@ def test_token_f1_identical():
 
 
 def test_token_f1_partial_overlap():
-    # pred = a b c (3), gold = b c d (3), overlap = 2
-    # precision = 2/3, recall = 2/3, f1 = 2/3
+    """pred = a b c (3), gold = b c d (3), overlap = 2: precision 2/3, recall 2/3, f1 2/3."""
     assert token_f1()("a b c", "b c d") == approx(2 / 3)
 
 
@@ -199,9 +198,10 @@ def test_token_f1_no_overlap():
 
 
 def test_token_f1_repeated_tokens_capped_by_gold_counts():
-    # pred has "cat cat", gold has single "cat"; overlap counts only 1.
-    # pred = cat cat (2), gold = cat (1), overlap = 1
-    # precision = 1/2, recall = 1/1, f1 = 2*0.5*1/(1.5) = 2/3
+    """pred = cat cat (2), gold = cat (1): the overlap counts only 1.
+
+    precision = 1/2, recall = 1/1, f1 = 2*0.5*1/(1.5) = 2/3
+    """
     assert token_f1()("cat cat", "cat") == approx(2 / 3)
 
 
@@ -346,28 +346,27 @@ def test_levenshtein_normalizes_before_comparing():
 
 
 def test_extract_number_negative_and_decimal():
-    assert M._extract_number("-3.5") == approx(-3.5)
-    assert M._extract_number("value: 7") == approx(7.0)
-    assert M._extract_number("none") is None
+    assert M.extract_number("-3.5") == approx(-3.5)
+    assert M.extract_number("value: 7") == approx(7.0)
+    assert M.extract_number("none") is None
 
 
 def test_levenshtein_swap_branch():
     # exercise the len(a) < len(b) swap branch.
-    assert M._levenshtein("ab", "abcd") == 2
-    assert M._levenshtein("abcd", "ab") == 2
+    assert M.levenshtein("ab", "abcd") == 2
+    assert M.levenshtein("abcd", "ab") == 2
 
 
 def test_levenshtein_helper_empty_args():
-    assert M._levenshtein("", "") == 0
-    assert M._levenshtein("", "abc") == 3
-    assert M._levenshtein("abc", "") == 3
+    assert M.levenshtein("", "") == 0
+    assert M.levenshtein("", "abc") == 3
+    assert M.levenshtein("abc", "") == 3
 
 
 # -- registry / get_metric ----------------------------------------------------
 
 
-#: Built-ins that genuinely require an argument, so `get_metric(name)` alone
-#: cannot construct them. They are reachable via a mapping check spec instead.
+#: Built-ins that need an argument, so `get_metric(name)` alone cannot build them; a spec can.
 PARAMETERISED_BUILTINS = {"field_match"}
 
 
@@ -417,7 +416,7 @@ def test_builtin_metrics_keys_complete():
 # -- checks (per-example dispatch) ---------------------------------------------
 
 
-def _example(check=None, **metadata):
+def example(check=None, **metadata):
     from adapt_agent.optimization.dataset import Example
 
     if check is not None:
@@ -427,36 +426,36 @@ def _example(check=None, **metadata):
 
 def test_checks_default_applies_without_declaration():
     m = checks()
-    assert m("Paris", "Paris", _example()) == 1.0
-    assert m("London", "Paris", _example()) == 0.0
+    assert m("Paris", "Paris", example()) == 1.0
+    assert m("London", "Paris", example()) == 0.0
 
 
 def test_checks_named_builtin_per_row():
     m = checks()
-    assert m("about 4 apples", "4", _example(check="numeric_close")) == 1.0
-    assert m("about 4 apples", "4", _example(check="exact_match")) == 0.0
+    assert m("about 4 apples", "4", example(check="numeric_close")) == 1.0
+    assert m("about 4 apples", "4", example(check="exact_match")) == 0.0
 
 
 def test_checks_parameterised_mapping():
     m = checks()
-    ex = _example(check={"name": "numeric_close", "tolerance": 0.5})
+    ex = example(check={"name": "numeric_close", "tolerance": 0.5})
     assert m("answer: 4.4", "4", ex) == 1.0
-    tight = _example(check={"name": "numeric_close", "tolerance": 0.1})
+    tight = example(check={"name": "numeric_close", "tolerance": 0.1})
     assert m("answer: 4.4", "4", tight) == 0.0
 
 
 def test_checks_list_min_aggregation():
     m = checks()
-    ex = _example(check=["contains", "numeric_close"])
+    ex = example(check=["contains", "numeric_close"])
     assert m("the answer is 4", "4", ex) == 1.0
     # numeric passes but contains fails -> min is 0.
-    ex2 = _example(check=["contains", "numeric_close"])
+    ex2 = example(check=["contains", "numeric_close"])
     assert m("the answer is four (4)", "5", ex2) == 0.0
 
 
 def test_checks_list_mean_aggregation():
     m = checks(aggregate="mean")
-    ex = _example(check=["exact_match", "contains"])
+    ex = example(check=["exact_match", "contains"])
     assert m("Paris is nice", "Paris", ex) == approx(0.5)
 
 
@@ -471,32 +470,32 @@ def test_checks_judge_routing():
             return Metric(name, lambda o, e, ex=None: 0.75, needs_example=True)
 
     m = checks(judge=StubJudge())
-    assert m("anything", None, _example(check="judge")) == 0.75
-    assert m("anything", None, _example(check="llm_judge")) == 0.75
+    assert m("anything", None, example(check="judge")) == 0.75
+    assert m("anything", None, example(check="llm_judge")) == 0.75
 
 
 def test_checks_judge_without_judge_raises():
     m = checks()
     with pytest.raises(ValueError):
-        m("anything", None, _example(check="judge"))
+        m("anything", None, example(check="judge"))
 
 
 def test_checks_default_none_requires_declaration():
     m = checks(default=None)
     with pytest.raises(ValueError):
-        m("Paris", "Paris", _example())
-    assert m("Paris", "Paris", _example(check="exact_match")) == 1.0
+        m("Paris", "Paris", example())
+    assert m("Paris", "Paris", example(check="exact_match")) == 1.0
 
 
 def test_checks_metric_and_callable_specs():
     custom = Metric("always_half", lambda o, e: 0.5)
     m = checks()
-    assert m("x", "y", _example(check=custom)) == 0.5
+    assert m("x", "y", example(check=custom)) == 0.5
 
     def scorer(output, expected):
         return 1.0 if output == expected else 0.0
 
-    assert m("x", "x", _example(check=scorer)) == 1.0
+    assert m("x", "x", example(check=scorer)) == 1.0
 
 
 def test_checks_plural_metadata_key():
@@ -510,25 +509,25 @@ def test_checks_plural_metadata_key():
 def test_checks_unknown_name_raises():
     m = checks()
     with pytest.raises(KeyError):
-        m("x", "y", _example(check="nope"))
+        m("x", "y", example(check="nope"))
 
 
 def test_checks_empty_list_raises():
     m = checks()
     with pytest.raises(ValueError):
-        m("x", "y", _example(check=[]))
+        m("x", "y", example(check=[]))
 
 
 def test_checks_bad_spec_type_raises():
     m = checks()
     with pytest.raises(TypeError):
-        m("x", "y", _example(check=123))
+        m("x", "y", example(check=123))
 
 
 def test_checks_mapping_without_name_raises():
     m = checks()
     with pytest.raises(ValueError):
-        m("x", "y", _example(check={"tolerance": 0.5}))
+        m("x", "y", example(check={"tolerance": 0.5}))
 
 
 def test_checks_without_example_uses_default():
@@ -674,7 +673,7 @@ def test_json_subset_loose_types_option():
 
 
 def test_nan_is_never_a_perfect_score():
-    assert M._clamp(float("nan")) == 0.0
+    assert M.clamp(float("nan")) == 0.0
     nan_metric = Metric("nan", lambda o, e: float("nan"))
     with pytest.raises(M.NonFiniteScoreError):
         nan_metric("a", "b")

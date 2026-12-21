@@ -55,26 +55,16 @@ from adapt_agent.exceptions import SkillError
 #: The entrypoint file every skill directory must contain.
 SKILL_FILE = "SKILL.md"
 
-#: Written into an installed skill directory to record where it came from.
-#: Dotted so it sorts out of the way and no agent scanning for ``SKILL.md``
-#: mistakes it for content. Absent from an install made before this existed,
-#: and from a hand-copied directory -- both of which read as "unknown" rather
-#: than as up to date, because an install that cannot say what it is is
-#: exactly the case this file exists to stop being invisible.
+#: Records where an installed skill came from; dotted, so no agent takes it for content.
 MANIFEST_FILE = ".adapt-skill.json"
 
-#: Where each install target places skill directories, relative to its root.
-#: ``project`` is resolved against the working directory (or an explicit root),
-#: ``user`` against the user's home directory. Both are the directories Claude
-#: Code discovers skills from; other tools that read ``SKILL.md`` folders can be
-#: targeted with an explicit destination instead.
+#: Each install target's skills directory, relative to its root: where Claude Code looks.
 INSTALL_TARGETS: dict[str, tuple[str, ...]] = {
     "project": (".claude", "skills"),
     "user": (".claude", "skills"),
 }
 
-#: Conservative portability limits. The Agent Skills format tolerates more, but
-#: staying inside these keeps a skill valid everywhere it might be published.
+#: Conservative portability limits: within them a skill is valid wherever it is published.
 MAX_NAME_LENGTH = 64
 MAX_DESCRIPTION_LENGTH = 1024
 
@@ -124,7 +114,7 @@ class Skill:
         if not (directory / SKILL_FILE).is_file():
             raise SkillError(f"{directory} has no {SKILL_FILE}")
         resolved = directory.resolve()
-        header = _inside(resolved, SKILL_FILE)
+        header = inside(resolved, SKILL_FILE)
         if header is None:
             raise SkillError(f"{directory}'s {SKILL_FILE} leads outside the skill's directory")
         frontmatter = parse_frontmatter(header.read_text(encoding="utf-8"))
@@ -133,7 +123,7 @@ class Skill:
         return cls(
             name=resolved.name,
             description=description,
-            files=tuple(_files_on_disk(resolved)),
+            files=tuple(files_on_disk(resolved)),
             metadata=frontmatter,
             declared_name=declared_name,
             root=resolved.parent,
@@ -143,7 +133,7 @@ class Skill:
     def source(self) -> Traversable:
         """The skill's directory: an :mod:`importlib.resources` handle for a
         bundled skill, a :class:`~pathlib.Path` for one loaded from disk."""
-        return (self.root if self.root is not None else _skills_root()) / self.name
+        return (self.root if self.root is not None else skills_root()) / self.name
 
     @property
     def body(self) -> str:
@@ -162,9 +152,8 @@ class Skill:
                 f"Skill {self.name!r} has no file {relative!r}. Available: {list(self.files)}"
             )
         if self.root is not None:
-            # Checked again now: the file, or a folder above it, may have been
-            # swapped for a symlink since the skill was loaded.
-            target = _inside(Path(self.root) / self.name, relative)
+            # Checked again: the file or a folder above it may have become a symlink since loading.
+            target = inside(Path(self.root) / self.name, relative)
             if target is None:
                 raise SkillError(
                     f"Skill {self.name!r}'s file {relative!r} now leads outside its directory"
@@ -303,14 +292,14 @@ class SkillStatus:
 # -- discovery -----------------------------------------------------------------
 
 
-def _skills_root() -> Traversable:
+def skills_root() -> Traversable:
     """The packaged ``adapt_agent/skills`` directory."""
     return resources.files(__name__)
 
 
-def _iter_skill_dirs() -> Iterator[Traversable]:
+def iter_skill_dirs() -> Iterator[Traversable]:
     """Yield packaged directories that contain a ``SKILL.md``."""
-    for entry in _skills_root().iterdir():
+    for entry in skills_root().iterdir():
         try:
             if not entry.is_dir():
                 continue
@@ -323,7 +312,7 @@ def _iter_skill_dirs() -> Iterator[Traversable]:
 
 def available_skills() -> list[Skill]:
     """Return every skill bundled with the installed package, sorted by name."""
-    skills = [_load_skill(entry) for entry in _iter_skill_dirs()]
+    skills = [load_skill(entry) for entry in iter_skill_dirs()]
     return sorted(skills, key=lambda s: s.name)
 
 
@@ -340,20 +329,22 @@ def get_skill(name: str) -> Skill:
     raise SkillError(f"Unknown skill {name!r}. Bundled skills: {known}")
 
 
-def _load_skill(directory: Traversable) -> Skill:
-    """Build a :class:`Skill` from a packaged skill directory."""
+def load_skill(directory: Traversable) -> Skill:
+    """Build a :class:`Skill` from a packaged skill directory.
+
+    The directory name is authoritative: it is what agents use as the skill's
+    identity, and what :attr:`Skill.source` resolves against. Trusting the
+    frontmatter would let a mismatched ``name:`` point reads and installs at a
+    package directory that does not exist.
+    """
     text = (directory / SKILL_FILE).read_text(encoding="utf-8")
     frontmatter = parse_frontmatter(text)
-    # The directory name is authoritative: it is what agents use as the skill's
-    # identity, and what :attr:`Skill.source` resolves against. Trusting the
-    # frontmatter here would let a mismatched `name:` point reads and installs
-    # at a package directory that does not exist.
     declared_name = str(frontmatter.pop("name", "") or "")
     description = str(frontmatter.pop("description", "") or "")
     return Skill(
         name=directory.name,
         description=description,
-        files=tuple(_relative_files(directory)),
+        files=tuple(relative_files(directory)),
         metadata=frontmatter,
         declared_name=declared_name,
     )
@@ -390,7 +381,7 @@ def find_skills(path: str | os.PathLike[str]) -> list[Skill]:
     return sorted(found, key=lambda skill: skill.name)
 
 
-def _inside(directory: Path, relative: str) -> Path | None:
+def inside(directory: Path, relative: str) -> Path | None:
     """Where ``relative`` really is, if that is a file inside ``directory``
     (a resolved path); ``None`` if it is not a file or a symlink leads it out."""
     try:
@@ -402,7 +393,7 @@ def _inside(directory: Path, relative: str) -> Path | None:
     return target
 
 
-def _files_on_disk(directory: Path) -> list[str]:
+def files_on_disk(directory: Path) -> list[str]:
     """A skill directory's files, as :meth:`Skill.from_path` lists them."""
     found: list[str] = []
     for current, dirnames, filenames in os.walk(directory, followlinks=False):
@@ -412,19 +403,19 @@ def _files_on_disk(directory: Path) -> list[str]:
             if filename.startswith("."):
                 continue
             relative = (base / filename).relative_to(directory).as_posix()
-            if _inside(directory, relative) is not None:
+            if inside(directory, relative) is not None:
                 found.append(relative)
     found.sort(key=lambda relative: (relative != SKILL_FILE, relative))
     return found
 
 
-def _relative_files(directory: Traversable, prefix: str = "") -> list[str]:
+def relative_files(directory: Traversable, prefix: str = "") -> list[str]:
     """List files under a packaged directory, ``SKILL.md`` first then sorted."""
     found: list[str] = []
     for entry in directory.iterdir():
         relative = f"{prefix}{entry.name}"
         if entry.is_dir():
-            found.extend(_relative_files(entry, prefix=f"{relative}/"))
+            found.extend(relative_files(entry, prefix=f"{relative}/"))
         else:
             found.append(relative)
     found.sort(key=lambda path: (path != SKILL_FILE, path))
@@ -451,13 +442,13 @@ def parse_frontmatter(text: str) -> dict[str, Any]:
 
         parsed = yaml.safe_load(block)
     except Exception:
-        return _scan_key_values(block)
+        return scan_key_values(block)
     if not isinstance(parsed, dict):
-        return _scan_key_values(block)
+        return scan_key_values(block)
     return parsed
 
 
-def _scan_key_values(block: str) -> dict[str, Any]:
+def scan_key_values(block: str) -> dict[str, Any]:
     """Fallback frontmatter parse: top-level ``key: value`` lines only."""
     values: dict[str, Any] = {}
     for line in block.splitlines():
@@ -540,6 +531,13 @@ def install_skill(
     The skill lands in ``<destination>/<skill-name>/``, the layout agents
     discover (its ``SKILL.md`` plus any supporting files).
 
+    The copy is staged in a sibling directory and then swapped into place: a
+    failed copy never leaves the user without the skill they already had, and
+    staging on the same filesystem makes the swap a rename. Setting up the
+    destination and the staging directory is guarded too, so a read-only
+    filesystem or a full disk raises :class:`SkillError`, never a raw
+    ``OSError``.
+
     Args:
         skill: A skill name or a :class:`Skill` from :func:`available_skills`.
         destination: The skills directory to install into. Defaults to
@@ -568,24 +566,16 @@ def install_skill(
     if replaced and not force:
         raise SkillError(f"{target_dir} already exists. Pass --force (force=True) to replace it.")
 
-    # Stage the copy in a sibling directory, then swap it into place. Two
-    # reasons: a failed copy must never leave the user without the skill they
-    # already had, and staging on the same filesystem makes the swap a rename.
-    #
-    # Destination and staging setup are inside the try as well: a read-only
-    # filesystem or a full disk fails here, and this function's contract is to
-    # raise SkillError rather than leak a raw OSError at callers.
     staging: Path | None = None
     try:
         skills_dir.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(prefix=f".{resolved.name}.", dir=skills_dir))
         staged = staging / resolved.name
         previous = staging / "previous"
-        _materialize(resolved, staged)
-        version = _write_manifest(resolved, staged)
+        materialize(resolved, staged)
+        version = write_manifest(resolved, staged)
         if replaced:
-            # Move the old install aside rather than deleting it, so a failure
-            # during the swap can put it back.
+            # Moved aside, not deleted, so a failed swap can put it back.
             target_dir.rename(previous)
         try:
             staged.rename(target_dir)
@@ -598,8 +588,7 @@ def install_skill(
             f"Could not install skill {resolved.name!r} to {target_dir}: {exc}"
         ) from exc
     finally:
-        # Removes the staged copy on failure, and the superseded install on
-        # success -- both live under ``staging``.
+        # Removes the staged copy on failure and the superseded install on success.
         if staging is not None:
             shutil.rmtree(staging, ignore_errors=True)
 
@@ -612,7 +601,7 @@ def install_skill(
     )
 
 
-def _running_version() -> str:
+def running_version() -> str:
     """The version of the library doing the installing.
 
     Imported here rather than at module scope: ``adapt_agent/__init__.py``
@@ -626,20 +615,20 @@ def _running_version() -> str:
     return __version__
 
 
-def _digest(data: bytes) -> str:
+def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _write_manifest(skill: Skill, destination: Path) -> str:
+def write_manifest(skill: Skill, destination: Path) -> str:
     """Record what was installed into ``destination``. Returns the version.
 
     The file list is derived from what was actually written, never restated:
     a hand-kept second list is the failure this whole change exists to close.
     """
-    version = _running_version()
+    version = running_version()
     digests = {}
     for relative in skill.files:
-        digests[relative] = _digest(destination.joinpath(*relative.split("/")).read_bytes())
+        digests[relative] = digest(destination.joinpath(*relative.split("/")).read_bytes())
     manifest = {
         "skill": skill.name,
         "version": version,
@@ -712,7 +701,7 @@ def skill_status(
         Path(destination) if destination is not None else default_destination(target, root=root)
     )
     path = skills_dir / resolved.name
-    running = _running_version()
+    running = running_version()
     if not path.is_dir():
         return SkillStatus(
             name=resolved.name,
@@ -726,10 +715,9 @@ def skill_status(
     if record is not None:
         for relative, expected in sorted(record.digests.items()):
             try:
-                actual = _digest(path.joinpath(*relative.split("/")).read_bytes())
+                actual = digest(path.joinpath(*relative.split("/")).read_bytes())
             except OSError:
-                # Unreadable or gone since install -- a difference from what was
-                # written, which is what `modified` means.
+                # Unreadable or gone since install: it differs from what was written.
                 modified.append(relative)
                 continue
             if actual != expected:
@@ -744,12 +732,12 @@ def skill_status(
     )
 
 
-def _materialize(skill: Skill, destination: Path) -> None:
+def materialize(skill: Skill, destination: Path) -> None:
     """Copy a packaged skill's files to ``destination``.
 
     Reads through the :mod:`importlib.resources` traversable API one file at a
     time rather than ``as_file()`` on the directory: ``as_file()`` only gained
-    directory support in 3.12, so on 3.10/3.11 a zip-imported package raised
+    directory support in 3.12, so on 3.11 a zip-imported package raised
     ``IsADirectoryError`` and installing was impossible. Walking the known file
     list works identically from a wheel, an editable checkout, and a zip.
     """

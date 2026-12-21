@@ -2,7 +2,7 @@
 
 import pytest
 
-from adapt_agent.patches import PatchManager, _parse_requirement, _release, _satisfies
+from adapt_agent.patches import PatchManager, parse_release, parse_requirement, satisfies
 
 
 def test_register_and_apply_patch_calls_func_and_sets_applied():
@@ -118,13 +118,10 @@ def test_list_patches_metadata_applied_flag_and_framework_filter():
     assert manager.list_patches(framework="nonexistent") == []
 
 
-# --- PEP 440 ordering -------------------------------------------------------
-#
-# The version a patch is checked against is whatever the installed framework
-# reports, and frameworks ship pre-releases, post-releases and (rarely) epochs.
+# --- PEP 440 ordering: frameworks ship pre-releases, post-releases and epochs ---
 
 
-def _applies(requirement: str, version: str) -> bool:
+def applies(requirement: str, version: str) -> bool:
     manager = PatchManager()
     manager.register_patch("p", "fw", "d", lambda target: None, version_requirement=requirement)
     return manager.apply_patch("p", object(), version=version)
@@ -167,14 +164,14 @@ def _applies(requirement: str, version: str) -> bool:
     ],
 )
 def test_versions_are_ordered_as_pep_440_orders_them(requirement, version, expected):
-    assert _applies(requirement, version) is expected
+    assert applies(requirement, version) is expected
 
 
 @pytest.mark.parametrize("version", ["", "latest", "1.x", "1..2", "1.0+", "abc1.0"])
 def test_a_version_that_is_not_pep_440_does_not_satisfy_a_requirement(version, caplog):
-    assert _release(version) is None
+    assert parse_release(version) is None
     with caplog.at_level("WARNING"):
-        assert _applies(">=0", version) is False
+        assert applies(">=0", version) is False
     assert "not a PEP 440 version" in caplog.text
 
 
@@ -191,9 +188,9 @@ def test_the_ordering_agrees_with_packaging_where_it_is_installed():
     ]  # fmt: skip
     for requirement in requirements:
         spec = specifiers.SpecifierSet(requirement)
-        clauses = _parse_requirement(requirement)
+        clauses = parse_requirement(requirement)
         for version in versions:
-            parsed = _release(version)
+            parsed = parse_release(version)
             assert parsed is not None, version
             expected = spec.contains(packaging_version.Version(version), prereleases=True)
-            assert _satisfies(parsed, clauses) is expected, (requirement, version)
+            assert satisfies(parsed, clauses) is expected, (requirement, version)

@@ -16,15 +16,15 @@ from adapt_agent import AgentObserver, AgentEvaluator, AgentOptimizer
 
 `adapt_agent.observability.AgentObserver` records **traces** (one per governed
 run, with per-trace **events**), **refusals** (requests refused before a run
-started), **tool decisions** (the gate's verdict on each tool call), free-form
-**logs**, and numeric **metrics**. Everything is held in bounded in-memory
-buffers; optionally every trace, refusal and tool decision is also emitted as an
-[OpenTelemetry span](#opentelemetry-bridge).
+started), **tool decisions** (the gate's verdict on each tool call), **model
+calls**, free-form **logs**, and numeric **metrics**. Everything is held in
+bounded in-memory buffers; optionally every trace, refusal, tool decision and
+model call is also emitted as an [OpenTelemetry span](#opentelemetry-bridge).
 
 ```python
 obs = AgentObserver(
     max_logs=1000,
-    max_traces=1000,            # also the size of the refusal and tool-decision buffers
+    max_traces=1000,            # also the size of the refusal, tool-decision and model-call buffers
     max_metrics=1000,           # per metric-name series
     max_events_per_trace=1000,
     max_metric_names=1000,
@@ -32,6 +32,7 @@ obs = AgentObserver(
     max_error_length=200,       # cap for error text (exception messages, error results)
     redactor=None,              # e.g. adapt_agent.observability.redact_secrets
     otel=False,                 # True, a Tracer, or an OTelBridge -- see below
+    record_error_messages=False,  # True keeps exception messages -- see "Exception text"
 )
 ```
 
@@ -77,8 +78,9 @@ obs.end_trace(trace_id, status="error", error=exc)             # labels from exc
 obs.end_trace(trace_id, threats=["firewall"], report_only=True)
 ```
 
-With `error=`, the exception's class becomes `error_type`, its message (capped at
-`max_error_length`) becomes the result if none was given, and a `threats`
+With `error=`, the exception's class becomes `error_type`, a description of it
+(usually the class name alone, not its message: see *Exception text*
+[below](#what-is-stored-and-how)) becomes the result if none was given, and a `threats`
 attribute -- `SecurityBlockedError` has one -- supplies the threat labels.
 `"error"`, `"failed"` and `"blocked"` are error statuses.
 
@@ -123,8 +125,8 @@ obs.get_refusals(agent_id="agent-007", limit=20)
 ### Tool decisions
 
 Code that drives the gate's tool API itself records each tool call and the
-gate's `ToolDecision` on it (see [Native Framework Hooks](integrations.md)). Two
-forms:
+gate's `ToolDecision` on it (see [Native Framework Hooks](integrations.md)). The
+[harness](harness.md#tracing) does this for every tool call. Two forms:
 
 ```python
 # One verdict, e.g. a block where the tool never runs:
@@ -141,7 +143,7 @@ with obs.tool_span(agent_id, tool_name, parent_id=trace_id, tool_call_id=call_id
 ```
 
 `decision` is duck-typed: anything with `action` (`"allow"` / `"block"` /
-`"ask"`) and optionally `tool_name`, `threats`, `report_only`, `agent_id`. A
+`"ask"`) and optionally `tool_name`, `threats`, `report_only`, `agent_id`. An
 `agent_id=None` falls back to `decision.agent_id`. The tool record keeps the most
 severe verdict (`block` > `ask` > `allow`), the union of threat labels, the
 phases recorded, `duration_ms`, and a `status` of `"completed"`, `"blocked"`,
@@ -257,8 +259,8 @@ largely attacker-influenced (prompts, model output, exception text). So:
   whatever the model wrote), and a `MissingDependencyError` keeps its
   message. This is `adapt_agent.observability.describe_error(exc)`, exported
   for code that ends traces itself.
-  The same goes for a `chat_span` whose block raised: its span status says
-  `describe_error(exc)`.
+  The same goes for a `chat_span` or `tool_span` whose block raised: its span
+  status says `describe_error(exc)`.
   `AgentObserver(record_error_messages=True)` restores the pre-0.7.0
   behaviour (any exception's message, redacted, escaped and capped at
   `max_error_length`). A `result=` you pass yourself is stored as given.
@@ -334,7 +336,7 @@ Spans follow the OpenTelemetry **GenAI semantic conventions**:
 | Span | Name | Attributes |
 |---|---|---|
 | trace / refusal | `invoke_agent {agent_id}` | `gen_ai.operation.name="invoke_agent"`, `gen_ai.agent.id`, `gen_ai.agent.name` |
-| tool decision | `execute_tool {tool_name}` | `gen_ai.operation.name="execute_tool"`, `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.agent.id` |
+| tool decision | `execute_tool {tool_name}` | `gen_ai.operation.name="execute_tool"`, `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.agent.id`, `gen_ai.agent.name` |
 | model call | `{operation} {model}` (`chat ...`, `generate_content ...`) | `gen_ai.operation.name`, `gen_ai.provider.name` (when given), `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.response.finish_reasons` (the normalised stop reason), `gen_ai.agent.id`, `gen_ai.agent.name`, `adapt_agent.purpose` |
 
 On a failed, blocked or refused run (or a blocked tool call, or a model call

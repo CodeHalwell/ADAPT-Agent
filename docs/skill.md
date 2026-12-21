@@ -33,6 +33,7 @@ adapt-agent/
     ├── guardrails.md             # tool-call governance (ToolPolicy, approvals), the native
     │                             #   binding per framework, adapters, firewall / policy /
     │                             #   detector / trust / taint, observer and OpenTelemetry
+    ├── harness.md                # building an agent on the library's own harness
     └── optimization.md           # tunable knobs, optimizers, what "improved" means
                                   #   (significance, held-out gain), training config
 ```
@@ -91,18 +92,19 @@ The exit code is the useful part: put it beside the lint step in CI and a
 forgotten re-run fails the build instead of quietly shipping old guidance.
 
 ```
-adapt-agent: installed 0.2.0, running 0.3.2 -- stale
+  adapt-agent: installed 0.7.0, running 0.8.0 -- stale
 
 Install with: adapt install skill adapt-agent --force
 ```
 
 Each install records what produced it in a `.adapt-skill.json` manifest beside
-the skill files, which is what `--check` reads. Four states are reported and
+the skill files, which is what `--check` reads. Five states are reported and
 they need different fixes:
 
 | State | Meaning | Fix |
 | --- | --- | --- |
 | up to date | matches the running library, unedited | none |
+| not installed | no copy in the directory checked | `adapt install skill` |
 | stale | installed by an older release | `--force` reinstall |
 | version unknown | no manifest — installed before manifests existed, or copied by hand | `--force` reinstall |
 | locally modified | files differ from what was installed | your call; `--force` discards the edits |
@@ -114,7 +116,7 @@ teach people to stop running the check.
 ## Listing what is bundled
 
 ```bash
-adapt skills          # names, file counts, and the first line of each description
+adapt skills          # names, file counts, and the first sentence of each description
 adapt skills --json
 ```
 
@@ -177,8 +179,8 @@ keep a skill portable:
    more, but only these survive a claude.ai upload or the Skills API.
 2. **`name` matches the directory name**, in lowercase-with-hyphens form.
 
-`validate_skill()` checks both, plus description length, and the test suite runs
-it over every bundled skill — along with a link check (every relative markdown
+`validate_skill()` checks the second, plus description length, and the test suite
+runs it over every bundled skill — along with a check of the first, a link check (every relative markdown
 link resolves to a file that ships) and a packaging check (every skill file is
 covered by a `package-data` glob, so it actually reaches the wheel).
 

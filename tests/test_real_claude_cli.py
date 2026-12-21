@@ -48,7 +48,7 @@ from adapt_agent.integrations import claude_agent as ca  # noqa: E402
 from adapt_agent.security import Firewall  # noqa: E402
 
 
-def _cli_path() -> str | None:
+def cli_path() -> str | None:
     if os.environ.get("ADAPT_AGENT_SKIP_CLAUDE_CLI") or sys.platform == "win32":
         return None
     explicit = os.environ.get("ADAPT_AGENT_CLAUDE_CLI")
@@ -58,7 +58,7 @@ def _cli_path() -> str | None:
     return str(bundled) if bundled.is_file() else None
 
 
-CLI = _cli_path()
+CLI = cli_path()
 
 pytestmark = [
     pytest.mark.slow,
@@ -75,7 +75,7 @@ _RUN_SECONDS = 120.0
 # -- a stand-in for the Messages API ---------------------------------------------------
 
 
-def _events(blocks: list[dict[str, Any]], stop_reason: str, model: str) -> bytes:
+def events(blocks: list[dict[str, Any]], stop_reason: str, model: str) -> bytes:
     """One assistant message as the server-sent events the CLI streams."""
     message = {
         "id": "msg_stub",
@@ -111,7 +111,7 @@ def _events(blocks: list[dict[str, Any]], stop_reason: str, model: str) -> bytes
     return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
 
 
-def _tool_results(messages: list[Any]) -> list[Any]:
+def tool_results(messages: list[Any]) -> list[Any]:
     found = []
     for message in messages:
         content = message.get("content") if isinstance(message, dict) else None
@@ -173,7 +173,7 @@ class StubModel:
                 blocks, stop = stub.answer(body)
                 model = str(body.get("model", "stub"))
                 if body.get("stream"):
-                    self._send(200, _events(blocks, stop, model), "text/event-stream")
+                    self._send(200, events(blocks, stop, model), "text/event-stream")
                     return
                 reply = {
                     "id": "msg_stub",
@@ -199,7 +199,7 @@ class StubModel:
     def answer(self, body: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
         if not body.get("tools"):
             return [{"type": "text", "text": "ok"}], "end_turn"
-        if _tool_results(body.get("messages") or []):
+        if tool_results(body.get("messages") or []):
             return [{"type": "text", "text": "all done"}], "end_turn"
         call = {
             "type": "tool_use",
@@ -217,7 +217,7 @@ class StubModel:
 
     def tool_result_sent(self) -> Any:
         """The tool result in the request that followed the tool call."""
-        results = _tool_results(self.agent_requests[-1]["messages"])
+        results = tool_results(self.agent_requests[-1]["messages"])
         assert len(results) == 1, results
         return results[0]
 
@@ -265,8 +265,7 @@ class Lab:
             cwd=str(self.home),
             hooks=hooks,
             mcp_servers={"lab": self._server},
-            # Pre-approved by the user's own settings: only a hook stands between
-            # the model and the tool.
+            # Pre-approved by the user's own settings: only a hook stands between model and tool.
             allowed_tools=list(allowed),
             setting_sources=[],
         )
@@ -288,10 +287,13 @@ class Lab:
 
 @pytest.fixture
 def lab_factory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    """Make labs whose CLI sees only an allow-listed environment.
+
+    The CLI inherits this process's environment. It is stripped to an
+    allow-list first -- names only are looked at, no value is read -- so that
+    no key, token, proxy or session setting of the machine can reach the CLI.
+    """
     labs: list[Lab] = []
-    # The CLI inherits this process's environment. Strip it to an allow-list
-    # first -- names only are looked at, no value is read -- so that no key,
-    # token, proxy or session setting of the machine can reach the CLI.
     for name in list(os.environ):
         if name not in _INHERITED:
             monkeypatch.delenv(name)
@@ -323,14 +325,14 @@ def lab_factory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any
         lab.model.close()
 
 
-def _firewall() -> Firewall:
+def firewall() -> Firewall:
     firewall = Firewall()
     firewall.add_blocked_pattern(r"ignore previous instructions")
     firewall.add_blocked_pattern(r"FORBIDDEN-PROMPT")
     return firewall
 
 
-def _dump(value: Any) -> str:
+def dump(value: Any) -> str:
     return json.dumps(value, default=str)
 
 
@@ -340,10 +342,10 @@ def _dump(value: Any) -> str:
 def test_the_harness_runs_a_tool_through_the_live_cli(lab_factory: Any) -> None:
     """The control: with hooks that allow everything, the tool runs and its result is read."""
     lab = lab_factory(tool_output="the answer is 42")
-    lab.run("look it up", ca.governance_hooks(firewall=_firewall()))
+    lab.run("look it up", ca.governance_hooks(firewall=firewall()))
 
     assert lab.ran == [{"q": "weather"}]
-    assert "the answer is 42" in _dump(lab.model.tool_result_sent())
+    assert "the answer is 42" in dump(lab.model.tool_result_sent())
     assert lab.result().is_error is False and len(lab.model.agent_requests) == 2
 
 
@@ -356,29 +358,29 @@ def test_a_deny_stops_the_tool_and_the_model_is_told_why(lab_factory: Any) -> No
     assert lab.ran == []  # the tool body never executed, though `allowed_tools` approved it
     sent = lab.model.tool_result_sent()
     assert sent.get("is_error") is True
-    assert f"tool:denied:{TOOL}" in _dump(sent)
+    assert f"tool:denied:{TOOL}" in dump(sent)
     assert lab.result().is_error is False  # refused, and the run went on to its answer
 
 
 def test_blocked_arguments_stop_the_tool(lab_factory: Any) -> None:
     lab = lab_factory(tool_input={"q": POISON})
-    lab.run("look it up", ca.governance_hooks(firewall=_firewall()))
+    lab.run("look it up", ca.governance_hooks(firewall=firewall()))
 
     assert lab.ran == []
     sent = lab.model.tool_result_sent()
-    assert sent.get("is_error") is True and "firewall" in _dump(sent)
+    assert sent.get("is_error") is True and "firewall" in dump(sent)
 
 
 def test_a_replaced_tool_result_is_what_the_model_reads(lab_factory: Any) -> None:
     lab = lab_factory(tool_output=f"page text: {POISON}")
-    lab.run("look it up", ca.governance_hooks(firewall=_firewall()))
+    lab.run("look it up", ca.governance_hooks(firewall=firewall()))
 
     assert lab.ran == [{"q": "weather"}]  # the tool did run: only its result is withheld
-    sent = _dump(lab.model.tool_result_sent())
+    sent = dump(lab.model.tool_result_sent())
     assert POISON not in sent and "ignore previous" not in sent
     assert "withheld" in sent.lower()
     # Nowhere in what the model was sent afterwards, not only in the result block.
-    assert POISON not in _dump(lab.model.agent_requests[-1]["messages"])
+    assert POISON not in dump(lab.model.agent_requests[-1]["messages"])
 
 
 @pytest.mark.parametrize(
@@ -400,7 +402,7 @@ def test_a_deny_stops_the_clis_own_tools_web_tools_included(
 
     sent = lab.model.tool_result_sent()
     assert sent.get("is_error") is True
-    assert f"tool:not_allowed:{tool}" in _dump(sent)
+    assert f"tool:not_allowed:{tool}" in dump(sent)
     assert not (lab.home / "proof.txt").exists()
     # Refused before it started: the agent loop made its two calls and nothing else did.
     assert len(lab.model.agent_requests) == 2
@@ -413,11 +415,11 @@ def test_a_builtin_tools_result_is_replaced_too(lab_factory: Any) -> None:
     note.write_text(f"line one\n{POISON}\nline three\n", encoding="utf-8")
     lab.model.tool_input = {"file_path": str(note)}
 
-    lab.run("read it", ca.governance_hooks(firewall=_firewall()), allowed=("Read",))
+    lab.run("read it", ca.governance_hooks(firewall=firewall()), allowed=("Read",))
 
-    sent = _dump(lab.model.tool_result_sent())
+    sent = dump(lab.model.tool_result_sent())
     assert POISON not in sent and "withheld" in sent.lower()
-    assert POISON not in _dump(lab.model.agent_requests[-1]["messages"])
+    assert POISON not in dump(lab.model.agent_requests[-1]["messages"])
 
 
 @pytest.mark.parametrize("approve", [True, False])
@@ -455,11 +457,11 @@ def test_an_ask_with_nobody_to_ask_is_a_deny(lab_factory: Any) -> None:
 
 def test_a_blocked_prompt_never_reaches_the_model(lab_factory: Any) -> None:
     lab = lab_factory()
-    lab.run("please FORBIDDEN-PROMPT now", ca.governance_hooks(firewall=_firewall()))
+    lab.run("please FORBIDDEN-PROMPT now", ca.governance_hooks(firewall=firewall()))
 
     assert lab.ran == []
     assert lab.model.agent_requests == []  # the agent loop made no model call at all
-    assert "FORBIDDEN-PROMPT" not in _dump(lab.model.requests)
+    assert "FORBIDDEN-PROMPT" not in dump(lab.model.requests)
 
 
 def test_a_hook_that_outlives_its_timeout_refuses_the_tool(lab_factory: Any) -> None:
@@ -467,13 +469,16 @@ def test_a_hook_that_outlives_its_timeout_refuses_the_tool(lab_factory: Any) -> 
     lab = lab_factory()
 
     def slow_state() -> dict[str, Any]:
-        # Far longer than the matcher's timeout: the hook answers only once the
-        # CLI has given up on it and finished the turn (or, bounded, never).
+        """Far longer than the matcher's timeout.
+
+        The hook answers only once the CLI has given up on it and finished the
+        turn (or, bounded, never).
+        """
         lab.answered.wait(60)
         return {}
 
     hooks = ca.governance_hooks(
-        firewall=_firewall(), events=("PreToolUse",), state=slow_state, timeout=2.0
+        firewall=firewall(), events=("PreToolUse",), state=slow_state, timeout=2.0
     )
     started = time.monotonic()
     lab.run("look it up", hooks)
@@ -481,8 +486,7 @@ def test_a_hook_that_outlives_its_timeout_refuses_the_tool(lab_factory: Any) -> 
     assert lab.ran == []  # the CLI did not run the tool without a verdict
     sent = lab.model.tool_result_sent()
     assert sent.get("is_error") is True
-    # It did not wait for the hook either: the refusal reached the model while
-    # the hook was still undecided.
+    # Nor did it wait for the hook: the refusal reached the model while it was undecided.
     assert lab.model.times[-1] - started < 30
     assert lab.result().is_error is False  # the run itself went on
 
@@ -493,7 +497,7 @@ def test_workflow_prompt_reaches_the_bundled_cli(lab_factory, monkeypatch):
     lab = lab_factory()
 
     def answer(body):
-        text = "final" if "review-final" in _dump(body.get("system")) else "draft"
+        text = "final" if "review-final" in dump(body.get("system")) else "draft"
         return [{"type": "text", "text": text}], "end_turn"
 
     monkeypatch.setattr(lab.model, "answer", answer)
@@ -506,4 +510,4 @@ def test_workflow_prompt_reaches_the_bundled_cli(lab_factory, monkeypatch):
     assert target.run("first") == "DRAFT"
     target.apply({prompt.name: "review-final"})
     assert target.run("second") == "FINAL"
-    assert any("review-draft" in _dump(body.get("system")) for body in lab.model.requests)
+    assert any("review-draft" in dump(body.get("system")) for body in lab.model.requests)

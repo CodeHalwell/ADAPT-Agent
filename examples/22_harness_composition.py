@@ -161,8 +161,7 @@ def main() -> None:
     print(f"spent {result.usage.total_tokens:,} of {limit.tokens:,} tokens in {calls} model calls")
     for step in result.steps:
         print(f"  {step.agent:8} {step.usage.total_tokens:,} tokens")
-    # The same desk with a budget its three agents cannot finish within: the
-    # limit covers every step, so it stops the run part-way through orders.
+    # The limit covers every step, so a tight one stops the run part-way through orders.
     tight = Budget(tokens=1_000)
     stopped = desk(tight).run("My parcel for order 1045 never came. Can I have my money back?")
     print(f"with a budget of {tight.tokens:,} tokens: stopped by {stopped.stop_reason!r}")

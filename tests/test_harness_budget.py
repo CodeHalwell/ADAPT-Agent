@@ -74,7 +74,7 @@ class RecordingGate(GovernanceGate):
         return super().check_tool_call(tool_name, arguments, state=state)
 
 
-def _agent(script: Any, spy: Spy | None = None, **kw: Any) -> tuple[Agent, ScriptedProvider]:
+def make_agent(script: Any, spy: Spy | None = None, **kw: Any) -> tuple[Agent, ScriptedProvider]:
     model = ScriptedProvider(script)
     kw.setdefault("tools", [(spy or Spy()).tool()])
     return Agent(model=model, **kw), model
@@ -127,7 +127,7 @@ class Backup(ScriptedProvider):
     name = "backup"
 
 
-def _answered(messages: list[Any]) -> bool:
+def answered(messages: list[Any]) -> bool:
     """Whether every tool call in ``messages`` has exactly one result, in the
     next message."""
     for place, message in enumerate(messages):
@@ -174,7 +174,7 @@ def test_a_budget_may_limit_tokens_cost_or_both() -> None:
 
 def test_the_agent_takes_only_a_budget() -> None:
     with pytest.raises(TypeError, match="Budget"):
-        _agent([], budget={"tokens": 10})
+        make_agent([], budget={"tokens": 10})
 
 
 def test_the_new_stop_reason_is_listed() -> None:
@@ -196,7 +196,7 @@ def test_a_reply_that_spends_the_budget_has_its_calls_answered_without_running()
         ),
         reply("never sent"),
     ]
-    agent, model = _agent(script, spy, gate=gate, budget=Budget(tokens=100))
+    agent, model = make_agent(script, spy, gate=gate, budget=Budget(tokens=100))
     result = agent.run("go")
 
     assert result.stop_reason == "budget"
@@ -206,7 +206,7 @@ def test_a_reply_that_spends_the_budget_has_its_calls_answered_without_running()
     assert answer.role == "user"
     assert [r.tool_use_id for r in answer.tool_results] == ["a", "b"]
     assert all(r.is_error and "budget was spent" in r.content for r in answer.tool_results)
-    assert _answered(result.messages)
+    assert answered(result.messages)
     assert result.output == "On it."
     assert result.trajectory.tool_names == ["act", "act"]
     assert "not run" in result.trajectory.tool_calls[0].result
@@ -220,7 +220,7 @@ def test_a_run_under_its_budget_carries_on() -> None:
         tool_calls(call_tool("act", {"target": "a"}), usage=(80, 19)),
         reply("Done.", usage=(1, 0)),
     ]
-    agent, model = _agent(script, spy, budget=Budget(tokens=100))
+    agent, model = make_agent(script, spy, budget=Budget(tokens=100))
     result = agent.run("go")
     assert (result.stop_reason, result.output) == ("end_turn", "Done.")
     assert spy.ran == ["a"]
@@ -229,7 +229,7 @@ def test_a_run_under_its_budget_carries_on() -> None:
 
 def test_a_final_answer_ends_the_run_with_its_own_stop_reason() -> None:
     """A reply that ends the run anyway leaves nothing for the budget to stop."""
-    agent, _ = _agent([reply("All done.", usage=(500, 500))], budget=Budget(tokens=10))
+    agent, _ = make_agent([reply("All done.", usage=(500, 500))], budget=Budget(tokens=10))
     result = agent.run("go")
     assert (result.stop_reason, result.output) == ("end_turn", "All done.")
 
@@ -242,16 +242,16 @@ def test_spend_adds_up_over_the_run() -> None:
         tool_calls(call_tool("act", {"target": "c"}), usage=(5, 5)),
         reply("never sent"),
     ]
-    agent, model = _agent(script, spy, budget=Budget(tokens=100))
+    agent, model = make_agent(script, spy, budget=Budget(tokens=100))
     result = agent.run("go")
     assert result.stop_reason == "budget"
     assert spy.ran == ["a", "b"]  # 40, then 90, then 100 tokens spent
     assert len(model.requests) == 3
-    assert _answered(result.messages)
+    assert answered(result.messages)
 
 
 def test_a_paused_turn_is_not_resumed_once_the_budget_is_spent() -> None:
-    agent, model = _agent(
+    agent, model = make_agent(
         [reply("Working.", stop_reason="pause_turn", usage=(100, 0)), reply("never sent")],
         budget=Budget(tokens=50),
     )
@@ -285,7 +285,7 @@ def test_a_summary_call_counts_and_no_turn_follows_once_it_spends_the_budget() -
     assert len(result.summaries) == 1
     assert result.usage.total_tokens == 520
     assert result.messages[-1].role == "user"
-    assert _answered(result.messages)
+    assert answered(result.messages)
 
 
 def test_each_run_has_its_own_budget() -> None:
@@ -295,7 +295,7 @@ def test_each_run_has_its_own_budget() -> None:
         tool_calls(call_tool("act", {"target": "a"}), usage=(100, 0)),
         reply("Two."),
     ]
-    agent, _ = _agent(script, spy, budget=Budget(tokens=150))
+    agent, _ = make_agent(script, spy, budget=Budget(tokens=150))
     session = agent.session()
     assert session.run("first").stop_reason == "end_turn"
     second = session.run("second")
@@ -307,12 +307,12 @@ def test_a_session_carries_on_after_a_budget_stop() -> None:
         tool_calls(call_tool("act", {"target": "a"}, id="a"), usage=(100, 0)),
         reply("Fresh start.", usage=(1, 0)),
     ]
-    agent, model = _agent(script, budget=Budget(tokens=50))
+    agent, model = make_agent(script, budget=Budget(tokens=50))
     session = agent.session()
     assert session.run("first").stop_reason == "budget"
     assert session.run("second").output == "Fresh start."
     sent = list(model.requests[1].messages)
-    assert _answered(sent)
+    assert answered(sent)
     assert sent[2].tool_results[0].tool_use_id == "a"
 
 
@@ -326,7 +326,7 @@ def test_a_cost_budget_stops_the_run_once_spent(priced: None) -> None:
         tool_calls(call_tool("act", {"target": "b"}), usage=(0, MTOK // 4)),  # $0.50
         reply("never sent"),
     ]
-    agent, model = _agent(script, spy, budget=Budget(cost=1.5))
+    agent, model = make_agent(script, spy, budget=Budget(cost=1.5))
     result = agent.run("go")
     assert result.stop_reason == "budget"
     assert spy.ran == ["a"]
@@ -341,7 +341,7 @@ def test_the_cost_is_priced_for_the_model_the_run_asks_for(priced: None) -> None
     spy = Spy()
     turn = tool_calls(call_tool("act", {"target": "a"}), usage=(MTOK, 0))
     script = [ModelResponse(turn.content, turn.stop_reason, usage=turn.usage, model="snap-1")]
-    agent, _ = _agent([*script, reply("never sent")], spy, budget=Budget(cost=1.0))
+    agent, _ = make_agent([*script, reply("never sent")], spy, budget=Budget(cost=1.0))
     result = agent.run("go")
     assert (result.stop_reason, result.model, spy.ran) == ("budget", "snap-1", [])
     assert result.cost_usd == pytest.approx(1.0)
@@ -355,7 +355,7 @@ def test_usage_a_hook_reports_is_priced_by_the_run(priced: None) -> None:
         return tool_calls(call_tool("act", {"target": "a"}), usage=(MTOK, 0))
 
     spy = Spy()
-    agent, model = _agent([], spy, hooks=Hooks(before_model=cached), budget=Budget(cost=1.0))
+    agent, model = make_agent([], spy, hooks=Hooks(before_model=cached), budget=Budget(cost=1.0))
     result = agent.run("go")
     assert (result.stop_reason, spy.ran, model.requests) == ("budget", [], [])
     assert result.cost_usd == pytest.approx(1.0)
@@ -363,15 +363,15 @@ def test_usage_a_hook_reports_is_priced_by_the_run(priced: None) -> None:
 
 def test_a_cost_budget_needs_a_price_for_the_model(unpriced: None) -> None:
     with pytest.raises(ValueError, match="no price is known for model 'scripted'"):
-        _agent([], budget=Budget(cost=1.0))
-    _agent([], budget=Budget(tokens=10))  # a token budget needs no price
+        make_agent([], budget=Budget(cost=1.0))
+    make_agent([], budget=Budget(tokens=10))  # a token budget needs no price
     set_model_prices({"*": (1.0, 1.0)})
-    _agent([], budget=Budget(cost=1.0))  # a default price is a price
+    make_agent([], budget=Budget(cost=1.0))  # a default price is a price
 
 
 def test_a_cost_budget_is_checked_again_when_a_run_starts(priced: None) -> None:
     """A tuned config can change the model after the agent was built."""
-    agent, model = _agent([reply("never sent")], budget=Budget(cost=1.0))
+    agent, model = make_agent([reply("never sent")], budget=Budget(cost=1.0))
     OptimizableAgent.from_agent(agent).apply({"agent.model": "unpriced-model"})
     with pytest.raises(ValueError, match="no price is known for model 'unpriced-model'"):
         agent.run("go")
@@ -387,7 +387,7 @@ def test_a_cost_budget_is_checked_again_when_a_run_starts(priced: None) -> None:
 
 
 def test_a_price_removed_since_the_agent_was_built_stops_the_run_starting(priced: None) -> None:
-    agent, model = _agent([reply("never sent")], budget=Budget(cost=1.0))
+    agent, model = make_agent([reply("never sent")], budget=Budget(cost=1.0))
     clear_model_prices()
     with pytest.raises(ValueError, match="no price is known for model 'scripted'"):
         agent.run("go")
@@ -411,12 +411,12 @@ def test_a_cost_that_turns_unknown_mid_run_stops_the_run(priced: None) -> None:
         tool_calls(call_tool("forget", {"target": "b"}), usage=(10, 0)),
         reply("never sent"),
     ]
-    agent, model = _agent(script, tools=[forget], budget=Budget(cost=100.0))
+    agent, model = make_agent(script, tools=[forget], budget=Budget(cost=100.0))
     result = agent.run("go")
     assert result.stop_reason == "budget"
     assert ran == ["a"]
     assert len(model.requests) == 2
-    assert _answered(result.messages)
+    assert answered(result.messages)
 
 
 @pytest.mark.parametrize("budget", [Budget(tokens=1_000_000), Budget(cost=100.0)])
@@ -431,7 +431,7 @@ def test_a_call_that_reports_no_usage_stops_the_run(priced: None, budget: Budget
     assert spy.ran == []
     assert len(model.requests) == 1
     assert "budget was spent" in result.messages[-1].tool_results[0].content
-    assert _answered(result.messages)
+    assert answered(result.messages)
 
 
 def test_a_run_without_a_budget_is_not_stopped_by_missing_usage() -> None:
@@ -450,7 +450,7 @@ def test_a_cached_answer_from_a_hook_costs_nothing() -> None:
         return next(calls, None)
 
     spy = Spy()
-    agent, model = _agent(
+    agent, model = make_agent(
         [reply("Done.", usage=(1, 1))],
         spy,
         hooks=Hooks(before_model=cached),
@@ -483,7 +483,7 @@ def test_a_reply_the_provider_rejected_counts_though_the_run_fails(tmp_path: Pat
     """The provider reported the call's usage before it rejected the answer:
     billed all the same, so counted, though the run ends with the error."""
     log = RunLog(tmp_path / "runs.jsonl")
-    agent, _ = _agent([rejected(150, 50)], budget=Budget(tokens=1000), run_log=log)
+    agent, _ = make_agent([rejected(150, 50)], budget=Budget(tokens=1000), run_log=log)
     with pytest.raises(ProviderResponseError):
         agent.run("go")
     (line,) = Path(log.path).read_text(encoding="utf-8").splitlines()
@@ -495,7 +495,7 @@ def test_a_retry_after_a_rejected_reply_counts_both_calls() -> None:
     spy = Spy()
     script = [rejected(30, 10), tool_calls(call_tool("act", {"target": "a"}), usage=(20, 5))]
     script.append(reply("Done.", usage=(1, 0)))
-    agent, model = _agent(script, spy, retry=RETRY_ALL, budget=Budget(tokens=1000))
+    agent, model = make_agent(script, spy, retry=RETRY_ALL, budget=Budget(tokens=1000))
     result = agent.run("go")
     assert (result.stop_reason, result.output, spy.ran) == ("end_turn", "Done.", ["a"])
     assert len(model.requests) == 3
@@ -504,7 +504,7 @@ def test_a_retry_after_a_rejected_reply_counts_both_calls() -> None:
 
 def test_no_retry_is_tried_once_a_rejected_reply_spends_the_budget() -> None:
     script = [rejected(150, 50), reply("never sent")]
-    agent, model = _agent(script, retry=RETRY_ALL, budget=Budget(tokens=100))
+    agent, model = make_agent(script, retry=RETRY_ALL, budget=Budget(tokens=100))
     result = agent.run("go")
     assert result.stop_reason == "budget"
     assert len(model.requests) == 1
@@ -513,7 +513,7 @@ def test_no_retry_is_tried_once_a_rejected_reply_spends_the_budget() -> None:
 
 def test_no_fallback_is_tried_once_a_rejected_reply_spends_the_budget() -> None:
     backup = Backup([reply("never sent")])
-    agent, model = _agent(
+    agent, model = make_agent(
         [rejected(150, 50)],
         retry=RetryPolicy(attempts=1, is_transient=lambda exc: True),
         fallbacks=[backup],
@@ -536,7 +536,7 @@ def test_a_hook_cannot_call_the_model_again_once_a_rejected_reply_spends_the_bud
         except ProviderResponseError:
             return call_next()
 
-    agent, model = _agent(
+    agent, model = make_agent(
         [rejected(15, 5), reply("never sent")],
         hooks=Hooks(around_model=again),
         budget=Budget(tokens=10),
@@ -551,7 +551,7 @@ def test_a_hook_cannot_call_the_model_again_once_a_rejected_reply_spends_the_bud
 
 
 def test_a_streamed_budget_stop_shows_the_text_and_answers_each_call() -> None:
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [
             tool_calls(call_tool("act", {"target": "secret"}, id="a"), text="On it.", usage=(9, 1)),
             reply("never sent"),

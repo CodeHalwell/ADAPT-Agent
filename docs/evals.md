@@ -3,7 +3,8 @@
 ADAPT-Agent runs **evals** -- scoring an agent against a golden dataset of
 inputs and expected outputs -- for agents built with **LangGraph, Microsoft
 Agent Framework, Google ADK, Pydantic AI**, CrewAI, the OpenAI Agents SDK, the
-Claude Agent SDK, or plain Python callables. Three kinds of scoring compose
+Claude Agent SDK, the library's own [harness](harness.md), or plain Python
+callables. Three kinds of scoring compose
 freely:
 
 * **Deterministic checks** against a specific output: exact / contained text,
@@ -91,7 +92,7 @@ Each old behaviour is still one option away.
 | --- | --- | --- |
 | `exact_match` | punctuation stripped only from token edges; NFKC + case-folding | every symbol erased, so `-5` = `5`, `<=` = `>=`, `C++` = `C`, `$100` = `100%` (`exact_match(punctuation="all")`) |
 | `contains` | word-boundary match | substring (`contains(word_boundary=False)`; also the default with `normalize=False`) |
-| `numeric_close` | `which="auto"`: the number after the last answer marker (`answer`, `result`, `total`, `=`), else the last number; reads `.5`, `1e3`, `1,000`, `3,14`, Unicode digits | the first number (`numeric_close(which="first")`); `"any"` passes if any number matches |
+| `numeric_close` | `which="auto"`: the number after the last answer marker (`answer`, `result`, `total`, `final`, `=`, `≈`, `is:`), else the last number; reads `.5`, `1e3`, `1,000`, `3,14`, Unicode digits | the first number (`numeric_close(which="first")`); `"any"` passes if any number matches |
 | `regex_match` | a row with no pattern (`expected` empty/`None`) is an **error**, not a pass; row patterns over 512 characters or with nested quantifiers/alternation under a quantifier (`(a+)+`, `(a\|aa)+`) are refused | the empty pattern matched everything (1.0); `(a+)+$` could hang the run |
 | `json_subset` | recursive subset, strict bool/int, fenced/embedded JSON parsed | flat equality per key (`json_subset(strict_types=False)` for loose types) |
 | any metric | a NaN / infinite score is an **error for that row** (`report.n_metric_errors`, `result.metric_errors`) | NaN was clamped to **1.0** |
@@ -272,13 +273,14 @@ judge = ClaudeJudge(timeout=60, retry=RetryPolicy(attempts=3, deadline=180))
 ```
 
 In a training config these are `judge.timeout` and `judge.retry_deadline`.
-The Bedrock and Cohere providers switch their SDK's own retries off
-(`sdk_max_retries=0`) so attempts are not multiplied; raise it if you prefer
+The Anthropic, OpenAI-family, Bedrock and Cohere providers switch their SDK's
+own retries off (`sdk_max_retries=0`) so attempts are not multiplied; raise it if you prefer
 the SDK to retry.
 
 **Provider defaults worth knowing.** `anthropic`, `openai`, `gemini`,
 `mistral`, `cohere` and `bedrock` have a default model
-(`providers.DEFAULT_MODELS`). `azure_openai`, `groq`, `together`,
+(`providers.DEFAULT_MODELS`; `openai_responses`, the same models through the
+Responses API, uses `openai`'s). `azure_openai`, `groq`, `together`,
 `openrouter`, `ollama` and `huggingface` do not -- their catalogues are a
 deployment name, a gateway, or whatever is installed -- so pass `model=` (or
 `judge.model` in a config); a guessed id would fail every call. The gateway
@@ -350,8 +352,8 @@ backing off from 429s. In a config: `judge.requests_per_minute`,
 `judge.tokens_per_minute`.
 
 **Async.** `await provider.acomplete(prompt)` uses the vendor's async client
-for Anthropic and the OpenAI family (OpenAI, Azure, Groq, Together,
-OpenRouter, Ollama); other providers, and a provider you gave only a sync
+for Anthropic and the OpenAI family (OpenAI, by either API, Azure, Groq,
+Together, OpenRouter, Ollama); other providers, and a provider you gave only a sync
 `client=`, run the call on a worker thread.
 
 ## Framework notes
@@ -459,6 +461,22 @@ report = evaluate_agent(options, "golden.jsonl")                 # needs claude-
 
 runner = claude_agent_runner(options)   # same machinery, explicit
 ```
+
+### ADAPT-Agent harness
+
+An `Agent` from `adapt_agent.harness`, or a composition of them, is passed
+straight in:
+
+```python
+report = evaluate_agent(agent, "golden.jsonl", deps=my_deps)   # deps= is optional
+```
+
+`deps=` reaches every run the evaluation makes and is never recorded; any other
+kind of agent raises `TypeError`. A run that pauses for a person
+(`stop_reason="awaiting_approval"`) is not a finished run: its row fails with
+`RunPausedError`, scores 0, and is never retried or excused as transient. See
+[Evaluation and optimisation](harness.md#evaluation-and-optimisation) on the
+harness page.
 
 ## Output extraction
 
@@ -590,7 +608,7 @@ model or a dataclass — becomes a dict, and a JSON string is parsed back into a
 object (including a fenced ```` ```json ```` block). Non-JSON text degrades to
 text rather than erroring.
 
-Two shapes need naming, because both used to score 0.0 across the board:
+Three shapes need naming, because each used to score 0.0 across the board:
 
 - A **LangGraph** graph built with `response_format=` returns a *state*, not an
   answer — a real run's keys are exactly `["messages", "structured_response"]`.
@@ -612,11 +630,11 @@ Two shapes need naming, because both used to score 0.0 across the board:
 
 `extract_output_text` leaves a declared output **unchanged** — it is not a
 wrapper around text — which is what lets a per-row `field_match` still see its
-fields on the `checks` path, where the row decides the metric at runtime and
-text extraction is therefore the one in force.
+fields when `checks` is mixed with a plain text metric and text extraction is
+therefore the one in force.
 
 `evaluate_agent` selects it automatically when **every** metric is structural
-(`json_subset`, `field_match`); mixing in a text metric keeps text extraction,
+(`json_subset`, `field_match`, `checks`); mixing in a text metric keeps text extraction,
 because a dict scores 0.0 against `exact_match`.
 
 `field_match(field, check="exact_match", missing=0.0, **options)` scores one
@@ -683,6 +701,7 @@ extractor:
 | Google ADK | event stream: `content.parts[*].function_call` / `function_response` |
 | Microsoft Agent Framework | `AgentResponse.messages[*].contents` of type `function_call` / `function_result` |
 | Claude Agent SDK | message stream: `ToolUseBlock` in `AssistantMessage`, `ToolResultBlock` in replies |
+| ADAPT-Agent [harness](harness.md) | `RunResult.trajectory`, as recorded: refused calls and the step count included |
 | OpenAI chat completions | assistant `tool_calls` (`function.name` / `function.arguments`), `role: "tool"` replies |
 | Your own agent | return `{"output": ..., "tool_calls": [{"name": ..., "arguments": {...}, "result": ...}], "steps": 3}` |
 
@@ -754,9 +773,10 @@ usage_cost("my-agent-model", {"input_tokens": 1200, "output_tokens": 300})   # 0
 A model with no price (and no `"*"` entry) has no `cost_usd` rather than a
 cost of zero, so an unpriced run cannot slip under a budget unnoticed. An
 agent result is priced by the `model` it names, when it names one.
-When a judge's provider exposes `last_usage`, its tokens are added as
-`judge_input_tokens` etc. -- on the serial path only, since with concurrent
-rows the provider's last call may belong to another row.
+A judge's tokens are added as `judge_input_tokens` etc. The built-in providers
+keep them per thread, so this holds at any concurrency; a provider of your own
+that only exposes `last_usage` is read on the serial path alone, since with
+concurrent rows its last call may belong to another row.
 
 ## What counts as "transient"
 
@@ -801,9 +821,9 @@ computed over a subset `PARTIAL` next to the number.
 | `1` | could not run: bad arguments, the target / dataset / judge failed to load, an empty dataset |
 | `2` | command-line usage error (from argparse) |
 | `3` | `--fail-under` missed |
-| `4` | `--fail-on-error`: a row errored (agent raised, or a metric failed) -- **and always** when every row errored |
+| `4` | `--fail-on-error`: a row errored (agent raised, or a metric failed) -- **and always** when every row errored, or a metric failed on every row |
 | `5` | `--fail-on-incomplete`: rows were dropped as transient -- **and always** when every row was |
-| `6` | `--fail-on-regression`: worse than `--baseline` |
+| `6` | `--fail-on-regression`: worse than `--baseline`; or `--fail-on-missing`: baseline rows or metrics are gone |
 
 When several gates fail the most severe code wins (4, then 5, 3, 6), and every
 failure is printed.

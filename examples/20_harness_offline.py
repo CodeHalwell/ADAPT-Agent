@@ -131,8 +131,7 @@ def one_governed_run() -> None:
     )
     print(f"the model saw, for the planted note: {shown}")
     print(f"tools called, refused ones included: {result.trajectory.tool_names}")
-    # No price is known for a scripted model, so the cost is None -- never 0.0,
-    # which a budget would read as free.
+    # No price is known for a scripted model: the cost is None, never 0.0, which reads as free.
     print(f"tokens: {result.usage.total_tokens}, cost: {result.cost_usd}")
 
 

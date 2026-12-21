@@ -23,16 +23,16 @@ def pyproject() -> dict:
     return tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
 
-def _extras(pyproject: dict) -> dict[str, list[str]]:
+def read_extras(pyproject: dict) -> dict[str, list[str]]:
     return pyproject["project"]["optional-dependencies"]
 
 
-def _req_name(req: str) -> str:
+def req_name(req: str) -> str:
     return re.split(r"[\s<>=!~\[;]", req.strip(), maxsplit=1)[0].lower().replace("_", "-")
 
 
 def test_extras_named_in_docs_exist(pyproject) -> None:
-    extras = set(_extras(pyproject))
+    extras = set(read_extras(pyproject))
     named: set[str] = set()
     for doc in [ROOT / "README.md", ROOT / "CONTRIBUTING.md", *(ROOT / "docs").glob("*.md")]:
         for group in re.findall(r"adapt-agent\[([^\]]+)\]", doc.read_text(encoding="utf-8")):
@@ -44,9 +44,9 @@ def test_extras_named_in_docs_exist(pyproject) -> None:
 
 def test_no_extra_depends_on_the_agent_framework_meta_package(pyproject) -> None:
     """`agent-framework` pulls ~200 packages and a pre-release pin uv will not resolve."""
-    for extra, reqs in _extras(pyproject).items():
+    for extra, reqs in read_extras(pyproject).items():
         for req in reqs:
-            assert _req_name(req) != "agent-framework", (
+            assert req_name(req) != "agent-framework", (
                 f"extra {extra!r} requires the agent-framework meta-package; "
                 "use agent-framework-core"
             )
@@ -63,7 +63,7 @@ def test_every_framework_extra_has_a_real_floor(pyproject) -> None:
         "openai-agents",
         "claude-agent",
     ):
-        for req in _extras(pyproject)[extra]:
+        for req in read_extras(pyproject)[extra]:
             assert ">=" in req, f"{extra}: {req!r} has no lower bound"
             floor = req.split(">=", 1)[1].split(",", 1)[0].strip()
             assert tuple(int(p) for p in floor.split(".")[:2]) >= (
@@ -73,7 +73,7 @@ def test_every_framework_extra_has_a_real_floor(pyproject) -> None:
 
 
 def test_all_extra_only_references_defined_extras(pyproject) -> None:
-    extras = _extras(pyproject)
+    extras = read_extras(pyproject)
     (spec,) = extras["all"]
     inner = re.search(r"\[([^\]]+)\]", spec)
     assert inner is not None
@@ -125,7 +125,7 @@ def test_license_is_declared_the_pep_639_way(pyproject) -> None:
     assert (ROOT / "LICENSE").is_file()
     assert not [c for c in project["classifiers"] if c.startswith("License ::")]
     (setuptools_req,) = [
-        r for r in pyproject["build-system"]["requires"] if _req_name(r) == "setuptools"
+        r for r in pyproject["build-system"]["requires"] if req_name(r) == "setuptools"
     ]
     floor = int(setuptools_req.split(">=", 1)[1].split(".", 1)[0])
     assert floor >= 77, "PEP 639 license metadata needs setuptools >= 77"
@@ -142,13 +142,13 @@ def test_the_package_is_described_as_what_it_is(pyproject) -> None:
 
 def test_judge_provider_extras_exist_and_are_bounded(pyproject) -> None:
     """A judge needs its provider's SDK; without an extra there is no install story."""
-    extras = _extras(pyproject)
+    extras = read_extras(pyproject)
     expected = {"anthropic": "anthropic", "openai": "openai", "gemini": "google-genai"}
     for extra, package in expected.items():
         reqs = extras[extra]
         assert reqs, extra
         for req in reqs:
-            assert _req_name(req) == package
+            assert req_name(req) == package
             assert ">=" in req, f"{extra}: {req!r} has no lower bound"
     (umbrella,) = extras["judges"]
     inner = re.search(r"\[([^\]]+)\]", umbrella)
@@ -158,8 +158,8 @@ def test_judge_provider_extras_exist_and_are_bounded(pyproject) -> None:
 
 def test_the_regex_extra_installs_the_engine_the_metric_imports(pyproject) -> None:
     """`regex_match` bounds a row-supplied pattern by time only when `regex` is importable."""
-    (req,) = _extras(pyproject)["regex"]
-    assert _req_name(req) == "regex" and ">=" in req
+    (req,) = read_extras(pyproject)["regex"]
+    assert req_name(req) == "regex" and ">=" in req
     source = (ROOT / "adapt_agent" / "optimization" / "metrics.py").read_text(encoding="utf-8")
     assert 'import_module("regex")' in source
 
@@ -167,15 +167,15 @@ def test_the_regex_extra_installs_the_engine_the_metric_imports(pyproject) -> No
 def test_provider_import_errors_name_a_package_an_extra_installs(pyproject) -> None:
     """The ImportError a missing SDK raises must point at something installable."""
     source = (ROOT / "adapt_agent" / "optimization" / "providers.py").read_text(encoding="utf-8")
-    extras = _extras(pyproject)
+    extras = read_extras(pyproject)
     for extra in ("anthropic", "openai"):
         req = extras[extra][0]
-        assert f"import {_req_name(req)}" in source
+        assert f"import {req_name(req)}" in source
 
 
 def test_formatter_and_linter_pins_agree_with_pre_commit(pyproject) -> None:
     """CI's `black --check` and the pre-commit hook must be the same formatter."""
-    dev = {_req_name(r): r for r in _extras(pyproject)["dev"]}
+    dev = {req_name(r): r for r in read_extras(pyproject)["dev"]}
     text = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
 
     def hook_rev(repo: str) -> tuple[int, ...]:
@@ -231,19 +231,19 @@ def test_the_pypi_readme_has_no_relative_links_or_images() -> None:
 
 
 def test_gemini_extra_uses_one_sdk_floor(pyproject) -> None:
-    assert _extras(pyproject)["gemini"] == ["google-genai>=3.0"]
+    assert read_extras(pyproject)["gemini"] == ["google-genai>=3.0"]
 
 
 # --- test configuration and workflow structure --------------------------------
 
 
-def _workflow(name: str) -> dict:
+def read_workflow(name: str) -> dict:
     import yaml
 
     return yaml.safe_load((ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8"))
 
 
-def _triggers(workflow: dict) -> dict:
+def triggers(workflow: dict) -> dict:
     # YAML 1.1 reads the bare key `on` as the boolean True.
     return workflow.get("on") or workflow[True]
 
@@ -262,13 +262,13 @@ def test_warnings_are_errors_and_unknown_markers_are_refused(pyproject: dict) ->
 
 
 def test_the_minimum_framework_versions_job_gates_the_build() -> None:
-    jobs = _workflow("ci.yml")["jobs"]
+    jobs = read_workflow("ci.yml")["jobs"]
     assert "continue-on-error" not in jobs["frameworks-floor"]
     assert "continue-on-error" not in jobs["frameworks"]
 
 
 def test_ci_audits_dependencies_and_runs_on_other_operating_systems() -> None:
-    jobs = _workflow("ci.yml")["jobs"]
+    jobs = read_workflow("ci.yml")["jobs"]
     audit = " ".join(step.get("run", "") for step in jobs["audit"]["steps"])
     assert "pip-audit" in audit and "--strict" in audit
     systems = jobs["test-os"]["strategy"]["matrix"]["os"]
@@ -276,8 +276,8 @@ def test_ci_audits_dependencies_and_runs_on_other_operating_systems() -> None:
 
 
 def test_the_docs_workflow_never_deploys_from_a_pull_request() -> None:
-    workflow = _workflow("docs.yml")
-    assert {"pull_request", "workflow_call", "workflow_dispatch"} <= set(_triggers(workflow))
+    workflow = read_workflow("docs.yml")
+    assert {"pull_request", "workflow_call", "workflow_dispatch"} <= set(triggers(workflow))
     assert workflow["permissions"] == {"contents": "read"}
     deploy = workflow["jobs"]["deploy"]
     assert "pull_request" in deploy["if"] and "needs.build.outputs.pages" in deploy["if"]
@@ -292,19 +292,19 @@ def test_the_docs_workflow_never_deploys_from_a_pull_request() -> None:
 
 
 def test_a_release_publishes_the_docs_only_after_pypi() -> None:
-    docs = _workflow("release.yml")["jobs"]["docs"]
+    docs = read_workflow("release.yml")["jobs"]["docs"]
     assert docs["uses"] == "./.github/workflows/docs.yml"
     assert "publish-pypi" in docs["needs"]
     assert "prerelease" in docs["if"]
     # Nothing that publishes the package may wait for the docs.
-    for name, job in _workflow("release.yml")["jobs"].items():
+    for name, job in read_workflow("release.yml")["jobs"].items():
         needs = job.get("needs", [])
         needs = [needs] if isinstance(needs, str) else needs
         assert "docs" not in needs, f"{name} must not depend on the docs job"
 
 
 def test_code_scanning_has_only_the_permissions_it_needs() -> None:
-    workflow = _workflow("codeql.yml")
+    workflow = read_workflow("codeql.yml")
     assert workflow["permissions"] == {"contents": "read"}
     (job,) = workflow["jobs"].values()
     assert job["permissions"]["security-events"] == "write"

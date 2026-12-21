@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 import adapt_agent
-from adapt_agent.optimization.optimizers import _callable_signature
+from adapt_agent.optimization.optimizers import callable_signature
 
 PACKAGE_ROOT = Path(adapt_agent.__file__).resolve().parent.parent
 
@@ -29,13 +29,13 @@ def score(output, expected):
 """
 
 
-def _define(source: str, *, filename: str, leading_lines: int = 0):
+def define(source: str, *, filename: str, leading_lines: int = 0):
     namespace = {"__name__": "user_metrics"}
     exec(compile("\n" * leading_lines + source, filename, "exec"), namespace)
     return namespace["score"]
 
 
-def _env(**extra: str) -> dict[str, str]:
+def make_env(**extra: str) -> dict[str, str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(PACKAGE_ROOT), env.get("PYTHONPATH")]))
     env.update(extra)
@@ -43,9 +43,9 @@ def _env(**extra: str) -> dict[str, str]:
 
 
 def test_the_signature_ignores_where_the_code_lives():
-    here = _define(METRIC, filename="/work/metrics.py")
-    moved = _define(METRIC, filename="/tmp/ipykernel_4242/cell.py", leading_lines=7)
-    assert _callable_signature(here) == _callable_signature(moved)
+    here = define(METRIC, filename="/work/metrics.py")
+    moved = define(METRIC, filename="/tmp/ipykernel_4242/cell.py", leading_lines=7)
+    assert callable_signature(here) == callable_signature(moved)
 
 
 @pytest.mark.parametrize(
@@ -64,34 +64,37 @@ def test_the_signature_ignores_where_the_code_lives():
     ],
 )
 def test_the_signature_still_sees_a_change_to_the_scoring_code(changed):
-    assert _callable_signature(_define(METRIC, filename="m.py")) != _callable_signature(
-        _define(changed, filename="m.py")
+    assert callable_signature(define(METRIC, filename="m.py")) != callable_signature(
+        define(changed, filename="m.py")
     )
 
 
 @pytest.mark.slow
 def test_the_harness_signature_is_the_same_in_every_process(tmp_path):
+    """Three processes agree, though their different hash seeds reorder sets.
+
+    They share a fresh bytecode cache, so the first compiles every module
+    from source and the others load them from ``.pyc``.
+    """
     (tmp_path / "user_metrics.py").write_text(METRIC)
     script = textwrap.dedent("""
         import user_metrics
         from adapt_agent.optimization import EvaluationHarness, Metric
         from adapt_agent.optimization.metrics import available_metric_names, get_metric
-        from adapt_agent.optimization.optimizers import _harness_signature
+        from adapt_agent.optimization.optimizers import harness_signature
 
         metrics = [
             get_metric(name) for name in available_metric_names() if name != "field_match"
         ]
         metrics.append(Metric("mine", user_metrics.score))
-        print(_harness_signature(EvaluationHarness(metrics, primary_metric="mine")))
+        print(harness_signature(EvaluationHarness(metrics, primary_metric="mine")))
         """)
-    # A fresh bytecode cache: the first run compiles every module from source,
-    # the second loads them from .pyc. Different hash seeds reorder sets.
     cache = tmp_path / "pycache"
     signatures = {
         subprocess.run(
             [sys.executable, "-c", script],
             cwd=tmp_path,
-            env=_env(PYTHONHASHSEED=seed, PYTHONPYCACHEPREFIX=str(cache)),
+            env=make_env(PYTHONHASHSEED=seed, PYTHONPYCACHEPREFIX=str(cache)),
             capture_output=True,
             text=True,
             timeout=120,
@@ -139,7 +142,7 @@ def test_a_crashed_run_resumes_after_an_unrelated_edit(tmp_path):
     def run(checkpoint: str, **env: str) -> subprocess.CompletedProcess:
         return subprocess.run(
             [sys.executable, str(script), str(tmp_path / checkpoint)],
-            env=_env(**env),
+            env=make_env(**env),
             capture_output=True,
             text=True,
             timeout=120,
@@ -147,8 +150,7 @@ def test_a_crashed_run_resumes_after_an_unrelated_edit(tmp_path):
 
     clean = run("clean.jsonl")
     assert clean.returncode == 0, clean.stderr
-    # Late enough that more than one evaluation is stored: the first is always
-    # measured again to check that it reproduces.
+    # Late enough to store several evaluations: the first is always re-measured to check it.
     assert run("resume.jsonl", CRASH_AT="40").returncode == 3
     script.write_text("# Retrying after the crash.\n\n" + SCRIPT)
     resumed = run("resume.jsonl")

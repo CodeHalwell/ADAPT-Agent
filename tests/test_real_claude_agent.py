@@ -8,7 +8,10 @@ objects, the callbacks are called with inputs shaped exactly like the SDK's
 against the SDK's output TypedDicts -- so a key the SDK renames fails here.
 
 The last section goes one step further and drives the SDK's own client and
-control protocol against a stand-in for the CLI process.
+control protocol against a stand-in for the CLI process: the hooks are
+registered by the real ``initialize`` request and invoked by real
+``hook_callback`` / ``can_use_tool`` requests, and what is checked is what the
+SDK writes back on the wire. Only the CLI process on the other end is replaced.
 
 What is NOT verified here: how the CLI acts on these outputs (that ``deny``
 stops a tool, that ``updatedToolOutput`` reaches the model, that a hook timeout
@@ -44,10 +47,13 @@ BASE = {"session_id": "s1", "transcript_path": "/tmp/t.jsonl", "cwd": "/work"}
 # -- SDK-contract helpers ---------------------------------------------------------------
 
 
-def _hints(td: Any) -> dict[str, Any]:
-    # typing_extensions' version strips its own ``NotRequired`` wrapper; on
-    # Python 3.13 the standard one leaves it in place and the literal's values
-    # are then one level further down.
+def hints(td: Any) -> dict[str, Any]:
+    """The type hints of a TypedDict, through ``typing_extensions``.
+
+    typing_extensions' version strips its own ``NotRequired`` wrapper; on
+    Python 3.13 the standard one leaves it in place and the literal's values
+    are then one level further down.
+    """
     import typing_extensions
 
     return typing_extensions.get_type_hints(td)
@@ -55,25 +61,25 @@ def _hints(td: Any) -> dict[str, Any]:
 
 def assert_conforms(output: dict[str, Any], event: str) -> None:
     """``output`` uses only keys the SDK's typed contract defines, with legal values."""
-    allowed = set(_hints(sdk_types.SyncHookJSONOutput))
+    allowed = set(hints(sdk_types.SyncHookJSONOutput))
     assert set(output) <= allowed, f"unknown top-level keys {set(output) - allowed}"
     if "decision" in output:
         assert output["decision"] in typing.get_args(
-            _hints(sdk_types.SyncHookJSONOutput)["decision"]
+            hints(sdk_types.SyncHookJSONOutput)["decision"]
         )
     specific = output.get("hookSpecificOutput")
     if specific is None:
         return
     by_name = {
-        typing.get_args(_hints(td)["hookEventName"])[0]: td
+        typing.get_args(hints(td)["hookEventName"])[0]: td
         for td in typing.get_args(sdk_types.HookSpecificOutput)
     }
     td = by_name[specific["hookEventName"]]
     assert specific["hookEventName"] == event
-    assert set(specific) <= set(_hints(td)), f"unknown keys for {event}"
+    assert set(specific) <= set(hints(td)), f"unknown keys for {event}"
     assert td.__required_keys__ <= set(specific)
     if "permissionDecision" in specific:
-        legal = typing.get_args(_hints(td)["permissionDecision"])
+        legal = typing.get_args(hints(td)["permissionDecision"])
         assert specific["permissionDecision"] in legal
 
 
@@ -318,16 +324,16 @@ def test_report_only_lets_everything_through_but_records_it() -> None:
 # -- PostToolUse: withhold, shape-preserving ------------------------------------------------------
 
 
-def _strings(value: Any) -> Iterator[str]:
+def strings(value: Any) -> Iterator[str]:
     if isinstance(value, str):
         yield value
     elif isinstance(value, dict):
         for key, item in value.items():
             yield str(key)
-            yield from _strings(item)
+            yield from strings(item)
     elif isinstance(value, list):
         for item in value:
-            yield from _strings(item)
+            yield from strings(item)
 
 
 def test_a_poisoned_result_is_replaced_not_merely_flagged() -> None:
@@ -337,9 +343,8 @@ def test_a_poisoned_result_is_replaced_not_merely_flagged() -> None:
     assert_conforms(out, "PostToolUse")
     assert out["decision"] == "block" and "[assistant]" in out["reason"]
     replacement = out["hookSpecificOutput"]["updatedToolOutput"]
-    assert not any(POISON in text for text in _strings(replacement))
-    # Same shape, benign sibling untouched: the SDK keeps the original when a
-    # built-in tool's replacement does not match its schema.
+    assert not any(POISON in text for text in strings(replacement))
+    # Same shape, benign sibling untouched: the SDK drops a replacement off the tool's schema.
     assert replacement["content"][1] == {"type": "text", "text": "ok"}
     assert [b["type"] for b in replacement["content"]] == ["text", "text"]
 
@@ -360,7 +365,7 @@ def test_a_poisoned_key_is_withheld_too() -> None:
     hooks = ca.governance_hooks(firewall=firewall())
     out = post(hooks, "Fetch", {POISON: "x", "fine": "y"})
     replacement = out["hookSpecificOutput"]["updatedToolOutput"]
-    assert not any(POISON in text for text in _strings(replacement))
+    assert not any(POISON in text for text in strings(replacement))
     assert replacement["fine"] == "y"
 
 
@@ -380,11 +385,11 @@ class _Boom(PolicyEnforcer):
         raise RuntimeError("enforcer down")
 
 
-def _raises() -> dict[str, Any]:
+def raises() -> dict[str, Any]:
     raise RuntimeError("state store down")
 
 
-@pytest.mark.parametrize("source", [_raises, None], ids=["state-callable", "enforcer"])
+@pytest.mark.parametrize("source", [raises, None], ids=["state-callable", "enforcer"])
 def test_a_hook_that_cannot_decide_blocks_on_every_governed_event(source: Any) -> None:
     kwargs: dict[str, Any] = {"state": source} if source else {"policy_enforcer": _Boom()}
     hooks = ca.governance_hooks(firewall=firewall(), **kwargs)
@@ -404,7 +409,7 @@ def test_a_hook_that_cannot_decide_blocks_on_every_governed_event(source: Any) -
 
 
 def test_an_audit_hook_that_fails_does_not_block_anything() -> None:
-    hooks = ca.governance_hooks(firewall=firewall(), events=("SubagentStart",), state=_raises)
+    hooks = ca.governance_hooks(firewall=firewall(), events=("SubagentStart",), state=raises)
     assert call(hooks, "SubagentStart", agent_id="a", agent_type="t") == {}
 
 
@@ -499,7 +504,7 @@ def test_can_use_tool_never_lets_inner_override_a_block_and_rescreens_rewrites()
 
 
 def test_can_use_tool_failures_deny_and_report_only_allows() -> None:
-    broken = ca.governance_can_use_tool(firewall=firewall(), state=_raises)
+    broken = ca.governance_can_use_tool(firewall=firewall(), state=raises)
     assert isinstance(permit(broken, "Bash", {}), sdk.PermissionResultDeny)
 
     async def explode(tool: str, tool_input: dict[str, Any], context: Any) -> Any:
@@ -567,7 +572,7 @@ def test_native_tool_options_expand_the_blanket_mcp_deny_or_refuse_it() -> None:
 # -- the adapter on real SDK messages -----------------------------------------------------------------
 
 
-def _messages(*texts: str) -> list[Any]:
+def messages(*texts: str) -> list[Any]:
     return [sdk.AssistantMessage(content=[sdk.TextBlock(text=t)], model="m") for t in texts] + [
         sdk.ResultMessage(
             subtype="success",
@@ -585,7 +590,7 @@ def make_query(*texts: str, seen: dict[str, Any] | None = None) -> Any:
     async def query(*, prompt: str, options: Any = None) -> Any:
         if seen is not None:
             seen.update(prompt=prompt, options=options)
-        for message in _messages(*texts):
+        for message in messages(*texts):
             yield message
 
     return query
@@ -614,7 +619,7 @@ def test_the_adapter_wraps_a_connected_client_and_screens_its_stream() -> None:
             self.sent.append((prompt, session_id))
 
         async def receive_response(self) -> Any:
-            for message in _messages(self.reply):
+            for message in messages(self.reply):
                 yield message
 
         reply = "all good"
@@ -631,19 +636,13 @@ def test_the_adapter_wraps_a_connected_client_and_screens_its_stream() -> None:
 
 
 def test_a_plain_query_function_is_not_mistaken_for_a_client() -> None:
-    from adapt_agent.adapters.claude_agent import _is_sdk_client
+    from adapt_agent.adapters.claude_agent import is_sdk_client
 
-    assert not _is_sdk_client(make_query("x"))
-    assert not _is_sdk_client(sdk.query)
+    assert not is_sdk_client(make_query("x"))
+    assert not is_sdk_client(sdk.query)
 
 
 # -- the SDK's own control protocol, against a stand-in for the CLI ----------------------
-#
-# Everything above calls the hook callbacks directly. These go through the SDK's
-# client and its control protocol instead: the hooks are registered by the real
-# `initialize` request and invoked by real `hook_callback` / `can_use_tool`
-# requests, and what is checked is what the SDK writes back on the wire. Only
-# the CLI process on the other end is replaced.
 
 
 class _FakeCLI(sdk.Transport):
@@ -755,13 +754,13 @@ _WIRE_POISON: dict[str, dict[str, Any]] = {
 }
 
 
-def _wire_conforms(answer: dict[str, Any], event: str) -> None:
+def wire_conforms(answer: dict[str, Any], event: str) -> None:
     # On the wire the SDK has renamed `continue_`; the rest is the typed output.
     typed = {("continue_" if key == "continue" else key): value for key, value in answer.items()}
     assert_conforms(typed, event)
 
 
-async def _session(hooks: Any = None, can_use_tool: Any = None, **cli: Any) -> Any:
+async def session(hooks: Any = None, can_use_tool: Any = None, **cli: Any) -> Any:
     transport = _FakeCLI(**cli)
     client = sdk.ClaudeSDKClient(
         sdk.ClaudeAgentOptions(hooks=hooks, can_use_tool=can_use_tool), transport=transport
@@ -773,7 +772,7 @@ async def _session(hooks: Any = None, can_use_tool: Any = None, **cli: Any) -> A
 def test_the_sdk_registers_every_hook_with_its_failure_mode_and_timeout() -> None:
     async def scenario() -> dict[str, Any]:
         hooks = ca.governance_hooks(firewall=firewall(), events=ca.SUPPORTED_EVENTS)
-        client, cli = await _session(hooks)
+        client, cli = await session(hooks)
         try:
             return cli.initialize["hooks"]
         finally:
@@ -791,7 +790,7 @@ def test_a_cli_that_does_not_honour_fail_closed_hooks_is_refused_by_the_sdk() ->
 
     async def scenario() -> None:
         hooks = ca.governance_hooks(firewall=firewall())
-        await _session(hooks, honours_on_failure=False)
+        await session(hooks, honours_on_failure=False)
 
     with pytest.raises(sdk.CLIConnectionError):
         asyncio.run(scenario())
@@ -801,9 +800,9 @@ def test_a_cli_that_does_not_honour_fail_closed_hooks_is_refused_by_the_sdk() ->
 @pytest.mark.parametrize("case", ["clean", "poisoned", "undecidable"])
 def test_every_hook_answer_on_the_wire_fits_the_sdks_typed_contract(event: str, case: str) -> None:
     async def scenario() -> dict[str, Any]:
-        options: dict[str, Any] = {"state": _raises} if case == "undecidable" else {}
+        options: dict[str, Any] = {"state": raises} if case == "undecidable" else {}
         hooks = ca.governance_hooks(firewall=firewall(), events=ca.SUPPORTED_EVENTS, **options)
-        client, cli = await _session(hooks)
+        client, cli = await session(hooks)
         try:
             fields = _WIRE_POISON[event] if case == "poisoned" else _WIRE_INPUTS[event]
             return await cli.fire(event, **fields)
@@ -811,7 +810,7 @@ def test_every_hook_answer_on_the_wire_fits_the_sdks_typed_contract(event: str, 
             await client.disconnect()
 
     answer = asyncio.run(scenario())
-    _wire_conforms(answer, event)
+    wire_conforms(answer, event)
     refused = (
         answer.get("decision") == "block"
         or permission(answer) == "deny"
@@ -828,7 +827,7 @@ def test_every_hook_answer_on_the_wire_fits_the_sdks_typed_contract(event: str, 
 def test_can_use_tool_answers_on_the_wire_in_the_sdks_permission_form() -> None:
     async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
         callback = ca.governance_can_use_tool(firewall=firewall())
-        client, cli = await _session(can_use_tool=callback)
+        client, cli = await session(can_use_tool=callback)
         try:
             request = {"subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "tu1"}
             allowed = await cli.ask({**request, "input": {"command": "ls"}})

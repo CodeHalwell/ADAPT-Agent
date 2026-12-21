@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import operator
 import re
 import threading
 import weakref
@@ -12,9 +13,7 @@ from typing import Any, NamedTuple
 logger = logging.getLogger(__name__)
 
 _CLAUSE_RE = re.compile(r"^(~=|==|!=|>=|<=|>|<)?\s*(\d+(?:\.\d+)*)(\.\*)?$")
-#: A PEP 440 version, as packaging tools write and normalise it: an optional
-#: epoch, the release, then pre-, post- and dev-release markers and a local
-#: label (which never affects ordering against a requirement).
+#: A PEP 440 version as packaging tools write it; the local label never affects ordering.
 _VERSION_RE = re.compile(
     r"""^[vV]?
     (?:(?P<epoch>\d+)!)?
@@ -58,7 +57,7 @@ class _Version(NamedTuple):
 _Clause = tuple[str, tuple[int, ...], bool]
 
 
-def _parse_requirement(requirement: str) -> list[_Clause]:
+def parse_requirement(requirement: str) -> list[_Clause]:
     """Parse ``">=1.2,<2"`` into clauses, or raise ``ValueError``.
 
     The supported subset of PEP 440: comma-separated clauses, each an optional
@@ -67,7 +66,7 @@ def _parse_requirement(requirement: str) -> list[_Clause]:
     requirement names plain releases only -- no epoch, pre-release, local
     label or environment marker -- but the *version* it is checked against may
     be any PEP 440 version and is ordered as PEP 440 orders it (see
-    :func:`_satisfies`).
+    :func:`satisfies`).
     """
     clauses: list[_Clause] = []
     for raw in requirement.split(","):
@@ -88,7 +87,7 @@ def _parse_requirement(requirement: str) -> list[_Clause]:
     return clauses
 
 
-def _release(version: str) -> _Version | None:
+def parse_release(version: str) -> _Version | None:
     """``version`` parsed as PEP 440, or ``None`` if it is not one."""
     match = _VERSION_RE.match(version.strip())
     if match is None:
@@ -111,7 +110,7 @@ def _release(version: str) -> _Version | None:
     )
 
 
-def _satisfies(version: _Version, clauses: list[_Clause]) -> bool:
+def satisfies(version: _Version, clauses: list[_Clause]) -> bool:
     """Whether ``version`` meets every clause, ordered as PEP 440 orders versions.
 
     ``2.0rc1`` is before ``2.0`` (so it does not meet ``>=2.0``), ``1.4.post1``
@@ -119,31 +118,35 @@ def _satisfies(version: _Version, clauses: list[_Clause]) -> bool:
     an epoch is after every version without one. As in PEP 440, ``>1.4`` does
     not admit ``1.4.post1`` and ``<2`` does not admit ``2.0rc1``.
     """
-    for op, wanted, wildcard in clauses:
-        width = max(len(version.release), len(wanted))
-        have = version.key(width)
-        want = _Version(0, wanted, None, None, None).key(width)
-        same_release = version.epoch == 0 and have[1] == want[1]
-        if wildcard:
-            prefix = version.epoch == 0 and have[1][: len(wanted)] == wanted
-            ok = prefix if op == "==" else not prefix
-        elif op == "==":
-            ok = have == want
-        elif op == "!=":
-            ok = have != want
-        elif op == ">=":
-            ok = have >= want
-        elif op == "<=":
-            ok = have <= want
-        elif op == ">":
-            ok = have > want and not (same_release and version.post is not None)
-        elif op == "<":
-            ok = have < want and not same_release
-        else:  # "~=": at least this release, within the same series
-            ok = have >= want and version.epoch == 0 and have[1][: len(wanted) - 1] == wanted[:-1]
-        if not ok:
-            return False
-    return True
+    return all(meets(version, op, wanted, wildcard) for op, wanted, wildcard in clauses)
+
+
+#: The clause operators that are a plain comparison of sort keys.
+_PLAIN_COMPARISONS = {
+    "==": operator.eq,
+    "!=": operator.ne,
+    ">=": operator.ge,
+    "<=": operator.le,
+}
+
+
+def meets(version: _Version, op: str, wanted: tuple[int, ...], wildcard: bool) -> bool:
+    """Whether ``version`` meets the one clause ``op wanted`` (``.*`` if ``wildcard``)."""
+    width = max(len(version.release), len(wanted))
+    have = version.key(width)
+    want = _Version(0, wanted, None, None, None).key(width)
+    same_release = version.epoch == 0 and have[1] == want[1]
+    if wildcard:
+        prefix = version.epoch == 0 and have[1][: len(wanted)] == wanted
+        return prefix if op == "==" else not prefix
+    if op in _PLAIN_COMPARISONS:
+        return bool(_PLAIN_COMPARISONS[op](have, want))
+    if op == ">":
+        return have > want and not (same_release and version.post is not None)
+    if op == "<":
+        return have < want and not same_release
+    # "~=": at least this release, within the same series
+    return have >= want and version.epoch == 0 and have[1][: len(wanted) - 1] == wanted[:-1]
 
 
 class PatchManager:
@@ -155,15 +158,18 @@ class PatchManager:
     A patch is applied **per target**: applying ``p`` to client ``a`` says
     nothing about client ``b``, and ``apply_patch("p", b)`` patches ``b``.
     Applying the same patch to the same target again is a no-op.
+
+    Each applied target is remembered by ``id(target)`` together with something
+    that keeps that id meaningful: a weak reference where the target allows one
+    (the entry dies with the target, so a recycled id is never mistaken for it),
+    otherwise the target itself, which pins it -- and its id -- for the
+    manager's life.
     """
 
     def __init__(self) -> None:
         """Initialize the PatchManager."""
         self._patches: dict[str, dict[str, Any]] = {}
-        # patch id -> {id(target): a reference that keeps that id meaningful}.
-        # A weak reference where the target allows one (the entry dies with the
-        # target, so a recycled id is never mistaken for it); otherwise the
-        # target itself, which pins it -- and its id -- for the manager's life.
+        # patch id -> {id(target): a reference keeping that id meaningful}
         self._applied: dict[str, dict[int, Any]] = {}
         self._lock = threading.RLock()
 
@@ -187,14 +193,14 @@ class PatchManager:
             patch_func: Function that applies the patch
             version_requirement: Versions of ``framework`` the patch is for,
                 e.g. ``">=1.2,<2"``, ``"==0.4.*"`` or ``"~=1.4"`` (see
-                :func:`_parse_requirement` for the supported subset). Enforced
+                :func:`parse_requirement` for the supported subset). Enforced
                 by :meth:`apply_patch`: outside the range, or when the version
                 cannot be determined, the patch is **not** applied.
 
         Raises:
             ValueError: if ``version_requirement`` cannot be parsed.
         """
-        clauses = _parse_requirement(version_requirement) if version_requirement else None
+        clauses = parse_requirement(version_requirement) if version_requirement else None
         with self._lock:
             self._patches[patch_id] = {
                 "framework": framework,
@@ -203,8 +209,7 @@ class PatchManager:
                 "version_requirement": version_requirement,
                 "_clauses": clauses,
             }
-            # A re-registered id is a different patch: reporting it as already
-            # applied would mean the new function never runs.
+            # A re-registered id is a new patch, which must not be reported as applied.
             self._applied.pop(patch_id, None)
 
     def _version_allows(self, patch_id: str, patch: dict[str, Any], version: str | None) -> bool:
@@ -224,7 +229,7 @@ class PatchManager:
                     patch["version_requirement"],
                 )
                 return False
-        release = _release(str(version))
+        release = parse_release(str(version))
         if release is None:
             logger.error(
                 "Not applying patch %s: %r is not a PEP 440 version",
@@ -232,7 +237,7 @@ class PatchManager:
                 version,
             )
             return False
-        if not _satisfies(release, clauses):
+        if not satisfies(release, clauses):
             logger.warning(
                 "Not applying patch %s: %s %s is outside its requirement %s",
                 patch_id,
@@ -255,13 +260,13 @@ class PatchManager:
         targets = self._applied.setdefault(patch_id, {})
         key = id(target)
 
-        def _forget(ref: Any, targets: dict[int, Any] = targets, key: int = key) -> None:
+        def forget(ref: Any, targets: dict[int, Any] = targets, key: int = key) -> None:
             with self._lock:
                 if targets.get(key) is ref:
                     del targets[key]
 
         try:
-            targets[key] = weakref.ref(target, _forget)
+            targets[key] = weakref.ref(target, forget)
         except TypeError:
             targets[key] = target
 

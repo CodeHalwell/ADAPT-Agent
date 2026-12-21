@@ -7,11 +7,15 @@ This shows the ADAPT-Agent *training* (offline optimization) loop for one
 2. An :class:`OptimizableAgent` wrapping the agent. ADAPT-Agent *introspects* a
    Microsoft ``Agent`` and discovers its tunable knobs automatically: the
    instructions (PROMPT), sampling options such as ``temperature`` (HYPERPARAM)
-   and ``tools`` (TOOL). No manual wiring needed.
+   and ``tools`` (TOOL). No manual wiring needed. Its runner closes over the
+   live agent, so applying a candidate config changes the next run.
 3. An :class:`EvaluationHarness` scoring outputs with a metric plus an
-   :class:`LLMJudge`. The judge is provider-agnostic; here it is backed by a
-   deterministic offline stub so the example runs with **no API key, no network**.
-4. A :class:`CoordinateAscentOptimizer` that searches for a better config and
+   :class:`LLMJudge`: ``exact_match`` is the headline metric, and the judge adds
+   a quality score and drives prompt rewrites during optimization. The judge is
+   provider-agnostic; here it is backed by a deterministic offline stub so the
+   example runs with **no API key, no network**.
+4. A :class:`CoordinateAscentOptimizer` that greedily improves one parameter at
+   a time, with the judge proposing prompt rewrites from observed failures, and
    applies the winner back onto the live agent in place.
 
 The agent is a real ``agent_framework.Agent``; only the model is an offline
@@ -80,7 +84,7 @@ def build_agent() -> Agent:
     )
 
 
-def _names(candidates: Any) -> Any:
+def names(candidates: Any) -> Any:
     """Tool-list candidates print as tool names, not object reprs."""
     if not isinstance(candidates, list):
         return candidates
@@ -92,7 +96,7 @@ def run_agent(agent: Agent, question: str) -> str:
     return str(run_sync(agent.run(question)).text)
 
 
-def _fenced(prompt: str, label: str) -> str:
+def fenced(prompt: str, label: str) -> str:
     """Pull the text out of a ``<label>...</label>`` fence the judge uses."""
     start = prompt.find(f"<{label}>")
     end = prompt.find(f"</{label}>")
@@ -116,7 +120,7 @@ def deterministic_judge_stub(prompt: str, system: str | None = None) -> str:
     """
     if "CURRENT INSTRUCTION" in prompt:
         return "Answer with ONLY the capital city name, nothing else."
-    response = _fenced(prompt, "response")
+    response = fenced(prompt, "response")
     score = 9 if response and " " not in response and response != "unknown" else 2
     return f'{{"score": {score}, "pass": {str(score >= 6).lower()}, "reasoning": "auto"}}'
 
@@ -132,8 +136,7 @@ def main() -> None:
         ]
     )
 
-    # 2. The live agent + the OptimizableAgent wrapper. The runner closes over
-    #    the live ``agent`` so applying a candidate config changes the next run.
+    # 2. The live agent + the OptimizableAgent wrapper, its runner bound to the live agent.
     agent = build_agent()
     target = OptimizableAgent.from_agent(
         agent,
@@ -146,10 +149,9 @@ def main() -> None:
     print("detect(agent) =", detect(agent))
     print("Introspected parameters:")
     for p in introspect(agent):
-        print(f"  - {p.name:<32} kind={p.kind.value:<10} candidates={_names(p.candidates)}")
+        print(f"  - {p.name:<32} kind={p.kind.value:<10} candidates={names(p.candidates)}")
 
-    # 3. Judge + harness. exact_match is the headline metric; the judge adds a
-    #    quality score and also drives prompt rewrites during optimization.
+    # 3. Judge + harness: exact_match is the headline metric, the judge adds quality.
     judge = LLMJudge(deterministic_judge_stub)
     harness = EvaluationHarness(
         metrics=[exact_match(), judge.as_metric("quality")],
@@ -160,8 +162,7 @@ def main() -> None:
     print(f"\nBaseline: {baseline}")
     print("Baseline answer (France):", run_agent(agent, "What is the capital of France?"))
 
-    # 4. Optimize. CoordinateAscent greedily improves one parameter at a time;
-    #    the judge proposes prompt rewrites from observed failures.
+    # 4. Optimize, one parameter at a time.
     optimizer = CoordinateAscentOptimizer(harness, judge=judge, seed=0)
     result = optimizer.optimize(target, data)
 

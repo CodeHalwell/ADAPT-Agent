@@ -10,26 +10,13 @@ import re
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Reversible, Sequence
 from datetime import UTC, datetime
 from typing import Any, cast
 
 logger = logging.getLogger(__name__)
 
-#: Characters that are escaped in every string the observer stores.
-#:
-#: All of Unicode categories ``Cc`` (C0/C1 controls, DEL -- this covers ``\n``,
-#: ``\r``, ``\v``, ``\f``, ``\x1c``-``\x1e``, ``\x85`` and ESC), ``Zl`` (U+2028)
-#: and ``Zp`` (U+2029). Escaping only ``\n`` and ``\r`` left eight more
-#: characters that :meth:`str.splitlines` -- and so every line-oriented log
-#: consumer -- treats as a line break, which let a logged value forge a log
-#: line; and a raw ESC lets it rewrite a terminal (``\x1b[2K\x1b[1A`` erases the
-#: line above). The bidirectional-override controls are added for the same
-#: reason: they reorder what a human reads without changing the bytes
-#: ("Trojan Source"). Other format characters (``Cf``: zero-width joiners, soft
-#: hyphens) are left alone because ordinary text in many scripts uses them.
-#: ``tests/test_observability_hardening.py`` re-derives the ``Cc``/``Zl``/``Zp``
-#: part over the whole of Unicode.
+#: Characters escaped in every string the observer stores; see :func:`escape_text`.
 _UNSAFE_CHARS_RE = re.compile(
     "[\x00-\x1f\x7f-\x9f\u2028\u2029\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"
 )
@@ -38,19 +25,16 @@ _NAMED_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
 #: Statuses that mean the run did not succeed (the trace's span is an ERROR).
 ERROR_STATUSES = frozenset({"error", "failed", "blocked"})
 
-#: How deep :meth:`AgentObserver._clean_value` descends into nested metadata,
-#: and how many items of one container it keeps. Metadata is caller-supplied;
-#: without both bounds one deeply nested or huge value is an unbounded copy.
+#: How deep :meth:`AgentObserver._clean_value` descends into caller-supplied metadata.
 _MAX_DEPTH = 4
+#: How many items of one container :meth:`AgentObserver._clean_value` keeps.
 _MAX_ITEMS = 100
-#: Cap for identifiers (agent ids, event types, levels, threat labels). They
-#: are escaped but never passed to the redaction hook, which could otherwise
-#: rewrite them into something a filter no longer matches.
+#: Cap for identifiers (agent ids, event types, levels, threat labels).
 _MAX_ID_LENGTH = 256
 _TRUNCATION_MARK = "...[truncated]"
 
 
-def _escape_char(match: re.Match[str]) -> str:
+def escape_char(match: re.Match[str]) -> str:
     char = match.group()
     named = _NAMED_ESCAPES.get(char)
     if named is not None:
@@ -60,17 +44,30 @@ def _escape_char(match: re.Match[str]) -> str:
 
 
 def escape_text(text: str) -> str:
-    """Escape every control, line/paragraph separator and bidi-override char.
+    r"""Escape every control, line/paragraph separator and bidi-override char.
 
     The result contains no character a log viewer, terminal or
     ``str.splitlines`` treats as a line break or a control sequence.
+
+    That is all of Unicode categories ``Cc`` (C0/C1 controls and DEL, which
+    covers ``\n``, ``\r``, ``\v``, ``\f``, ``\x1c``-``\x1e``, ``\x85`` and ESC),
+    ``Zl`` (U+2028) and ``Zp`` (U+2029). Escaping only ``\n`` and ``\r`` left
+    eight more characters that :meth:`str.splitlines`, and so every
+    line-oriented log consumer, treats as a line break, which let a logged
+    value forge a log line; and a raw ESC lets it rewrite a terminal
+    (``\x1b[2K\x1b[1A`` erases the line above). The bidirectional-override
+    controls are escaped for the same reason: they reorder what a human reads
+    without changing the bytes ("Trojan Source"). Other format characters
+    (``Cf``: zero-width joiners, soft hyphens) are left alone because ordinary
+    text in many scripts uses them. ``tests/test_observability_hardening.py``
+    re-derives the ``Cc``/``Zl``/``Zp`` part over the whole of Unicode.
     """
     if _UNSAFE_CHARS_RE.search(text) is None:  # the common case: nothing to do
         return text
-    return _UNSAFE_CHARS_RE.sub(_escape_char, text)
+    return _UNSAFE_CHARS_RE.sub(escape_char, text)
 
 
-def _truncate(text: str, limit: int) -> str:
+def truncate(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     if limit <= len(_TRUNCATION_MARK):
@@ -78,9 +75,7 @@ def _truncate(text: str, limit: int) -> str:
     return text[: limit - len(_TRUNCATION_MARK)] + _TRUNCATION_MARK
 
 
-#: Patterns :func:`redact_secrets` scrubs. Deliberately a short list of shapes
-#: that are unambiguous credentials; a deployment with its own token formats
-#: should pass its own ``redactor``.
+#: Credential shapes :func:`redact_secrets` scrubs.
 _SECRET_PATTERNS = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"),  # OpenAI / Anthropic style API keys
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),  # AWS access key ids
@@ -98,6 +93,10 @@ def redact_secrets(text: str) -> str:
     otherwise verbatim, because no pattern list is complete and a default that
     looked like a guarantee would be worse than none. Pass it (or your own
     callable) as ``AgentObserver(redactor=redact_secrets)``.
+
+    The patterns are deliberately a short list of shapes that are unambiguous
+    credentials; a deployment with its own token formats should pass its own
+    ``redactor``.
     """
     for pattern in _SECRET_PATTERNS:
         if pattern.groups:
@@ -136,7 +135,7 @@ def describe_error(exc: BaseException, limit: int = 200) -> str:
 
     name = type(exc).__name__
     if isinstance(exc, SecurityBlockedError):
-        labels = _distinct_labels(getattr(exc, "threats", None))
+        labels = distinct_labels(getattr(exc, "threats", None))
         text = f"{name}: {', '.join(labels)}" if labels else name
         return text[: max(limit, 0)]
     if isinstance(exc, MissingDependencyError):
@@ -145,12 +144,11 @@ def describe_error(exc: BaseException, limit: int = 200) -> str:
     return name
 
 
-#: What a threat label may look like to be exported: an identifier, with the
-#: separators the gate and the policy engine use.
+#: An exportable threat label: an identifier, with the gate's and policy engine's separators.
 _SAFE_LABEL_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 
 
-def _distinct_labels(threats: Any) -> list[str]:
+def distinct_labels(threats: Any) -> list[str]:
     """Threat labels fit to leave the process, each once, in order."""
     labels: dict[str, None] = {}
     if not isinstance(threats, (list, tuple)):
@@ -165,13 +163,17 @@ def _distinct_labels(threats: Any) -> list[str]:
     return list(labels)
 
 
-def _now() -> str:
+def now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _new_span_id() -> str:
-    # Not a secret: correlation only. getrandbits is what the OpenTelemetry SDK
-    # itself uses for span ids, and is several times cheaper than uuid4.
+def new_span_id() -> str:
+    """A random 64-bit span id in hex.
+
+    Not a secret, only for correlation: ``getrandbits`` is what the
+    OpenTelemetry SDK itself uses for span ids, and is several times cheaper
+    than ``uuid4``.
+    """
     return f"{random.getrandbits(64):016x}"
 
 
@@ -268,18 +270,95 @@ class ChatSpan:
         self.stop_reason = stop if isinstance(stop, str) and stop else None
         usage = getattr(response, "usage", None)
         if usage is not None:
-            self.input_tokens = _count(getattr(usage, "input_tokens", None))
-            self.output_tokens = _count(getattr(usage, "output_tokens", None))
+            self.input_tokens = count(getattr(usage, "input_tokens", None))
+            self.output_tokens = count(getattr(usage, "output_tokens", None))
 
 
-def _count(value: Any) -> int | None:
+def count(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
     return value
 
 
+def threats_of(error: BaseException) -> Sequence[str] | None:
+    """The threat labels an exception carries (``SecurityBlockedError.threats``), if any."""
+    found = getattr(error, "threats", None)
+    return found if isinstance(found, (list, tuple)) else None
+
+
+def reason_of(error: BaseException) -> str | None:
+    """The ``reason`` string an exception carries, if any."""
+    reason = getattr(error, "reason", None)
+    return reason if isinstance(reason, str) else None
+
+
 #: Severity order used to pick the verdict a tool span closes with.
 _ACTION_RANK = {"allow": 0, "ask": 1, "block": 2}
+
+
+def more_severe(action: str, than: str | None) -> bool:
+    """Whether ``action`` outranks ``than``; an unknown action outranks every known one."""
+    return than is None or _ACTION_RANK.get(action, 3) > _ACTION_RANK.get(than, 3)
+
+
+def tool_status(
+    action: str | None, report_only: bool, exc: BaseException | None
+) -> tuple[str, str | None]:
+    """A tool span's ``(status, error_type)``, from its verdict and whether its block raised."""
+    if exc is not None:
+        return "error", type(exc).__name__
+    blocked = action is not None and action != "allow" and action != "ask"
+    if blocked and not report_only:
+        return "blocked", "blocked"
+    if action == "ask":
+        return "approval_required", None
+    return "completed", None
+
+
+def trace_decision(labels: list[str], blocked: bool) -> str | None:
+    """A trace's decision: ``None`` without threat labels, else whether they blocked the run."""
+    if not labels:
+        return None
+    return "block" if blocked else "allow"
+
+
+def failure_type(error: BaseException | None, blocked: bool) -> str:
+    """The ``error_type`` of a failed run: the exception's class, else ``blocked`` or ``_OTHER``."""
+    if error is not None:
+        return type(error).__name__
+    return "blocked" if blocked else "_OTHER"
+
+
+def has_fields(record: Mapping[str, Any], wanted: Mapping[str, str]) -> bool:
+    return all(record.get(key) == value for key, value in wanted.items())
+
+
+def matching(
+    records: Reversible[dict[str, Any]], wanted: Mapping[str, str], limit: int | None
+) -> list[dict[str, Any]]:
+    """The records whose fields equal ``wanted``, oldest first.
+
+    With a ``limit``, only the newest ``limit`` of them, found by walking back
+    from the newest record so the cost is bounded by how far back they go. A
+    ``limit`` below one still returns the newest match.
+    """
+    if limit is None:
+        return [record for record in records if has_fields(record, wanted)]
+    found = []
+    for record in reversed(records):
+        if has_fields(record, wanted):
+            found.append(record)
+            if len(found) >= limit:
+                break
+    found.reverse()
+    return found
+
+
+def last(records: list[dict[str, Any]], limit: int | None) -> list[dict[str, Any]]:
+    """The last ``limit`` records, or all of them without a limit."""
+    if limit is None:
+        return records
+    return records[-limit:] if limit > 0 else []
 
 
 class AgentObserver:
@@ -311,13 +390,14 @@ class AgentObserver:
             routinely quotes the prompt, the model's output or a credential, so
             it is kept short by default.
         record_error_messages: What ``end_trace(error=exc)`` records as the
-            result when none is given, and what a :meth:`chat_span` whose
-            block raised gives as its span status. ``False`` (the default) records
-            :func:`describe_error` -- the message of the library's own errors,
-            and only the class name of anything else. ``True`` records the
-            exception's message whatever raised it (redacted, escaped and
-            capped at ``max_error_length``), as before 0.7.0; it is exported
-            as the span status description when ``otel`` is on.
+            result when none is given, and what a :meth:`chat_span` or
+            :meth:`tool_span` whose block raised gives as its span status.
+            ``False`` (the default) records :func:`describe_error`: the class
+            name, plus the threat labels of a refusal or the message saying
+            which package to install. ``True`` records the exception's message
+            whatever raised it (redacted, escaped and capped at
+            ``max_error_length``), as before 0.7.0; it is exported as the span
+            status description when ``otel`` is on.
         redactor: Callable applied to every stored free-text string *before*
             escaping and truncation, e.g. :func:`redact_secrets`. A redactor
             that raises makes the text be stored as ``"[redaction failed]"``,
@@ -365,19 +445,13 @@ class AgentObserver:
         self.redactor = redactor
         self.record_error_messages = bool(record_error_messages)
         self.otel = self._make_bridge(otel)
-        # One lock for all state. The critical sections are a few dict/deque
-        # operations each; text cleaning and every OpenTelemetry call (span
-        # processors may export synchronously) happen outside it.
+        # One lock for all state; text cleaning and OpenTelemetry calls (which may export) stay out.
         self._lock = threading.Lock()
-        # ⚡ Bolt: Using a dict instead of list for O(1) trace lookups
         self._traces: dict[str, dict[str, Any]] = {}
-        # Completed trace ids in completion order (an ordered set), so eviction
-        # can drop the oldest *completed* trace in O(1) instead of a FIFO that
-        # discarded still-running traces.
+        # Completed ids, oldest first, so eviction drops the oldest completed trace, not a live one.
         self._completed: dict[str, None] = {}
         self._clock: dict[str, int] = {}
         self._spans: dict[str, Any] = {}
-        # ⚡ Bolt: Use deque for O(1) eviction instead of O(N) list.pop(0)
         self._logs: deque[dict[str, Any]] = deque(maxlen=max_logs)
         self._metrics: dict[str, deque[float]] = {}
         self._refusals: deque[dict[str, Any]] = deque(maxlen=max_traces)
@@ -432,14 +506,18 @@ class AgentObserver:
             except Exception:  # noqa: BLE001 - fail closed on a broken hook
                 logger.warning("AgentObserver redactor raised; text withheld", exc_info=True)
                 return "[redaction failed]"
-        return _truncate(escape_text(text), limit)
+        return truncate(escape_text(text), limit)
 
     @staticmethod
     def _clean_id(value: Any) -> str:
-        """Escape and cap an identifier. Identifiers are never redacted."""
+        """Escape and cap an identifier.
+
+        Identifiers are never passed to the redactor, which could otherwise
+        rewrite them into something a filter no longer matches.
+        """
         if not isinstance(value, str):
             value = AgentObserver._stringify(value)
-        return _truncate(escape_text(value[: _MAX_ID_LENGTH * 2]), _MAX_ID_LENGTH)
+        return truncate(escape_text(value[: _MAX_ID_LENGTH * 2]), _MAX_ID_LENGTH)
 
     @staticmethod
     def _stringify(value: Any) -> str:
@@ -455,6 +533,8 @@ class AgentObserver:
         are kept as they are; containers become plain ``dict``/``list`` copies
         of at most ``_MAX_ITEMS`` items; anything else is stored as its cleaned
         ``str()``, so the observer never retains a reference to caller objects.
+        Without both bounds one deeply nested or huge value would be an
+        unbounded copy.
         """
         if value is None or isinstance(value, (bool, int, float)):
             return value
@@ -500,7 +580,18 @@ class AgentObserver:
             return None
 
     def _end_orphan_span(self, handle: Any, reason: str) -> None:
-        """End the span of a trace that is leaving the store without end_trace."""
+        """End the span of a trace that is leaving the store without end_trace.
+
+        Called after the lock is released: it is not reentrant, and a logging
+        handler that writes back into this observer (one forwarding library
+        logs to ``observer.log``) would wait on it for ever.
+        """
+        if reason == "evicted":
+            logger.warning(
+                "AgentObserver evicted an active trace (all %d stored traces are "
+                "active); its end_trace will be counted as unknown",
+                self.max_traces,
+            )
         if handle is not None and self.otel is not None:
             self._otel_call(
                 self.otel.end,
@@ -509,6 +600,20 @@ class AgentObserver:
                 error_type=reason,
                 description=f"trace {reason} before end_trace",
             )
+
+    def _start_span(
+        self, name: str, attrs: dict[str, Any], parent_id: str | None, **options: Any
+    ) -> tuple[Any, tuple[str, str] | None]:
+        """Start a bridge span under the span of trace ``parent_id``, if it has one.
+
+        Returns the span's handle and its ``(trace_id, span_id)``; either is
+        ``None`` when the bridge call failed or the span is a no-op.
+        """
+        with self._lock:
+            parent = self._spans.get(parent_id) if parent_id is not None else None
+        handle = self._otel_call(self.otel.start, name, attrs, parent=parent, **options)
+        ids = self._otel_call(self.otel.ids, handle) if handle is not None else None
+        return handle, ids
 
     # ---------------------------------------------------------------- traces
 
@@ -535,14 +640,14 @@ class AgentObserver:
         Returns:
             A snapshot of the new trace record.
         """
-        from_otel = self.otel
+        bridge = self.otel
         record: dict[str, Any] = {
             "trace_id": self._clean_id(trace_id),
-            "span_id": _new_span_id(),
+            "span_id": new_span_id(),
             "parent_id": None if parent_id is None else self._clean_id(parent_id),
             "agent_id": self._clean_id(agent_id),
             "operation": self._clean_id(operation),
-            "start_time": _now(),
+            "start_time": now(),
             "end_time": None,
             "duration_ms": None,
             "metadata": self._clean_metadata(metadata),
@@ -556,69 +661,68 @@ class AgentObserver:
         }
 
         handle = None
-        if from_otel is not None:
+        if bridge is not None:
             from adapt_agent.observability import otel as sc
 
-            with self._lock:
-                parent = self._spans.get(parent_id) if parent_id is not None else None
             attrs = {
-                sc.GEN_AI_OPERATION_NAME: from_otel.agent_operation_name,
+                sc.GEN_AI_OPERATION_NAME: bridge.agent_operation_name,
                 sc.GEN_AI_AGENT_ID: record["agent_id"],
                 sc.GEN_AI_AGENT_NAME: record["agent_id"],
                 sc.ADAPT_TRACE_ID: record["trace_id"],
                 sc.ADAPT_OPERATION: record["operation"],
             }
-            handle = self._otel_call(
-                from_otel.start,
-                f"{from_otel.agent_operation_name} {record['agent_id']}",
-                attrs,
-                parent=parent,
-            )
-            ids = self._otel_call(from_otel.ids, handle) if handle is not None else None
+            name = f"{bridge.agent_operation_name} {record['agent_id']}"
+            handle, ids = self._start_span(name, attrs, parent_id)
             if ids is not None:
                 record["otel_trace_id"], record["span_id"] = ids
 
-        orphans: list[tuple[Any, str]] = []
         with self._lock:
-            old = self._traces.pop(trace_id, None)
-            if old is not None:
-                # A reused id replaces the old record, as it always has; the
-                # count makes the collision visible.
-                self._stats["duplicate_trace_ids"] += 1
-                self._completed.pop(trace_id, None)
-                orphans.append((self._spans.pop(trace_id, None), "replaced"))
-            self._traces[trace_id] = record
-            self._clock[trace_id] = time.perf_counter_ns()
-            if handle is not None:
-                self._spans[trace_id] = handle
-
-            # SECURITY: Prevent unbounded memory growth
-            if len(self._traces) > self.max_traces:
-                if self._completed:
-                    victim = next(iter(self._completed))
-                    del self._completed[victim]
-                    self._stats["traces_evicted"] += 1
-                else:
-                    victim = next(iter(self._traces))
-                    self._stats["active_traces_evicted"] += 1
-                    orphans.append((self._spans.pop(victim, None), "evicted"))
-                del self._traces[victim]
-                self._clock.pop(victim, None)
+            orphans = self._store_trace(trace_id, record, handle)
             snapshot = self._snapshot(record)
-
         for orphan, reason in orphans:
-            if reason == "evicted":
-                # Logged after the lock is released: it is not reentrant, and a
-                # logging handler that writes back into this observer (a
-                # handler forwarding library logs to ``observer.log``) would
-                # wait on it for ever.
-                logger.warning(
-                    "AgentObserver evicted an active trace (all %d stored traces are "
-                    "active); its end_trace will be counted as unknown",
-                    self.max_traces,
-                )
             self._end_orphan_span(orphan, reason)
         return snapshot
+
+    def _store_trace(
+        self, trace_id: str, record: dict[str, Any], handle: Any
+    ) -> list[tuple[Any, str]]:
+        """Store a new trace (lock held) and return the spans of the traces it pushed out.
+
+        A reused id replaces the old record, as it always has; the
+        ``duplicate_trace_ids`` count makes the collision visible.
+        """
+        orphans: list[tuple[Any, str]] = []
+        if self._traces.pop(trace_id, None) is not None:
+            self._stats["duplicate_trace_ids"] += 1
+            self._completed.pop(trace_id, None)
+            orphans.append((self._spans.pop(trace_id, None), "replaced"))
+        self._traces[trace_id] = record
+        self._clock[trace_id] = time.perf_counter_ns()
+        if handle is not None:
+            self._spans[trace_id] = handle
+        # SECURITY: Prevent unbounded memory growth
+        if len(self._traces) > self.max_traces:
+            orphans += self._evict_trace()
+        return orphans
+
+    def _evict_trace(self) -> list[tuple[Any, str]]:
+        """Drop the oldest completed trace, or the oldest of all if none has completed.
+
+        Called with the lock held. Returns the span of an evicted trace that was
+        still running, for the caller to end once the lock is released.
+        """
+        orphans: list[tuple[Any, str]] = []
+        if self._completed:
+            victim = next(iter(self._completed))
+            del self._completed[victim]
+            self._stats["traces_evicted"] += 1
+        else:
+            victim = next(iter(self._traces))
+            self._stats["active_traces_evicted"] += 1
+            orphans.append((self._spans.pop(victim, None), "evicted"))
+        del self._traces[victim]
+        self._clock.pop(victim, None)
+        return orphans
 
     def end_trace(
         self,
@@ -648,76 +752,76 @@ class AgentObserver:
                 run was not refused.
         """
         failed = status in ERROR_STATUSES
-        error_type: str | None = None
         if error is not None:
-            error_type = type(error).__name__
-            if threats is None:
-                found = getattr(error, "threats", None)
-                if isinstance(found, (list, tuple)):
-                    threats = found
+            threats = threats_of(error) if threats is None else threats
             if result is None:
                 result = self._error_text(error)
         labels = self._clean_threats(threats)
-        if failed and isinstance(result, str):
-            result = self._clean(result, self.max_error_length)
-        else:
-            result = self._clean_value(result, self.max_text_length)
-        if failed and error_type is None:
-            error_type = "blocked" if labels and not report_only else "_OTHER"
-        decision = None
-        if labels:
-            decision = "block" if failed and not report_only else "allow"
+        blocked = failed and bool(labels) and not report_only
+        outcome: dict[str, Any] = {
+            "status": self._clean_id(status),
+            "result": self._clean_result(result, failed),
+            "threats": labels,
+            "decision": trace_decision(labels, blocked),
+            "report_only": bool(report_only),
+            "error_type": failure_type(error, blocked) if failed else None,
+        }
+        handle = self._close_trace(trace_id, outcome)
+        if handle is not None and self.otel is not None:
+            self._end_trace_span(handle, outcome, failed)
 
+    def _clean_result(self, result: Any, failed: bool) -> Any:
+        """Clean a trace's result; a failed run's text is error text, so it is capped shorter."""
+        if failed and isinstance(result, str):
+            return self._clean(result, self.max_error_length)
+        return self._clean_value(result, self.max_text_length)
+
+    def _close_trace(self, trace_id: str, outcome: dict[str, Any]) -> Any:
+        """Write ``outcome`` into the stored trace, mark it completed and return its span."""
         end_ns = time.perf_counter_ns()
-        # ⚡ Bolt: Replaced O(N) loop with O(1) dictionary lookup
         with self._lock:
             trace = self._traces.get(trace_id)
             if trace is None:
                 self._stats["end_trace_unknown"] += 1
-                handle = self._spans.pop(trace_id, None)
-            else:
-                start_ns = self._clock.pop(trace_id, None)
-                trace["end_time"] = _now()
-                if start_ns is not None:
-                    trace["duration_ms"] = round((end_ns - start_ns) / 1e6, 3)
-                trace["status"] = self._clean_id(status)
-                trace["result"] = result
-                trace["threats"] = labels
-                trace["decision"] = decision
-                trace["report_only"] = bool(report_only)
-                trace["error_type"] = error_type if failed else None
-                self._completed.pop(trace_id, None)
-                self._completed[trace_id] = None
-                handle = self._spans.pop(trace_id, None)
+                return self._spans.pop(trace_id, None)
+            start_ns = self._clock.pop(trace_id, None)
+            trace["end_time"] = now()
+            if start_ns is not None:
+                trace["duration_ms"] = round((end_ns - start_ns) / 1e6, 3)
+            trace.update(outcome)
+            self._completed.pop(trace_id, None)
+            self._completed[trace_id] = None
+            return self._spans.pop(trace_id, None)
 
-        if handle is not None and self.otel is not None:
-            from adapt_agent.observability import otel as sc
+    def _end_trace_span(self, handle: Any, outcome: dict[str, Any], failed: bool) -> None:
+        from adapt_agent.observability import otel as sc
 
-            if labels:
-                self._otel_call(
-                    self.otel.add_event,
-                    handle,
-                    sc.EVENT_THREAT_DETECTED,
-                    {sc.ADAPT_THREATS: labels, sc.ADAPT_REPORT_ONLY: bool(report_only)},
-                )
-            attrs: dict[str, Any] = {
-                sc.ADAPT_STATUS: self._clean_id(status),
-                sc.ADAPT_REPORT_ONLY: bool(report_only),
-            }
-            if labels:
-                attrs[sc.ADAPT_THREATS] = labels
-                attrs[sc.ADAPT_DECISION] = decision
-                rules = sc.policy_rules(labels)
-                if rules:
-                    attrs[sc.ADAPT_POLICY_RULES] = rules
-            description = result if failed and isinstance(result, str) else None
+        labels = outcome["threats"]
+        if labels:
             self._otel_call(
-                self.otel.end,
+                self.otel.add_event,
                 handle,
-                attrs,
-                error_type=error_type if failed else None,
-                description=description,
+                sc.EVENT_THREAT_DETECTED,
+                {sc.ADAPT_THREATS: labels, sc.ADAPT_REPORT_ONLY: outcome["report_only"]},
             )
+        attrs: dict[str, Any] = {
+            sc.ADAPT_STATUS: outcome["status"],
+            sc.ADAPT_REPORT_ONLY: outcome["report_only"],
+        }
+        if labels:
+            attrs[sc.ADAPT_THREATS] = labels
+            attrs[sc.ADAPT_DECISION] = outcome["decision"]
+            rules = sc.policy_rules(labels)
+            if rules:
+                attrs[sc.ADAPT_POLICY_RULES] = rules
+        result = outcome["result"]
+        self._otel_call(
+            self.otel.end,
+            handle,
+            attrs,
+            error_type=outcome["error_type"],
+            description=result if failed and isinstance(result, str) else None,
+        )
 
     # -------------------------------------------------------------- refusals
 
@@ -757,23 +861,18 @@ class AgentObserver:
         Returns:
             A snapshot of the stored refusal record.
         """
-        if threats is None and error is not None:
-            found = getattr(error, "threats", None)
-            if isinstance(found, (list, tuple)):
-                threats = found
-        if reason is None and error is not None:
-            reason = getattr(error, "reason", None)
-            if not isinstance(reason, str):
-                reason = None
+        if error is not None:
+            threats = threats_of(error) if threats is None else threats
+            reason = reason_of(error) if reason is None else reason
         labels = self._clean_threats(threats)
         error_type = type(error).__name__ if error is not None else "blocked"
         record: dict[str, Any] = {
-            "span_id": _new_span_id(),
+            "span_id": new_span_id(),
             "parent_id": None if parent_id is None else self._clean_id(parent_id),
             "agent_id": self._clean_id(agent_id),
             "operation": self._clean_id(operation),
             "stage": self._clean_id(stage),
-            "time": _now(),
+            "time": now(),
             "threats": labels,
             "decision": "allow" if report_only else "block",
             "report_only": bool(report_only),
@@ -781,55 +880,47 @@ class AgentObserver:
             "error_type": None if report_only else error_type,
             "metadata": self._clean_metadata(metadata),
         }
-
-        bridge = self.otel
-        if bridge is not None:
-            from adapt_agent.observability import otel as sc
-
-            with self._lock:
-                parent = self._spans.get(parent_id) if parent_id is not None else None
-            attrs = {
-                sc.GEN_AI_OPERATION_NAME: bridge.agent_operation_name,
-                sc.GEN_AI_AGENT_ID: record["agent_id"],
-                sc.GEN_AI_AGENT_NAME: record["agent_id"],
-                sc.ADAPT_OPERATION: record["operation"],
-                sc.ADAPT_STAGE: record["stage"],
-                sc.ADAPT_STATUS: "refused",
-                sc.ADAPT_DECISION: record["decision"],
-                sc.ADAPT_REPORT_ONLY: bool(report_only),
-                sc.ADAPT_THREATS: labels,
-                sc.ADAPT_POLICY_RULES: sc.policy_rules(labels) or None,
-            }
-            handle = self._otel_call(
-                bridge.start,
-                f"{bridge.agent_operation_name} {record['agent_id']}",
-                attrs,
-                parent=parent,
-                activate=False,
-            )
-            if handle is not None:
-                ids = self._otel_call(bridge.ids, handle)
-                if ids is not None:
-                    record["otel_trace_id"], record["span_id"] = ids
-                if labels:
-                    self._otel_call(
-                        bridge.add_event,
-                        handle,
-                        sc.EVENT_THREAT_DETECTED,
-                        {sc.ADAPT_THREATS: labels, sc.ADAPT_STAGE: record["stage"]},
-                    )
-                self._otel_call(
-                    bridge.end,
-                    handle,
-                    {},
-                    error_type=record["error_type"],
-                    description=record["reason"],
-                )
-
+        if self.otel is not None:
+            self._export_refusal(record, parent_id)
         with self._lock:
             self._refusals.append(record)
             self._stats["refusals_recorded"] += 1
             return dict(record)
+
+    def _export_refusal(self, record: dict[str, Any], parent_id: str | None) -> None:
+        """Emit a refusal as a span that ends at once and is never made current."""
+        from adapt_agent.observability import otel as sc
+
+        bridge = self.otel
+        labels = record["threats"]
+        attrs = {
+            sc.GEN_AI_OPERATION_NAME: bridge.agent_operation_name,
+            sc.GEN_AI_AGENT_ID: record["agent_id"],
+            sc.GEN_AI_AGENT_NAME: record["agent_id"],
+            sc.ADAPT_OPERATION: record["operation"],
+            sc.ADAPT_STAGE: record["stage"],
+            sc.ADAPT_STATUS: "refused",
+            sc.ADAPT_DECISION: record["decision"],
+            sc.ADAPT_REPORT_ONLY: record["report_only"],
+            sc.ADAPT_THREATS: labels,
+            sc.ADAPT_POLICY_RULES: sc.policy_rules(labels) or None,
+        }
+        name = f"{bridge.agent_operation_name} {record['agent_id']}"
+        handle, ids = self._start_span(name, attrs, parent_id, activate=False)
+        if handle is None:
+            return
+        if ids is not None:
+            record["otel_trace_id"], record["span_id"] = ids
+        if labels:
+            self._otel_call(
+                bridge.add_event,
+                handle,
+                sc.EVENT_THREAT_DETECTED,
+                {sc.ADAPT_THREATS: labels, sc.ADAPT_STAGE: record["stage"]},
+            )
+        self._otel_call(
+            bridge.end, handle, {}, error_type=record["error_type"], description=record["reason"]
+        )
 
     def get_refusals(
         self, agent_id: str | None = None, limit: int | None = None
@@ -869,17 +960,14 @@ class AgentObserver:
         handle_span = ToolSpan(
             self._clean_id(agent_id),
             self._clean_id(tool_name),
-            _new_span_id(),
+            new_span_id(),
             None if parent_id is None else self._clean_id(parent_id),
             None if tool_call_id is None else self._clean_id(tool_call_id),
         )
-        bridge = self.otel
         handle = None
-        if bridge is not None:
+        if self.otel is not None:
             from adapt_agent.observability import otel as sc
 
-            with self._lock:
-                parent = self._spans.get(parent_id) if parent_id is not None else None
             attrs = {
                 sc.GEN_AI_OPERATION_NAME: sc.OPERATION_EXECUTE_TOOL,
                 sc.GEN_AI_TOOL_NAME: handle_span.tool_name,
@@ -887,16 +975,11 @@ class AgentObserver:
                 sc.GEN_AI_AGENT_ID: handle_span.agent_id,
                 sc.GEN_AI_AGENT_NAME: handle_span.agent_id,
             }
-            handle = self._otel_call(
-                bridge.start,
-                f"{sc.OPERATION_EXECUTE_TOOL} {handle_span.tool_name}",
-                attrs,
-                parent=parent,
-            )
-            ids = self._otel_call(bridge.ids, handle) if handle is not None else None
+            name = f"{sc.OPERATION_EXECUTE_TOOL} {handle_span.tool_name}"
+            handle, ids = self._start_span(name, attrs, parent_id)
             if ids is not None:
                 handle_span.span_id = ids[1]
-        started_at = _now()
+        started_at = now()
         start_ns = time.perf_counter_ns()
         try:
             yield handle_span
@@ -956,29 +1039,8 @@ class AgentObserver:
         metadata: dict[str, Any] | None,
         exc: BaseException | None,
     ) -> None:
-        action = None
-        threats: list[str] = []
-        report_only = False
-        phases: list[str] = []
-        for phase, decision in span._decisions:
-            this = self._clean_id(getattr(decision, "action", "unknown"))
-            phases.append(self._clean_id(phase))
-            if action is None or _ACTION_RANK.get(this, 3) > _ACTION_RANK.get(action, 3):
-                action = this
-            for label in self._clean_threats(getattr(decision, "threats", None)):
-                if label not in threats:
-                    threats.append(label)
-            report_only = report_only or bool(getattr(decision, "report_only", False))
-        blocked = action is not None and action != "allow" and action != "ask"
-        if exc is not None:
-            status, error_type = "error", type(exc).__name__
-        elif blocked and not report_only:
-            status, error_type = "blocked", "blocked"
-        elif action == "ask":
-            status, error_type = "approval_required", None
-        else:
-            status, error_type = "completed", None
-
+        action, threats, report_only, phases = self._tool_verdict(span)
+        status, error_type = tool_status(action, report_only, exc)
         record: dict[str, Any] = {
             "span_id": span.span_id,
             "parent_id": span.parent_id,
@@ -992,7 +1054,7 @@ class AgentObserver:
             "status": status,
             "error_type": error_type,
             "start_time": started_at,
-            "end_time": _now(),
+            "end_time": now(),
             "duration_ms": round((time.perf_counter_ns() - start_ns) / 1e6, 3),
             "metadata": self._clean_metadata(metadata),
         }
@@ -1009,31 +1071,55 @@ class AgentObserver:
             )
 
         if handle is not None and self.otel is not None:
-            from adapt_agent.observability import otel as sc
+            self._end_tool_span(handle, record, exc)
 
-            if threats:
-                self._otel_call(
-                    self.otel.add_event,
-                    handle,
-                    sc.EVENT_THREAT_DETECTED,
-                    {sc.ADAPT_THREATS: threats, sc.ADAPT_REPORT_ONLY: report_only},
-                )
-            attrs = {
-                sc.ADAPT_STATUS: status,
-                sc.ADAPT_DECISION: action,
-                sc.ADAPT_STAGE: ["tool_" + p for p in phases] or None,
-                sc.ADAPT_THREATS: threats or None,
-                sc.ADAPT_POLICY_RULES: sc.policy_rules(threats) or None,
-                sc.ADAPT_REPORT_ONLY: report_only,
-            }
-            description = None
-            if exc is not None:
-                description = self._clean(exc, self.max_error_length)
-            elif error_type is not None:
-                description = f"tool call blocked: {span.tool_name}"
+    def _tool_verdict(self, span: ToolSpan) -> tuple[str | None, list[str], bool, list[str]]:
+        """The most severe action recorded on ``span``, its threats, report-only flag and phases."""
+        action = None
+        threats: list[str] = []
+        report_only = False
+        phases: list[str] = []
+        for phase, decision in span._decisions:
+            this = self._clean_id(getattr(decision, "action", "unknown"))
+            phases.append(self._clean_id(phase))
+            if more_severe(this, action):
+                action = this
+            for label in self._clean_threats(getattr(decision, "threats", None)):
+                if label not in threats:
+                    threats.append(label)
+            report_only = report_only or bool(getattr(decision, "report_only", False))
+        return action, threats, report_only, phases
+
+    def _end_tool_span(
+        self, handle: Any, record: dict[str, Any], exc: BaseException | None
+    ) -> None:
+        from adapt_agent.observability import otel as sc
+
+        threats = record["threats"]
+        if threats:
             self._otel_call(
-                self.otel.end, handle, attrs, error_type=error_type, description=description
+                self.otel.add_event,
+                handle,
+                sc.EVENT_THREAT_DETECTED,
+                {sc.ADAPT_THREATS: threats, sc.ADAPT_REPORT_ONLY: record["report_only"]},
             )
+        attrs = {
+            sc.ADAPT_STATUS: record["status"],
+            sc.ADAPT_DECISION: record["decision"],
+            sc.ADAPT_STAGE: ["tool_" + p for p in record["phases"]] or None,
+            sc.ADAPT_THREATS: threats or None,
+            sc.ADAPT_POLICY_RULES: sc.policy_rules(threats) or None,
+            sc.ADAPT_REPORT_ONLY: record["report_only"],
+        }
+        error_type = record["error_type"]
+        description = None
+        if exc is not None:
+            description = self._error_text(exc)
+        elif error_type is not None:
+            description = f"tool call blocked: {record['tool_name']}"
+        self._otel_call(
+            self.otel.end, handle, attrs, error_type=error_type, description=description
+        )
 
     @contextlib.contextmanager
     def chat_span(
@@ -1080,16 +1166,13 @@ class AgentObserver:
             None if provider is None else self._clean_id(provider),
             self._clean_id(operation),
             None if purpose is None else self._clean_id(purpose),
-            _new_span_id(),
+            new_span_id(),
             None if parent_id is None else self._clean_id(parent_id),
         )
-        bridge = self.otel
         handle = None
-        if bridge is not None:
+        if self.otel is not None:
             from adapt_agent.observability import otel as sc
 
-            with self._lock:
-                parent = self._spans.get(parent_id) if parent_id is not None else None
             attrs = {
                 sc.GEN_AI_OPERATION_NAME: handle_span.operation,
                 sc.GEN_AI_PROVIDER_NAME: handle_span.provider,
@@ -1098,16 +1181,11 @@ class AgentObserver:
                 sc.GEN_AI_AGENT_NAME: handle_span.agent_id,
                 sc.ADAPT_PURPOSE: handle_span.purpose,
             }
-            handle = self._otel_call(
-                bridge.start,
-                f"{handle_span.operation} {handle_span.model}",
-                attrs,
-                parent=parent,
-            )
-            ids = self._otel_call(bridge.ids, handle) if handle is not None else None
+            name = f"{handle_span.operation} {handle_span.model}"
+            handle, ids = self._start_span(name, attrs, parent_id)
             if ids is not None:
                 handle_span.span_id = ids[1]
-        started_at = _now()
+        started_at = now()
         start_ns = time.perf_counter_ns()
         try:
             yield handle_span
@@ -1147,7 +1225,7 @@ class AgentObserver:
             "status": status,
             "error_type": error_type,
             "start_time": started_at,
-            "end_time": _now(),
+            "end_time": now(),
             "duration_ms": round((time.perf_counter_ns() - start_ns) / 1e6, 3),
             "metadata": self._clean_metadata(metadata),
         }
@@ -1197,10 +1275,7 @@ class AgentObserver:
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
         """Model call records from :meth:`chat_span`, oldest first."""
-        records = self._select(self._model_calls, "agent_id", agent_id, None)
-        if limit is not None:
-            records = records[-limit:] if limit > 0 else []
-        return records
+        return self._select(self._model_calls, "agent_id", agent_id, limit)
 
     def get_tool_decisions(
         self,
@@ -1213,9 +1288,7 @@ class AgentObserver:
         if tool_name is not None:
             wanted = self._clean_id(tool_name)
             records = [r for r in records if r["tool_name"] == wanted]
-        if limit is not None:
-            records = records[-limit:] if limit > 0 else []
-        return records
+        return last(records, limit)
 
     # ---------------------------------------------------------------- events
 
@@ -1237,11 +1310,10 @@ class AgentObserver:
         event: dict[str, Any] = {
             "event_type": self._clean_id(event_type),
             "description": self._clean(description, self.max_text_length),
-            "timestamp": _now(),
+            "timestamp": now(),
             "metadata": self._clean_metadata(metadata),
         }
 
-        # ⚡ Bolt: Replaced O(N) loop with O(1) dictionary lookup
         with self._lock:
             if trace_id not in self._traces:
                 return
@@ -1278,7 +1350,7 @@ class AgentObserver:
             "level": self._clean_id(level),
             "message": self._clean(message, self.max_text_length),
             "agent_id": None if agent_id is None else self._clean_id(agent_id),
-            "timestamp": _now(),
+            "timestamp": now(),
             "metadata": self._clean_metadata(metadata),
         }
         with self._lock:
@@ -1313,7 +1385,6 @@ class AgentObserver:
             raise ValueError(f"metric value must be finite, got {value!r}")
         with self._lock:
             if metric_name not in self._metrics:
-                # ⚡ Bolt: Use deque for O(1) eviction instead of O(N) list.pop(0)
                 self._metrics[metric_name] = deque(maxlen=self.max_metrics)
                 # SECURITY: Prevent memory exhaustion from unbounded dictionary
                 if len(self._metrics) > self.max_metric_names:
@@ -1376,37 +1447,9 @@ class AgentObserver:
         Returns:
             Snapshots of the matching traces, oldest first.
         """
-        if agent_id:
-            agent_id = self._clean_id(agent_id)
-        if status:
-            status = self._clean_id(status)
+        wanted = self._id_filters(agent_id=agent_id, status=status)
         with self._lock:
-            # ⚡ Bolt: Using reversed() with early-exit limits O(N) operations to O(limit)
-            if limit is not None:
-                results = []
-                for t in reversed(self._traces.values()):
-                    if agent_id and t["agent_id"] != agent_id:
-                        continue
-                    if status and t["status"] != status:
-                        continue
-                    results.append(t)
-                    if len(results) >= limit:
-                        break
-                results.reverse()
-            # ⚡ Bolt: Use a single-pass list comprehension with combined conditions
-            elif agent_id and status:
-                results = [
-                    t
-                    for t in self._traces.values()
-                    if t["agent_id"] == agent_id and t["status"] == status
-                ]
-            elif agent_id:
-                results = [t for t in self._traces.values() if t["agent_id"] == agent_id]
-            elif status:
-                results = [t for t in self._traces.values() if t["status"] == status]
-            else:
-                results = list(self._traces.values())
-            return [self._snapshot(t) for t in results]
+            return [self._snapshot(t) for t in matching(self._traces.values(), wanted, limit)]
 
     def get_logs(
         self,
@@ -1424,38 +1467,13 @@ class AgentObserver:
         Returns:
             List of log entries
         """
-        if level:
-            level = self._clean_id(level)
-        if agent_id:
-            agent_id = self._clean_id(agent_id)
+        wanted = self._id_filters(level=level, agent_id=agent_id)
         with self._lock:
-            # ⚡ Bolt: Using reversed() with early-exit limits O(N) operations to O(limit)
-            if limit is not None:
-                results = []
-                for log in reversed(self._logs):
-                    if level and log["level"] != level:
-                        continue
-                    if agent_id and log.get("agent_id") != agent_id:
-                        continue
-                    results.append(log)
-                    if len(results) >= limit:
-                        break
-                results.reverse()
-                return results
+            return matching(self._logs, wanted, limit)
 
-            # ⚡ Bolt: Use a single-pass list comprehension with combined conditions
-            if level and agent_id:
-                return [
-                    log
-                    for log in self._logs
-                    if log["level"] == level and log.get("agent_id") == agent_id
-                ]
-            if level:
-                return [log for log in self._logs if log["level"] == level]
-            if agent_id:
-                return [log for log in self._logs if log.get("agent_id") == agent_id]
-
-            return list(self._logs)
+    def _id_filters(self, **filters: str | None) -> dict[str, str]:
+        """The filters that were given, cleaned the way stored identifiers are."""
+        return {key: self._clean_id(value) for key, value in filters.items() if value}
 
     def _select(
         self,
@@ -1468,9 +1486,7 @@ class AgentObserver:
             wanted = self._clean_id(wanted)
         with self._lock:
             records = [dict(r) for r in buffer if wanted is None or r[key] == wanted]
-        if limit is not None:
-            records = records[-limit:] if limit > 0 else []
-        return records
+        return last(records, limit)
 
     def get_stats(self) -> dict[str, int]:
         """Counters for everything the observer dropped, replaced or failed to export.

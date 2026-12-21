@@ -42,8 +42,8 @@ from adapt_agent.optimization.providers import (
     MistralProvider,
     ProviderResponseError,
     ToolCallingUnsupported,
-    _mistral_call_ids,
     get_provider,
+    mistral_call_ids,
 )
 
 _LOOKUP = ToolSpec(
@@ -63,7 +63,7 @@ _ARGS = '{"order_id":  "1042"}'
 _MISTRAL_ID = re.compile(r"[A-Za-z0-9]{9}")
 
 
-def _claude_turn() -> list[Message]:
+def claude_turn() -> list[Message]:
     """A turn Anthropic produced, every block carrying its raw JSON, and its result."""
     turn = Message(
         "assistant",
@@ -84,7 +84,7 @@ def _claude_turn() -> list[Message]:
     return [Message.user("q"), turn, Message("user", (ToolResultBlock("toolu_01A", "shipped"),))]
 
 
-def _openai_turn() -> list[Message]:
+def openai_turn() -> list[Message]:
     """A Chat Completions turn whose call's raw arguments are not what the gate saw.
 
     A hook that changes a call drops its raw form, so this cannot come from a
@@ -105,7 +105,7 @@ def _openai_turn() -> list[Message]:
 # -- Mistral: stand-in client ---------------------------------------------------------
 
 
-def _mistral_reply(
+def mistral_reply(
     content: Any = "ok", finish: str | None = "stop", calls: list[Any] | None = None
 ) -> Any:
     message = SimpleNamespace(content=content, tool_calls=calls)
@@ -116,11 +116,11 @@ def _mistral_reply(
     )
 
 
-def _mistral_call(call_id: str = "abcDEF123", arguments: Any = _ARGS) -> Any:
+def mistral_call(call_id: str = "abcDEF123", arguments: Any = _ARGS) -> Any:
     return SimpleNamespace(id=call_id, function=SimpleNamespace(name="lookup", arguments=arguments))
 
 
-def _mistral(replies: list[Any], seen: list[dict[str, Any]], **kw: Any) -> MistralProvider:
+def mistral(replies: list[Any], seen: list[dict[str, Any]], **kw: Any) -> MistralProvider:
     def complete(**kwargs: Any) -> Any:
         seen.append(copy.deepcopy(kwargs))
         return replies.pop(0)
@@ -144,12 +144,12 @@ def test_both_providers_now_have_tool_calling() -> None:
 
 def test_mistral_round_trips_its_own_turn_verbatim() -> None:
     seen: list[dict[str, Any]] = []
-    first_reply = _mistral_reply(
+    first_reply = mistral_reply(
         [_MISTRAL_THINKING, {"type": "text", "text": "Let me look."}],
         "tool_calls",
-        [_mistral_call()],
+        [mistral_call()],
     )
-    provider = _mistral([first_reply, _mistral_reply("Shipped.")], seen)
+    provider = mistral([first_reply, mistral_reply("Shipped.")], seen)
     messages = [Message.user("where is 1042?")]
     first = provider.respond(messages, tools=[_LOOKUP], system="be brief")
 
@@ -211,7 +211,7 @@ def test_mistral_round_trips_its_own_turn_verbatim() -> None:
 
 def test_mistral_drops_another_providers_raw_blocks() -> None:
     seen: list[dict[str, Any]] = []
-    _mistral([_mistral_reply()], seen).respond(_claude_turn())
+    mistral([mistral_reply()], seen).respond(claude_turn())
     _, assistant, result = seen[0]["messages"]
     # No thinking from Anthropic, and the call rebuilt from its neutral fields.
     assert "secret" not in json.dumps(seen[0])
@@ -239,7 +239,7 @@ def test_mistral_drops_another_providers_raw_blocks() -> None:
 
 def test_mistral_rebuilds_another_providers_call_from_what_the_gate_saw() -> None:
     seen: list[dict[str, Any]] = []
-    _mistral([_mistral_reply()], seen).respond(_openai_turn())
+    mistral([mistral_reply()], seen).respond(openai_turn())
     assistant = seen[0]["messages"][1]
     assert assistant["content"] == "Checking."
     assert assistant["tool_calls"][0]["function"]["arguments"] == '{"order_id": "1"}'
@@ -254,28 +254,28 @@ def test_mistral_rebuilds_its_own_call_once_a_hook_changed_it() -> None:
         provider="mistral",
     )
     messages = [Message.user("q"), turn, Message("user", (ToolResultBlock("abcDEF123", "ok"),))]
-    _mistral([_mistral_reply()], seen).respond(messages)
+    mistral([mistral_reply()], seen).respond(messages)
     sent = seen[0]["messages"][1]
     assert sent["content"] is None
     assert sent["tool_calls"][0]["function"]["arguments"] == '{"order_id": "7"}'
 
 
 def test_mistral_call_ids_keep_valid_ones_and_rewrite_the_rest() -> None:
-    messages = _claude_turn() + _openai_turn()
-    ids = _mistral_call_ids(messages)
+    messages = claude_turn() + openai_turn()
+    ids = mistral_call_ids(messages)
     assert set(ids) == {"toolu_01A", "call_9"}
     assert all(_MISTRAL_ID.fullmatch(new) for new in ids.values())
     assert len(set(ids.values())) == 2
-    assert _mistral_call_ids(messages) == ids  # the same conversation, the same ids
+    assert mistral_call_ids(messages) == ids  # the same conversation, the same ids
     valid = [Message("assistant", (ToolUseBlock("abcDEF123", "lookup"),), provider="mistral")]
-    assert _mistral_call_ids(valid) == {"abcDEF123": "abcDEF123"}
+    assert mistral_call_ids(valid) == {"abcDEF123": "abcDEF123"}
 
 
 def test_a_rewritten_mistral_id_never_takes_one_in_use() -> None:
-    claude = _claude_turn()
-    taken = _mistral_call_ids(claude)["toolu_01A"]
+    claude = claude_turn()
+    taken = mistral_call_ids(claude)["toolu_01A"]
     clash = Message("assistant", (ToolUseBlock(taken, "lookup"),), provider="mistral")
-    ids = _mistral_call_ids([clash, *claude])
+    ids = mistral_call_ids([clash, *claude])
     assert ids[taken] == taken
     assert ids["toolu_01A"] != taken and _MISTRAL_ID.fullmatch(ids["toolu_01A"])
 
@@ -285,23 +285,23 @@ def test_a_rewritten_mistral_id_never_takes_one_in_use() -> None:
     [
         ("stop", None, "end_turn"),
         (None, None, "end_turn"),
-        ("tool_calls", [_mistral_call()], "tool_use"),
-        ("stop", [_mistral_call()], "tool_use"),
-        (None, [_mistral_call()], "tool_use"),
+        ("tool_calls", [mistral_call()], "tool_use"),
+        ("stop", [mistral_call()], "tool_use"),
+        (None, [mistral_call()], "tool_use"),
         ("length", None, "max_tokens"),
         ("model_length", None, "context_window_exceeded"),
         ("content_filter", None, "refusal"),
     ],
 )
 def test_mistral_stop_reasons(finish: str | None, calls: Any, expected: str) -> None:
-    response = _mistral([_mistral_reply("a", finish, calls)], []).respond([Message.user("q")])
+    response = mistral([mistral_reply("a", finish, calls)], []).respond([Message.user("q")])
     # respond() reports a stop; the harness decides what it means.
     assert response.stop_reason == expected
 
 
 @pytest.mark.parametrize("finish", ["error", "something_new"])
 def test_a_mistral_turn_that_went_wrong_raises(finish: str) -> None:
-    provider = _mistral([_mistral_reply("partial", finish)], [])
+    provider = mistral([mistral_reply("partial", finish)], [])
     with pytest.raises(ProviderResponseError, match=finish) as raised:
         provider.respond([Message.user("q")])
     # The call was billed all the same: the error carries what it reported.
@@ -311,7 +311,7 @@ def test_a_mistral_turn_that_went_wrong_raises(finish: str) -> None:
 
 def test_mistral_settings_reach_the_request_and_strangers_are_refused() -> None:
     seen: list[dict[str, Any]] = []
-    provider = _mistral([_mistral_reply()], seen, temperature=0.3)
+    provider = mistral([mistral_reply()], seen, temperature=0.3)
     assert [s.name for s in provider.tunable_settings()] == ["temperature"]
     provider.respond(
         [Message.user("q")], effort="high", max_tokens=99, model="magistral-medium", random_seed=7
@@ -328,7 +328,7 @@ def test_mistral_settings_reach_the_request_and_strangers_are_refused() -> None:
 
     def complete(*, model: str, messages: Any, max_tokens: int, temperature: float) -> Any:
         calls.append(model)  # pragma: no cover - never reached
-        return _mistral_reply()
+        return mistral_reply()
 
     strict = MistralProvider(client=SimpleNamespace(chat=SimpleNamespace(complete=complete)))
     with pytest.raises(ValueError, match="betas"):
@@ -341,7 +341,7 @@ def test_mistral_arespond_uses_complete_async_and_falls_back_to_a_thread() -> No
 
     async def complete_async(**kwargs: Any) -> Any:
         seen.append(kwargs)
-        return _mistral_reply("async")
+        return mistral_reply("async")
 
     provider = MistralProvider(
         client=SimpleNamespace(chat=SimpleNamespace(complete_async=complete_async))
@@ -349,14 +349,14 @@ def test_mistral_arespond_uses_complete_async_and_falls_back_to_a_thread() -> No
     assert asyncio.run(provider.arespond([Message.user("q")])).text == "async"
     assert len(seen) == 1
 
-    sync_only = _mistral([_mistral_reply("threaded")], [])
+    sync_only = mistral([mistral_reply("threaded")], [])
     assert asyncio.run(sync_only.arespond([Message.user("q")])).text == "threaded"
 
 
 # -- Cohere: stand-in client ----------------------------------------------------------
 
 
-def _cohere_reply(
+def cohere_reply(
     content: Any = None,
     finish: str | None = "COMPLETE",
     calls: list[Any] | None = None,
@@ -376,11 +376,11 @@ def _cohere_reply(
     )
 
 
-def _cohere_call(call_id: str = "lookup_x7k2", arguments: str = _ARGS) -> Any:
+def cohere_call(call_id: str = "lookup_x7k2", arguments: str = _ARGS) -> Any:
     return SimpleNamespace(id=call_id, function=SimpleNamespace(name="lookup", arguments=arguments))
 
 
-def _cohere(replies: list[Any], seen: list[dict[str, Any]], **kw: Any) -> CohereProvider:
+def cohere(replies: list[Any], seen: list[dict[str, Any]], **kw: Any) -> CohereProvider:
     def chat(**kwargs: Any) -> Any:
         seen.append(copy.deepcopy(kwargs))
         return replies.pop(0)
@@ -399,16 +399,16 @@ _COHERE_CITATION = {
 
 def test_cohere_round_trips_its_own_turn_verbatim() -> None:
     seen: list[dict[str, Any]] = []
-    first_reply = _cohere_reply(
+    first_reply = cohere_reply(
         [{"type": "thinking", "thinking": "hmm"}],
         "TOOL_CALL",
-        [_cohere_call()],
+        [cohere_call()],
         plan="I will look up the order.",
     )
-    final = _cohere_reply(
+    final = cohere_reply(
         [{"type": "text", "text": "Shipped."}], "COMPLETE", citations=[_COHERE_CITATION]
     )
-    provider = _cohere([first_reply, final], seen)
+    provider = cohere([first_reply, final], seen)
     messages = [Message.user("where is 1042?")]
     first = provider.respond(messages, tools=[_LOOKUP], system="be brief")
 
@@ -468,7 +468,7 @@ def test_cohere_round_trips_its_own_turn_verbatim() -> None:
 
     # The citations go back in their own field.
     messages += [second.to_message(), Message.user("thanks")]
-    provider_three = _cohere([_cohere_reply()], seen)
+    provider_three = cohere([cohere_reply()], seen)
     provider_three.respond(messages)
     assert seen[2]["messages"][3] == {
         "role": "assistant",
@@ -479,7 +479,7 @@ def test_cohere_round_trips_its_own_turn_verbatim() -> None:
 
 def test_cohere_drops_another_providers_raw_blocks() -> None:
     seen: list[dict[str, Any]] = []
-    _cohere([_cohere_reply()], seen).respond(_claude_turn())
+    cohere([cohere_reply()], seen).respond(claude_turn())
     _, assistant, result = seen[0]["messages"]
     assert "secret" not in json.dumps(seen[0])
     # Text before the calls is where Cohere puts it: in the plan.
@@ -503,7 +503,7 @@ def test_cohere_drops_another_providers_raw_blocks() -> None:
 
 def test_cohere_rebuilds_another_providers_call_from_what_the_gate_saw() -> None:
     seen: list[dict[str, Any]] = []
-    _cohere([_cohere_reply()], seen).respond(_openai_turn())
+    cohere([cohere_reply()], seen).respond(openai_turn())
     assistant = seen[0]["messages"][1]
     assert assistant["tool_plan"] == "Checking." and "content" not in assistant
     assert assistant["tool_calls"][0]["function"]["arguments"] == '{"order_id": "1"}'
@@ -514,28 +514,28 @@ def test_cohere_rebuilds_another_providers_call_from_what_the_gate_saw() -> None
     [
         ("COMPLETE", None, "end_turn"),
         (None, None, "end_turn"),
-        ("TOOL_CALL", [_cohere_call()], "tool_use"),
-        ("COMPLETE", [_cohere_call()], "tool_use"),
+        ("TOOL_CALL", [cohere_call()], "tool_use"),
+        ("COMPLETE", [cohere_call()], "tool_use"),
         ("STOP_SEQUENCE", None, "stop_sequence"),
         ("MAX_TOKENS", None, "max_tokens"),
     ],
 )
 def test_cohere_stop_reasons(finish: str | None, calls: Any, expected: str) -> None:
-    response = _cohere([_cohere_reply(finish=finish, calls=calls)], []).respond([Message.user("q")])
+    response = cohere([cohere_reply(finish=finish, calls=calls)], []).respond([Message.user("q")])
     assert response.stop_reason == expected
 
 
 @pytest.mark.parametrize("finish", ["ERROR", "TIMEOUT", "SOMETHING_NEW"])
 def test_a_cohere_turn_that_went_wrong_raises(finish: str) -> None:
     with pytest.raises(ProviderResponseError, match=finish) as raised:
-        _cohere([_cohere_reply(finish=finish)], []).respond([Message.user("q")])
+        cohere([cohere_reply(finish=finish)], []).respond([Message.user("q")])
     usage = raised.value.usage
     assert usage is not None and (usage.input_tokens, usage.output_tokens) == (9, 2)
 
 
 def test_cohere_settings_top_p_strict_tools_and_strangers() -> None:
     seen: list[dict[str, Any]] = []
-    provider = _cohere([_cohere_reply()], seen, temperature=0.2)
+    provider = cohere([cohere_reply()], seen, temperature=0.2)
     assert [s.name for s in provider.tunable_settings()] == ["temperature"]
     loose = ToolSpec("note", "Take a note.", {"type": "object"})
     provider.respond([Message.user("q")], tools=[_LOOKUP, loose], top_p=0.5, seed=7, max_tokens=99)
@@ -555,7 +555,7 @@ def test_cohere_settings_top_p_strict_tools_and_strangers() -> None:
         request_options: Any = None,
     ) -> Any:
         seen.append({"model": model, "request_options": request_options})
-        return _cohere_reply()
+        return cohere_reply()
 
     strict = CohereProvider(client=SimpleNamespace(chat=chat))
     strict.respond(
@@ -574,13 +574,13 @@ def test_cohere_arespond_uses_the_async_client_and_falls_back_to_a_thread() -> N
 
     async def chat(**kwargs: Any) -> Any:
         seen.append(kwargs)
-        return _cohere_reply([{"type": "text", "text": "async"}])
+        return cohere_reply([{"type": "text", "text": "async"}])
 
     provider = CohereProvider(async_client=SimpleNamespace(chat=chat))
     assert asyncio.run(provider.arespond([Message.user("q")])).text == "async"
     assert len(seen) == 1
 
-    sync_only = _cohere([_cohere_reply([{"type": "text", "text": "threaded"}])], [])
+    sync_only = cohere([cohere_reply([{"type": "text", "text": "threaded"}])], [])
     assert asyncio.run(sync_only.arespond([Message.user("q")])).text == "threaded"
 
 
@@ -600,10 +600,10 @@ def lookup(order_id: str) -> dict:
 def test_a_mistral_provider_drives_an_agent() -> None:
     seen: list[dict[str, Any]] = []
     replies = [
-        _mistral_reply(None, "tool_calls", [_mistral_call(arguments='{"order_id": "1042"}')]),
-        _mistral_reply("It has shipped."),
+        mistral_reply(None, "tool_calls", [mistral_call(arguments='{"order_id": "1042"}')]),
+        mistral_reply("It has shipped."),
     ]
-    agent = Agent(model=_mistral(replies, seen), tools=[lookup])
+    agent = Agent(model=mistral(replies, seen), tools=[lookup])
     result = agent.run("where is 1042?")
     assert (result.stop_reason, result.output) == ("end_turn", "It has shipped.")
     assert result.trajectory.tool_names == ["lookup"]
@@ -615,10 +615,10 @@ def test_a_mistral_provider_drives_an_agent() -> None:
 def test_a_cohere_provider_drives_an_agent() -> None:
     seen: list[dict[str, Any]] = []
     replies = [
-        _cohere_reply([], "TOOL_CALL", [_cohere_call(arguments='{"order_id": "1042"}')]),
-        _cohere_reply([{"type": "text", "text": "It has shipped."}]),
+        cohere_reply([], "TOOL_CALL", [cohere_call(arguments='{"order_id": "1042"}')]),
+        cohere_reply([{"type": "text", "text": "It has shipped."}]),
     ]
-    agent = Agent(model=_cohere(replies, seen), tools=[lookup])
+    agent = Agent(model=cohere(replies, seen), tools=[lookup])
     result = agent.run("where is 1042?")
     assert (result.stop_reason, result.output) == ("end_turn", "It has shipped.")
     assert result.trajectory.tool_names == ["lookup"]
@@ -641,7 +641,7 @@ def test_the_refusal_for_a_provider_without_tool_calling_lists_no_providers() ->
 # -- contract tests: the real mistralai client --------------------------------------
 
 
-def _mistral_sdk() -> Any:
+def mistral_sdk() -> Any:
     """The module holding ``Mistral`` (``mistralai.client`` from 2.0, top level before)."""
     pytest.importorskip("mistralai")
     try:
@@ -652,12 +652,12 @@ def _mistral_sdk() -> Any:
         return importlib.import_module("mistralai")
 
 
-def _mistral_http(sdk: Any) -> Any:
+def mistral_http(sdk: Any) -> Any:
     owner = inspect.signature(sdk.Mistral.__init__).parameters["client"]
     return importlib.import_module("httpx2" if "httpx2" in str(owner) else "httpx")
 
 
-def _mistral_json(message: dict[str, Any], finish: str) -> dict[str, Any]:
+def mistral_json(message: dict[str, Any], finish: str) -> dict[str, Any]:
     return {
         "id": "c",
         "object": "chat.completion",
@@ -682,11 +682,11 @@ _MISTRAL_TOOL_TURN = {
 }
 
 
-def _real_mistral(
+def real_mistral(
     replies: list[dict[str, Any]], seen: list[dict[str, Any]], *, async_: bool = False
 ) -> Any:
-    sdk = _mistral_sdk()
-    http = _mistral_http(sdk)
+    sdk = mistral_sdk()
+    http = mistral_http(sdk)
     queue = list(replies)
 
     def handler(request: Any) -> Any:
@@ -699,7 +699,7 @@ def _real_mistral(
     return sdk.Mistral(api_key="test", client=http.Client(transport=transport))
 
 
-def _check_mistral_round_trip(respond: Any, seen: list[dict[str, Any]]) -> None:
+def check_mistral_round_trip(respond: Any, seen: list[dict[str, Any]]) -> None:
     messages = [Message.user("where is 1042?")]
     first = respond(messages, tools=[_LOOKUP], system="be brief")
     assert first.stop_reason == "tool_use" and first.text == "Let me look."
@@ -709,8 +709,7 @@ def _check_mistral_round_trip(respond: Any, seen: list[dict[str, Any]]) -> None:
     second = respond(messages, tools=[_LOOKUP], system="be brief")
     assert (second.stop_reason, second.text) == ("end_turn", "Shipped.")
     assistant, result = seen[1]["messages"][2:]
-    # Through the SDK's own serialisation: the reasoning chunk, signature and
-    # all, and the arguments exactly as the model wrote them.
+    # Via the SDK's serialisation: the reasoning chunk, signature and all; the arguments as written.
     assert assistant["content"] == [_MISTRAL_THINKING, {"type": "text", "text": "Let me look."}]
     assert assistant["tool_calls"][0]["id"] == "abcDEF123"
     assert assistant["tool_calls"][0]["function"] == {"name": "lookup", "arguments": _ARGS}
@@ -726,35 +725,35 @@ def _check_mistral_round_trip(respond: Any, seen: list[dict[str, Any]]) -> None:
 def test_mistral_respond_round_trips_a_tool_call_through_the_real_sdk() -> None:
     seen: list[dict[str, Any]] = []
     replies = [
-        _mistral_json(_MISTRAL_TOOL_TURN, "tool_calls"),
-        _mistral_json({"role": "assistant", "content": "Shipped."}, "stop"),
+        mistral_json(_MISTRAL_TOOL_TURN, "tool_calls"),
+        mistral_json({"role": "assistant", "content": "Shipped."}, "stop"),
     ]
-    client = _real_mistral(replies, seen)
+    client = real_mistral(replies, seen)
     provider = MistralProvider(client=client)
     kwargs, _ = provider._respond_request(
         client.chat.complete, [Message.user("q")], [_LOOKUP], "s", {"effort": "high"}
     )
     inspect.signature(client.chat.complete).bind(**kwargs)
-    _check_mistral_round_trip(provider.respond, seen)
+    check_mistral_round_trip(provider.respond, seen)
     assert provider.last_usage is not None and provider.last_usage.input_tokens == 9
 
 
 def test_mistral_arespond_uses_the_real_async_client() -> None:
     seen: list[dict[str, Any]] = []
     replies = [
-        _mistral_json(_MISTRAL_TOOL_TURN, "tool_calls"),
-        _mistral_json({"role": "assistant", "content": "Shipped."}, "stop"),
+        mistral_json(_MISTRAL_TOOL_TURN, "tool_calls"),
+        mistral_json({"role": "assistant", "content": "Shipped."}, "stop"),
     ]
-    provider = MistralProvider(client=_real_mistral(replies, seen, async_=True))
-    _check_mistral_round_trip(
+    provider = MistralProvider(client=real_mistral(replies, seen, async_=True))
+    check_mistral_round_trip(
         lambda messages, **kw: asyncio.run(provider.arespond(messages, **kw)), seen
     )
 
 
 def test_another_providers_turn_passes_the_real_mistral_sdk() -> None:
     seen: list[dict[str, Any]] = []
-    replies = [_mistral_json({"role": "assistant", "content": "ok"}, "stop")]
-    MistralProvider(client=_real_mistral(replies, seen)).respond(_claude_turn())
+    replies = [mistral_json({"role": "assistant", "content": "ok"}, "stop")]
+    MistralProvider(client=real_mistral(replies, seen)).respond(claude_turn())
     _, assistant, result = seen[0]["messages"]
     assert "secret" not in json.dumps(seen[0])
     new_id = assistant["tool_calls"][0]["id"]
@@ -763,28 +762,28 @@ def test_another_providers_turn_passes_the_real_mistral_sdk() -> None:
 
 def test_mistral_respond_rejects_a_setting_the_real_sdk_does_not_take() -> None:
     seen: list[dict[str, Any]] = []
-    provider = MistralProvider(client=_real_mistral([], seen))
+    provider = MistralProvider(client=real_mistral([], seen))
     with pytest.raises(ValueError, match="output_config"):
         provider.respond([Message.user("q")], output_config={"effort": "high"})
     assert seen == []
 
 
-def _literals(annotation: Any) -> set[str]:
+def literals(annotation: Any) -> set[str]:
     """The string literals anywhere in a type annotation."""
     if typing.get_origin(annotation) is typing.Literal:
         return {arg for arg in typing.get_args(annotation) if isinstance(arg, str)}
     found: set[str] = set()
     for arg in typing.get_args(annotation):
-        found |= _literals(arg)
+        found |= literals(arg)
     return found
 
 
 def test_mistral_response_fields_exist_on_the_sdk_types() -> None:
     from adapt_agent.optimization.providers import _MISTRAL_FINISH_REASONS
 
-    sdk = _mistral_sdk()
+    sdk = mistral_sdk()
     models = sdk.models
-    finish = _literals(models.ChatCompletionChoice.model_fields["finish_reason"].annotation)
+    finish = literals(models.ChatCompletionChoice.model_fields["finish_reason"].annotation)
     assert {"stop", "tool_calls", "length", "model_length", "error"} <= finish
     # Every finish reason the SDK lists is mapped, except ``error``, which raises.
     assert finish - {"error"} <= set(_MISTRAL_FINISH_REASONS)
@@ -803,7 +802,7 @@ def test_mistral_response_fields_exist_on_the_sdk_types() -> None:
 # -- contract tests: the real cohere client ------------------------------------------
 
 
-def _cohere_json(message: dict[str, Any], finish: str) -> dict[str, Any]:
+def cohere_json(message: dict[str, Any], finish: str) -> dict[str, Any]:
     return {
         "id": "c",
         "finish_reason": finish,
@@ -825,7 +824,7 @@ _COHERE_TOOL_TURN = {
 }
 
 
-def _real_cohere(
+def real_cohere(
     replies: list[dict[str, Any]], seen: list[dict[str, Any]], *, async_: bool = False
 ) -> Any:
     sdk = pytest.importorskip("cohere")
@@ -845,7 +844,7 @@ def _real_cohere(
     return sdk.ClientV2(api_key="test", httpx_client=httpx.Client(transport=transport))
 
 
-def _check_cohere_round_trip(respond: Any, seen: list[dict[str, Any]]) -> None:
+def check_cohere_round_trip(respond: Any, seen: list[dict[str, Any]]) -> None:
     messages = [Message.user("where is 1042?")]
     first = respond(messages, tools=[_LOOKUP], system="be brief")
     assert first.stop_reason == "tool_use" and first.text == ""
@@ -867,39 +866,38 @@ def _check_cohere_round_trip(respond: Any, seen: list[dict[str, Any]]) -> None:
 def test_cohere_respond_round_trips_a_tool_call_through_the_real_sdk() -> None:
     seen: list[dict[str, Any]] = []
     replies = [
-        _cohere_json(_COHERE_TOOL_TURN, "TOOL_CALL"),
-        _cohere_json({"content": [{"type": "text", "text": "Shipped."}]}, "COMPLETE"),
+        cohere_json(_COHERE_TOOL_TURN, "TOOL_CALL"),
+        cohere_json({"content": [{"type": "text", "text": "Shipped."}]}, "COMPLETE"),
     ]
-    client = _real_cohere(replies, seen)
+    client = real_cohere(replies, seen)
     provider = CohereProvider(client=client)
-    # The SDK wraps ``chat`` on the client in a function that takes anything,
-    # so the request is bound to the method the class declares.
+    # The SDK's ``chat`` wrapper takes anything, so the request is bound to the declared method.
     declared = type(client).chat
     kwargs, _ = provider._respond_request(
         declared, [Message.user("q")], [_LOOKUP], "s", {"top_p": 0.5, "brand_new": 1}
     )
     inspect.signature(declared).bind(client, **kwargs)
     assert kwargs["request_options"] == {"additional_body_parameters": {"brand_new": 1}}
-    _check_cohere_round_trip(provider.respond, seen)
+    check_cohere_round_trip(provider.respond, seen)
     assert provider.last_usage is not None and provider.last_usage.input_tokens == 9
 
 
 def test_cohere_arespond_uses_the_real_async_client() -> None:
     seen: list[dict[str, Any]] = []
     replies = [
-        _cohere_json(_COHERE_TOOL_TURN, "TOOL_CALL"),
-        _cohere_json({"content": [{"type": "text", "text": "Shipped."}]}, "COMPLETE"),
+        cohere_json(_COHERE_TOOL_TURN, "TOOL_CALL"),
+        cohere_json({"content": [{"type": "text", "text": "Shipped."}]}, "COMPLETE"),
     ]
-    provider = CohereProvider(async_client=_real_cohere(replies, seen, async_=True))
-    _check_cohere_round_trip(
+    provider = CohereProvider(async_client=real_cohere(replies, seen, async_=True))
+    check_cohere_round_trip(
         lambda messages, **kw: asyncio.run(provider.arespond(messages, **kw)), seen
     )
 
 
 def test_cohere_settings_the_sdk_does_not_take_reach_the_real_request_body() -> None:
     seen: list[dict[str, Any]] = []
-    replies = [_cohere_json({"content": [{"type": "text", "text": "ok"}]}, "COMPLETE")]
-    provider = CohereProvider(client=_real_cohere(replies, seen))
+    replies = [cohere_json({"content": [{"type": "text", "text": "ok"}]}, "COMPLETE")]
+    provider = CohereProvider(client=real_cohere(replies, seen))
     provider.respond([Message.user("q")], brand_new={"a": 1}, thinking={"type": "disabled"})
     assert seen[0]["brand_new"] == {"a": 1}
     assert seen[0]["thinking"] == {"type": "disabled"}
@@ -913,7 +911,7 @@ def test_cohere_builds_the_real_async_client_and_reads_the_sdk_types() -> None:
     assert injected._get_async_client() is None  # a sync client injected: a thread instead
     from adapt_agent.optimization.providers import _COHERE_FINISH_REASONS
 
-    finish = _literals(sdk.types.ChatFinishReason)
+    finish = literals(sdk.types.ChatFinishReason)
     assert {"COMPLETE", "TOOL_CALL", "STOP_SEQUENCE", "MAX_TOKENS", "ERROR", "TIMEOUT"} <= finish
     # Every finish reason the SDK lists is mapped, except the two that raise.
     assert finish - {"ERROR", "TIMEOUT"} <= set(_COHERE_FINISH_REASONS)
@@ -926,6 +924,6 @@ def test_cohere_builds_the_real_async_client_and_reads_the_sdk_types() -> None:
     accepted = inspect.signature(sdk.AsyncClientV2.chat).parameters
     assert {"tools", "strict_tools", "p", "request_options"} <= set(accepted)
     # What the provider reads for a real client is that declared method.
-    from adapt_agent.optimization.providers import _cohere_chat_signature
+    from adapt_agent.optimization.providers import cohere_chat_signature
 
-    assert _cohere_chat_signature(provider._get_async_client()) is sdk.AsyncClientV2.chat
+    assert cohere_chat_signature(provider._get_async_client()) is sdk.AsyncClientV2.chat

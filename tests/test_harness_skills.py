@@ -18,7 +18,7 @@ from adapt_agent.optimization.parameters import ParameterKind
 from adapt_agent.skills import Skill, find_skills, get_skill
 
 
-def _write_skill(root: Path, name: str, description: str, body: str = "Do it well.") -> Path:
+def write_skill(root: Path, name: str, description: str, body: str = "Do it well.") -> Path:
     directory = root / name
     directory.mkdir(parents=True)
     (directory / "SKILL.md").write_text(
@@ -31,12 +31,12 @@ def _write_skill(root: Path, name: str, description: str, body: str = "Do it wel
 @pytest.fixture
 def skills_dir(tmp_path: Path) -> Path:
     root = tmp_path / "skills"
-    refunds = _write_skill(
+    refunds = write_skill(
         root, "refunds", "How to refund an order. Use for any refund.", "Check the order first."
     )
     (refunds / "references").mkdir()
     (refunds / "references" / "policy.md").write_text("Refunds within 30 days.", encoding="utf-8")
-    _write_skill(root, "returns", "How to handle a return.")
+    write_skill(root, "returns", "How to handle a return.")
     return root
 
 
@@ -46,7 +46,7 @@ def lookup(order_id: str) -> str:
     return "shipped"
 
 
-def _agent(script: Any, **kw: Any) -> tuple[Agent, ScriptedProvider]:
+def make_agent(script: Any, **kw: Any) -> tuple[Agent, ScriptedProvider]:
     model = ScriptedProvider(script)
     kw.setdefault("tools", [lookup])
     return Agent(model=model, **kw), model
@@ -100,7 +100,7 @@ def test_a_bundled_skill_still_reads_from_the_package() -> None:
 
 
 def test_skill_descriptions_go_into_the_system_prompt(skills_dir: Path) -> None:
-    agent, model = _agent(["ok"], system_prompt="Be brief.", skills=[skills_dir])
+    agent, model = make_agent(["ok"], system_prompt="Be brief.", skills=[skills_dir])
     agent.run("hi")
     (request,) = model.requests
     assert request.system == (
@@ -115,7 +115,7 @@ def test_skill_descriptions_go_into_the_system_prompt(skills_dir: Path) -> None:
 
 
 def test_load_skill_returns_the_instructions_and_names_the_files(skills_dir: Path) -> None:
-    agent, model = _agent(
+    agent, model = make_agent(
         [
             tool_calls((LOAD_SKILL, {"name": "refunds"})),
             tool_calls((LOAD_SKILL, {"name": "refunds", "path": "references/policy.md"})),
@@ -134,7 +134,7 @@ def test_load_skill_returns_the_instructions_and_names_the_files(skills_dir: Pat
 
 
 def test_load_skill_refuses_files_and_skills_it_does_not_have(skills_dir: Path) -> None:
-    agent, model = _agent(
+    agent, model = make_agent(
         [
             tool_calls((LOAD_SKILL, {"name": "refunds", "path": "../returns/SKILL.md"})),
             tool_calls((LOAD_SKILL, {"name": "payroll"})),
@@ -154,7 +154,7 @@ def test_load_skill_refuses_files_and_skills_it_does_not_have(skills_dir: Path) 
 
 def test_load_skill_goes_through_the_gate(skills_dir: Path) -> None:
     with pytest.warns(UserWarning, match="cannot read any skill"):
-        agent, model = _agent(
+        agent, model = make_agent(
             [tool_calls((LOAD_SKILL, {"name": "refunds"})), "done"],
             skills=[skills_dir],
             gate=GovernanceGate(tool_policy=ToolPolicy(allow=["lookup"])),
@@ -166,7 +166,7 @@ def test_load_skill_goes_through_the_gate(skills_dir: Path) -> None:
 
 
 def test_an_allowed_skill_tool_raises_no_warning(skills_dir: Path, recwarn: Any) -> None:
-    _agent(
+    make_agent(
         ["ok"],
         skills=[skills_dir],
         gate=GovernanceGate(tool_policy=ToolPolicy(allow=["lookup", LOAD_SKILL])),
@@ -175,7 +175,7 @@ def test_an_allowed_skill_tool_raises_no_warning(skills_dir: Path, recwarn: Any)
 
 
 def test_without_skills_there_is_no_skill_tool_or_section() -> None:
-    agent, model = _agent(["ok"], system_prompt="Be brief.")
+    agent, model = make_agent(["ok"], system_prompt="Be brief.")
     agent.run("hi")
     assert model.requests[0].system == "Be brief."
     assert model.requests[0].tool_names == ["lookup"]
@@ -183,10 +183,10 @@ def test_without_skills_there_is_no_skill_tool_or_section() -> None:
 
 def test_skills_are_checked_when_the_agent_is_built(skills_dir: Path, tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="two skills"):
-        _agent([], skills=[skills_dir, skills_dir / "refunds"])
-    blank = _write_skill(tmp_path / "other", "blank", '""')
+        make_agent([], skills=[skills_dir, skills_dir / "refunds"])
+    blank = write_skill(tmp_path / "other", "blank", '""')
     with pytest.raises(ValueError, match="no description"):
-        _agent([], skills=[blank])
+        make_agent([], skills=[blank])
 
     @tool(name=LOAD_SKILL)
     def mine(name: str) -> str:
@@ -194,14 +194,14 @@ def test_skills_are_checked_when_the_agent_is_built(skills_dir: Path, tmp_path: 
         return name
 
     with pytest.raises(ValueError, match="skill tool"):
-        _agent([], tools=[mine], skills=[skills_dir])
+        make_agent([], tools=[mine], skills=[skills_dir])
     with pytest.raises(TypeError, match="paths"):
         as_skills([42])  # type: ignore[list-item]
     assert list(as_skills(str(skills_dir / "returns"))) == ["returns"]
 
 
 def test_a_skill_object_works_as_well_as_a_path() -> None:
-    agent, model = _agent(["ok"], skills=[get_skill("adapt-agent")])
+    agent, model = make_agent(["ok"], skills=[get_skill("adapt-agent")])
     agent.run("hi")
     assert "- adapt-agent: Evaluate, guard, and optimize" in (model.requests[0].system or "")
 
@@ -210,7 +210,7 @@ def test_a_skill_object_works_as_well_as_a_path() -> None:
 
 
 def test_skills_are_parameters(skills_dir: Path) -> None:
-    agent, model = _agent(["ok", "ok"], name="support", skills=[skills_dir])
+    agent, model = make_agent(["ok", "ok"], name="support", skills=[skills_dir])
     params = {p.name: p for p in agent.parameters()}
     chosen = params["support.skills"]
     assert chosen.kind is ParameterKind.SKILL
@@ -235,7 +235,7 @@ def test_skills_are_parameters(skills_dir: Path) -> None:
 
 
 def test_dropping_every_skill_drops_the_tool(skills_dir: Path) -> None:
-    agent, model = _agent(["ok"], skills=[skills_dir])
+    agent, model = make_agent(["ok"], skills=[skills_dir])
     agent.skills = []
     agent.run("hi")
     assert model.requests[0].tool_names == ["lookup"]
@@ -243,7 +243,7 @@ def test_dropping_every_skill_drops_the_tool(skills_dir: Path) -> None:
 
 
 def test_the_optimizer_sees_the_skill_parameters(skills_dir: Path) -> None:
-    agent, _ = _agent([], name="support", skills=[skills_dir])
+    agent, _ = make_agent([], name="support", skills=[skills_dir])
     target = OptimizableAgent.from_agent(agent, component_name="support")
     names = {p.name for p in target.parameters}
     assert {"support.skills", "support.skill.returns.description"} <= names
@@ -255,6 +255,6 @@ def test_the_optimizer_sees_the_skill_parameters(skills_dir: Path) -> None:
 
 
 def test_a_single_skill_has_no_subsets_to_search(skills_dir: Path) -> None:
-    agent, _ = _agent([], skills=[skills_dir / "refunds"])
+    agent, _ = make_agent([], skills=[skills_dir / "refunds"])
     (chosen,) = [p for p in agent.parameters() if p.name == "agent.skills"]
     assert chosen.candidates is None

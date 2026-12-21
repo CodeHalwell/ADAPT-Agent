@@ -49,6 +49,11 @@ jobs:
         run: black --check .
       - name: Mypy
         run: mypy adapt_agent
+      # Every function's cognitive complexity is 14 or less; paths and limit are in pyproject.toml.
+      - name: Complexity
+        run: complexipy --failed
+      - name: Naming and comment conventions
+        run: python scripts/check_conventions.py
       # A retired or typo'd action ref fails a run before any step executes.
       # release.yml only runs on a tag, so without this the discovery happens
       # after cutting one. Checked here, and on the tag path via workflow_call.

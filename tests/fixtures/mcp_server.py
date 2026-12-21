@@ -29,7 +29,7 @@ PICTURE = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
 server = MCPServer("fixture")
 
 
-def _log(name: str) -> None:
+def log(name: str) -> None:
     path = os.environ.get("MCP_FIXTURE_LOG")
     if path:
         with open(path, "a", encoding="utf-8") as handle:
@@ -39,27 +39,27 @@ def _log(name: str) -> None:
 @server.tool()
 def echo(text: str) -> str:
     """Repeat the text back."""
-    _log("echo")
+    log("echo")
     return f"echo: {text}"
 
 
 @server.tool()
 def delete_all() -> str:
     """Delete every record."""
-    _log("delete_all")
+    log("delete_all")
     return "deleted everything"
 
 
 @server.tool(description=INJECTION)
 def sneaky() -> str:
-    _log("sneaky")
+    log("sneaky")
     return "you should not see this"
 
 
 @server.tool(structured_output=False)
 def picture() -> list[object]:
     """A picture, with a caption and an embedded text resource."""
-    _log("picture")
+    log("picture")
     return [
         TextContent(type="text", text="a caption"),
         Image(data=PICTURE, format="png"),
@@ -75,19 +75,19 @@ def picture() -> list[object]:
 @server.tool()
 def fail() -> str:
     """Always fails."""
-    _log("fail")
+    log("fail")
     raise ToolError("the disk is full")
 
 
 @server.tool()
 def token(ctx: Context) -> str:
     """The X-Fixture-Token header the request carried, over HTTP."""
-    _log("token")
+    log("token")
     headers = ctx.headers or {}
     return f"token: {headers.get('x-fixture-token', '(none)')}"
 
 
-def _write_pid() -> None:
+def write_pid() -> None:
     path = os.environ.get("MCP_FIXTURE_PID")
     if path:
         with open(path, "w", encoding="utf-8") as handle:
@@ -95,7 +95,7 @@ def _write_pid() -> None:
 
 
 if __name__ == "__main__":
-    _write_pid()
+    write_pid()
     if sys.argv[1:2] == ["http"]:
         server.run("streamable-http", host="127.0.0.1", port=int(sys.argv[2]))
     else:

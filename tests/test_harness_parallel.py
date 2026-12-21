@@ -66,12 +66,12 @@ class Overlap:
         return [read, write]
 
 
-def _agent(script: Any, **kw: Any) -> tuple[Agent, ScriptedProvider]:
+def make_agent(script: Any, **kw: Any) -> tuple[Agent, ScriptedProvider]:
     model = ScriptedProvider(script)
     return Agent(model=model, **kw), model
 
 
-def _reads(*keys: str) -> Any:
+def reads(*keys: str) -> Any:
     return tool_calls(*(("read", {"key": k}) for k in keys))
 
 
@@ -84,7 +84,7 @@ def test_parallel_safe_calls_run_at_the_same_time() -> None:
         barrier.wait()  # passes only if all three are running at once
         return f"value of {key}"
 
-    agent, model = _agent([_reads("a", "b", "c"), reply("done")], tools=[read])
+    agent, model = make_agent([reads("a", "b", "c"), reply("done")], tools=[read])
     result = agent.run("go")
     answers = model.requests[1].messages[-1].tool_results
     assert [a.content for a in answers] == ["value of a", "value of b", "value of c"]
@@ -94,7 +94,7 @@ def test_parallel_safe_calls_run_at_the_same_time() -> None:
 
 def test_a_tool_that_is_not_parallel_safe_runs_alone() -> None:
     overlap = Overlap()
-    agent, model = _agent(
+    agent, model = make_agent(
         [
             tool_calls(
                 ("read", {"key": "a"}),
@@ -109,8 +109,7 @@ def test_a_tool_that_is_not_parallel_safe_runs_alone() -> None:
     agent.run("go")
     assert overlap.most == 2
     order = overlap.order
-    # The write starts after both reads before it end, and ends before the
-    # read after it starts.
+    # The write runs after both reads before it, and before the read after it.
     assert order.index("start write c") > max(order.index("end read a"), order.index("end read b"))
     assert order.index("start read d") > order.index("end write c")
     answers = model.requests[1].messages[-1].tool_results
@@ -130,7 +129,7 @@ def test_results_and_verdicts_keep_call_order_when_later_calls_finish_first() ->
         return f"value of {key}"
 
     observer = AgentObserver()
-    agent, model = _agent(
+    agent, model = make_agent(
         [
             tool_calls(
                 ("read", {"key": "slow", "pause": 0.1}), ("read", {"key": "fast", "pause": 0})
@@ -170,7 +169,7 @@ def test_verdicts_keep_call_order_when_calls_share_an_id() -> None:
         return "fast"
 
     same = ModelResponse((ToolUseBlock("", "slow", {}), ToolUseBlock("", "fast", {})), "tool_use")
-    agent, _ = _agent([same, reply("done")], tools=[slow, fast])
+    agent, _ = make_agent([same, reply("done")], tools=[slow, fast])
     result = agent.run("go")
     assert [(v.phase, v.tool_name) for v in result.decisions] == [
         ("call", "slow"),
@@ -189,8 +188,8 @@ def test_the_approver_is_asked_in_call_order() -> None:
         return call.arguments["key"] != "b"
 
     overlap = Overlap()
-    agent, model = _agent(
-        [_reads("a", "b", "c"), reply("done")],
+    agent, model = make_agent(
+        [reads("a", "b", "c"), reply("done")],
         tools=overlap.tools(),
         gate=GovernanceGate(tool_policy=ToolPolicy(require_approval=["read"])),
         approve=approve,
@@ -214,7 +213,7 @@ def test_a_security_block_inside_one_tool_cancels_its_siblings() -> None:
         finished.append(key)
         return key
 
-    agent, _ = _agent([_reads("slow", "bad"), reply("never")], tools=[read])
+    agent, _ = make_agent([reads("slow", "bad"), reply("never")], tools=[read])
     with pytest.raises(SecurityBlockedError, match="nested gate refused"):
         agent.run("go")
     assert finished == []
@@ -231,7 +230,7 @@ def test_calls_that_share_an_id_are_each_counted_by_policy_rules() -> None:
         action="block",
     )
     same = ModelResponse(tuple(ToolUseBlock("", "read", {"key": k}) for k in "abc"), "tool_use")
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [same, reply("done")],
         tools=Overlap().tools(pause=0),
         gate=GovernanceGate(policy_enforcer=enforcer),
@@ -246,8 +245,8 @@ def test_calls_that_share_an_id_are_each_counted_by_policy_rules() -> None:
 
 def test_the_tool_call_limit_cuts_a_group_short() -> None:
     overlap = Overlap()
-    agent, model = _agent(
-        [_reads("a", "b", "c"), reply("never")], tools=overlap.tools(), max_tool_calls=2
+    agent, model = make_agent(
+        [reads("a", "b", "c"), reply("never")], tools=overlap.tools(), max_tool_calls=2
     )
     result = agent.run("go")
     assert result.stop_reason == "max_tool_calls"
@@ -264,7 +263,7 @@ def test_the_run_deadline_cuts_off_slow_calls_in_a_group() -> None:
         await asyncio.sleep(0 if key == "quick" else 5)
         return key
 
-    agent, _ = _agent([_reads("quick", "slow"), reply("never")], tools=[read], max_seconds=0.3)
+    agent, _ = make_agent([reads("quick", "slow"), reply("never")], tools=[read], max_seconds=0.3)
     started = time.monotonic()
     result = agent.run("go")
     assert time.monotonic() - started < 2
@@ -291,7 +290,7 @@ def test_the_deadline_cuts_off_calls_while_the_clock_still_reads_just_short_of_i
         await asyncio.sleep(0 if key == "quick" else 5)
         return key
 
-    agent, _ = _agent([_reads(*keys), reply("never")], tools=[read], max_seconds=0.3)
+    agent, _ = make_agent([reads(*keys), reply("never")], tools=[read], max_seconds=0.3)
     started = time.monotonic()
     result = agent.run("go")
     assert time.monotonic() - started < 2
@@ -302,7 +301,7 @@ def test_the_deadline_cuts_off_calls_while_the_clock_still_reads_just_short_of_i
 
 def test_a_single_parallel_safe_call_runs_like_any_other() -> None:
     overlap = Overlap()
-    agent, model = _agent([_reads("a"), reply("done")], tools=overlap.tools())
+    agent, model = make_agent([reads("a"), reply("done")], tools=overlap.tools())
     result = agent.run("go")
     assert model.requests[1].messages[-1].tool_results[0].content == "value of a"
     assert result.output == "done"

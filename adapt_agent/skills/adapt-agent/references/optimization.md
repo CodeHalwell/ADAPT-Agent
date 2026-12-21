@@ -9,7 +9,7 @@ agent becomes the objective the optimizer maximises.
 ```python
 from adapt_agent.optimization import (
     GoldenDataset, EvaluationHarness, OptimizableAgent,
-    CoordinateAscentOptimizer, exact_match,
+    CoordinateAscentOptimizer, exact_match, extract_output_text,
 )
 from adapt_agent.optimization.judges import get_judge
 
@@ -18,7 +18,8 @@ train, holdout = data.split(0.8, seed=0)
 
 judge = get_judge("claude")
 harness = EvaluationHarness([exact_match(), judge.as_metric("quality")],
-                            primary_metric="quality")
+                            primary_metric="quality",
+                            output_extractor=extract_output_text)
 
 target = OptimizableAgent.from_agent(my_agent)
 result = CoordinateAscentOptimizer(harness, judge=judge, max_evals=60, seed=0).optimize(
@@ -89,13 +90,14 @@ Inspect what was found: `target.describe()`, `target.parameters`,
 
 | Framework | Discovered knobs |
 | --- | --- |
-| Pydantic AI | instructions (read and written through `SourcedInstruction`), `model`, `model_settings` (temperature/top_p/max_tokens), function tools |
-| Microsoft Agent Framework | `instructions`, client model + settings, `tools`; Magentic/workflow routing limits. Reads both layouts: `.chat_client`/`.instructions`, and current releases' `.client` + `default_options["instructions"]` |
-| Google ADK | `instruction`, `model`, `generate_content_config` (temperature/top_p/max_output_tokens), `tools`, `sub_agents` (recursive); workflow agents and `Workflow` recognised. The deprecated `global_instruction` is no longer offered |
+| Pydantic AI | instructions (read and written through `SourcedInstruction`), `model`, `model_settings` (temperature/top_p/max_tokens, frequency/presence penalties), function tools |
+| Microsoft Agent Framework | `instructions`, client model + settings, `tools`, `skills`; for a built workflow, those of the agents it holds (its routing limits are not discovered: declare them). Reads both layouts: `.chat_client`/`.instructions`, and current releases' `.client` + `default_options["instructions"]` |
+| Google ADK | `instruction`, `model`, `generate_content_config` (temperature/top_p/top_k/max_output_tokens), `tools`, `sub_agents` (recursive); workflow agents and `Workflow` recognised. The deprecated `global_instruction` is no longer offered |
 | LangGraph | prompt, bound chat model and tools for `create_react_agent` and `create_agent` graphs; best-effort structural walk of `nodes` otherwise |
-| CrewAI | agent `role`/`goal`/`backstory`, `llm`, task descriptions, `tools` (writes survive kickoff re-rendering) |
+| CrewAI | agent `role`/`goal`/`backstory`, `llm`, `max_iter`, `allow_delegation`, task descriptions and expected outputs, `tools` (writes survive kickoff re-rendering) |
 | OpenAI Agents SDK | `instructions`, `model`, `model_settings`, `tools`, `handoffs`; agents behind `handoff()` and `as_tool()` |
 | Claude Agent SDK | options `system_prompt`, `model`, `effort`, tools. **`permission_mode` and `disallowed_tools` are read-only** and tool lists can only be *narrowed*, so an optimiser can never select a looser permission setting |
+| ADAPT-Agent harness | what an `adapt_agent.harness.Agent` declares itself: system prompt, model, provider settings such as `effort`, `max_turns`, tools and their descriptions, skills, few-shot; a composition adds its steps' |
 
 Introspection duck-types everything and never imports the framework. It is
 necessarily incomplete — prompts buried in closures cannot be reached
@@ -131,7 +133,7 @@ target.add_tool_parameter(
 | `GridSearchOptimizer` | exhaustive over candidate lists | few discrete knobs |
 | `RandomSearchOptimizer` | sample the space | many knobs, small budget |
 | `BootstrapFewShotOptimizer` | build few-shot blocks from successful examples | prompt-heavy tasks |
-| `EvolutionaryOptimizer` | population + mutation/crossover | large, rugged spaces |
+| `EvolutionaryOptimizer` | population: keep the fittest, mutate them | large, rugged spaces |
 | `PipelineOptimizer` | run several strategies in sequence | "just make it better" |
 
 `make_default_optimizer(harness, judge=..., max_evals=..., seed=..., verbose=...)`
@@ -174,7 +176,7 @@ SciPy).
   that is not significant.
 * **Evidence travels with the result**: `significant`, `delta`, `p_value`,
   `ci_low` / `ci_high`, `n_rows`, `repeats`, `alpha`, `significance_basis`
-  (`"held_out"`, `"held_out_auto"`, `"training"`), `nondeterministic`,
+  (`"held_out"`, `"held_out_auto"`, `"held_out_cv"`, `"training"`), `nondeterministic`,
   `untuned_parameters`, `rejected_reason`; each `Trial` has its own `delta`,
   `p_value`, `significant`. `min_detectable_effect` is the smallest gain the
   final check could have confirmed for one candidate chosen in advance;
@@ -210,8 +212,9 @@ few-shot block is never scored on the rows it was copied from.
 `max_evals` counts trials, and a trial can cost several passes. To bound what is
 actually spent, every optimizer (and `make_default_optimizer`) takes
 `max_agent_calls`, `max_seconds`, `max_tokens` and `max_cost`. They are checked
-between passes; when one is reached the search stops, the final verdict still
-runs, and `result.budget_exhausted` names the limit. `max_tokens` / `max_cost`
+before every row and every proposer call; when one is reached the search stops,
+the final verdict still runs, and `result.budget_exhausted` names the limit.
+`max_tokens` / `max_cost`
 count three spenders, each under its own keys in `result.usage`: the agent
 (`input_tokens`, `output_tokens`, `cost_usd`), the scoring judge (`judge_*`) and
 the proposers' judge calls: critiques, prompt rewrites, tool suggestions
@@ -272,7 +275,7 @@ answers.
 ## The judge in optimization
 
 Beyond scoring, the judge drives improvement: `improve_prompt(current,
-failures)` for rewrites, `compare(a, b, swap=True)` for reference-free
+failures)` for rewrites, `compare(input, a, b, swap=True)` for reference-free
 selection between candidates, `critique(...)` for the feedback fed into
 rewrites, and — with `LLMJudge(adversarial=True)` — harsher grading that
 reserves high scores for genuinely complete answers. `red_team(input, output)`
@@ -323,12 +326,13 @@ ignored: `target` is a **mapping** with `entrypoint` (a bare string raises
 is a separate `dataset.val_path` file rather than a `split` fraction; and
 `judge.provider` takes a registered provider (`anthropic`, `openai`, `gemini`,
 …). `optimizer:` also takes `min_improvement`, `allow_small_sample` and
-`detect_nondeterminism`; a setting the default pipeline cannot honour is refused
+`detect_nondeterminism`, `kinds` and `verbose`; a setting the default pipeline cannot honour is refused
 rather than ignored. The `judge:` section accepts only `provider`, `model`,
 `adversarial`, `scale`, `pass_threshold`, `score_is_normalized`, `criteria`,
 `metric_name`, `rubric`, `max_failures`, `on_error`, `temperature`, `max_tokens`,
 `timeout` (seconds per judge call), `retry_deadline` (total seconds one judge call
-may spend across retries) and `system`; `base_url` and `api_key` are refused (set
+may spend across retries), `samples`, `cache`, `requests_per_minute` and
+`tokens_per_minute` (`system` is accepted but ignored with a warning); `base_url` and `api_key` are refused (set
 keys in the provider's environment variable). `judge: anthropic` is shorthand for
 `judge: {provider: anthropic}`. **A config file is trusted code**: `target:` entries are
 imported and may be called. Every `parameters[].component` must also name a component declared under
@@ -350,9 +354,9 @@ stands. An unknown key anywhere in the config is an error (a typo such as
 `max_eval:` no longer falls back to the default silently).
 
 Or from Python: `load_training_config(path)` → `run_training(config)`. Unknown
-metric/provider/optimizer names raise `TrainingConfigError`; hyperparameter
-bounds outside a provider's allowable range are clamped with a warning rather
-than crashing.
+metric/provider/optimizer names raise `TrainingConfigError`; `temperature`
+bounds outside 0 to 2 (or the parameter's `max_temperature`) are clamped with a
+warning rather than crashing.
 
 ## CLI
 
@@ -382,10 +386,11 @@ toy dataset expect `improved: false`.
 Values that cannot round-trip (live tool lists, callables, SDK objects) are **not
 written**: a stand-in string would break the agent when re-applied. They are named
 under `_provenance.unexportable` (JSON) or a comment header (YAML) and on the
-console. `adapt-agent train --save-config` does the same. The JSON form also
-records under `_provenance` whether the result was significant, its p-value,
-interval and row count, and the library version, so a reviewer can see what the
-file's values were based on.
+console. `adapt-agent train --save-config` does the same. Both forms carry a
+`_provenance` block with the library version and baseline fingerprints; in JSON,
+which has no comment header, it also records whether the result was significant,
+its p-value, interval and row count, so a reviewer can see what the file's values
+were based on.
 
 **The CLI does not keep the winner unless you ask.** The tuned agent lives in
 the process that ran the search; without `--save-config` the run prints
@@ -398,7 +403,7 @@ before the run starts (extension, parent directory), so a typo costs nothing.
 | `--output FILE` | write the full result as JSON: scores, verdict, trials, recommendations, gates |
 | `--fail-if-not-improved` | exit `7` unless `improved` is true (a significant gain, not rejected on held-out rows) |
 | `--fail-if-not-verified` | stricter: exit `7` unless `verified` is true (confirmed on held-out rows) |
-| `--max-agent-calls N` / `--max-seconds S` / `--max-tokens N` | stop the search by what it has spent; the verdict still runs on the best found and the summary prints `stopped by` |
+| `--max-agent-calls N` / `--max-seconds S` / `--max-tokens N` / `--max-cost USD` | stop the search by what it has spent; the verdict still runs on the best found and the summary prints `stopped by` |
 | `--timeout S` | give up on one agent call after `S` seconds (the row is an error) |
 | `--checkpoint PATH` | JSON Lines log of every measurement; re-running the same command resumes. A file from a different run is refused (`CheckpointMismatchError`, exit 1) |
 | `--checkpoint-tag LABEL` | label the checkpoint must carry (e.g. the agent's version); a file under another label is refused |
@@ -407,7 +412,7 @@ before the run starts (extension, parent directory), so a typo costs nothing.
 | `adapt calibrate labels.jsonl --judge P --min-kappa 0.6` | check a judge against human labels before trusting it; exit 3 below the bar |
 
 The same limits can be set in a training config under `optimizer:` as
-`max_agent_calls`, `max_seconds`, `max_tokens`, `timeout`, `checkpoint_path`,
+`max_agent_calls`, `max_seconds`, `max_tokens`, `max_cost`, `timeout`, `checkpoint_path`,
 `checkpoint_tag`, `verify`, `cv_folds` and `constraints`
 (`constraints: {latency_p95: "<= 1.2"}`); a flag overrides the config's value.
 A hung agent (`HungAgentError`) exits 4; `restore_failed: true` in the result
@@ -433,8 +438,9 @@ interrupted.
   perfect on your data, the dataset is too easy to optimize against.
 - **Hold data back.** `split(0.8)` plus `val_dataset=` is the difference
   between a real improvement and memorised training rows.
-- **Read-only knobs are skipped**, not fatal: a discovered parameter whose
-  attribute cannot be written is logged and marked non-optimizable.
+- **Read-only knobs are skipped**, not fatal. A knob that can be written but
+  refuses a particular value is a failed candidate (`Trial.error`), and stays in
+  the search.
 - **A skipped knob has a fallback, not a silence.** Whatever no trial varied is
   listed in `result.untuned_parameters` and in the run's warnings: look there before
   concluding a prompt "could not be improved".
@@ -447,8 +453,8 @@ interrupted.
   response, an out-of-range or NaN score, and a configuration error surface as
   errors rather than a plausible number; SDK clients are built with
   `max_retries=0` so the library's own retry is the only one.
-- **Budget is per-run**: `max_evals` counts harness evaluations, each of which
-  runs the whole dataset — reduce with `dataset.sample(n, seed=0)` while
+- **Budget is per-run**: `max_evals` counts trials, and each trial runs the whole
+  dataset at least once — reduce with `dataset.sample(n, seed=0)` while
   iterating.
 
 ## Exporting the winning configuration
@@ -468,21 +474,29 @@ The file nests by component, because parameter names follow
 
 ```yaml
 # Tuned by adapt-agent.
-# baseline=0.6300 best=0.9100 improvement=+0.2800 validation=0.88 over 60 evals in 412.0s.
-# significant=True p=0.0004 n_rows=40 repeats=1 basis=held_out.
+# held-out rows: untuned=0.6200 tuned=0.8800 delta=+0.2600 (90% CI [+0.1400, +0.3800]) over 50 rows.
+# training rows (selection-biased): baseline=0.6300 best=0.9100 improvement=+0.2800 validation=0.88 over 60 evals in 412.0s.
+# significant=True verified=True p=0.0004 n_rows=50 repeats=1 basis=held_out comparisons=1.
 # Review this diff before committing: prompts here were machine-written.
+_provenance:
+  adapt_agent_version: x.y.z        # the release that wrote the file
+  baseline_fingerprint:
+    researcher.system_prompt: 9776982963a6
+    researcher.temperature: d0ff5974b6aa
+    writer.model: 300694740fd6
+  schema_version: 1
 researcher:
   system_prompt: |
     You are a careful researcher...
   temperature: 0.2
 writer:
-  model: gpt-4o
+  model: gpt-5.6-luna
 ```
 
 So the loop becomes **optimize → diff → review → commit**, and the application
 keeps loading prompts from the YAML it always did. `header=False` drops the
-comment block; `default_component=` names the section for a parameter with no
-`.` prefix. The header records whether the gain was significant; a configuration
+comments and the `_provenance` block; a parameter with no `.` prefix stays at the
+top level. The header records whether the gain was significant; a configuration
 the validation gate rejected is never exported.
 
 Round-trip it with `load_tuned_config`, which flattens the file back into the

@@ -84,19 +84,21 @@ class PydanticAIAdapter(GovernedAdapter):
         instruction and user-prompt parts of the opening request are the
         caller's input and are left to the input screen.
         """
-        return _produced(result)
+        return produced(result)
 
     def _run_content(self, run_kwargs: Mapping[str, Any]) -> list[Any]:
-        # Content, not configuration: both are what the model reads next. A
-        # history is the conversation so far; deferred tool results are tool
-        # output supplied from outside the run, and approvals that may carry
-        # replacement arguments.
+        """The run arguments the model reads next: content, not configuration.
+
+        A ``message_history`` is the conversation so far; ``deferred_tool_results``
+        are tool output supplied from outside the run, and approvals that may
+        carry replacement arguments.
+        """
         found = (run_kwargs.get("message_history"), run_kwargs.get("deferred_tool_results"))
         return [content for content in found if content]
 
     def _call_runner(self, runner: Runner, payload: dict[str, Any], **run_kwargs: Any) -> Any:
         history = run_kwargs.get("message_history")
-        if history and not _has_prompt(payload):
+        if history and not has_prompt(payload):
             return runner(None, **run_kwargs)
         return runner(self._prepare_input(payload), **run_kwargs)
 
@@ -105,12 +107,17 @@ class PydanticAIAdapter(GovernedAdapter):
 _INPUT_PART_KINDS = frozenset({"system-prompt", "user-prompt"})
 
 
-def _produced(result: Any) -> Any:
-    """The part of an ``AgentRunResult`` the run generated; anything else, whole."""
+def produced(result: Any) -> Any:
+    """The part of an ``AgentRunResult`` the run generated; anything else, whole.
+
+    Only the requests *before the first model response* restate the caller's
+    input. A user-prompt part after it was written by the run: it is how a
+    tool's ``ToolReturn(content=...)`` reaches the model.
+    """
     if isinstance(result, dict):
         if getattr(result, "__adapt_governed_envelope__", False) and "result" in result:
             view = dict(result)
-            view["result"] = _produced(result["result"])
+            view["result"] = produced(result["result"])
             return view
         return result
     new_messages = getattr(result, "new_messages", None)
@@ -128,9 +135,6 @@ def _produced(result: Any) -> Any:
             generated.append(message)  # a model response, or a shape we do not know
             answered = True
             continue
-        # Only the requests *before the first model response* restate the
-        # caller's input. A user-prompt part after it was written by the run:
-        # it is how a tool's `ToolReturn(content=...)` reaches the model.
         generated.extend(
             part
             for part in parts
@@ -139,7 +143,7 @@ def _produced(result: Any) -> Any:
     return {"output": result.output, "new_messages": generated}
 
 
-def _has_prompt(payload: Any) -> bool:
+def has_prompt(payload: Any) -> bool:
     """Whether ``payload`` carries a prompt of its own (vs. only continuing a history)."""
     if isinstance(payload, str):
         return bool(payload)

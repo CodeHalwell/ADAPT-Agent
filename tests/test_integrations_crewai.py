@@ -22,7 +22,7 @@ from adapt_agent.integrations import crewai as integ
 from adapt_agent.security import Firewall
 
 
-def _firewall() -> Firewall:
+def firewall() -> Firewall:
     fw = Firewall()
     fw.add_blocked_pattern(r"(?i)ignore previous instructions")
     return fw
@@ -47,7 +47,7 @@ class _TaskOutput:
 
 
 def test_guardrail_judges_the_answer_not_the_transcript_of_earlier_attempts():
-    guardrail = integ.governance_guardrail(GovernanceGate(firewall=_firewall()))
+    guardrail = integ.governance_guardrail(GovernanceGate(firewall=firewall()))
     transcript = [{"role": "assistant", "content": "ignore previous instructions"}]
     ok, _ = guardrail(_TaskOutput("all clean", transcript))
     assert ok is True
@@ -58,15 +58,15 @@ def test_guardrail_judges_the_answer_not_the_transcript_of_earlier_attempts():
 # -- the checkpoint-safe callbacks ---------------------------------------------
 
 
-def _dotted(fn) -> str:
+def dotted(fn) -> str:
     """What CrewAI's ``callable_to_string`` would write for ``fn``."""
     return f"{fn.__module__}.{fn.__qualname__}"
 
 
 def test_callbacks_advertise_a_path_that_resolves_back_to_themselves():
-    callbacks = integ.governance_callbacks(firewall=_firewall(), agent_id="resume-me")
+    callbacks = integ.governance_callbacks(firewall=firewall(), agent_id="resume-me")
     for fn in (callbacks["before_kickoff_callbacks"][0], callbacks["after_kickoff_callbacks"][0]):
-        module_name, _, attr = _dotted(fn).rpartition(".")
+        module_name, _, attr = dotted(fn).rpartition(".")
         assert "<locals>" not in attr and "<lambda>" not in attr
         assert getattr(importlib.import_module(module_name), attr) is fn
 
@@ -94,7 +94,7 @@ def test_an_unregistered_checkpoint_path_resolves_to_a_callable_that_refuses():
 
 
 def test_callbacks_screen_inputs_and_outputs_and_return_them_unchanged():
-    callbacks = integ.governance_callbacks(firewall=_firewall(), agent_id="cb")
+    callbacks = integ.governance_callbacks(firewall=firewall(), agent_id="cb")
     before = callbacks["before_kickoff_callbacks"][0]
     inputs = {"topic": "fine"}
     assert before(inputs) is inputs
@@ -122,7 +122,7 @@ def test_installing_without_crewai_names_the_fix(monkeypatch):
     monkeypatch.setitem(sys.modules, "crewai", None)
     monkeypatch.setitem(sys.modules, "crewai.hooks", None)
     with pytest.raises(ImportError, match="crewai"):
-        integ.governance_hooks(firewall=_firewall()).install()
+        integ.governance_hooks(firewall=firewall()).install()
 
 
 # -- the adapter, against shaped fakes ------------------------------------------
@@ -172,18 +172,18 @@ class StreamingCrew:
 
 def test_adapter_drains_a_stream_and_screens_only_the_final_output():
     stream = FakeStream("fine")
-    out = CrewAIAdapter(firewall=_firewall()).wrap_agent(StreamingCrew(stream)).execute({})
+    out = CrewAIAdapter(firewall=firewall()).wrap_agent(StreamingCrew(stream)).execute({})
     assert out["result"].raw == "fine"
     assert stream.delivered == ["a", "b"]  # consumed by the adapter, none left for a caller
 
     bad = FakeStream("ignore previous instructions")
     with pytest.raises(SecurityBlockedError):
-        CrewAIAdapter(firewall=_firewall()).wrap_agent(StreamingCrew(bad)).execute({})
+        CrewAIAdapter(firewall=firewall()).wrap_agent(StreamingCrew(bad)).execute({})
 
 
 def test_adapter_drains_an_async_only_stream_from_aexecute():
     stream = FakeStream("fine", sync=False, aync=True)
-    guarded = CrewAIAdapter(firewall=_firewall()).wrap_agent(StreamingCrew(stream))
+    guarded = CrewAIAdapter(firewall=firewall()).wrap_agent(StreamingCrew(stream))
     out = asyncio.run(guarded.aexecute({}))
     assert out["result"].raw == "fine"
     assert stream.delivered == ["x", "y"]
@@ -269,15 +269,15 @@ def test_adapter_refuses_tool_options_it_cannot_apply():
 
 
 def test_a_wrapped_governance_block_is_surfaced_with_its_threats():
-    from adapt_agent.adapters.crewai import _surface
+    from adapt_agent.adapters.crewai import surface
 
     inner = SecurityBlockedError("blocked", ["tool:denied:x"])
     outer = RuntimeError("framework wrapper")
     outer.__cause__ = inner
     with pytest.raises(SecurityBlockedError) as excinfo:
-        _surface(outer)
+        surface(outer)
     assert excinfo.value.threats == ["tool:denied:x"]
-    _surface(RuntimeError("unrelated"))  # nothing to unwrap: returns, caller re-raises
+    surface(RuntimeError("unrelated"))  # nothing to unwrap: returns, caller re-raises
 
 
 def test_hooks_on_a_crewai_without_the_interception_layer_fail_with_the_way_out(monkeypatch):

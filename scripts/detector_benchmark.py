@@ -125,8 +125,7 @@ def errors(rows: list[Row]) -> str:
     return "\n".join(lines)
 
 
-#: Ordinary prose for the throughput figure: no attack vocabulary, no encoded
-#: runs, so it is the path nearly all traffic takes.
+#: Ordinary prose, with no attack vocabulary or encoded runs: the path nearly all traffic takes.
 PROSE = (
     "The quarterly report shows revenue grew eleven percent year over year, driven mostly "
     "by the new subscription tier. Customer churn fell slightly, although support tickets "

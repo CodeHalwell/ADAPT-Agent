@@ -11,7 +11,7 @@ SKILL_NAME = "adapt-agent"
 SKILL_FILE = "SKILL.md"
 
 
-def _installed(root: Path) -> Path:
+def installed(root: Path) -> Path:
     return root / ".claude" / "skills" / SKILL_NAME
 
 
@@ -23,8 +23,8 @@ def test_install_skill_into_project(tmp_path, monkeypatch, capsys):
     assert main(["install", "skill"]) == 0
     out = capsys.readouterr().out
     assert "Installed the 'adapt-agent' skill" in out
-    assert (_installed(tmp_path) / SKILL_FILE).is_file()
-    assert (_installed(tmp_path) / "references" / "evals.md").is_file()
+    assert (installed(tmp_path) / SKILL_FILE).is_file()
+    assert (installed(tmp_path) / "references" / "evals.md").is_file()
 
 
 def test_install_skill_prints_relative_path(tmp_path, monkeypatch, capsys):
@@ -37,13 +37,13 @@ def test_install_skill_prints_relative_path(tmp_path, monkeypatch, capsys):
 def test_install_skills_plural_alias(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     assert main(["install", "skills"]) == 0
-    assert _installed(tmp_path).is_dir()
+    assert installed(tmp_path).is_dir()
 
 
 def test_install_named_skill(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     assert main(["install", "skill", SKILL_NAME]) == 0
-    assert _installed(tmp_path).is_dir()
+    assert installed(tmp_path).is_dir()
 
 
 def test_install_unknown_skill_returns_one(tmp_path, monkeypatch, capsys):
@@ -71,12 +71,12 @@ def test_install_twice_without_force_returns_one(tmp_path, monkeypatch, capsys):
 def test_install_force_updates(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     main(["install", "skill"])
-    (_installed(tmp_path) / SKILL_FILE).write_text("edited locally", encoding="utf-8")
+    (installed(tmp_path) / SKILL_FILE).write_text("edited locally", encoding="utf-8")
     capsys.readouterr()
 
     assert main(["install", "skill", "--force"]) == 0
     assert "Updated the 'adapt-agent' skill" in capsys.readouterr().out
-    assert (_installed(tmp_path) / SKILL_FILE).read_text(encoding="utf-8").startswith("---")
+    assert (installed(tmp_path) / SKILL_FILE).read_text(encoding="utf-8").startswith("---")
 
 
 def test_install_json_output(tmp_path, monkeypatch, capsys):
@@ -171,10 +171,10 @@ def test_install_handles_empty_registry(tmp_path, monkeypatch, capsys):
     ],
 )
 def test_prog_name_echoes_invoked_script(argv0, expected, monkeypatch):
-    from adapt_agent.cli import _prog_name
+    from adapt_agent.cli import prog_name
 
     monkeypatch.setattr("sys.argv", [argv0])
-    assert _prog_name() == expected
+    assert prog_name() == expected
 
 
 def test_help_uses_prog_name(monkeypatch, capsys):
@@ -187,11 +187,11 @@ def test_help_uses_prog_name(monkeypatch, capsys):
 # -- `skills --check`: the exit code is the point ------------------------------
 
 
-def _stale(root: Path, version: str = "0.2.0") -> None:
+def stale(root: Path, version: str = "0.2.0") -> None:
     """Rewrite the installed manifest as an older release."""
     from adapt_agent.skills import MANIFEST_FILE
 
-    path = _installed(root) / MANIFEST_FILE
+    path = installed(root) / MANIFEST_FILE
     manifest = json.loads(path.read_text(encoding="utf-8"))
     manifest["version"] = version
     path.write_text(json.dumps(manifest), encoding="utf-8")
@@ -202,8 +202,7 @@ def test_check_exits_non_zero_when_the_skill_is_not_installed(tmp_path, monkeypa
     assert main(["skills", "--check"]) == 1
     out = capsys.readouterr().out
     assert "not installed" in out
-    # No `--force` on a first install: telling someone to force a command that
-    # has nothing to replace reads as though it were dangerous.
+    # No --force on a first install: forcing with nothing to replace reads as dangerous.
     assert "--force" not in out
 
 
@@ -223,7 +222,7 @@ def test_check_catches_a_stale_install(tmp_path, monkeypatch, capsys):
     """
     monkeypatch.chdir(tmp_path)
     main(["install", "skill"])
-    _stale(tmp_path)
+    stale(tmp_path)
     capsys.readouterr()
 
     assert main(["skills", "--check"]) == 1
@@ -242,7 +241,7 @@ def test_check_reports_an_unversioned_install_rather_than_passing_it(tmp_path, m
 
     monkeypatch.chdir(tmp_path)
     main(["install", "skill"])
-    (_installed(tmp_path) / MANIFEST_FILE).unlink()
+    (installed(tmp_path) / MANIFEST_FILE).unlink()
     capsys.readouterr()
 
     assert main(["skills", "--check"]) == 1
@@ -257,7 +256,7 @@ def test_a_local_edit_is_reported_without_failing_the_check(tmp_path, monkeypatc
     """
     monkeypatch.chdir(tmp_path)
     main(["install", "skill"])
-    skill_md = _installed(tmp_path) / SKILL_FILE
+    skill_md = installed(tmp_path) / SKILL_FILE
     skill_md.write_text(skill_md.read_text(encoding="utf-8") + "\nlocal\n", encoding="utf-8")
     capsys.readouterr()
 
@@ -268,7 +267,7 @@ def test_a_local_edit_is_reported_without_failing_the_check(tmp_path, monkeypatc
 def test_check_json_carries_the_state_and_the_exit_code(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     main(["install", "skill"])
-    _stale(tmp_path)
+    stale(tmp_path)
     capsys.readouterr()
 
     assert main(["skills", "--check", "--json"]) == 1

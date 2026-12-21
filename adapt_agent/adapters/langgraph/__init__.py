@@ -56,18 +56,16 @@ from adapt_agent.exceptions import AdapterError, SecurityBlockedError
 #: The key under which LangGraph ``version="v1"`` reports pending interrupts.
 _INTERRUPT_KEY = "__interrupt__"
 
-#: The run's ``config`` while the input stages run, so a ``Command`` can be
-#: judged against its thread's checkpoint. A context variable rather than an
-#: attribute: one wrapped graph serves concurrent requests on different threads.
+#: The run's ``config`` while the input stages run, so a ``Command`` is judged by its checkpoint.
 _RUN_CONFIG: ContextVar[Any] = ContextVar("adapt_langgraph_run_config", default=None)
 
 
-def _is_command(value: Any) -> bool:
+def is_command(value: Any) -> bool:
     """A LangGraph ``Command``, duck-typed so LangGraph is not imported."""
     return type(value).__name__ == "Command" and hasattr(value, "resume")
 
 
-def _unpack_graph_output(result: Any) -> Any:
+def unpack_graph_output(result: Any) -> Any:
     """Turn a ``version="v2"`` ``GraphOutput`` into the v1 mapping, interrupts kept.
 
     A ``GraphOutput`` is not a dict, so the shared stages would wrap it in a
@@ -91,7 +89,7 @@ def _unpack_graph_output(result: Any) -> Any:
 _NO_CONTENT = object()
 
 
-def _message_content(message: Any) -> Any:
+def message_content(message: Any) -> Any:
     """A message's content, whatever shape it is in: dict, ``(role, text)`` or object."""
     if isinstance(message, str):
         return message
@@ -102,7 +100,7 @@ def _message_content(message: Any) -> Any:
     return getattr(message, "content", _NO_CONTENT)
 
 
-def _same_content(produced: Any, given: Any) -> bool:
+def same_content(produced: Any, given: Any) -> bool:
     """Whether a message in the final state is one the caller supplied.
 
     Compared by content, not identity: a graph's reducer turns the caller's
@@ -112,23 +110,25 @@ def _same_content(produced: Any, given: Any) -> bool:
     if produced is given:
         return True
     try:
-        left, right = _message_content(produced), _message_content(given)
+        left, right = message_content(produced), message_content(given)
         return left is not _NO_CONTENT and right is not _NO_CONTENT and bool(left == right)
     except Exception:
         return False
 
 
-def _without_echo(result: Mapping[str, Any], produced: list[Any], given: Any) -> Any:
-    """``result`` with the caller's own leading messages reduced to what is new in them."""
+def without_echo(result: Mapping[str, Any], produced: list[Any], given: Any) -> Any:
+    """``result`` with the caller's own leading messages reduced to what is new in them.
+
+    Same content is not the same message: a node may have rewritten one (by id)
+    with the secret somewhere else. Whatever text it carries that the caller's
+    did not is the run's, and is screened.
+    """
     added: list[Any] = []
     echoed = 0
     for ours, theirs in zip(produced, given, strict=False):
-        if not _same_content(ours, theirs):
+        if not same_content(ours, theirs):
             break
         echoed += 1
-        # Same content is not the same message: a node may have rewritten it
-        # (by id) with the secret somewhere else. Whatever text it carries
-        # that the caller's did not is the run's, and is screened.
         theirs_texts = set(walk_texts(theirs).texts)
         walk = walk_texts(ours)
         if walk.incomplete:
@@ -142,8 +142,8 @@ def _without_echo(result: Mapping[str, Any], produced: list[Any], given: Any) ->
     return view
 
 
-async def _aunpack(awaitable: Any) -> Any:
-    return _unpack_graph_output(await awaitable)
+async def aunpack(awaitable: Any) -> Any:
+    return unpack_graph_output(await awaitable)
 
 
 class LangGraphAdapter(GovernedAdapter):
@@ -170,8 +170,8 @@ class LangGraphAdapter(GovernedAdapter):
         """
         raw = runner(self._prepare_input(payload), **run_kwargs)
         if inspect.isawaitable(raw):
-            return _aunpack(raw)
-        return _unpack_graph_output(raw)
+            return aunpack(raw)
+        return unpack_graph_output(raw)
 
     def _output_view(self, result: Any, input_data: Any = None) -> Any:
         """The final state without the messages the caller put in.
@@ -190,7 +190,7 @@ class LangGraphAdapter(GovernedAdapter):
         produced, given = result.get("messages"), input_data.get("messages")
         if not isinstance(produced, list) or not isinstance(given, (list, tuple)) or not given:
             return result
-        return _without_echo(result, produced, given)
+        return without_echo(result, produced, given)
 
     def wrap_agent(self, agent: Any) -> Agent:
         """Wrap a compiled graph; the result also offers governed streaming."""
@@ -252,8 +252,12 @@ class _LangGraphGovernedAgent(_GovernedAgent):
         configured is therefore refused, as for any other non-dict input:
         skipping a configured stage would be a control that is accepted and
         silently does nothing.
+
+        The run's ``config`` reaches these stages through a context variable
+        rather than an attribute, because one wrapped graph serves concurrent
+        requests on different threads.
         """
-        if not _is_command(input_data):
+        if not is_command(input_data):
             return (yield from super()._input_stages(input_data))
         adapter = self._adapter
         if adapter.middleware is not None and adapter.middleware.has_input_stages:
@@ -263,15 +267,8 @@ class _LangGraphGovernedAgent(_GovernedAgent):
                 "the thread through an adapter without pre-middleware."
             )
         threats = yield input_data
-        if threats and adapter.block_on_violation:
-            self._refused(threats, stage="input")
-            raise SecurityBlockedError("Input blocked by security controls", threats)
-        state = adapter.extract_state(self._thread_state(input_data))
-        blocking = adapter.gate.policy_violations(state)
-        if blocking and adapter.block_on_violation:
-            policy_threats = [f"policy:{v}" for v in blocking]
-            self._refused(policy_threats, stage="policy")
-            raise SecurityBlockedError("Input blocked by policy", policy_threats)
+        self._refuse_input(threats)
+        self._enforce_policy(adapter.extract_state(self._thread_state(input_data)))
         return input_data
 
     def _thread_state(self, command: Any) -> dict[str, Any]:
@@ -483,26 +480,28 @@ class _MessageBuffer:
         return ns, self._single_mode, rest
 
     def push(self, item: Any) -> list[Any]:
-        """Take one streamed item; return the items that may now be released."""
+        """Take one streamed item; return the items that may now be released.
+
+        Anything but a message chunk is screened on its own and released in its
+        turn. A ``values`` event is the whole state so far, which begins with
+        the caller's own messages, so it is screened as ``execute`` screens a
+        final state: without them.
+        """
         ns, mode, data = self._classify(item)
         if mode == "messages" and isinstance(data, tuple) and data:
             chunk = data[0]
             metadata = data[1] if len(data) > 1 else None
-            key = (_hashable(ns), getattr(chunk, "id", None))
+            key = (hashable(ns), getattr(chunk, "id", None))
             held = _Held(item)
             self._queue.append(held)
             node = metadata.get("langgraph_node") if isinstance(metadata, dict) else None
             self._open.setdefault(key, (node, []))[1].append(held)
-            if _is_final_chunk(chunk):
+            if is_final_chunk(chunk):
                 self._close(key)
             return self._drain()
-        # Not a message chunk: screened on its own, and released in its turn.
-        # A `values` event is the whole state so far, which begins with the
-        # caller's own messages: screened as `execute` screens a final state,
-        # without them.
         view = self._agent._adapter._output_view(data, self._payload) if mode == "values" else data
         self._agent._screen_items([view])
-        for key in self._finished_by(_hashable(ns), mode, data):
+        for key in self._finished_by(hashable(ns), mode, data):
             self._close(key)
         self._queue.append(_Held(item, ready=True))
         return self._drain()
@@ -528,18 +527,19 @@ class _MessageBuffer:
     def _close(self, key: Any) -> None:
         """Screen a finished message as a whole and mark its chunks releasable.
 
+        The chunks' text is joined, so a pattern split across tokens is matched.
+        A streamed tool call carries its arguments the same way -- a JSON string
+        in fragments, with ``content`` empty -- so they are assembled per call
+        before screening, or each fragment would be judged alone.
+
         Raises:
             SecurityBlockedError: If the message is blocked; none of its chunks
                 has been released, and none will be.
         """
         _, held = self._open.pop(key)
         chunks = [self._classify(h.item)[2][0] for h in held]
-        # The chunks' text, joined: a pattern split across tokens is matched.
-        joined = "".join(c for c in (_chunk_text(chunk) for chunk in chunks) if c)
-        # A streamed tool call carries its arguments the same way -- a JSON
-        # string in fragments, with `content` empty -- so they are assembled
-        # per call before screening, or each fragment is judged alone.
-        self._agent._screen_items([joined, *_tool_call_arguments(chunks), chunks])
+        joined = "".join(c for c in (chunk_text(chunk) for chunk in chunks) if c)
+        self._agent._screen_items([joined, *tool_call_arguments(chunks), chunks])
         for h in held:
             h.ready = True
 
@@ -552,12 +552,12 @@ class _MessageBuffer:
         return [h.item for h in ready]
 
 
-def _hashable(ns: Any) -> Any:
+def hashable(ns: Any) -> Any:
     """A namespace as a dict-key-safe value (LangGraph yields tuples; v2, lists)."""
     return tuple(ns) if isinstance(ns, list) else ns
 
 
-def _is_final_chunk(chunk: Any) -> bool:
+def is_final_chunk(chunk: Any) -> bool:
     """Whether a ``messages`` datum is known to be the end of its message.
 
     Positive evidence only. An object that says nothing about its position is
@@ -574,14 +574,16 @@ def _is_final_chunk(chunk: Any) -> bool:
     return False
 
 
-def _tool_call_arguments(chunks: list[Any]) -> list[str]:
+def tool_call_arguments(chunks: list[Any]) -> list[str]:
     """Each streamed tool call's argument string, reassembled from its fragments.
 
     LangChain streams a tool call as ``tool_call_chunks`` entries whose ``args``
     are consecutive pieces of one JSON string, tied together by ``index`` (the
     ``id`` and ``name`` arrive on the first piece only). Calls are kept apart:
     joining the fragments of two parallel calls would screen text no tool was
-    ever going to receive.
+    ever going to receive. ``index`` is the stable key; a provider that omits it
+    sends an id on every piece, and failing both, the position within the chunk
+    is the best evidence of which call a fragment continues.
     """
     assembled: dict[Any, list[str]] = {}
     for chunk in chunks:
@@ -589,20 +591,17 @@ def _tool_call_arguments(chunks: list[Any]) -> list[str]:
         if not isinstance(pieces, (list, tuple)):
             continue
         for position, piece in enumerate(pieces):
-            fragment = _piece_field(piece, "args")
-            index = _piece_field(piece, "index")
-            call_id = _piece_field(piece, "id")
+            fragment = piece_field(piece, "args")
+            index = piece_field(piece, "index")
+            call_id = piece_field(piece, "id")
             if not isinstance(fragment, str) or not fragment:
                 continue
-            # `index` is the stable key; a provider that omits it sends an id on
-            # every piece, and failing both the position within the chunk is
-            # the best evidence of which call a fragment continues.
             key = ("index", index) if index is not None else ("id", call_id or position)
             assembled.setdefault(key, []).append(fragment)
     return ["".join(fragments) for fragments in assembled.values()]
 
 
-def _piece_field(piece: Any, name: str) -> Any:
+def piece_field(piece: Any, name: str) -> Any:
     """A field of one ``tool_call_chunks`` entry, a dict or an object."""
     if isinstance(piece, dict):
         return piece.get(name)
@@ -612,7 +611,7 @@ def _piece_field(piece: Any, name: str) -> Any:
         return None
 
 
-def _chunk_text(chunk: Any) -> str:
+def chunk_text(chunk: Any) -> str:
     content = getattr(chunk, "content", None)
     if isinstance(content, str):
         return content

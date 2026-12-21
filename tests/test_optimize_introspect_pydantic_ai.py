@@ -11,7 +11,7 @@ import importlib.util
 import pytest
 
 from adapt_agent.optimization.introspection import detect, introspect
-from adapt_agent.optimization.introspection.pydantic_ai import _predicate
+from adapt_agent.optimization.introspection.pydantic_ai import predicate
 from adapt_agent.optimization.parameters import ParameterKind
 
 
@@ -79,13 +79,14 @@ def test_unset_penalties_emit_no_parameters() -> None:
 
 
 def test_predicate_rejects_unrelated_object() -> None:
-    assert _predicate(object()) is False
+    assert predicate(object()) is False
 
 
 def test_predicate_rejects_microsoft_chat_agent_like_object() -> None:
-    # A Microsoft Agent Framework ``ChatAgent`` carries ``instructions`` +
-    # ``chat_client`` + callable ``run``; the pydantic_ai introspector (registered
-    # earlier) must never hijack it.
+    """A Microsoft Agent Framework ``ChatAgent`` carries ``instructions`` +
+    ``chat_client`` + callable ``run``; the pydantic_ai introspector (registered
+    earlier) must never hijack it."""
+
     class FakeChatAgent:
         model = "x"
         _system_prompts = ("hi",)
@@ -100,7 +101,7 @@ def test_predicate_rejects_microsoft_chat_agent_like_object() -> None:
         def run(self, *a, **k):  # pragma: no cover
             return None
 
-    assert _predicate(FakeChatAgent()) is False
+    assert predicate(FakeChatAgent()) is False
     assert detect(FakeChatAgent()) != "pydantic_ai"
 
 
@@ -147,7 +148,7 @@ def test_predicate_rejects_multi_agent_object() -> None:
         def run_sync(self, prompt: str) -> str:  # pragma: no cover
             return prompt
 
-    assert _predicate(Orchestrator()) is False
+    assert predicate(Orchestrator()) is False
 
 
 def test_public_system_prompt_attr() -> None:
@@ -194,38 +195,39 @@ def test_a_real_agent_binds_whichever_prompt_field_it_was_built_with(kwarg: str)
     prompt.write("Be brief.")
     assert prompt.read() == "Be brief."
     populated = "_instructions" if kwarg == "instructions" else "_system_prompts"
-    assert _texts(getattr(agent, populated)) == ["Be brief."]
+    assert texts(getattr(agent, populated)) == ["Be brief."]
 
 
-def _text_or_callable(item: object) -> object:
+def text_or_callable(item: object) -> object:
     """An entry's text (or callable), looking through a ``SourcedInstruction``."""
     return getattr(item, "instruction", item)
 
 
-def _texts(entries: object) -> list[object]:
-    return [_text_or_callable(item) for item in entries]  # type: ignore[attr-defined]
+def texts(entries: object) -> list[object]:
+    return [text_or_callable(item) for item in entries]  # type: ignore[attr-defined]
 
 
 # -- a prompt field may hold callables as well as strings ----------------------
-#
-# A *dynamic* instruction is a function evaluated per run, and either field can
-# mix one with static text. Requiring every element to be a string read such a
-# list as empty, so it lost the tie to a field that really was empty -- the
-# same bug as binding the wrong field, one layer down.
 
 
-def _dynamic(*args: object, **kwargs: object) -> str:  # pragma: no cover - never called
+def dynamic(*args: object, **kwargs: object) -> str:  # pragma: no cover - never called
     return "and be British"
 
 
 class MixedInstructionsAgent:
-    """A Pydantic AI agent whose instructions mix static text with a callable."""
+    """A Pydantic AI agent whose instructions mix static text with a callable.
+
+    A *dynamic* instruction is a function evaluated per run, and either field
+    can mix one with static text. Requiring every element to be a string read
+    such a list as empty, so it lost the tie to a field that really was empty
+    -- the same bug as binding the wrong field, one layer down.
+    """
 
     def __init__(self, instructions: list[object] | None = None) -> None:
         self.model = "openai:gpt-4o"
         self._system_prompts: tuple[object, ...] = ()
         self._instructions: list[object] = (
-            ["Be concise", _dynamic] if instructions is None else instructions
+            ["Be concise", dynamic] if instructions is None else instructions
         )
 
     def run_sync(self, prompt: str) -> str:  # pragma: no cover - never called
@@ -244,26 +246,26 @@ def test_writing_a_prompt_keeps_the_dynamic_instructions() -> None:
     agent = MixedInstructionsAgent()
     prompt = next(p for p in introspect(agent) if p.kind is ParameterKind.PROMPT)
     prompt.write("Be terse.")
-    assert agent._instructions == ["Be terse.", _dynamic]
+    assert agent._instructions == ["Be terse.", dynamic]
     assert prompt.read() == "Be terse."
 
 
 def test_the_new_text_takes_the_place_of_the_old_one() -> None:
     """Order matters: instructions are concatenated in the order they sit in."""
-    agent = MixedInstructionsAgent([_dynamic, "Be concise"])
+    agent = MixedInstructionsAgent([dynamic, "Be concise"])
     prompt = next(p for p in introspect(agent) if p.kind is ParameterKind.PROMPT)
     prompt.write("Be terse.")
-    assert agent._instructions == [_dynamic, "Be terse."]
+    assert agent._instructions == [dynamic, "Be terse."]
 
 
 def test_a_field_holding_only_callables_still_beats_an_empty_one() -> None:
     """There is no static text either way, so bind where the agent was configured."""
-    agent = MixedInstructionsAgent([_dynamic])
+    agent = MixedInstructionsAgent([dynamic])
     prompt = next(p for p in introspect(agent) if p.kind is ParameterKind.PROMPT)
     assert prompt.value == ""
     assert prompt.metadata["source"] == "attr:_instructions"
     prompt.write("Be terse.")
-    assert agent._instructions == ["Be terse.", _dynamic]
+    assert agent._instructions == ["Be terse.", dynamic]
 
 
 def test_system_prompts_still_breaks_the_tie_when_both_are_empty() -> None:
@@ -280,7 +282,7 @@ def test_system_prompts_still_breaks_the_tie_when_both_are_empty() -> None:
 def test_a_real_agent_with_a_dynamic_instruction_binds_its_static_text(kwarg: str) -> None:
     import pydantic_ai  # type: ignore[import-not-found]
 
-    agent = pydantic_ai.Agent("test", **{kwarg: ["You are terse.", _dynamic]})
+    agent = pydantic_ai.Agent("test", **{kwarg: ["You are terse.", dynamic]})
 
     prompts = [p for p in introspect(agent) if p.kind is ParameterKind.PROMPT]
     assert len(prompts) == 1
@@ -288,19 +290,21 @@ def test_a_real_agent_with_a_dynamic_instruction_binds_its_static_text(kwarg: st
 
     prompts[0].write("Be brief.")
     populated = "_instructions" if kwarg == "instructions" else "_system_prompts"
-    assert [_text_or_callable(i) for i in getattr(agent, populated)] == ["Be brief.", _dynamic]
+    assert [text_or_callable(i) for i in getattr(agent, populated)] == ["Be brief.", dynamic]
 
 
 # -- static text can sit on both sides of a callable ---------------------------
-#
-# Reading every string and writing them back as one collapsed the interleaving:
-# `["before", dynamic, "after"]` became `["before\nafter", dynamic]`, so a plain
-# read-then-write reordered the user's agent and a tuned write deleted "after".
-# The knob is one contiguous run now, and everything past a callable stays put.
 
 
 class InterleavedAgent:
-    """A Pydantic AI agent with static text on both sides of a callable."""
+    r"""A Pydantic AI agent with static text on both sides of a callable.
+
+    Reading every string and writing them back as one collapsed the
+    interleaving: `["before", dynamic, "after"]` became
+    `["before\nafter", dynamic]`, so a plain read-then-write reordered the
+    user's agent and a tuned write deleted "after". The knob is one contiguous
+    run now, and everything past a callable stays put.
+    """
 
     def __init__(self, instructions: list[object]) -> None:
         self.model = "openai:gpt-4o"
@@ -314,9 +318,9 @@ class InterleavedAgent:
 @pytest.mark.parametrize(
     ("instructions", "expected_value"),
     [
-        (["before", _dynamic, "after"], "before"),
-        ([_dynamic, "mid", _dynamic], "mid"),
-        (["a", "b", _dynamic], "a\nb"),
+        (["before", dynamic, "after"], "before"),
+        ([dynamic, "mid", dynamic], "mid"),
+        (["a", "b", dynamic], "a\nb"),
         (["only"], "only"),
     ],
     ids=["between", "surrounded", "adjacent-pair", "single"],
@@ -332,10 +336,10 @@ def test_the_prompt_is_the_first_run_of_static_text(
 @pytest.mark.parametrize(
     ("instructions", "after_write"),
     [
-        (["before", _dynamic, "after"], ["TUNED", _dynamic, "after"]),
-        ([_dynamic, "mid", _dynamic], [_dynamic, "TUNED", _dynamic]),
-        (["a", "b", _dynamic], ["TUNED", _dynamic]),
-        ([_dynamic], ["TUNED", _dynamic]),
+        (["before", dynamic, "after"], ["TUNED", dynamic, "after"]),
+        ([dynamic, "mid", dynamic], [dynamic, "TUNED", dynamic]),
+        (["a", "b", dynamic], ["TUNED", dynamic]),
+        ([dynamic], ["TUNED", dynamic]),
     ],
     ids=["between", "surrounded", "adjacent-pair", "callable-only"],
 )
@@ -355,10 +359,10 @@ def test_reading_and_writing_back_changes_nothing() -> None:
     by being optimized over, whether or not any candidate wins.
     """
     for instructions in (
-        ["before", _dynamic, "after"],
-        [_dynamic, "mid", _dynamic],
+        ["before", dynamic, "after"],
+        [dynamic, "mid", dynamic],
         ["only"],
-        [_dynamic],
+        [dynamic],
     ):
         agent = InterleavedAgent(list(instructions))
         prompt = next(p for p in introspect(agent) if p.kind is ParameterKind.PROMPT)
@@ -372,7 +376,7 @@ def test_reading_and_writing_back_changes_nothing() -> None:
 )
 @pytest.mark.parametrize(
     "instructions",
-    [["before", _dynamic, "after"], [_dynamic, "mid", _dynamic], ["a", "b", _dynamic], ["only"]],
+    [["before", dynamic, "after"], [dynamic, "mid", dynamic], ["a", "b", dynamic], ["only"]],
     ids=["between", "surrounded", "adjacent-pair", "single"],
 )
 def test_a_real_round_trip_leaves_the_rendered_prompt_identical(
@@ -410,7 +414,7 @@ def test_a_real_round_trip_leaves_the_rendered_prompt_identical(
 # -- a written value reaches the model on the next run --------------------------
 
 
-def _requests(agent: object) -> list[list[str]]:
+def requests(agent: object) -> list[list[str]]:
     """Run ``agent`` offline and return the instructions each request carried."""
     from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart  # type: ignore[import-not-found]
     from pydantic_ai.models.function import AgentInfo, FunctionModel  # type: ignore[import-not-found]
@@ -440,13 +444,13 @@ def test_a_tuned_instruction_is_what_the_model_receives_on_the_next_run() -> Non
     """
     import pydantic_ai  # type: ignore[import-not-found]
 
-    agent = pydantic_ai.Agent("test", instructions=["You are terse.", _dynamic])
+    agent = pydantic_ai.Agent("test", instructions=["You are terse.", dynamic])
     prompt = next(p for p in introspect(agent) if p.kind is ParameterKind.PROMPT)
-    assert _requests(agent) == [["You are terse.\n\nand be British"]]
+    assert requests(agent) == [["You are terse.\n\nand be British"]]
 
     prompt.write("Be verbose.")
     assert prompt.read() == "Be verbose."
-    assert _requests(agent) == [["Be verbose.\n\nand be British"]]
+    assert requests(agent) == [["Be verbose.\n\nand be British"]]
     assert not prompt._write_failed
 
 
@@ -457,10 +461,10 @@ def test_a_tuned_instruction_is_what_the_model_receives_on_the_next_run() -> Non
 def test_introducing_a_prompt_on_a_callable_only_agent_runs() -> None:
     import pydantic_ai  # type: ignore[import-not-found]
 
-    agent = pydantic_ai.Agent("test", instructions=[_dynamic])
+    agent = pydantic_ai.Agent("test", instructions=[dynamic])
     prompt = next(p for p in introspect(agent) if p.kind is ParameterKind.PROMPT)
     prompt.write("Be brief.")
-    assert _requests(agent) == [["Be brief.\n\nand be British"]]
+    assert requests(agent) == [["Be brief.\n\nand be British"]]
 
 
 @pytest.mark.skipif(
@@ -475,7 +479,7 @@ def test_a_failed_prompt_write_raises_and_leaves_the_agent_runnable() -> None:
     assert setter is not None
     with pytest.raises(TypeError):
         setter(None)
-    assert _requests(agent) == [["You are terse."]]
+    assert requests(agent) == [["You are terse."]]
 
 
 @pytest.mark.skipif(

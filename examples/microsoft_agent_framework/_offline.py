@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 
@@ -32,22 +32,22 @@ def require_framework() -> None:
         sys.exit(0)
 
 
-#: A responder sees the messages the model was sent and the run's options
-#: (``options["instructions"]`` is the agent's system prompt) and returns the
-#: reply: a string, or a list of ``Content`` (e.g. a function call).
+#: Called with the messages the model was sent and the run's options; returns the reply.
 Responder = Callable[[list[Any], dict[str, Any]], Any]
 
 
 def offline_client(responder: Responder) -> Any:
-    """Build an :class:`OfflineChatClient` around ``responder``."""
+    """Build an :class:`OfflineChatClient` around ``responder``.
+
+    The responder sees the messages the model was sent and the run's options
+    (``options["instructions"]`` is the agent's system prompt) and returns the
+    reply: a string, or a list of ``Content`` (a function call, say).
+    """
     from agent_framework import (
         BaseChatClient,
         ChatMiddlewareLayer,
-        ChatResponse,
-        ChatResponseUpdate,
         Content,
         FunctionInvocationLayer,
-        Message,
     )
 
     class OfflineChatClient(FunctionInvocationLayer, ChatMiddlewareLayer, BaseChatClient):
@@ -62,27 +62,31 @@ def offline_client(responder: Responder) -> Any:
             reply = responder(list(messages), dict(options or {}))
             contents = reply if isinstance(reply, list) else [Content.from_text(str(reply))]
             if stream:
-
-                async def _updates():
-                    for item in contents:
-                        if item.type == "text":
-                            for word in item.text.split(" "):
-                                yield ChatResponseUpdate(
-                                    role="assistant", contents=[Content.from_text(word + " ")]
-                                )
-                        else:
-                            yield ChatResponseUpdate(role="assistant", contents=[item])
-
-                return self._build_response_stream(_updates())
-
-            async def _response():
-                return ChatResponse(
-                    messages=[Message(role="assistant", contents=contents)], response_id="offline"
-                )
-
-            return _response()
+                return self._build_response_stream(streamed_updates(contents))
+            return whole_response(contents)
 
     return OfflineChatClient()
+
+
+async def streamed_updates(contents: list[Any]) -> AsyncIterator[Any]:
+    """Stream the reply: text a word at a time, anything else (a function call) whole."""
+    from agent_framework import ChatResponseUpdate, Content
+
+    for item in contents:
+        if item.type == "text":
+            for word in item.text.split(" "):
+                yield ChatResponseUpdate(role="assistant", contents=[Content.from_text(word + " ")])
+        else:
+            yield ChatResponseUpdate(role="assistant", contents=[item])
+
+
+async def whole_response(contents: list[Any]) -> Any:
+    """The reply as one non-streamed ``ChatResponse``."""
+    from agent_framework import ChatResponse, Message
+
+    return ChatResponse(
+        messages=[Message(role="assistant", contents=contents)], response_id="offline"
+    )
 
 
 def scripted(*replies: Any) -> Responder:
@@ -127,7 +131,7 @@ def run_sync(awaitable: Any) -> Any:
     """
     import asyncio
 
-    async def _go() -> Any:
+    async def go() -> Any:
         return await awaitable
 
-    return asyncio.run(_go())
+    return asyncio.run(go())

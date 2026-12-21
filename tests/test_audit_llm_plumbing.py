@@ -18,7 +18,7 @@ from adapt_agent.optimization import metrics as metrics_module
 from adapt_agent.optimization import providers as providers_module
 from adapt_agent.optimization.config import (
     TrainingConfigError,
-    _attr_getter_setter,
+    attr_getter_setter,
     parse_training_config,
 )
 from adapt_agent.optimization.dataset import Example, GoldenDataset
@@ -44,11 +44,11 @@ from adapt_agent.optimization.reporting import compare_runs
 # -- training config: static checks happen at parse time -----------------------
 
 
-def _config(**overrides):
+def make_config(**overrides):
     base = {
         "target": {
-            "entrypoint": "tests.test_audit_llm_plumbing:_agent",
-            "components": {"bot": "tests.test_audit_llm_plumbing:_agent"},
+            "entrypoint": "tests.test_audit_llm_plumbing:agent",
+            "components": {"bot": "tests.test_audit_llm_plumbing:agent"},
         },
         "dataset": {"path": "golden.jsonl"},
     }
@@ -56,11 +56,11 @@ def _config(**overrides):
     return base
 
 
-def _agent(text):
+def agent(text):
     return text
 
 
-def _parameter(**overrides):
+def parameter(**overrides):
     spec = {"name": "bot.k", "kind": "hyperparam", "component": "bot", "attr": "k"}
     spec.update(overrides)
     return spec
@@ -72,8 +72,8 @@ def _parameter(**overrides):
         ({"judge": {"provider": "anthropc"}}, "did you mean 'anthropic'"),
         ({"metrics": ["exact_match"], "primary_metric": "exact"}, "did you mean 'exact_match'"),
         ({"judge": {"provider": "echo"}, "primary_metric": "exact_match"}, "not among"),
-        ({"parameters": [_parameter(component="bott")]}, "did you mean 'bot'"),
-        ({"parameters": [_parameter(bounds=[2, 1])]}, "low > high"),
+        ({"parameters": [parameter(component="bott")]}, "did you mean 'bot'"),
+        ({"parameters": [parameter(bounds=[2, 1])]}, "low > high"),
         ({"parameters": [{"name": "k", "kind": "hyperparam", "component": "bot"}]}, "attr"),
         ({"parameters": [{"name": "k", "kind": "hyperparam", "attr": "k"}]}, "component"),
         ({"optimizer": {"detect_nondeterminism": True}}, "detect_nondeterminism"),
@@ -85,10 +85,9 @@ def _parameter(**overrides):
     ],
 )
 def test_static_config_mistakes_are_caught_by_parsing_alone(overrides, message):
-    # ``--check`` only parses. Each of these used to surface when the run was
-    # built -- after the judge client existed, or part-way through a search.
+    # ``--check`` only parses; each of these used to surface only once the run was built.
     with pytest.raises(TrainingConfigError, match=re.escape(message)):
-        parse_training_config(_config(**overrides))
+        parse_training_config(make_config(**overrides))
 
 
 @pytest.mark.parametrize(
@@ -107,36 +106,36 @@ def test_static_config_mistakes_are_caught_by_parsing_alone(overrides, message):
 )
 def test_config_values_are_not_silently_coerced(overrides):
     with pytest.raises(TrainingConfigError):
-        parse_training_config(_config(**overrides))
+        parse_training_config(make_config(**overrides))
 
 
 def test_valid_spellings_still_parse():
     config = parse_training_config(
-        _config(
+        make_config(
             optimizer={"repeats": 3, "seed": None, "type": "random"},
             judge={"provider": "echo", "adversarial": True, "on_error": 0.5},
             dataset={"path": "golden.txt", "format": "jsonl"},
-            parameters=[_parameter(bounds=[1, 2])],
+            parameters=[parameter(bounds=[1, 2])],
         )
     )
     assert config.optimizer.repeats == 3 and config.optimizer.seed is None
     assert config.judge.adversarial is True and config.judge.extra["on_error"] == 0.5
-    assert parse_training_config(_config()).optimizer.seed == 0
+    assert parse_training_config(make_config()).optimizer.seed == 0
 
 
 def test_a_judged_config_without_metrics_does_not_add_exact_match():
     # ``exact_match`` on a judged, often unlabelled, dataset is noise at best.
-    judged = parse_training_config(_config(judge={"provider": "echo"}))
+    judged = parse_training_config(make_config(judge={"provider": "echo"}))
     assert judged.metrics == []
-    assert parse_training_config(_config()).metrics == ["exact_match"]
-    explicit = parse_training_config(_config(judge={"provider": "echo"}, metrics=["token_f1"]))
+    assert parse_training_config(make_config()).metrics == ["exact_match"]
+    explicit = parse_training_config(make_config(judge={"provider": "echo"}, metrics=["token_f1"]))
     assert explicit.metrics == ["token_f1"]
 
 
 def test_duplicate_metric_names_are_refused():
     with pytest.raises(TrainingConfigError, match="more than once"):
         parse_training_config(
-            _config(
+            make_config(
                 judge={"provider": "echo", "metric_name": "exact_match"}, metrics=["exact_match"]
             )
         )
@@ -168,7 +167,7 @@ class _Clamped:
 
 def test_a_clamping_component_is_a_warning_not_a_dead_knob(caplog):
     component = _Clamped()
-    getter, setter = _attr_getter_setter(component, "temperature")
+    getter, setter = attr_getter_setter(component, "temperature")
     with caplog.at_level(logging.WARNING):
         setter(1.5)  # already at the cap: the reading does not move
         setter(2.0)
@@ -179,7 +178,7 @@ def test_a_clamping_component_is_a_warning_not_a_dead_knob(caplog):
 
 
 def test_a_write_swallowed_in_both_directions_is_still_an_error():
-    _, setter = _attr_getter_setter(_Clamped(), "frozen")
+    _, setter = attr_getter_setter(_Clamped(), "frozen")
     setter(2)
     with pytest.raises(TrainingConfigError, match="no effect"):
         setter(0)
@@ -195,7 +194,7 @@ def test_a_swallowed_non_numeric_write_is_an_error_at_once():
         def style(self, value):
             pass
 
-    _, setter = _attr_getter_setter(Holder(), "style")
+    _, setter = attr_getter_setter(Holder(), "style")
     with pytest.raises(TrainingConfigError, match="no effect"):
         setter("long")
 
@@ -203,7 +202,7 @@ def test_a_swallowed_non_numeric_write_is_an_error_at_once():
 # -- judge verdict parsing -----------------------------------------------------
 
 
-def _verdict(reply):
+def parse_verdict(reply):
     return LLMJudge(lambda prompt, system=None: reply, on_error=0.0).score("q", "a")
 
 
@@ -234,7 +233,7 @@ def _verdict(reply):
     ],
 )
 def test_verdict_shapes_that_parse(reply, expected):
-    verdict = _verdict(reply)
+    verdict = parse_verdict(reply)
     assert verdict.metadata.get("error_kind") is None, reply
     assert verdict.score == pytest.approx(expected)
 
@@ -255,7 +254,7 @@ def test_verdict_shapes_that_parse(reply, expected):
     ],
 )
 def test_verdict_shapes_that_are_grading_errors(reply):
-    verdict = _verdict(reply)
+    verdict = parse_verdict(reply)
     assert verdict.metadata.get("error") is True, reply
     assert verdict.score == 0.0
 
@@ -263,7 +262,7 @@ def test_verdict_shapes_that_are_grading_errors(reply):
 def test_a_reply_full_of_braces_is_parsed_in_bounded_time():
     reply = "{" * 50_000 + ' {"score": 4}'
     started = time.perf_counter()
-    assert _verdict(reply).score == pytest.approx(0.4)
+    assert parse_verdict(reply).score == pytest.approx(0.4)
     assert time.perf_counter() - started < 5.0
 
 
@@ -287,7 +286,7 @@ def test_a_reply_full_of_braces_is_parsed_in_bounded_time():
 )
 def test_ordinary_patterns_pass_the_screen_and_match(pattern, matching, other):
     assert check_untrusted_pattern(pattern) is None
-    search = metrics_module._compile_row_pattern(pattern, re.IGNORECASE)
+    search = metrics_module.compile_row_pattern(pattern, re.IGNORECASE)
     assert search(matching) is True
     assert search(other) is False
 
@@ -320,15 +319,14 @@ def test_admitted_nested_patterns_finish_quickly_on_adversarial_input():
         (r"(\d{1,3}\.){3}\d{1,3}x", "1." * 2500),
         (r"(yes|no)+x", "yesno" * 1000),
     ]:
-        search = metrics_module._compile_row_pattern(pattern, re.IGNORECASE)
+        search = metrics_module.compile_row_pattern(pattern, re.IGNORECASE)
         started = time.perf_counter()
         assert search(text) is False
         assert time.perf_counter() - started < 5.0, pattern
 
 
 def test_the_input_limit_only_applies_to_patterns_with_an_open_quantifier(monkeypatch):
-    # Force the stdlib path: with the optional ``regex`` package the search is
-    # bounded by time instead.
+    # Force the stdlib path: the optional ``regex`` package bounds the search by time instead.
     real_import = metrics_module.importlib.import_module
 
     def no_regex(name, *args, **kwargs):
@@ -338,10 +336,10 @@ def test_the_input_limit_only_applies_to_patterns_with_an_open_quantifier(monkey
 
     monkeypatch.setattr(metrics_module.importlib, "import_module", no_regex)
     long_output = "x" * (metrics_module.MAX_ROW_PATTERN_INPUT + 1) + " refund"
-    assert metrics_module._compile_row_pattern(r"refund", 0)(long_output) is True
-    assert metrics_module._compile_row_pattern(r"re(fund|turn)", 0)(long_output) is True
+    assert metrics_module.compile_row_pattern(r"refund", 0)(long_output) is True
+    assert metrics_module.compile_row_pattern(r"re(fund|turn)", 0)(long_output) is True
     with pytest.raises(ValueError, match="limit"):
-        metrics_module._compile_row_pattern(r"re\w+", 0)(long_output)
+        metrics_module.compile_row_pattern(r"re\w+", 0)(long_output)
 
 
 # -- unlabelled rows: not applicable, not an error -----------------------------
@@ -390,8 +388,7 @@ def test_openrouter_has_no_default_model_and_gemini_default_is_current():
     ],
 )
 def test_gateway_providers_never_fall_back_to_the_openai_key(provider_cls, env_var, monkeypatch):
-    # The openai SDK reads OPENAI_API_KEY when given api_key=None, which would
-    # send the OpenAI key to another company's endpoint.
+    # With api_key=None the openai SDK would send OPENAI_API_KEY to another company's endpoint.
     monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-secret")
     monkeypatch.delenv(env_var, raising=False)
     provider = provider_cls("some/model")
@@ -409,7 +406,7 @@ def test_mistral_without_a_key_fails_before_the_first_request(monkeypatch):
         MistralProvider()._get_client()
 
 
-def _gemini(finish_reason, text="partial answer"):
+def gemini(finish_reason, text="partial answer"):
     response = SimpleNamespace(
         text=text,
         candidates=[SimpleNamespace(finish_reason=finish_reason)],
@@ -433,14 +430,14 @@ def _gemini(finish_reason, text="partial answer"):
 )
 def test_gemini_only_stop_is_a_normal_finish(finish_reason):
     with pytest.raises(ProviderResponseError) as excinfo:
-        _gemini(finish_reason).complete("q")
+        gemini(finish_reason).complete("q")
     assert excinfo.value.stop_reason == finish_reason
     assert excinfo.value.partial_text == "partial answer"
 
 
 def test_gemini_stop_and_a_missing_finish_reason_return_the_text():
-    assert _gemini("STOP").complete("q") == "partial answer"
-    assert _gemini(None).complete("q") == "partial answer"
+    assert gemini("STOP").complete("q") == "partial answer"
+    assert gemini(None).complete("q") == "partial answer"
 
 
 class _StreamingOnlyMessages:
@@ -492,7 +489,7 @@ def test_an_unrelated_value_error_from_the_sdk_is_not_swallowed():
 # -- compare_runs --------------------------------------------------------------
 
 
-def _doc(rows):
+def doc(rows):
     totals: dict[str, list[float]] = {}
     for row in rows:
         for name, value in row["scores"].items():
@@ -502,15 +499,15 @@ def _doc(rows):
     return {"schema_version": 1, "summary": summary, "rows": rows}
 
 
-def _row(row_id, **scores):
+def row(row_id, **scores):
     return {"id": row_id, "index": 0, "scores": scores}
 
 
-_BASELINE = _doc([_row("a", m=1.0, j=0.9), _row("b", m=0.0, j=0.1), _row("c", m=1.0, j=0.8)])
+_BASELINE = doc([row("a", m=1.0, j=0.9), row("b", m=0.0, j=0.1), row("c", m=1.0, j=0.8)])
 
 
 def test_dropping_a_metric_the_baseline_scored_fails_the_gate():
-    current = _doc([_row("a", m=1.0), _row("b", m=0.0), _row("c", m=1.0)])
+    current = doc([row("a", m=1.0), row("b", m=0.0), row("c", m=1.0)])
     lenient = compare_runs(current, _BASELINE)
     assert lenient.missing_metrics == ["j"] and not lenient.has_regression
     assert any("does not score" in warning for warning in lenient.warnings)
@@ -520,12 +517,12 @@ def test_dropping_a_metric_the_baseline_scored_fails_the_gate():
 
 
 def test_a_regression_behind_a_repeated_id_is_compared():
-    current = _doc(
+    current = doc(
         [
-            _row("a", m=1.0, j=0.9),
-            _row("a", m=0.0, j=0.0),  # used to be skipped: only the first "a" was read
-            _row("b", m=0.0, j=0.1),
-            _row("c", m=1.0, j=0.8),
+            row("a", m=1.0, j=0.9),
+            row("a", m=0.0, j=0.0),  # used to be skipped: only the first "a" was read
+            row("b", m=0.0, j=0.1),
+            row("c", m=1.0, j=0.8),
         ]
     )
     comparison = compare_runs(current, _BASELINE, tolerance=0.5)
@@ -538,7 +535,7 @@ def test_a_regression_behind_a_repeated_id_is_compared():
 
 
 def test_identical_runs_with_repeated_ids_do_not_regress():
-    doubled = _doc([_row("a", m=1.0), _row("a", m=0.0), _row("b", m=1.0)])
+    doubled = doc([row("a", m=1.0), row("a", m=0.0), row("b", m=1.0)])
     comparison = compare_runs(doubled, doubled)
     assert not comparison.has_regression and not comparison.regressed_rows
 
@@ -546,7 +543,7 @@ def test_identical_runs_with_repeated_ids_do_not_regress():
 # -- final pass: Levenshtein, readiness, Cohere usage, ambiguous scale --------
 
 
-def _reference_distance(a: str, b: str) -> int:
+def reference_distance(a: str, b: str) -> int:
     previous = list(range(len(b) + 1))
     for i, ca in enumerate(a, 1):
         current = [i]
@@ -566,7 +563,7 @@ def test_the_bit_parallel_distance_agrees_with_the_textbook_table() -> None:
         alphabet = rnd.choice(["ab", "abc", "abcdefgh é"])
         a = "".join(rnd.choice(alphabet) for _ in range(rnd.randint(0, 90)))
         b = "".join(rnd.choice(alphabet) for _ in range(rnd.randint(0, 90)))
-        assert metrics._levenshtein(a, b) == _reference_distance(a, b), (a, b)
+        assert metrics.levenshtein(a, b) == reference_distance(a, b), (a, b)
 
 
 def test_a_long_document_with_a_paragraph_inserted_up_front_is_scored_exactly() -> None:
@@ -589,38 +586,37 @@ def test_the_banded_fallback_never_overstates_similarity() -> None:
     from adapt_agent.optimization import metrics
 
     a, b = "kitten sitting on the mat" * 4, "sitting kitten on a mat" * 4
-    exact = _reference_distance(a, b)
+    exact = reference_distance(a, b)
     for cells in (0, 1, 10, 200):
-        assert metrics._levenshtein(a, b, max_cells=cells) >= exact
+        assert metrics.levenshtein(a, b, max_cells=cells) >= exact
 
 
 def test_cohere_style_float_token_counts_are_counted() -> None:
-    from adapt_agent.optimization.providers import _int
+    from adapt_agent.optimization.providers import token_count
 
-    assert _int(9.0) == 9
-    assert _int(12.7) == 12
-    assert _int(float("nan")) == 0
-    assert _int(True) == 0
+    assert token_count(9.0) == 9
+    assert token_count(12.7) == 12
+    assert token_count(float("nan")) == 0
+    assert token_count(True) == 0
 
 
 def test_an_anthropic_client_with_no_credentials_is_refused() -> None:
     from types import SimpleNamespace
 
-    from adapt_agent.optimization.providers import _require_anthropic_credentials
+    from adapt_agent.optimization.providers import require_anthropic_credentials
 
     bare = SimpleNamespace(
         api_key=None, auth_token=None, credentials=None, base_url="https://api.anthropic.com"
     )
     with pytest.raises(ValueError, match="ANTHROPIC_API_KEY"):
-        _require_anthropic_credentials(bare)
-    # Any one credential source is enough, a gateway may need none, and a
-    # client that does not look like the SDK's is left alone.
-    _require_anthropic_credentials(SimpleNamespace(api_key="k", auth_token=None))
-    _require_anthropic_credentials(SimpleNamespace(api_key=None, auth_token="t"))
-    _require_anthropic_credentials(
+        require_anthropic_credentials(bare)
+    # Any one credential is enough, a gateway may need none, and a non-SDK client is left alone.
+    require_anthropic_credentials(SimpleNamespace(api_key="k", auth_token=None))
+    require_anthropic_credentials(SimpleNamespace(api_key=None, auth_token="t"))
+    require_anthropic_credentials(
         SimpleNamespace(api_key=None, auth_token=None, base_url="http://localhost:8080")
     )
-    _require_anthropic_credentials(SimpleNamespace())
+    require_anthropic_credentials(SimpleNamespace())
 
 
 def test_bedrock_with_no_resolvable_credentials_fails_check_ready(monkeypatch) -> None:
@@ -716,8 +712,7 @@ def test_reports_show_a_not_applicable_metric_as_skipped_not_failed() -> None:
     assert [case.get("name") for case in skipped] == ["row 1 [unlabelled]"]
     assert "not applicable" in skipped[0].find("skipped").get("message")
 
-    # A row that gains a label is a new measurement, not an improvement on the
-    # placeholder; one that loses it is not a regression.
+    # A row that gains a label is a new measurement, and one that loses it is no regression.
     labelled = evaluate_agent(
         lambda text: text,
         [rows[0], {"id": "unlabelled", "input": "b", "expected": "b"}],

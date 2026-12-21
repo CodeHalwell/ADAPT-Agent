@@ -22,13 +22,13 @@ from adapt_agent.security import Firewall
 GOOD = {"messages": [{"role": "user", "content": "hello"}], "trust_score": 0.9}
 
 
-def _run(agent, payload, mode):
+def run(agent, payload, mode):
     if mode == "sync":
         return agent.execute(payload)
     return asyncio.run(agent.aexecute(payload))
 
 
-def _build(*, reply="fine", raises=None):
+def build(*, reply="fine", raises=None):
     calls = {"agent": 0, "pre": 0, "post": 0}
 
     def runner(payload):
@@ -64,7 +64,7 @@ def _build(*, reply="fine", raises=None):
     return adapter.wrap_agent(runner), calls, observer
 
 
-def _open_traces(observer):
+def open_traces(observer):
     return [t for t in observer._traces.values() if t.get("status") not in ("completed", "error")]
 
 
@@ -82,14 +82,14 @@ def _open_traces(observer):
     ids=["firewall", "defense", "policy"],
 )
 def test_a_request_refused_on_input_changes_nothing(mode, payload):
-    agent, calls, observer = _build()
-    _run(agent, GOOD, mode)
+    agent, calls, observer = build()
+    run(agent, GOOD, mode)
     served_state = agent.get_state()
     calls_before = dict(calls)
     traces_before = len(observer._traces)
 
     with pytest.raises(SecurityBlockedError):
-        _run(agent, payload, mode)
+        run(agent, payload, mode)
 
     assert calls == calls_before, "the agent or middleware ran for a refused request"
     assert agent.get_state() == served_state, "get_state() describes a request that was refused"
@@ -103,8 +103,8 @@ def test_a_request_refused_after_pre_middleware_changes_nothing_else(mode):
     The middleware has necessarily run -- it produced the refused text -- but
     the agent has not, no span was opened, and the state is untouched.
     """
-    agent, calls, observer = _build()
-    _run(agent, GOOD, mode)
+    agent, calls, observer = build()
+    run(agent, GOOD, mode)
     served_state = agent.get_state()
     traces_before = len(observer._traces)
 
@@ -115,7 +115,7 @@ def test_a_request_refused_after_pre_middleware_changes_nothing_else(mode):
     agent._adapter.middleware.add_pre_middleware(inject, name="inject", priority=-1)
     agent_calls = calls["agent"]
     with pytest.raises(SecurityBlockedError):
-        _run(agent, GOOD, mode)
+        run(agent, GOOD, mode)
 
     assert calls["agent"] == agent_calls, "the agent ran on unscreened middleware output"
     assert agent.get_state() == served_state
@@ -124,21 +124,24 @@ def test_a_request_refused_after_pre_middleware_changes_nothing_else(mode):
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
 def test_a_request_refused_on_output_does_not_become_the_agents_state(mode):
-    agent, calls, observer = _build()
-    _run(agent, GOOD, mode)
+    """A refused response leaves no state behind and closes its span as an error.
+
+    The model did run -- that cannot be undone -- but nothing of the refused
+    exchange is presented as the agent's state, and the span is not left open
+    or recorded as a success.
+    """
+    agent, calls, observer = build()
+    run(agent, GOOD, mode)
     served_state = agent.get_state()
 
-    leaky, leaky_calls, leaky_observer = _build(reply="the answer is FORBIDDEN")
+    leaky, leaky_calls, leaky_observer = build(reply="the answer is FORBIDDEN")
     _run_ok = {"messages": [{"role": "user", "content": "second"}], "trust_score": 0.9}
     with pytest.raises(SecurityBlockedError):
-        _run(leaky, _run_ok, mode)
+        run(leaky, _run_ok, mode)
 
-    # The model did run -- that cannot be undone -- but nothing of the refused
-    # exchange is presented as the agent's state, and the span is closed as an
-    # error rather than left open or recorded as a success.
     assert leaky_calls["agent"] == 1
     assert leaky.get_state() == {"messages": [], "context": {}}
-    assert _open_traces(leaky_observer) == []
+    assert open_traces(leaky_observer) == []
     assert [t["status"] for t in leaky_observer._traces.values()] == ["error"]
     # ...and the unrelated, previously-served agent is untouched.
     assert agent.get_state() == served_state
@@ -146,20 +149,20 @@ def test_a_request_refused_on_output_does_not_become_the_agents_state(mode):
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
 def test_a_run_that_raises_does_not_become_the_agents_state(mode):
-    agent, calls, observer = _build(raises=RuntimeError("model unavailable"))
+    agent, calls, observer = build(raises=RuntimeError("model unavailable"))
     with pytest.raises(RuntimeError):
-        _run(agent, GOOD, mode)
+        run(agent, GOOD, mode)
 
     assert agent.get_state() == {"messages": [], "context": {}}
-    assert _open_traces(observer) == []
+    assert open_traces(observer) == []
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
 def test_a_served_request_does_update_the_state(mode):
     """The other half: without this the tests above pass for an agent that
     never updates its state at all."""
-    agent, calls, observer = _build(reply="fine")
-    _run(agent, GOOD, mode)
+    agent, calls, observer = build(reply="fine")
+    run(agent, GOOD, mode)
 
     assert agent.get_state()["messages"] == [{"role": "assistant", "content": "fine"}]
     assert calls == {"agent": 1, "pre": 1, "post": 1}

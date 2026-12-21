@@ -1,16 +1,17 @@
-"""Evaluation frameworks for LLM agents."""
+"""Evaluation frameworks for LLM agents.
+
+Evaluation belongs in every production agent codebase, so the golden-dataset
+evaluation engine that lives in :mod:`adapt_agent.optimization` is also exposed
+here under the "eval" namespace. Those re-exports pull in no third-party agent
+framework or LLM SDK.
+"""
 
 import logging
 from collections import deque
 from collections.abc import Callable
 from typing import Any, Optional
 
-# -- Dataset-driven evaluation (re-exported for discoverability) --------------
-#
-# Evaluation belongs in every production agent codebase, so the golden-dataset
-# evaluation engine that lives in :mod:`adapt_agent.optimization` is also exposed
-# here under the "eval" namespace. These imports pull in no third-party agent
-# framework or LLM SDK.
+# -- dataset-driven evaluation, re-exported (see the module docstring) --
 from adapt_agent.optimization.dataset import Example, GoldenDataset
 from adapt_agent.optimization.evals import evaluate_agent
 from adapt_agent.optimization.evaluation import (
@@ -180,7 +181,7 @@ class AgentEvaluator:
         if not results:
             return {}
 
-        # ⚡ Bolt: Single O(N) pass over results instead of O(N*M) passes. Also integrated filter condition to avoid intermediate list allocation.
+        # One pass over the results for every metric, skipping other agents' rows as it goes.
         sums: dict[str, float] = {}
         counts: dict[str, int] = {}
         for result in results:
@@ -207,7 +208,7 @@ class AgentEvaluator:
         Returns:
             List of evaluation results
         """
-        # ⚡ Bolt: Using reversed() with early-exit limits O(N) operations to O(limit)
+        # Walk back from the newest result, so only about ``limit`` rows are visited.
         if limit is not None:
             results = []
             for r in reversed(self._evaluation_results):

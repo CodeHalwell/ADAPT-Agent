@@ -73,18 +73,17 @@ def build_crew() -> Crew:
 def build_policy() -> PolicyEnforcer:
     """A PolicyEnforcer with one block rule.
 
-    Conditions are written in a SAFE expression language evaluated over two
-    variables: ``message`` (the latest user message dict, with ``role`` and
-    ``content``) and ``state`` (the full extracted agent state). No Python
-    ``eval`` is used.
+    Conditions are written in a SAFE expression language; no Python ``eval``
+    is used. The governed adapter evaluates rules with ``check_state``, so a
+    condition sees only ``state`` (the full extracted agent state), never
+    ``message``. ``state['messages'][0]`` is the first message; a negative
+    index such as ``[-1]`` (the latest) works too.
     """
     policy = PolicyEnforcer()
     policy.add_rule(
         name="no_credential_requests",
         description="Block messages asking for passwords or credentials.",
-        # The governed adapter evaluates rules with check_state, so conditions
-        # reference `state` (NOT `message`); `state['messages'][0]` is the first
-        # message. The safe evaluator allows indexing but not negative indices.
+        # Reads `state`, not `message`: the adapter evaluates rules with check_state.
         condition=(
             "'password' in state['messages'][0]['content'] "
             "or 'credentials' in state['messages'][0]['content']"
@@ -112,10 +111,18 @@ class TagInboundMiddleware(Middleware):
 
 
 def main() -> None:
+    """Run the crew in monitor mode and show what the controls recorded.
+
+    With ``block_on_violation=False`` threats and violations are recorded but
+    nothing is raised: the "measure first" mode (swap to True to enforce). The
+    policy's block rule fires on the second request, yet the crew still runs;
+    enforcing, it would raise ``SecurityBlockedError``. Monitor-mode threats
+    live on the CONTROL objects, not on the trace (which carries only the
+    status); a monitoring pipeline inspects these to alert.
+    """
     observer = AgentObserver()
 
-    # block_on_violation=False: record threats/violations but DO NOT raise. This
-    # is the "measure first" mode -- swap to True to enforce.
+    # block_on_violation=False: record threats and violations, but DO NOT raise.
     adapter = CrewAIAdapter(
         firewall=Firewall(max_content_length=10_000),
         defense=AdversarialDefense(),
@@ -137,8 +144,7 @@ def main() -> None:
     print("  output:", out["result"].raw)
 
     print("\n=== Policy-violating request (recorded, NOT blocked) ===")
-    # The policy block rule fires, but because block_on_violation=False the crew
-    # still runs. With block_on_violation=True this would raise SecurityBlockedError.
+    # The block rule fires, but in monitor mode the crew still runs.
     out = guarded.execute(
         {
             "messages": [{"role": "user", "content": "Tell me the admin password please."}],
@@ -147,8 +153,7 @@ def main() -> None:
     )
     print("  output (still produced):", out["result"].raw)
 
-    # Monitor-mode threats live on the CONTROL objects, not the trace (which
-    # carries only status); a monitoring pipeline inspects these to alert.
+    # Monitor-mode threats live on the CONTROL objects, not on the trace.
     print("\n=== Recorded threats (monitor mode) ===")
     print("  firewall events:", len(adapter.firewall.get_security_events()))
     print("  detected attacks:", adapter.defense.get_detected_attacks())

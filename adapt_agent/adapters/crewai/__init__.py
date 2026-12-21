@@ -65,7 +65,7 @@ from adapt_agent.observability import AgentObserver
 from adapt_agent.security.firewall import Firewall
 
 
-def _is_stream(value: Any) -> bool:
+def is_stream(value: Any) -> bool:
     """Whether ``value`` is a CrewAI streaming wrapper (crew or flow).
 
     Duck-typed so the adapter never imports ``crewai``: the wrappers expose
@@ -74,7 +74,7 @@ def _is_stream(value: Any) -> bool:
     return all(hasattr(value, name) for name in ("is_completed", "chunks", "get_full_text"))
 
 
-def _block_behind(exc: BaseException) -> SecurityBlockedError | None:
+def block_behind(exc: BaseException) -> SecurityBlockedError | None:
     """Find the governance block behind an exception CrewAI may have wrapped."""
     seen: set[int] = set()
     current: BaseException | None = exc
@@ -108,8 +108,7 @@ class CrewAIAdapter(GovernedAdapter):
 
     framework_name = "CrewAI"
     run_method_names = ("kickoff", "kickoff_async", "run")
-    #: ``akickoff`` is the native coroutine; ``kickoff_async`` is, on a Crew, a
-    #: thread hop around ``kickoff`` and the only async entry on older releases.
+    #: ``akickoff`` is native; ``kickoff_async`` is a thread hop, and all older releases have.
     async_run_method_names = ("akickoff", "kickoff_async", "kickoff", "run")
     operation = "crewai.kickoff"
 
@@ -182,27 +181,28 @@ class CrewAIAdapter(GovernedAdapter):
             with governance:
                 raw = self._finish(call())
         except Exception as exc:
-            _surface(exc)
+            surface(exc)
             raise
         if inspect.isawaitable(raw):
-            # A coroutine runs only when awaited, after the ``with`` above has
-            # exited; the hooks have to be registered for the awaiting itself.
+            # A coroutine runs later, when awaited, so the hooks must be registered for the await.
             return self._scoped(governance, raw)
         return raw
 
     def _bind(self, runner: Runner, payload: dict[str, Any], run_kwargs: dict[str, Any]) -> Any:
-        """Return a thunk calling ``runner`` the way its signature wants."""
+        """Return a thunk calling ``runner`` the way its signature wants.
+
+        A standalone ``Agent`` runs ``kickoff(messages)``: handing it the
+        crew-style inputs dict (messages stripped, so ``{}``) is a validation
+        error and drops the very question it must answer. A crew is called with
+        the idiomatic ``kickoff(inputs=...)`` where its runner supports it.
+        """
         if self._takes_messages(runner):
-            # A standalone ``Agent`` runs ``kickoff(messages)``. Handing it the
-            # crew-style inputs dict (messages stripped, so ``{}``) is a
-            # validation error and drops the very question it must answer.
             messages = payload.get("messages")
             asked: Any = (
                 messages if isinstance(messages, list) and messages else _extract_prompt(payload)
             )
             return lambda: runner(asked, **run_kwargs)
         inputs = self._prepare_input(payload)
-        # Prefer the idiomatic ``kickoff(inputs=...)`` call when supported.
         if self._accepts_kwarg(runner, "inputs"):
             return lambda: runner(inputs=inputs, **run_kwargs)
         return lambda: runner(inputs, **run_kwargs)
@@ -211,7 +211,7 @@ class CrewAIAdapter(GovernedAdapter):
         """Drain a streaming result inside governance; defer an awaitable one."""
         if inspect.isawaitable(raw):
             return self._finish_async(raw)
-        if _is_stream(raw):
+        if is_stream(raw):
             return self._drain(raw)
         return raw
 
@@ -232,7 +232,7 @@ class CrewAIAdapter(GovernedAdapter):
 
     async def _finish_async(self, awaitable: Any) -> Any:
         value = await awaitable
-        if not _is_stream(value):
+        if not is_stream(value):
             return value
         if getattr(value, "_async_iterator", None) is not None:
             async for _ in value:
@@ -245,7 +245,7 @@ class CrewAIAdapter(GovernedAdapter):
             with governance:
                 return await awaitable
         except Exception as exc:
-            _surface(exc)
+            surface(exc)
             raise
 
     @staticmethod
@@ -274,7 +274,7 @@ class CrewAIAdapter(GovernedAdapter):
         return False
 
 
-def _surface(exc: Exception) -> None:
+def surface(exc: Exception) -> None:
     """Re-raise the governance block behind ``exc``, if CrewAI wrapped one.
 
     CrewAI re-raises most errors untouched, but a block wrapped on the way out
@@ -282,7 +282,7 @@ def _surface(exc: Exception) -> None:
     as whatever the framework wrapped it in. Returns when there is nothing to
     unwrap, so the caller re-raises the original.
     """
-    block = _block_behind(exc)
+    block = block_behind(exc)
     if block is not None and block is not exc:
         raise block from exc
 

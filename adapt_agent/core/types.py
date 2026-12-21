@@ -1,6 +1,7 @@
 """Core type definitions for ADAPT-Agent."""
 
-from typing import Any, NotRequired, Protocol, TypedDict
+from collections.abc import Mapping, Sequence
+from typing import Any, NotRequired, Protocol, TypedDict, TypeVar
 
 
 class AgentMessage(TypedDict):
@@ -71,6 +72,22 @@ class Adapter(Protocol):
     def extract_state(self, agent: Any) -> AgentState:
         """Extract state from a framework-specific agent."""
         ...
+
+
+#: A record with a ``severity``: a security event or a policy violation.
+_Record = TypeVar("_Record", bound=Mapping[str, object])
+
+
+def latest_of_severity(records: Sequence[_Record], severity: str, limit: int) -> list[_Record]:
+    """The latest ``limit`` records of ``severity``, oldest first, read from the newest back."""
+    results = []
+    for record in reversed(records):
+        if record["severity"] == severity:
+            results.append(record)
+            if len(results) >= limit:
+                break
+    results.reverse()
+    return results
 
 
 # Type aliases

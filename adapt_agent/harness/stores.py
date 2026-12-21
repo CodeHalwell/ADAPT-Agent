@@ -227,11 +227,7 @@ class MemoryStore:
 
 # -- FileStore ------------------------------------------------------------------------
 
-#: The characters a key segment keeps as they are in a file name. Every other
-#: character a key may hold (capitals, ``.`` and ``:``) is written as ``~`` and
-#: its two hex digits, so names differ on file systems that ignore case, no
-#: name is hidden or ends in a dot, and none holds a colon (which Windows
-#: reads as a stream).
+#: The characters a key segment keeps as they are in a file name (see :func:`file_name`).
 _PLAIN = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
 _HEX = frozenset("0123456789abcdef")
 #: Names Windows keeps for devices, whatever follows them.
@@ -245,24 +241,21 @@ _MAX_NAME = 255
 _NO_FOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
-#: Whether the system refuses to move, remove or open a file while another
-#: thread or process has it open, as Windows does. A reader holds a record
-#: only briefly, so there a store's file operations try again for a while.
+#: Whether the system refuses to move, remove or open a file another thread or process has open.
 _SHARING_VIOLATIONS = sys.platform == "win32"
-#: How long, in seconds, a file operation tries again (see
-#: :data:`_SHARING_VIOLATIONS`).
+#: How long, in seconds, a file operation tries again (see :func:`patiently`).
 _PATIENCE = 5.0
-#: The file a :class:`FileStore` locks for each write, in its directory. No
-#: record's file has this name, since none starts with a dot.
+#: The file a :class:`FileStore` locks for each write; no record's file name starts with a dot.
 _LOCK = ".lock"
 
 _T = TypeVar("_T")
 
 
-def _patiently(action: Callable[..., _T], *args: Any) -> _T:
+def patiently(action: Callable[..., _T], *args: Any) -> _T:
     """``action(*args)``; where the system refuses it with ``PermissionError``
     because another thread or process has the file open (Windows), tried
-    again for up to :data:`_PATIENCE` seconds."""
+    again for up to :data:`_PATIENCE` seconds. A reader holds a record only
+    briefly, so one of the tries succeeds."""
     if not _SHARING_VIOLATIONS:
         return action(*args)
     delay = 0.001
@@ -281,7 +274,7 @@ if sys.platform == "win32":
     import errno
     import msvcrt
 
-    def _lock(handle: int) -> None:
+    def lock_file(handle: int) -> None:
         """Wait for the system's lock on the file ``handle`` is open on."""
         delay = 0.001
         while True:
@@ -294,33 +287,33 @@ if sys.platform == "win32":
             time.sleep(delay)  # another handle holds it
             delay = min(delay * 2, 0.05)
 
-    def _unlock(handle: int) -> None:
+    def unlock(handle: int) -> None:
         os.lseek(handle, 0, os.SEEK_SET)
         msvcrt.locking(handle, msvcrt.LK_UNLCK, 1)
 
 else:
     import fcntl
 
-    def _lock(handle: int) -> None:
+    def lock_file(handle: int) -> None:
         """Wait for the system's lock on the file ``handle`` is open on."""
         fcntl.flock(handle, fcntl.LOCK_EX)
 
-    def _unlock(handle: int) -> None:
+    def unlock(handle: int) -> None:
         fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def _read(path: str) -> str | None:
+def read(path: str) -> str | None:
     """The text of the file at ``path``, or ``None`` if there is none. A link
     is never followed (where the system can refuse one)."""
     try:
-        handle = _patiently(os.open, path, os.O_RDONLY | _NO_FOLLOW | getattr(os, "O_BINARY", 0))
+        handle = patiently(os.open, path, os.O_RDONLY | _NO_FOLLOW | getattr(os, "O_BINARY", 0))
     except (FileNotFoundError, NotADirectoryError):
         return None
     with os.fdopen(handle, encoding="utf-8") as file:
         return file.read()
 
 
-def _write(path: str, text: str) -> None:
+def write(path: str, text: str) -> None:
     """Write ``text`` to ``path`` whole: to a temporary file beside it
     (readable by its owner only), flushed to disk, then moved into place."""
     handle, temporary = tempfile.mkstemp(prefix=".", suffix=".tmp", dir=os.path.dirname(path))
@@ -329,29 +322,37 @@ def _write(path: str, text: str) -> None:
             file.write(text)
             file.flush()
             os.fsync(file.fileno())
-        _patiently(os.replace, temporary, path)
+        patiently(os.replace, temporary, path)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(temporary)
         raise
 
 
-def _is_junction(entry: os.DirEntry[str]) -> bool:
+def is_junction(entry: os.DirEntry[str]) -> bool:
     """Whether ``entry`` is a Windows junction (Python 3.12 and later can tell)."""
     is_junction = getattr(entry, "is_junction", None)
     return bool(is_junction()) if is_junction is not None else False
 
 
-def _file_name(segment: str) -> str:
-    """The file or directory name for one key segment (see :data:`_PLAIN`)."""
+def file_name(segment: str) -> str:
+    """The file or directory name for one key segment.
+
+    The characters in :data:`_PLAIN` are kept. Every other character a key may
+    hold (capitals, ``.`` and ``:``) is written as ``~`` and its two hex
+    digits, so names differ on file systems that ignore case, no name is
+    hidden or ends in a dot, and none holds a colon (which Windows reads as a
+    stream). A name Windows keeps for a device has its first character written
+    the same way.
+    """
     name = "".join(c if c in _PLAIN else f"~{ord(c):02x}" for c in segment)
     if name in _DEVICES:
         name = f"~{ord(name[0]):02x}{name[1:]}"
     return name
 
 
-def _segment(name: str) -> str | None:
-    """The key segment :func:`_file_name` turns into ``name``; ``None`` for a
+def key_segment(name: str) -> str | None:
+    """The key segment :func:`file_name` turns into ``name``; ``None`` for a
     name it never writes (a temporary file, or anything else in the directory)."""
     out: list[str] = []
     place = 0
@@ -369,7 +370,28 @@ def _segment(name: str) -> str | None:
         else:
             return None
     segment = "".join(out)
-    return segment if segment and _file_name(segment) == name else None
+    return segment if segment and file_name(segment) == name else None
+
+
+def entries_not_links(directory: str) -> Iterator[os.DirEntry[str]]:
+    """What ``directory`` holds, but for links (symbolic or junctions); nothing if it has gone."""
+    try:
+        entries = list(os.scandir(directory))
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    for entry in entries:
+        if not (entry.is_symlink() or is_junction(entry)):
+            yield entry
+
+
+def record_key(parts: list[str], name: str) -> str | None:
+    """The key of the record file ``name`` in the directory whose key segments
+    are ``parts``; ``None`` for a file the store never writes."""
+    segment = key_segment(name[: -len(_SUFFIX)])
+    if segment is None:
+        return None
+    key = "/".join([*parts, segment])
+    return key if len(key) <= MAX_KEY_LENGTH else None
 
 
 class FileStore:
@@ -421,16 +443,16 @@ class FileStore:
         self._make_directories(parent)
         self._check(key, path)  # again, now that its directories exist
         with self._writing():
-            _write(path, text)
+            write(path, text)
 
     def get(self, key: str) -> dict[str, Any] | None:
-        text = _read(self._path(key))
+        text = read(self._path(key))
         return None if text is None else decode(text)
 
     def delete(self, key: str) -> None:
         path = self._path(key)
         with self._writing(), contextlib.suppress(FileNotFoundError, NotADirectoryError):
-            _patiently(os.unlink, path)
+            patiently(os.unlink, path)
 
     def swap(self, key: str, expected: Mapping[str, Any], record: Mapping[str, Any]) -> bool:
         """Replace the record under ``key`` with ``record`` only if it is still
@@ -444,9 +466,9 @@ class FileStore:
         want, text = encode(expected), encode(record)
         path = self._path(key)
         with self._writing():
-            if _read(path) != want:
+            if read(path) != want:
                 return False
-            _write(path, text)
+            write(path, text)
         return True
 
     def keys(self, prefix: str = "") -> list[str]:
@@ -460,7 +482,7 @@ class FileStore:
             except ValueError:
                 return []  # no key starts with it
             parts = head.split("/")
-            start = os.path.join(self._root, *(_file_name(part) for part in parts))
+            start = os.path.join(self._root, *(file_name(part) for part in parts))
             if os.path.realpath(start) != start:
                 return []  # through a link: not this store's
         found: list[str] = []
@@ -480,11 +502,11 @@ class FileStore:
             os.makedirs(self._root, mode=0o700, exist_ok=True)
             handle = os.open(lock, flags, 0o600)
         try:
-            _lock(handle)
+            lock_file(handle)
             try:
                 yield
             finally:
-                _unlock(handle)
+                unlock(handle)
         finally:
             os.close(handle)
 
@@ -492,7 +514,7 @@ class FileStore:
 
     def _path(self, key: str) -> str:
         """The file for ``key``, checked (see the class docs)."""
-        names = [_file_name(segment) for segment in check_key(key).split("/")]
+        names = [file_name(segment) for segment in check_key(key).split("/")]
         names[-1] += _SUFFIX
         if any(len(name) > _MAX_NAME for name in names):
             raise ValueError(f"store key {key!r} is too long for a file name in {self!r}")
@@ -528,23 +550,15 @@ class FileStore:
         """Add to ``found`` the keys of the records under ``directory``, whose
         key segments are ``parts``. Links are not followed, and a name the
         store never writes is passed over."""
-        try:
-            entries = list(os.scandir(directory))
-        except (FileNotFoundError, NotADirectoryError):
-            return
-        for entry in entries:
-            if entry.is_symlink() or _is_junction(entry):
-                continue
+        for entry in entries_not_links(directory):
             if entry.is_dir(follow_symlinks=False):
-                segment = _segment(entry.name)
+                segment = key_segment(entry.name)
                 if segment is not None and len("/".join(parts)) < MAX_KEY_LENGTH:
                     self._walk(entry.path, [*parts, segment], found)
             elif entry.is_file(follow_symlinks=False) and entry.name.endswith(_SUFFIX):
-                segment = _segment(entry.name[: -len(_SUFFIX)])
-                if segment is not None:
-                    key = "/".join([*parts, segment])
-                    if len(key) <= MAX_KEY_LENGTH:
-                        found.append(key)
+                key = record_key(parts, entry.name)
+                if key is not None:
+                    found.append(key)
 
 
 # -- SQLiteStore ----------------------------------------------------------------------
@@ -576,7 +590,7 @@ class SQLiteStore:
 
         self._path = os.fspath(path)
         if self._path != ":memory:":
-            _make_owner_only(self._path)
+            make_owner_only(self._path)
         self._lock = threading.Lock()
         # One connection, used under the lock, from whichever thread calls.
         self._connection: sqlite3.Connection = sqlite3.connect(
@@ -624,8 +638,7 @@ class SQLiteStore:
             self._connection.execute(f"DELETE FROM {TABLE} WHERE key = ?", (key,))
 
     def keys(self, prefix: str = "") -> list[str]:
-        # Compared as text, never with LIKE or GLOB: "_" and "%" may be in a
-        # prefix, and are not wildcards here.
+        # Compared as text, never with LIKE or GLOB, so "_" and "%" in a prefix are not wildcards.
         with self._lock:
             rows = self._connection.execute(
                 f"SELECT key FROM {TABLE} WHERE key >= ? AND substr(key, 1, ?) = ?",
@@ -646,7 +659,7 @@ class SQLiteStore:
         return changed == 1
 
 
-def _make_owner_only(path: str) -> None:
+def make_owner_only(path: str) -> None:
     """Make an empty file at ``path``, readable by its owner only, unless there
     is one already: SQLite takes an empty file as a new database."""
     try:

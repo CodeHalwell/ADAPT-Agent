@@ -46,17 +46,17 @@ from adapt_agent.optimization.providers import (
     ProviderResponseError,
     RefusedResponseError,
     TruncatedResponseError,
-    _model_rejects_sampling,
+    model_rejects_sampling,
 )
 
 
-def _http_module(sdk: Any) -> Any:
+def http_module(sdk: Any) -> Any:
     """The HTTP library (``httpx`` or ``httpx2``) this SDK version is built on."""
     base = next(cls for cls in sdk.DefaultHttpxClient.__mro__[1:] if cls.__name__ == "Client")
     return importlib.import_module(base.__module__.split(".")[0])
 
 
-def _bind(fn: Any, kwargs: dict[str, Any]) -> None:
+def bind(fn: Any, kwargs: dict[str, Any]) -> None:
     """Fail unless ``kwargs`` binds to ``fn``'s real signature."""
     inspect.signature(fn).bind(**kwargs)
 
@@ -76,8 +76,8 @@ ANTHROPIC_MODELS = [
 ]
 
 
-def _anthropic_client(sdk: Any, body: dict[str, Any], seen: list[dict[str, Any]]) -> Any:
-    http = _http_module(sdk)
+def anthropic_client(sdk: Any, body: dict[str, Any], seen: list[dict[str, Any]]) -> Any:
+    http = http_module(sdk)
 
     def handler(request: Any) -> Any:
         sent = json.loads(request.content)
@@ -106,11 +106,11 @@ def test_anthropic_request_binds_to_real_sdk(model: str, structured: bool) -> No
     sdk = pytest.importorskip("anthropic")
     seen: list[dict[str, Any]] = []
     body = {"content": [{"type": "text", "text": '{"score": 9}'}], "stop_reason": "end_turn"}
-    client = _anthropic_client(sdk, body, seen)
+    client = anthropic_client(sdk, body, seen)
     provider = AnthropicProvider(model, client=client, temperature=0.3)
 
     create, kwargs = provider._request("hi", {"system": "rubric"})
-    _bind(create, kwargs)
+    bind(create, kwargs)
     if structured:
         out = provider.complete_json("hi", {"type": "object"}, system="rubric")
         assert seen[-1]["output_config"]["format"]["type"] == "json_schema"
@@ -121,7 +121,7 @@ def test_anthropic_request_binds_to_real_sdk(model: str, structured: bool) -> No
     accepted = inspect.signature(client.messages.create).parameters
     # A sampling key goes out only if this SDK takes it and the model allows it.
     for key in ("temperature", "top_p", "top_k"):
-        expected = key == "temperature" and key in accepted and not _model_rejects_sampling(model)
+        expected = key == "temperature" and key in accepted and not model_rejects_sampling(model)
         assert (key in seen[0]) == expected, key
     assert provider.last_usage is not None
     assert (provider.last_usage.input_tokens, provider.last_usage.output_tokens) == (11, 7)
@@ -162,7 +162,7 @@ def test_anthropic_response_attributes_exist_on_sdk_types() -> None:
 )
 def test_anthropic_stop_reasons_through_real_sdk(body: dict[str, Any], error: type) -> None:
     sdk = pytest.importorskip("anthropic")
-    provider = AnthropicProvider(client=_anthropic_client(sdk, body, []))
+    provider = AnthropicProvider(client=anthropic_client(sdk, body, []))
     with pytest.raises(error):
         provider.complete("hi")
 
@@ -176,7 +176,7 @@ def test_anthropic_thinking_and_text_blocks_join_only_text() -> None:
         ],
         "stop_reason": "end_turn",
     }
-    assert AnthropicProvider(client=_anthropic_client(sdk, body, [])).complete("q") == "answer"
+    assert AnthropicProvider(client=anthropic_client(sdk, body, [])).complete("q") == "answer"
 
 
 def test_anthropic_client_built_without_sdk_retries(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -191,8 +191,8 @@ def test_anthropic_client_built_without_sdk_retries(monkeypatch: pytest.MonkeyPa
 # -- openai ------------------------------------------------------------------------
 
 
-def _openai_client(sdk: Any, message: dict[str, Any], finish: str, seen: list[Any]) -> Any:
-    http = _http_module(sdk)
+def openai_client(sdk: Any, message: dict[str, Any], finish: str, seen: list[Any]) -> Any:
+    http = http_module(sdk)
 
     def handler(request: Any) -> Any:
         sent = json.loads(request.content)
@@ -227,10 +227,10 @@ def _openai_client(sdk: Any, message: dict[str, Any], finish: str, seen: list[An
 def test_openai_request_binds_to_real_sdk(cls: type, structured: bool) -> None:
     sdk = pytest.importorskip("openai")
     seen: list[Any] = []
-    client = _openai_client(sdk, {"content": "hello"}, "stop", seen)
+    client = openai_client(sdk, {"content": "hello"}, "stop", seen)
     provider = cls("some-model", client=client) if cls is GroqProvider else cls(client=client)
     create, kwargs = provider._request("hi", {"system": "rubric"})
-    _bind(create, kwargs)
+    bind(create, kwargs)
     if structured and cls is OpenAIProvider:
         assert provider.complete_json("hi", {"type": "object"}) == "hello"
         assert seen[-1]["response_format"]["type"] == "json_schema"
@@ -257,7 +257,7 @@ def test_openai_finish_reasons_through_real_sdk(
     message: dict[str, Any], finish: str, error: type
 ) -> None:
     sdk = pytest.importorskip("openai")
-    provider = OpenAIProvider(client=_openai_client(sdk, message, finish, []))
+    provider = OpenAIProvider(client=openai_client(sdk, message, finish, []))
     with pytest.raises(error):
         provider.complete("hi")
 
@@ -293,7 +293,7 @@ def test_default_openai_model_is_known_to_the_sdk() -> None:
 # -- google-genai ------------------------------------------------------------------
 
 
-def _gemini_fake(types: Any, response: Any) -> Any:
+def gemini_fake(types: Any, response: Any) -> Any:
     """A client whose ``generate_content`` validates config like the real SDK."""
 
     class Models:
@@ -327,14 +327,14 @@ def test_gemini_request_binds_to_real_sdk(structured: bool) -> None:
             prompt_token_count=4, candidates_token_count=1
         ),
     )
-    client = _gemini_fake(types, response)
+    client = gemini_fake(types, response)
     provider = GeminiProvider(client=client)
     if structured:
         assert provider.complete_json("data", {"type": "object"}, system="rubric") == "ok"
     else:
         assert provider.complete("data", system="rubric") == "ok"
     sent = client.models.last
-    _bind(real, {"model": sent["model"], "contents": sent["contents"], "config": sent["config"]})
+    bind(real, {"model": sent["model"], "contents": sent["contents"], "config": sent["config"]})
     assert sent["model"] == GEMINI_DEFAULT_MODEL
     assert sent["contents"] == "data"  # rubric NOT concatenated into the data
     assert sent["config"]["system_instruction"] == "rubric"
@@ -353,7 +353,7 @@ def test_gemini_max_tokens_is_truncation() -> None:
         ]
     )
     with pytest.raises(TruncatedResponseError):
-        GeminiProvider(client=_gemini_fake(types, response)).complete("q")
+        GeminiProvider(client=gemini_fake(types, response)).complete("q")
 
 
 def test_gemini_response_attributes_exist_on_sdk_types() -> None:
@@ -402,7 +402,7 @@ def test_gemini_timeout_is_sent_in_milliseconds() -> None:
 # -- mistralai ---------------------------------------------------------------------
 
 
-def _mistral_sdk() -> Any:
+def mistral_sdk() -> Any:
     """The module holding ``Mistral`` (``mistralai.client`` from 2.0, top level before)."""
     pytest.importorskip("mistralai")
     try:
@@ -413,7 +413,7 @@ def _mistral_sdk() -> Any:
         return importlib.import_module("mistralai")
 
 
-def _mistral_client(sdk: Any, message: dict[str, Any], finish: str, seen: list[Any]) -> Any:
+def mistral_client(sdk: Any, message: dict[str, Any], finish: str, seen: list[Any]) -> Any:
     transport_owner = inspect.signature(sdk.Mistral.__init__).parameters["client"]
     http = importlib.import_module("httpx2" if "httpx2" in str(transport_owner) else "httpx")
 
@@ -438,9 +438,9 @@ def _mistral_client(sdk: Any, message: dict[str, Any], finish: str, seen: list[A
 def test_mistral_request_and_response_through_real_sdk() -> None:
     from adapt_agent.optimization.providers import MistralProvider
 
-    sdk = _mistral_sdk()
+    sdk = mistral_sdk()
     seen: list[Any] = []
-    client = _mistral_client(sdk, {"role": "assistant", "content": "ok"}, "stop", seen)
+    client = mistral_client(sdk, {"role": "assistant", "content": "ok"}, "stop", seen)
     provider = MistralProvider(client=client, temperature=0.2, max_tokens=64)
     assert provider.complete("hi", system="rubric") == "ok"
     assert seen[0]["messages"][0] == {"role": "system", "content": "rubric"}
@@ -452,14 +452,14 @@ def test_mistral_request_and_response_through_real_sdk() -> None:
 def test_mistral_thinking_chunks_are_not_the_answer_and_length_is_truncation() -> None:
     from adapt_agent.optimization.providers import MistralProvider
 
-    sdk = _mistral_sdk()
+    sdk = mistral_sdk()
     content = [
         {"type": "thinking", "thinking": [{"type": "text", "text": "private reasoning"}]},
         {"type": "text", "text": "final"},
     ]
-    client = _mistral_client(sdk, {"role": "assistant", "content": content}, "stop", [])
+    client = mistral_client(sdk, {"role": "assistant", "content": content}, "stop", [])
     assert MistralProvider(client=client).complete("q") == "final"
-    cut = _mistral_client(sdk, {"role": "assistant", "content": "par"}, "length", [])
+    cut = mistral_client(sdk, {"role": "assistant", "content": "par"}, "length", [])
     with pytest.raises(TruncatedResponseError):
         MistralProvider(client=cut).complete("q")
 
@@ -467,7 +467,7 @@ def test_mistral_thinking_chunks_are_not_the_answer_and_length_is_truncation() -
 def test_mistral_client_is_built_with_the_sdk_constructor(monkeypatch: pytest.MonkeyPatch) -> None:
     from adapt_agent.optimization.providers import MistralProvider
 
-    sdk = _mistral_sdk()
+    sdk = mistral_sdk()
     monkeypatch.setenv("MISTRAL_API_KEY", "test")
     client = MistralProvider(timeout=12.5)._get_client()
     assert isinstance(client, sdk.Mistral)
@@ -481,7 +481,7 @@ def test_mistral_client_is_built_with_the_sdk_constructor(monkeypatch: pytest.Mo
 # -- cohere ------------------------------------------------------------------------
 
 
-def _cohere_client(sdk: Any, body: dict[str, Any], seen: list[Any]) -> Any:
+def cohere_client(sdk: Any, body: dict[str, Any], seen: list[Any]) -> Any:
     import httpx
 
     def handler(request: Any) -> Any:
@@ -503,7 +503,7 @@ def test_cohere_request_and_response_through_real_sdk() -> None:
         "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
         "usage": {"tokens": {"input_tokens": 9, "output_tokens": 2}},
     }
-    provider = CohereProvider(client=_cohere_client(sdk, body, seen), temperature=0.2)
+    provider = CohereProvider(client=cohere_client(sdk, body, seen), temperature=0.2)
     assert provider.complete("hi", system="rubric", max_tokens=64) == "ok"
     assert seen[0]["max_tokens"] == 64 and seen[0]["temperature"] == 0.2
     assert seen[0]["messages"][0] == {"role": "system", "content": "rubric"}
@@ -512,7 +512,7 @@ def test_cohere_request_and_response_through_real_sdk() -> None:
 
     cut = {**body, "finish_reason": "MAX_TOKENS"}
     with pytest.raises(TruncatedResponseError):
-        CohereProvider(client=_cohere_client(sdk, cut, [])).complete("q")
+        CohereProvider(client=cohere_client(sdk, cut, [])).complete("q")
 
 
 def test_cohere_client_options_and_types() -> None:
@@ -535,7 +535,7 @@ def test_cohere_client_options_and_types() -> None:
 # -- boto3 (Bedrock Converse) ------------------------------------------------------
 
 
-def _bedrock(monkeypatch: pytest.MonkeyPatch, model: str | None = None, **kw: Any) -> Any:
+def bedrock(monkeypatch: pytest.MonkeyPatch, model: str | None = None, **kw: Any) -> Any:
     from adapt_agent.optimization.providers import BEDROCK_DEFAULT_MODEL, BedrockProvider
 
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
@@ -550,7 +550,7 @@ def test_bedrock_request_and_response_validate_against_the_service_model(
     from botocore.stub import Stubber
 
     # A model that takes sampling parameters (current Claude models do not).
-    provider = _bedrock(
+    provider = bedrock(
         monkeypatch, model="amazon.nova-pro-v1:0", temperature=0.2, max_tokens=64, timeout=12.5
     )
     client = provider._get_client()
@@ -568,8 +568,7 @@ def test_bedrock_request_and_response_validate_against_the_service_model(
         "usage": {"inputTokens": 9, "outputTokens": 2, "totalTokens": 11},
         "metrics": {"latencyMs": 1},
     }
-    # The stubber validates the request and the response against botocore's
-    # Converse model, so a renamed parameter or field fails here.
+    # The stubber checks the request and the response against botocore's Converse model.
     with Stubber(client) as stub:
         stub.add_response("converse", response, expected)
         assert provider.complete("hi", system="rubric") == "ok"
@@ -588,9 +587,9 @@ def test_bedrock_stop_reasons_and_error_statuses_match_botocore(
     pytest.importorskip("boto3")
     from botocore.exceptions import ClientError
 
-    from adapt_agent.optimization.retry import _status_of, is_transient_error
+    from adapt_agent.optimization.retry import is_transient_error, status_of
 
-    client = _bedrock(monkeypatch)._get_client()
+    client = bedrock(monkeypatch)._get_client()
     converse = client.meta.service_model.operation_model("Converse")
     handled = {
         "max_tokens",
@@ -608,7 +607,7 @@ def test_bedrock_stop_reasons_and_error_statuses_match_botocore(
         return ClientError(body, "Converse")
 
     # ClientError keeps its status in a dict; it used to read as "no status".
-    assert _status_of(error("ServiceUnavailableException", 503)) == 503
+    assert status_of(error("ServiceUnavailableException", 503)) == 503
     for code, status, transient in [
         ("ThrottlingException", 429, True),
         ("ServiceUnavailableException", 503, True),
@@ -672,7 +671,7 @@ def test_huggingface_request_binds_and_response_fields_exist() -> None:
 # -- second pass: streaming fallback, finish reasons, credentials ---------------
 
 
-def _sse(events: list[dict[str, Any]]) -> bytes:
+def sse(events: list[dict[str, Any]]) -> bytes:
     lines = [f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events]
     return "".join(lines).encode()
 
@@ -680,7 +679,7 @@ def _sse(events: list[dict[str, Any]]) -> bytes:
 def test_anthropic_large_max_tokens_falls_back_to_the_real_streaming_api() -> None:
     """The real SDK refuses a long non-streaming request; the provider streams it."""
     sdk = pytest.importorskip("anthropic")
-    http = _http_module(sdk)
+    http = http_module(sdk)
     seen: list[dict[str, Any]] = []
 
     def handler(request: Any) -> Any:
@@ -722,7 +721,7 @@ def test_anthropic_large_max_tokens_falls_back_to_the_real_streaming_api() -> No
             {"type": "message_stop"},
         ]
         return http.Response(
-            200, content=_sse(events), headers={"content-type": "text/event-stream"}
+            200, content=sse(events), headers={"content-type": "text/event-stream"}
         )
 
     client = sdk.Anthropic(
@@ -757,7 +756,7 @@ def test_gemini_finish_reason_allow_list_against_the_real_enum() -> None:
                 )
             ]
         )
-        provider = GeminiProvider(client=_gemini_fake(types, response))
+        provider = GeminiProvider(client=gemini_fake(types, response))
         if reason.name == "STOP":
             assert provider.complete("q") == "partial"
         else:
@@ -793,10 +792,6 @@ def test_gateway_provider_does_not_hand_the_openai_key_to_the_real_sdk(
 
 
 # -- tool calling: respond() / arespond() ---------------------------------------------
-#
-# The harness drives these. Two turns each: the model asks for a tool, then
-# answers once it has the result. The second request is the one that matters:
-# it must carry the first turn back exactly as the SDK expects it.
 
 _LOOKUP = ToolSpec(
     "lookup",
@@ -811,11 +806,17 @@ _LOOKUP = ToolSpec(
 )
 
 
-def _turns(
+def turns(
     sdk: Any, replies: list[dict[str, Any]], seen: list[dict[str, Any]], *, async_: bool
 ) -> Any:
-    """A mock transport answering each request with the next reply."""
-    http = _http_module(sdk)
+    """A mock transport answering each request with the next reply.
+
+    The tool-calling tests, which the harness drives, take two turns each: the
+    model asks for a tool, then answers once it has the result. The second
+    request is the one that matters: it must carry the first turn back exactly
+    as the SDK expects it.
+    """
+    http = http_module(sdk)
     queue = list(replies)
 
     def handler(request: Any) -> Any:
@@ -827,7 +828,7 @@ def _turns(
     return client(transport=http.MockTransport(handler))
 
 
-def _anthropic_reply(content: list[dict[str, Any]], stop: str | None) -> dict[str, Any]:
+def anthropic_reply(content: list[dict[str, Any]], stop: str | None) -> dict[str, Any]:
     return {
         "id": "msg_1",
         "type": "message",
@@ -846,7 +847,7 @@ _ANTHROPIC_TOOL_TURN = [
 ]
 
 
-def _anthropic_round_trip(provider: Any, respond: Any) -> tuple[Any, Any]:
+def anthropic_round_trip(provider: Any, respond: Any) -> tuple[Any, Any]:
     messages = [Message.user("where is 1042?")]
     first = respond(messages, tools=[_LOOKUP], system="be brief")
     messages += [first.to_message(), Message("user", (ToolResultBlock("toolu_1", "shipped"),))]
@@ -854,7 +855,7 @@ def _anthropic_round_trip(provider: Any, respond: Any) -> tuple[Any, Any]:
     return first, second
 
 
-def _check_anthropic(first: Any, second: Any, seen: list[dict[str, Any]], model: str) -> None:
+def check_anthropic(first: Any, second: Any, seen: list[dict[str, Any]], model: str) -> None:
     assert first.stop_reason == "tool_use" and first.provider == "anthropic"
     (call,) = first.tool_calls
     assert (call.id, call.name, call.arguments) == ("toolu_1", "lookup", {"order_id": "1042"})
@@ -873,8 +874,7 @@ def _check_anthropic(first: Any, second: Any, seen: list[dict[str, Any]], model:
     ]
     assert "tool_choice" not in request  # current models reject a forced choice
     assert "temperature" not in request and "top_p" not in request
-    # The assistant turn goes back verbatim -- the thinking block and its
-    # signature included -- and the result answers the call by id.
+    # The turn goes back verbatim, thinking and signature included; the result answers by id.
     assistant, result = seen[1]["messages"][1:]
     assert assistant == {"role": "assistant", "content": _ANTHROPIC_TOOL_TURN}
     assert result == {
@@ -889,46 +889,46 @@ def test_anthropic_respond_round_trips_a_tool_call_through_the_real_sdk(model: s
     sdk = pytest.importorskip("anthropic")
     seen: list[dict[str, Any]] = []
     replies = [
-        _anthropic_reply(_ANTHROPIC_TOOL_TURN, "tool_use"),
-        _anthropic_reply([{"type": "text", "text": "Shipped."}], "end_turn"),
+        anthropic_reply(_ANTHROPIC_TOOL_TURN, "tool_use"),
+        anthropic_reply([{"type": "text", "text": "Shipped."}], "end_turn"),
     ]
     client = sdk.Anthropic(
-        api_key="test", max_retries=0, http_client=_turns(sdk, replies, seen, async_=False)
+        api_key="test", max_retries=0, http_client=turns(sdk, replies, seen, async_=False)
     )
     provider = AnthropicProvider(model, client=client)
     kwargs, _ = provider._respond_request(
         client.messages.create, [Message.user("q")], [_LOOKUP], "s", {"effort": "high"}
     )
-    _bind(client.messages.create, kwargs)
-    first, second = _anthropic_round_trip(provider, provider.respond)
-    _check_anthropic(first, second, seen, model)
+    bind(client.messages.create, kwargs)
+    first, second = anthropic_round_trip(provider, provider.respond)
+    check_anthropic(first, second, seen, model)
 
 
 def test_anthropic_arespond_uses_the_async_sdk_client() -> None:
     sdk = pytest.importorskip("anthropic")
     seen: list[dict[str, Any]] = []
     replies = [
-        _anthropic_reply(_ANTHROPIC_TOOL_TURN, "tool_use"),
-        _anthropic_reply([{"type": "text", "text": "Shipped."}], "end_turn"),
+        anthropic_reply(_ANTHROPIC_TOOL_TURN, "tool_use"),
+        anthropic_reply([{"type": "text", "text": "Shipped."}], "end_turn"),
     ]
     async_client = sdk.AsyncAnthropic(
-        api_key="test", max_retries=0, http_client=_turns(sdk, replies, seen, async_=True)
+        api_key="test", max_retries=0, http_client=turns(sdk, replies, seen, async_=True)
     )
     provider = AnthropicProvider("claude-opus-5-5", async_client=async_client)
 
     def respond(messages: Any, **kw: Any) -> Any:
         return asyncio.run(provider.arespond(messages, **kw))
 
-    first, second = _anthropic_round_trip(provider, respond)
-    _check_anthropic(first, second, seen, "claude-opus-5-5")
+    first, second = anthropic_round_trip(provider, respond)
+    check_anthropic(first, second, seen, "claude-opus-5-5")
 
 
 def test_anthropic_effort_and_unknown_settings_reach_the_request() -> None:
     sdk = pytest.importorskip("anthropic")
     seen: list[dict[str, Any]] = []
-    replies = [_anthropic_reply([{"type": "text", "text": "ok"}], "end_turn")]
+    replies = [anthropic_reply([{"type": "text", "text": "ok"}], "end_turn")]
     client = sdk.Anthropic(
-        api_key="test", max_retries=0, http_client=_turns(sdk, replies, seen, async_=False)
+        api_key="test", max_retries=0, http_client=turns(sdk, replies, seen, async_=False)
     )
     provider = AnthropicProvider("claude-opus-5-5", client=client)
     assert [s.name for s in provider.tunable_settings()] == ["effort"]
@@ -959,19 +959,18 @@ def test_anthropic_respond_stop_reasons(
     client = sdk.Anthropic(
         api_key="test",
         max_retries=0,
-        http_client=_turns(sdk, [_anthropic_reply(content, stop)], [], async_=False),
+        http_client=turns(sdk, [anthropic_reply(content, stop)], [], async_=False),
     )
     response = AnthropicProvider("claude-opus-5-5", client=client).respond([Message.user("q")])
-    # respond() reports a stop; the harness decides what it means. It never raises
-    # for a truncated or refused turn the way complete() does.
+    # respond() only reports a truncated or refused stop, where complete() raises.
     assert response.stop_reason == expected
 
 
 def test_anthropic_respond_rejects_an_unknown_stop_reason() -> None:
     sdk = pytest.importorskip("anthropic")
-    reply = _anthropic_reply([{"type": "text", "text": "a"}], "something_new")
+    reply = anthropic_reply([{"type": "text", "text": "a"}], "something_new")
     client = sdk.Anthropic(
-        api_key="test", max_retries=0, http_client=_turns(sdk, [reply], [], async_=False)
+        api_key="test", max_retries=0, http_client=turns(sdk, [reply], [], async_=False)
     )
     with pytest.raises(ProviderResponseError, match="something_new"):
         AnthropicProvider("claude-opus-5-5", client=client).respond([Message.user("q")])
@@ -982,10 +981,9 @@ _COMPACTION_SETTINGS: dict[str, Any] = {
     "context_management": {"edits": [{"type": "compact_20260112"}]},
 }
 
-#: A turn the API compacted before answering: a ``compaction`` block first,
-#: and the compaction's own tokens reported apart from the top-level usage.
+#: A compacted turn: a ``compaction`` block first, its tokens apart from the top-level usage.
 _COMPACTED_REPLY = {
-    **_anthropic_reply(
+    **anthropic_reply(
         [
             {"type": "compaction", "content": "Earlier: order 1042 was looked up."},
             {"type": "text", "text": "Shipped."},
@@ -1015,9 +1013,9 @@ _COMPACTED_REPLY = {
 }
 
 
-def _recording(sdk: Any, replies: list[dict[str, Any]], seen: list[Any], *, async_: bool) -> Any:
-    """Like :func:`_turns`, but records ``(url, headers, body)`` for each request."""
-    http = _http_module(sdk)
+def recording(sdk: Any, replies: list[dict[str, Any]], seen: list[Any], *, async_: bool) -> Any:
+    """Like :func:`turns`, but records ``(url, headers, body)`` for each request."""
+    http = http_module(sdk)
     queue = list(replies)
 
     def handler(request: Any) -> Any:
@@ -1029,7 +1027,7 @@ def _recording(sdk: Any, replies: list[dict[str, Any]], seen: list[Any], *, asyn
     return client(transport=http.MockTransport(handler))
 
 
-def _check_compaction(response: Any, seen: list[Any], provider: Any) -> None:
+def check_compaction(response: Any, seen: list[Any], provider: Any) -> None:
     _, headers, body = seen[0]
     # The beta Messages API, where compaction lives, sends the betas as a header.
     assert headers["anthropic-beta"] == "compact-2026-01-12"
@@ -1050,18 +1048,18 @@ def _check_compaction(response: Any, seen: list[Any], provider: Any) -> None:
 def test_anthropic_betas_send_the_request_to_the_real_beta_api() -> None:
     sdk = pytest.importorskip("anthropic")
     seen: list[Any] = []
-    replies = [_COMPACTED_REPLY, _anthropic_reply([{"type": "text", "text": "ok"}], "end_turn")]
+    replies = [_COMPACTED_REPLY, anthropic_reply([{"type": "text", "text": "ok"}], "end_turn")]
     client = sdk.Anthropic(
-        api_key="test", max_retries=0, http_client=_recording(sdk, replies, seen, async_=False)
+        api_key="test", max_retries=0, http_client=recording(sdk, replies, seen, async_=False)
     )
     provider = AnthropicProvider("claude-opus-5-5", client=client)
     kwargs, _ = provider._respond_request(
         client.beta.messages.create, [Message.user("q")], [_LOOKUP], None, _COMPACTION_SETTINGS
     )
-    _bind(client.beta.messages.create, kwargs)
+    bind(client.beta.messages.create, kwargs)
     messages = [Message.user("where is 1042?")]
     response = provider.respond(messages, tools=[_LOOKUP], **_COMPACTION_SETTINGS)
-    _check_compaction(response, seen, provider)
+    check_compaction(response, seen, provider)
     # The compaction block goes back verbatim, as the API requires.
     provider.respond(
         [*messages, response.to_message(), Message.user("thanks")], **_COMPACTION_SETTINGS
@@ -1078,21 +1076,21 @@ def test_anthropic_betas_use_the_async_beta_api() -> None:
     async_client = sdk.AsyncAnthropic(
         api_key="test",
         max_retries=0,
-        http_client=_recording(sdk, [_COMPACTED_REPLY], seen, async_=True),
+        http_client=recording(sdk, [_COMPACTED_REPLY], seen, async_=True),
     )
     provider = AnthropicProvider("claude-opus-5-5", async_client=async_client)
     response = asyncio.run(
         provider.arespond([Message.user("q")], tools=[_LOOKUP], **_COMPACTION_SETTINGS)
     )
-    _check_compaction(response, seen, provider)
+    check_compaction(response, seen, provider)
 
 
 def test_without_betas_the_request_stays_on_the_messages_api() -> None:
     sdk = pytest.importorskip("anthropic")
     seen: list[Any] = []
-    replies = [_anthropic_reply([{"type": "text", "text": "ok"}], "end_turn")]
+    replies = [anthropic_reply([{"type": "text", "text": "ok"}], "end_turn")]
     client = sdk.Anthropic(
-        api_key="test", max_retries=0, http_client=_recording(sdk, replies, seen, async_=False)
+        api_key="test", max_retries=0, http_client=recording(sdk, replies, seen, async_=False)
     )
     AnthropicProvider("claude-opus-5-5", client=client).respond([Message.user("q")])
     _, headers, _ = seen[0]
@@ -1134,7 +1132,7 @@ def test_betas_must_be_names() -> None:
 def test_a_large_beta_request_streams_through_the_real_beta_api() -> None:
     """The streaming fallback stays on the API the request was made for."""
     sdk = pytest.importorskip("anthropic")
-    http = _http_module(sdk)
+    http = http_module(sdk)
     seen: list[Any] = []
 
     def handler(request: Any) -> Any:
@@ -1171,7 +1169,7 @@ def test_a_large_beta_request_streams_through_the_real_beta_api() -> None:
             {"type": "message_stop"},
         ]
         return http.Response(
-            200, content=_sse(events), headers={"content-type": "text/event-stream"}
+            200, content=sse(events), headers={"content-type": "text/event-stream"}
         )
 
     client = sdk.Anthropic(
@@ -1189,9 +1187,9 @@ def test_a_large_beta_request_streams_through_the_real_beta_api() -> None:
 
 def test_a_compaction_pause_is_a_paused_turn() -> None:
     sdk = pytest.importorskip("anthropic")
-    reply = _anthropic_reply([{"type": "compaction", "content": "summary"}], "compaction")
+    reply = anthropic_reply([{"type": "compaction", "content": "summary"}], "compaction")
     client = sdk.Anthropic(
-        api_key="test", max_retries=0, http_client=_recording(sdk, [reply], [], async_=False)
+        api_key="test", max_retries=0, http_client=recording(sdk, [reply], [], async_=False)
     )
     response = AnthropicProvider("claude-opus-5-5", client=client).respond(
         [Message.user("q")], **_COMPACTION_SETTINGS
@@ -1199,7 +1197,7 @@ def test_a_compaction_pause_is_a_paused_turn() -> None:
     assert response.stop_reason == "pause_turn"
 
 
-def _openai_reply(message: dict[str, Any], finish: str | None) -> dict[str, Any]:
+def openai_reply(message: dict[str, Any], finish: str | None) -> dict[str, Any]:
     return {
         "id": "c",
         "object": "chat.completion",
@@ -1225,7 +1223,7 @@ _OPENAI_TOOL_TURN = {
 }
 
 
-def _check_openai(first: Any, second: Any, seen: list[dict[str, Any]]) -> None:
+def check_openai(first: Any, second: Any, seen: list[dict[str, Any]]) -> None:
     assert first.stop_reason == "tool_use" and first.provider == "openai"
     (call,) = first.tool_calls
     assert (call.id, call.name, call.arguments, call.raw) == (
@@ -1254,7 +1252,7 @@ def _check_openai(first: Any, second: Any, seen: list[dict[str, Any]]) -> None:
     assert tool == {"role": "tool", "tool_call_id": "call_1", "content": "shipped"}
 
 
-def _openai_round_trip(respond: Any) -> tuple[Any, Any]:
+def openai_round_trip(respond: Any) -> tuple[Any, Any]:
     messages = [Message.user("where is 1042?")]
     first = respond(messages, tools=[_LOOKUP], system="be brief")
     messages += [first.to_message(), Message("user", (ToolResultBlock("call_1", "shipped"),))]
@@ -1265,36 +1263,36 @@ def test_openai_respond_round_trips_a_tool_call_through_the_real_sdk() -> None:
     sdk = pytest.importorskip("openai")
     seen: list[dict[str, Any]] = []
     replies = [
-        _openai_reply(_OPENAI_TOOL_TURN, "tool_calls"),
-        _openai_reply({"content": "Shipped."}, "stop"),
+        openai_reply(_OPENAI_TOOL_TURN, "tool_calls"),
+        openai_reply({"content": "Shipped."}, "stop"),
     ]
     client = sdk.OpenAI(
-        api_key="test", max_retries=0, http_client=_turns(sdk, replies, seen, async_=False)
+        api_key="test", max_retries=0, http_client=turns(sdk, replies, seen, async_=False)
     )
     provider = OpenAIProvider(client=client)
     kwargs, _ = provider._respond_request(
         client.chat.completions.create, [Message.user("q")], [_LOOKUP], "s", {}
     )
-    _bind(client.chat.completions.create, kwargs)
-    first, second = _openai_round_trip(provider.respond)
-    _check_openai(first, second, seen)
+    bind(client.chat.completions.create, kwargs)
+    first, second = openai_round_trip(provider.respond)
+    check_openai(first, second, seen)
 
 
 def test_openai_arespond_uses_the_async_sdk_client() -> None:
     sdk = pytest.importorskip("openai")
     seen: list[dict[str, Any]] = []
     replies = [
-        _openai_reply(_OPENAI_TOOL_TURN, "tool_calls"),
-        _openai_reply({"content": "Shipped."}, "stop"),
+        openai_reply(_OPENAI_TOOL_TURN, "tool_calls"),
+        openai_reply({"content": "Shipped."}, "stop"),
     ]
     async_client = sdk.AsyncOpenAI(
-        api_key="test", max_retries=0, http_client=_turns(sdk, replies, seen, async_=True)
+        api_key="test", max_retries=0, http_client=turns(sdk, replies, seen, async_=True)
     )
     provider = OpenAIProvider(async_client=async_client)
-    first, second = _openai_round_trip(
+    first, second = openai_round_trip(
         lambda messages, **kw: asyncio.run(provider.arespond(messages, **kw))
     )
-    _check_openai(first, second, seen)
+    check_openai(first, second, seen)
 
 
 @pytest.mark.parametrize(
@@ -1313,7 +1311,7 @@ def test_openai_respond_finish_reasons(message: dict[str, Any], finish: str, exp
     client = sdk.OpenAI(
         api_key="test",
         max_retries=0,
-        http_client=_turns(sdk, [_openai_reply(message, finish)], [], async_=False),
+        http_client=turns(sdk, [openai_reply(message, finish)], [], async_=False),
     )
     response = OpenAIProvider(client=client).respond([Message.user("q")])
     assert response.stop_reason == expected
@@ -1334,12 +1332,9 @@ def test_a_provider_without_tool_calling_says_so() -> None:
 
 
 # -- Gemini: respond() through the real google-genai client ---------------------------
-#
-# The real client on a mock transport, so the SDK's own converters build the
-# wire request and parse the reply: a thought signature has to survive both.
 
 
-def _genai_http() -> Any:
+def genai_http() -> Any:
     """The HTTP library google-genai is using (``httpx``, else ``httpx2``)."""
     api = importlib.import_module("google.genai._api_client")
     http = getattr(api, "httpx", None) or getattr(api, "httpx2", None)
@@ -1348,11 +1343,16 @@ def _genai_http() -> Any:
     return http
 
 
-def _gemini_client(
+def gemini_client(
     replies: list[dict[str, Any]], seen: list[dict[str, Any]], *, async_: bool
 ) -> Any:
+    """The real google-genai client on a mock transport answering with ``replies``.
+
+    The SDK's own converters build the wire request and parse the reply, so a
+    thought signature has to survive both.
+    """
     genai = pytest.importorskip("google.genai")
-    http = _genai_http()
+    http = genai_http()
     queue = list(replies)
 
     def handler(request: Any) -> Any:
@@ -1365,7 +1365,7 @@ def _gemini_client(
     return genai.Client(api_key="test", http_options={key: client_cls(transport=transport)})
 
 
-def _gemini_reply(parts: list[dict[str, Any]], finish: str | None = "STOP") -> dict[str, Any]:
+def gemini_reply(parts: list[dict[str, Any]], finish: str | None = "STOP") -> dict[str, Any]:
     candidate: dict[str, Any] = {"content": {"role": "model", "parts": parts}}
     if finish is not None:
         candidate["finishReason"] = finish
@@ -1391,7 +1391,7 @@ _GEMINI_TOOL_TURN = [
 ]
 
 
-def _gemini_round_trip(respond: Any) -> tuple[Any, Any]:
+def gemini_round_trip(respond: Any) -> tuple[Any, Any]:
     messages = [Message.user("where is 1042?")]
     first = respond(messages, tools=[_LOOKUP], system="be brief", thinking_level="low")
     call = first.tool_calls[0]
@@ -1399,7 +1399,7 @@ def _gemini_round_trip(respond: Any) -> tuple[Any, Any]:
     return first, respond(messages, tools=[_LOOKUP])
 
 
-def _check_gemini(first: Any, second: Any, seen: list[dict[str, Any]]) -> None:
+def check_gemini(first: Any, second: Any, seen: list[dict[str, Any]]) -> None:
     assert first.stop_reason == "tool_use" and first.provider == "gemini"
     assert first.model == "gemini-3.8-flash-001"
     thought, call = first.content
@@ -1423,8 +1423,7 @@ def _check_gemini(first: Any, second: Any, seen: list[dict[str, Any]]) -> None:
     thinking = config["thinkingConfig"]
     assert thinking.get("thinkingLevel", thinking.get("thinking_level")) == "LOW"
     assert "temperature" not in config  # Gemini 3 keeps its own default
-    # The model's parts go back exactly as they came, signature included, and
-    # the result answers the call by id and name.
+    # The model's parts go back as they came, signature included; the result answers by id and name.
     user, model, result = seen[1]["contents"]
     assert user == {"role": "user", "parts": [{"text": "where is 1042?"}]}
     assert model == {"role": "model", "parts": _GEMINI_TOOL_TURN}
@@ -1436,38 +1435,38 @@ def _check_gemini(first: Any, second: Any, seen: list[dict[str, Any]]) -> None:
     }
 
 
-def _gemini_sorted(value: Any) -> Any:
+def gemini_sorted(value: Any) -> Any:
     """``value`` with dict keys in a fixed order, for comparing wire JSON."""
     if isinstance(value, dict):
-        return {key: _gemini_sorted(value[key]) for key in sorted(value)}
+        return {key: gemini_sorted(value[key]) for key in sorted(value)}
     if isinstance(value, list):
-        return [_gemini_sorted(item) for item in value]
+        return [gemini_sorted(item) for item in value]
     return value
 
 
 def test_gemini_respond_round_trips_a_tool_call_through_the_real_sdk() -> None:
     seen: list[dict[str, Any]] = []
-    replies = [_gemini_reply(_GEMINI_TOOL_TURN), _gemini_reply([{"text": "Shipped."}])]
-    provider = GeminiProvider(client=_gemini_client(replies, seen, async_=False))
-    first, second = _gemini_round_trip(provider.respond)
-    _check_gemini(first, second, _gemini_sorted(seen))
+    replies = [gemini_reply(_GEMINI_TOOL_TURN), gemini_reply([{"text": "Shipped."}])]
+    provider = GeminiProvider(client=gemini_client(replies, seen, async_=False))
+    first, second = gemini_round_trip(provider.respond)
+    check_gemini(first, second, gemini_sorted(seen))
 
 
 def test_gemini_arespond_uses_the_async_sdk_client() -> None:
     seen: list[dict[str, Any]] = []
-    replies = [_gemini_reply(_GEMINI_TOOL_TURN), _gemini_reply([{"text": "Shipped."}])]
-    provider = GeminiProvider(client=_gemini_client(replies, seen, async_=True))
-    first, second = _gemini_round_trip(
+    replies = [gemini_reply(_GEMINI_TOOL_TURN), gemini_reply([{"text": "Shipped."}])]
+    provider = GeminiProvider(client=gemini_client(replies, seen, async_=True))
+    first, second = gemini_round_trip(
         lambda messages, **kw: asyncio.run(provider.arespond(messages, **kw))
     )
-    _check_gemini(first, second, _gemini_sorted(seen))
+    check_gemini(first, second, gemini_sorted(seen))
 
 
 def test_a_gemini_call_without_an_id_is_answered_by_name() -> None:
     seen: list[dict[str, Any]] = []
     turn = [{"functionCall": {"name": "lookup", "args": {"order_id": "7"}}}]
-    replies = [_gemini_reply(turn), _gemini_reply([{"text": "ok"}])]
-    provider = GeminiProvider(client=_gemini_client(replies, seen, async_=False))
+    replies = [gemini_reply(turn), gemini_reply([{"text": "ok"}])]
+    provider = GeminiProvider(client=gemini_client(replies, seen, async_=False))
     first = provider.respond([Message.user("q")], tools=[_LOOKUP])
     (call,) = first.tool_calls
     assert call.id.startswith("gemini_call_")  # the harness needs an id; Gemini sent none
@@ -1485,15 +1484,15 @@ def test_a_gemini_call_without_an_id_is_answered_by_name() -> None:
 @pytest.mark.parametrize(
     "reply, expected",
     [
-        (_gemini_reply([{"text": "half"}], "MAX_TOKENS"), "max_tokens"),
-        (_gemini_reply([{"text": ""}], "SAFETY"), "refusal"),
-        (_gemini_reply([{"text": "x"}], "RECITATION"), "refusal"),
-        (_gemini_reply([{"text": "done"}], None), "end_turn"),
+        (gemini_reply([{"text": "half"}], "MAX_TOKENS"), "max_tokens"),
+        (gemini_reply([{"text": ""}], "SAFETY"), "refusal"),
+        (gemini_reply([{"text": "x"}], "RECITATION"), "refusal"),
+        (gemini_reply([{"text": "done"}], None), "end_turn"),
         ({"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}}, "refusal"),
     ],
 )
 def test_gemini_respond_finish_reasons(reply: dict[str, Any], expected: str) -> None:
-    provider = GeminiProvider(client=_gemini_client([reply], [], async_=False))
+    provider = GeminiProvider(client=gemini_client([reply], [], async_=False))
     assert provider.respond([Message.user("q")]).stop_reason == expected
 
 
@@ -1502,10 +1501,9 @@ def test_gemini_respond_finish_reasons(reply: dict[str, Any], expected: str) -> 
 )
 def test_a_gemini_turn_that_went_wrong_raises(finish: str) -> None:
     genai = pytest.importorskip("google.genai")
-    reply = _gemini_reply([{"text": "partial"}], finish)
-    provider = GeminiProvider(client=_gemini_client([reply], [], async_=False))
-    # A reason newer than the installed SDK (MISSING_THOUGHT_SIGNATURE before
-    # google-genai knew it): the SDK warns and passes it on, and it still raises.
+    reply = gemini_reply([{"text": "partial"}], finish)
+    provider = GeminiProvider(client=gemini_client([reply], [], async_=False))
+    # A reason the installed SDK does not know yet: the SDK warns and passes it on; it still raises.
     newer = finish not in genai.types.FinishReason.__members__
     warns = (
         pytest.warns(UserWarning, match="not a valid FinishReason")
@@ -1520,7 +1518,7 @@ def test_a_gemini_turn_that_went_wrong_raises(finish: str) -> None:
 def test_gemini_settings_go_into_the_config_and_strangers_are_refused() -> None:
     seen: list[dict[str, Any]] = []
     provider = GeminiProvider(
-        client=_gemini_client([_gemini_reply([{"text": "ok"}])], seen, async_=False)
+        client=gemini_client([gemini_reply([{"text": "ok"}])], seen, async_=False)
     )
     provider.respond([Message.user("q")], seed=7, stop_sequences=["END"], max_tokens=99)
     config = seen[0]["generationConfig"]
@@ -1532,7 +1530,7 @@ def test_gemini_settings_go_into_the_config_and_strangers_are_refused() -> None:
 def test_gemini_rebuilds_another_providers_turn_and_drops_its_raw_blocks() -> None:
     seen: list[dict[str, Any]] = []
     provider = GeminiProvider(
-        client=_gemini_client([_gemini_reply([{"text": "ok"}])], seen, async_=False)
+        client=gemini_client([gemini_reply([{"text": "ok"}])], seen, async_=False)
     )
     anthropic_turn = Message(
         "assistant",
@@ -1550,7 +1548,7 @@ def test_gemini_rebuilds_another_providers_turn_and_drops_its_raw_blocks() -> No
             Message("user", (ToolResultBlock("toolu_1", "shipped"),)),
         ]
     )
-    _, model, result = _gemini_sorted(seen[0]["contents"])
+    _, model, result = gemini_sorted(seen[0]["contents"])
     assert model == {
         "role": "model",
         "parts": [
@@ -1573,7 +1571,7 @@ def test_gemini_tunable_settings_follow_the_model() -> None:
 # -- OpenAI Responses API: respond() through the real openai client ------------------
 
 
-def _responses_reply(
+def responses_reply(
     output: list[dict[str, Any]], status: str = "completed", **extra: Any
 ) -> dict[str, Any]:
     return {
@@ -1621,7 +1619,7 @@ _RESPONSES_CALL = {
 _RESPONSES_TOOL_TURN = [_RESPONSES_REASONING, _RESPONSES_COMMENTARY, _RESPONSES_CALL]
 
 
-def _responses_text(text: str) -> dict[str, Any]:
+def responses_text(text: str) -> dict[str, Any]:
     return {
         "type": "message",
         "id": "msg_2",
@@ -1631,7 +1629,7 @@ def _responses_text(text: str) -> dict[str, Any]:
     }
 
 
-def _check_responses(first: Any, second: Any, seen: list[dict[str, Any]]) -> None:
+def check_responses(first: Any, second: Any, seen: list[dict[str, Any]]) -> None:
     assert first.stop_reason == "tool_use" and first.provider == "openai_responses"
     reasoning, text, call = first.content
     assert isinstance(reasoning, RawBlock) and reasoning.payload == _RESPONSES_REASONING
@@ -1658,8 +1656,7 @@ def _check_responses(first: Any, second: Any, seen: list[dict[str, Any]]) -> Non
         }
     ]
     assert "tool_choice" not in request
-    # Every output item goes back verbatim -- the reasoning with its encrypted
-    # content, the message with its phase -- and the result answers by call id.
+    # Every output item goes back verbatim, encrypted reasoning included; the result answers by id.
     assert seen[1]["input"] == [
         {"role": "user", "content": "where is 1042?"},
         *_RESPONSES_TOOL_TURN,
@@ -1671,56 +1668,56 @@ def test_responses_respond_round_trips_a_tool_call_through_the_real_sdk() -> Non
     sdk = pytest.importorskip("openai")
     seen: list[dict[str, Any]] = []
     replies = [
-        _responses_reply(_RESPONSES_TOOL_TURN),
-        _responses_reply([_responses_text("Shipped.")]),
+        responses_reply(_RESPONSES_TOOL_TURN),
+        responses_reply([responses_text("Shipped.")]),
     ]
     client = sdk.OpenAI(
-        api_key="test", max_retries=0, http_client=_turns(sdk, replies, seen, async_=False)
+        api_key="test", max_retries=0, http_client=turns(sdk, replies, seen, async_=False)
     )
     provider = OpenAIResponsesProvider(client=client)
     kwargs, _ = provider._respond_request(
         client.responses.create, [Message.user("q")], [_LOOKUP], "s", {"effort": "low"}
     )
-    _bind(client.responses.create, kwargs)
-    first, second = _openai_round_trip(provider.respond)
-    _check_responses(first, second, seen)
+    bind(client.responses.create, kwargs)
+    first, second = openai_round_trip(provider.respond)
+    check_responses(first, second, seen)
 
 
 def test_responses_arespond_uses_the_async_sdk_client() -> None:
     sdk = pytest.importorskip("openai")
     seen: list[dict[str, Any]] = []
     replies = [
-        _responses_reply(_RESPONSES_TOOL_TURN),
-        _responses_reply([_responses_text("Shipped.")]),
+        responses_reply(_RESPONSES_TOOL_TURN),
+        responses_reply([responses_text("Shipped.")]),
     ]
     async_client = sdk.AsyncOpenAI(
-        api_key="test", max_retries=0, http_client=_turns(sdk, replies, seen, async_=True)
+        api_key="test", max_retries=0, http_client=turns(sdk, replies, seen, async_=True)
     )
     provider = OpenAIResponsesProvider(async_client=async_client)
-    first, second = _openai_round_trip(
+    first, second = openai_round_trip(
         lambda messages, **kw: asyncio.run(provider.arespond(messages, **kw))
     )
-    _check_responses(first, second, seen)
+    check_responses(first, second, seen)
 
 
 @pytest.mark.parametrize(
     "reply, expected",
     [
-        (_responses_reply([_responses_text("done")]), "end_turn"),
+        (responses_reply([responses_text("done")]), "end_turn"),
         (
-            _responses_reply(
-                [_responses_text("hal")],
+            responses_reply(
+                [responses_text("hal")],
                 "incomplete",
                 incomplete_details={"reason": "max_output_tokens"},
             ),
             "max_tokens",
         ),
         (
-            _responses_reply([], "incomplete", incomplete_details={"reason": "content_filter"}),
+            responses_reply([], "incomplete", incomplete_details={"reason": "content_filter"}),
             "refusal",
         ),
         (
-            _responses_reply(
+            responses_reply(
                 [
                     {
                         "type": "message",
@@ -1738,7 +1735,7 @@ def test_responses_arespond_uses_the_async_sdk_client() -> None:
 def test_responses_stop_reasons(reply: dict[str, Any], expected: str) -> None:
     sdk = pytest.importorskip("openai")
     client = sdk.OpenAI(
-        api_key="test", max_retries=0, http_client=_turns(sdk, [reply], [], async_=False)
+        api_key="test", max_retries=0, http_client=turns(sdk, [reply], [], async_=False)
     )
     response = OpenAIResponsesProvider(client=client).respond([Message.user("q")])
     assert response.stop_reason == expected
@@ -1747,14 +1744,14 @@ def test_responses_stop_reasons(reply: dict[str, Any], expected: str) -> None:
 @pytest.mark.parametrize(
     "reply, detail",
     [
-        (_responses_reply([], "failed", error={"code": "server_error", "message": "boom"}), "boom"),
-        (_responses_reply([], "in_progress"), "in_progress"),
+        (responses_reply([], "failed", error={"code": "server_error", "message": "boom"}), "boom"),
+        (responses_reply([], "in_progress"), "in_progress"),
     ],
 )
 def test_a_failed_or_unfinished_response_raises(reply: dict[str, Any], detail: str) -> None:
     sdk = pytest.importorskip("openai")
     client = sdk.OpenAI(
-        api_key="test", max_retries=0, http_client=_turns(sdk, [reply], [], async_=False)
+        api_key="test", max_retries=0, http_client=turns(sdk, [reply], [], async_=False)
     )
     with pytest.raises(ProviderResponseError, match=detail):
         OpenAIResponsesProvider(client=client).respond([Message.user("q")])
@@ -1762,7 +1759,7 @@ def test_a_failed_or_unfinished_response_raises(reply: dict[str, Any], detail: s
 
 def test_a_model_that_refuses_encrypted_reasoning_is_asked_without_it() -> None:
     sdk = pytest.importorskip("openai")
-    http = _http_module(sdk)
+    http = http_module(sdk)
     seen: list[dict[str, Any]] = []
 
     def handler(request: Any) -> Any:
@@ -1776,7 +1773,7 @@ def test_a_model_that_refuses_encrypted_reasoning_is_asked_without_it() -> None:
                 "code": None,
             }
             return http.Response(400, json={"error": error})
-        return http.Response(200, json=_responses_reply([_responses_text("ok")]))
+        return http.Response(200, json=responses_reply([responses_text("ok")]))
 
     client = sdk.OpenAI(
         api_key="test",
@@ -1792,9 +1789,9 @@ def test_a_model_that_refuses_encrypted_reasoning_is_asked_without_it() -> None:
 def test_responses_settings_store_effort_and_completion() -> None:
     sdk = pytest.importorskip("openai")
     seen: list[dict[str, Any]] = []
-    replies = [_responses_reply([_responses_text(text)]) for text in ("a", "b", '{"x": 1}')]
+    replies = [responses_reply([responses_text(text)]) for text in ("a", "b", '{"x": 1}')]
     client = sdk.OpenAI(
-        api_key="test", max_retries=0, http_client=_turns(sdk, replies, seen, async_=False)
+        api_key="test", max_retries=0, http_client=turns(sdk, replies, seen, async_=False)
     )
     provider = OpenAIResponsesProvider(client=client)
     provider.respond([Message.user("q")], store=True, effort="high")
@@ -1810,9 +1807,9 @@ def test_responses_settings_store_effort_and_completion() -> None:
 
 def test_responses_completion_raises_for_a_refusal() -> None:
     sdk = pytest.importorskip("openai")
-    reply = _responses_reply([], "incomplete", incomplete_details={"reason": "content_filter"})
+    reply = responses_reply([], "incomplete", incomplete_details={"reason": "content_filter"})
     client = sdk.OpenAI(
-        api_key="test", max_retries=0, http_client=_turns(sdk, [reply], [], async_=False)
+        api_key="test", max_retries=0, http_client=turns(sdk, [reply], [], async_=False)
     )
     with pytest.raises(RefusedResponseError):
         OpenAIResponsesProvider(client=client).complete("q")
@@ -1824,7 +1821,7 @@ def test_responses_rebuilds_a_chat_completions_turn() -> None:
     client = sdk.OpenAI(
         api_key="test",
         max_retries=0,
-        http_client=_turns(sdk, [_responses_reply([_responses_text("ok")])], seen, async_=False),
+        http_client=turns(sdk, [responses_reply([responses_text("ok")])], seen, async_=False),
     )
     chat_turn = Message(
         "assistant",
@@ -1855,7 +1852,7 @@ def test_responses_rebuilds_an_anthropic_turn_and_drops_its_raw_blocks() -> None
     client = sdk.OpenAI(
         api_key="test",
         max_retries=0,
-        http_client=_turns(sdk, [_responses_reply([_responses_text("ok")])], seen, async_=False),
+        http_client=turns(sdk, [responses_reply([responses_text("ok")])], seen, async_=False),
     )
     claude_turn = Message(
         "assistant",

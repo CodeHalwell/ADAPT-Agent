@@ -17,6 +17,17 @@ instead and :class:`RawBlock` content is dropped.
 
 Everything here is a frozen dataclass with a JSON-safe ``to_dict()`` and a
 matching ``from_dict()``, so a transcript can be logged and reloaded.
+
+:data:`StopReason` says why a model stopped, normalised across providers:
+
+* ``end_turn`` -- finished its answer.
+* ``tool_use`` -- wants the tool calls in this response run.
+* ``pause_turn`` -- a long server-side turn was paused; send the history back
+  unchanged to let it continue.
+* ``max_tokens`` -- cut off at the output-token limit.
+* ``context_window_exceeded`` -- cut off at the context window.
+* ``refusal`` -- the model, or the vendor's safety system, declined.
+* ``stop_sequence`` -- stopped at a caller-supplied stop sequence.
 """
 
 from __future__ import annotations
@@ -29,16 +40,7 @@ from typing import TYPE_CHECKING, Any, Literal, get_args
 if TYPE_CHECKING:
     from adapt_agent.optimization.providers import TokenUsage
 
-#: Why a model stopped, normalised across providers.
-#:
-#: * ``end_turn`` -- finished its answer.
-#: * ``tool_use`` -- wants the tool calls in this response run.
-#: * ``pause_turn`` -- a long server-side turn was paused; send the history
-#:   back unchanged to let it continue.
-#: * ``max_tokens`` -- cut off at the output-token limit.
-#: * ``context_window_exceeded`` -- cut off at the context window.
-#: * ``refusal`` -- the model, or the vendor's safety system, declined.
-#: * ``stop_sequence`` -- stopped at a caller-supplied stop sequence.
+#: Why a model stopped, normalised across providers (the values are listed in the module docstring).
 StopReason = Literal[
     "end_turn",
     "tool_use",
@@ -101,7 +103,7 @@ class ToolUseBlock:
             "type": "tool_use",
             "id": self.id,
             "name": self.name,
-            "arguments": _jsonable(dict(self.arguments)),
+            "arguments": jsonable(dict(self.arguments)),
         }
         if self.raw is not None:
             out["raw"] = self.raw
@@ -353,14 +355,14 @@ def messages_from_dicts(data: Iterable[Mapping[str, Any] | Message]) -> list[Mes
     return [item if isinstance(item, Message) else Message.from_dict(item) for item in data]
 
 
-def _jsonable(value: Any) -> Any:
+def jsonable(value: Any) -> Any:
     """``value`` with anything JSON cannot hold turned into text."""
     if value is None or isinstance(value, (str, bool, int, float)):
         return value
     if isinstance(value, Mapping):
-        return {str(k): _jsonable(v) for k, v in value.items()}
+        return {str(k): jsonable(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_jsonable(v) for v in value]
+        return [jsonable(v) for v in value]
     return str(value)
 
 

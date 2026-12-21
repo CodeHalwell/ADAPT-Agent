@@ -1,7 +1,8 @@
 # ADAPT-Agent Examples
 
-All numbered examples run offline by default with the core package. Example 16
-also has an optional mode that calls a local model through Ollama.
+All numbered examples run offline by default with the core package, except that
+example 29 needs the `mcp` extra. Example 16 also has an optional mode that calls
+a local model through Ollama, and example 30 one that calls a provider you name.
 
 ```bash
 python examples/01_firewall_and_policy.py
@@ -26,10 +27,17 @@ python examples/14_end_to_end_support_desk.py     # everything together
 | Tune a sequence, fan-out with fan-in, group chat or routed graph | [`17`](17_workflow_optimisation.py) and the [SDK checks](performance/README.md#workflow-coverage) |
 | Identify the failing component and tune it first | [`18`](18_component_optimisation.py) and the [local model experiment](live_benchmark/README.md#tune-individual-components) |
 | Test a change that needs two agents to agree | [`19`](19_joint_optimisation.py) and the [joint search guide](live_benchmark/README.md#try-two-changes-together) |
+| Build an agent from scratch on the harness, and chat with it on a real model (experimental) | [`30`](30_harness_lab_assistant.py) and [the harness examples in order](#building-an-agent-on-the-harness) |
 | Build the agent on ADAPT-Agent's own loop, governed at every step (experimental) | [`20`](20_harness_offline.py) and the [harness guide](../docs/harness.md) |
 | Turn a harness agent's logged runs into a tuned config it loads at the next start (experimental) | [`21`](21_harness_tuning_loop.py) and [tuning in one call](../docs/harness.md#tuning-in-one-call) |
 | Run several harness agents as one, with one trace, one budget and governed handoffs (experimental) | [`22`](22_harness_composition.py) and [composition](../docs/harness.md#composition) |
 | Pause a harness run for a person and carry it on in another process (experimental) | [`23`](23_harness_pause_resume.py) and [pausing and resuming](../docs/harness.md#pausing-and-resuming) |
+| Get a typed, validated answer, and give tools things the model never sees (experimental) | [`24`](24_harness_typed_answers.py) and [typed output](../docs/harness.md#typed-output) |
+| Stream a chat, keep it in a database and remember notes between chats (experimental) | [`25`](25_harness_chat_session.py) and [sessions](../docs/harness.md#sessions) |
+| Tighten what an agent may do once it has read the web (experimental) | [`26`](26_harness_hooks_and_taint.py) and [taint tracking](../docs/harness.md#taint-tracking) |
+| Keep long runs inside the context window and a budget, and survive a busy provider (experimental) | [`27`](27_harness_long_runs.py) and [context management](../docs/harness.md#context-management) |
+| Delegate to specialist agents, and load house rules when they are needed (experimental) | [`28`](28_harness_sub_agents_and_skills.py) and [sub-agents](../docs/harness.md#sub-agents) |
+| Use tools from an MCP server without trusting it (experimental) | [`29`](29_harness_mcp_tools.py) and [MCP tools](../docs/harness.md#mcp-tools) |
 | Compare six workflows on seven SDKs with a local model | [Run the benchmark](live_benchmark/README.md) or [read the Qwen results](live_benchmark/RESULTS.md) |
 | Check whether a saved configuration improves unseen cases | [`16`](16_measure_performance.py) and the [experiment guide](performance/README.md) |
 | Do any of this from a shell, or gate CI on eval scores | [`15`](15_cli_tour.py) |
@@ -65,6 +73,13 @@ python examples/14_end_to_end_support_desk.py     # everything together
 | An agent loop with the gate built in (experimental) | `adapt_agent.harness.Agent`, `tool`, `ScriptedProvider` | 20 |
 | Several harness agents run as one (experimental) | `sequence`, `parallel`, `loop`, `handoff` | 22 |
 | Pausing a harness run, checkpoints and resuming (experimental) | `DEFER`, `deferred=True`, `SQLiteStore`, `agent.resume`, `Session.resume` | 23 |
+| Dependencies, typed answers and validators (experimental) | `RunContext`, `output_type`, `RetryOutput` | 24 |
+| Streaming, sessions, state, forks and memory (experimental) | `astream`, `Session`, `SQLiteStore`, `Memory` | 25 |
+| Hooks and taint tracking in the harness (experimental) | `Hooks`, `@tool(untrusted=True)` | 26 |
+| Summaries, budgets, retries and fallbacks (experimental) | `Summarize`, `Budget`, `RetryPolicy`, `fallbacks=` | 27 |
+| Sub-agents, skills and concurrent tools (experimental) | `as_tool`, `skills=`, `parallel_safe=True` | 28 |
+| MCP tools (experimental) | `MCPServer` | 29 |
+| A complete harness agent, offline or live (experimental) | all of the above | 30 |
 | Command line | `adapt-agent ...` | 15 |
 
 ## The examples
@@ -280,6 +295,16 @@ trial changes both agents, validates the pair, then reloads it into a new team
 for a different year. Run `PYTHONPATH=. .venv/bin/python examples/19_joint_optimisation.py`
 from the checkout. This deterministic example makes no model calls.
 
+## Building an agent on the harness
+
+`adapt_agent.harness` runs the agent loop itself, with the governance gate built
+in. It is experimental, so its API may change. Each example below runs offline on
+a scripted model, and covers one part of the [harness guide](../docs/harness.md).
+
+New to it? Read `20` for a governed run, then `24` to `29` for one feature at a
+time, and `30` for a complete agent. `22` and `23` cover several agents and
+pausing for a person, and `21` tunes an agent from its own logs.
+
 ### `20_harness_offline.py`
 
 A support agent built on ADAPT-Agent's own harness, which runs the agent loop
@@ -327,6 +352,67 @@ before anything runs. Then a session kept in the same database holds its paused
 run, refuses new input, and `Session.resume` finishes it. A scripted model
 stands in for a real one, so it runs offline in a temporary folder. The
 harness is experimental.
+
+### `24_harness_typed_answers.py`
+
+A stock-room assistant that answers with an `OrderForm` object rather than
+text. The stock and the chemist's name reach its tools as `deps`, which the
+model never sees. A validator refuses an order the store has no room for and
+tells the model why, and the second form is accepted. When no form is
+acceptable the run stops with `invalid_output` and no data. The same agent is
+then scored field by field with `json_subset`.
+
+### `25_harness_chat_session.py`
+
+A lab assistant that holds a conversation. The reply is streamed as events, and
+the session is kept in an SQLite database, so a second `Agent` object opens it
+and carries on. A policy rule reads `session.state` and keeps the solvent store
+shut until the chemist has signed in. A fork asks a different question without
+changing the original, and a note saved in one conversation is recalled in
+another, but only for the person it belongs to.
+
+### `26_harness_hooks_and_taint.py`
+
+An assistant that reads web pages and can send email. One hook removes a phone
+number from a page before the model reads it, and another counts web requests.
+Sending email is allowed until the run has read a page. After that a policy rule
+asks a person, who refuses the address the page suggested. The page's wording
+passes the injection screen, so it is the taint, not the wording, that stops it.
+
+### `27_harness_long_runs.py`
+
+Three ways to keep a long run within bounds: `Summarize` replaces a
+conversation that has grown too long with the model's own summary, and keeps
+what it replaced; a `Budget` stops a run on cost; and `retry=` with
+`fallbacks=` gets past a busy provider.
+
+### `28_harness_sub_agents_and_skills.py`
+
+A lab lead asks two specialist agents at once whether one solvent can replace
+another, having first loaded the lab's rules for solvent changes from a skill.
+The specialists' tokens count against the lead's budget.
+
+### `29_harness_mcp_tools.py`
+
+Starts [`mcp_example_server.py`](mcp_example_server.py), a real MCP server, and
+uses its tools under the agent's own gate. A tool whose description tries to
+instruct the model is left out, deleting is denied by policy, and reading a
+result taints the run. Needs `pip install "adapt-agent[mcp]"`; without it the
+example says so and stops.
+
+### `30_harness_lab_assistant.py`
+
+A complete agent: tools with `deps`, a gate, approvals, a streamed session in
+SQLite, memory, limits, a trace, a run log and an evaluation. A scripted model
+plays the conversation by default. To chat with it on a real model, approving
+each order at the terminal:
+
+```bash
+pip install "adapt-agent[anthropic]"      # and set ANTHROPIC_API_KEY
+python examples/30_harness_lab_assistant.py --model anthropic
+```
+
+This makes real calls, which cost money.
 
 ## Per-framework example ladders
 

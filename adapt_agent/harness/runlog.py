@@ -39,9 +39,7 @@ from typing import Any
 
 from adapt_agent.optimization.providers import TokenUsage
 
-#: The ``stop_reason`` of a run log's error record: the run raised, so there is
-#: no :class:`~adapt_agent.harness.result.RunResult`. It is never a
-#: ``RunResult.stop_reason``.
+#: The ``stop_reason`` of an error record, for a run that raised; never a ``RunResult``'s.
 ERROR = "error"
 
 
@@ -61,8 +59,7 @@ class RunLog:
     """
 
     def __init__(self, path: str | os.PathLike[str]):
-        #: The log file's absolute path, so a later change of directory
-        #: does not move it.
+        #: The log file's absolute path, so a later change of directory does not move it.
         self.path = os.path.abspath(os.fspath(path))
         folder = os.path.dirname(self.path) or os.curdir
         if not os.path.isdir(folder):

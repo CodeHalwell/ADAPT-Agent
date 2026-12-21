@@ -55,10 +55,9 @@ def test_empty_stream_is_empty_text():
 
 
 def test_cyclic_structure_terminates():
+    """Bounded depth ends the walk and hands the structure back: a cycle has no text in it."""
     payload: dict = {}
     payload["output"] = payload  # self-referential
-    # Must terminate (bounded depth) and hand the structure back: there is no
-    # text at the bottom of a cycle.
     assert extract_output_text(payload) is payload
 
 
@@ -94,10 +93,10 @@ def test_pydantic_ai_legacy_data():
 
 
 def test_pydantic_ai_structured_output_unchanged():
+    """The wrapper is removed; the structured payload itself is not text and has no conventional
+    output attribute, so it survives unchanged."""
     structured = SimpleNamespace(city="Paris", population=2_100_000)
     result = extract_output_text(_AgentRunResult(structured))
-    # The wrapper is removed; the structured payload itself is not text and has
-    # no conventional output attribute, so it survives unchanged.
     assert result is structured
 
 

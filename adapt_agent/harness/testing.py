@@ -88,9 +88,7 @@ class ScriptedProvider(ModelProvider):
     """
 
     name = "scripted"
-    #: It records whatever settings it is sent, so the harness's server-side
-    #: context settings (in Anthropic's format) can be tested against it. It
-    #: does not act on them.
+    #: Takes Anthropic's context settings, to test them against: it records them, never acts.
     context_editing = "anthropic"
 
     def __init__(
@@ -136,7 +134,7 @@ class ScriptedProvider(ModelProvider):
                 )
         if callable(item) and not isinstance(item, (ModelResponse, ToolUseBlock)):
             item = item(request)
-        response = _as_response(item)
+        response = as_response(item)
         usage = response.usage
         model = settings.get("model") or self.model
         recorded = self._record_usage(
@@ -167,7 +165,7 @@ def reply(
         usage: ``(input_tokens, output_tokens)`` or a ``TokenUsage``.
     """
     content = (TextBlock(text),) if text else ()
-    return ModelResponse(content, stop_reason, usage=_usage(usage))
+    return ModelResponse(content, stop_reason, usage=as_usage(usage))
 
 
 def call_tool(
@@ -191,10 +189,10 @@ def tool_calls(
     blocks: list[Any] = [TextBlock(text)] if text else []
     for call in calls:
         blocks.append(call if isinstance(call, ToolUseBlock) else call_tool(call[0], call[1]))
-    return ModelResponse(tuple(blocks), stop_reason, usage=_usage(usage))
+    return ModelResponse(tuple(blocks), stop_reason, usage=as_usage(usage))
 
 
-def _as_response(item: Any) -> ModelResponse:
+def as_response(item: Any) -> ModelResponse:
     if isinstance(item, ModelResponse):
         return item
     if isinstance(item, str):
@@ -206,7 +204,7 @@ def _as_response(item: Any) -> ModelResponse:
     )
 
 
-def _usage(value: TokenUsage | tuple[int, int] | None) -> TokenUsage | None:
+def as_usage(value: TokenUsage | tuple[int, int] | None) -> TokenUsage | None:
     if value is None or isinstance(value, TokenUsage):
         return value
     input_tokens, output_tokens = value

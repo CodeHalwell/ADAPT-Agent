@@ -84,23 +84,17 @@ _PROVIDERS = "adapt_agent/optimization/providers.py"
 _OPTIMIZERS = "adapt_agent/optimization/optimizers.py"
 _GOVERNED = "adapt_agent/adapters/_governed.py"
 
-#: Stands in for a gate call that has been "forgotten": accepts anything,
-#: finds no threats, raises nothing.
+#: Stands in for a forgotten gate call: accepts anything, finds no threats, raises nothing.
 _NO_OP = "(lambda *a, **k: [])("
 
-#: Stands in for a forgotten ``check_tool_call`` / ``check_tool_result``: it
-#: returns a real "allow" decision, so the binding carries on as if the gate
-#: had approved -- exactly what a hook that stopped asking would do.
+#: Stands in for a forgotten tool check with a real "allow", as a hook that stopped asking would.
 _ALLOW_TOOL = (
     "(lambda name, *a, **k: __import__('adapt_agent.core.governance', fromlist=['_'])"
     ".ToolDecision('allow', name))("
 )
 
 
-#: The awaited twins of :data:`_NO_OP` and :data:`_ALLOW_TOOL`, for code that
-#: awaits the gate (``areview_input``, ``acheck_tool_call``, ...). The sync
-#: stand-ins would make the ``await`` itself fail, a crash any test notices,
-#: not the silent skip the mutant is meant to model.
+#: Awaitable twins of the two above: a sync stand-in would crash the ``await``, not skip the check.
 _ANO_OP = "(lambda *a, **k: __import__('asyncio').sleep(0))("
 _AALLOW_TOOL = (
     "(lambda name, *a, **k: __import__('asyncio').sleep(0, "
@@ -108,17 +102,15 @@ _AALLOW_TOOL = (
 )
 
 
-def _tests(*names: str) -> tuple[str, ...]:
+def tests(*names: str) -> tuple[str, ...]:
     return tuple(f"tests/test_{name}.py" for name in names)
 
 
-# Test selections (:attr:`Mutant.tests`). Each covers every file that exercises
-# the code its mutants touch, not only the one test known to kill them: a
-# selection is a budget, not a hint about which assertion matters.
-_TESTS_TOOLS = _tests(
+# Test selections for :attr:`Mutant.tests`: a budget, not a hint at which assertion matters.
+_TESTS_TOOLS = tests(
     "tool_governance", "policy", "policy_hardening", "governance_properties", "mutant_kills"
 )
-_TESTS_GATE = _tests(
+_TESTS_GATE = tests(
     "tool_governance",
     "policy",
     "policy_hardening",
@@ -136,7 +128,7 @@ _TESTS_GATE = _tests(
     "fix_security_gate",
     "fix_security_classifier",
 )
-_TESTS_POLICY = _tests(
+_TESTS_POLICY = tests(
     "policy",
     "policy_hardening",
     "taint_tracker",
@@ -146,12 +138,8 @@ _TESTS_POLICY = _tests(
     "core",
     "fix_security_gate",
 )
-# pytest runs files in the order given and stops at the first failure. The two
-# files holding wall-clock "is linear in its length" tests go last: under a
-# loaded runner those fail spuriously, and when one is the *first* failure the
-# confirmation step spends its attempts deselecting timing flakes (one per
-# parametrization) instead of reaching the deterministic test that kills.
-_TESTS_DETECTOR = _tests(
+# Wall-clock linearity tests go last, so their flakes cannot use up the confirmation attempts.
+_TESTS_DETECTOR = tests(
     "adversarial_extra",
     "firewall_extra",
     "security",
@@ -167,7 +155,7 @@ _TESTS_DETECTOR = _tests(
     "fix_security_classifier",
     "adversarial",
 )
-_TESTS_OBSERVER = _tests(
+_TESTS_OBSERVER = tests(
     "observability",
     "observability_extra",
     "observability_hardening",
@@ -175,15 +163,15 @@ _TESTS_OBSERVER = _tests(
     "governance_properties",
     "fix_security_observability",
 )
-_TESTS_MEMORY = _tests("memory", "core", "governance_properties", "fix_security_gate")
-_TESTS_MIDDLEWARE = _tests(
+_TESTS_MEMORY = tests("memory", "core", "governance_properties", "fix_security_gate")
+_TESTS_MIDDLEWARE = tests(
     "middleware", "core", "adapters", "governed_adapters", "fix_security_gate"
 )
-_TESTS_PATCHES = _tests("patches", "policy_hardening", "fix_security_gate")
-_TESTS_OPTIMIZER_GATE = _tests(
+_TESTS_PATCHES = tests("patches", "policy_hardening", "fix_security_gate")
+_TESTS_OPTIMIZER_GATE = tests(
     "optimize_optimizers", "optimizer_significance", "cli_optimize", "optimization"
 )
-_TESTS_OPTIMIZER = _tests(
+_TESTS_OPTIMIZER = tests(
     "eval_reporting",
     "evaluation",
     "optimization",
@@ -195,15 +183,18 @@ _TESTS_OPTIMIZER = _tests(
 )
 
 
-def _binding_tests(framework: str, *extra: str) -> tuple[str, ...]:
+def binding_tests(framework: str, *extra: str) -> tuple[str, ...]:
     """A binding's SDK-free tests plus the shared adapter suites.
 
     ``test_real_<framework>`` is left out on purpose. CI's mutation job
     installs no framework, so there it would only skip; anywhere it does run,
     it could credit a kill CI will never see. A binding guarantee observable
-    only through the real SDK therefore has no mutant here.
+    only through the real SDK therefore has no mutant here: the LangGraph
+    callback handler's tool-call check, the Pydantic AI capability's approval
+    check and tool block/withhold, and the CrewAI hooks' tool-call check and
+    refusal.
     """
-    return _tests(
+    return tests(
         f"integrations_{framework}",
         "integrations",
         "governed_adapters",
@@ -213,18 +204,18 @@ def _binding_tests(framework: str, *extra: str) -> tuple[str, ...]:
     )
 
 
-_TESTS_CLAUDE = _binding_tests("claude_agent", "claude_hooks_stubbed")
-_TESTS_HARNESS = _tests("harness", "harness_properties")
-_TESTS_HARNESS_MCP = _tests("harness_mcp")
-_TESTS_HARNESS_OPTIMIZE = _tests("harness_optimize")
-_TESTS_HARNESS_TAINT = _tests("harness_taint")
+_TESTS_CLAUDE = binding_tests("claude_agent", "claude_hooks_stubbed")
+_TESTS_HARNESS = tests("harness", "harness_properties")
+_TESTS_HARNESS_MCP = tests("harness_mcp")
+_TESTS_HARNESS_OPTIMIZE = tests("harness_optimize")
+_TESTS_HARNESS_TAINT = tests("harness_taint")
 # Run-level hooks, context providers and memory.
-_TESTS_HARNESS_MEMORY = _tests("harness_memory")
-_TESTS_HARNESS_COMPOSITION = _tests("harness_composition")
+_TESTS_HARNESS_MEMORY = tests("harness_memory")
+_TESTS_HARNESS_COMPOSITION = tests("harness_composition")
 # A composition as one optimisation target, and paused runs in evaluation.
-_TESTS_HARNESS_COMPOSITION_TUNING = _tests("harness_composition_tuning")
+_TESTS_HARNESS_COMPOSITION_TUNING = tests("harness_composition_tuning")
 # Where the harness features meet: sub-agents with taint, spend and tuning.
-_TESTS_HARNESS_MEET = _tests(
+_TESTS_HARNESS_MEET = tests(
     "harness_integration", "harness_subagents", "harness_taint", "harness_optimize"
 )
 # Pausing, deferred tools, checkpoints and resuming.
@@ -233,12 +224,12 @@ _TESTS_HARNESS_RESUME = ("tests/test_harness_resume.py",)
 _TESTS_HARNESS_NESTED_PAUSE = ("tests/test_harness_nested_pause.py",)
 # Pausing a composition, its checkpoint, and carrying it on.
 _TESTS_HARNESS_COMPOSITION_PAUSE = ("tests/test_harness_composition_pause.py",)
-_TESTS_PROVIDER_CONTRACTS = _tests("provider_sdk_contracts", "optimize_providers")
-_TESTS_LANGGRAPH = _binding_tests("langgraph")
-_TESTS_CREWAI = _binding_tests("crewai")
-_TESTS_OPENAI = _binding_tests("openai_agents", "openai_hooks_stubbed")
-_TESTS_ADK = _binding_tests("google_adk")
-_TESTS_MAF = _binding_tests("agent_framework")
+_TESTS_PROVIDER_CONTRACTS = tests("provider_sdk_contracts", "optimize_providers")
+_TESTS_LANGGRAPH = binding_tests("langgraph")
+_TESTS_CREWAI = binding_tests("crewai")
+_TESTS_OPENAI = binding_tests("openai_agents", "openai_hooks_stubbed")
+_TESTS_ADK = binding_tests("google_adk")
+_TESTS_MAF = binding_tests("agent_framework")
 _BINDING_TESTS = {
     "agent_framework": _TESTS_MAF,
     "claude_agent": _TESTS_CLAUDE,
@@ -246,11 +237,11 @@ _BINDING_TESTS = {
     "google_adk": _TESTS_ADK,
     "langgraph": _TESTS_LANGGRAPH,
     "openai_agents": _TESTS_OPENAI,
-    "pydantic_ai": _binding_tests("pydantic_ai"),
+    "pydantic_ai": binding_tests("pydantic_ai"),
 }
 
 
-def _hook_mutants() -> tuple[Mutant, ...]:
+def hook_mutants() -> tuple[Mutant, ...]:
     """One mutant per place a native integration calls the governance gate.
 
     Each framework hook is a few lines whose entire job is to make that call.
@@ -279,8 +270,7 @@ def _hook_mutants() -> tuple[Mutant, ...]:
             f"hook-{name}-{direction}",
             f"adapt_agent/integrations/{module}.py",
             call,
-            # A call site is replaced by a call; a function handed to
-            # ``asyncio.to_thread(fn, ...)`` by the function alone.
+            # A call site gets a call; a function passed to asyncio.to_thread gets a function.
             _NO_OP[:-1] + "," if call.endswith(",") else _NO_OP,
             f"the {name} hook screens its {direction}",
             tests=_BINDING_TESTS[module],
@@ -310,7 +300,8 @@ class Mutant:
             reproducibly -- it can only turn a kill elsewhere into a reported
             survivor, so a list that is too short shows up as a failing run,
             never as a false pass. It exists to keep the full check inside CI's
-            time budget.
+            time budget, and covers every file that exercises the code the
+            mutant touches, not only the test known to kill it.
     """
 
     id: str
@@ -472,7 +463,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "fw-redos-guard",
         _FIREWALL,
-        "        risk = _backtracking_risk(pattern, flags)",
+        "        risk = backtracking_risk(pattern, flags)",
         "        risk = None",
         "obviously catastrophic patterns are rejected",
         "2024-05-23 - ReDoS in Heuristic Regex Guard",
@@ -570,8 +561,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-structured-fields",
         _GATE,
-        "            if fields is not None:\n                before = len(texts)",
-        "            if False:\n                before = len(texts)",
+        "        if fields is None:\n            return False",
+        "        if True:\n            return False",
         "fields of a structured output are scanned",
         tests=_TESTS_GATE,
     ),
@@ -609,7 +600,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "policy-depth-guard",
         _POLICY,
-        "if depth > 50:",
+        "if depth > MAX_EVAL_DEPTH:",
         "if depth > 10**9:",
         "condition evaluation depth is bounded",
         "2024-05-25 - AST Evaluation Depth Limit",
@@ -681,8 +672,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "trust-self-reported",
         _TRUST,
-        """        # if "trust_score" in state:
-        #     factors["self_reported"] = state["trust_score"]""",
+        """        # SECURITY: never read state["trust_score"]: an agent could self-assign maximum trust.""",
         """        if "trust_score" in state:
             factors["self_reported"] = state["trust_score"]""",
         "an agent cannot raise its own trust score",
@@ -728,7 +718,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-json-strings-not-unwrapped",
         _GATE,
-        "        others, complete = _unwrap_json(\n            [text for text in texts if text not in mine], self.max_payload_chars\n        )",
+        "        others, complete = unwrap_json(\n            [text for text in texts if text not in mine], self.max_payload_chars\n        )",
         "        others, complete = [text for text in texts if text not in mine], True",
         "a JSON-encoded string is scanned as the strings inside it",
         tests=_TESTS_GATE,
@@ -763,7 +753,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-opaque-object-clean",
         _GATE,
-        '            reasons.setdefault("opaque", None)',
+        '            self.reasons.setdefault("opaque", None)',
         "            pass",
         "an object that gives up no text but holds unread objects is not clean",
         tests=_TESTS_GATE,
@@ -771,8 +761,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-own-attributes-unread",
         _GATE,
-        "                if isinstance(inner, _PLAIN_VALUE_BASES):\n                    _walk(inner, child)",
-        "                if isinstance(inner, _PLAIN_VALUE_BASES):\n                    pass",
+        "            if isinstance(inner, _PLAIN_VALUE_BASES):\n                self.walk(inner, depth)",
+        "            if isinstance(inner, _PLAIN_VALUE_BASES):\n                pass",
         "an object's own string attributes are scanned",
         tests=_TESTS_GATE,
     ),
@@ -787,16 +777,16 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "policy-bool-passes-numeric-limit",
         _POLICY,
-        "                if op_type in _ORDERING_OPS and (",
-        "                if False and (",
+        "        if op_type in _ORDERING_OPS and (",
+        "        if False and (",
         "a bool is not a quantity: ordering one is an evaluation error",
         tests=_TESTS_POLICY,
     ),
     Mutant(
         "policy-strict-lookups-ignored",
         _POLICY,
-        "                if self.strict_lookups:",
-        "                if False:",
+        "            if self.strict_lookups:",
+        "            if False:",
         "under strict_lookups a missing key is an evaluation error",
         tests=_TESTS_POLICY,
     ),
@@ -854,6 +844,14 @@ MUTANTS: tuple[Mutant, ...] = (
         "exc if self.record_error_messages else describe_error(",
         "exc if True else describe_error(",
         "a foreign exception's message is not recorded unless asked for",
+        tests=_TESTS_OBSERVER,
+    ),
+    Mutant(
+        "observer-tool-error-text-exported",
+        _OBSERVER,
+        "            description = self._error_text(exc)\n        elif error_type is not None:",
+        "            description = self._clean(exc)\n        elif error_type is not None:",
+        "a failed tool's message is not put on its span unless asked for",
         tests=_TESTS_OBSERVER,
     ),
     Mutant(
@@ -1011,7 +1009,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gov-input-not-refused",
         _GOVERNED,
-        "        if in_threats and adapter.block_on_violation:",
+        "        if threats and self._adapter.block_on_violation:",
         "        if False:",
         "the adapter refuses an input its controls flagged",
         tests=_TESTS_GATE,
@@ -1056,20 +1054,20 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "policy-boolop-returns-bool",
         _POLICY,
-        """                    if result:
-                        return result
-                return result""",
-        """                    if result:
-                        return True
-                return False""",
+        """                if result:
+                    return result
+            return result""",
+        """                if result:
+                    return True
+            return False""",
         "`or` yields its operand, as in Python",
         tests=_TESTS_POLICY,
     ),
     Mutant(
         "policy-missed-lookup-untracked",
         _POLICY,
-        "                context[_MISSED_LOOKUP] = True",
-        "                pass",
+        "            context[_MISSED_LOOKUP] = True",
+        "            pass",
         "a lookup of an absent key is counted as unresolved",
         tests=_TESTS_POLICY,
     ),
@@ -1120,7 +1118,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-tool-deny-ignored",
         _GATE,
-        "        if _matches(tool_name, self.deny) or _matches(stripped, self.deny):\n"
+        "        if matches(tool_name, self.deny) or matches(stripped, self.deny):\n"
         "            return BLOCK",
         "        if False:\n            return BLOCK",
         "a denied tool is refused",
@@ -1129,7 +1127,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-tool-allowlist-ignored",
         _GATE,
-        "        if self.allow is not None and not _matches(tool_name, self.allow):",
+        "        if self.allow is not None and not matches(tool_name, self.allow):",
         "        if False:",
         "a tool outside a configured allow-list is refused",
         tests=_TESTS_TOOLS,
@@ -1137,7 +1135,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-tool-approval-list-ignored",
         _GATE,
-        "        if _matches(tool_name, self.require_approval) or _matches(stripped, self.require_approval):\n"
+        "        if matches(tool_name, self.require_approval) or matches(stripped, self.require_approval):\n"
         "            return ASK",
         "        if False:\n            return ASK",
         "a tool on the approval list pauses for a human",
@@ -1154,27 +1152,27 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-tool-policy-block-ignored",
         _GATE,
-        '                if rule_action == "block":\n'
-        '                    threats.append(f"policy:{violation}")\n'
-        "                    action = BLOCK\n",
-        '                if rule_action == "block":\n'
-        '                    threats.append(f"policy:{violation}")\n',
+        '            if rule_action == "block":\n'
+        '                threats.append(f"policy:{violation}")\n'
+        "                action = BLOCK\n",
+        '            if rule_action == "block":\n'
+        '                threats.append(f"policy:{violation}")\n',
         "a violated tool-scoped block rule blocks the call",
         tests=_TESTS_TOOLS,
     ),
     Mutant(
         "gate-tool-policy-approval-ignored",
         _GATE,
-        "                    if action != BLOCK:\n" "                        action = ASK",
-        "                    if False:\n                        action = ASK",
+        "                if action != BLOCK:\n" "                    action = ASK",
+        "                if False:\n                    action = ASK",
         "a violated require_approval rule asks",
         tests=_TESTS_TOOLS,
     ),
     Mutant(
         "gate-tool-ask-outranks-block",
         _GATE,
-        "                    if action != BLOCK:\n" "                        action = ASK",
-        "                    if True:\n                        action = ASK",
+        "                if action != BLOCK:\n" "                    action = ASK",
+        "                if True:\n                    action = ASK",
         "a block outranks an ask",
         tests=_TESTS_TOOLS,
     ),
@@ -1205,40 +1203,28 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "policy-tool-rule-in-check-message",
         _POLICY,
-        '        context = {"message": message}\n'
-        "\n"
-        "        for rule_name, rule in tuple(self._rules.items()):\n"
-        "            if _is_tool_rule(rule):\n"
-        "                continue",
-        '        context = {"message": message}\n'
-        "\n"
-        "        for rule_name, rule in tuple(self._rules.items()):\n"
-        "            if False:\n"
-        "                continue",
+        "        rules = self._scoped_rules(tool_rules=False)\n"
+        '        return self._apply_rules(rules, {"message": message}',
+        "        rules = list(self._rules.items())\n"
+        '        return self._apply_rules(rules, {"message": message}',
         "a tool-scoped rule is not evaluated by check_message",
         tests=_TESTS_TOOLS,
     ),
     Mutant(
         "policy-tool-rule-in-check-state",
         _POLICY,
-        '        context = {"state": state}\n'
-        "\n"
-        "        for rule_name, rule in tuple(self._rules.items()):\n"
-        "            if _is_tool_rule(rule):\n"
-        "                continue",
-        '        context = {"state": state}\n'
-        "\n"
-        "        for rule_name, rule in tuple(self._rules.items()):\n"
-        "            if False:\n"
-        "                continue",
+        "        rules = self._scoped_rules(tool_rules=False)\n"
+        '        return self._apply_rules(rules, {"state": state}',
+        "        rules = list(self._rules.items())\n"
+        '        return self._apply_rules(rules, {"state": state}',
         "a tool-scoped rule is not evaluated by check_state",
         tests=_TESTS_TOOLS,
     ),
     Mutant(
         "policy-check-tool-runs-every-rule",
         _POLICY,
-        "            if not _is_tool_rule(rule):\n                continue",
-        "            if False:\n                continue",
+        "self._apply_rules(self._scoped_rules(tool_rules=True), context",
+        "self._apply_rules(list(self._rules.items()), context",
         "check_tool evaluates only tool-scoped rules",
         tests=_TESTS_TOOLS,
     ),
@@ -1262,17 +1248,17 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-depth-silent",
         _GATE,
-        "        if depth > max_depth:\n"
-        '            reasons.setdefault("depth", None)\n'
+        "        if depth > self.max_depth:\n"
+        '            self.reasons.setdefault("depth", None)\n'
         "            return",
-        "        if depth > max_depth:\n            return",
+        "        if depth > self.max_depth:\n            return",
         "hitting the depth limit makes the walk incomplete",
         tests=_TESTS_GATE,
     ),
     Mutant(
         "gate-visited-set-removed",
         _GATE,
-        "        if key in seen:\n            return\n",
+        "        if key in self.seen:\n            return\n",
         "",
         "a cyclic payload is walked once, not forever",
         tests=_TESTS_GATE,
@@ -1280,7 +1266,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-node-budget-removed",
         _GATE,
-        "        if len(seen) > max_nodes:\n            raise _BudgetExhausted\n",
+        "        if len(self.seen) > self.max_nodes:\n            raise _BudgetExhausted\n",
         "",
         "the walk stops at its node budget",
         tests=_TESTS_GATE,
@@ -1312,8 +1298,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gov-middleware-output-unscreened",
         _GOVERNED,
-        "                    if rewritten_threats and adapter.block_on_violation:",
-        "                    if False:",
+        "        if rewritten_threats and adapter.block_on_violation:",
+        "        if False:",
         "input rewritten by pre-middleware is screened again",
         tests=_TESTS_GATE,
     ),
@@ -1322,15 +1308,15 @@ MUTANTS: tuple[Mutant, ...] = (
         _GOVERNED,
         "        if isinstance(value, Iterable):\n"
         "            return list(value)\n"
-        "        return _run_coro",
-        "        return _run_coro",
+        "        return run_coro",
+        "        return run_coro",
         "a dual sync/async stream is drained synchronously",
         tests=_TESTS_GATE,
     ),
     Mutant(
         "gov-input-refusal-unrecorded",
         _GOVERNED,
-        '            self._refused(in_threats, stage="input")\n',
+        '            self._refused(threats, stage="input")\n',
         "",
         "an input refusal is recorded on the observer",
         tests=_TESTS_GATE,
@@ -1383,15 +1369,15 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "policy-nonfinite-compare",
         _POLICY,
-        "if (isinstance(left, float) and not math.isfinite(left)) or (",
-        "if False and (",
+        "if non_finite(left) or non_finite(right):",
+        "if False:",
         "a comparison with NaN or inf is unevaluable",
         tests=_TESTS_POLICY,
     ),
     Mutant(
         "policy-depth-not-checked-at-registration",
         _POLICY,
-        "if _max_eval_depth(tree) > MAX_EVAL_DEPTH:",
+        "if max_eval_depth(tree) > MAX_EVAL_DEPTH:",
         "if False:",
         "an over-deep condition is rejected at registration",
         tests=_TESTS_POLICY,
@@ -1456,8 +1442,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "defense-stack-keeps-descendants",
         _DEFENSE,
-        "cut = bisect.bisect_left(removable_sequences, closed_sequence)",
-        "cut = len(removable)",
+        "cut = bisect.bisect_left(self._removable_sequences, closed)",
+        "cut = len(self._removable)",
         "closing a scope removes its descendants",
         tests=_TESTS_DETECTOR,
     ),
@@ -1504,7 +1490,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "defense-no-decoded-payloads",
         _DEFENSE,
-        "            documents, budget = _decode_runs(sources, seen, budget)",
+        "            documents, budget = decode_runs(sources, seen, budget)",
         "            documents = []",
         "encoded payloads are decoded and analysed",
         tests=_TESTS_DETECTOR,
@@ -1512,7 +1498,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "defense-no-rewritten-views",
         _DEFENSE,
-        "            _View(name, rewritten) for name, rewritten in _rewritten_views(base, line_normalized)",
+        "            _View(name, rewritten) for name, rewritten in rewritten_views(base, line_normalized)",
         "            _View(name, rewritten) for name, rewritten in ()",
         "obfuscated rewrites are analysed",
         tests=_TESTS_DETECTOR,
@@ -1578,18 +1564,16 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "fw-blocked-snippet-window",
         _FIREWALL,
-        '                    "content_snippet": self._redact_snippet(content)\n'
-        "                },",
-        '                    "content_snippet": self._truncate_escaped(self.sanitize(content), 100)\n'
-        "                },",
+        'metadata={"content_snippet": self._redact_snippet(content)},',
+        'metadata={"content_snippet": self._truncate_escaped(self.sanitize(content), 100)},',
         "a blocked event's snippet is windowed around the match",
         tests=_TESTS_DETECTOR,
     ),
     Mutant(
         "fw-redos-alternation",
         _FIREWALL,
-        "            _check_branches(body, ignore_case)\n" "            if inner.first",
-        "            if inner.first",
+        "        check_branches(body, ignore_case)\n" "        if inner.first",
+        "        if inner.first",
         "overlapping alternation under a repeat is rejected",
         tests=_TESTS_DETECTOR,
     ),
@@ -1597,8 +1581,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "observer-evicts-live-trace",
         _OBSERVER,
-        "                if self._completed:",
-        "                if False:",
+        "        if self._completed:",
+        "        if False:",
         "a full trace store evicts completed traces first",
         tests=_TESTS_OBSERVER,
     ),
@@ -1626,14 +1610,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "text is withheld when the redactor raises",
         tests=_TESTS_OBSERVER,
     ),
-    # ---------------------------------------------------- framework bindings
-    # Every guarantee below is pinned by a test that runs without the framework.
-    # Some binding seams exist only inside a class built on the real SDK and
-    # are therefore pinned by ``tests/test_real_<framework>.py`` alone, which
-    # skips in CI's mutation job; they have no mutant here, because it would
-    # survive there: the LangGraph callback handler's tool-call check, the
-    # Pydantic AI capability's approval check and tool block/withhold, and the
-    # CrewAI hooks' tool-call check and refusal.
+    # ------------------------- framework bindings, each pinned without the SDK (see binding_tests)
     Mutant(
         "hook-claude-agent-tool-call",
         "adapt_agent/integrations/claude_agent.py",
@@ -1653,8 +1630,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "hook-claude-agent-error-fails-open",
         "adapt_agent/integrations/claude_agent.py",
-        "                return _failure_output(resolved, event, exc, hook_input)",
-        "                return {}",
+        "            return failure_output(resolved, event, exc, hook_input)",
+        "            return {}",
         "a Claude hook that raises answers with a refusal",
         tests=_TESTS_CLAUDE,
     ),
@@ -1677,8 +1654,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-input-review",
         _HARNESS_LOOP,
-        "await self.gate.areview_input(\n            _screened_input(",
-        "await " + _ANO_OP + "\n            _screened_input(",
+        "await self.gate.areview_input(\n            screened_input(",
+        "await " + _ANO_OP + "\n            screened_input(",
         "the harness screens the input before the first model call",
         tests=_TESTS_HARNESS,
     ),
@@ -1704,9 +1681,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "approvals_supported=self.approver is not None",
         "approvals_supported=True",
         "an ask with nobody to approve it fails closed",
-        # Two guards fail closed on their own -- ``resolve`` turns the ask into
-        # a block, and ``_approved`` refuses without an approver -- so either
-        # alone is an equivalent mutant. The bug is losing both.
+        # ``resolve`` and ``_approved`` each fail closed on their own: the bug is losing both.
         extra=(
             (
                 "        if approver is None:\n            return False",
@@ -1813,8 +1788,7 @@ MUTANTS: tuple[Mutant, ...] = (
         '            call = await run_before_tool(self.hooks["before_tool"], self._ctx(), call)\n',
         "",
         "the gate checks the arguments a before_tool hook returned, not the model's",
-        # The hook still runs, but after the gate's check: the gate approves
-        # one call and the tool runs another.
+        # The hook still runs, but after the gate's check, so the tool runs an unchecked call.
         extra=(
             (
                 "        return call, tool, kwargs\n",
@@ -1856,8 +1830,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-group-runs-on-after-raise",
         _HARNESS_LOOP,
-        "                    if self._batch_failed:\n"
-        "                        raise asyncio.CancelledError\n",
+        "            if self._batch_failed:\n                raise asyncio.CancelledError\n",
         "",
         "after a raised block, no later call in a concurrent group is checked or started",
         tests=_TESTS_HARNESS,
@@ -1881,8 +1854,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-history-tool-calls-unscreened",
         _HARNESS_LOOP,
-        "    return [*(_screened(message) for message in history), ",
-        "    return [*(_plain(message) for message in history), ",
+        "    return [*(screened(message) for message in history), ",
+        "    return [*(plain_message(message) for message in history), ",
         "the tool calls in a history are screened on the way in",
         tests=_TESTS_HARNESS,
     ),
@@ -1897,7 +1870,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-before-model-payload-kept",
         "adapt_agent/harness/hooks.py",
-        "        return _settled(answer, copy.deepcopy(answer), returned=())\n",
+        "        return settled(answer, copy.deepcopy(answer), returned=())\n",
         "        return copy.deepcopy(answer)\n",
         "a response a before_model hook supplies goes back rebuilt from its fields",
         tests=_TESTS_HARNESS,
@@ -1977,7 +1950,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-unrun-call-arguments-yielded",
         _HARNESS_LOOP,
-        "shown = copy.deepcopy(ran) if did_run else _name_only(ran)",
+        "shown = copy.deepcopy(ran) if did_run else name_only(ran)",
         "shown = copy.deepcopy(ran)",
         "a call that did not run is shown by its name and id only",
         tests=_TESTS_HARNESS,
@@ -1985,7 +1958,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-limit-call-arguments-yielded",
         _HARNESS_LOOP,
-        "self.emit(ToolFinished(self.turns, _name_only(call), block))",
+        "self.emit(ToolFinished(self.turns, name_only(call), block))",
         "self.emit(ToolFinished(self.turns, call, block))",
         "a call a limit stopped is shown by its name and id only",
         tests=_TESTS_HARNESS,
@@ -1993,8 +1966,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-hook-replaced-call-yielded",
         _HARNESS_LOOP,
-        "if not did_run or ran.arguments != call.arguments:",
-        "if not did_run:",
+        "if not did_run or ran.arguments != made.arguments:",
+        "if not did_run or (slot is not None and ran.arguments != made.arguments):",
         "a call whose arguments a hook replaced is shown by name and id in a stream's messages",
         tests=_TESTS_HARNESS,
     ),
@@ -2048,8 +2021,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-summary-shown-unscreened",
         _HARNESS_LOOP,
-        "                    await self.gate.areview_output(text)\n",
-        "                    await " + _ANO_OP + "text)\n",
+        "                await self.gate.areview_output(text)\n",
+        "                await " + _ANO_OP + "text)\n",
         "a streamed run screens a summary with the output check before showing it",
         tests=_TESTS_HARNESS,
     ),
@@ -2152,7 +2125,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-skill-header-escapes",
         "adapt_agent/skills/__init__.py",
-        "        header = _inside(resolved, SKILL_FILE)\n",
+        "        header = inside(resolved, SKILL_FILE)\n",
         "        header = resolved / SKILL_FILE\n",
         "a SKILL.md that links outside its skill is refused before its frontmatter is read",
         tests=_TESTS_HARNESS,
@@ -2160,7 +2133,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-skill-read-unchecked",
         "adapt_agent/skills/__init__.py",
-        "            target = _inside(Path(self.root) / self.name, relative)\n",
+        "            target = inside(Path(self.root) / self.name, relative)\n",
         "            target = Path(self.root) / self.name / relative\n",
         "a skill file swapped for a link out after loading is not read",
         tests=_TESTS_HARNESS,
@@ -2169,7 +2142,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-wrap-tool-block-swallowed",
         _HARNESS_LOOP,
-        "        _raise_any_block(raised)\n        return value\n",
+        "        raise_any_block(raised)\n        return value\n",
         "        return value\n",
         "a block from a tool ends the run even when an around_tool hook catches it",
         tests=("tests/test_harness_wrap.py",),
@@ -2225,8 +2198,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-wrap-usage-from-response",
         "adapt_agent/harness/hooks.py",
-        "_settled(response, response, returned), usage=_spent(made))",
-        "_settled(response, response, returned), usage=response.usage)",
+        "settled(response, response, returned), usage=spent(made))",
+        "settled(response, response, returned), usage=response.usage)",
         "a model call wrapped by around_model counts the calls it made, not what it returned",
         tests=("tests/test_harness_wrap.py",),
     ),
@@ -2250,8 +2223,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-wrap-fallback-uncounted",
         _HARNESS_LOOP,
-        "                    self._fell_back(link, self.chain[index - 1], failure)\n",
-        "                    pass\n",
+        "                self._fell_back(link, self.chain[index - 1], failure)\n",
+        "                pass\n",
         "a call a fallback answered is counted in the result and noted on the trace",
         tests=("tests/test_harness_wrap.py",),
     ),
@@ -2298,8 +2271,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-budget-turn-uncounted",
         _HARNESS_LOOP,
-        "            self.turns += 1\n            self._count(response)\n",
-        "            self.turns += 1\n",
+        "        self.turns += 1\n        self._count(response)\n",
+        "        self.turns += 1\n",
         "every model call's tokens and cost count against the run's budget",
         tests=("tests/test_harness_budget.py",),
     ),
@@ -2346,8 +2319,9 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-budget-unpriced-run",
         _HARNESS_LOOP,
-        "        require_price(self.budget, self.requested_model, agent=agent.name)\n",
-        "",
+        "            require_price(budget, self.requested_model, agent=agent.name)\n",
+        "            if budget is not self.budget:\n"
+        "                require_price(budget, self.requested_model, agent=agent.name)\n",
         "a run under a cost budget does not start when its model has no known price",
         tests=("tests/test_harness_budget.py",),
     ),
@@ -2389,9 +2363,9 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-budget-unmetered-not-recorded",
         _HARNESS_LOOP,
+        "            self._made.append((link.model, response.usage))\n",
+        "            if response.usage is not None:\n"
         "                self._made.append((link.model, response.usage))\n",
-        "                if response.usage is not None:\n"
-        "                    self._made.append((link.model, response.usage))\n",
         "every provider call is recorded for the budget, whether or not it reported usage",
         tests=("tests/test_harness_budget.py",),
     ),
@@ -2432,10 +2406,10 @@ MUTANTS: tuple[Mutant, ...] = (
         "harness-schema-malformed-raises",
         "adapt_agent/harness/tools.py",
         "    try:\n"
-        '        _check(schema, value, "", schema, errors, 0)\n'
+        '        check(schema, value, "", schema, errors, 0)\n'
         "    except Exception as exc:\n",
         "    try:\n"
-        '        _check(schema, value, "", schema, errors, 0)\n'
+        '        check(schema, value, "", schema, errors, 0)\n'
         "    except ZeroDivisionError as exc:\n",
         "a call to a tool whose schema cannot be read is refused, not the run ended",
         tests=_TESTS_HARNESS_MCP,
@@ -2460,17 +2434,19 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-budget-fallback-unpriced-run",
         _HARNESS_LOOP,
-        "        for fallback in agent.fallbacks:\n"
-        "            require_price(self.budget, fallback.model, agent=agent.name)\n",
-        "",
+        "            for fallback in agent.fallbacks:\n"
+        "                require_price(budget, fallback.model, agent=agent.name)\n",
+        "            for fallback in agent.fallbacks:\n"
+        "                if budget is not self.budget:\n"
+        "                    require_price(budget, fallback.model, agent=agent.name)\n",
         "a run under a cost budget does not start when a fallback's model has no known price",
         tests=("tests/test_harness_integration.py",),
     ),
     Mutant(
         "harness-budget-wrapper-calls-past-budget",
         _HARNESS_LOOP,
-        "                if self._made_reaches_budget():\n"
-        "                    raise _BudgetReached from last\n",
+        "            if self._made_reaches_budget():\n"
+        "                raise _BudgetReached from last\n",
         "",
         "an around_model hook's call_next makes no call once the run's budget is spent",
         tests=("tests/test_harness_integration.py",),
@@ -2478,34 +2454,33 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-budget-wrapper-rejected-retried",
         _HARNESS_LOOP,
-        "                if self._made_reaches_budget():\n",
-        "                if self._made and self._made_reaches_budget():\n",
+        "            if self._made_reaches_budget():\n",
+        "            if self._made and self._made_reaches_budget():\n",
         "a hook that catches a rejected reply cannot call again once its usage spends the budget",
         tests=("tests/test_harness_budget.py",),
     ),
     Mutant(
         "harness-budget-retried-past-budget",
         _HARNESS_LOOP,
-        "        for index, link in enumerate(self.chain):\n"
-        "            began = time.monotonic()\n"
-        "            attempt = 1\n"
-        "            while True:\n"
-        "                if self._made_reaches_budget():\n"
-        "                    raise _BudgetReached from last\n",
-        "        if self._made_reaches_budget():\n"
-        "            raise _BudgetReached from last\n"
-        "        for index, link in enumerate(self.chain):\n"
-        "            began = time.monotonic()\n"
-        "            attempt = 1\n"
-        "            while True:\n",
+        "            if self._made_reaches_budget():\n"
+        "                raise _BudgetReached from last\n",
+        "",
         "no retry is tried once the budget is spent, by a rejected reply or a sibling sub-agent",
+        extra=(
+            (
+                "        for index, link in enumerate(self.chain):\n",
+                "        if self._made_reaches_budget():\n"
+                "            raise _BudgetReached from None\n"
+                "        for index, link in enumerate(self.chain):\n",
+            ),
+        ),
         tests=("tests/test_harness_budget.py", "tests/test_harness_subagents.py"),
     ),
     Mutant(
         "harness-budget-falls-back-past-budget",
         _HARNESS_LOOP,
-        "                if self._made_reaches_budget():\n",
-        "                if attempt > 1 and self._made_reaches_budget():\n",
+        "            if self._made_reaches_budget():\n",
+        "            if attempt > 1 and self._made_reaches_budget():\n",
         "no fallback is tried once a rejected reply's usage reaches the budget",
         tests=("tests/test_harness_budget.py",),
     ),
@@ -2531,7 +2506,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-budget-failed-call-uncounted",
         _HARNESS_LOOP,
-        "            _add_made(self.spend, self._made)\n            raise\n",
+        "            add_made(self.spend, self._made)\n            raise\n",
         "            raise\n",
         "the calls a model call made before it failed count against the run's spend",
         tests=("tests/test_harness_integration.py",),
@@ -2547,7 +2522,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-budget-held-calls-ignored",
         _HARNESS_LOOP,
-        "    _add_made(spent, spend.held())\n",
+        "    add_made(spent, spend.held())\n",
         "",
         "a budget check counts the calls of a model call still in progress",
         tests=("tests/test_harness_integration.py", "tests/test_harness_subagents.py"),
@@ -2583,7 +2558,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-budget-held-calls-unchecked-above",
         _HARNESS_LOOP,
-        "            reached = reached or _with_held(spend).reached(budget)\n",
+        "            reached = reached or with_held(spend).reached(budget)\n",
         "            reached = reached or spend.reached(budget)\n",
         "a sibling's call whose hooks still run stops another sub-agent's tries and tools",
         tests=("tests/test_harness_subagents.py",),
@@ -2591,7 +2566,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-budget-held-calls-unchecked-here",
         _HARNESS_LOOP,
-        "        reached = _with_held(self.spend).reached(self.budget)\n",
+        "        reached = with_held(self.spend).reached(self.budget)\n",
         "        reached = self.spend.reached(self.budget)\n",
         "a run's own calls in progress count against its budget before a further try",
         tests=("tests/test_harness_budget.py", "tests/test_harness_integration.py"),
@@ -2599,8 +2574,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-typed-answer-text-unscreened",
         _HARNESS_LOOP,
-        "        # tool-call turn's is: screened first.\n        await self._show(message)\n",
-        "        # tool-call turn's is: screened first.\n",
+        "        await self._show(message)\n        final = next(",
+        "        final = next(",
         "text beside a typed answer is screened before a stream or a run log shows it",
         tests=("tests/test_harness_integration.py",),
     ),
@@ -2751,8 +2726,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-model-candidate-without-tools",
         "adapt_agent/harness/agent.py",
-        'provider = _tool_provider(item, label="model candidate")',
-        "provider = _provider(item)",
+        'provider = tool_provider(item, label="model candidate")',
+        "provider = as_provider(item)",
         "every model candidate has tool calling, checked when the agent is built",
         tests=("tests/test_harness_search.py",),
     ),
@@ -2783,7 +2758,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-tuned-unpriced-model",
         "adapt_agent/harness/agent.py",
-        '            require_price(self.budget, self.settings.get("model") or self.model_id, '
+        '        require_price(self.budget, self.settings.get("model") or self.model_id, '
         "agent=self.name)\n",
         "",
         "an agent with a cost budget is not built when a tuned config gives it an unpriced model",
@@ -2838,9 +2813,33 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_HARNESS_OPTIMIZE,
     ),
     Mutant(
+        "cli-optimize-judge-not-checked-first",
+        "adapt_agent/cli/__init__.py",
+        "        preflight_judge(judge)\n        harness",
+        "        harness",
+        "optimize stops before the agent is called when the judge cannot grade",
+        tests=tests("cli_optimize"),
+    ),
+    Mutant(
+        "cli-evaluate-judge-not-checked-first",
+        "adapt_agent/cli/__init__.py",
+        'if any(metric.name == "judge" for metric in metrics) or any(',
+        "if any(",
+        "evaluate stops before the agent is called when a judge metric cannot grade",
+        tests=tests("cli_optimize"),
+    ),
+    Mutant(
+        "metrics-turn-judge-check-missed",
+        "adapt_agent/optimization/metrics.py",
+        "for metadata in (example.metadata, *(example.turns or ()))",
+        "for metadata in (example.metadata,)",
+        "a judge check declared by one turn of a conversation is found",
+        tests=tests("cli_optimize"),
+    ),
+    Mutant(
         "harness-evaluate-deps-dropped",
         "adapt_agent/optimization/evals.py",
-        "    target = agent if deps is None else _with_deps(agent, deps)\n",
+        "    target = agent if deps is None else with_deps(agent, deps)\n",
         "    target = agent\n",
         "every run evaluate_agent makes of a harness agent is given the deps",
         tests=_TESTS_HARNESS_OPTIMIZE,
@@ -2916,7 +2915,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-subagent-price-unchecked-at-start",
         _HARNESS_LOOP,
-        "                require_price(each, model, agent=agent.name)",
+        "                require_price(budget, model, agent=agent.name)",
         "                pass",
         "a cost budget fails closed when a run starts on a sub-agent's unpriced model",
         tests=("tests/test_harness_subagents.py",),
@@ -3008,7 +3007,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-composition-taint-unreported",
         _HARNESS_COMPOSITION,
-        "            summaries.extend(result.summaries)\n            read.add(*_carried(result))\n",
+        "            summaries.extend(result.summaries)\n            read.add(*carried(result))\n",
         "            summaries.extend(result.summaries)\n",
         "a composition's result reports every source any step read",
         tests=_TESTS_HARNESS_COMPOSITION,
@@ -3048,7 +3047,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-handoff-taint-dropped",
         _HARNESS_COMPOSITION,
-        "            agent, taint = target, _carried(result)\n",
+        "            agent, taint = target, carried(result)\n",
         "            agent, taint = target, CLEAN\n",
         "a handoff's target starts with the taint of the agent that handed it on",
         tests=_TESTS_HARNESS_COMPOSITION,
@@ -3154,9 +3153,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-composition-resumed-transfer-ignored",
         _HARNESS_LOOP,
-        "        if limit is None and self.handed_to is not None:\n"
-        '            limit = "handoff"  # an approved transfer: the run ends here, as it would have\n',
-        "",
+        "        if limit is None and self.handed_to is not None:\n",
+        "        if limit is None and self.handed_to is not None and self._paused is None:\n",
         "a transfer approved on resume ends the step's run and hands the conversation over",
         tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
     ),
@@ -3188,8 +3186,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "harness-taint-withheld-result-taints",
         _HARNESS_LOOP,
         "        if tool.untrusted:\n"
-        "            # Only now that the check has passed it, and before any later call\n"
-        "            # is checked: the model will read this result.\n"
+        "            # Only once the check has passed it, and before any later call is checked.\n"
         "            self.taint.read(call.name)\n",
         "",
         "only a result the gate's result check passed taints the run; a withheld one does not",
@@ -3280,7 +3277,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-subagent-group-past-untrusted",
         _HARNESS_LOOP,
-        "        return tool is not None and _taints(tool)\n",
+        "        return tool is not None and taints(tool)\n",
         "        return tool is not None and tool.untrusted\n",
         "an agent tool whose agent can read untrusted content ends its group of concurrent calls",
         tests=_TESTS_HARNESS_MEET,
@@ -3288,7 +3285,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-subagent-history-answer-trusted",
         _HARNESS_LOOP,
-        "            return not _taints(tool)\n",
+        "            return not taints(tool)\n",
         "            return not tool.untrusted\n",
         "in a history of unknown provenance, an agent tool's answer taints if its agent can read "
         "untrusted content",
@@ -3305,8 +3302,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-tuned-subagent-unpriced",
         "adapt_agent/harness/agent.py",
-        "            for model in models_below(self.toolbox.values()):  # and so is a sub-agent's\n"
-        "                require_price(self.budget, model, agent=self.name)\n",
+        "        for model in models_below(self.toolbox.values()):\n"
+        "            require_price(self.budget, model, agent=self.name)\n",
         "",
         "an agent with a cost budget is not built when a tuned config moves a sub-agent to an "
         "unpriced model",
@@ -3352,7 +3349,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-composition-tuned-unpriced",
         _HARNESS_COMPOSITION,
-        "            _require_prices(self.budget, self.agents, self.name)\n"
+        "            require_prices(self.budget, self.agents, self.name)\n"
         "            for agent in self.agents:",
         "            for agent in ():",
         "a composition under a cost budget is not built when a tuned config moves a step to an "
@@ -3370,7 +3367,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-composition-search-logged",
         "adapt_agent/harness/tuning.py",
-        "                stack.enter_context(_search_runs_unlogged(step))\n",
+        "                stack.enter_context(search_runs_unlogged(step))\n",
         "                pass\n",
         "a composition's search keeps every step's runs out of that agent's run log",
         tests=_TESTS_HARNESS_COMPOSITION_TUNING,
@@ -3419,8 +3416,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-workflow-paused-flattened",
         "adapt_agent/optimization/runners.py",
-        "        output = require_finished(_materialize(runner(input_data)))\n",
-        "        output = _materialize(runner(input_data))\n",
+        "        output = require_finished(materialize(runner(input_data)))\n",
+        "        output = materialize(runner(input_data))\n",
         "a workflow step whose run paused fails its row, not flattened to empty text",
         tests=_TESTS_HARNESS_COMPOSITION_TUNING,
     ),
@@ -3453,9 +3450,10 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-checkpoint-call-unanswered",
         _HARNESS_LOOP,
-        "            message = response.to_message()\n            self.messages.append(message)\n",
-        "            message = response.to_message()\n            self.messages.append(message)\n"
-        "            await self._save()\n",
+        "        return await self._act_on(response, self._take(response))\n",
+        "        message = self._take(response)\n"
+        "        await self._save()\n"
+        "        return await self._act_on(response, message)\n",
         "a checkpoint is written only where every tool call in the history has its answer",
         tests=_TESTS_HARNESS_RESUME,
     ),
@@ -3614,17 +3612,17 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-filestore-swap-unlocked",
         "adapt_agent/harness/stores.py",
-        "        with self._writing():\n            if _read(path) != want:\n"
-        "                return False\n            _write(path, text)\n",
-        "        if _read(path) != want:\n            return False\n        _write(path, text)\n",
+        "        with self._writing():\n            if read(path) != want:\n"
+        "                return False\n            write(path, text)\n",
+        "        if read(path) != want:\n            return False\n        write(path, text)\n",
         "a put or delete while a file swap compares the record waits for it",
         tests=("tests/test_harness_resume_more.py",),
     ),
     Mutant(
         "harness-filestore-put-unlocked",
         "adapt_agent/harness/stores.py",
-        "        with self._writing():\n            _write(path, text)\n",
-        "        _write(path, text)\n",
+        "        with self._writing():\n            write(path, text)\n",
+        "        write(path, text)\n",
         "a put while a file swap compares the record waits for it",
         tests=("tests/test_harness_resume_more.py",),
     ),
@@ -3647,7 +3645,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-filestore-replace-impatient",
         "adapt_agent/harness/stores.py",
-        "        _patiently(os.replace, temporary, path)\n",
+        "        patiently(os.replace, temporary, path)\n",
         "        os.replace(temporary, path)\n",
         "where an open file cannot be moved (Windows), a write tries again",
         tests=("tests/test_harness_stores.py",),
@@ -3655,7 +3653,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-filestore-open-impatient",
         "adapt_agent/harness/stores.py",
-        "_patiently(os.open, path, os.O_RDONLY",
+        "patiently(os.open, path, os.O_RDONLY",
         "os.open(path, os.O_RDONLY",
         "where an open file cannot be opened again for a moment (Windows), a read tries again",
         tests=("tests/test_harness_stores.py",),
@@ -3663,7 +3661,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-filestore-unlink-impatient",
         "adapt_agent/harness/stores.py",
-        "            _patiently(os.unlink, path)\n",
+        "            patiently(os.unlink, path)\n",
         "            os.unlink(path)\n",
         "where an open file cannot be removed (Windows), a delete tries again",
         tests=("tests/test_harness_stores.py",),
@@ -3687,8 +3685,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-composition-until-unbounded",
         _HARNESS_COMPOSITION,
-        "                held = await run.within(_holds(self.until, result.output))\n",
-        "                held = await _holds(self.until, result.output)\n",
+        "        held = await run.within(holds(self.until, result.output))\n",
+        "        held = await holds(self.until, result.output)\n",
         "the composition's time limit cuts short an async until",
         tests=("tests/test_harness_composition.py",),
     ),
@@ -3784,10 +3782,10 @@ MUTANTS: tuple[Mutant, ...] = (
         "                self.messages = list(history)\n"
         '                return "", "timeout"\n'
         "        await self.gate.areview_input(\n"
-        "            _screened_input(history, input_data), state=self._state(0, history)\n"
+        "            screened_input(history, input_data), state=self._state(0, history)\n"
         "        )\n",
         "        await self.gate.areview_input(\n"
-        "            _screened_input(history, input_data), state=self._state(0, history)\n"
+        "            screened_input(history, input_data), state=self._state(0, history)\n"
         "        )\n"
         '        if self.hooks["before_run"]:\n'
         "            input_data = await run_before_run(\n"
@@ -3799,16 +3797,16 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-before-run-input-shared",
         "adapt_agent/harness/hooks.py",
-        "answer = await _result(hook.before_run(ctx, copy.deepcopy(input_data)))",
-        "answer = await _result(hook.before_run(ctx, input_data))",
+        "answer = await settle(hook.before_run(ctx, copy.deepcopy(input_data)))",
+        "answer = await settle(hook.before_run(ctx, input_data))",
         "a before_run hook is given a copy of the input",
         tests=_TESTS_HARNESS_MEMORY,
     ),
     Mutant(
         "harness-after-run-result-shared",
         "adapt_agent/harness/hooks.py",
-        "answer = await _result(hook.after_run(ctx, copy.deepcopy(result)))",
-        "answer = await _result(hook.after_run(ctx, result))",
+        "answer = await settle(hook.after_run(ctx, copy.deepcopy(result)))",
+        "answer = await settle(hook.after_run(ctx, result))",
         "an after_run hook is given a copy of the result, so it cannot change it",
         tests=_TESTS_HARNESS_MEMORY,
     ),
@@ -3869,7 +3867,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "for key in store.keys(scope_prefix(scope)):",
         "for key in store.keys(STORE_PREFIX):",
         "a memory in a store reads, recalls and drops only the notes of the run's own scope",
-        extra=(('if _is_note(record) and record["scope"] == scope:', "if _is_note(record):"),),
+        extra=(('if is_note(record) and record["scope"] == scope:', "if is_note(record):"),),
         tests=("tests/test_harness_memory_store.py",),
     ),
     Mutant(
@@ -3880,8 +3878,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "notes a memory preloads, from a store or a MemorySystem, taint the run from its start",
         tests=("tests/test_harness_memory_store.py",),
     ),
-    # Where the second wave of M6 and M7 meets: a nested pause resumed through
-    # its parent once, and a composition kept in a store resumed once.
+    # Where M6 and M7's second wave meets: a nested pause and a stored composition resume once.
     Mutant(
         "harness-nested-resume-taken-up-below",
         _HARNESS_LOOP,
@@ -3901,8 +3898,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "is refused before anything runs",
         tests=("tests/test_harness_integration.py", *_TESTS_HARNESS_COMPOSITION_PAUSE),
     ),
-    # Where M6 and M7 meet: the run's state through a pause, a session's paused
-    # run, composition steps' shared state, and run hooks on a resumed run.
+    # Where M6 and M7 meet: state through a pause, paused sessions, shared steps, resumed hooks.
     Mutant(
         "harness-checkpoint-state-dropped",
         _HARNESS_LOOP,
@@ -3948,10 +3944,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-after-run-sees-pause",
         _HARNESS_LOOP,
-        "            if checkpoint is None:\n"
-        "                # Once the output screen has passed the answer, and only for\n",
-        "            if True:\n"
-        "                # Once the output screen has passed the answer, and only for\n",
+        "            if checkpoint is None:\n                await self._after_run(result)\n",
+        "            if True:\n                await self._after_run(result)\n",
         "after_run sees the result a run ends with, once: never a paused run's",
         tests=_TESTS_HARNESS_MEET,
     ),
@@ -4030,7 +4024,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "adapter-openai-resume-becomes-new-run",
         "adapt_agent/adapters/openai_agents/__init__.py",
-        "if _is_run_state(inner) or _is_input_items(inner):",
+        "if is_run_state(inner) or is_input_items(inner):",
         "if False:",
         "a RunState resume is passed through, not turned into a new prompt",
         tests=_TESTS_OPENAI,
@@ -4068,8 +4062,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "hook-google-adk-stream-aggregate",
         "adapt_agent/integrations/google_adk.py",
-        "stream.text += _text_of(",
-        "stream.text = _text_of(",
+        "stream.text += text_of(",
+        "stream.text = text_of(",
         "an ADK stream is screened as a whole, not chunk by chunk",
         tests=_TESTS_ADK,
     ),
@@ -4141,7 +4135,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "opt-claude-permission-mode-writable",
         "adapt_agent/optimization/introspection/claude_agent.py",
-        "            _read_only(\n" "                obj,\n" '                "permission_mode",',
+        "            read_only(\n" "                obj,\n" '                "permission_mode",',
         "            (lambda o, a, n, k, c, note: bind_attr(o, a, n, k, component=c))(\n"
         "                obj,\n"
         '                "permission_mode",',
@@ -4151,7 +4145,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "opt-runner-delegation-skipped",
         "adapt_agent/optimization/runners.py",
-        "    delegated = _delegated_runner(agent, output_extractor)\n",
+        "    delegated = delegated_runner(agent, output_extractor)\n",
         "    delegated = None\n",
         "framework agents are driven through their own runner, not a probed method",
         tests=_TESTS_OPTIMIZER,
@@ -4195,9 +4189,9 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "defense-revision-not-bumped",
         _DEFENSE,
-        "            self._attack_patterns_tuple.append((pattern, _normalize(pattern)))\n"
+        "            self._attack_patterns_tuple.append((pattern, normalize(pattern)))\n"
         "            self.revision += 1",
-        "            self._attack_patterns_tuple.append((pattern, _normalize(pattern)))",
+        "            self._attack_patterns_tuple.append((pattern, normalize(pattern)))",
         "adding an attack pattern changes the detector's revision",
         tests=_TESTS_DETECTOR,
     ),
@@ -4228,8 +4222,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-nested-result-objects-unread",
         _GATE,
-        "                elif deep:\n                    _walk(inner, child)",
-        "                elif deep:\n                    continue",
+        "            elif self.deep:\n                self.walk(inner, depth)",
+        "            elif self.deep:\n                continue",
         "a tool result's nested objects are read",
         tests=_TESTS_GATE,
     ),
@@ -4252,8 +4246,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "policy-bool-equals-number",
         _POLICY,
-        "                    if _bool_meets_number(left, right):",
-        "                    if False:",
+        "            if bool_meets_number(left, right):",
+        "            if False:",
         "a bool is not equal to a number in a rule",
         tests=_TESTS_POLICY,
     ),
@@ -4332,6 +4326,22 @@ MUTANTS: tuple[Mutant, ...] = (
         "text that is mostly NFKC expansion is refused even with no length cap",
         tests=_TESTS_DETECTOR,
     ),
+    Mutant(
+        "defense-comment-end-bang-in-markup",
+        _DEFENSE,
+        '(r"--!?>", None)',
+        '(r"-->", None)',
+        "a role marker after a comment closed with --!> is found",
+        tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "defense-comment-end-only-arrow",
+        _DEFENSE,
+        '_COMMENT_END_RE = re.compile(r"(?<=<!--)-?>|--!?>")',
+        '_COMMENT_END_RE = re.compile(r"-->")',
+        "a phrase broken by a comment is read with the comment ended where HTML ends it",
+        tests=_TESTS_DETECTOR,
+    ),
     # --------------------------------------------------- role markers by layout
     Mutant(
         "defense-layout-hides-override",
@@ -4382,7 +4392,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "a classifier call that never returns cannot keep the process from exiting",
         tests=_TESTS_DETECTOR,
     ),
-    *_hook_mutants(),
+    *hook_mutants(),
 )
 
 
@@ -4405,22 +4415,38 @@ def stale_mutants(root: Path = REPO_ROOT) -> list[str]:
         if mutant.path not in sources:
             path = root / mutant.path
             sources[mutant.path] = path.read_text(encoding="utf-8") if path.is_file() else ""
-        for old, new in mutant.edits:
-            if old == new:
-                problems.append(f"{mutant.id}: old and new are identical")
-            count = sources[mutant.path].count(old)
-            if count != 1:
-                problems.append(
-                    f"{mutant.id}: expected its anchor exactly once in {mutant.path}, "
-                    f"found {count}: {old.strip().splitlines()[0][:60]!r}"
-                )
-        # A renamed test file would make pytest exit with a usage error, which
-        # must never be mistaken for a kill; and the self-test kills everything.
-        for test in mutant.tests:
-            if test == _SELF_TEST:
-                problems.append(f"{mutant.id}: {_SELF_TEST} cannot judge a mutant")
-            elif not (root / test).is_file():
-                problems.append(f"{mutant.id}: test file {test} does not exist")
+        problems.extend(anchor_problems(mutant, sources[mutant.path]))
+        problems.extend(selection_problems(mutant, root))
+    return problems
+
+
+def anchor_problems(mutant: Mutant, source: str) -> list[str]:
+    """The mutant's edits that change nothing, or whose ``old`` is not in ``source`` once."""
+    problems: list[str] = []
+    for old, new in mutant.edits:
+        if old == new:
+            problems.append(f"{mutant.id}: old and new are identical")
+        count = source.count(old)
+        if count != 1:
+            problems.append(
+                f"{mutant.id}: expected its anchor exactly once in {mutant.path}, "
+                f"found {count}: {old.strip().splitlines()[0][:60]!r}"
+            )
+    return problems
+
+
+def selection_problems(mutant: Mutant, root: Path) -> list[str]:
+    """The mutant's test files that could not judge it.
+
+    A renamed test file would make pytest exit with a usage error, which must
+    never be mistaken for a kill; and the self-test kills everything.
+    """
+    problems: list[str] = []
+    for test in mutant.tests:
+        if test == _SELF_TEST:
+            problems.append(f"{mutant.id}: {_SELF_TEST} cannot judge a mutant")
+        elif not (root / test).is_file():
+            problems.append(f"{mutant.id}: test file {test} does not exist")
     return problems
 
 
@@ -4446,13 +4472,31 @@ _IGNORED = shutil.ignore_patterns(
 #: Starts the detail of a run whose test selection was itself broken.
 _SELECTION_ERROR = "test selection error"
 
-#: pytest's exit code for "no tests collected". (A missing test file -- exit
-#: code 4 -- is caught earlier, by :func:`stale_mutants`; exit code 4 also
-#: covers a conftest that fails to import, which a mutant can cause.)
+#: pytest's exit code for "no tests collected" (see :func:`run_suite` on why not 4 as well).
 _PYTEST_NO_TESTS = 5
 
 
-def _run_suite(
+def suite_env(workdir: Path) -> dict[str, str]:
+    """The environment a suite run in ``workdir`` gets.
+
+    The scratch copy must win over any installed (or editable) ``adapt_agent``,
+    and no bytecode may be cached: a mutant the same size as the original,
+    written within the same second, would otherwise run the *stale* ``.pyc``
+    and be reported as a survivor. ``CI`` selects the derandomized Hypothesis
+    profile (``tests/conftest.py``), since whether a mutant is caught must not
+    depend on which examples happened to be drawn. ``COLUMNS`` is wide enough
+    that pytest prints a failing test's full id, which a confirmation run needs
+    verbatim.
+    """
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(workdir)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["CI"] = "1"
+    env["COLUMNS"] = "1000"
+    return env
+
+
+def run_suite(
     workdir: Path,
     timeout: float,
     *,
@@ -4463,26 +4507,21 @@ def _run_suite(
     """Run pytest in ``workdir``. Returns ``(passed, one-line detail)``.
 
     ``only`` runs a single test id instead of the suite; ``deselect`` leaves
-    test ids out. Both exist for :func:`_check` to confirm a kill. ``tests``
+    test ids out. Both exist for :func:`check` to confirm a kill. ``tests``
     narrows the run to those files (:attr:`Mutant.tests`).
 
     A run that collected nothing, or could not start, has not "failed" in any
     sense that says something about the code: its detail starts with
     :data:`_SELECTION_ERROR` so the caller reports it instead of crediting it.
+    pytest's exit code 4 is not treated so: a missing test file is caught
+    earlier, by :func:`stale_mutants`, and 4 also covers a conftest that fails
+    to import, which a mutant can cause.
+
+    :data:`_SELF_TEST` is always left out. It asserts every mutant's anchor is
+    still in the code, and inside a mutated copy the anchor is gone by
+    construction, so it would "kill" every mutant, including ones no real test
+    notices, and this whole check would pass while proving nothing.
     """
-    env = dict(os.environ)
-    # The scratch copy must win over any installed (or editable) adapt_agent,
-    # and no bytecode may be cached: a mutant the same size as the original,
-    # written within the same second, would otherwise run the *stale* .pyc and
-    # be reported as a survivor.
-    env["PYTHONPATH"] = str(workdir)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    # Selects the derandomized Hypothesis profile (tests/conftest.py): whether a
-    # mutant is caught must not depend on which examples happened to be drawn.
-    env["CI"] = "1"
-    # Wide enough that pytest prints a failing test's full id, which a
-    # confirmation run needs verbatim.
-    env["COLUMNS"] = "1000"
     cmd = [
         sys.executable,
         "-m",
@@ -4492,10 +4531,6 @@ def _run_suite(
         "--no-cov",
         "-p",
         "no:cacheprovider",
-        # That file asserts every mutant's anchor is still present in the code.
-        # Inside a mutated copy the anchor is, by construction, gone -- so it
-        # would "kill" every mutant, including ones no real test notices, and
-        # this whole check would pass while proving nothing.
         f"--ignore={_SELF_TEST}",
         *(f"--deselect={test_id}" for test_id in deselect),
     ]
@@ -4505,7 +4540,12 @@ def _run_suite(
         cmd.extend(tests)
     try:
         proc = subprocess.run(
-            cmd, cwd=workdir, env=env, capture_output=True, text=True, timeout=timeout
+            cmd,
+            cwd=workdir,
+            env=suite_env(workdir),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
         )
     except subprocess.TimeoutExpired:
         # A mutant that makes the suite hang has certainly been noticed.
@@ -4519,7 +4559,7 @@ def _run_suite(
     return proc.returncode == 0, detail
 
 
-def _failing_test_id(detail: str) -> str | None:
+def failing_test_id(detail: str) -> str | None:
     """The test id from a ``FAILED tests/...::name - reason`` summary line."""
     for prefix in ("FAILED ", "ERROR "):
         if detail.startswith(prefix + "tests"):
@@ -4530,7 +4570,7 @@ def _failing_test_id(detail: str) -> str | None:
 KILLED, SURVIVED, STALE, UNCONFIRMED = "killed", "SURVIVED", "STALE", "UNCONFIRMED"
 
 
-def _confirmed_run(
+def confirmed_run(
     workdir: Path, timeout: float, attempts: int = 3, *, tests: tuple[str, ...] = ()
 ) -> tuple[str, str]:
     """Run the suite against a mutated tree, crediting only reproducible kills.
@@ -4556,15 +4596,15 @@ def _confirmed_run(
     flaky: list[str] = []
     selection = {"tests": tests} if tests else {}
     for _ in range(attempts):
-        passed, detail = _run_suite(workdir, timeout, deselect=tuple(flaky), **selection)
+        passed, detail = run_suite(workdir, timeout, deselect=tuple(flaky), **selection)
         if passed:
             return SURVIVED, detail
         if detail.startswith(_SELECTION_ERROR):
             return STALE, detail
-        test_id = _failing_test_id(detail)
+        test_id = failing_test_id(detail)
         if test_id is None:
             return KILLED, detail  # a timeout or a collection error: noticed
-        if not _run_suite(workdir, timeout, only=test_id)[0]:
+        if not run_suite(workdir, timeout, only=test_id)[0]:
             return KILLED, detail
         flaky.append(test_id)
     return UNCONFIRMED, f"{len(flaky)} failures, none reproducible: {', '.join(flaky)}"
@@ -4577,7 +4617,7 @@ class Outcome:
     detail: str
 
 
-def _check(mutant: Mutant, workdirs: queue.Queue[Path], timeout: float) -> Outcome:
+def check(mutant: Mutant, workdirs: queue.Queue[Path], timeout: float) -> Outcome:
     workdir = workdirs.get()
     try:
         target = workdir / mutant.path
@@ -4586,7 +4626,7 @@ def _check(mutant: Mutant, workdirs: queue.Queue[Path], timeout: float) -> Outco
             return Outcome(mutant, STALE, "an anchor was not found exactly once")
         target.write_text(mutant.apply(source), encoding="utf-8")
         try:
-            status, detail = _confirmed_run(workdir, timeout, tests=mutant.tests)
+            status, detail = confirmed_run(workdir, timeout, tests=mutant.tests)
         finally:
             target.write_text(source, encoding="utf-8")
         return Outcome(mutant, status, detail)
@@ -4594,7 +4634,7 @@ def _check(mutant: Mutant, workdirs: queue.Queue[Path], timeout: float) -> Outco
         workdirs.put(workdir)
 
 
-def main(argv: list[str] | None = None) -> int:
+def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--list", action="store_true", help="list mutants and exit")
     parser.add_argument("--only", metavar="PREFIX", help="run only ids starting with PREFIX")
@@ -4604,13 +4644,65 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--timeout", type=float, default=600.0, help="seconds allowed per suite run"
     )
-    args = parser.parse_args(argv)
+    return parser.parse_args(argv)
 
+
+def print_mutants(mutants: list[Mutant]) -> None:
+    for m in mutants:
+        origin = f"  [{m.history}]" if m.history else ""
+        print(f"{m.id:34} {m.why}{origin}")
+
+
+def run_mutants(mutants: list[Mutant], jobs: int, timeout: float) -> list[Outcome] | None:
+    """Check each mutant in one of ``jobs`` scratch copies of the repository.
+
+    The unmutated suite runs first, and ``None`` is returned when it fails:
+    every mutant would then be "killed" for reasons that have nothing to do
+    with it.
+    """
+    with tempfile.TemporaryDirectory(prefix="adapt-mutation-") as tmp:
+        workdirs: queue.Queue[Path] = queue.Queue()
+        for index in range(jobs):
+            workdir = Path(tmp) / f"w{index}"
+            shutil.copytree(REPO_ROOT, workdir, ignore=_IGNORED)
+            workdirs.put(workdir)
+
+        baseline = workdirs.get()
+        passed, detail = run_suite(baseline, timeout)
+        workdirs.put(baseline)
+        if not passed:
+            print(f"Baseline suite does not pass, so no result would mean anything: {detail}")
+            return None
+
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            return list(pool.map(lambda m: check(m, workdirs, timeout), mutants))
+
+
+def report_outcomes(outcomes: list[Outcome], started: float) -> int:
+    """Print each mutant's verdict and a summary; non-zero unless every one was killed."""
+    for outcome in outcomes:
+        print(f"{outcome.status:9} {outcome.mutant.id:34} {outcome.detail[:110]}")
+    bad = [o for o in outcomes if o.status != KILLED]
+    historical = sum(1 for o in outcomes if o.mutant.history)
+    print(
+        f"\n{len(outcomes) - len(bad)}/{len(outcomes)} mutants killed "
+        f"({historical} re-open a historical vulnerability) "
+        f"in {time.perf_counter() - started:.0f}s"
+    )
+    if not bad:
+        return 0
+    print("\nNot caught by any test:")
+    for outcome in bad:
+        origin = f" (re-opens: {outcome.mutant.history})" if outcome.mutant.history else ""
+        print(f"  {outcome.mutant.id}: {outcome.mutant.why}{origin}")
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_arguments(argv)
     selected = [m for m in MUTANTS if not args.only or m.id.startswith(args.only)]
     if args.list:
-        for m in selected:
-            origin = f"  [{m.history}]" if m.history else ""
-            print(f"{m.id:34} {m.why}{origin}")
+        print_mutants(selected)
         return 0
     if not selected:
         print(f"No mutant id starts with {args.only!r}", file=sys.stderr)
@@ -4625,41 +4717,10 @@ def main(argv: list[str] | None = None) -> int:
 
     jobs = max(1, min(args.jobs, len(selected)))
     started = time.perf_counter()
-    with tempfile.TemporaryDirectory(prefix="adapt-mutation-") as tmp:
-        workdirs: queue.Queue[Path] = queue.Queue()
-        for index in range(jobs):
-            workdir = Path(tmp) / f"w{index}"
-            shutil.copytree(REPO_ROOT, workdir, ignore=_IGNORED)
-            workdirs.put(workdir)
-
-        # Non-vacuity: if the unmutated suite fails, every mutant would be
-        # "killed" for reasons that have nothing to do with it.
-        baseline = workdirs.get()
-        passed, detail = _run_suite(baseline, args.timeout)
-        workdirs.put(baseline)
-        if not passed:
-            print(f"Baseline suite does not pass, so no result would mean anything: {detail}")
-            return 1
-
-        with ThreadPoolExecutor(max_workers=jobs) as pool:
-            outcomes = list(pool.map(lambda m: _check(m, workdirs, args.timeout), selected))
-
-    for outcome in outcomes:
-        print(f"{outcome.status:9} {outcome.mutant.id:34} {outcome.detail[:110]}")
-    bad = [o for o in outcomes if o.status != KILLED]
-    historical = sum(1 for o in outcomes if o.mutant.history)
-    print(
-        f"\n{len(outcomes) - len(bad)}/{len(outcomes)} mutants killed "
-        f"({historical} re-open a historical vulnerability) "
-        f"in {time.perf_counter() - started:.0f}s"
-    )
-    if bad:
-        print("\nNot caught by any test:")
-        for outcome in bad:
-            origin = f" (re-opens: {outcome.mutant.history})" if outcome.mutant.history else ""
-            print(f"  {outcome.mutant.id}: {outcome.mutant.why}{origin}")
+    outcomes = run_mutants(selected, jobs, args.timeout)
+    if outcomes is None:
         return 1
-    return 0
+    return report_outcomes(outcomes, started)
 
 
 if __name__ == "__main__":

@@ -73,7 +73,7 @@ agent = create_agent(
 It takes the same controls as every other factory (`gate`, `firewall`, `defense`,
 `policy_enforcer`, `block_on_violation`, `agent_id`, `tool_policy`) plus
 `on_tool_violation`, `screen_output`, `screen_stream`, `approvals`,
-`approval_args` and `observer`.
+`approval_args`, `observer`, `trusted_roles` and `max_scan_seconds`.
 
 ### Model calls
 
@@ -138,8 +138,7 @@ Resume with `agent.invoke(Command(resume=<answer>), config)`:
 ask is only raised for arguments the firewall and defense already passed (a
 content hit is a block, which outranks an ask). `approval_args=False` sends `{}`
 instead and offers only approve/reject. Without a checkpointer, or with
-`approvals=False`, an ask **fails closed** to a block. Async interrupts
-(`ainvoke`/`astream`) need Python 3.11+, as for LangGraph itself.
+`approvals=False`, an ask **fails closed** to a block.
 
 ### Policy state
 
@@ -324,14 +323,15 @@ proceeds -- the recommended way to roll governance out.
 rule conditions reference **`state`**, not `message`. The extracted `AgentState`
 has `messages`, `context` (every non-`messages` key from your payload), and an
 optional numeric `trust_score`. The condition language is a *safe sandbox* (no
-`eval`, no function calls, no attribute access, **no negative indices**):
+`eval`, no function calls, no attribute access; see
+[what it supports](../policy.md#the-safe-condition-language)):
 
 ```python
 policy.add_rule(
     name="flag_external_context",
     description="Warn when a request carries an external-source tag",
-    condition="state['context'] != {}",   # use state[...]; [0] not [-1]
-    action="warn",                          # warn | block | modify
+    condition="state['context'] != {}",   # use state[...], not message[...]
+    action="warn",                          # warn | block | modify (tool rules: also require_approval)
     severity="medium",
 )
 ```
@@ -406,7 +406,8 @@ Not covered:
 
 ADAPT-Agent can evaluate a graph against a **golden dataset** and search for a
 better configuration of its prompts, models, hyperparameters, and tool/skill
-allow-lists, then apply the winner in place.
+allow-lists, then apply the winner in place unless the final check rejects it
+(see [Optimization & Evaluation](../optimization.md)).
 
 ### What gets introspected
 
@@ -417,13 +418,19 @@ graph's nodes:
 |------|------|-------|
 | node prompts (when found on a node/runnable) | `PROMPT` | only when a node exposes a prompt-like attribute |
 | bound chat model id | `MODEL` | when a node carries a bound model object |
-| bound temperature | `HYPERPARAM` | when present on the bound model |
+| bound `temperature`, `top_p`, `max_tokens` | `HYPERPARAM` | when present on the bound model |
 | tools | `TOOL` | when a node exposes a tools list (drop-one ablation) |
 
-> **Reality check.** Most LangGraph node logic — including the system prompt —
-> lives inside a Python **closure**, which no structural walk can see. So for
-> LangGraph you almost always **declare the knobs explicitly**. This is the
-> idiomatic pattern, not a workaround.
+The two prebuilt constructors are read through their closures: the system prompt
+and model of a `create_agent` or `create_react_agent` graph are tunable.
+`create_agent`'s tool list can be narrowed; `create_react_agent`'s tools are
+reported read-only, because their schemas are baked into the bound model. Nodes of
+a compiled subgraph are listed under the parent node's path.
+
+> **Reality check.** The logic of a hand-written node — including its system
+> prompt — lives inside a Python **closure**, which the structural walk does not
+> see. So for a graph you wrote yourself you almost always **declare the knobs
+> explicitly**. This is the idiomatic pattern, not a workaround.
 
 ### Declaring knobs explicitly
 
@@ -482,7 +489,8 @@ Built-in metrics include `exact_match`, `contains`, `regex_match`, `token_f1`,
 ### The judge (including adversarial mode)
 
 The `LLMJudge` is provider-agnostic — pass a `ModelProvider`, a registered name,
-or any `Callable[[str], str]` (great for offline tests). It scores outputs
+or any callable `(prompt, system=None) -> str` (great for offline tests; without a
+`system` parameter the rubric is dropped, with a warning). It scores outputs
 (`as_metric`), compares candidates (`compare`), critiques failures, and rewrites
 prompts (`improve_prompt`). Set `adversarial=True` to make it a **harsh critic**
 that assumes the answer is flawed until proven otherwise and hunts edge cases — and
@@ -498,12 +506,14 @@ judge = ClaudeJudge(model="claude-opus-5-5", adversarial=True)   # ANTHROPIC_API
 
 ### Optimizers
 
-All share `optimize(target, data, val_dataset=None)` and apply the best config in
-place:
+All share `optimize(target, data, *, val_dataset=None)` and apply the best config
+in place, unless the final check rejects it:
 
 - `CoordinateAscentOptimizer` — greedy per-parameter improvement; the flagship for
   prompt/few-shot tuning and where the judge rewrites instructions. Restrict with
   `kinds=(ParameterKind.PROMPT,)`.
+- `ComponentOptimizer` — coordinate ascent that tries first the parameters of the
+  components the failed rows point to.
 - `BootstrapFewShotOptimizer` — few-shot blocks only.
 - `GridSearchOptimizer` / `RandomSearchOptimizer` — exhaustive / sampled.
 - `EvolutionaryOptimizer` — population-based mutation + selection.
@@ -569,12 +579,13 @@ worked example is
   pass run-scoped data as `context=` (middleware) or as state keys.
 - **An approval never pauses.** Interrupts need a checkpointer and a `thread_id` in
   `config`; without one an ask is refused, by design.
-- **"`introspect()` found nothing."** Expected for closure-based nodes — declare
-  prompts/tools as explicit `Parameter`s (section 10). The structural walk only
-  finds knobs a node exposes as attributes.
+- **"`introspect()` found nothing."** Expected for hand-written closure nodes —
+  declare prompts/tools as explicit `Parameter`s (section 10). Outside the two
+  prebuilt constructors, the structural walk only finds knobs a node exposes as
+  attributes.
 - **Policy rule never fires.** In the pipeline, conditions run against `state`, not
-  `message`; and the safe sandbox rejects negative indices and function calls. Use
-  `state['messages'][0]['content']`, not `[-1]`.
+  `message`; and the safe sandbox rejects function calls. Use
+  `state['messages'][0]['content']` for the first message, `[-1]` for the last.
 - **Wrong wrap target.** Wrap the **compiled** graph (`builder.compile()`), not the
   builder. `wrap_agent` raises `AdapterError` if the object has no callable
   `invoke`.

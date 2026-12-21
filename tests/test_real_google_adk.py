@@ -52,7 +52,7 @@ SECRET = "SECRET-TOKEN"
 
 
 @pytest.fixture(autouse=True)
-def _quiet_adk_warnings():
+def quiet_adk_warnings():
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         yield
@@ -76,7 +76,7 @@ class ScriptedModel(BaseLlm):
 
     def saw(self, needle: str, request: int | None = None) -> bool:
         requests = self.requests if request is None else [self.requests[request]]
-        return any(needle in _dump(r.contents) for r in requests)
+        return any(needle in dump(r.contents) for r in requests)
 
 
 class ChunkedModel(BaseLlm):
@@ -97,7 +97,7 @@ class ChunkedModel(BaseLlm):
         yield LlmResponse(content=types.Content(role="model", parts=parts))
 
 
-def _dump(contents: Any) -> str:
+def dump(contents: Any) -> str:
     return json.dumps([c.model_dump(mode="json", exclude_none=True) for c in contents or []])
 
 
@@ -255,8 +255,7 @@ def test_blocked_arguments_never_reach_the_tool():
     assert llm.saw("refused by ADAPT-Agent", request=1)
     assert not llm.saw("stdout"), "the tool's own output reached the model"
 
-    # With output screening on, the model response carrying the call fails
-    # first -- under `on_block` -- and is never acted on.
+    # With output screening on, the response carrying the call fails first, under `on_block`.
     llm = model(call("shell", cmd="rm -rf /"), "unreachable")
     agent = LlmAgent(name="worker", instruction="w", tools=[tools.shell()], model=llm)
     with pytest.raises(SecurityBlockedError, match="Output blocked"):
@@ -312,7 +311,7 @@ def test_a_tool_scoped_rule_reads_the_session_state():
 # -- approvals -------------------------------------------------------------------
 
 
-def _confirmation_call(events: list) -> types.FunctionCall:
+def confirmation_call(events: list) -> types.FunctionCall:
     calls = [
         fc for e in events for fc in e.get_function_calls() if fc.name == "adk_request_confirmation"
     ]
@@ -320,7 +319,7 @@ def _confirmation_call(events: list) -> types.FunctionCall:
     return calls[0]
 
 
-def _answer(call_: types.FunctionCall, confirmed: bool) -> types.Content:
+def answer(call_: types.FunctionCall, confirmed: bool) -> types.Content:
     return types.Content(
         role="user",
         parts=[
@@ -347,7 +346,7 @@ def test_ask_pauses_for_confirmation_and_resumes(confirmed):
     assert tools.ran == [], "an ask ran the tool before anyone approved it"
     assert len(llm.requests) == 1, "the pause was summarised by the model"
 
-    run(drive(runner, _answer(_confirmation_call(first), confirmed)))
+    run(drive(runner, answer(confirmation_call(first), confirmed)))
     if confirmed:
         assert tools.ran == [("refund", 900)]
         assert llm.saw("refunded", request=1)
@@ -399,7 +398,7 @@ def test_gate_confirmation_drives_adks_own_confirmation_gate():
 
     first = run(drive(runner, "refund"))
     assert tools.ran == []
-    run(drive(runner, _answer(_confirmation_call(first), True)))
+    run(drive(runner, answer(confirmation_call(first), True)))
     assert tools.ran == [("refund", 5)]
 
 
@@ -560,8 +559,8 @@ def test_a_clean_run_is_untouched():
     assert gov_tools.ran == plain_tools.ran == [("fetch", "http://x")]
     assert texts(governed) == texts(plain)
     assert tool_responses(governed) == tool_responses(plain)
-    assert [_dump(r.contents) for r in gov_llm.requests] == [
-        _dump(r.contents) for r in plain_llm.requests
+    assert [dump(r.contents) for r in gov_llm.requests] == [
+        dump(r.contents) for r in plain_llm.requests
     ]
 
 
@@ -614,7 +613,7 @@ def test_the_sync_runner_path_is_governed():
 # -- streaming --------------------------------------------------------------------
 
 
-def _stream(
+def stream(
     chunks: list[str], final: str | None = None, **plugin_kwargs: Any
 ) -> tuple[list, BaseException | None]:
     llm = ChunkedModel(model="c", chunks=chunks, final=final)
@@ -642,16 +641,14 @@ def _stream(
 
 def test_without_buffering_streamed_chunks_leak_before_the_block():
     """The documented limitation: per-chunk checks miss a split match."""
-    delivered, error = _stream(["the SEC", "RET-TO", "KEN leaks"])
+    delivered, error = stream(["the SEC", "RET-TO", "KEN leaks"])
     assert error is not None, "the aggregate is still screened"
     assert "".join(texts([e for e in delivered if e.partial])) == "the SECRET-TOKEN leaks"
 
 
 @pytest.mark.parametrize("mode", ["raise", "refuse"])
 def test_buffered_streaming_never_delivers_a_blocked_response(mode):
-    delivered, error = _stream(
-        ["the SEC", "RET-TO", "KEN leaks"], buffer_stream=True, on_block=mode
-    )
+    delivered, error = stream(["the SEC", "RET-TO", "KEN leaks"], buffer_stream=True, on_block=mode)
     leaked = "".join(texts(delivered))
     assert "SEC" not in leaked and "leaks" not in leaked
     if mode == "raise":
@@ -664,7 +661,7 @@ def test_buffered_streaming_never_delivers_a_blocked_response(mode):
 @pytest.mark.parametrize("mode", ["raise", "refuse"])
 def test_a_split_match_is_caught_when_the_final_event_does_not_carry_the_text(mode, final):
     """The hook screens what it was streamed, not only what the final event says."""
-    delivered, error = _stream(
+    delivered, error = stream(
         ["the SEC", "RET-TO", "KEN leaks"], final=final, buffer_stream=True, on_block=mode
     )
     leaked = "".join(texts(delivered))
@@ -676,14 +673,14 @@ def test_a_split_match_is_caught_when_the_final_event_does_not_carry_the_text(mo
 
 
 def test_buffered_streaming_delivers_a_clean_response():
-    delivered, error = _stream(["the weather ", "is fine ", "today"], buffer_stream=True)
+    delivered, error = stream(["the weather ", "is fine ", "today"], buffer_stream=True)
     assert error is None
     assert texts([e for e in delivered if e.partial]) == []
     assert texts([e for e in delivered if not e.partial]) == ["the weather is fine today"]
 
 
 def test_a_holdback_releases_all_but_the_tail():
-    delivered, error = _stream(
+    delivered, error = stream(
         ["the weather ", "is fine ", "today"], buffer_stream=True, stream_holdback=5
     )
     assert error is None
@@ -692,7 +689,7 @@ def test_a_holdback_releases_all_but_the_tail():
     assert texts([e for e in delivered if not e.partial]) == ["the weather is fine today"]
 
     # A split match no longer than the holdback is still caught before release.
-    delivered, error = _stream(
+    delivered, error = stream(
         ["safe text SEC", "RET-TOKEN"], buffer_stream=True, stream_holdback=12
     )
     assert error is not None
@@ -702,7 +699,7 @@ def test_a_holdback_releases_all_but_the_tail():
 # -- the adapter --------------------------------------------------------------------
 
 
-def _blocking_app(tools: Tools) -> App:
+def blocking_app(tools: Tools) -> App:
     llm = model(call("shell", cmd="ls"), "unreachable")
     agent = LlmAgent(name="worker", instruction="w", tools=[tools.shell()], model=llm)
     return App(
@@ -716,7 +713,7 @@ def _blocking_app(tools: Tools) -> App:
 
 def test_the_adapter_unwraps_a_plugin_block_from_a_runner():
     tools = Tools()
-    guarded = GoogleADKAdapter().wrap_agent(InMemoryRunner(app=_blocking_app(tools)))
+    guarded = GoogleADKAdapter().wrap_agent(InMemoryRunner(app=blocking_app(tools)))
     with pytest.raises(SecurityBlockedError) as blocked:
         guarded.execute({"prompt": "go"}, user_id="u", session_id="s")
     assert blocked.value.threats == ["tool:denied:shell"]
@@ -725,7 +722,7 @@ def test_the_adapter_unwraps_a_plugin_block_from_a_runner():
 
 def test_the_adapter_unwraps_a_plugin_block_on_the_async_path():
     tools = Tools()
-    guarded = GoogleADKAdapter().wrap_agent(_blocking_app(tools))
+    guarded = GoogleADKAdapter().wrap_agent(blocking_app(tools))
     with pytest.raises(SecurityBlockedError):
         run(guarded.aexecute({"prompt": "go"}))
     assert tools.ran == []
@@ -748,7 +745,7 @@ def test_the_adapter_runs_an_app_and_keeps_its_sessions():
 
 def test_the_adapter_forwards_run_kwargs_to_a_callable():
     tools = Tools()
-    runner = InMemoryRunner(app=_blocking_app(tools))
+    runner = InMemoryRunner(app=blocking_app(tools))
     seen: dict = {}
 
     async def drive_it(payload, *, session_id):
@@ -808,8 +805,7 @@ def test_mcp_tools_pass_through_the_plugin(tmp_path):
         timeout=30,
     )
 
-    # The plugin governs MCP calls: a denied one is refused, an allowed one
-    # runs and has its result screened.
+    # A denied MCP call is refused; an allowed one runs and has its result screened.
     unfiltered = McpToolset(connection_params=params, tool_name_prefix="srv")
     llm = model(call("srv_wipe", path="/"), call("srv_fetch", url="http://x"), "done")
     agent = LlmAgent(name="m", instruction="m", tools=[unfiltered], model=llm)
@@ -879,8 +875,7 @@ def test_the_plugin_reads_each_history_item_once_and_off_the_event_loop():
 
     loop_thread = run(main())
     assert len(tools.ran) == 4
-    # Five model requests carried the user's message; the request screen read
-    # it once (the user-message screen reads it once more, at the boundary).
+    # Five requests carried it; the request and user-message screens read it once each.
     assert counting.inputs.count("the one user message") <= 2
     assert loop_thread not in counting.threads
 
@@ -916,11 +911,6 @@ def test_a_final_event_without_the_text_costs_one_more_scan_not_one_per_chunk():
 
 
 # -- live (bidi-streaming) runs ------------------------------------------------------
-#
-# ``runner.run_live`` drives a different flow from ``run_async``: the model's
-# text is yielded as it arrives and no model callback sees it; only output
-# transcriptions, typed user input and tool calls reach the callbacks. These
-# tests run the real live flow against a scripted ``BaseLlmConnection``.
 
 from contextlib import asynccontextmanager  # noqa: E402
 
@@ -938,10 +928,10 @@ class _LiveConnection(BaseLlmConnection):
         self.inbox: asyncio.Queue = asyncio.Queue()
 
     async def send_history(self, history):
-        self.sent.append(("history", _dump(history)))
+        self.sent.append(("history", dump(history)))
 
     async def send_content(self, content):
-        self.sent.append(("content", _dump([content])))
+        self.sent.append(("content", dump([content])))
         await self.inbox.put(content)
 
     async def send_realtime(self, blob):
@@ -995,6 +985,11 @@ def live(
 
     ``turn`` is the model's reply to ``prompt``; ``then`` its reply to a
     second message, sent once the first turn completes.
+
+    ``runner.run_live`` drives a different flow from ``run_async``: the model's
+    text is yielded as it arrives and no model callback sees it; only output
+    transcriptions, typed user input and tool calls reach the callbacks. This
+    runs the real live flow against a scripted ``BaseLlmConnection``.
     """
     turns = 2 if then else 1
     llm = LiveModel(model="live", turns=[list(turn), *([then] if then else [])], sent=[])
@@ -1009,39 +1004,46 @@ def live(
     )
     plugins = [governance_plugin(**kwargs)] if plugin else []
     runner = InMemoryRunner(app=App(name="live", root_agent=agent, plugins=plugins))
-
-    async def session() -> tuple[list, BaseException | None]:
-        await runner.session_service.create_session(app_name="live", user_id="u", session_id="s")
-        queue = LiveRequestQueue()
-        queue.send_content(user(prompt))
-        events: list = []
-        failure: BaseException | None = None
-
-        async def consume() -> None:
-            remaining = turns
-            async for event in runner.run_live(
-                user_id="u",
-                session_id="s",
-                live_request_queue=queue,
-                run_config=RunConfig(response_modalities=["TEXT"]),
-            ):
-                events.append(event)
-                if event.turn_complete:
-                    remaining -= 1
-                    if not remaining:
-                        return
-                    queue.send_content(user("and then?"))
-
-        try:
-            await asyncio.wait_for(consume(), 10)
-        except Exception as exc:  # the run's own failure is what the test reads
-            failure = exc
-        finally:
-            queue.close()
-        return events, failure
-
-    events, failure = run(session())
+    events, failure = run(live_session(runner, prompt, turns))
     return events, llm, failure
+
+
+async def live_session(
+    runner: InMemoryRunner, prompt: str, turns: int
+) -> tuple[list, BaseException | None]:
+    """Send ``prompt`` to a live run; return its events and any error it raised."""
+    await runner.session_service.create_session(app_name="live", user_id="u", session_id="s")
+    queue = LiveRequestQueue()
+    queue.send_content(user(prompt))
+    events: list = []
+    failure: BaseException | None = None
+    try:
+        await asyncio.wait_for(consume_live(runner, queue, turns, events), 10)
+    except Exception as exc:  # the run's own failure is what the test reads
+        failure = exc
+    finally:
+        queue.close()
+    return events, failure
+
+
+async def consume_live(
+    runner: InMemoryRunner, queue: LiveRequestQueue, turns: int, events: list
+) -> None:
+    """Collect events until ``turns`` turns complete, sending a follow-up between them."""
+    remaining = turns
+    async for event in runner.run_live(
+        user_id="u",
+        session_id="s",
+        live_request_queue=queue,
+        run_config=RunConfig(response_modalities=["TEXT"]),
+    ):
+        events.append(event)
+        if not event.turn_complete:
+            continue
+        remaining -= 1
+        if not remaining:
+            return
+        queue.send_content(user("and then?"))
 
 
 def delivered(events: list) -> str:
@@ -1165,8 +1167,10 @@ def test_a_match_split_across_live_output_transcriptions_is_stopped(mode):
 
 
 def test_stream_buffering_does_not_end_clean_live_turns():
-    # In a live run ADK reads *any* response from the after-model hook as a
-    # block, so the SSE buffer's placeholder would cut every spoken turn short.
+    """In a live run ADK reads *any* after-model response as a block.
+
+    The SSE buffer's placeholder would therefore cut every spoken turn short.
+    """
     events, _, failure = live(
         spoke("a perfectly "),
         spoke("fine answer"),

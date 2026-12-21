@@ -13,7 +13,9 @@ key and no network:
   *without* importing ``google.adk`` (everything is duck-typed). Swap in a real
   ``LlmAgent`` and the exact same code applies.
 * A deterministic runner reads the agent's live ``instruction`` and answers
-  accordingly, so changing the prompt actually changes behaviour.
+  accordingly, so changing the prompt actually changes behaviour. It is passed
+  to ``OptimizableAgent.from_agent`` explicitly, because an ADK agent is driven
+  through a ``Runner``, not by calling the object directly.
 * An ``LLMJudge`` backed by a deterministic stub scores answers and rewrites the
   prompt from observed failures.
 
@@ -44,11 +46,14 @@ from adapt_agent.optimization.introspection import detect, introspect
 
 
 # --- A Google-ADK-shaped agent (no google.adk import required) ------------- #
-# ADAPT-Agent's introspector recognises an ADK LlmAgent by duck typing: it must
-# have `sub_agents` and `instruction`, and must NOT carry foreign-framework
-# attributes (`handoffs`, `kickoff`, `allowed_tools`). A real LlmAgent matches
-# this shape exactly, so this stand-in is faithful while staying offline.
 def build_agent() -> SimpleNamespace:
+    """An offline stand-in with exactly the shape of an ADK ``LlmAgent``.
+
+    ADAPT-Agent's introspector recognises an ADK ``LlmAgent`` by duck typing: it
+    must have ``sub_agents`` and ``instruction``, and must NOT carry
+    foreign-framework attributes (``handoffs``, ``kickoff``, ``allowed_tools``).
+    A real ``LlmAgent`` matches this shape exactly, so the stand-in is faithful.
+    """
     return SimpleNamespace(
         name="capital_agent",
         model="gemini-flash-latest",
@@ -88,7 +93,7 @@ def deterministic_judge_stub(prompt: str, system: str | None = None) -> str:
     The judge sends grading rubrics and prompt-rewrite requests in the ``system``
     message and the data in ``prompt``; we accept both so the offline stub can
     tell them apart. A real judge is provider-backed - swap for
-    ``ClaudeJudge(model="claude-opus-4-8")`` / ``OpenAIJudge(...)``.
+    ``ClaudeJudge(model="claude-opus-5-5")`` / ``OpenAIJudge(...)``.
 
     * For prompt-rewrite requests it returns a sharper instruction.
     * For grading it returns a JSON score, rewarding single-word answers.
@@ -124,9 +129,7 @@ def main() -> None:
         ]
     )
 
-    # 3. Wrap the agent as an OptimizableAgent. `from_agent` introspects the live
-    #    object for knobs; we pass an explicit `runner` because an ADK agent is
-    #    driven through a Runner, not by calling the object directly.
+    # 3. Wrap the agent: from_agent finds the knobs, the runner drives the agent.
     target = OptimizableAgent.from_agent(agent, runner=make_runner(agent), name="capital-agent")
 
     # 4. Judge as a scoring metric AND a prompt rewriter; pair with exact_match.
@@ -139,8 +142,7 @@ def main() -> None:
     print("\nBaseline:", harness.evaluate(target, data))
     print("Baseline answer (France):", make_runner(agent)("What is the capital of France?"))
 
-    # 5. Optimize. CoordinateAscent tunes one parameter at a time; the judge
-    #    proposes prompt rewrites from failures, applied in place on success.
+    # 5. Optimize one parameter at a time; a winning prompt rewrite is applied in place.
     optimizer = CoordinateAscentOptimizer(harness, judge=judge, seed=0, verbose=False)
     result = optimizer.optimize(target, data)
 

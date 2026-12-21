@@ -32,37 +32,35 @@ from typing import Any
 
 from adapt_agent.optimization.introspection import (
     bind_attr,
+    bind_hyperparams,
+    bind_text,
     named_components,
     register,
+    slug,
     tool_subset_candidates,
 )
 from adapt_agent.optimization.parameters import Parameter, ParameterKind
 
 
-def _slugify(name: Any) -> str:
+def slugify(name: Any) -> str:
     """Slugify an agent name into a component identifier (fallback ``"agent"``)."""
-    if not isinstance(name, str):
-        return "agent"
-    slug = name.strip().lower().replace(" ", "_")
-    return slug or "agent"
+    return slug(name) or "agent"
 
 
-#: Markers that belong to *other* frameworks. An object carrying any of these is
-#: not an OpenAI Agents ``Agent`` -- ``chat_client`` is the Microsoft Agent
-#: Framework ``Agent`` (formerly ``ChatAgent``) signal, ``kickoff`` is CrewAI, ``sub_agents`` is Google
-#: ADK. Rejecting them stops this introspector (registered *before* Microsoft)
-#: from hijacking a Microsoft Agent / magentic orchestrator.
+#: Other frameworks' markers: Microsoft Agent Framework, CrewAI and Google ADK, in that order.
 _FOREIGN_MARKERS = ("chat_client", "kickoff", "sub_agents")
 
 
-def _predicate(obj: Any) -> bool:
+def predicate(obj: Any) -> bool:
     """Return ``True`` for an OpenAI Agents ``Agent``-shaped object.
 
     An ``Agent`` has ``instructions``, ``tools`` and -- distinctively -- a
-    ``handoffs`` *list/tuple*, which separates it from the other frameworks.
-    Objects carrying foreign markers (``chat_client``/``kickoff``/``sub_agents``)
-    are rejected outright so a Microsoft ``Agent`` or magentic orchestrator is
-    never misrouted here. Wrapped so it never raises.
+    ``handoffs`` *list/tuple*, which separates it from the other frameworks. A
+    bare or ``None`` ``handoffs`` attribute is too weak a signal: it would let
+    this introspector claim other frameworks' objects. Objects carrying foreign
+    markers (``chat_client``/``kickoff``/``sub_agents``) are rejected outright so
+    a Microsoft ``Agent`` or magentic orchestrator is never misrouted here (this
+    introspector is registered before Microsoft's). Wrapped so it never raises.
     """
     try:
         for foreign in _FOREIGN_MARKERS:
@@ -70,15 +68,12 @@ def _predicate(obj: Any) -> bool:
                 return False
         if not (hasattr(obj, "instructions") and hasattr(obj, "tools")):
             return False
-        # Require handoffs to actually be a list/tuple, not merely present: a
-        # bare/None ``handoffs`` attribute is too weak a signal and would let this
-        # introspector claim objects from other frameworks.
         return isinstance(getattr(obj, "handoffs", None), (list, tuple))
     except Exception:
         return False
 
 
-def _looks_like_agent(obj: Any) -> bool:
+def looks_like_agent(obj: Any) -> bool:
     """Return ``True`` if a handoff target is itself an introspectable agent."""
     try:
         return hasattr(obj, "instructions")
@@ -86,7 +81,7 @@ def _looks_like_agent(obj: Any) -> bool:
         return False
 
 
-def _looks_like_handoff(obj: Any) -> bool:
+def looks_like_handoff(obj: Any) -> bool:
     """Return ``True`` if a handoff entry is a ``Handoff`` wrapper object.
 
     A ``Handoff`` carries ``tool_description`` and ``agent_name`` but no
@@ -103,7 +98,7 @@ def _looks_like_handoff(obj: Any) -> bool:
         return False
 
 
-def _introspect_model(obj: Any, component: str, params: list[Parameter], clients: set[int]) -> None:
+def introspect_model(obj: Any, component: str, params: list[Parameter], clients: set[int]) -> None:
     """Append model-related parameters for ``obj.model`` (string or object)."""
     model = getattr(obj, "model", None)
     if isinstance(model, str):
@@ -127,7 +122,7 @@ def _introspect_model(obj: Any, component: str, params: list[Parameter], clients
             break
 
 
-def _introspect_model_settings(
+def introspect_model_settings(
     obj: Any, component: str, params: list[Parameter], clients: set[int]
 ) -> None:
     """Append hyperparameters from ``obj.model_settings`` (temperature/top_p/...)."""
@@ -135,43 +130,10 @@ def _introspect_model_settings(
     if settings is None or id(settings) in clients:
         return
     clients.add(id(settings))
-    temperature = bind_attr(
-        settings,
-        "temperature",
-        f"{component}.temperature",
-        ParameterKind.HYPERPARAM,
-        component=component,
-        bounds=(0.0, 2.0),
-    )
-    if temperature is not None:
-        params.append(temperature)
-    top_p = bind_attr(
-        settings,
-        "top_p",
-        f"{component}.top_p",
-        ParameterKind.HYPERPARAM,
-        component=component,
-        bounds=(0.0, 1.0),
-    )
-    if top_p is not None:
-        params.append(top_p)
-    # Bounded like every other framework's max_tokens: without bounds the knob
-    # has no search space at all -- ``enumerate_candidates`` collapses to the
-    # current value and the numeric proposer skips it -- so it silently sat in
-    # every report as a parameter the optimizer could never actually move.
-    max_tokens = bind_attr(
-        settings,
-        "max_tokens",
-        f"{component}.max_tokens",
-        ParameterKind.HYPERPARAM,
-        component=component,
-        bounds=(1, 32000),
-    )
-    if max_tokens is not None:
-        params.append(max_tokens)
+    params.extend(bind_hyperparams(settings, component))
 
 
-def _linked_agent(link: Any) -> Any:
+def linked_agent(link: Any) -> Any:
     """The agent behind a private reference attribute, or ``None``.
 
     The value is a weak reference (``Handoff._agent_ref``) or the agent itself
@@ -180,77 +142,53 @@ def _linked_agent(link: Any) -> Any:
     """
     try:
         target = link() if callable(link) and not hasattr(link, "instructions") else link
-        return target if target is not None and _looks_like_agent(target) else None
+        return target if target is not None and looks_like_agent(target) else None
     except Exception:
         return None
 
 
-def _introspect_agent(obj: Any, component: str, params: list[Parameter], clients: set[int]) -> None:
-    # instructions -> PROMPT, but only when it is a plain string (it may be a
-    # callable that computes instructions dynamically, which we cannot tune).
-    if isinstance(getattr(obj, "instructions", None), str):
-        prompt = bind_attr(
-            obj,
-            "instructions",
-            f"{component}.instructions",
-            ParameterKind.PROMPT,
-            component=component,
-        )
+def introspect_agent(obj: Any, component: str, params: list[Parameter], clients: set[int]) -> None:
+    """Append one agent's prompts, model, settings, tools and handoffs.
+
+    ``instructions`` is a PROMPT only when it is a plain string: it may be a
+    callable that computes the instructions per run, which cannot be tuned.
+    ``handoff_description`` is the text a *routing* agent reads when deciding
+    whether to delegate here, so in a multi-agent topology it steers routing as
+    directly as the instructions steer answers. With two or more tools, drop-one
+    candidates make tool selection a real search space; ``handoffs`` is bound as
+    the ROUTING list holding the topology.
+    """
+    for attr in ("instructions", "handoff_description"):
+        prompt = bind_text(obj, attr, component)
         if prompt is not None:
             params.append(prompt)
 
-    # handoff_description -> PROMPT. This is the text a *routing* agent reads
-    # when deciding whether to delegate here, so in a multi-agent topology it
-    # steers routing quality as directly as the instructions steer answers.
-    if isinstance(getattr(obj, "handoff_description", None), str):
-        description = bind_attr(
-            obj,
-            "handoff_description",
-            f"{component}.handoff_description",
-            ParameterKind.PROMPT,
-            component=component,
-        )
-        if description is not None:
-            params.append(description)
+    introspect_model(obj, component, params, clients)
+    introspect_model_settings(obj, component, params, clients)
 
-    _introspect_model(obj, component, params, clients)
-    _introspect_model_settings(obj, component, params, clients)
+    current_tools = getattr(obj, "tools", None)
+    candidates = (
+        tool_subset_candidates(current_tools) if isinstance(current_tools, (list, tuple)) else None
+    )
+    tools = bind_attr(
+        obj,
+        "tools",
+        f"{component}.tools",
+        ParameterKind.TOOL,
+        component=component,
+        candidates=candidates or None,
+    )
+    if tools is not None:
+        params.append(tools)
 
-    # tools -> TOOL allow-list (bind the list attribute itself). When there are
-    # >=2 tools, attach drop-one ablation candidates so tool selection is a real
-    # search space rather than a single fixed value.
-    if hasattr(obj, "tools"):
-        current_tools = getattr(obj, "tools", None)
-        candidates = (
-            tool_subset_candidates(current_tools)
-            if isinstance(current_tools, (list, tuple))
-            else None
-        )
-        tools = bind_attr(
-            obj,
-            "tools",
-            f"{component}.tools",
-            ParameterKind.TOOL,
-            component=component,
-            candidates=candidates or None,
-        )
-        if tools is not None:
-            params.append(tools)
-
-    # handoffs -> ROUTING (bind the list attribute holding the topology).
-    if hasattr(obj, "handoffs"):
-        routing = bind_attr(
-            obj,
-            "handoffs",
-            f"{component}.handoffs",
-            ParameterKind.ROUTING,
-            component=component,
-        )
-        if routing is not None:
-            params.append(routing)
+    routing = bind_attr(
+        obj, "handoffs", f"{component}.handoffs", ParameterKind.ROUTING, component=component
+    )
+    if routing is not None:
+        params.append(routing)
 
 
-def _workflow_nodes(root: Any) -> list[tuple[str, Any]]:
+def workflow_nodes(root: Any) -> list[tuple[str, Any]]:
     """Collect agents and handoff wrappers once in depth-first order."""
     nodes: list[tuple[str, Any]] = []
     visited: set[int] = set()
@@ -260,15 +198,15 @@ def _workflow_nodes(root: Any) -> list[tuple[str, Any]]:
         if obj is None or id(obj) in visited:
             continue
         visited.add(id(obj))
-        if _looks_like_handoff(obj):
-            nodes.append((f"{_slugify(obj.agent_name)}_handoff", obj))
-            pending.append(_linked_agent(getattr(obj, "_agent_ref", None)))
-        elif _looks_like_agent(obj):
-            nodes.append((_slugify(getattr(obj, "name", None)), obj))
+        if looks_like_handoff(obj):
+            nodes.append((f"{slugify(obj.agent_name)}_handoff", obj))
+            pending.append(linked_agent(getattr(obj, "_agent_ref", None)))
+        elif looks_like_agent(obj):
+            nodes.append((slugify(getattr(obj, "name", None)), obj))
             tools = getattr(obj, "tools", None)
             if isinstance(tools, (tuple, list)):
                 pending.extend(
-                    _linked_agent(getattr(t, "_agent_instance", None)) for t in reversed(tools)
+                    linked_agent(getattr(t, "_agent_instance", None)) for t in reversed(tools)
                 )
             handoffs = getattr(obj, "handoffs", None)
             if isinstance(handoffs, (tuple, list)):
@@ -276,37 +214,30 @@ def _workflow_nodes(root: Any) -> list[tuple[str, Any]]:
     return nodes
 
 
-def _introspect_handoff(wrapper: Any, component: str, params: list[Parameter]) -> None:
-    if not isinstance(getattr(wrapper, "tool_description", None), str):
-        return
-    description = bind_attr(
-        wrapper,
-        "tool_description",
-        f"{component}.tool_description",
-        ParameterKind.PROMPT,
-        component=component,
-    )
+def introspect_handoff(wrapper: Any, component: str, params: list[Parameter]) -> None:
+    """Append a ``Handoff`` wrapper's ``tool_description``, the text the routing model reads."""
+    description = bind_text(wrapper, "tool_description", component)
     if description is not None:
         params.append(description)
 
 
-def _introspect(obj: Any) -> list[Parameter]:
+def introspect(obj: Any) -> list[Parameter]:
     """Return tunable parameters for an OpenAI Agents ``Agent`` (best effort)."""
     params: list[Parameter] = []
     try:
         clients: set[int] = set()
-        for component, node in named_components(_workflow_nodes(obj)):
-            if _looks_like_handoff(node):
-                _introspect_handoff(node, component, params)
+        for component, node in named_components(workflow_nodes(obj)):
+            if looks_like_handoff(node):
+                introspect_handoff(node, component, params)
             else:
-                _introspect_agent(node, component, params, clients)
+                introspect_agent(node, component, params, clients)
     except Exception:
         # Best-effort: never raise out of an introspector.
         return params
     return params
 
 
-register("openai_agents", _predicate, _introspect)
+register("openai_agents", predicate, introspect)
 
 
-__all__ = ["_predicate", "_introspect"]
+__all__ = ["predicate", "introspect"]

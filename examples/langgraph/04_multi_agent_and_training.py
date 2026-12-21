@@ -70,18 +70,18 @@ _GEO = {"capital of france": "Paris", "capital of japan": "Tokyo", "capital of i
 _MATH = {"2+2": "4", "3*5": "15", "10-7": "3"}
 
 
-def _route(question: str) -> str:
+def route(question: str) -> str:
     return "geo" if "capital" in question.lower() else "math"
 
 
-def _geo_answer(question: str) -> str:
+def geo_answer(question: str) -> str:
     terse = "ONLY" in KNOBS.geo_prompt or "city name" in KNOBS.geo_prompt.lower()
     key = question.lower().replace("what is the ", "").strip(" ?")
     city = _GEO.get(key, "unknown")
     return city if terse else f"I believe it is {city}."
 
 
-def _math_answer(question: str) -> str:
+def math_answer(question: str) -> str:
     terse = "ONLY" in KNOBS.math_prompt or "number" in KNOBS.math_prompt.lower()
     val = _MATH.get(question.replace(" ", ""), "unknown")
     return val if terse else f"The result works out to {val}."
@@ -91,13 +91,13 @@ def build_compiled_graph() -> Any:
     """A router graph: START -> router -> (geo | math) -> END."""
 
     def router(state: dict[str, Any]) -> dict[str, Any]:
-        return {**state, "route": _route(state["question"])}
+        return {**state, "route": route(state["question"])}
 
     def geo(state: dict[str, Any]) -> dict[str, Any]:
-        return {**state, "answer": _geo_answer(state["question"])}
+        return {**state, "answer": geo_answer(state["question"])}
 
     def math(state: dict[str, Any]) -> dict[str, Any]:
-        return {**state, "answer": _math_answer(state["question"])}
+        return {**state, "answer": math_answer(state["question"])}
 
     builder = StateGraph(dict)
     builder.add_node("router", router)
@@ -115,7 +115,7 @@ def run(question: str) -> str:
     return build_compiled_graph().invoke({"question": question})["answer"]
 
 
-def _extract_fence(prompt: str, label: str) -> str:
+def extract_fence(prompt: str, label: str) -> str:
     start, end = prompt.find(f"<{label}>"), prompt.find(f"</{label}>")
     return "" if start == -1 or end == -1 else prompt[start + len(label) + 2 : end].strip()
 
@@ -129,7 +129,7 @@ def adversarial_judge_stub(prompt: str, system: str | None = None) -> str:
             '{"tools": [{"name": "unit_converter", "description": "convert units", '
             '"rationale": "several failures involved unit mismatches"}]}'
         )
-    response = _extract_fence(prompt, "response")  # grading request
+    response = extract_fence(prompt, "response")  # grading request
     score = 9 if response and " " not in response else 2
     return f'{{"score": {score}, "pass": {str(score >= 6).lower()}, "reasoning": "auto"}}'
 

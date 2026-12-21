@@ -11,7 +11,7 @@ import importlib.util
 import pytest
 
 from adapt_agent.optimization.introspection import detect, introspect
-from adapt_agent.optimization.introspection.langgraph import _predicate
+from adapt_agent.optimization.introspection.langgraph import predicate
 from adapt_agent.optimization.parameters import ParameterKind
 
 
@@ -42,7 +42,7 @@ class FakeCompiledGraph:
         return state
 
 
-def _make_graph() -> FakeCompiledGraph:
+def make_graph() -> FakeCompiledGraph:
     node = FakeNode(
         FakeRunnable(
             system_prompt="You are a careful researcher.",
@@ -53,7 +53,7 @@ def _make_graph() -> FakeCompiledGraph:
 
 
 def test_detect_routes_to_langgraph() -> None:
-    assert detect(_make_graph()) == "langgraph"
+    assert detect(make_graph()) == "langgraph"
 
 
 def test_model_top_p_bound_when_present() -> None:
@@ -72,7 +72,7 @@ def test_model_top_p_bound_when_present() -> None:
 
 
 def test_predicate_false_for_unrelated_object() -> None:
-    assert _predicate(object()) is False
+    assert predicate(object()) is False
     assert detect(object()) is None
 
 
@@ -88,14 +88,15 @@ def test_predicate_false_for_crewai_like_object() -> None:
         def kickoff(self):  # pragma: no cover - never called
             return None
 
-    assert _predicate(FakeCrew()) is False
+    assert predicate(FakeCrew()) is False
     assert detect(FakeCrew()) != "langgraph"
 
 
 def test_predicate_false_for_microsoft_chat_agent_like_object() -> None:
-    # A Microsoft Agent Framework ``ChatAgent`` carries ``instructions`` +
-    # ``chat_client`` + a callable ``run``; the langgraph introspector (registered
-    # earlier) must never hijack it via its ``invoke``/``nodes`` shape.
+    """A Microsoft Agent Framework ``ChatAgent`` carries ``instructions`` +
+    ``chat_client`` + a callable ``run``; the langgraph introspector (registered
+    earlier) must never hijack it via its ``invoke``/``nodes`` shape."""
+
     class FakeChatAgent:
         def __init__(self) -> None:
             self.instructions = "be helpful"
@@ -108,12 +109,12 @@ def test_predicate_false_for_microsoft_chat_agent_like_object() -> None:
         def run(self, *a, **k):  # pragma: no cover - never called
             return None
 
-    assert _predicate(FakeChatAgent()) is False
+    assert predicate(FakeChatAgent()) is False
     assert detect(FakeChatAgent()) != "langgraph"
 
 
 def test_introspect_emits_expected_params() -> None:
-    params = {p.name: p for p in introspect(_make_graph())}
+    params = {p.name: p for p in introspect(make_graph())}
 
     assert "researcher.system_prompt" in params
     assert params["researcher.system_prompt"].kind is ParameterKind.PROMPT
@@ -129,7 +130,7 @@ def test_introspect_emits_expected_params() -> None:
 
 
 def test_prompt_setter_round_trips() -> None:
-    graph = _make_graph()
+    graph = make_graph()
     params = {p.name: p for p in introspect(graph)}
     prompt = params["researcher.system_prompt"]
 
@@ -263,12 +264,9 @@ def test_a_real_compiled_graph_yields_tunable_parameters() -> None:
 
 
 # -- prebuilt agents: the prompt, model and tools live in closures --------------
-#
-# ``create_react_agent`` and ``create_agent`` are the most common LangGraph
-# agents and, being closures over their configuration, introspected to nothing.
 
 
-def _recording_model():
+def recording_model():
     """An offline chat model that records the messages and tool names it is given."""
     pytest.importorskip("langchain_core")
     from langchain_core.language_models.chat_models import BaseChatModel
@@ -298,7 +296,7 @@ def _recording_model():
     return model
 
 
-def _two_tools():
+def two_tools():
     pytest.importorskip("langchain_core")
     from langchain_core.tools import tool
 
@@ -315,10 +313,10 @@ def _two_tools():
     return [fetch, delete_db]
 
 
-def _prebuilt_agent(kind: str, model):
+def prebuilt_agent(kind: str, model):
     import warnings
 
-    tools = _two_tools()
+    tools = two_tools()
     if kind == "react":
         prebuilt = pytest.importorskip("langgraph.prebuilt")
         with warnings.catch_warnings():  # create_react_agent is deprecated upstream
@@ -332,8 +330,8 @@ def _prebuilt_agent(kind: str, model):
 def test_a_prebuilt_agent_prompt_and_model_are_tunable_and_reach_the_model(kind: str) -> None:
     import asyncio
 
-    model = _recording_model()
-    graph = _prebuilt_agent(kind, model)
+    model = recording_model()
+    graph = prebuilt_agent(kind, model)
     assert detect(graph) == "langgraph"
 
     params = {p.name.split(".", 1)[1]: p for p in introspect(graph)}
@@ -357,8 +355,8 @@ def test_a_prebuilt_agent_prompt_and_model_are_tunable_and_reach_the_model(kind:
 
 @pytest.mark.parametrize("kind", ["react", "create_agent"])
 def test_a_failed_prebuilt_prompt_write_raises_and_changes_nothing(kind: str) -> None:
-    model = _recording_model()
-    graph = _prebuilt_agent(kind, model)
+    model = recording_model()
+    graph = prebuilt_agent(kind, model)
     prompt = next(p for p in introspect(graph) if p.name.endswith("system_prompt"))
     assert prompt.setter is not None
     with pytest.raises(TypeError):
@@ -368,8 +366,8 @@ def test_a_failed_prebuilt_prompt_write_raises_and_changes_nothing(kind: str) ->
 
 
 def test_create_agent_tool_list_can_be_narrowed_and_the_model_sees_it() -> None:
-    model = _recording_model()
-    graph = _prebuilt_agent("create_agent", model)
+    model = recording_model()
+    graph = prebuilt_agent("create_agent", model)
     tools = next(p for p in introspect(graph) if p.kind is ParameterKind.TOOL)
     assert tools.optimizable
     assert [t.name for t in tools.read()] == ["fetch", "delete_db"]
@@ -390,7 +388,7 @@ def test_create_agent_tool_list_can_be_narrowed_and_the_model_sees_it() -> None:
 
 def test_create_react_agent_tools_are_reported_but_not_writable() -> None:
     """Its tool schemas are baked into the bound model, so narrowing would half-apply."""
-    graph = _prebuilt_agent("react", _recording_model())
+    graph = prebuilt_agent("react", recording_model())
     tools = next(p for p in introspect(graph) if p.kind is ParameterKind.TOOL)
     assert [t.name for t in tools.read()] == ["fetch", "delete_db"]
     assert not tools.optimizable

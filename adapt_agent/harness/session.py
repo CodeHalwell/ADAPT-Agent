@@ -188,24 +188,19 @@ class Session:
         self._messages: tuple[Message, ...] = tuple(messages_from_dicts(messages))
         self._last: RunResult | None = None
         self._lock = threading.Lock()
-        # The taint the conversation carries (see adapt_agent.harness.taint).
-        # ``None`` is unknown: messages given here have no record of what they
-        # read, so the next run judges them from what they hold.
+        # ``None`` when unknown: messages given here are judged by the next run from what they hold.
         self._taint: Carried | None = None if self._messages else CLEAN
-        self._state: dict[str, Any] = _checked_state(state)
+        self._state: dict[str, Any] = checked_state(state)
         # The store the session is kept in, and its key there (see open).
         self._store: Store | None = None
         self._key: str | None = None
-        # The record this object last read from its store, or wrote there:
-        # what a resume expects the store to keep (see _take_up).
+        # The record last read from the store or written there, as a resume expects it (_take_up).
         self._kept: dict[str, Any] | None = None
         # The run the session holds paused, waiting for a person (see resume).
         self._paused: Checkpoint | None = None
-        # The id of a run of the session that raised, whose checkpoint the
-        # agent's store keeps, to carry on with resume (see _after_failure).
+        # The id of a run that raised, whose checkpoint resume carries on (see _after_failure).
         self._failed: str | None = None
-        # Which session this is, saved with it: part of the digest each of its
-        # runs' checkpoints carries (see _digest).
+        # Which session this is: part of the digest its runs' checkpoints carry (see _digest).
         self._id = uuid.uuid4().hex
 
     def __repr__(self) -> str:
@@ -273,7 +268,7 @@ class Session:
         """
         with self._busy():
             if self._store is not None:
-                self._put(self._data((), CLEAN, _checked_state(self._state)), None)
+                self._put(self._data((), CLEAN, checked_state(self._state)), None)
             self._messages = ()
             self._last = None
             self._taint = CLEAN
@@ -298,14 +293,14 @@ class Session:
                 the run failed; the session has not moved on.
         """
         # Imported here: the agent module imports this one.
-        from adapt_agent.harness.agent import _run_to_completion
+        from adapt_agent.harness.agent import run_to_completion
 
         with self._busy():
             self._not_paused()
-            working = _checked_state(self._state)
+            working = checked_state(self._state)
             origin = self._origin()
             try:
-                result = _run_to_completion(
+                result = run_to_completion(
                     lambda: loop.run(
                         self.agent,
                         input_data,
@@ -326,7 +321,7 @@ class Session:
         """Async twin of :meth:`run`."""
         with self._busy():
             self._not_paused()
-            working = _checked_state(self._state)
+            working = checked_state(self._state)
             origin = self._origin()
             try:
                 result = await loop.run(
@@ -356,11 +351,10 @@ class Session:
         that pauses is held as :meth:`run` holds one, with its full record."""
         with self._busy():
             self._not_paused()
-            working = _checked_state(self._state)
+            working = checked_state(self._state)
             origin = self._origin()
             try:
-                # Closed here, inside the lock: left to the garbage collector, the
-                # run would carry on (its tools included) after the lock was free.
+                # Closed inside the lock: left to the collector, the run would outlive it.
                 async with contextlib.aclosing(
                     loop.stream(
                         self.agent,
@@ -433,14 +427,14 @@ class Session:
             SessionSaveError: As for :meth:`run`.
         """
         # Imported here: the agent module imports this one.
-        from adapt_agent.harness.agent import _run_to_completion
+        from adapt_agent.harness.agent import run_to_completion
 
         with self._busy():
             held, working = self._to_resume(checkpoint)
             origin = self._origin()
             kept = self._take_up(decisions, results)
             try:
-                result = _run_to_completion(
+                result = run_to_completion(
                     lambda: loop.resume(
                         self.agent,
                         held,
@@ -555,7 +549,7 @@ class Session:
                 one this session can carry on.
         """
         if checkpoint is None and self._paused is not None:
-            return self._paused, _checked_state(self._state)
+            return self._paused, checked_state(self._state)
         if checkpoint is None:
             if self._failed is None:
                 raise ValueError("this session has no paused run, nor a failed one, to resume")
@@ -583,7 +577,7 @@ class Session:
                 "stands: it is another session's, or this session has moved on (or its state "
                 "has changed) since"
             )
-        return checkpoint, _checked_state(checkpoint.state().state)
+        return checkpoint, checked_state(checkpoint.state().state)
 
     def _take_up(
         self, decisions: Mapping[str, bool] | None, results: Mapping[str, Any] | None
@@ -626,7 +620,7 @@ class Session:
         taken = self._data(
             self._messages,
             self._taint,
-            _checked_state(self._state),
+            checked_state(self._state),
             Checkpoint(claimed(record, origin=None, state=None)),
         )
         if not swap(self._store, self._key, kept, taken):
@@ -671,7 +665,7 @@ class Session:
             "id": self._id,
             "messages": [message.to_dict() for message in self._messages],
             "taint": None if self._taint is None else to_data(self._taint),
-            "state": _checked_state(self._state),
+            "state": checked_state(self._state),
         }
         return hashlib.sha256(encode(data).encode("utf-8")).hexdigest()
 
@@ -705,7 +699,7 @@ class Session:
             paused = checkpoint if checkpoint.pending else None
             failed = None if paused is not None else checkpoint.run_id
             if self._store is not None and self._key is not None:
-                state = _checked_state(self._state)
+                state = checked_state(self._state)
                 record = self._data(self._messages, self._taint, state, paused, failed)
                 self._store.put(self._key, record)
                 self._kept = record
@@ -734,8 +728,8 @@ class Session:
         is checked first, then a session in a store is saved; only then does
         the session take on the run, so it never holds what the store does not.
         """
-        state = _checked_state(working)  # a tool may have left a value JSON cannot hold
-        paused = _paused_in(result)
+        state = checked_state(working)  # a tool may have left a value JSON cannot hold
+        paused = paused_in(result)
         if self._store is not None:
             carried = (result.taint_level, tuple(result.taint_sources))
             self._put(self._data(tuple(result.messages), carried, state, paused), result)
@@ -795,7 +789,7 @@ class Session:
                     f"a session can be forked at 0 to {len(messages)} messages, not at {at!r}"
                 )
             kept = messages[:end]
-            unanswered = _unanswered(kept)
+            unanswered = unanswered_calls(kept)
             if unanswered:
                 names = ", ".join(repr(call.name) for call in unanswered)
                 raise ValueError(
@@ -837,7 +831,7 @@ class Session:
                 for a number that is not finite).
         """
         return self._data(
-            self._messages, self._taint, _checked_state(self._state), self._paused, self._failed
+            self._messages, self._taint, checked_state(self._state), self._paused, self._failed
         )
 
     def _data(
@@ -879,31 +873,13 @@ class Session:
         carry on with. It may be a different model: provider blocks from
         another provider are dropped when the history is sent.
         """
-        if not isinstance(data, Mapping) or data.get("format") != SESSION_FORMAT:
-            raise ValueError(f"not a saved session: expected format {SESSION_FORMAT!r}")
-        version = data.get("version")
-        if version != SESSION_VERSION:
-            raise ValueError(
-                f"saved session version {version!r} is not supported; this release reads "
-                f"version {SESSION_VERSION}"
-            )
-        messages = data.get("messages")
-        if not isinstance(messages, list):
-            raise ValueError("a saved session needs a list of messages")
+        messages = saved_messages(data)
         state = data.get("state", {})
         try:
-            state = _checked_state(state)
+            state = checked_state(state)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"a saved session's state is malformed: {exc}") from exc
-        paused = None
-        if "paused" in data:
-            try:
-                paused = Checkpoint(data["paused"])
-            except ValueError as exc:
-                raise ValueError(f"a saved session's paused run is malformed: {exc}") from exc
-        failed = data.get("failed")
-        if failed is not None and (not isinstance(failed, str) or not failed or paused):
-            raise ValueError("a saved session's failed run must be a run id, with no paused run")
+        paused, failed = saved_runs(data)
         identity = data.get("id")
         if identity is not None and (not isinstance(identity, str) or not identity):
             raise ValueError("a saved session's id must be text")
@@ -1008,7 +984,38 @@ class Session:
         self._kept = record
 
 
-def _paused_in(result: RunResult) -> Checkpoint | None:
+def saved_messages(data: Any) -> list[Any]:
+    """The messages of saved session ``data``, once its format and version are checked."""
+    if not isinstance(data, Mapping) or data.get("format") != SESSION_FORMAT:
+        raise ValueError(f"not a saved session: expected format {SESSION_FORMAT!r}")
+    version = data.get("version")
+    if version != SESSION_VERSION:
+        raise ValueError(
+            f"saved session version {version!r} is not supported; this release reads "
+            f"version {SESSION_VERSION}"
+        )
+    messages = data.get("messages")
+    if not isinstance(messages, list):
+        raise ValueError("a saved session needs a list of messages")
+    return messages
+
+
+def saved_runs(data: Mapping[str, Any]) -> tuple[Checkpoint | None, str | None]:
+    """The run saved session ``data`` holds paused, and the id of the run that
+    raised in it, if either; it cannot hold both."""
+    paused = None
+    if "paused" in data:
+        try:
+            paused = Checkpoint(data["paused"])
+        except ValueError as exc:
+            raise ValueError(f"a saved session's paused run is malformed: {exc}") from exc
+    failed = data.get("failed")
+    if failed is not None and (not isinstance(failed, str) or not failed or paused):
+        raise ValueError("a saved session's failed run must be a run id, with no paused run")
+    return paused, failed
+
+
+def paused_in(result: RunResult) -> Checkpoint | None:
     """The paused run ``result`` holds, for the session to hold; ``None`` for
     a run that ended."""
     if result.stop_reason != AWAITING_APPROVAL:
@@ -1018,7 +1025,7 @@ def _paused_in(result: RunResult) -> Checkpoint | None:
     return result.checkpoint
 
 
-def _checked_state(state: Mapping[str, Any] | None) -> dict[str, Any]:
+def checked_state(state: Mapping[str, Any] | None) -> dict[str, Any]:
     """A fresh copy of a session's state, checked to hold only what JSON can."""
     if state is None:
         return {}
@@ -1028,7 +1035,7 @@ def _checked_state(state: Mapping[str, Any] | None) -> dict[str, Any]:
     return checked
 
 
-def _unanswered(messages: Sequence[Message]) -> list[ToolUseBlock]:
+def unanswered_calls(messages: Sequence[Message]) -> list[ToolUseBlock]:
     """The tool calls in ``messages`` that no later message in it answers."""
     pending: list[ToolUseBlock] = []
     for message in messages:

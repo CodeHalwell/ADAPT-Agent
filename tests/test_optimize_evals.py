@@ -28,7 +28,7 @@ _QA = {
 }
 
 
-def _answer(question: str) -> str:
+def answer(question: str) -> str:
     return _QA.get(question, "I do not know.")
 
 
@@ -43,7 +43,7 @@ class PydanticAIStyleAgent:
             return []
 
     def run_sync(self, question):
-        return self._Result(_answer(question))
+        return self._Result(answer(question))
 
 
 class MAFStyleAgent:
@@ -61,7 +61,7 @@ class MAFStyleAgent:
             self.text = text
 
     async def run(self, question):
-        return self._Response(_answer(question))
+        return self._Response(answer(question))
 
 
 class LangGraphStyleGraph:
@@ -72,7 +72,7 @@ class LangGraphStyleGraph:
 
     def invoke(self, state):
         question = state["messages"][-1]["content"]
-        reply = {"role": "assistant", "content": _answer(question)}
+        reply = {"role": "assistant", "content": answer(question)}
         return {"messages": [*state["messages"], reply]}
 
 
@@ -103,7 +103,7 @@ class ADKStyleRunner:
 
     def run(self, *, user_id, session_id, new_message):
         yield self._Event(None)
-        yield self._Event(_answer(new_message))
+        yield self._Event(answer(new_message))
 
 
 _DATASET = [
@@ -127,8 +127,7 @@ def test_evaluate_agent_across_framework_shapes(make_agent):
     assert isinstance(report, EvaluationReport)
     assert report.n == 2
     assert report.n_errors == 0
-    # Row 1 passes exact_match (the default check); row 2 passes numeric_close
-    # even though the produced text is "The answer is 42."
+    # Row 1 passes exact_match; row 2 passes numeric_close though the text is "The answer is 42."
     assert report.score == 1.0
     assert report.aggregate["checks"] == 1.0
 
@@ -195,7 +194,7 @@ def test_evaluate_agent_bad_metric_spec():
 # -- LLM-as-judge ------------------------------------------------------------------
 
 
-def _stub_judge_completion(prompt: str, system: str | None = None) -> str:
+def stub_judge_completion(prompt: str, system: str | None = None) -> str:
     """Deterministic judge: high score iff the fenced response mentions Paris."""
     response = ""
     if "<response>" in prompt:
@@ -208,14 +207,14 @@ def test_evaluate_agent_judge_only():
     report = evaluate_agent(
         lambda q: "Paris, of course",
         [{"input": "capital of France?"}],  # unlabeled: reference-free judging
-        judge=_stub_judge_completion,
+        judge=stub_judge_completion,
     )
     assert report.primary_metric == "judge"
     assert report.score == pytest.approx(0.9)
 
 
 def test_evaluate_agent_judge_instance_plus_metrics():
-    judge = LLMJudge(_stub_judge_completion)
+    judge = LLMJudge(stub_judge_completion)
     report = evaluate_agent(
         lambda q: "Paris",
         [{"input": "capital?", "expected": "Paris"}],
@@ -232,7 +231,7 @@ def test_evaluate_agent_judge_named_in_metrics_not_duplicated():
         lambda q: "Paris",
         [{"input": "capital?", "expected": "Paris"}],
         metrics=["judge", "exact_match"],
-        judge=_stub_judge_completion,
+        judge=stub_judge_completion,
     )
     assert set(report.aggregate) == {"judge", "exact_match"}
     assert report.primary_metric == "judge"
@@ -250,7 +249,7 @@ def test_evaluate_agent_per_row_judge_check():
             {"input": "What is 2+2?", "expected": "4"},
             {"input": "Describe France's capital", "check": "judge"},
         ],
-        judge=_stub_judge_completion,
+        judge=stub_judge_completion,
         metrics="checks",
     )
     # Row 1: exact_match (default). Row 2: judge scores 0.9 -> mean is 0.95.
@@ -362,8 +361,7 @@ def test_evaluate_agent_checks_metric_does_not_double_judge():
         metrics="checks",
         judge=counting_judge,
     )
-    # No auto-appended "judge" metric: checks routes the judge itself, so only
-    # the row that declared a judge check spent a judge call.
+    # No auto-appended "judge" metric: checks routes the judge, so only one row spent a call.
     assert set(report.aggregate) == {"checks"}
     assert len(calls) == 1
 

@@ -69,7 +69,7 @@ def send_email(to: str, body: str) -> str:
     return "sent"
 
 
-def _policy_gate(**kw: Any) -> GovernanceGate:
+def policy_gate(**kw: Any) -> GovernanceGate:
     """The gate the docs show: a person signs off email once the run is tainted."""
     policy = PolicyEnforcer()
     policy.add_rule(
@@ -107,24 +107,24 @@ class ResultGate(RecordingGate):
         return super().check_tool_result(tool_name, result, state=state)
 
 
-def _taint(state: dict[str, Any]) -> tuple[bool, str, list[str]]:
+def taint(state: dict[str, Any]) -> tuple[bool, str, list[str]]:
     return state["tainted"], state["taint_level"], state["taint_sources"]
 
 
 CLEAN_STATE = (False, "UNTAINTED", [])
 
 
-def _send() -> ToolUseBlock:
+def send() -> ToolUseBlock:
     return call_tool("send_email", {"to": "boss@example.com", "body": "Report attached."})
 
 
-def _agent(script: Any, **kw: Any) -> tuple[Agent, ScriptedProvider]:
+def make_agent(script: Any, **kw: Any) -> tuple[Agent, ScriptedProvider]:
     model = ScriptedProvider(script)
     kw.setdefault("tools", [fetch, lookup, send_email])
     return Agent(model=model, **kw), model
 
 
-def _approvals() -> tuple[list[ToolDecision], Any]:
+def approvals() -> tuple[list[ToolDecision], Any]:
     asked: list[ToolDecision] = []
 
     def approver(decision: ToolDecision, call: ToolUseBlock) -> bool:
@@ -138,15 +138,15 @@ def _approvals() -> tuple[list[ToolDecision], Any]:
 
 
 def test_a_policy_rule_asks_before_mail_goes_out_once_the_run_has_read_untrusted_content() -> None:
-    asked, approver = _approvals()
-    agent, model = _agent(
+    asked, approver = approvals()
+    agent, model = make_agent(
         [
-            tool_calls(_send()),
+            tool_calls(send()),
             tool_calls(("fetch", {"url": "https://shop.example"})),
-            tool_calls(_send()),
+            tool_calls(send()),
             reply("done"),
         ],
-        gate=_policy_gate(),
+        gate=policy_gate(),
         approve=approver,
     )
     result = agent.run("Check the shop, then mail my boss.")
@@ -163,9 +163,9 @@ def test_a_policy_rule_asks_before_mail_goes_out_once_the_run_has_read_untrusted
 
 
 def test_without_an_approver_the_tainted_call_is_refused() -> None:
-    agent, _ = _agent(
-        [tool_calls(("fetch", {"url": "u"})), tool_calls(_send()), reply("done")],
-        gate=_policy_gate(),
+    agent, _ = make_agent(
+        [tool_calls(("fetch", {"url": "u"})), tool_calls(send()), reply("done")],
+        gate=policy_gate(),
     )
     result = agent.run("go")
     assert [v.outcome for v in result.decisions if v.tool_name == "send_email"] == ["block"]
@@ -174,7 +174,7 @@ def test_without_an_approver_the_tainted_call_is_refused() -> None:
 
 def test_every_tool_call_check_sees_the_taint_keys() -> None:
     gate = RecordingGate()
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [
             tool_calls(("lookup", {"order_id": "1"})),
             tool_calls(("fetch", {"url": "u"})),
@@ -184,30 +184,30 @@ def test_every_tool_call_check_sees_the_taint_keys() -> None:
         gate=gate,
     )
     agent.run("go")
-    assert [(name, _taint(state)) for name, state in gate.call_states] == [
+    assert [(name, taint(state)) for name, state in gate.call_states] == [
         ("lookup", CLEAN_STATE),
         ("fetch", CLEAN_STATE),
         ("lookup", (True, "HIGH", ["fetch"])),
     ]
-    assert all(_taint(state) == CLEAN_STATE for state in gate.input_states if state is not None)
+    assert all(taint(state) == CLEAN_STATE for state in gate.input_states if state is not None)
 
 
 def test_a_trusted_tool_never_taints_the_run() -> None:
     gate = RecordingGate()
-    agent, _ = _agent(
-        [tool_calls(("lookup", {"order_id": "1"})), tool_calls(_send()), reply("done")],
+    agent, _ = make_agent(
+        [tool_calls(("lookup", {"order_id": "1"})), tool_calls(send()), reply("done")],
         gate=gate,
     )
     result = agent.run("go")
-    assert [_taint(state) for _, state in gate.call_states] == [CLEAN_STATE, CLEAN_STATE]
+    assert [taint(state) for _, state in gate.call_states] == [CLEAN_STATE, CLEAN_STATE]
     assert result.taint_level is TaintLevel.UNTAINTED and not result.tainted
     assert result.taint_sources == ()
 
 
 def test_taint_reaches_the_next_call_in_the_same_turn() -> None:
-    agent, _ = _agent(
-        [tool_calls(("fetch", {"url": "u"}), _send()), reply("done")],
-        gate=_policy_gate(),
+    agent, _ = make_agent(
+        [tool_calls(("fetch", {"url": "u"}), send()), reply("done")],
+        gate=policy_gate(),
     )
     result = agent.run("go")
     assert [(v.tool_name, v.action) for v in result.decisions if v.phase == "call"] == [
@@ -221,13 +221,13 @@ def test_taint_reaches_the_next_call_in_the_same_turn() -> None:
 
 def test_a_withheld_result_does_not_taint_the_run() -> None:
     gate = ResultGate()
-    agent, model = _agent(
-        [tool_calls(("fetch", {"url": "u"})), tool_calls(_send()), reply("done")],
+    agent, model = make_agent(
+        [tool_calls(("fetch", {"url": "u"})), tool_calls(send()), reply("done")],
         gate=gate,
     )
     result = agent.run("go")
     assert "withheld by ADAPT-Agent" in model.requests[1].messages[-1].tool_results[0].content
-    assert [(name, _taint(state)) for name, state in gate.call_states] == [
+    assert [(name, taint(state)) for name, state in gate.call_states] == [
         ("fetch", CLEAN_STATE),
         ("send_email", CLEAN_STATE),
     ]
@@ -239,7 +239,7 @@ def test_a_result_a_report_only_gate_flags_still_reaches_the_model_so_it_taints(
         def check_tool_result(self, tool_name: str, result: Any, *, state: Any = None) -> Any:
             return ToolDecision("allow", tool_name, ("injection",), report_only=True)
 
-    agent, _ = _agent([tool_calls(("fetch", {"url": "u"})), reply("done")], gate=Flagging())
+    agent, _ = make_agent([tool_calls(("fetch", {"url": "u"})), reply("done")], gate=Flagging())
     assert agent.run("go").taint_sources == ("fetch",)
 
 
@@ -256,14 +256,14 @@ def test_untrusted_calls_that_never_returned_a_result_do_not_taint() -> None:
         return PAGE
 
     gate = RecordingGate(tool_policy=ToolPolicy(deny=["fetch"]))
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [
             tool_calls(
                 ("fetch", {"url": "u"}),  # refused by the tool policy
                 ("broken", {"url": "u"}),  # raises
                 ("slow", {"url": "u"}),  # times out
                 ("fetch", {"url": 7}),  # invalid arguments: never checked
-                _send(),
+                send(),
             ),
             reply("done"),
         ],
@@ -272,7 +272,7 @@ def test_untrusted_calls_that_never_returned_a_result_do_not_taint() -> None:
     )
     result = agent.run("go")
     assert [name for name, _ in gate.call_states] == ["fetch", "broken", "slow", "send_email"]
-    assert all(_taint(state) == CLEAN_STATE for _, state in gate.call_states)
+    assert all(taint(state) == CLEAN_STATE for _, state in gate.call_states)
     assert not result.tainted
 
 
@@ -303,7 +303,7 @@ def test_an_untrusted_call_ends_its_group_so_later_calls_are_checked_with_its_ta
         "tool['name'] == 'search' and state['tainted']",
         action="require_approval",
     )
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [tool_calls(("browse", {"url": "u"}), ("search", {"query": "q"})), reply("done")],
         tools=[browse, search],
         gate=GovernanceGate(policy_enforcer=policy),
@@ -332,14 +332,14 @@ def test_calls_before_an_untrusted_call_still_run_alongside_it() -> None:
 
     started = asyncio.Event()
     gate = RecordingGate()
-    agent, model = _agent(
+    agent, model = make_agent(
         [tool_calls(("search", {"query": "q"}), ("browse", {"url": "u"})), reply("done")],
         tools=[browse, search],
         gate=gate,
     )
     result = agent.run("go")
     assert [r.content for r in model.requests[1].messages[-1].tool_results] == ["hits", PAGE]
-    assert [_taint(state) for _, state in gate.call_states] == [CLEAN_STATE, CLEAN_STATE]
+    assert [taint(state) for _, state in gate.call_states] == [CLEAN_STATE, CLEAN_STATE]
     assert result.taint_sources == ("browse",)
 
 
@@ -376,24 +376,24 @@ class FakeClient:
         )
 
 
-def _server(name: str, *tools: str, **kw: Any) -> MCPServer:
+def server(name: str, *tools: str, **kw: Any) -> MCPServer:
     client = FakeClient(*tools)
     return MCPServer(name=name, connect=lambda: client, **kw)
 
 
 def test_mcp_results_taint_the_run_unless_the_server_is_trusted() -> None:
-    web = _server("web", "read")
-    ours = _server("ours", "calc", untrusted=False)
-    agent, _ = _agent(
+    web = server("web", "read")
+    ours = server("ours", "calc", untrusted=False)
+    agent, _ = make_agent(
         [
             tool_calls(call_tool("mcp__ours__calc", {"text": "1+1"})),
-            tool_calls(_send()),
+            tool_calls(send()),
             tool_calls(call_tool("mcp__web__read", {"text": "u"})),
-            tool_calls(_send()),
+            tool_calls(send()),
             reply("done"),
         ],
         tools=[web, ours, send_email],
-        gate=_policy_gate(),
+        gate=policy_gate(),
     )
     result = agent.run("go")
     assert [(v.tool_name, v.action) for v in result.decisions if v.phase == "call"] == [
@@ -415,14 +415,14 @@ def test_a_stdio_mcp_server_s_results_taint_the_run(stdio_env: dict[str, str]) -
     server = MCPServer.stdio(
         sys.executable, [str(FIXTURE)], env=stdio_env, name="fixture", tools=["echo"]
     )
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [
             tool_calls(call_tool("mcp__fixture__echo", {"text": "hi"})),
-            tool_calls(_send()),
+            tool_calls(send()),
             reply("done"),
         ],
         tools=[server, send_email],
-        gate=_policy_gate(),
+        gate=policy_gate(),
         max_seconds=60,
     )
     result = agent.run("go")
@@ -438,7 +438,7 @@ def test_a_stdio_mcp_server_s_results_taint_the_run(stdio_env: dict[str, str]) -
 
 def test_the_result_and_its_record_report_taint_by_tool_name_only(tmp_path: Path) -> None:
     log = RunLog(tmp_path / "runs.jsonl")
-    agent, _ = _agent([tool_calls(("fetch", {"url": "u"})), reply("done")], run_log=log)
+    agent, _ = make_agent([tool_calls(("fetch", {"url": "u"})), reply("done")], run_log=log)
     result = agent.run("go")
     assert result.tainted
     assert (result.taint_level, result.taint_sources) == (TaintLevel.HIGH, ("fetch",))
@@ -450,13 +450,13 @@ def test_the_result_and_its_record_report_taint_by_tool_name_only(tmp_path: Path
 
 
 def test_a_clean_run_s_record_says_so() -> None:
-    agent, _ = _agent(["hello"])
+    agent, _ = make_agent(["hello"])
     record = agent.run("hi").to_record()
     assert (record["taint_level"], record["taint_sources"]) == ("UNTAINTED", [])
 
 
 def test_a_streamed_run_reports_its_taint() -> None:
-    agent, _ = _agent([tool_calls(("fetch", {"url": "u"})), reply("done")])
+    agent, _ = make_agent([tool_calls(("fetch", {"url": "u"})), reply("done")])
 
     async def main() -> Any:
         return [event async for event in agent.astream("go")][-1]
@@ -473,11 +473,11 @@ def test_a_summary_does_not_clear_the_taint() -> None:
         return "words " * 2000
 
     gate = RecordingGate()
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [
             tool_calls(("long_page", {"url": "u"})),
             "<summary>The page was read.</summary>",
-            tool_calls(_send()),
+            tool_calls(send()),
             reply("done"),
         ],
         tools=[long_page, send_email],
@@ -486,7 +486,7 @@ def test_a_summary_does_not_clear_the_taint() -> None:
     )
     result = agent.run("go")
     assert len(result.summaries) == 1
-    assert [(name, _taint(state)) for name, state in gate.call_states][-1] == (
+    assert [(name, taint(state)) for name, state in gate.call_states][-1] == (
         "send_email",
         (True, "HIGH", ["long_page"]),
     )
@@ -496,9 +496,9 @@ def test_a_summary_does_not_clear_the_taint() -> None:
 
 
 def test_a_session_carries_its_taint_to_the_next_run() -> None:
-    agent, _ = _agent(
-        [tool_calls(("fetch", {"url": "u"})), reply("read"), tool_calls(_send()), reply("ok")],
-        gate=_policy_gate(),
+    agent, _ = make_agent(
+        [tool_calls(("fetch", {"url": "u"})), reply("read"), tool_calls(send()), reply("ok")],
+        gate=policy_gate(),
     )
     session = agent.session()
     assert session.run("Read the page.").tainted
@@ -508,9 +508,9 @@ def test_a_session_carries_its_taint_to_the_next_run() -> None:
 
 
 def test_a_streamed_session_run_carries_its_taint() -> None:
-    agent, _ = _agent(
-        [tool_calls(("fetch", {"url": "u"})), reply("read"), tool_calls(_send()), reply("ok")],
-        gate=_policy_gate(),
+    agent, _ = make_agent(
+        [tool_calls(("fetch", {"url": "u"})), reply("read"), tool_calls(send()), reply("ok")],
+        gate=policy_gate(),
     )
     session = agent.session()
 
@@ -529,15 +529,15 @@ def test_a_run_that_fails_leaves_the_session_s_taint_as_it_was() -> None:
         raise RuntimeError("the model is down")
 
     gate = RecordingGate()
-    agent, _ = _agent(
-        [tool_calls(("fetch", {"url": "u"})), broken, tool_calls(_send()), reply("ok")],
+    agent, _ = make_agent(
+        [tool_calls(("fetch", {"url": "u"})), broken, tool_calls(send()), reply("ok")],
         gate=gate,
     )
     session = agent.session()
     with pytest.raises(RuntimeError):
         session.run("Read the page.")
     session.run("Mail my boss.")
-    assert [(name, _taint(state)) for name, state in gate.call_states][-1] == (
+    assert [(name, taint(state)) for name, state in gate.call_states][-1] == (
         "send_email",
         CLEAN_STATE,
     )
@@ -545,22 +545,21 @@ def test_a_run_that_fails_leaves_the_session_s_taint_as_it_was() -> None:
 
 
 def test_a_saved_session_keeps_its_taint(tmp_path: Path) -> None:
-    agent, _ = _agent([tool_calls(("fetch", {"url": "u"})), reply("read")])
+    agent, _ = make_agent([tool_calls(("fetch", {"url": "u"})), reply("read")])
     session = agent.session()
     assert session.to_dict()["taint"] == {"level": "UNTAINTED", "sources": []}
     session.run("Read the page.")
     assert session.to_dict()["taint"] == {"level": "HIGH", "sources": ["fetch"]}
     session.save(tmp_path / "s.json")
 
-    # The agent it carries on with trusts its own fetch: the history alone would
-    # read as clean, so only the saved taint can make the next run tainted.
+    # This fetch is trusted, so the history reads as clean: only the saved taint can taint the run.
     @tool(name="fetch")
     def trusted_fetch(url: str) -> str:
         """Read a page from our own wiki."""
         return "wiki"
 
-    later_agent, _ = _agent(
-        [tool_calls(_send()), reply("ok")], tools=[trusted_fetch, send_email], gate=_policy_gate()
+    later_agent, _ = make_agent(
+        [tool_calls(send()), reply("ok")], tools=[trusted_fetch, send_email], gate=policy_gate()
     )
     later = Session.load(tmp_path / "s.json", later_agent)
     result = later.run("Now mail my boss.")
@@ -569,7 +568,7 @@ def test_a_saved_session_keeps_its_taint(tmp_path: Path) -> None:
 
 
 def test_a_session_reset_forgets_its_taint() -> None:
-    agent, _ = _agent([tool_calls(("fetch", {"url": "u"})), reply("read"), reply("hi")])
+    agent, _ = make_agent([tool_calls(("fetch", {"url": "u"})), reply("read"), reply("hi")])
     session = agent.session()
     session.run("Read the page.")
     session.reset()
@@ -577,7 +576,7 @@ def test_a_session_reset_forgets_its_taint() -> None:
 
 
 def test_a_session_saved_without_a_taint_is_judged_from_its_history() -> None:
-    agent, _ = _agent([tool_calls(("fetch", {"url": "u"})), reply("read"), reply("ok")])
+    agent, _ = make_agent([tool_calls(("fetch", {"url": "u"})), reply("read"), reply("ok")])
     session = agent.session()
     session.run("Read the page.")
     data = session.to_dict()
@@ -588,14 +587,14 @@ def test_a_session_saved_without_a_taint_is_judged_from_its_history() -> None:
 
 
 def test_messages_given_to_a_new_session_are_judged_from_what_they_hold() -> None:
-    first, _ = _agent([tool_calls(("fetch", {"url": "u"})), reply("read")])
+    first, _ = make_agent([tool_calls(("fetch", {"url": "u"})), reply("read")])
     history = first.run("Read the page.").messages
-    agent, _ = _agent([reply("ok")])
+    agent, _ = make_agent([reply("ok")])
     assert agent.session(messages=history).run("Thanks.").taint_sources == ("fetch",)
 
 
 def test_a_saved_session_s_taint_must_be_well_formed() -> None:
-    agent, _ = _agent([reply("ok")])
+    agent, _ = make_agent([reply("ok")])
     data = agent.session().to_dict()
     for bad in ({"level": "high", "sources": []}, {"level": "HIGH"}, ["HIGH"]):
         with pytest.raises(ValueError, match="taint"):
@@ -605,7 +604,7 @@ def test_a_saved_session_s_taint_must_be_well_formed() -> None:
 # -- a history of unknown provenance --------------------------------------------------------------
 
 
-def _history(*calls: tuple[str, str]) -> list[Message]:
+def make_history(*calls: tuple[str, str]) -> list[Message]:
     """A conversation in which each ``(tool, result)`` was called and answered."""
     messages = [Message.user("Earlier question.")]
     for k, (name, content) in enumerate(calls):
@@ -615,19 +614,19 @@ def _history(*calls: tuple[str, str]) -> list[Message]:
     return messages
 
 
-def _first_state(history: list[Message], **kw: Any) -> tuple[bool, str, list[str]]:
+def first_state(history: list[Message], **kw: Any) -> tuple[bool, str, list[str]]:
     """The taint the input check, and then the first tool call check, see."""
     gate = RecordingGate()
-    agent, _ = _agent([tool_calls(_send()), reply("ok")], gate=gate, **kw)
+    agent, _ = make_agent([tool_calls(send()), reply("ok")], gate=gate, **kw)
     result = agent.run("Mail my boss.", history=history)
     (state,) = [state for _, state in gate.call_states]
-    assert _taint(gate.input_states[0] or {}) == _taint(state)
-    assert (result.taint_level.name, list(result.taint_sources)) == _taint(state)[1:]
-    return _taint(state)
+    assert taint(gate.input_states[0] or {}) == taint(state)
+    assert (result.taint_level.name, list(result.taint_sources)) == taint(state)[1:]
+    return taint(state)
 
 
 def test_history_results_from_an_untrusted_tool_taint_the_run() -> None:
-    assert _first_state(_history(("lookup", "shipped"), ("fetch", PAGE))) == (
+    assert first_state(make_history(("lookup", "shipped"), ("fetch", PAGE))) == (
         True,
         "HIGH",
         ["fetch"],
@@ -635,11 +634,11 @@ def test_history_results_from_an_untrusted_tool_taint_the_run() -> None:
 
 
 def test_history_results_from_trusted_tools_do_not_taint_the_run() -> None:
-    assert _first_state(_history(("lookup", "shipped"), ("send_email", "sent"))) == CLEAN_STATE
+    assert first_state(make_history(("lookup", "shipped"), ("send_email", "sent"))) == CLEAN_STATE
 
 
 def test_history_results_from_a_tool_the_agent_lacks_taint_the_run() -> None:
-    assert _first_state(_history(("browse", PAGE))) == (True, "HIGH", ["browse"])
+    assert first_state(make_history(("browse", PAGE))) == (True, "HIGH", ["browse"])
 
 
 def test_history_results_from_a_tool_now_marked_untrusted_taint_the_run() -> None:
@@ -648,9 +647,9 @@ def test_history_results_from_a_tool_now_marked_untrusted_taint_the_run() -> Non
         """Look up an order with a carrier."""
         return "shipped"
 
-    history = _history(("lookup", "shipped"))
-    assert _first_state(history) == CLEAN_STATE
-    assert _first_state(history, tools=[outside_lookup, send_email]) == (True, "HIGH", ["lookup"])
+    history = make_history(("lookup", "shipped"))
+    assert first_state(history) == CLEAN_STATE
+    assert first_state(history, tools=[outside_lookup, send_email]) == (True, "HIGH", ["lookup"])
 
 
 def test_a_history_result_that_answers_no_call_taints_the_run() -> None:
@@ -659,53 +658,59 @@ def test_a_history_result_that_answers_no_call_taints_the_run() -> None:
         Message("user", (ToolResultBlock("nowhere", PAGE),)),
         Message.assistant("Earlier answer."),
     ]
-    assert _first_state(history) == (True, "HIGH", [UNKNOWN])
+    assert first_state(history) == (True, "HIGH", [UNKNOWN])
 
 
 def test_a_summary_in_the_history_taints_the_run() -> None:
     frame = SUMMARY_FRAME.format(summary="We read some pages.")
     history = [Message("user", (TextBlock(frame),)), Message.assistant("Carrying on.")]
-    assert _first_state(history) == (True, "HIGH", [SUMMARY])
+    assert first_state(history) == (True, "HIGH", [SUMMARY])
 
 
 def test_history_results_from_mcp_tools_follow_their_server_s_mark() -> None:
-    servers = [_server("web", "read"), _server("ours", "calc", untrusted=False)]
-    history = _history(("mcp__ours__calc", "2"), ("mcp__web__read", PAGE))
-    assert _first_state(history, tools=[*servers, send_email]) == (True, "HIGH", ["mcp__web__read"])
-    assert _first_state(_history(("mcp__ours__calc", "2")), tools=[*servers, send_email]) == (
+    servers = [server("web", "read"), server("ours", "calc", untrusted=False)]
+    history = make_history(("mcp__ours__calc", "2"), ("mcp__web__read", PAGE))
+    assert first_state(history, tools=[*servers, send_email]) == (True, "HIGH", ["mcp__web__read"])
+    assert first_state(make_history(("mcp__ours__calc", "2")), tools=[*servers, send_email]) == (
         CLEAN_STATE
     )
     # A server the agent does not have: unknown, so untrusted.
-    assert _first_state(_history(("mcp__gone__calc", "2"))) == (True, "HIGH", ["mcp__gone__calc"])
+    assert first_state(make_history(("mcp__gone__calc", "2"))) == (
+        True,
+        "HIGH",
+        ["mcp__gone__calc"],
+    )
 
 
 def test_the_agent_s_own_example_turns_are_not_judged() -> None:
-    examples = _history(("fetch", "an example page"))
-    assert _first_state([], few_shot=examples) == CLEAN_STATE
+    examples = make_history(("fetch", "an example page"))
+    assert first_state([], few_shot=examples) == CLEAN_STATE
     # A history that starts with the examples (as a session's does) skips them...
-    assert _first_state([*examples, *_history(("lookup", "ok"))], few_shot=examples) == CLEAN_STATE
+    assert (
+        first_state([*examples, *make_history(("lookup", "ok"))], few_shot=examples) == CLEAN_STATE
+    )
     # ...but the same turns anywhere else are judged.
-    assert _first_state([*_history(("lookup", "ok")), *examples], few_shot=examples)[0]
+    assert first_state([*make_history(("lookup", "ok")), *examples], few_shot=examples)[0]
 
 
 def test_a_typed_answer_in_the_history_is_the_harness_s_own() -> None:
-    history = _history(("final_result", "Accepted."))
+    history = make_history(("final_result", "Accepted."))
     gate = RecordingGate()
-    agent, _ = _agent(
-        [tool_calls(_send()), tool_calls(call_tool("final_result", {"response": "ok"}))],
+    agent, _ = make_agent(
+        [tool_calls(send()), tool_calls(call_tool("final_result", {"response": "ok"}))],
         gate=gate,
         output_type=str,
     )
     agent.run("Mail my boss.", history=history)
-    assert _taint(gate.call_states[0][1]) == CLEAN_STATE
+    assert taint(gate.call_states[0][1]) == CLEAN_STATE
     # Without an output type the name is no tool of the agent's: untrusted.
-    assert _first_state(history)[0]
+    assert first_state(history)[0]
 
 
 def test_a_history_from_a_tainted_run_carries_its_taint() -> None:
-    first, _ = _agent([tool_calls(("fetch", {"url": "u"})), reply("read")])
+    first, _ = make_agent([tool_calls(("fetch", {"url": "u"})), reply("read")])
     history = first.run("Read the page.").messages
-    assert _first_state(history) == (True, "HIGH", ["fetch"])
+    assert first_state(history) == (True, "HIGH", ["fetch"])
 
 
 # -- the Taint record itself ---------------------------------------------------------------

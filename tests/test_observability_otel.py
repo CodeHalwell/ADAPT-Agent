@@ -58,7 +58,7 @@ from opentelemetry.trace import StatusCode  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def _otel_sdk_enabled(monkeypatch):
+def otel_sdk_enabled(monkeypatch):
     """Keep the SDK switched on for these tests whatever the process says.
 
     ``OTEL_SDK_DISABLED`` is read when a ``TracerProvider`` is built and turns
@@ -79,7 +79,7 @@ def otel():
     return observer, framework, exporter
 
 
-def _by_name(exporter):
+def by_name(exporter):
     return {span.name: span for span in exporter.get_finished_spans()}
 
 
@@ -91,7 +91,7 @@ def test_a_governance_span_nests_under_the_frameworks_current_span(otel):
         # The framework's context is restored once the trace ends.
         assert otel_trace.get_current_span() is outer
 
-    spans = _by_name(exporter)
+    spans = by_name(exporter)
     gov = spans["invoke_agent billing"]
     assert gov.parent.span_id == spans["invoke_agent framework"].context.span_id
     assert gov.attributes[sc.GEN_AI_OPERATION_NAME] == "invoke_agent"
@@ -112,7 +112,7 @@ def test_spans_opened_during_a_trace_nest_under_the_governance_span(otel):
     with framework.start_as_current_span("model call"):
         pass
     observer.end_trace("t1")
-    spans = _by_name(exporter)
+    spans = by_name(exporter)
     assert spans["model call"].parent.span_id == spans["invoke_agent a"].context.span_id
     assert otel_trace.get_current_span() is otel_trace.INVALID_SPAN
 
@@ -123,7 +123,7 @@ def test_an_explicit_parent_trace_is_the_parent_span(otel):
     observer.start_trace("inner", "worker", "execute", parent_id="outer")
     observer.end_trace("inner")
     observer.end_trace("outer")
-    spans = _by_name(exporter)
+    spans = by_name(exporter)
     assert spans["invoke_agent worker"].parent.span_id == (
         spans["invoke_agent planner"].context.span_id
     )
@@ -138,7 +138,7 @@ def test_a_blocked_run_is_an_error_span_with_threats_and_events(otel):
         status="error",
         error=SecurityBlockedError("Output blocked", ["firewall", "policy:no_pii"]),
     )
-    span = _by_name(exporter)["invoke_agent billing"]
+    span = by_name(exporter)["invoke_agent billing"]
     assert span.status.status_code is StatusCode.ERROR
     assert span.status.description == "SecurityBlockedError: firewall, policy:no_pii"
     assert span.attributes[sc.ERROR_TYPE] == "SecurityBlockedError"
@@ -154,7 +154,7 @@ def test_an_error_without_an_exception_uses_the_conventions_fallback_type(otel):
     observer, _framework, exporter = otel
     observer.start_trace("t1", "a", "op")
     observer.end_trace("t1", status="error", result="boom")
-    span = _by_name(exporter)["invoke_agent a"]
+    span = by_name(exporter)["invoke_agent a"]
     assert span.status.status_code is StatusCode.ERROR
     assert span.attributes[sc.ERROR_TYPE] == sc.ERROR_TYPE_OTHER
 
@@ -163,7 +163,7 @@ def test_report_only_threats_do_not_make_an_error_span(otel):
     observer, _framework, exporter = otel
     observer.start_trace("t1", "a", "op")
     observer.end_trace("t1", threats=["firewall"], report_only=True)
-    span = _by_name(exporter)["invoke_agent a"]
+    span = by_name(exporter)["invoke_agent a"]
     assert span.status.status_code is StatusCode.UNSET
     assert span.attributes[sc.ADAPT_REPORT_ONLY] is True
     assert span.attributes[sc.ADAPT_DECISION] == "allow"
@@ -174,7 +174,7 @@ def test_a_refusal_is_a_zero_length_error_span(otel):
     with framework.start_as_current_span("request"):
         observer.record_refusal("billing", "execute", ["prompt_injection"], stage="input")
         assert otel_trace.get_current_span().name == "request"  # refusal never activates
-    spans = _by_name(exporter)
+    spans = by_name(exporter)
     span = spans["invoke_agent billing"]
     assert span.parent.span_id == spans["request"].context.span_id
     assert span.status.status_code is StatusCode.ERROR
@@ -198,7 +198,7 @@ def test_tool_spans_follow_the_genai_conventions(otel):
     )
     observer.end_trace("run")
 
-    spans = _by_name(exporter)
+    spans = by_name(exporter)
     run = spans["invoke_agent billing"]
     search = spans["execute_tool search"]
     shell = spans["execute_tool shell"]
@@ -238,7 +238,7 @@ def test_chat_spans_follow_the_genai_conventions(otel):
             raise RuntimeError("overloaded: prompt was 'my card is 4111 1111 1111 1111'")
     observer.end_trace("run")
 
-    spans = _by_name(exporter)
+    spans = by_name(exporter)
     run = spans["invoke_agent billing"]
     chat = spans["chat model-a"]
     failed = spans["generate_content model-g"]
@@ -266,15 +266,19 @@ def test_chat_spans_follow_the_genai_conventions(otel):
     assert "hi" not in str(dict(chat.attributes))
 
 
-def test_a_chat_span_gives_the_error_message_only_when_asked_to(otel):
+@pytest.mark.parametrize("kind", ["chat_span", "tool_span"])
+def test_a_span_gives_the_error_message_only_when_asked_to(otel, kind):
+    """A tool's error can quote its arguments, as a provider's can quote the prompt."""
     observer, _framework, exporter = otel
-    observer.record_error_messages = True
-    with pytest.raises(RuntimeError):
-        with observer.chat_span("billing", "model-a"):
-            raise RuntimeError("overloaded\n" + "x" * 5000)
-    (span,) = exporter.get_finished_spans()
-    assert span.status.description.startswith("overloaded\\n")
-    assert len(span.status.description) <= observer.max_error_length
+    for wanted in (False, True):
+        observer.record_error_messages = wanted
+        with pytest.raises(RuntimeError):
+            with getattr(observer, kind)("billing", "name"):
+                raise RuntimeError("overloaded\n" + "x" * 5000)
+    by_default, asked_for = (span.status.description for span in exporter.get_finished_spans())
+    assert by_default == "RuntimeError"
+    assert asked_for.startswith("overloaded\\n")
+    assert len(asked_for) <= observer.max_error_length
 
 
 def test_span_content_is_escaped_and_capped(otel):
@@ -322,6 +326,9 @@ def test_an_evicted_active_trace_ends_its_span(otel):
 
 
 def test_a_failing_span_processor_never_fails_the_request():
+    """Whether the SDK swallows the processor error or it reaches the observer
+    (and is counted there), the run itself is recorded and nothing raised."""
+
     class Exploding(SimpleSpanProcessor):
         def on_end(self, span):
             raise RuntimeError("exporter down")
@@ -331,8 +338,6 @@ def test_a_failing_span_processor_never_fails_the_request():
     observer = AgentObserver(otel=provider.get_tracer("t"))
     observer.start_trace("t", "a", "op")
     observer.end_trace("t")
-    # Whether the SDK swallows the processor error or it reaches the observer
-    # (and is counted there), the run itself is recorded and nothing raised.
     assert observer.get_traces()[0]["status"] == "completed"
 
 
@@ -380,7 +385,7 @@ def test_the_integrations_traced_helper_nests_under_the_framework(otel):
         with pytest.raises(ValueError):
             with traced(observer, "worker", "hook"):
                 raise ValueError("bad")
-    spans = _by_name(exporter)
+    spans = by_name(exporter)
     gov = spans["invoke_agent worker"]
     assert gov.parent.span_id == spans["invoke_agent native"].context.span_id
     assert gov.status.status_code is StatusCode.ERROR
@@ -402,7 +407,7 @@ def test_a_governed_adapter_parents_the_frameworks_spans(otel, mode):
         agent.execute(payload)
     else:
         asyncio.run(agent.aexecute(payload))
-    spans = _by_name(exporter)
+    spans = by_name(exporter)
     assert spans["graph step"].parent.span_id == spans["invoke_agent lg"].context.span_id
 
 

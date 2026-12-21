@@ -26,7 +26,7 @@ from adapt_agent.integrations import langgraph as lg
 from adapt_agent.security import Firewall
 
 
-def _firewall() -> Firewall:
+def firewall() -> Firewall:
     fw = Firewall()
     fw.add_blocked_pattern(r"SECRET-\d+")
     return fw
@@ -46,7 +46,7 @@ class _Request:
         return new
 
 
-def _governor(gate: GovernanceGate, **kw: Any) -> Any:
+def governor(gate: GovernanceGate, **kw: Any) -> Any:
     options = {"on_tool_violation": "raise", "approvals": True, "approval_args": True}
     options.update(kw)
     return lg._ToolGovernor(gate, observer=None, **options)
@@ -76,14 +76,14 @@ def _governor(gate: GovernanceGate, **kw: Any) -> Any:
     ],
 )
 def test_resume_values_are_parsed_strictly(answer, kind):
-    assert lg._parse_decision(answer)[0] == kind
+    assert lg.parse_decision(answer)[0] == kind
 
 
 def test_an_ask_without_langgraph_fails_closed():
     gate = GovernanceGate(tool_policy=ToolPolicy(require_approval=["wire"]))
     ran: list[str] = []
     with pytest.raises(SecurityBlockedError, match="refused") as info:
-        _governor(gate).wrap(_Request("wire", {}), lambda r: ran.append("ran"))
+        governor(gate).wrap(_Request("wire", {}), lambda r: ran.append("ran"))
     assert ran == [] and info.value.threats == ["tool:approval:wire"]
 
 
@@ -91,27 +91,27 @@ def test_a_denied_call_raises_before_the_handler():
     gate = GovernanceGate(tool_policy=ToolPolicy(deny=["rm"]))
     ran: list[str] = []
     with pytest.raises(SecurityBlockedError):
-        _governor(gate).wrap(_Request("rm", {}), lambda r: ran.append("ran"))
+        governor(gate).wrap(_Request("rm", {}), lambda r: ran.append("ran"))
 
     async def handler(r: Any) -> None:
         ran.append("ran")
 
     with pytest.raises(SecurityBlockedError):
-        asyncio.run(_governor(gate).awrap(_Request("rm", {}), handler))
+        asyncio.run(governor(gate).awrap(_Request("rm", {}), handler))
     assert ran == []
 
 
 def test_a_poisoned_result_raises_in_raise_mode():
-    gate = GovernanceGate(firewall=_firewall())
+    gate = GovernanceGate(firewall=firewall())
     with pytest.raises(SecurityBlockedError, match="withheld"):
-        _governor(gate).wrap(_Request("fetch", {}), lambda r: "SECRET-1")
+        governor(gate).wrap(_Request("fetch", {}), lambda r: "SECRET-1")
 
 
 def test_report_only_runs_and_returns_everything():
     gate = GovernanceGate(
-        firewall=_firewall(), tool_policy=ToolPolicy(deny=["rm"]), block_on_violation=False
+        firewall=firewall(), tool_policy=ToolPolicy(deny=["rm"]), block_on_violation=False
     )
-    assert _governor(gate).wrap(_Request("rm", {"a": "SECRET-1"}), lambda r: "SECRET-2") == (
+    assert governor(gate).wrap(_Request("rm", {"a": "SECRET-1"}), lambda r: "SECRET-2") == (
         "SECRET-2"
     )
 
@@ -132,10 +132,10 @@ def test_tool_wrapper_returns_the_toolnode_keywords():
 def test_approval_request_carries_labels_not_withheld_content():
     gate = GovernanceGate(tool_policy=ToolPolicy(require_approval=["wire"]), agent_id="pay")
     decision = gate.check_tool_call("wire", {"to": "acme"})
-    value = _governor(gate)._approval_request({"name": "wire", "args": {"to": "acme"}}, decision)
+    value = governor(gate)._approval_request({"name": "wire", "args": {"to": "acme"}}, decision)
     assert value["type"] == "tool_approval" and value["threats"] == ["tool:approval:wire"]
     assert value["agent_id"] == "pay" and value["description"] == decision.reason
-    hidden = _governor(gate, approval_args=False)._approval_request(
+    hidden = governor(gate, approval_args=False)._approval_request(
         {"name": "wire", "args": {"to": "acme"}}, decision
     )
     assert "acme" not in repr(hidden)
@@ -216,7 +216,7 @@ def test_governance_hooks_accept_a_tool_policy():
 
 def test_screen_stream_refuses_a_model_it_cannot_tag():
     with pytest.raises(TypeError, match="screen_stream"):
-        lg._without_token_stream(object())
+        lg.without_token_stream(object())
 
 
 def test_previous_model_turns_are_screened_by_text_only():
@@ -225,7 +225,7 @@ def test_previous_model_turns_are_screened_by_text_only():
         content = "earlier answer"
         tool_calls = [{"args": {"k": "SECRET-1"}}]
 
-    assert lg._screenable(["user text", _AI()]) == ["user text", "earlier answer"]
+    assert lg.screenable(["user text", _AI()]) == ["user text", "earlier answer"]
 
 
 # -- lazy imports ---------------------------------------------------------------------
@@ -318,7 +318,7 @@ def test_a_resume_is_judged_against_the_checkpointed_state():
         # No config: no thread to read, so the rule cannot pass (fail closed).
         agent.execute(resume)
     with pytest.raises(SecurityBlockedError, match="Input blocked by security"):
-        LangGraphAdapter(firewall=_firewall()).wrap_agent(graph).execute(
+        LangGraphAdapter(firewall=firewall()).wrap_agent(graph).execute(
             Command(resume={"type": "respond", "message": "SECRET-3"}), config=config
         )
 
@@ -345,7 +345,7 @@ class _StreamingGraph:
 
 def test_stream_catches_a_pattern_split_across_tokens():
     items = [(_Chunk("SEC", "m1"), {}), (_Chunk("RET-7", "m1"), {}), (_Chunk("bye", "m2"), {})]
-    agent = LangGraphAdapter(firewall=_firewall()).wrap_agent(_StreamingGraph(items))
+    agent = LangGraphAdapter(firewall=firewall()).wrap_agent(_StreamingGraph(items))
     released: list[Any] = []
     with pytest.raises(SecurityBlockedError):
         for item in agent.stream({"messages": []}, stream_mode="messages"):
@@ -355,7 +355,7 @@ def test_stream_catches_a_pattern_split_across_tokens():
 
 def test_stream_releases_clean_messages_in_order():
     items = [(_Chunk("he", "m1"), {}), (_Chunk("llo", "m1"), {}), (_Chunk("bye", "m2"), {})]
-    agent = LangGraphAdapter(firewall=_firewall()).wrap_agent(_StreamingGraph(items))
+    agent = LangGraphAdapter(firewall=firewall()).wrap_agent(_StreamingGraph(items))
     assert list(agent.stream({"messages": []}, stream_mode="messages")) == items
 
 
@@ -371,13 +371,13 @@ def test_stream_item_shapes_for_modes_subgraphs_and_v2():
         ),
         ({"stream_mode": "updates"}, {"model": {"messages": ["SECRET-1"]}}),
     ):
-        agent = LangGraphAdapter(firewall=_firewall()).wrap_agent(_StreamingGraph([item]))
+        agent = LangGraphAdapter(firewall=firewall()).wrap_agent(_StreamingGraph([item]))
         with pytest.raises(SecurityBlockedError):
             list(agent.stream({"messages": []}, **kwargs))
 
 
 def test_astream_screens_and_input_is_screened_before_the_graph_starts():
-    agent = LangGraphAdapter(firewall=_firewall()).wrap_agent(
+    agent = LangGraphAdapter(firewall=firewall()).wrap_agent(
         _StreamingGraph([{"model": {"messages": ["SECRET-1"]}}])
     )
 
@@ -399,7 +399,7 @@ def test_astream_screens_and_input_is_screened_before_the_graph_starts():
 
 def test_stream_report_only_releases_everything():
     items = [{"model": {"messages": ["SECRET-1"]}}]
-    agent = LangGraphAdapter(firewall=_firewall(), block_on_violation=False).wrap_agent(
+    agent = LangGraphAdapter(firewall=firewall(), block_on_violation=False).wrap_agent(
         _StreamingGraph(items)
     )
     assert list(agent.stream({"messages": []}, stream_mode="updates")) == items
@@ -438,8 +438,8 @@ class _Marked(_Chunk):
     chunk_position = "last"
 
 
-def _stream(items: list[Any], **kw: Any) -> tuple[list[Any], BaseException | None]:
-    agent = LangGraphAdapter(firewall=_firewall()).wrap_agent(_StreamingGraph(items))
+def stream(items: list[Any], **kw: Any) -> tuple[list[Any], BaseException | None]:
+    agent = LangGraphAdapter(firewall=firewall()).wrap_agent(_StreamingGraph(items))
     released: list[Any] = []
     try:
         for item in agent.stream({"messages": []}, **kw):
@@ -452,7 +452,7 @@ def _stream(items: list[Any], **kw: Any) -> tuple[list[Any], BaseException | Non
 def test_interleaved_messages_are_each_screened_whole():
     """Chunks of two messages interleave when nodes, or model calls, run in parallel."""
     items = [(_Chunk("SEC", "a"), {}), (_Chunk("hello", "b"), {}), (_Chunk("RET-7", "a"), {})]
-    released, blocked = _stream(items, stream_mode="messages")
+    released, blocked = stream(items, stream_mode="messages")
     assert blocked is not None
     assert released == [], "half of a blocked message reached the consumer"
 
@@ -460,7 +460,7 @@ def test_interleaved_messages_are_each_screened_whole():
 def test_interleaved_clean_messages_are_released_in_arrival_order():
     items = [(_Chunk("he", "a"), {}), (_Chunk("wor", "b"), {}), (_Chunk("llo", "a"), {})]
     items.append((_Chunk("ld", "b"), {}))
-    assert _stream(items, stream_mode="messages") == (items, None)
+    assert stream(items, stream_mode="messages") == (items, None)
 
 
 def test_a_non_message_event_does_not_release_an_unfinished_message():
@@ -469,14 +469,14 @@ def test_a_non_message_event_does_not_release_an_unfinished_message():
         ("custom", {"progress": 1}),
         ("messages", (_Chunk("RET-7", "a"), {"langgraph_node": "model"})),
     ]
-    released, blocked = _stream(items, stream_mode=["messages", "custom"])
+    released, blocked = stream(items, stream_mode=["messages", "custom"])
     assert blocked is not None and released == []
 
 
 def test_a_marked_final_chunk_releases_its_message_without_waiting_for_the_end():
     first = [(_Chunk("he", "a"), {}), (_Marked("llo", "a"), {})]
     poisoned = [(_Chunk("SEC", "b"), {}), (_Chunk("RET-7", "b"), {})]
-    released, blocked = _stream(first + poisoned, stream_mode="messages")
+    released, blocked = stream(first + poisoned, stream_mode="messages")
     # Message `a` was complete and clean, so it was delivered before `b` blocked.
     assert released == first and blocked is not None
 
@@ -484,7 +484,7 @@ def test_a_marked_final_chunk_releases_its_message_without_waiting_for_the_end()
 def test_an_unfinished_message_holds_back_what_arrived_after_it():
     """Order is kept: a finished message does not overtake an earlier open one."""
     items = [(_Chunk("SEC", "a"), {}), (_Marked("fine", "b"), {}), (_Chunk("RET-7", "a"), {})]
-    released, blocked = _stream(items, stream_mode="messages")
+    released, blocked = stream(items, stream_mode="messages")
     assert released == [] and blocked is not None
 
 
@@ -493,7 +493,7 @@ def test_an_updates_event_finishes_the_message_its_node_produced():
     chunk_b = ("messages", (_Chunk("SEC", "b"), {"langgraph_node": "other"}))
     update = ("updates", {"model": {"messages": []}})
     tail = ("messages", (_Chunk("RET-7", "b"), {"langgraph_node": "other"}))
-    released, blocked = _stream(
+    released, blocked = stream(
         [chunk_a, update, chunk_b, tail], stream_mode=["messages", "updates"]
     )
     # `model` finished, so `a` and the update are out; `other` never did, and is blocked.
@@ -505,7 +505,7 @@ def test_a_values_event_finishes_every_open_message_in_its_namespace():
     values = ("values", {"messages": []})
     later = ("messages", (_Chunk("SEC", "b"), {}))
     tail = ("messages", (_Chunk("RET-7", "b"), {}))
-    released, blocked = _stream([chunk, values, later, tail], stream_mode=["messages", "values"])
+    released, blocked = stream([chunk, values, later, tail], stream_mode=["messages", "values"])
     assert released == [chunk, values] and blocked is not None
 
 
@@ -516,7 +516,7 @@ def test_a_whole_message_is_complete_on_arrival():
 
     whole = (ToolMessage("42 rows", "t1"), {})
     poisoned = [(_Chunk("SEC", "b"), {}), (_Chunk("RET-7", "b"), {})]
-    released, blocked = _stream([whole, *poisoned], stream_mode="messages")
+    released, blocked = stream([whole, *poisoned], stream_mode="messages")
     assert released == [whole] and blocked is not None
 
 
@@ -526,7 +526,7 @@ def test_a_finish_reason_marks_the_last_chunk():
 
     first = [(_Chunk("he", "a"), {}), (Finished("llo", "a"), {})]
     rest = [(_Chunk("SEC", "b"), {}), (_Chunk("RET-7", "b"), {})]
-    released, blocked = _stream(first + rest, stream_mode="messages")
+    released, blocked = stream(first + rest, stream_mode="messages")
     assert released == first and blocked is not None
 
 
@@ -546,7 +546,7 @@ def test_a_pattern_split_across_tool_call_argument_fragments_is_caught():
         (_ToolChunk("m", {"name": "search", "args": '{"q":"SEC', "id": "c1", "index": 0}), {}),
         (_ToolChunk("m", {"name": None, "args": 'RET-7"}', "id": None, "index": 0}), {}),
     ]
-    released, blocked = _stream(items, stream_mode="messages")
+    released, blocked = stream(items, stream_mode="messages")
     assert blocked is not None and released == []
 
 
@@ -555,7 +555,7 @@ def test_clean_tool_call_arguments_are_released():
         (_ToolChunk("m", {"name": "search", "args": '{"q":"wea', "id": "c1", "index": 0}), {}),
         (_ToolChunk("m", {"name": None, "args": 'ther"}', "id": None, "index": 0}), {}),
     ]
-    assert _stream(items, stream_mode="messages") == (items, None)
+    assert stream(items, stream_mode="messages") == (items, None)
 
 
 def test_parallel_tool_calls_are_assembled_separately():
@@ -578,11 +578,11 @@ def test_parallel_tool_calls_are_assembled_separately():
             {},
         ),
     ]
-    assert _stream(items, stream_mode="messages") == (items, None)
+    assert stream(items, stream_mode="messages") == (items, None)
 
 
 def test_tool_call_fragments_without_an_index_are_grouped_by_id():
-    from adapt_agent.adapters.langgraph import _tool_call_arguments
+    from adapt_agent.adapters.langgraph import tool_call_arguments
 
     class Piece:  # an object-shaped fragment, as some integrations emit
         def __init__(self, args: Any, id: Any):
@@ -593,5 +593,5 @@ def test_tool_call_fragments_without_an_index_are_grouped_by_id():
         _ToolChunk("m", {"args": "cd", "id": "c1"}, {"args": None, "id": "c2"}),
     ]
     chunks[1].tool_call_chunks.append(Piece("z", "c2"))
-    assert _tool_call_arguments(chunks) == ["abcd", "xyz"]
-    assert _tool_call_arguments([_Chunk("text", "m")]) == []
+    assert tool_call_arguments(chunks) == ["abcd", "xyz"]
+    assert tool_call_arguments([_Chunk("text", "m")]) == []

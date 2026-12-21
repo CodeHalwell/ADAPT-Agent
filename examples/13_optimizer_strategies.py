@@ -19,7 +19,10 @@ ticket-triage agent and runs each strategy against it.
 
 Every optimizer accepts a change only when its per-row gain over the current
 best is statistically significant (a paired test), so the dataset has to be
-large enough for a real gain to show -- see ``TRAIN_TICKETS``.
+large enough for a real gain to show. That is why there are eighteen training
+tickets and nine held out, three labels each: a knob that fixes one label fixes
+a third of the rows, and two rows out of six is a coin-flip-sized gain
+(p=0.25) where six out of eighteen is not (p=0.016).
 
 Everything is deterministic and offline: no API key, no network.
 
@@ -50,11 +53,7 @@ from adapt_agent.optimization import (
 
 logging.getLogger("adapt_agent").setLevel(logging.ERROR)
 
-#: Eighteen training tickets and nine held out, three labels each. The size is
-#: not decoration: every optimizer accepts a change only when its per-row gain
-#: is statistically significant, and a knob that fixes one label fixes a third
-#: of the rows -- two rows out of six is a coin-flip-sized gain (p=0.25), six
-#: out of eighteen is not (p=0.016).
+#: Eighteen training tickets and nine held out; the module docstring says why so many.
 TRAIN_TICKETS = {
     "I was charged twice this month": "billing",
     "Refund has not arrived": "billing",
@@ -101,12 +100,8 @@ BASELINE = {
 HONEST_PROMPTS = ["Help the customer.", "Classify the ticket. Reply with a single label."]
 
 
-def build_agent(
-    *, memorised_prompt: bool = False, start: dict | None = None
-) -> tuple[dict, OptimizableAgent]:
-    """A triage agent whose behaviour depends on four live knobs.
-
-    The "model" is a deterministic stand-in with realistic failure modes:
+def triage(ticket: str, state: dict) -> str:
+    """The "model": a deterministic stand-in with realistic failure modes.
 
     * without a prompt asking for a single label it rambles;
     * above temperature 0.5 it mislabels shipping tickets;
@@ -114,20 +109,27 @@ def build_agent(
       some worked examples first;
     * one prompt has simply memorised the training tickets.
     """
+    label = TICKETS[ticket]
+    prompt = state["prompt"]
+    if prompt == "MEMORISED ANSWERS":
+        return label if ticket in TRAIN else "billing"
+    if "single label" not in prompt.lower():
+        return f"This looks like a {label} problem to me."
+    if state["temperature"] > 0.5 and label == "shipping":
+        return "billing"
+    if label == "technical" and state["model"] == "small" and not state["few_shot"]:
+        return "billing"
+    return label
+
+
+def build_agent(
+    *, memorised_prompt: bool = False, start: dict | None = None
+) -> tuple[dict, OptimizableAgent]:
+    """A triage agent whose behaviour depends on four live knobs (see ``triage``)."""
     state = {**BASELINE, **(start or {})}
 
     def run(ticket: str) -> str:
-        label = TICKETS[ticket]
-        prompt = state["prompt"]
-        if prompt == "MEMORISED ANSWERS":
-            return label if ticket in TRAIN else "billing"
-        if "single label" not in prompt.lower():
-            return f"This looks like a {label} problem to me."
-        if state["temperature"] > 0.5 and label == "shipping":
-            return "billing"
-        if label == "technical" and state["model"] == "small" and not state["few_shot"]:
-            return "billing"
-        return label
+        return triage(ticket, state)
 
     def knob(name: str, kind: ParameterKind, **space) -> Parameter:
         return Parameter(
@@ -185,6 +187,11 @@ def search_space() -> None:
 
 
 def strategies() -> None:
+    """Run each strategy from the same baseline, then few-shot where it helps.
+
+    Few-shot earns its place when the prompt and temperature are already right
+    and you cannot afford the large model: demonstrations close the gap.
+    """
     print("\n== 2-7. One agent, six strategies (each starts from the same baseline) ==")
     train = dataset(TRAIN)
     runs = {
@@ -206,8 +213,7 @@ def strategies() -> None:
         "  agent already answers correctly, and this baseline answers none."
     )
 
-    # Where few-shot earns its place: the prompt and temperature are already
-    # right and you cannot afford the large model. Demonstrations close the gap.
+    # Where few-shot earns its place: everything else right, but only the small model.
     state, agent = build_agent(start={"prompt": HONEST_PROMPTS[1], "temperature": 0.0})
     next(p for p in agent.parameters if p.name == "triage.model").mutable = False
     result = BootstrapFewShotOptimizer(harness(), seed=0, max_evals=10).optimize(agent, train)
@@ -215,13 +221,17 @@ def strategies() -> None:
 
 
 def validation_gate() -> None:
+    """The validation gate refusing a prompt that only memorised training.
+
+    The agent starts decent: the right prompt and temperature, but the small
+    model, so it misses the technical tickets (two thirds right on training and
+    on the held-out rows). Only the prompt is searched, and one candidate has
+    memorised the training tickets: all right there, and wrong on anything it
+    has not seen.
+    """
     print("\n== 8. The validation gate ==")
     train, held_out = dataset(TRAIN), dataset(HELD_OUT)
 
-    # Start from a decent agent: right prompt and temperature, but the small
-    # model, so it misses technical tickets (4/6 on training, 2/3 held out).
-    # Only the prompt is searched, and one candidate has memorised the six
-    # training tickets: 6/6 there, and wrong on anything it has not seen.
     decent = {"prompt": HONEST_PROMPTS[1], "temperature": 0.0}
 
     def prompt_only() -> CoordinateAscentOptimizer:
@@ -245,6 +255,11 @@ def validation_gate() -> None:
 
 
 def noise_is_not_an_improvement() -> None:
+    """A noisy agent whose lucky draws are not mistaken for an improvement.
+
+    The optimizer re-runs the baseline, sees rows change, and measures every
+    comparison three times. Whatever the scores wobble to, nothing is applied.
+    """
     print("\n== 8b. A knob that does nothing, on an agent that is right 70% of the time ==")
     rng = random.Random(7)
     state = {"temperature": 0.0}
@@ -260,8 +275,7 @@ def noise_is_not_an_improvement() -> None:
             )
         ],
     )
-    # The optimizer re-runs the baseline, sees rows change, and measures every
-    # comparison three times. Whatever the scores wobble to, nothing is applied.
+    # The re-run baseline differs, so every comparison is measured three times.
     result = GridSearchOptimizer(harness(), seed=0).optimize(agent, dataset(TRAIN))
     print(f"  non-deterministic target detected : {result.nondeterministic}")
     print(f"  measurements per comparison       : {result.repeats}")

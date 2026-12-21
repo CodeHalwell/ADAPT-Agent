@@ -10,7 +10,7 @@
 
     Two guards, neither a substitute for author review. Registration rejects
     the ambiguous-repetition shapes that cause catastrophic backtracking (see
-    :func:`_backtracking_risk`). And when the third-party ``regex`` module is
+    :func:`backtracking_risk`). And when the third-party ``regex`` module is
     importable, patterns are evaluated with it under a per-search time limit
     (:data:`PATTERN_TIMEOUT`); a search that runs out of time **blocks** the
     content rather than letting it through. Without ``regex`` there is no time
@@ -27,9 +27,10 @@ from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime
 from re import Pattern
+from re import _parser as _sre_parser  # type: ignore[attr-defined, unused-ignore]
 from typing import Any, NamedTuple, cast
 
-from adapt_agent.core.types import AgentMessage, SecurityEvent
+from adapt_agent.core.types import AgentMessage, SecurityEvent, latest_of_severity
 from adapt_agent.security._deadline import (
     ScanDeadlineExceeded,
     check_deadline,
@@ -48,19 +49,15 @@ logger = logging.getLogger(__name__)
 _MAX_DESCRIPTION_LENGTH = 10_000
 #: How much of the content an event keeps in the clear, after redaction.
 _SNIPPET_CHARS = 12
-#: How much of an over-length input is scrubbed before its snippet is taken.
-#: Scrubbing all of it would run every blocked pattern over exactly the input
-#: the length cap exists to keep them away from.
+#: How much of an over-length input is scrubbed for its snippet (see ``_redact_snippet``).
 _LENGTH_SCRUB_WINDOW = 1_000
-#: Seconds one pattern may spend on one search, when the ``regex`` module is
-#: available to enforce it.
+#: Seconds one pattern may spend on one search, when the ``regex`` module is there to enforce it.
 PATTERN_TIMEOUT = 1.0
-#: The shortest time limit handed to the engine when a scan deadline has all
-#: but run out.
+#: The shortest time limit handed to the engine when a scan deadline has all but run out.
 _MIN_PATTERN_TIMEOUT = 0.001
 
 
-def _load_regex_engine() -> Any:
+def load_regex_engine() -> Any:
     """The third-party ``regex`` module, if it is installed and has timeouts."""
     try:
         import regex  # type: ignore[import-untyped, unused-ignore]
@@ -73,18 +70,21 @@ def _load_regex_engine() -> Any:
     return regex
 
 
-_REGEX_ENGINE: Any = _load_regex_engine()
+_REGEX_ENGINE: Any = load_regex_engine()
 
-#: :mod:`re` flags and their :mod:`regex` equivalents. ``re.ASCII`` is the one
-#: whose value differs; a flag outside this table keeps a pattern on :mod:`re`.
+#: :mod:`re` flags with a :mod:`regex` equivalent; any other flag keeps a pattern on :mod:`re`.
 _FLAG_NAMES = ("IGNORECASE", "LOCALE", "MULTILINE", "DOTALL", "UNICODE", "VERBOSE", "ASCII")
+
+
+#: A decision: ``(allowed, reason, detail)``, as :meth:`Firewall._decide` returns it.
+_Verdict = tuple[bool, str, str | None]
 
 
 class _PatternTimeout(Exception):
     """A pattern ran out of time on one input."""
 
 
-def _time_limit() -> float:
+def time_limit() -> float:
     """Seconds one pattern may run now: :data:`PATTERN_TIMEOUT`, or less.
 
     Under a scan deadline (a governance gate's ``max_scan_seconds``) a search
@@ -107,7 +107,7 @@ class _CompiledPattern(NamedTuple):
     def search(self, text: str) -> bool:
         if self.limited is not None:
             try:
-                return self.limited.search(text, timeout=_time_limit()) is not None
+                return self.limited.search(text, timeout=time_limit()) is not None
             except TimeoutError as exc:
                 raise _PatternTimeout from exc
         return self.compiled.search(text) is not None
@@ -115,7 +115,7 @@ class _CompiledPattern(NamedTuple):
     def fullmatch(self, text: str) -> bool:
         if self.limited is not None:
             try:
-                return self.limited.fullmatch(text, timeout=_time_limit()) is not None
+                return self.limited.fullmatch(text, timeout=time_limit()) is not None
             except TimeoutError as exc:
                 raise _PatternTimeout from exc
         return self.compiled.fullmatch(text) is not None
@@ -123,13 +123,13 @@ class _CompiledPattern(NamedTuple):
     def sub(self, replacement: str, text: str) -> str:
         if self.limited is not None:
             try:
-                return cast(str, self.limited.sub(replacement, text, timeout=_time_limit()))
+                return cast(str, self.limited.sub(replacement, text, timeout=time_limit()))
             except TimeoutError as exc:
                 raise _PatternTimeout from exc
         return self.compiled.sub(replacement, text)
 
 
-def _compile(pattern: str, flags: int) -> _CompiledPattern:
+def compile_pattern(pattern: str, flags: int) -> _CompiledPattern:
     """Compile with :mod:`re` (the reference), and with ``regex`` when available.
 
     :mod:`re` always compiles first, so a pattern :mod:`re` rejects is rejected
@@ -140,38 +140,35 @@ def _compile(pattern: str, flags: int) -> _CompiledPattern:
     """
     compiled = re.compile(pattern, flags)
     limited = None
-    if _REGEX_ENGINE is not None:
-        translated = 0
-        remaining = flags
-        for name in _FLAG_NAMES:
-            value = int(getattr(re, name))
-            if remaining & value:
-                translated |= int(getattr(_REGEX_ENGINE, name))
-                remaining &= ~value
-        if not remaining:
-            try:
-                limited = _REGEX_ENGINE.compile(pattern, translated)
-            except Exception:  # noqa: BLE001 - stay on re for this pattern
-                limited = None
+    translated = regex_flags(flags) if _REGEX_ENGINE is not None else None
+    if translated is not None:
+        try:
+            limited = _REGEX_ENGINE.compile(pattern, translated)
+        except Exception:  # noqa: BLE001 - stay on re for this pattern
+            limited = None
     return _CompiledPattern(compiled, limited)
+
+
+def regex_flags(flags: int) -> int | None:
+    """``flags`` as :mod:`regex` spells them (``re.ASCII``'s value differs), or ``None``."""
+    translated = 0
+    remaining = flags
+    for name in _FLAG_NAMES:
+        value = int(getattr(re, name))
+        if remaining & value:
+            translated |= int(getattr(_REGEX_ENGINE, name))
+            remaining &= ~value
+    return None if remaining else translated
 
 
 # -- the static backtracking check ---------------------------------------------
 
-try:  # Python 3.11+
-    from re import _parser as _sre_parser  # type: ignore[attr-defined, unused-ignore]
-except ImportError:  # pragma: no cover - Python 3.10
-    import sre_parse as _sre_parser  # type: ignore[no-redef, unused-ignore]
-
-#: Characters a char-set is sampled on when two sets are tested for overlap:
-#: all of Latin-1 and Latin Extended, plus a few separators, letters and
-#: digits from elsewhere. A sample, so two sets that only share a character
-#: outside it are called disjoint -- the check is best-effort.
+#: The sample two char-sets are compared on: Latin-1, Latin Extended and a few others (best-effort).
 _PROBE = tuple(chr(c) for c in range(0x250)) + tuple("\u2028\u3000Ж中٣०")
 _ALL = frozenset(range(len(_PROBE)))
 
 
-def _category(name: str, char: str) -> bool:
+def category(name: str, char: str) -> bool:
     if name.endswith("DIGIT"):
         hit = char.isdecimal()
     elif name.endswith("SPACE"):
@@ -185,37 +182,51 @@ def _category(name: str, char: str) -> bool:
     return not hit if "_NOT_" in name else hit
 
 
-def _char_set(op: Any, av: Any, ignore_case: bool) -> frozenset[int]:
+def char_set(op: Any, av: Any, ignore_case: bool) -> frozenset[int]:
     """Indexes into :data:`_PROBE` of the characters one atom can match."""
-    if op == _sre_parser.ANY:
-        return _ALL
     if op in (_sre_parser.LITERAL, _sre_parser.NOT_LITERAL):
-        chars = {chr(av)}
-        if ignore_case:
-            chars |= {chr(av).lower(), chr(av).upper()}
-        hit = frozenset(i for i, c in enumerate(_PROBE) if c in chars)
+        hit = literal_set(av, ignore_case)
         return _ALL - hit if op == _sre_parser.NOT_LITERAL else hit
     if op == _sre_parser.IN:
-        negate = False
-        hit_set: set[int] = set()
-        for item_op, item_av in av:
-            if item_op == _sre_parser.NEGATE:
-                negate = True
-            elif item_op == _sre_parser.LITERAL:
-                hit_set |= _char_set(_sre_parser.LITERAL, item_av, ignore_case)
-            elif item_op == _sre_parser.RANGE:
-                lo, hi = item_av
-                for i, c in enumerate(_PROBE):
-                    variants = {c, c.lower(), c.upper()} if ignore_case else {c}
-                    if any(lo <= ord(v) <= hi for v in variants if len(v) == 1):
-                        hit_set.add(i)
-            elif item_op == _sre_parser.CATEGORY:
-                hit_set |= {i for i, c in enumerate(_PROBE) if _category(str(item_av), c)}
-            else:
-                return _ALL
-        hit = frozenset(hit_set)
-        return _ALL - hit if negate else hit
+        return class_set(av, ignore_case)
     return _ALL
+
+
+def literal_set(code: int, ignore_case: bool) -> frozenset[int]:
+    """Indexes into :data:`_PROBE` of the characters a literal matches."""
+    chars = {chr(code)}
+    if ignore_case:
+        chars |= {chr(code).lower(), chr(code).upper()}
+    return frozenset(i for i, c in enumerate(_PROBE) if c in chars)
+
+
+def class_set(items: Any, ignore_case: bool) -> frozenset[int]:
+    """Indexes into :data:`_PROBE` of the characters a ``[...]`` class matches."""
+    negate = False
+    hit: set[int] = set()
+    for item_op, item_av in items:
+        if item_op == _sre_parser.NEGATE:
+            negate = True
+        elif item_op == _sre_parser.LITERAL:
+            hit |= literal_set(item_av, ignore_case)
+        elif item_op == _sre_parser.RANGE:
+            lo, hi = item_av
+            hit |= range_set(lo, hi, ignore_case)
+        elif item_op == _sre_parser.CATEGORY:
+            hit |= {i for i, c in enumerate(_PROBE) if category(str(item_av), c)}
+        else:
+            return _ALL
+    return _ALL - frozenset(hit) if negate else frozenset(hit)
+
+
+def range_set(lo: int, hi: int, ignore_case: bool) -> set[int]:
+    """Indexes into :data:`_PROBE` of the characters in the range ``lo``-``hi``."""
+    hit = set()
+    for i, c in enumerate(_PROBE):
+        variants = {c, c.lower(), c.upper()} if ignore_case else {c}
+        if any(lo <= ord(v) <= hi for v in variants if len(v) == 1):
+            hit.add(i)
+    return hit
 
 
 class _Shape(NamedTuple):
@@ -227,7 +238,7 @@ class _Shape(NamedTuple):
     unbounded: bool  # contains a repetition with no upper bound
 
 
-def _shape(items: Any, ignore_case: bool) -> _Shape:
+def shape(items: Any, ignore_case: bool) -> _Shape:
     """The :class:`_Shape` of a parsed sequence, and every risk inside it.
 
     Raises:
@@ -238,7 +249,7 @@ def _shape(items: Any, ignore_case: bool) -> _Shape:
     nullable = True
     unbounded = False
     for op, av in items:
-        shape = _item_shape(op, av, ignore_case)
+        shape = item_shape(op, av, ignore_case)
         if nullable:
             first |= shape.first
         last = shape.last if not shape.nullable else last | shape.last
@@ -247,33 +258,15 @@ def _shape(items: Any, ignore_case: bool) -> _Shape:
     return _Shape(frozenset(first), last, nullable, unbounded)
 
 
-def _item_shape(op: Any, av: Any, ignore_case: bool) -> _Shape:
+def item_shape(op: Any, av: Any, ignore_case: bool) -> _Shape:
+    """The :class:`_Shape` of one parsed item, checking the risks inside it."""
     p = _sre_parser
     if op in (p.MAX_REPEAT, p.MIN_REPEAT):
-        low, high, body = av
-        inner = _shape(body, ignore_case)
-        is_unbounded = high == p.MAXREPEAT
-        if is_unbounded or high >= 8:
-            # Ambiguous iteration: the body can end the way it begins (or be
-            # empty), *and* contains a repetition of its own, so a run of input
-            # splits between the iterations in exponentially many ways --
-            # `(a+)+`, `((a+))+`, `(\w+\s?)+`, `(a+){2,}`, `(.*a){12}`.
-            if inner.unbounded and (inner.nullable or inner.first & inner.last):
-                raise ValueError("a repetition of a repetition that can overlap itself")
-            # Ambiguous alternation: two branches that can start alike, under
-            # a repetition. The parser factors a shared prefix out of the
-            # branches, so `(a|aa)+` arrives as `(a(?:|a))+`: an alternation
-            # with an empty branch, in a body that can end the way it begins.
-            _check_branches(body, ignore_case)
-            if inner.first & inner.last and _has_empty_branch(body):
-                raise ValueError("an alternation whose branches can start alike, repeated")
-        return _Shape(
-            inner.first, inner.last, low == 0 or inner.nullable, is_unbounded or inner.unbounded
-        )
+        return repeat_shape(av, ignore_case)
     if op == p.SUBPATTERN:
-        return _shape(av[-1], ignore_case)
+        return shape(av[-1], ignore_case)
     if op == p.BRANCH:
-        shapes = [_shape(branch, ignore_case) for branch in av[1]]
+        shapes = [shape(branch, ignore_case) for branch in av[1]]
         return _Shape(
             frozenset().union(*(s.first for s in shapes)),
             frozenset().union(*(s.last for s in shapes)),
@@ -282,45 +275,72 @@ def _item_shape(op: Any, av: Any, ignore_case: bool) -> _Shape:
         )
     if op in (p.AT, p.ASSERT, p.ASSERT_NOT):
         if op != p.AT:
-            _shape(av[1], ignore_case)  # a lookaround's body has risks of its own
+            shape(av[1], ignore_case)  # a lookaround's body has risks of its own
         return _Shape(frozenset(), frozenset(), True, False)
     if op in (getattr(p, "ATOMIC_GROUP", None), getattr(p, "POSSESSIVE_REPEAT", None)):
         # Never backtracked into, so never ambiguous -- and opaque from outside.
         return _Shape(_ALL, _ALL, True, False)
     if op in (p.LITERAL, p.NOT_LITERAL, p.ANY, p.IN):
-        chars = _char_set(op, av, ignore_case)
+        chars = char_set(op, av, ignore_case)
         return _Shape(chars, chars, False, False)
     # Back-references, conditionals: unknown, so assume they can be anything.
     return _Shape(_ALL, _ALL, True, False)
 
 
-def _check_branches(body: Any, ignore_case: bool) -> None:
+def repeat_shape(av: Any, ignore_case: bool) -> _Shape:
+    r"""The :class:`_Shape` of a repetition; raises when it can backtrack catastrophically.
+
+    Two shapes are ambiguous under a repetition that may run eight times or
+    more. Ambiguous
+    iteration: the body can end the way it begins (or be empty) *and* holds a
+    repetition of its own, so a run of input splits between the iterations in
+    exponentially many ways -- ``(a+)+``, ``((a+))+``, ``(\w+\s?)+``,
+    ``(a+){2,}``, ``(.*a){12}``. Ambiguous alternation: two branches that can
+    start alike. The parser factors a shared prefix out of the branches, so
+    ``(a|aa)+`` arrives as ``(a(?:|a))+``: an alternation with an empty branch,
+    in a body that can end the way it begins.
+    """
+    low, high, body = av
+    inner = shape(body, ignore_case)
+    is_unbounded = high == _sre_parser.MAXREPEAT
+    if is_unbounded or high >= 8:
+        if inner.unbounded and (inner.nullable or inner.first & inner.last):
+            raise ValueError("a repetition of a repetition that can overlap itself")
+        check_branches(body, ignore_case)
+        if inner.first & inner.last and has_empty_branch(body):
+            raise ValueError("an alternation whose branches can start alike, repeated")
+    return _Shape(
+        inner.first, inner.last, low == 0 or inner.nullable, is_unbounded or inner.unbounded
+    )
+
+
+def check_branches(body: Any, ignore_case: bool) -> None:
     """Raise when a top-level alternation in ``body`` has overlapping starts."""
     p = _sre_parser
     for op, av in body:
         if op == p.SUBPATTERN:
-            _check_branches(av[-1], ignore_case)
+            check_branches(av[-1], ignore_case)
         elif op == p.BRANCH:
             seen: frozenset[int] = frozenset()
             for branch in av[1]:
-                first = _shape(branch, ignore_case).first
+                first = shape(branch, ignore_case).first
                 if first & seen:
                     raise ValueError("an alternation whose branches can start alike, repeated")
                 seen |= first
 
 
-def _has_empty_branch(body: Any) -> bool:
+def has_empty_branch(body: Any) -> bool:
     """Whether ``body`` holds an alternation with a branch that matches nothing."""
     p = _sre_parser
     for op, av in body:
-        if op == p.SUBPATTERN and _has_empty_branch(av[-1]):
+        if op == p.SUBPATTERN and has_empty_branch(av[-1]):
             return True
         if op == p.BRANCH and any(len(branch) == 0 for branch in av[1]):
             return True
     return False
 
 
-def _backtracking_risk(pattern: str, flags: int = 0) -> str | None:
+def backtracking_risk(pattern: str, flags: int = 0) -> str | None:
     """Why ``pattern`` risks catastrophic backtracking, or ``None``.
 
     Reads the parsed pattern rather than its text, so nesting, groups and
@@ -344,7 +364,7 @@ def _backtracking_risk(pattern: str, flags: int = 0) -> str | None:
     except re.error:
         return None  # re.compile reports it, with a better message
     try:
-        _shape(parsed.data if hasattr(parsed, "data") else parsed, bool(flags & re.IGNORECASE))
+        shape(parsed.data if hasattr(parsed, "data") else parsed, bool(flags & re.IGNORECASE))
     except ValueError as risk:
         return str(risk)
     except RecursionError:
@@ -421,6 +441,10 @@ class Firewall:
                 normalized copy of the content, so spacing, invisible
                 characters and look-alike letters cannot dodge them. False
                 (default) matches the content as written only.
+
+        A lock guards the counters and the event log. A verdict never depends
+        on them, but two threads blocking at once lost increments, and reading
+        the log while another thread appended raised.
         """
         self._blocked_patterns: list[Pattern] = []
         self._allowed_patterns: list[Pattern] = []
@@ -429,18 +453,13 @@ class Firewall:
         self._custom_filters: list[Callable[[str], bool]] = []
         self._security_events: deque[SecurityEvent] = deque(maxlen=max_events)
         self._blocked_count = 0
-        # Bounded by the number of blocked patterns: keyed by pattern source.
-        self._pattern_hits: dict[str, int] = {}
-        # Guards the counters and the event log. A verdict never depends on
-        # them, but two threads blocking at once lost increments, and reading
-        # the log while another thread appended raised.
+        self._pattern_hits: dict[str, int] = {}  # keyed by pattern source, so bounded by them
         self._lock = threading.RLock()
         self.max_content_length = max_content_length
         self.max_events = max_events
         self.whitelist_mode = whitelist_mode
         self.normalize = normalize
-        #: Bumped on every change that can alter a verdict (a pattern, filter
-        #: or setting). A cache of verdicts keyed on it is never stale.
+        #: Bumped by every change that can alter a verdict, so a cache of verdicts keyed on it is never stale.
         self.revision = 0
 
     #: Settings whose change alters a verdict; assigning one bumps ``revision``.
@@ -466,7 +485,7 @@ class Firewall:
             ValueError: If the pattern has a catastrophic-backtracking shape.
         """
         self._reject_catastrophic(pattern, flags)
-        compiled = _compile(pattern, flags)
+        compiled = compile_pattern(pattern, flags)
         with self._lock:
             self._blocked.append(compiled)
             self._blocked_patterns.append(compiled.compiled)
@@ -484,7 +503,7 @@ class Firewall:
             ValueError: If the pattern has a catastrophic-backtracking shape.
         """
         self._reject_catastrophic(pattern, flags)
-        compiled = _compile(pattern, flags)
+        compiled = compile_pattern(pattern, flags)
         with self._lock:
             self._allowed.append(compiled)
             self._allowed_patterns.append(compiled.compiled)
@@ -493,7 +512,7 @@ class Firewall:
     @staticmethod
     def _reject_catastrophic(pattern: str, flags: int = 0) -> None:
         """Reject catastrophic-backtracking shapes (best-effort ReDoS guard)."""
-        risk = _backtracking_risk(pattern, flags)
+        risk = backtracking_risk(pattern, flags)
         if risk is not None:
             raise ValueError(
                 f"Refusing to compile a regex with {risk} "
@@ -533,7 +552,9 @@ class Firewall:
 
         ``scrub_window`` bounds how much is scrubbed, for content the length
         cap has already refused: scrubbing all of it would run every pattern
-        over the input the cap exists to keep them from.
+        over the input the cap exists to keep them from. It is ``0`` for a
+        pattern that timed out -- running it over the same content again is
+        the one thing not to do -- and for a scan that ran out of budget.
 
         Two cases keep no cleartext at all, only the hash:
 
@@ -543,7 +564,9 @@ class Firewall:
         * With ``normalize`` on, a pattern can match the folded form only
           (``sk-`` + zero-width space + key). That match has no span in the
           text as written, so the snippet is cut from the *folded* text with
-          the match redacted there, never from the unredacted original.
+          the match redacted there, never from the unredacted original. When
+          there is no time left to fold it, the verdict is already reached and
+          only the hash is kept.
         """
         digest = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()[:12]
         if opaque:
@@ -554,15 +577,13 @@ class Firewall:
             try:
                 folded = normalize_for_matching(scrubbed)
             except ScanDeadlineExceeded:
-                # The verdict is already reached; only the snippet is not, and
-                # one that cannot be redacted in time is not stored.
                 return f"…(sha256:{digest})"
             if folded != scrubbed and self.sanitize(folded) != folded:
                 scrubbed = self.sanitize(folded)
         safe_snippet = self._truncate_escaped(scrubbed, _SNIPPET_CHARS)
         return f"{safe_snippet}…(sha256:{digest})"
 
-    def _decide(self, content: str) -> tuple[bool, str, str | None]:
+    def _decide(self, content: str) -> _Verdict:
         """Decide whether ``content`` is allowed, without recording anything.
 
         The single source of the firewall's decision order, shared by the
@@ -586,33 +607,45 @@ class Firewall:
         except ScanDeadlineExceeded:
             return False, "scan_timeout", None
 
-    def _decide_in_time(self, content: str) -> tuple[bool, str, str | None]:
-        """:meth:`_decide`, reading the scan deadline between its steps."""
-        # SECURITY: DoS protection by limiting content length. Always first, in
-        # both modes: it is what bounds the cost of every regex below, the
-        # allowed patterns included. Checking it after the whitelist ran those
-        # patterns over unbounded input and let `.*` waive the cap entirely.
+    def _decide_in_time(self, content: str) -> _Verdict:
+        """:meth:`_decide`, reading the scan deadline between its steps.
+
+        The length cap is always first, in both modes: it is what bounds the
+        cost of every regex after it, the allowed patterns included. Checking
+        it after the whitelist ran those patterns over unbounded input and let
+        ``.*`` waive the cap entirely. In ``whitelist_mode`` a full allowed
+        match then short-circuits the blocked patterns and custom filters;
+        otherwise an allowed match is only looked for once every block check
+        has passed, so it can never override a block.
+        """
         if self.max_content_length is not None and len(content) > self.max_content_length:
             return False, "length", None
-
-        # In strict allowlist mode, a full allowed match short-circuits the
-        # remaining checks (blocked patterns and custom filters).
         if self.whitelist_mode:
             allowed = self._allowed_match(content)
             if allowed is not None:
                 return True, "allowed_pattern", allowed
+        blocked = self._blocked_verdict(content) or self._filter_verdict(content)
+        if blocked is not None:
+            return blocked
+        if not self.whitelist_mode:
+            allowed = self._allowed_match(content)
+            if allowed is not None:
+                return True, "allowed_pattern", allowed
+        return True, "no_match", None
 
-        # Check blocked patterns (block-first: these always win over allowed
-        # patterns in the default, non-whitelist mode). Against the content
-        # and, when normalizing, its normalized form -- either one blocks.
+    def _blocked_verdict(self, content: str) -> _Verdict | None:
+        """The block from the first blocked pattern ``content`` matches, if any.
+
+        Matched against the content and, when normalising, its normalised form:
+        either one blocks. Compatibility forms expand under normalisation (one
+        U+FDFA is eighteen characters), so a string under the cap as written
+        can be many times the work. The cap is on what the patterns read, and
+        with no cap, text that is mostly expansion is refused all the same
+        (four megabytes of U+FDFA is seventy-two to match). The expansion is
+        counted a probe at a time, so refusing costs one probe.
+        """
         forms = [content]
         if self.normalize:
-            # Compatibility forms expand under normalization (one U+FDFA is
-            # eighteen characters), so a string under the cap as written can
-            # be many times the work. The cap is on what the patterns read --
-            # and with no cap, text that is mostly expansion is refused all
-            # the same (four megabytes of U+FDFA is seventy-two to match).
-            # Counted a probe at a time: refusing costs one probe.
             if not content.isascii() and nfkc_length_exceeds(
                 content, expansion_limit(content, self.max_content_length)
             ):
@@ -620,6 +653,13 @@ class Firewall:
             normalized = normalize_for_matching(content)
             if normalized != content:
                 forms.append(normalized)
+        return self._blocked_match(forms)
+
+    def _blocked_match(self, forms: list[str]) -> _Verdict | None:
+        """The block from the first blocked pattern any of ``forms`` matches, if any.
+
+        A pattern that cannot reach a verdict in time blocks.
+        """
         for pattern in self._blocked:
             try:
                 for form in forms:
@@ -627,11 +667,15 @@ class Firewall:
                     if pattern.search(form):
                         return False, "blocked_pattern", pattern.compiled.pattern
             except _PatternTimeout:
-                # SECURITY: a pattern that cannot reach a verdict blocks.
                 logger.warning("Blocked pattern timed out: %r", pattern.compiled.pattern)
                 return False, "pattern_timeout", pattern.compiled.pattern
+        return None
 
-        # Check custom filters.
+    def _filter_verdict(self, content: str) -> _Verdict | None:
+        """The block from the first custom filter that rejects ``content``, if any.
+
+        A filter that raises blocks: the firewall fails closed.
+        """
         for filter_func in self._custom_filters:
             check_deadline()
             try:
@@ -640,19 +684,9 @@ class Firewall:
             except ScanDeadlineExceeded:
                 raise  # a filter that scans under the same deadline
             except Exception as e:  # noqa: BLE001 - fail closed on any filter error
-                # Log error and block on filter failure (fail-closed).
                 logger.error("Error in custom filter: %s", e)
                 return False, "custom_filter_error", None
-
-        # In the default (block-first) mode, an allowed fullmatch may whitelist
-        # content that has already passed every block check. It can never
-        # override a block.
-        if not self.whitelist_mode:
-            allowed = self._allowed_match(content)
-            if allowed is not None:
-                return True, "allowed_pattern", allowed
-
-        return True, "no_match", None
+        return None
 
     def _allowed_match(self, content: str) -> str | None:
         """The source of the first allowed pattern ``content`` fully matches.
@@ -714,6 +748,11 @@ class Firewall:
 
         Returns:
             True if content is allowed, False if blocked.
+
+        Every event keeps the same redacted snippet (:meth:`_redact_snippet`):
+        a 100-character window with only the match redacted kept whatever sat
+        around it. A filter error is recorded without the exception's text,
+        because events are read by people who should not see internals.
         """
         allowed, reason, detail = self._decide(content)
         if allowed:
@@ -743,24 +782,14 @@ class Firewall:
                 event_type=event_type,
                 severity="high",
                 description=f"Content matched blocked pattern: {detail}",
-                metadata={
-                    # SECURITY: the same redacted form as every other path --
-                    # the whole content scrubbed, then a short prefix and a
-                    # hash. A 100-character window with only the match
-                    # redacted kept whatever sat around it.
-                    "content_snippet": self._redact_snippet(content)
-                },
+                metadata={"content_snippet": self._redact_snippet(content)},
             )
         elif reason == "pattern_timeout":
             self._record_security_event(
                 event_type=event_type,
                 severity="high",
                 description=f"Content blocked: blocked pattern timed out: {detail}",
-                metadata={
-                    # No scrubbing: running the pattern that just timed out
-                    # over the same content again is the one thing not to do.
-                    "content_snippet": self._redact_snippet(content, 0),
-                },
+                metadata={"content_snippet": self._redact_snippet(content, 0)},
             )
         elif reason == "scan_timeout":
             self._record_security_event(
@@ -768,8 +797,6 @@ class Firewall:
                 severity="high",
                 description="Content blocked: the scan budget ran out before a verdict",
                 metadata={
-                    # No scrubbing, as for a pattern that timed out: the
-                    # budget is spent, and scrubbing runs every pattern again.
                     "content_snippet": self._redact_snippet(
                         content, 0, opaque=bool(self._custom_filters)
                     ),
@@ -789,8 +816,6 @@ class Firewall:
                 description="Content blocked due to custom filter error",
                 metadata={
                     "content_snippet": self._redact_snippet(content, opaque=True),
-                    # SECURITY: never the exception text -- events are read by
-                    # people who should not see internals.
                     "error": "An error occurred",
                 },
             )
@@ -880,23 +905,12 @@ class Firewall:
         """
         with self._lock:
             events = list(self._security_events)
-
         if severity:
-            # ⚡ Bolt: Fast path for finding limited recent events with a specific severity
             if limit:
-                results = []
-                for e in reversed(events):
-                    if e["severity"] == severity:
-                        results.append(e)
-                        if len(results) >= limit:
-                            break
-                results.reverse()
-                return results
+                return latest_of_severity(events, severity, limit)
             return [e for e in events if e["severity"] == severity]
-
         if limit:
             return events[-limit:]
-
         return events
 
     def get_stats(self) -> dict[str, Any]:
@@ -922,6 +936,11 @@ class Firewall:
     ) -> None:
         """Record a security event.
 
+        The description is escaped *and* bounded after escaping. Slicing first
+        and escaping afterwards bounds the input, not the result: every newline
+        doubles, so a 10,000-character description could be stored at nearly
+        20,000.
+
         Args:
             event_type: Type of security event
             severity: Severity level
@@ -931,13 +950,9 @@ class Firewall:
         event: SecurityEvent = {
             "event_type": event_type,
             "severity": severity,
-            # Escaped *and* bounded. Slicing first and escaping afterwards
-            # bounds the input, not the result: every newline doubles, so a
-            # 10,000-character description could be stored at nearly 20,000.
             "description": self._truncate_escaped(description, _MAX_DESCRIPTION_LENGTH),
             "timestamp": datetime.now(UTC).isoformat(),
             "metadata": metadata,
         }
-        # ⚡ Bolt: deque(maxlen) bounds the ring buffer in O(1) without list.pop(0).
         with self._lock:
             self._security_events.append(event)

@@ -136,7 +136,7 @@ optimizer = CoordinateAscentOptimizer(
       ([exporting the winning configuration](optimization.md#exporting-the-winning-configuration)).
 
 On the command line the same limits are `--max-agent-calls`, `--max-seconds`,
-`--max-tokens`, `--timeout`, `--checkpoint` and `--checkpoint-tag`, with
+`--max-tokens`, `--max-cost`, `--timeout`, `--checkpoint` and `--checkpoint-tag`, with
 `--verify cv`, `--cv-folds` and `--constraint` for the verdict, and in a
 training config they are keys under `optimizer:` ([CLI reference](cli.md#adapt-agent-optimize)).
 
@@ -250,7 +250,9 @@ print(decision.action, decision.report_only, decision.threats)
 - [ ] Tool calls are governed at the framework's own seam, not only at the
       agent boundary. An adapter screens what goes into and comes out of the
       agent it wraps; the tool calls inside are screened only where a native
-      binding is installed ([the common model](integrations.md#the-common-model)).
+      binding is installed ([the common model](integrations.md#the-common-model)),
+      or where the agent runs on the library's own [harness](harness.md) with a
+      gate, whose loop checks every call.
 - [ ] Tool *results* are screened as well as user input. An injected
       instruction usually arrives in retrieved content.
 - [ ] Destructive tools are on a deny list or behind approval, and the
@@ -277,6 +279,8 @@ print(decision.action, decision.report_only, decision.threats)
       ([per-framework notes](integrations.md#what-each-binding-governs)).
 - [ ] State is per process. Trust scores, taint, memory and the observer are
       in memory and are not shared between workers or kept across a restart.
+      The [harness](harness.md#sessions-in-a-store) can keep sessions,
+      checkpoints and an agent's notes in a `FileStore` or `SQLiteStore`.
 
 - [ ] You know which findings block. Since 0.7.0 `AdversarialDefense()`
       defaults to `min_confidence="high"`: a low-confidence finding (a shape
@@ -306,7 +310,7 @@ print(decision.action, decision.report_only, decision.threats)
 - [ ] The pin is at or above the floor its extra declares. Each floor is the
       lowest release at which the whole suite passed with that framework
       installed, and CI holds every floor to that.
-- [ ] `adapt-agent` itself is pinned to a minor line (`adapt-agent~=0.7.0`).
+- [ ] `adapt-agent` itself is pinned to a minor line (`adapt-agent~=0.8.0`).
       Before 1.0 a minor release may change behaviour; the changelog lists
       what, and patch releases do not.
 - [ ] After moving either pin you re-run the evaluation against the committed

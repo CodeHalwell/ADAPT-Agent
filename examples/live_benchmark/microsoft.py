@@ -10,14 +10,14 @@ from examples.microsoft_agent_framework._offline import last_user_text, offline_
 Answers = dict[str, str]
 
 
-def _agent(role, instructions, call):
+def agent(role, instructions, call):
     def respond(messages, options):
         return call(role, options["instructions"], last_user_text(messages))
 
     return af.Agent(offline_client(respond), name=role, instructions=instructions)
 
 
-def _model(task, question, role, agent):
+def model(task, question, role, agent):
     run = framework_runner(agent)
 
     @af.executor(id=role)
@@ -29,7 +29,7 @@ def _model(task, question, role, agent):
     return ask
 
 
-def _tool(task, question, name):
+def tool(task, question, name):
     @af.executor(id=name)
     async def lookup(answers: Answers, ctx: af.WorkflowContext[Answers]):
         await ctx.send_message(answers | {name: task.tool(name, question)})
@@ -37,7 +37,7 @@ def _tool(task, question, name):
     return lookup
 
 
-def _parallel(task, models):
+def parallel(task, models):
     @af.executor
     async def fork(answers: Answers, ctx: af.WorkflowContext[Answers]):
         await ctx.send_message(answers)
@@ -51,10 +51,10 @@ def _parallel(task, models):
     return builder.add_fan_out_edges(fork, models).add_fan_in_edges(models, join).build()
 
 
-def _workflow(task, question, agents):
-    models = [_model(task, question, role, agent) for role, agent in agents.items()]
+def build_workflow(task, question, agents):
+    models = [model(task, question, role, agent) for role, agent in agents.items()]
     if task.shape == "fan_out":
-        return _parallel(task, models)
+        return parallel(task, models)
 
     @af.executor
     async def finish(answers: Answers, ctx: af.WorkflowContext[None, str]):
@@ -65,7 +65,7 @@ def _workflow(task, question, agents):
     if task.shape in ("single", "sequence", "group_chat"):
         return builder.add_chain([*models, finish]).build()
     if task.shape == "graph":
-        branches = [_tool(task, question, name) for name in ("orders", "accounts")]
+        branches = [tool(task, question, name) for name in ("orders", "accounts")]
 
     def select(answers, available):
         name = task.route(answers)
@@ -80,10 +80,10 @@ def _workflow(task, question, agents):
 def build(task, call) -> OptimizableAgent:
     if task.shape not in ("single", "sequence", "group_chat", "fan_out", "graph", "hierarchy"):
         raise ValueError(f"Unknown benchmark shape {task.shape!r}")
-    agents = {role: _agent(role, prompt, call) for role, prompt in task.prompts.items()}
+    agents = {role: agent(role, prompt, call) for role, prompt in task.prompts.items()}
 
     def run(question: str) -> str:
-        workflow = _workflow(task, question, agents)
+        workflow = build_workflow(task, question, agents)
         (answer,) = run_sync(workflow.run({})).get_outputs()
         return answer
 

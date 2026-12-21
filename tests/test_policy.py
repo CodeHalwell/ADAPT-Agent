@@ -245,8 +245,7 @@ def test_fail_closed_block_rule_fires_on_malformed_input():
         action="block",
         severity="high",
     )
-    # No 'trust_score' key -> subscript returns None -> None < 0.5 raises
-    # TypeError -> evaluation error -> violation because fail_closed.
+    # No 'trust_score': None < 0.5 raises TypeError, so fail_closed reports a violation.
     state = {"messages": [], "context": {}}
     violations = enforcer.check_state(state)
     assert violations == ["needs_field"]
@@ -391,9 +390,7 @@ def test_evaluator_itself_refuses_calls_attributes_and_power(condition):
     """
     enforcer = PolicyEnforcer(fail_closed=True)
     state = {"f": lambda x: x, "o": 1}
-    # fail_closed turns "could not evaluate" into True, and a successful
-    # evaluation of any of these would also be truthy -- so assert on the node
-    # walk directly rather than on the boolean.
+    # Failure and success would both read True under fail_closed, so test the walk itself.
     tree = ast.parse(condition, mode="eval")
     with pytest.raises(ValueError):
         enforcer._eval_node(tree.body, {"state": state})
@@ -419,6 +416,10 @@ def test_vacuous_rules_finds_a_rule_that_has_never_been_evaluable():
 
     Under the default fail-open setting it has silently done nothing since it
     was installed. Nothing fails; the rule simply never fires.
+
+    In the loop, ``needs_tier`` is not returned either: ``state['tier'] ==
+    'free'`` does not error when ``tier`` is absent, it is quietly False.
+    ``no_secrets`` does error (no ``message`` in scope), so fail-closed reports it.
     """
     enforcer = PolicyEnforcer()
     enforcer.add_rule("no_secrets", "d", "'password' in message['content']", action="block")
@@ -430,9 +431,6 @@ def test_vacuous_rules_finds_a_rule_that_has_never_been_evaluable():
     enforcer.remove_rule("never_checked")
 
     for trust in (0.9, 0.2, 0.7):
-        # `needs_tier` is not returned either: `state['tier'] == 'free'` does
-        # not error when `tier` is absent, it is quietly False. `no_secrets`
-        # does error (no `message` in scope), so fail-closed reports it.
         violations = enforcer.check_state({"trust_score": trust})
         assert "needs_tier" not in violations
         assert "no_secrets" in violations

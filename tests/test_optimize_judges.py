@@ -25,8 +25,8 @@ from adapt_agent.optimization.judges import (
     OpenRouterJudge,
     ProviderJudge,
     TogetherJudge,
-    _split_kwargs,
     get_judge,
+    split_kwargs,
 )
 from adapt_agent.optimization.providers import (
     AnthropicProvider,
@@ -362,11 +362,11 @@ def test_judge_registry_keys():
         assert key in JUDGE_REGISTRY
 
 
-# -- _split_kwargs partition ---------------------------------------------------
+# -- split_kwargs partition ---------------------------------------------------
 
 
 def test_split_kwargs_partitions_judge_vs_provider():
-    judge_kw, provider_kw = _split_kwargs(
+    judge_kw, provider_kw = split_kwargs(
         {
             "rubric": "R",
             "pass_threshold": 0.9,
@@ -389,11 +389,11 @@ def test_split_kwargs_partitions_judge_vs_provider():
 
 
 def test_split_kwargs_empty():
-    assert _split_kwargs({}) == ({}, {})
+    assert split_kwargs({}) == ({}, {})
 
 
 def test_split_kwargs_all_provider():
-    judge_kw, provider_kw = _split_kwargs({"client": object(), "base_url": "x"})
+    judge_kw, provider_kw = split_kwargs({"client": object(), "base_url": "x"})
     assert judge_kw == {}
     assert set(provider_kw) == {"client", "base_url"}
 
@@ -427,7 +427,7 @@ def test_provider_kwargs_routed_to_provider():
 # -- adversarial / score_is_normalized threading -------------------------------
 
 
-def _capture_base_init(monkeypatch):
+def capture_base_init(monkeypatch):
     """Patch the LLMJudge base __init__ to record the kwargs it receives.
 
     Independent of whether judge.py (agent A2) has finished adding the new
@@ -445,19 +445,19 @@ def _capture_base_init(monkeypatch):
 
 
 def test_adversarial_threads_to_base(monkeypatch):
-    captured = _capture_base_init(monkeypatch)
+    captured = capture_base_init(monkeypatch)
     ClaudeJudge(client=FakeAnthropicClient(SCORE_JSON), adversarial=True)
     assert captured["kw"].get("adversarial") is True
 
 
 def test_score_is_normalized_threads_to_base(monkeypatch):
-    captured = _capture_base_init(monkeypatch)
+    captured = capture_base_init(monkeypatch)
     ClaudeJudge(client=FakeAnthropicClient(SCORE_JSON), score_is_normalized=True)
     assert captured["kw"].get("score_is_normalized") is True
 
 
 def test_both_new_kwargs_thread_and_default_off(monkeypatch):
-    captured = _capture_base_init(monkeypatch)
+    captured = capture_base_init(monkeypatch)
     # When not supplied, judges.py must NOT inject them (defaults live on the base).
     ClaudeJudge(client=FakeAnthropicClient(SCORE_JSON))
     assert "adversarial" not in captured["kw"]
@@ -465,7 +465,7 @@ def test_both_new_kwargs_thread_and_default_off(monkeypatch):
 
 
 def test_new_kwargs_thread_through_get_judge(monkeypatch):
-    captured = _capture_base_init(monkeypatch)
+    captured = capture_base_init(monkeypatch)
     get_judge(
         "openai",
         client=FakeOpenAIClient(SCORE_JSON),
@@ -477,7 +477,7 @@ def test_new_kwargs_thread_through_get_judge(monkeypatch):
 
 
 def test_new_kwargs_are_judge_kwargs_not_provider_kwargs():
-    judge_kw, provider_kw = _split_kwargs(
+    judge_kw, provider_kw = split_kwargs(
         {"adversarial": True, "score_is_normalized": True, "api_key": "k"}
     )
     assert judge_kw == {"adversarial": True, "score_is_normalized": True}
@@ -505,8 +505,7 @@ def test_default_rubric_reexported():
 
 
 def test_judges_import_with_nothing_installed():
-    # Re-importing the module must not require any vendor SDK; the import at the
-    # top of this file already proves it, but assert the public surface exists.
+    # No vendor SDK is needed to import it (this file's own import proves it); check its surface.
     import importlib
 
     mod = importlib.reload(J)
@@ -516,8 +515,6 @@ def test_judges_import_with_nothing_installed():
 
 
 def test_provider_judge_base_is_not_directly_constructible():
-    # The base ProviderJudge declares ``provider_cls`` annotation-only (concrete
-    # subclasses set it), so constructing the base directly fails with
-    # AttributeError -- it is not meant to be instantiated on its own.
+    # ``provider_cls`` is annotation-only on the base, so constructing it fails with AttributeError.
     with pytest.raises(AttributeError):
         ProviderJudge()

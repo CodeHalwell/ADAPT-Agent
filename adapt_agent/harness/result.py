@@ -33,9 +33,7 @@ RUN_STOP_REASONS = frozenset(
     }
 )
 
-#: The kinds of :attr:`PendingCall.kind`: a call the gate says needs a
-#: person's approval, and a call to a deferred tool, which a person (or a job
-#: elsewhere) answers.
+#: The kinds of :attr:`PendingCall.kind`: waiting for approval, or for a deferred tool's result.
 APPROVAL = "approval"
 DEFERRED = "deferred"
 
@@ -184,7 +182,7 @@ def pending_key(path: Sequence[str], call_id: str) -> str:
     calls never share a key. A call of the paused run itself, whose id holds
     neither character, is named by its id alone.
     """
-    return "/".join(_escaped(part) for part in (*path, call_id))
+    return "/".join(escaped(part) for part in (*path, call_id))
 
 
 def split_key(key: str) -> tuple[str, ...]:
@@ -196,17 +194,17 @@ def split_key(key: str) -> tuple[str, ...]:
     """
     if not isinstance(key, str) or not key:
         raise ValueError(f"a pending call's key must be a non-empty string, got {key!r}")
-    parts = tuple(_unescaped(part) for part in key.split("/"))
+    parts = tuple(unescaped(part) for part in key.split("/"))
     if not all(parts) or pending_key(parts[:-1], parts[-1]) != key:
         raise ValueError(f"{key!r} is not a pending call's key")
     return parts
 
 
-def _escaped(part: str) -> str:
+def escaped(part: str) -> str:
     return part.replace("%", "%25").replace("/", "%2F")
 
 
-def _unescaped(part: str) -> str:
+def unescaped(part: str) -> str:
     return part.replace("%2F", "/").replace("%25", "%")
 
 
@@ -299,9 +297,7 @@ class RunResult:
     pending: tuple[PendingCall, ...] = ()
     checkpoint: Checkpoint | None = dataclasses.field(default=None, repr=False, compare=False)
 
-    #: Lets ``adapt_agent.optimization.extractors`` recognise a run result
-    #: without importing the harness. A plain dataclass would otherwise be read
-    #: as a declared structured output and come back whole.
+    #: Marks a run result for the extractors, which read a plain dataclass as structured output.
     _adapt_harness_result: ClassVar[bool] = True
 
     def __str__(self) -> str:

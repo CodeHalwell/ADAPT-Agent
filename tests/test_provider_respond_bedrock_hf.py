@@ -81,7 +81,7 @@ class FakeConverse:
         return reply
 
 
-def _converse_reply(
+def converse_reply(
     content: list[dict[str, Any]], stop: str | None = "end_turn", usage: tuple[int, int] = (9, 2)
 ) -> dict[str, Any]:
     reply: dict[str, Any] = {
@@ -103,7 +103,7 @@ BEDROCK_TOOL_TURN: list[dict[str, Any]] = [
 ]
 
 
-def _bedrock(*replies: Any, model: str = "global.anthropic.claude-opus-5-5", **kw: Any) -> Any:
+def bedrock(*replies: Any, model: str = "global.anthropic.claude-opus-5-5", **kw: Any) -> Any:
     fake = FakeConverse(*replies)
     return BedrockProvider(model, client=fake, **kw), fake
 
@@ -116,9 +116,9 @@ def test_both_providers_have_tool_calling() -> None:
 
 
 def test_bedrock_round_trips_a_tool_call_and_its_reasoning() -> None:
-    provider, fake = _bedrock(
-        _converse_reply(copy.deepcopy(BEDROCK_TOOL_TURN), "tool_use"),
-        _converse_reply([{"text": "It shipped."}]),
+    provider, fake = bedrock(
+        converse_reply(copy.deepcopy(BEDROCK_TOOL_TURN), "tool_use"),
+        converse_reply([{"text": "It shipped."}]),
     )
     first = provider.respond([Message.user("Where is order 7?")], tools=[LOOKUP], system="Help.")
     assert first.stop_reason == "tool_use" and first.provider == "bedrock"
@@ -186,7 +186,7 @@ def test_bedrock_rebuilds_another_providers_turn_and_drops_its_raw_blocks() -> N
         anthropic_turn,
         Message("user", (ToolResultBlock("toolu_1", "Tool 'lookup' failed: boom", True),)),
     ]
-    provider, fake = _bedrock(_converse_reply([{"text": "ok"}]))
+    provider, fake = bedrock(converse_reply([{"text": "ok"}]))
     provider.respond(history, tools=[LOOKUP])
     _, assistant, results = fake.calls[0]["messages"]
     assert assistant == {
@@ -200,14 +200,14 @@ def test_bedrock_rebuilds_another_providers_turn_and_drops_its_raw_blocks() -> N
     assert results["content"][0]["toolResult"]["status"] == "error"
 
     # ...a model Bedrock does not document it for is not sent one.
-    provider, fake = _bedrock(_converse_reply([{"text": "ok"}]), model="meta.llama4-maverick")
+    provider, fake = bedrock(converse_reply([{"text": "ok"}]), model="meta.llama4-maverick")
     provider.respond(history, tools=[LOOKUP])
     result = fake.calls[0]["messages"][2]["content"][0]["toolResult"]
     assert "status" not in result and result["content"] == [{"text": "Tool 'lookup' failed: boom"}]
 
 
 def test_bedrock_joins_neighbouring_messages_with_the_same_role() -> None:
-    provider, fake = _bedrock(_converse_reply([{"text": "ok"}]))
+    provider, fake = bedrock(converse_reply([{"text": "ok"}]))
     only_foreign = Message("assistant", (RawBlock("gemini", {"thought": True}),), "gemini")
     provider.respond(
         [Message.user("a"), Message.user("b"), only_foreign, Message.user("c")], tools=[LOOKUP]
@@ -231,14 +231,14 @@ def test_bedrock_joins_neighbouring_messages_with_the_same_role() -> None:
     ],
 )
 def test_bedrock_stop_reasons(stop: str | None, expected: str) -> None:
-    provider, _ = _bedrock(_converse_reply([{"text": "partial"}], stop))
+    provider, _ = bedrock(converse_reply([{"text": "partial"}], stop))
     response = provider.respond([Message.user("q")])
     assert response.stop_reason == expected and response.text == "partial"
 
 
 @pytest.mark.parametrize("stop", ["malformed_model_output", "malformed_tool_use", "new_reason"])
 def test_a_bedrock_turn_that_went_wrong_raises(stop: str) -> None:
-    provider, _ = _bedrock(_converse_reply([{"text": "half"}], stop))
+    provider, _ = bedrock(converse_reply([{"text": "half"}], stop))
     with pytest.raises(ProviderResponseError) as raised:
         provider.respond([Message.user("q")])
     assert raised.value.stop_reason == stop and raised.value.partial_text == "half"
@@ -251,14 +251,14 @@ def test_a_bedrock_server_tool_call_is_kept_and_never_run() -> None:
     server_call = {
         "toolUse": {"toolUseId": "s1", "name": "web", "input": {}, "type": "server_tool_use"}
     }
-    provider, _ = _bedrock(_converse_reply([server_call, {"text": "Found it."}]))
+    provider, _ = bedrock(converse_reply([server_call, {"text": "Found it."}]))
     response = provider.respond([Message.user("q")], tools=[LOOKUP])
     assert response.tool_calls == ()
     assert response.content[0] == RawBlock("bedrock", server_call)
 
 
 def test_bedrock_settings_reach_the_request() -> None:
-    provider, fake = _bedrock(_converse_reply([{"text": "ok"}]), model="amazon.nova-pro-v1:0")
+    provider, fake = bedrock(converse_reply([{"text": "ok"}]), model="amazon.nova-pro-v1:0")
     provider.respond(
         [Message.user("q")],
         model="amazon.nova-premier-v1:0",
@@ -283,21 +283,21 @@ def test_bedrock_settings_reach_the_request() -> None:
     assert "toolConfig" not in sent and "system" not in sent
 
     # A given maxTokens stands when max_tokens is not set.
-    fake.replies.append(_converse_reply([{"text": "ok"}]))
+    fake.replies.append(converse_reply([{"text": "ok"}]))
     provider.respond([Message.user("q")], inferenceConfig={"maxTokens": 10})
     assert fake.calls[1]["inferenceConfig"]["maxTokens"] == 10
 
 
 @pytest.mark.parametrize("field", ["modelId", "toolConfig"])
 def test_bedrock_refuses_settings_that_would_replace_its_own_fields(field: str) -> None:
-    provider, fake = _bedrock()
+    provider, fake = bedrock()
     with pytest.raises(ValueError, match=field):
         provider.respond([Message.user("q")], **{field: []})
     assert fake.calls == []
 
 
 def test_a_bedrock_tool_without_a_description_sends_none() -> None:
-    provider, fake = _bedrock(_converse_reply([{"text": "ok"}]))
+    provider, fake = bedrock(converse_reply([{"text": "ok"}]))
     bare = ToolSpec("ping", "", {"type": "object", "properties": {}}, strict=True)
     provider.respond([Message.user("q")], tools=[bare])
     assert fake.calls[0]["toolConfig"]["tools"] == [
@@ -313,10 +313,10 @@ def test_a_bedrock_tool_without_a_description_sends_none() -> None:
 
 def test_bedrock_rejected_sampling_is_dropped_and_remembered() -> None:
     rejected = RuntimeError("ValidationException: 400 temperature is not supported by this model")
-    provider, fake = _bedrock(
+    provider, fake = bedrock(
         rejected,
-        _converse_reply([{"text": "ok"}]),
-        _converse_reply([{"text": "ok"}]),
+        converse_reply([{"text": "ok"}]),
+        converse_reply([{"text": "ok"}]),
         model="amazon.nova-pro-v1:0",
         temperature=0.5,
     )
@@ -331,7 +331,7 @@ def test_bedrock_rejected_sampling_is_dropped_and_remembered() -> None:
 
 
 def test_bedrock_errors_other_than_sampling_propagate() -> None:
-    provider, fake = _bedrock(
+    provider, fake = bedrock(
         RuntimeError("400 temperature?"), model="global.anthropic.claude-opus-5-5"
     )
     # Nothing to strip (the model takes no sampling), so the error is not retried.
@@ -341,7 +341,7 @@ def test_bedrock_errors_other_than_sampling_propagate() -> None:
 
 
 def test_bedrock_arespond_runs_on_a_worker_thread() -> None:
-    provider, fake = _bedrock(_converse_reply([{"text": "ok"}]))
+    provider, fake = bedrock(converse_reply([{"text": "ok"}]))
     response = asyncio.run(provider.arespond([Message.user("q")], tools=[LOOKUP]))
     assert response.text == "ok"
     assert fake.threads[0] != threading.get_ident()
@@ -365,9 +365,9 @@ def test_bedrock_tunable_settings_follow_the_model(model: str, expected: tuple[A
 
 
 def test_a_bedrock_provider_drives_an_agent() -> None:
-    provider, fake = _bedrock(
-        _converse_reply(copy.deepcopy(BEDROCK_TOOL_TURN), "tool_use"),
-        _converse_reply([{"text": "Order 7 shipped."}]),
+    provider, fake = bedrock(
+        converse_reply(copy.deepcopy(BEDROCK_TOOL_TURN), "tool_use"),
+        converse_reply([{"text": "Order 7 shipped."}]),
     )
     result = Agent(model=provider, tools=[lookup]).run("Where is order 7?")
     assert result.output == "Order 7 shipped." and result.stop_reason == "end_turn"
@@ -379,7 +379,7 @@ def test_a_bedrock_provider_drives_an_agent() -> None:
 # -- Hugging Face: stand-in clients ------------------------------------------------------
 
 
-def _hf_reply(
+def hf_reply(
     content: str | None = None,
     calls: Sequence[tuple[Any, str, Any]] = (),
     finish: str | None = "stop",
@@ -441,8 +441,8 @@ class FakeAsyncChat(FakeChat):
 def test_huggingface_round_trips_a_tool_call() -> None:
     fake = FakeChat(
         # Text Generation Inference: arguments as an object, "eos_token" with a call.
-        _hf_reply(None, [("0", "lookup", {"order_id": "7"})], "eos_token"),
-        _hf_reply("It shipped."),
+        hf_reply(None, [("0", "lookup", {"order_id": "7"})], "eos_token"),
+        hf_reply("It shipped."),
     )
     provider = HuggingFaceProvider("org/model", client=fake, system="Help.")
     first = provider.respond([Message.user("Where is order 7?")], tools=[LOOKUP])
@@ -495,7 +495,7 @@ def test_huggingface_round_trips_a_tool_call() -> None:
 
 def test_huggingface_sends_back_its_own_argument_text_verbatim() -> None:
     text = '{ "order_id" : "7" }'
-    fake = FakeChat(_hf_reply(None, [("c1", "lookup", text)], "tool_calls"), _hf_reply("ok"))
+    fake = FakeChat(hf_reply(None, [("c1", "lookup", text)], "tool_calls"), hf_reply("ok"))
     provider = HuggingFaceProvider("org/model", client=fake)
     first = provider.respond([Message.user("q")], tools=[LOOKUP])
     openai_turn = Message(
@@ -519,7 +519,7 @@ def test_huggingface_sends_back_its_own_argument_text_verbatim() -> None:
 
 def test_huggingface_gives_a_missing_or_repeated_call_id_a_fresh_one() -> None:
     calls = [("0", "lookup", "{}"), ("0", "lookup", "{}"), ("", "lookup", "{}"), (None, "x", "{}")]
-    provider = HuggingFaceProvider("org/model", client=FakeChat(_hf_reply(None, calls)))
+    provider = HuggingFaceProvider("org/model", client=FakeChat(hf_reply(None, calls)))
     ids = [call.id for call in provider.respond([Message.user("q")], tools=[LOOKUP]).tool_calls]
     assert ids[0] == "0"
     assert len(set(ids)) == 4 and all(ids)
@@ -540,12 +540,12 @@ def test_huggingface_gives_a_missing_or_repeated_call_id_a_fresh_one() -> None:
     ],
 )
 def test_huggingface_finish_reasons(finish: str | None, calls: list[Any], expected: str) -> None:
-    provider = HuggingFaceProvider("org/model", client=FakeChat(_hf_reply("t", calls, finish)))
+    provider = HuggingFaceProvider("org/model", client=FakeChat(hf_reply("t", calls, finish)))
     assert provider.respond([Message.user("q")]).stop_reason == expected
 
 
 def test_huggingface_rejects_an_unknown_finish_reason() -> None:
-    provider = HuggingFaceProvider("org/model", client=FakeChat(_hf_reply("half", [], "new")))
+    provider = HuggingFaceProvider("org/model", client=FakeChat(hf_reply("half", [], "new")))
     with pytest.raises(ProviderResponseError) as raised:
         provider.respond([Message.user("q")])
     assert raised.value.stop_reason == "new" and raised.value.partial_text == "half"
@@ -554,7 +554,7 @@ def test_huggingface_rejects_an_unknown_finish_reason() -> None:
 
 
 def test_huggingface_settings_reach_the_request() -> None:
-    fake = FakeChat(_hf_reply("ok"), _hf_reply("ok"))
+    fake = FakeChat(hf_reply("ok"), hf_reply("ok"))
     provider = HuggingFaceProvider("org/model", client=fake)
     provider.respond(
         [Message.user("q")],
@@ -577,7 +577,7 @@ def test_huggingface_settings_reach_the_request() -> None:
 
 
 def test_huggingface_rebuilds_another_providers_turn_and_drops_its_raw_blocks() -> None:
-    fake = FakeChat(_hf_reply("ok"))
+    fake = FakeChat(hf_reply("ok"))
     anthropic_turn = Message(
         "assistant",
         (
@@ -609,14 +609,14 @@ def test_huggingface_tunable_settings() -> None:
 
 
 def test_huggingface_arespond_uses_the_async_client() -> None:
-    sync, async_ = FakeChat(), FakeAsyncChat(_hf_reply("ok"))
+    sync, async_ = FakeChat(), FakeAsyncChat(hf_reply("ok"))
     provider = HuggingFaceProvider("org/model", client=sync, async_client=async_)
     assert asyncio.run(provider.arespond([Message.user("q")], tools=[LOOKUP])).text == "ok"
     assert sync.calls == [] and async_.calls[0]["tool_choice"] == "auto"
 
 
 def test_huggingface_arespond_with_only_a_sync_client_uses_a_worker_thread() -> None:
-    fake = FakeChat(_hf_reply("ok"))
+    fake = FakeChat(hf_reply("ok"))
     provider = HuggingFaceProvider("org/model", client=fake)
     assert asyncio.run(provider.arespond([Message.user("q")])).text == "ok"
     assert fake.threads[0] != threading.get_ident()
@@ -624,8 +624,8 @@ def test_huggingface_arespond_with_only_a_sync_client_uses_a_worker_thread() -> 
 
 def test_a_huggingface_provider_drives_an_agent() -> None:
     fake = FakeChat(
-        _hf_reply(None, [("0", "lookup", '{"order_id": "7"}')], "tool_calls"),
-        _hf_reply("Order 7 shipped."),
+        hf_reply(None, [("0", "lookup", '{"order_id": "7"}')], "tool_calls"),
+        hf_reply("Order 7 shipped."),
     )
     result = Agent(model=HuggingFaceProvider("org/model", client=fake), tools=[lookup]).run(
         "Where is order 7?"
@@ -641,7 +641,7 @@ def test_a_huggingface_provider_drives_an_agent() -> None:
 # -- Bedrock: the real boto3 client under botocore's Stubber -------------------------------
 
 
-def _real_bedrock(monkeypatch: pytest.MonkeyPatch, model: str, **kw: Any) -> Any:
+def real_bedrock(monkeypatch: pytest.MonkeyPatch, model: str, **kw: Any) -> Any:
     pytest.importorskip("boto3")
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
@@ -655,7 +655,7 @@ def test_bedrock_respond_validates_against_the_service_model(
     from botocore.stub import Stubber
 
     model = "global.anthropic.claude-opus-5-5"
-    provider = _real_bedrock(monkeypatch, model, max_tokens=256)
+    provider = real_bedrock(monkeypatch, model, max_tokens=256)
     client = provider._get_client()
     tool_config = {
         "tools": [
@@ -670,11 +670,10 @@ def test_bedrock_respond_validates_against_the_service_model(
     }
     question = {"role": "user", "content": [{"text": "Where is order 7?"}]}
     with Stubber(client) as stub:
-        # The stubber checks both the request and the reply against botocore's
-        # Converse model, so a renamed field or a wrong block shape fails here.
+        # The stubber checks the request and the reply against botocore's Converse model.
         stub.add_response(
             "converse",
-            _converse_reply(copy.deepcopy(BEDROCK_TOOL_TURN), "tool_use"),
+            converse_reply(copy.deepcopy(BEDROCK_TOOL_TURN), "tool_use"),
             {
                 "modelId": model,
                 "messages": [question],
@@ -689,7 +688,7 @@ def test_bedrock_respond_validates_against_the_service_model(
         )
         stub.add_response(
             "converse",
-            _converse_reply([{"text": "It shipped."}]),
+            converse_reply([{"text": "It shipped."}]),
             {
                 "modelId": model,
                 "messages": [
@@ -733,12 +732,12 @@ def test_bedrock_arespond_through_the_real_client(monkeypatch: pytest.MonkeyPatc
     pytest.importorskip("botocore")
     from botocore.stub import Stubber
 
-    provider = _real_bedrock(monkeypatch, "amazon.nova-pro-v1:0", temperature=0.2)
+    provider = real_bedrock(monkeypatch, "amazon.nova-pro-v1:0", temperature=0.2)
     client = provider._get_client()
     with Stubber(client) as stub:
         stub.add_response(
             "converse",
-            _converse_reply([{"text": "ok"}]),
+            converse_reply([{"text": "ok"}]),
             {
                 "modelId": "amazon.nova-pro-v1:0",
                 "messages": [{"role": "user", "content": [{"text": "q"}]}],
@@ -755,7 +754,7 @@ def test_bedrock_settings_are_checked_against_the_real_service_model(
     pytest.importorskip("botocore")
     from botocore.stub import Stubber
 
-    provider = _real_bedrock(monkeypatch, "amazon.nova-pro-v1:0")
+    provider = real_bedrock(monkeypatch, "amazon.nova-pro-v1:0")
     with Stubber(provider._get_client()):
         # Refused before any request: the stubber has no reply to give.
         with pytest.raises(ValueError, match="top_k") as raised:
@@ -766,7 +765,7 @@ def test_bedrock_settings_are_checked_against_the_real_service_model(
 def test_bedrock_stop_reasons_cover_botocores_list(monkeypatch: pytest.MonkeyPatch) -> None:
     from adapt_agent.optimization.providers import _BEDROCK_STOP_REASONS
 
-    client = _real_bedrock(monkeypatch, "amazon.nova-pro-v1:0")._get_client()
+    client = real_bedrock(monkeypatch, "amazon.nova-pro-v1:0")._get_client()
     shape = client.meta.service_model.operation_model("Converse").output_shape
     raising = {"malformed_model_output", "malformed_tool_use"}
     assert set(shape.members["stopReason"].enum) == set(_BEDROCK_STOP_REASONS) | raising
@@ -799,7 +798,7 @@ def hf_transport() -> Any:
         hub_http.set_async_client_factory(hub_http.default_async_client_factory)
 
 
-def _hf_handler(http: Any, seen: list[dict[str, Any]], replies: list[dict[str, Any]]) -> Any:
+def hf_handler(http: Any, seen: list[dict[str, Any]], replies: list[dict[str, Any]]) -> Any:
     def handler(request: Any) -> Any:
         seen.append({"url": str(request.url), "body": json.loads(request.content)})
         body = {
@@ -835,7 +834,7 @@ _HF_TEXT = {"finish_reason": "stop", "message": {"role": "assistant", "content":
 def test_huggingface_respond_through_the_real_client(hf_transport: Any) -> None:
     install, http = hf_transport
     seen: list[dict[str, Any]] = []
-    install(_hf_handler(http, seen, [copy.deepcopy(_HF_CALL), copy.deepcopy(_HF_TEXT)]))
+    install(hf_handler(http, seen, [copy.deepcopy(_HF_CALL), copy.deepcopy(_HF_TEXT)]))
     provider = HuggingFaceProvider("org/model", api_key="hf_test", max_tokens=64)
     first = provider.respond([Message.user("Where is order 7?")], tools=[LOOKUP], system="Help.")
     assert first.stop_reason == "tool_use" and first.tool_calls[0].id == "call_1"
@@ -893,7 +892,7 @@ def test_huggingface_respond_through_the_real_client(hf_transport: Any) -> None:
 def test_huggingface_arespond_through_the_real_async_client(hf_transport: Any) -> None:
     install, http = hf_transport
     seen: list[dict[str, Any]] = []
-    install(_hf_handler(http, seen, [copy.deepcopy(_HF_CALL)]))
+    install(hf_handler(http, seen, [copy.deepcopy(_HF_CALL)]))
     provider = HuggingFaceProvider("org/model", api_key="hf_test")
 
     async def go() -> Any:

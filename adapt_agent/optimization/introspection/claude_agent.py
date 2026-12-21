@@ -39,25 +39,19 @@ from adapt_agent.optimization.introspection import (
     bind_item,
     named_components,
     register,
+    slug,
     tool_subset_candidates,
 )
 from adapt_agent.optimization.parameters import Parameter, ParameterKind
 
-#: Attributes that identify *other* frameworks' agent objects; their presence
-#: means the object is not a Claude Agent SDK options object.
-#: Markers of *other* frameworks. `agents` is deliberately absent: it is the
-#: Claude SDK's own subagent-definition field, so vetoing on it rejected the
-#: very object this introspector exists for. Requiring a populated value only
-#: narrowed that to options with subagents configured -- still a real, and
-#: more advanced, Claude setup.
+#: Other frameworks' markers; not ``agents``, which is the Claude SDK's own subagent field.
 _FOREIGN_ATTRS = ("handoffs", "sub_agents", "kickoff", "instructions")
 
-#: Effort levels used when the installed SDK's own type cannot be read (the
-#: object being introspected is then a stand-in for one).
+#: Effort levels to offer when the installed SDK's own type cannot be read.
 _FALLBACK_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"]
 
 
-def _effort_levels() -> list[str]:
+def effort_levels() -> list[str]:
     """The ``effort`` values the installed SDK accepts, read from its own type.
 
     Reading the ``EffortLevel`` literal keeps the search space equal to what the
@@ -75,7 +69,7 @@ def _effort_levels() -> list[str]:
     return levels or list(_FALLBACK_EFFORT_LEVELS)
 
 
-def _read_only(
+def read_only(
     obj: Any, attr: str, name: str, kind: ParameterKind, component: str, note: str
 ) -> Parameter | None:
     """Bind ``obj.<attr>`` for reporting only: no setter, never searched.
@@ -96,7 +90,7 @@ def _read_only(
     )
 
 
-def _tighten_only(param: Parameter | None) -> Parameter | None:
+def tighten_only(param: Parameter | None) -> Parameter | None:
     """Restrict a tool-list parameter so a write can only *remove* entries.
 
     ``allowed_tools`` is the list of tools the agent may use without asking, so
@@ -111,7 +105,7 @@ def _tighten_only(param: Parameter | None) -> Parameter | None:
     baseline = frozenset(param.read() or ())
     write = param.setter
 
-    def _setter(value: Any) -> None:
+    def setter(value: Any) -> None:
         if not isinstance(value, (list, tuple)):
             raise ValueError(f"{param.name} must be a list of tool names")
         added = set(value) - baseline
@@ -122,27 +116,25 @@ def _tighten_only(param: Parameter | None) -> Parameter | None:
             )
         write(list(value))
 
-    param.setter = _setter
+    param.setter = setter
     return param
 
 
-def _predicate(obj: Any) -> bool:
+def predicate(obj: Any) -> bool:
     """Return ``True`` when ``obj`` looks like a ``ClaudeAgentOptions`` object.
 
     Carrying both ``system_prompt`` and ``allowed_tools`` is the discriminator,
     and it is unique among the supported frameworks. Objects with a *populated*
     ``handoffs``/``sub_agents``/``kickoff``/``instructions`` are rejected as
     belonging elsewhere -- populated, not merely present, since an unset
-    attribute is not evidence of anything. The body never raises.
+    attribute is not evidence of anything. ``agents`` is not a marker at all: it
+    is the SDK's own subagent field, so vetoing on it rejected the very object
+    this introspector exists for. The body never raises.
     """
     try:
         if not (hasattr(obj, "system_prompt") and hasattr(obj, "allowed_tools")):
             return False
         for foreign in _FOREIGN_ATTRS:
-            # Presence alone is not evidence of another framework: an
-            # attribute that exists but holds nothing says nothing. (The field
-            # that made this matter, `agents`, is no longer listed at all -- see
-            # `_FOREIGN_ATTRS`.)
             if getattr(obj, foreign, None):
                 return False
         return True
@@ -150,15 +142,28 @@ def _predicate(obj: Any) -> bool:
         return False
 
 
-def _slug(text: Any) -> str | None:
-    """Slugify a subagent name (lowercase, spaces -> underscores). ``None`` if empty."""
-    if not isinstance(text, str):
-        return None
-    slug = text.strip().lower().replace(" ", "_")
-    return slug or None
+def field_of(definition: Any, field: str) -> Any:
+    """A subagent definition's ``field``: a key of a mapping, else an attribute."""
+    if isinstance(definition, dict):
+        return definition.get(field)
+    return getattr(definition, field, None)
 
 
-def _definition_params(definition: Any, component: str) -> list[Parameter]:
+def bind_field(
+    definition: Any,
+    field: str,
+    kind: ParameterKind,
+    component: str,
+    candidates: list[Any] | None = None,
+) -> Parameter | None:
+    """Bind a subagent definition's ``field`` as ``<component>.<field>``."""
+    name = f"{component}.{field}"
+    if isinstance(definition, dict):
+        return bind_item(definition, field, name, kind, component=component, candidates=candidates)
+    return bind_attr(definition, field, name, kind, component=component, candidates=candidates)
+
+
+def definition_params(definition: Any, component: str) -> list[Parameter]:
     """Bind one subagent definition's tunable fields.
 
     A definition is an ``AgentDefinition`` dataclass in the real SDK, but the
@@ -170,43 +175,25 @@ def _definition_params(definition: Any, component: str) -> list[Parameter]:
     selection is a real search space (``tools`` can only be narrowed, like
     ``allowed_tools``).
     """
-    is_mapping = isinstance(definition, dict)
-
-    def _value(field: str) -> Any:
-        return definition.get(field) if is_mapping else getattr(definition, field, None)
-
-    def _bind(
-        field: str, name: str, kind: ParameterKind, candidates: list[Any] | None = None
-    ) -> Parameter | None:
-        if is_mapping:
-            return bind_item(
-                definition, field, name, kind, component=component, candidates=candidates
-            )
-        return bind_attr(definition, field, name, kind, component=component, candidates=candidates)
-
-    params: list[Parameter] = []
-    for field in ("prompt", "description"):
-        if isinstance(_value(field), str):
-            param = _bind(field, f"{component}.{field}", ParameterKind.PROMPT)
-            if param is not None:
-                params.append(param)
-    if isinstance(_value("model"), str):
-        param = _bind("model", f"{component}.model", ParameterKind.MODEL)
-        if param is not None:
-            params.append(param)
+    params: list[Parameter | None] = []
+    for field, kind in (
+        ("prompt", ParameterKind.PROMPT),
+        ("description", ParameterKind.PROMPT),
+        ("model", ParameterKind.MODEL),
+    ):
+        if isinstance(field_of(definition, field), str):
+            params.append(bind_field(definition, field, kind, component))
     for field, kind in (("tools", ParameterKind.TOOL), ("skills", ParameterKind.SKILL)):
-        current = _value(field)
+        current = field_of(definition, field)
         if isinstance(current, (list, tuple)):
-            param = _bind(
-                field, f"{component}.{field}", kind, tool_subset_candidates(current) or None
+            param = bind_field(
+                definition, field, kind, component, tool_subset_candidates(current) or None
             )
-            tightened = _tighten_only(param) if field == "tools" else param
-            if tightened is not None:
-                params.append(tightened)
-    return params
+            params.append(tighten_only(param) if field == "tools" else param)
+    return [p for p in params if p is not None]
 
 
-def _introspect_subagents(obj: Any, params: list[Parameter]) -> None:
+def introspect_subagents(obj: Any, params: list[Parameter]) -> None:
     """Introspect the subagent definitions in ``options.agents``.
 
     Keep existing names for distinct settings. A child with a name that
@@ -217,18 +204,18 @@ def _introspect_subagents(obj: Any, params: list[Parameter]) -> None:
         return
     seen = {p.name for p in params}
     entries = (
-        (_slug(key) or f"subagent_{index}", definition)
+        (slug(key) or f"subagent_{index}", definition)
         for index, (key, definition) in enumerate(definitions.items())
     )
     for component, definition in named_components(entries):
-        for param in _definition_params(definition, component):
+        for param in definition_params(definition, component):
             if param.name in seen:
                 param.name = f"{component}.subagent.{param.name.rsplit('.', 1)[-1]}"
             seen.add(param.name)
             params.append(param)
 
 
-def _introspect_system_prompt(obj: Any, component: str) -> list[Parameter]:
+def introspect_system_prompt(obj: Any, component: str) -> list[Parameter]:
     """Bind the ``system_prompt`` (string, or preset mapping with ``"append"``)."""
     prompt = getattr(obj, "system_prompt", None)
     if isinstance(prompt, str):
@@ -252,34 +239,41 @@ def _introspect_system_prompt(obj: Any, component: str) -> list[Parameter]:
     return []
 
 
-def _introspect(obj: Any) -> list[Parameter]:
+def introspect(obj: Any) -> list[Parameter]:
     """Walk a ``ClaudeAgentOptions`` object and return its tunable parameters.
 
     Best-effort: returns whatever was discovered (possibly ``[]``) on any
     unexpected error rather than raising.
+
+    ``effort`` replaced the flat thinking budget: current SDKs document
+    ``max_thinking_tokens`` as deprecated and treat it as an on/off switch, so a
+    numeric search over it explores nothing. It is still offered on releases
+    that have no ``effort`` field.
+
+    ``permission_mode`` decides which tool calls run without a human. The SDK
+    documents its values but gives no ordering from which "tighter" and
+    "looser" can be read with confidence (``plan``, ``dontAsk`` and ``auto``
+    are not points on one scale), and ``bypassPermissions`` switches checking
+    off entirely. A score-driven search must not choose among them, so the mode
+    is reported, never written.
     """
     component = "agent"
     params: list[Parameter] = []
     try:
-        params.extend(_introspect_system_prompt(obj, component))
+        params.extend(introspect_system_prompt(obj, component))
 
-        # Tool allow-list: when two or more tools are present, offer drop-one
-        # ablation candidates so the optimizer can actually search which tools
-        # to keep instead of treating it as an inert knob.
+        # Drop-one candidates make the allow-list a real search space, not an inert knob.
         allowed = getattr(obj, "allowed_tools", None)
         allowed_candidates = (
             tool_subset_candidates(allowed) if isinstance(allowed, (list, tuple)) else None
         )
 
-        # ``effort`` replaced the flat thinking budget: current SDKs document
-        # ``max_thinking_tokens`` as deprecated and treat it as an on/off
-        # switch, so a numeric search over it explores nothing. It is still
-        # offered on releases that have no ``effort`` field.
+        # ``max_thinking_tokens`` only where ``effort`` is absent (see the docstring).
         has_effort = hasattr(obj, "effort")
 
         candidates = [
             bind_attr(obj, "model", f"{component}.model", ParameterKind.MODEL, component=component),
-            _tighten_only(
+            tighten_only(
                 bind_attr(
                     obj,
                     "allowed_tools",
@@ -289,7 +283,7 @@ def _introspect(obj: Any) -> list[Parameter]:
                     candidates=allowed_candidates or None,
                 )
             ),
-            _read_only(
+            read_only(
                 obj,
                 "disallowed_tools",
                 f"{component}.disallowed_tools",
@@ -311,7 +305,7 @@ def _introspect(obj: Any) -> list[Parameter]:
                 f"{component}.effort",
                 ParameterKind.HYPERPARAM,
                 component=component,
-                candidates=_effort_levels() if has_effort else None,
+                candidates=effort_levels() if has_effort else None,
             ),
             (
                 None
@@ -325,14 +319,8 @@ def _introspect(obj: Any) -> list[Parameter]:
                     bounds=(1024, 32000),
                 )
             ),
-            # ``permission_mode`` decides which tool calls run without a human.
-            # The SDK documents its values but gives no ordering from which
-            # "tighter" and "looser" can be read with confidence (``plan``,
-            # ``dontAsk`` and ``auto`` are not points on one scale), and
-            # ``bypassPermissions`` switches checking off entirely. A score-driven
-            # search must not choose among them, so the mode is reported, never
-            # written.
-            _read_only(
+            # Reported, never written: choosing a permission mode is a security decision.
+            read_only(
                 obj,
                 "permission_mode",
                 f"{component}.permission_mode",
@@ -344,13 +332,13 @@ def _introspect(obj: Any) -> list[Parameter]:
         ]
         params.extend(p for p in candidates if p is not None)
 
-        _introspect_subagents(obj, params)
+        introspect_subagents(obj, params)
     except Exception:
         return params
     return params
 
 
-register("claude_agent", _predicate, _introspect)
+register("claude_agent", predicate, introspect)
 
 
-__all__ = ["_predicate", "_introspect"]
+__all__ = ["predicate", "introspect"]

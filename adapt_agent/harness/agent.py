@@ -61,20 +61,13 @@ from adapt_agent.optimization.retry import RetryPolicy
 
 _T = TypeVar("_T")
 
-#: The settings every provider's ``respond`` reads as its own, so the only
-#: ones of :attr:`Agent.settings` a provider from another vendor is sent once
-#: ``<name>.model`` has switched the run to it.
+#: The settings every provider reads alike, the only ones another vendor's provider is sent.
 PORTABLE_SETTINGS = ("max_tokens",)
 
-#: ``approver(decision, call) -> bool`` (or a coroutine function). Return
-#: ``True`` to let the call run; anything else, an exception included, refuses it.
-#: ``call`` is a copy: the gate has checked its arguments, and changing them
-#: changes nothing.
+#: ``approver(decision, call) -> bool``, plain or async (see :class:`Agent`'s ``approve``).
 Approver = Callable[[ToolDecision, ToolUseBlock], bool | Awaitable[bool]]
 
-#: ``instructions(ctx) -> str | None`` (or a coroutine function): text added to
-#: the end of the system prompt for one run, given the run's
-#: :class:`~adapt_agent.harness.run_context.RunContext`.
+#: ``instructions(ctx) -> str | None``, plain or async: text added to one run's system prompt.
 Instructions = Callable[[RunContext[Any]], str | None | Awaitable[str | None]]
 
 
@@ -158,14 +151,17 @@ class Agent:
             :data:`Approver`, ``True`` to approve every such call, ``None`` /
             ``False`` to refuse them (the default, failing closed), or
             :data:`~adapt_agent.harness.resume.DEFER` to pause the run until a
-            person decides (see :mod:`adapt_agent.harness.resume`). Run as a
-            sub-agent, an agent left at ``None`` asks its parent's approver,
-            or waits as under ``DEFER`` when its parent defers and has no
-            approver; as a composition's step, it asks the composition's, or
-            waits when the composition defers. ``False`` keeps refusing. A
-            sub-agent's run pauses with its parent's (the parent's call that
-            started it waits), and a step's with its composition (see
-            :mod:`adapt_agent.harness.composition`).
+            person decides (see :mod:`adapt_agent.harness.resume`). An approver
+            is called with the gate's decision and a copy of the call (the gate
+            has checked its arguments, so changing them changes nothing); only
+            ``True`` lets the call run, and anything else, an exception
+            included, refuses it. Run as a sub-agent, an agent left at ``None``
+            asks its parent's approver, or waits as under ``DEFER`` when its
+            parent defers and has no approver; as a composition's step, it asks
+            the composition's, or waits when the composition defers. ``False``
+            keeps refusing. A sub-agent's run pauses with its parent's (the
+            parent's call that started it waits), and a step's with its
+            composition (see :mod:`adapt_agent.harness.composition`).
         on_block: ``"continue"`` (the default) tells the model a call was
             refused or a result withheld, and lets it choose another route;
             ``"raise"`` ends the run with
@@ -256,8 +252,7 @@ class Agent:
             not built. ``None`` (the default): nothing is applied.
     """
 
-    #: Marks the class for :mod:`adapt_agent.optimization.introspection.harness`,
-    #: which recognises it without importing this package.
+    #: Lets the optimisation stack recognise an agent without importing this package.
     _adapt_harness_agent = True
 
     def __init__(
@@ -295,57 +290,33 @@ class Agent:
         system_prompt_candidates: Sequence[str] | None = None,
         tuned: str | os.PathLike[str] | None = None,
     ):
-        provider = _tool_provider(model)
+        provider = tool_provider(model)
         if retry is not None and not isinstance(retry, RetryPolicy):
             raise TypeError(f"retry must be a RetryPolicy or None, not {type(retry).__name__}")
-        if isinstance(fallbacks, (str, ModelProvider)):
-            fallbacks = (fallbacks,)
-        backups = tuple(_tool_provider(item, label="fallback") for item in fallbacks)
-        if not isinstance(name, str) or not name:
-            raise ValueError("name must be a non-empty string")
-        if on_block not in ("continue", "raise"):
-            raise ValueError(f"on_block must be 'continue' or 'raise', not {on_block!r}")
-        if instructions is not None and not callable(instructions):
-            raise TypeError(
-                "instructions must be a function of the run's context, not "
-                f"{type(instructions).__name__}; put fixed text in system_prompt"
-            )
-        if run_log is not None and not isinstance(run_log, RunLog):
-            raise TypeError(f"run_log must be a RunLog, not {type(run_log).__name__}")
-        if checkpoints is not None and not isinstance(checkpoints, Store):
-            raise TypeError(f"checkpoints must be a Store, not {type(checkpoints).__name__}")
-        _positive_int("max_turns", max_turns)
-        _positive_int("max_pause_turns", max_pause_turns, allow_zero=True)
-        if max_tool_calls is not None:
-            _positive_int("max_tool_calls", max_tool_calls, allow_zero=True)
-        if max_tool_result_chars is not None:
-            _positive_int("max_tool_result_chars", max_tool_result_chars)
-        if max_seconds is not None and (
-            isinstance(max_seconds, bool)
-            or not isinstance(max_seconds, (int, float))
-            or not max_seconds > 0
-        ):
-            raise ValueError(f"max_seconds must be a positive number, not {max_seconds!r}")
-        _positive_int("output_retries", output_retries, allow_zero=True)
-        validators = as_validators(output_validators)
-        if output_type is None and validators:
-            raise ValueError("output_validators check a typed answer, so they need an output_type")
-        if output_type is not None:
-            output_schema(output_type)  # refuse a type with no schema now, not at the first run
-        if budget is not None and not isinstance(budget, Budget):
-            raise TypeError(f"budget must be a Budget, not {type(budget).__name__}")
-        # A provider's parameters are <name>.<provider>.*, so its name must not
-        # be one the agent's own parameters start with.
+        backups = fallback_providers(fallbacks)
+        check_options(
+            name=name,
+            on_block=on_block,
+            instructions=instructions,
+            run_log=run_log,
+            checkpoints=checkpoints,
+            max_turns=max_turns,
+            max_pause_turns=max_pause_turns,
+            max_tool_calls=max_tool_calls,
+            max_tool_result_chars=max_tool_result_chars,
+            max_seconds=max_seconds,
+            output_retries=output_retries,
+        )
+        validators = output_checks(output_type, output_validators)
+        check_type("budget", budget, Budget)
+        # A provider's parameters are <name>.<provider>.*, so it may not be named as a setting is.
         providers = as_providers(
             context_providers, reserved={spec.name for spec in provider.tunable_settings()}
         )
 
-        #: The provider each run calls: :attr:`home_provider` unless
-        #: ``<name>.model`` has switched to another of the ``model_candidates``.
+        #: The provider each run calls; ``<name>.model`` may switch it to a model candidate's.
         self.provider = provider
-        #: The provider the agent was built with (``model=``): :attr:`settings`
-        #: are written for its API, and a plain model id in ``<name>.model``
-        #: names one of its models.
+        #: The provider given as ``model=``: the settings are for it, and so is a plain model id.
         self.home_provider = provider
         self.name = name
         #: The model id sent with each call; tunable as ``<name>.model``.
@@ -353,63 +324,24 @@ class Agent:
         self.system_prompt = system_prompt
         #: Called at the start of each run for text to add to the system prompt.
         self.instructions = instructions
-        toolbox: dict[str, Tool] = {}
-        servers: dict[str, MCPServer] = {}
-        for item in tools:
-            if isinstance(item, MCPServer):
-                if item.name in servers:
-                    raise ValueError(f"two MCP servers are named {item.name!r}")
-                servers[item.name] = item
-                continue
-            if isinstance(item, Agent):
-                raise TypeError(
-                    f"agent {item.name!r} is an Agent, not a tool; pass {item.name}.as_tool() "
-                    "to use it as a sub-agent"
-                )
-            copied = as_tool(item).copy()
-            if copied.name in toolbox:
-                raise ValueError(f"two tools are named {copied.name!r}")
-            toolbox[copied.name] = copied
-        for item in provider_tools(providers):  # the agent's own copies, like its own tools
-            copied = item.copy()
-            if copied.name in toolbox:
-                raise ValueError(f"two tools are named {copied.name!r}")
-            toolbox[copied.name] = copied
-        #: The context providers, in order (see
-        #: :mod:`adapt_agent.harness.context_providers`).
+        toolbox, servers = collect_tools(tools, providers, typed=output_type is not None)
+        #: The context providers, in order.
         self.context_providers: tuple[ContextProvider, ...] = providers
-        #: Every tool the agent was given, its pool included; :attr:`tools` is
-        #: the subset each run offers.
+        #: Every tool the agent was given, its pool included; :attr:`tools` are those runs offer.
         self.toolbox: dict[str, Tool] = toolbox
-        # A pooled tool (enabled=False) is not offered until <name>.tools
-        # switches it on.
+        # A pooled tool (enabled=False) is not offered until <name>.tools switches it on.
         self.tools: list[Tool] = [t for t in toolbox.values() if t.enabled]
-        if output_type is not None and FINAL_RESULT in toolbox:
-            raise ValueError(
-                f"a tool is named {FINAL_RESULT!r}, the name of the tool a typed answer is given "
-                "through"
-            )
-        # Refuses a sub-agent that would be its own sub-agent, through any of
-        # these tools' agents, and two sub-agents with one name.
+        # Refuses a sub-agent that would be its own sub-agent, and two sub-agents with one name.
         check_tree(self)
-        #: The MCP servers whose tools each run loads at its start. A server
-        #: given an allowlist is held here with the part of it that
-        #: ``<name>.tools`` has chosen.
+        #: The MCP servers runs load tools from, each allowlist cut to what ``<name>.tools`` chose.
         self.mcp_servers: tuple[MCPServer, ...] = tuple(servers.values())
         # The servers as given, whose allowlists bound what <name>.tools chooses.
         self._declared_servers: dict[str, MCPServer] = dict(servers)
-        # Each allowlisted MCP tool, by the name a run offers it under:
-        # (server, the server's own name for it). Known without connecting.
-        self._mcp_tools = _allowlisted(servers.values(), taken=toolbox)
-        #: Descriptions a run offers in place of an MCP server's own, by the
-        #: tool's name in the run (``mcp__<server>__<tool>``); tunable as
-        #: ``<name>.tool.<tool>.description`` for allowlisted tools. Like your
-        #: own tools' descriptions they are your text, so the gate does not
-        #: screen them; it still screens what the server sent when the tool
-        #: loads, and a tool it blocks stays out.
+        # Each allowlisted MCP tool, by its name in a run, as (server, the server's name for it).
+        self._mcp_tools = allowlisted(servers.values(), taken=toolbox)
+        #: Descriptions runs offer in place of MCP servers' own, by ``mcp__<server>__<tool>`` name.
         self.mcp_descriptions: dict[str, str] = {}
-        # The order <name>.tools was last written in, so it reads back as
-        # written: own tools and MCP tools are held apart.
+        # The order <name>.tools was last written in: own and MCP tools are held apart.
         self._tool_order: list[str] = []
         skillbox = as_skills(skills)
         if skillbox and LOAD_SKILL in toolbox:
@@ -417,12 +349,11 @@ class Agent:
         #: Every skill the agent was given; :attr:`skills` is the active subset.
         self.skillbox = skillbox
         self.skills = list(skillbox.values())
-        # The gate made for an agent given none. A sub-agent's run still under
-        # it uses its parent's gate instead (see adapt_agent.harness.subagents).
+        # A gate made for an agent given none, which a sub-agent's run swaps for its parent's.
         self.gate: GovernanceGate = gate if gate is not None else GovernanceGate(agent_id=name)
         self._default_gate = None if gate is not None else self.gate
         if skillbox:
-            _warn_if_refused(self.gate, LOAD_SKILL)
+            warn_if_refused(self.gate, LOAD_SKILL)
         self.approve = approve
         self.observer = observer
         #: Where each run's record goes (:class:`RunLog`), or ``None``.
@@ -437,14 +368,7 @@ class Agent:
         self.settings: dict[str, Any] = dict(settings or {})
         #: The context policies (:mod:`adapt_agent.harness.context`).
         self.context: tuple[ContextPolicy, ...] = as_policies(context)
-        # Raises if a server-side policy needs what the provider lacks.
-        server = self._context_settings(provider)
-        if "context_management" in self.settings and (
-            server or any(self._context_settings(each) for each in backups)
-        ):
-            raise ValueError(
-                "context_management is set both in settings and by a context policy; use one"
-            )
+        self._check_context()
         self.few_shot: str | list[Message] = (
             few_shot if isinstance(few_shot, str) else messages_from_dicts(few_shot)
         )
@@ -457,39 +381,39 @@ class Agent:
         require_price(budget, self.settings.get("model") or self.model_id, agent=name)
         for fallback in backups:  # a fallback's calls are priced for its own model
             require_price(budget, fallback.model, agent=name)
-        labels, chosen = _model_candidates(model_candidates, provider)
+        labels, chosen = parse_model_candidates(model_candidates, provider)
         # The providers behind the candidates on another provider, by label.
         self._candidate_providers: dict[str, ModelProvider] = chosen
-        #: The models ``<name>.model`` may choose, as its values: a plain model
-        #: id is :attr:`home_provider`'s, ``"provider:model"`` another's.
+        #: The models ``<name>.model`` may choose, as its values (see :meth:`parameters`).
         self.model_candidates: list[str] = labels
         for label in labels:  # as for the fallbacks: any of them may answer a run
             require_price(budget, self._resolve_model(label)[1], agent=name)
-        # Sub-agents spend against it too, on any model they can answer with
-        # or be tuned to.
+        # Sub-agents spend against it too, on any model they can answer with or be tuned to.
         for model in models_below(toolbox.values(), candidates=True):
             require_price(budget, model, agent=name)
         self.max_tool_result_chars = max_tool_result_chars
         self.max_pause_turns = max_pause_turns
         self.on_block = on_block
-        #: The answer's type, or ``None`` for plain text (see
-        #: :mod:`adapt_agent.harness.output`).
+        #: The answer's type, or ``None`` for plain text (see :mod:`adapt_agent.harness.output`).
         self.output_type: Any = output_type
         self.output_validators: tuple[OutputValidator, ...] = validators
-        #: Rejected typed answers sent back for another try; tunable as
-        #: ``<name>.output_retries``.
+        #: Rejected typed answers sent back for another try; tunable as ``<name>.output_retries``.
         self.output_retries = output_retries
         self.system_prompt_candidates = list(system_prompt_candidates or [])
-        #: The tuned config applied when the agent was built (a
-        #: :class:`~adapt_agent.optimization.optimizers.TunedConfig`, with its
-        #: ``provenance``), or ``None``.
+        #: The config ``tuned=`` applied (a ``TunedConfig``, with its provenance), or ``None``.
         self.tuned_config: dict[str, Any] | None = None
-        if tuned is not None:
-            self.tuned_config = apply_tuned(self, tuned)
-            # A tuned model is priced like the one it replaced: the budget fails closed.
-            require_price(self.budget, self.settings.get("model") or self.model_id, agent=self.name)
-            for model in models_below(self.toolbox.values()):  # and so is a sub-agent's
-                require_price(self.budget, model, agent=self.name)
+        self._take_tuned(tuned)
+
+    def _take_tuned(self, tuned: str | os.PathLike[str] | None) -> None:
+        """Apply the tuned config at ``tuned``, if one is given, then price
+        the models again: a tuned model, a sub-agent's included, is priced
+        like the one it replaced, so the budget fails closed."""
+        if tuned is None:
+            return
+        self.tuned_config = apply_tuned(self, tuned)
+        require_price(self.budget, self.settings.get("model") or self.model_id, agent=self.name)
+        for model in models_below(self.toolbox.values()):
+            require_price(self.budget, model, agent=self.name)
 
     def __repr__(self) -> str:
         skills = f", skills={[s.name for s in self.skills]!r}" if self.skills else ""
@@ -533,7 +457,7 @@ class Agent:
                 limit; its tool calls were not run.
         """
         previous = messages_from_dicts(history)
-        return _run_to_completion(
+        return run_to_completion(
             lambda: loop.run(self, input_data, previous, sync_model=True, deps=deps)
         )
 
@@ -674,7 +598,7 @@ class Agent:
             SecurityBlockedError: The gate blocked the restored history, or as
                 for :meth:`run`.
         """
-        return _run_to_completion(
+        return run_to_completion(
             lambda: loop.resume(
                 self, state, decisions=decisions, results=results, sync_model=True, deps=deps
             )
@@ -782,7 +706,7 @@ class Agent:
     def approver(self) -> Approver | None:
         """The approver in force, or ``None`` when asks are refused."""
         if self.approve is True:
-            return _approve_all
+            return approve_all
         if self.approve is None or self.approve is False or isinstance(self.approve, _Defer):
             return None  # under DEFER, a call that needs approval waits instead
         return self.approve
@@ -836,8 +760,9 @@ class Agent:
         provider from another vendor (another :attr:`~ModelProvider.name`),
         whether ``<name>.model`` has switched the run to it or it is one of
         the :attr:`fallbacks`, is sent only :data:`PORTABLE_SETTINGS` of them,
-        which every provider reads the same way; it is otherwise configured
-        as it was made.
+        which every provider reads the same way (the rest could mean
+        something else there, or be refused: by a fallback, just when it is
+        needed); it is otherwise configured as it was made.
 
         For one of the :attr:`fallbacks` (``provider``), the context policies'
         settings are that provider's, and no model id is sent: a fallback
@@ -846,13 +771,10 @@ class Agent:
         target = self.provider if provider is None else provider
         out = dict(self.settings)
         if target.name != self.home_provider.name:
-            # Another vendor's API: the rest of the settings would be sent to
-            # it untouched, and mean something else there or be refused (by a
-            # fallback, just when it is needed).
+            # Another vendor's API: only the settings every provider reads alike.
             out = {key: out[key] for key in PORTABLE_SETTINGS if key in out}
         if target is not self.provider or target is not self.home_provider:
-            # A fallback, or a model candidate on a provider of its own,
-            # answers with its own model, whatever the settings pin.
+            # A fallback, or a candidate on a provider of its own, answers with its own model.
             out.pop("model", None)
         server = self._context_settings(target)
         if server:
@@ -863,6 +785,18 @@ class Agent:
         if target is self.provider and self.model_id and self.model_id != self.provider.model:
             out["model"] = self.model_id
         return out
+
+    def _check_context(self) -> None:
+        """Refuse ``context_management`` set both in :attr:`settings` and by a
+        context policy. A server-side policy :attr:`home_provider` cannot
+        carry out is refused here too."""
+        server = self._context_settings(self.home_provider)
+        if "context_management" in self.settings and (
+            server or any(self._context_settings(each) for each in self.fallbacks)
+        ):
+            raise ValueError(
+                "context_management is set both in settings and by a context policy; use one"
+            )
 
     def _context_settings(self, provider: ModelProvider) -> dict[str, Any]:
         """The settings the server-side context policies add for ``provider``.
@@ -999,7 +933,10 @@ class Agent:
           add a tool the agent was not given, or one beyond an allowlist;
         * ``<name>.tool.<tool>.description`` for each tool, pooled tools and
           allowlisted MCP tools included (an MCP tool's reads ``None`` while
-          the server's own description is used);
+          the server's own description is used). Like your own tools'
+          descriptions, a description given for an MCP tool is your text, so
+          the gate does not screen it; it still screens what the server sent
+          when the tool loads, and a tool it blocks stays out;
         * ``<name>.skills``: skill names, searched the same way as the tools,
           and ``<name>.skill.<skill>.description`` for each skill, when the
           agent has skills;
@@ -1031,14 +968,14 @@ class Agent:
         check_tree(self)  # a cycle would never end the recursion below
         name = self.name
         params: list[Parameter] = [
-            _attr(
+            attr(
                 self,
                 "system_prompt",
                 f"{name}.system_prompt",
                 ParameterKind.PROMPT,
-                check=_text,
+                check=text,
                 candidates=(
-                    _unique([self.system_prompt, *self.system_prompt_candidates])
+                    unique([self.system_prompt, *self.system_prompt_candidates])
                     if self.system_prompt_candidates
                     else None
                 ),
@@ -1047,14 +984,14 @@ class Agent:
         ]
         # The settings are written for the home provider's API (request_settings).
         for spec in self.home_provider.tunable_settings():
-            params.append(_setting(self, spec.name, f"{name}.{spec.name}", spec))
+            params.append(setting(self, spec.name, f"{name}.{spec.name}", spec))
         params.append(
-            _attr(
+            attr(
                 self,
                 "max_turns",
                 f"{name}.max_turns",
                 ParameterKind.HYPERPARAM,
-                check=_count,
+                check=count,
                 bounds=(1, max(2 * self.max_turns, 2)),
                 step=1,
             )
@@ -1062,12 +999,12 @@ class Agent:
         params.append(self._tools_parameter(f"{name}.tools"))
         for tool_name, item in self.toolbox.items():
             params.append(
-                _attr(
+                attr(
                     item,
                     "description",
                     f"{name}.tool.{tool_name}.description",
                     ParameterKind.PROMPT,
-                    check=_description,
+                    check=description,
                 )
             )
         for tool_name in self._mcp_tools:
@@ -1079,16 +1016,16 @@ class Agent:
                     self._skill_description(skill_name, f"{name}.skill.{skill_name}.description")
                 )
         params.append(
-            _attr(self, "few_shot", f"{name}.few_shot", ParameterKind.FEW_SHOT, check=_examples)
+            attr(self, "few_shot", f"{name}.few_shot", ParameterKind.FEW_SHOT, check=examples)
         )
         if self.output_type is not None:
             params.append(
-                _attr(
+                attr(
                     self,
                     "output_retries",
                     f"{name}.output_retries",
                     ParameterKind.HYPERPARAM,
-                    check=_retries,
+                    check=retries,
                     bounds=(0, max(3, self.output_retries)),
                     step=1,
                 )
@@ -1109,7 +1046,7 @@ class Agent:
         for context_provider in self.context_providers:
             params.extend(context_provider.parameters(f"{name}.{context_provider.name}"))
         for child in sub_agents(self.toolbox.values()):
-            params.extend(_child_parameters(child, f"{name}.agent.{child.name}"))
+            params.extend(child_parameters(child, f"{name}.agent.{child.name}"))
         for param in params:
             param.component = name
             param.metadata.setdefault("framework", "adapt_harness")
@@ -1120,10 +1057,10 @@ class Agent:
     def _model_parameter(self, label: str) -> Parameter:
         current = self._model_label()
         candidates = (
-            _unique(
+            unique(
                 [
                     current,
-                    _home_label(
+                    home_label(
                         self.home_provider, self.home_provider.model, self._candidate_providers
                     ),
                     *self.model_candidates,
@@ -1133,7 +1070,7 @@ class Agent:
             else None
         )
 
-        def _set(value: Any) -> None:
+        def set_value(value: Any) -> None:
             self.provider, self.model_id = self._resolve_model(value, label)
 
         return Parameter(
@@ -1142,7 +1079,7 @@ class Agent:
             value=current,
             candidates=candidates,
             getter=self._model_label,
-            setter=_set,
+            setter=set_value,
             metadata={"source": "attr:model_id"},
         )
 
@@ -1151,7 +1088,7 @@ class Agent:
         :attr:`home_provider`, ``"provider:model"`` on another."""
         provider = self.provider
         if provider is self.home_provider:
-            return _home_label(self.home_provider, self.model_id, self._candidate_providers)
+            return home_label(self.home_provider, self.model_id, self._candidate_providers)
         for label, candidate in self._candidate_providers.items():
             if candidate is provider and self.model_id == candidate.model:
                 return label
@@ -1185,8 +1122,9 @@ class Agent:
     # -- tools --------------------------------------------------------------------
 
     def _tools_parameter(self, label: str) -> Parameter:
-        # What the agent offers as built: its enabled tools, then the MCP tools
-        # its servers' allowlists name. The pool is what may be switched on.
+        """``<name>.tools``. Its candidates start from what the agent offers
+        as built (its enabled tools, then the MCP tools its servers'
+        allowlists name); the pool is what may be switched on."""
         offered = [n for n, t in self.toolbox.items() if t.enabled] + list(self._mcp_tools)
         pool = [n for n, t in self.toolbox.items() if not t.enabled]
         subsets = tool_subset_candidates(offered)
@@ -1194,60 +1132,66 @@ class Agent:
         candidates += [[*offered, extra] for extra in pool]
         candidates += subsets[1:]
 
-        def _get() -> list[str]:
-            names = [t.name for t in self.tools]
-            for server in self.mcp_servers:
-                if server.tools is not None:
-                    names.extend(
-                        tool
-                        for tool in (mcp_tool_name(server.name, item) for item in server.tools)
-                        if tool in self._mcp_tools
-                    )
-            if sorted(self._tool_order) == sorted(names):
-                return list(self._tool_order)
-            return names
-
-        def _set(value: Any) -> None:
-            if not isinstance(value, (list, tuple)) or not all(isinstance(v, str) for v in value):
-                raise ValueError(f"{label} must be a list of tool names")
-            chosen = list(dict.fromkeys(value))
-            unknown = [v for v in chosen if v not in self.toolbox and v not in self._mcp_tools]
-            if unknown:
-                raise ValueError(
-                    f"{label} may only choose among the agent's own tools, its pool and the "
-                    f"tools its MCP servers' allowlists name; unknown: {unknown!r}"
-                )
-            self.tools = [self.toolbox[v] for v in chosen if v in self.toolbox]
-            picked: dict[str, list[str]] = {}
-            for v in chosen:
-                if v in self._mcp_tools:
-                    server, item = self._mcp_tools[v]
-                    picked.setdefault(server, []).append(item)
-            self.mcp_servers = tuple(
-                (
-                    dataclasses.replace(server, tools=tuple(picked.get(server.name, ())))
-                    if server.tools is not None
-                    else server
-                )
-                for server in self._declared_servers.values()
-            )
-            self._tool_order = chosen
+        def set_value(value: Any) -> None:
+            self._choose_tools(label, value)
 
         return Parameter(
             name=label,
             kind=ParameterKind.TOOL,
-            value=_get(),
+            value=self._tool_names(),
             candidates=candidates or None,
-            getter=_get,
-            setter=_set,
+            getter=self._tool_names,
+            setter=set_value,
             metadata={"source": "attr:tools"},
         )
 
+    def _tool_names(self) -> list[str]:
+        """The value ``<name>.tools`` reads: the tools runs offer, by name, in
+        the order it was last written in while that still holds them all."""
+        names = [t.name for t in self.tools]
+        for server in self.mcp_servers:
+            if server.tools is not None:
+                names.extend(
+                    tool
+                    for tool in (mcp_tool_name(server.name, item) for item in server.tools)
+                    if tool in self._mcp_tools
+                )
+        if sorted(self._tool_order) == sorted(names):
+            return list(self._tool_order)
+        return names
+
+    def _choose_tools(self, label: str, value: Any) -> None:
+        """Offer the tools ``value`` names, a value of ``<name>.tools``: of the
+        agent's own tools, its pool and its MCP servers' allowlists only."""
+        check_names(label, value, "tool")
+        chosen = list(dict.fromkeys(value))
+        unknown = [v for v in chosen if v not in self.toolbox and v not in self._mcp_tools]
+        if unknown:
+            raise ValueError(
+                f"{label} may only choose among the agent's own tools, its pool and the "
+                f"tools its MCP servers' allowlists name; unknown: {unknown!r}"
+            )
+        self.tools = [self.toolbox[v] for v in chosen if v in self.toolbox]
+        picked: dict[str, list[str]] = {}
+        for v in chosen:
+            if v in self._mcp_tools:
+                server, item = self._mcp_tools[v]
+                picked.setdefault(server, []).append(item)
+        self.mcp_servers = tuple(
+            (
+                dataclasses.replace(server, tools=tuple(picked.get(server.name, ())))
+                if server.tools is not None
+                else server
+            )
+            for server in self._declared_servers.values()
+        )
+        self._tool_order = chosen
+
     def _mcp_description(self, tool_name: str, label: str) -> Parameter:
-        def _get() -> str | None:
+        def get() -> str | None:
             return self.mcp_descriptions.get(tool_name)
 
-        def _set(value: Any) -> None:
+        def set_value(value: Any) -> None:
             if value is None:
                 self.mcp_descriptions.pop(tool_name, None)
                 return
@@ -1261,25 +1205,27 @@ class Agent:
         return Parameter(
             name=label,
             kind=ParameterKind.PROMPT,
-            value=_get(),
-            getter=_get,
-            setter=_set,
+            value=get(),
+            getter=get,
+            setter=set_value,
             metadata={"source": f"mcp:{server}.{item}.description"},
         )
 
     # -- context ------------------------------------------------------------------
 
     def _summary_trigger(self, label: str, trigger: int) -> Parameter:
-        # Never above the trigger given: it is set below the model's context
-        # window, so the search only ever has the conversation summarised sooner.
+        """``<name>.context.summarize.trigger_tokens``, from a quarter of
+        ``trigger`` up to it, never above: the trigger is set below the
+        model's context window, so the search only ever has the conversation
+        summarised sooner."""
         quarter = max(1, trigger // 4)
 
-        def _get() -> int | None:
+        def get() -> int | None:
             policy = summarizer(self.context)
             return None if policy is None else policy.trigger_tokens
 
-        def _set(value: Any) -> None:
-            _positive_int(label, value)
+        def set_value(value: Any) -> None:
+            positive_int(label, value)
             policy = summarizer(self.context)
             if policy is None:
                 raise ValueError(f"{label}: the agent has no Summarize policy")
@@ -1292,16 +1238,16 @@ class Agent:
             value=trigger,
             bounds=(quarter, trigger),
             step=quarter,
-            getter=_get,
-            setter=_set,
+            getter=get,
+            setter=set_value,
             metadata={"source": "context:Summarize.trigger_tokens"},
         )
 
     def _result_limit(self, label: str, limit: int) -> Parameter:
         quarter = max(1, limit // 4)
 
-        def _set(value: Any) -> None:
-            _positive_int(label, value)
+        def set_value(value: Any) -> None:
+            positive_int(label, value)
             self.max_tool_result_chars = value
 
         return Parameter(
@@ -1311,19 +1257,18 @@ class Agent:
             bounds=(quarter, 2 * limit),
             step=quarter,
             getter=lambda: self.max_tool_result_chars,
-            setter=_set,
+            setter=set_value,
             metadata={"source": "attr:max_tool_result_chars"},
         )
 
     def _skills_parameter(self, label: str) -> Parameter:
         subsets = tool_subset_candidates(list(self.skillbox))
 
-        def _get() -> list[str]:
+        def get() -> list[str]:
             return [s.name for s in self.skills]
 
-        def _set(value: Any) -> None:
-            if not isinstance(value, (list, tuple)) or not all(isinstance(v, str) for v in value):
-                raise ValueError(f"{label} must be a list of skill names")
+        def set_value(value: Any) -> None:
+            check_names(label, value, "skill")
             unknown = [v for v in value if v not in self.skillbox]
             if unknown:
                 raise ValueError(
@@ -1334,39 +1279,38 @@ class Agent:
         return Parameter(
             name=label,
             kind=ParameterKind.SKILL,
-            value=_get(),
+            value=get(),
             candidates=subsets or None,
-            getter=_get,
-            setter=_set,
+            getter=get,
+            setter=set_value,
             metadata={"source": "attr:skills"},
         )
 
     def _skill_description(self, skill_name: str, label: str) -> Parameter:
-        def _get() -> str:
+        def get() -> str:
             return self.skillbox[skill_name].description
 
-        def _set(value: Any) -> None:
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(f"{label} must be non-empty text")
-            changed = dataclasses.replace(self.skillbox[skill_name], description=value)
+        def set_value(value: Any) -> None:
+            text = description(label, value)
+            changed = dataclasses.replace(self.skillbox[skill_name], description=text)
             self.skillbox[skill_name] = changed
             self.skills = [changed if s.name == skill_name else s for s in self.skills]
 
         return Parameter(
             name=label,
             kind=ParameterKind.PROMPT,
-            value=_get(),
-            getter=_get,
-            setter=_set,
+            value=get(),
+            getter=get,
+            setter=set_value,
             metadata={"source": f"skill:{skill_name}.description"},
         )
 
 
-async def _approve_all(decision: ToolDecision, call: ToolUseBlock) -> bool:
+async def approve_all(decision: ToolDecision, call: ToolUseBlock) -> bool:
     return True
 
 
-def _child_parameters(child: Agent, prefix: str) -> list[Parameter]:
+def child_parameters(child: Agent, prefix: str) -> list[Parameter]:
     """``child``'s parameters renamed from ``<child>.*`` to ``<prefix>.*``,
     still bound to the child's own fields."""
     own = f"{child.name}."
@@ -1381,7 +1325,7 @@ def _child_parameters(child: Agent, prefix: str) -> list[Parameter]:
     return out
 
 
-def _warn_if_refused(gate: Any, tool_name: str) -> None:
+def warn_if_refused(gate: Any, tool_name: str) -> None:
     """Warn when the gate's tool policy refuses ``tool_name`` outright."""
     policy = getattr(gate, "tool_policy", None)
     verdict = getattr(policy, "verdict", None)
@@ -1397,9 +1341,9 @@ def _warn_if_refused(gate: Any, tool_name: str) -> None:
         )
 
 
-def _tool_provider(model: ModelProvider | str, *, label: str = "model") -> ModelProvider:
+def tool_provider(model: ModelProvider | str, *, label: str = "model") -> ModelProvider:
     """``model`` as a provider that can drive an Agent: one with tool calling."""
-    provider = _provider(model)
+    provider = as_provider(model)
     if not provider.supports_tools:
         raise ToolCallingUnsupported(
             f"{type(provider).__name__} has no tool calling (respond), so it cannot "
@@ -1409,7 +1353,110 @@ def _tool_provider(model: ModelProvider | str, *, label: str = "model") -> Model
     return provider
 
 
-def _model_candidates(
+def fallback_providers(
+    fallbacks: Iterable[ModelProvider | str] | ModelProvider | str,
+) -> tuple[ModelProvider, ...]:
+    """``fallbacks=`` as providers, each with tool calling."""
+    if isinstance(fallbacks, (str, ModelProvider)):
+        fallbacks = (fallbacks,)
+    return tuple(tool_provider(item, label="fallback") for item in fallbacks)
+
+
+def check_options(
+    *,
+    name: Any,
+    on_block: Any,
+    instructions: Any,
+    run_log: Any,
+    checkpoints: Any,
+    max_turns: Any,
+    max_pause_turns: Any,
+    max_tool_calls: Any,
+    max_tool_result_chars: Any,
+    max_seconds: Any,
+    output_retries: Any,
+) -> None:
+    """Refuse an :class:`Agent` option of the wrong type, or out of range."""
+    if not isinstance(name, str) or not name:
+        raise ValueError("name must be a non-empty string")
+    if on_block not in ("continue", "raise"):
+        raise ValueError(f"on_block must be 'continue' or 'raise', not {on_block!r}")
+    if instructions is not None and not callable(instructions):
+        raise TypeError(
+            "instructions must be a function of the run's context, not "
+            f"{type(instructions).__name__}; put fixed text in system_prompt"
+        )
+    check_type("run_log", run_log, RunLog)
+    check_type("checkpoints", checkpoints, Store)
+    positive_int("max_turns", max_turns)
+    positive_int("max_pause_turns", max_pause_turns, allow_zero=True)
+    if max_tool_calls is not None:
+        positive_int("max_tool_calls", max_tool_calls, allow_zero=True)
+    if max_tool_result_chars is not None:
+        positive_int("max_tool_result_chars", max_tool_result_chars)
+    check_seconds(max_seconds)
+    positive_int("output_retries", output_retries, allow_zero=True)
+
+
+def output_checks(
+    output_type: Any, output_validators: Iterable[OutputValidator]
+) -> tuple[OutputValidator, ...]:
+    """The ``output_validators``, which need an ``output_type``. A type with
+    no schema is refused now, not at the first run."""
+    validators = as_validators(output_validators)
+    if output_type is None and validators:
+        raise ValueError("output_validators check a typed answer, so they need an output_type")
+    if output_type is not None:
+        output_schema(output_type)
+    return validators
+
+
+def collect_tools(
+    tools: Iterable[Tool | MCPServer | Callable[..., Any]],
+    providers: Iterable[ContextProvider],
+    *,
+    typed: bool,
+) -> tuple[dict[str, Tool], dict[str, MCPServer]]:
+    """The agent's own copies of ``tools`` and of the context providers'
+    tools, by name, and the MCP servers among ``tools``, by name.
+
+    Two tools, or two servers, with one name are refused, and so is an Agent
+    (its :meth:`~Agent.as_tool` is the tool). For a ``typed`` answer, so is
+    a tool named as the tool the answer is given through.
+    """
+    toolbox: dict[str, Tool] = {}
+    servers: dict[str, MCPServer] = {}
+    for item in tools:
+        if isinstance(item, MCPServer):
+            if item.name in servers:
+                raise ValueError(f"two MCP servers are named {item.name!r}")
+            servers[item.name] = item
+        elif isinstance(item, Agent):
+            raise TypeError(
+                f"agent {item.name!r} is an Agent, not a tool; pass {item.name}.as_tool() "
+                "to use it as a sub-agent"
+            )
+        else:
+            add_copy(toolbox, as_tool(item))
+    for each in provider_tools(providers):
+        add_copy(toolbox, each)
+    if typed and FINAL_RESULT in toolbox:
+        raise ValueError(
+            f"a tool is named {FINAL_RESULT!r}, the name of the tool a typed answer is given "
+            "through"
+        )
+    return toolbox, servers
+
+
+def add_copy(toolbox: dict[str, Tool], item: Tool) -> None:
+    """Add a copy of ``item`` to ``toolbox``, unless a tool there has its name."""
+    copied = item.copy()
+    if copied.name in toolbox:
+        raise ValueError(f"two tools are named {copied.name!r}")
+    toolbox[copied.name] = copied
+
+
+def parse_model_candidates(
     values: Iterable[str | ModelProvider] | str | ModelProvider | None, home: ModelProvider
 ) -> tuple[list[str], dict[str, ModelProvider]]:
     """``model_candidates=`` as ``<name>.model`` values, and the providers
@@ -1428,24 +1475,11 @@ def _model_candidates(
     providers: dict[str, ModelProvider] = {}
     given: dict[str, ModelProvider] = {}  # the providers passed as objects
     for item in values:
-        if isinstance(item, ModelProvider):
-            if item is home:
-                entries.append((home.model, None))
-                continue
-        elif isinstance(item, str) and item:
-            prefix, sep, rest = item.partition(":")
-            if sep and prefix.lower() == home.name.lower():
-                entries.append((rest or home.model, None))
-                continue
-            if not (sep and prefix.lower() in available_providers()):
-                entries.append((item, None))  # a model id of the home provider
-                continue
-        else:
-            raise TypeError(
-                "model_candidates must hold model ids, 'provider:model' names or providers, "
-                f"not {type(item).__name__}"
-            )
-        provider = _tool_provider(item, label="model candidate")
+        model = home_model(item, home)
+        if model is not None:
+            entries.append((model, None))
+            continue
+        provider = tool_provider(item, label="model candidate")
         label = f"{provider.name}:{provider.model}"
         if isinstance(item, ModelProvider):
             if given.get(label, item) is not item:
@@ -1456,13 +1490,32 @@ def _model_candidates(
             providers.setdefault(label, provider)
         entries.append((label, providers[label]))
     labels = [
-        _home_label(home, value, providers) if provider is None else value
+        home_label(home, value, providers) if provider is None else value
         for value, provider in entries
     ]
-    return _unique(labels), providers
+    return unique(labels), providers
 
 
-def _home_label(home: ModelProvider, model: str, providers: Mapping[str, ModelProvider]) -> str:
+def home_model(item: Any, home: ModelProvider) -> str | None:
+    """The model id of ``home`` that the model candidate ``item`` names, or
+    ``None`` for one on another provider. Anything but a provider or
+    non-empty text is refused."""
+    if isinstance(item, ModelProvider):
+        return home.model if item is home else None
+    if not isinstance(item, str) or not item:
+        raise TypeError(
+            "model_candidates must hold model ids, 'provider:model' names or providers, "
+            f"not {type(item).__name__}"
+        )
+    prefix, sep, rest = item.partition(":")
+    if sep and prefix.lower() == home.name.lower():
+        return rest or home.model
+    if sep and prefix.lower() in available_providers():
+        return None
+    return item
+
+
+def home_label(home: ModelProvider, model: str, providers: Mapping[str, ModelProvider]) -> str:
     """``model``, a model id of ``home``, as ``<name>.model`` names it: as it
     is, unless it would read as another provider's (``providers`` are the
     candidates on other providers, by value), when ``home``'s name goes first."""
@@ -1474,7 +1527,7 @@ def _home_label(home: ModelProvider, model: str, providers: Mapping[str, ModelPr
     return model
 
 
-def _allowlisted(
+def allowlisted(
     servers: Iterable[MCPServer], *, taken: Mapping[str, Any]
 ) -> dict[str, tuple[str, str]]:
     """Each tool the servers' allowlists name, by the name a run would offer it
@@ -1490,7 +1543,7 @@ def _allowlisted(
     return out
 
 
-def _provider(model: ModelProvider | str) -> ModelProvider:
+def as_provider(model: ModelProvider | str) -> ModelProvider:
     if isinstance(model, ModelProvider):
         return model
     if isinstance(model, str) and model:
@@ -1500,13 +1553,36 @@ def _provider(model: ModelProvider | str) -> ModelProvider:
     raise TypeError(f"model must be a ModelProvider or a provider name, not {type(model).__name__}")
 
 
-def _positive_int(label: str, value: Any, *, allow_zero: bool = False) -> None:
+def positive_int(label: str, value: Any, *, allow_zero: bool = False) -> None:
     low = 0 if allow_zero else 1
     if isinstance(value, bool) or not isinstance(value, int) or value < low:
         raise ValueError(f"{label} must be an integer >= {low}, not {value!r}")
 
 
-def _unique(values: Iterable[Any]) -> list[Any]:
+def check_type(label: str, value: Any, kind: type) -> None:
+    """Refuse ``value`` unless it is ``None`` or a ``kind``."""
+    if value is not None and not isinstance(value, kind):
+        raise TypeError(f"{label} must be a {kind.__name__}, not {type(value).__name__}")
+
+
+def check_names(label: str, value: Any, kind: str) -> None:
+    """Refuse ``value`` unless it is a list (or tuple) of names, of tools or
+    skills (``kind``)."""
+    if not isinstance(value, (list, tuple)) or not all(isinstance(v, str) for v in value):
+        raise ValueError(f"{label} must be a list of {kind} names")
+
+
+def check_seconds(max_seconds: Any) -> None:
+    """Refuse a wall-clock limit that is neither ``None`` nor a positive number."""
+    if max_seconds is not None and (
+        isinstance(max_seconds, bool)
+        or not isinstance(max_seconds, (int, float))
+        or not max_seconds > 0
+    ):
+        raise ValueError(f"max_seconds must be a positive number, not {max_seconds!r}")
+
+
+def unique(values: Iterable[Any]) -> list[Any]:
     out: list[Any] = []
     for value in values:
         if value not in out:
@@ -1514,7 +1590,7 @@ def _unique(values: Iterable[Any]) -> list[Any]:
     return out
 
 
-def _attr(
+def attr(
     obj: Any,
     attr: str,
     label: str,
@@ -1528,7 +1604,7 @@ def _attr(
     form: a tuned config is applied strictly, so a value the agent could not
     run with is refused when it is applied, not at the first run."""
 
-    def _set(value: Any) -> None:
+    def set_value(value: Any) -> None:
         setattr(obj, attr, check(label, value))
 
     return Parameter(
@@ -1536,35 +1612,35 @@ def _attr(
         kind=kind,
         value=getattr(obj, attr),
         getter=lambda: getattr(obj, attr),
-        setter=_set,
+        setter=set_value,
         metadata={"source": f"attr:{attr}"},
         **kw,
     )
 
 
-def _text(label: str, value: Any) -> str:
+def text(label: str, value: Any) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{label} must be text, not {type(value).__name__}")
     return value
 
 
-def _description(label: str, value: Any) -> str:
+def description(label: str, value: Any) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{label} must be non-empty text")
     return value
 
 
-def _count(label: str, value: Any) -> int:
-    _positive_int(label, value)
+def count(label: str, value: Any) -> int:
+    positive_int(label, value)
     return int(value)
 
 
-def _retries(label: str, value: Any) -> int:
-    _positive_int(label, value, allow_zero=True)
+def retries(label: str, value: Any) -> int:
+    positive_int(label, value, allow_zero=True)
     return int(value)
 
 
-def _examples(label: str, value: Any) -> str | list[Message]:
+def examples(label: str, value: Any) -> str | list[Message]:
     """Few-shot examples as the agent holds them: text, or messages (given
     as :class:`Message` objects or as dicts, as the constructor takes)."""
     if isinstance(value, str):
@@ -1577,11 +1653,11 @@ def _examples(label: str, value: Any) -> str | list[Message]:
     raise ValueError(f"{label} must be text or a list of messages, not {type(value).__name__}")
 
 
-def _setting(agent: Agent, key: str, label: str, spec: Any) -> Parameter:
-    def _get() -> Any:
+def setting(agent: Agent, key: str, label: str, spec: Any) -> Parameter:
+    def get() -> Any:
         return agent.settings.get(key)
 
-    def _set(value: Any) -> None:
+    def set_value(value: Any) -> None:
         if value is None:
             agent.settings.pop(key, None)
         else:
@@ -1590,17 +1666,17 @@ def _setting(agent: Agent, key: str, label: str, spec: Any) -> Parameter:
     return Parameter(
         name=label,
         kind=ParameterKind.HYPERPARAM,
-        value=_get(),
+        value=get(),
         candidates=list(spec.candidates) if spec.candidates else None,
         bounds=spec.bounds,
         step=spec.step,
-        getter=_get,
-        setter=_set,
+        getter=get,
+        setter=set_value,
         metadata={"source": f"settings[{key}]"},
     )
 
 
-def _run_to_completion(make: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
+def run_to_completion(make: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
     """Run the coroutine ``make()`` returns, even from inside a running event loop.
 
     Outside a loop it gets a fresh one. Inside one (where ``asyncio.run`` is

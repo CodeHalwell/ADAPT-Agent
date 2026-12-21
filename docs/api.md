@@ -59,6 +59,8 @@ against messages and state. See [Policy Enforcement](policy.md).
 
 `fail_closed` decides what a rule that **cannot be evaluated** at run time
 means: a violation (`True`, the default since 0.5.0) or no violation (`False`).
+`strict_lookups=True` makes looking up a key that is not there such an error;
+by default the lookup gives `None`.
 
 `revision` is an integer that goes up whenever the rules or a setting change.
 The bindings compare it to decide whether text already screened clean must be
@@ -99,8 +101,9 @@ Module constants in `adapt_agent.core.policy`:
 
 `GovernanceGate(*, firewall=None, defense=None, policy_enforcer=None, block_on_violation=True, agent_id="agent", tool_policy=None, max_payload_chars=4_000_000, max_scan_seconds=30.0, trusted_roles=())`
 
-From `adapt_agent.core` (also re-exported by `adapt_agent.integrations`). The
-one implementation of the security controls that every adapter and native
+From `adapt_agent.core` (also re-exported by `adapt_agent` and
+`adapt_agent.integrations`). The one implementation of the security controls
+that every adapter and native
 binding runs. See [Native framework bindings](integrations.md#the-common-model).
 
 - `scan_input(payload) -> list[str]`, `scan_output(payload) -> list[str]` —
@@ -137,8 +140,9 @@ caller, writes those messages.
 scanned and the threat is `"payload_too_large"` (`None` disables the bound). A
 payload the walk cannot read in full — too deep, too many objects, or holding a
 one-shot stream — yields `"unscannable"`. Both are blocking threats like any
-other. Constants: `DEFAULT_MAX_PAYLOAD_CHARS`, `UNSCANNABLE`,
-`PAYLOAD_TOO_LARGE`, and the actions `ALLOW`, `BLOCK`, `ASK`
+other. Constants: `DEFAULT_MAX_PAYLOAD_CHARS`, `DEFAULT_MAX_SCAN_SECONDS`, the
+threat labels `UNSCANNABLE`, `PAYLOAD_TOO_LARGE`, `SCAN_TIMEOUT`,
+`POLICY_ERROR` and `INVALID_TOOL_NAME`, and the actions `ALLOW`, `BLOCK`, `ASK`
 (`adapt_agent.core.governance`).
 
 ### ToolDecision
@@ -148,7 +152,8 @@ other. Constants: `DEFAULT_MAX_PAYLOAD_CHARS`, `UNSCANNABLE`,
 
 - `action` — `"allow"`, `"block"` or `"ask"` (pause for a human).
 - `threats` — e.g. `"tool:denied:<name>"`, `"tool:not_allowed:<name>"`,
-  `"tool:approval:<name>"`, `"firewall"`, `"prompt_injection"`, `"policy:<rule>"`.
+  `"tool:approval:<name>"`, `"tool:invalid_name"`, `"firewall"`,
+  `"prompt_injection"`, `"policy:<rule>"`.
 - `report_only` — the gate is report-only and would otherwise have blocked or
   asked; `action` is then `"allow"`.
 - `.allowed`, `.blocked`, `.needs_approval`
@@ -168,15 +173,17 @@ approval. A bare string instead of a collection raises `TypeError`.
 
 ### walk_texts / TextExtraction
 
-`walk_texts(data) -> TextExtraction` (`adapt_agent.core.governance`)
+`walk_texts(data, *, deep=False) -> TextExtraction` (`adapt_agent.core.governance`)
 
 Collects every string reachable in a payload — mappings (keys too), sized
 collections, `bytes` (decoded as UTF-8), the declared fields of dataclasses,
 Pydantic, attrs and msgspec models, `__slots__`, `to_dict()`, and well-known
-text attributes — walking each object once. Never raises and never consumes a
+text attributes — walking each object once. On any other object it reads the
+attributes that hold strings, bytes or built-in containers; `deep=True` follows
+every attribute. Never raises and never consumes a
 one-shot iterator. `TextExtraction(texts, incomplete)` reports what was missed:
-`incomplete` holds `"depth"`, `"budget"`, `"stream"` or `"error"`, and
-`.complete` is `True` when it is empty. `extract_texts(data)` returns the texts
+`incomplete` holds `"depth"`, `"budget"`, `"stream"`, `"opaque"` or `"error"`,
+and `.complete` is `True` when it is empty. `extract_texts(data)` returns the texts
 alone.
 
 ### MemorySystem
@@ -189,7 +196,7 @@ least-accessed item.
 Key methods:
 
 - `store_short_term(key, value, metadata=None)`
-- `store_long_term(key, value, metadata=None)`
+- `store_long_term(key, value, metadata=None, access_count=0)`
 - `retrieve(key, from_long_term=False) -> Any | None`
 - `search(query, from_long_term=False, limit=10) -> list[dict]` (substring match)
 - `consolidate() -> int` — promotes frequently accessed short-term items
@@ -197,11 +204,12 @@ Key methods:
 
 ### Middleware
 
-`Middleware()`
+`Middleware(fail_closed=False)`
 
 Composable pre/post processing pipeline over `dict` payloads. Middleware are
 sorted by `priority` (higher runs first). A middleware that raises is logged and
-skipped (the pipeline continues).
+skipped (the pipeline continues); with `fail_closed=True` its exception is
+re-raised and the call is aborted.
 
 Key methods:
 
@@ -309,9 +317,9 @@ store and sanitizes recorded content against log poisoning. See
 
 Key methods:
 
-- `detect_prompt_injection(prompt, prompt_lower=None) -> bool`
-- `detect_jailbreak(prompt, prompt_lower=None) -> bool`
-- `detect_custom_pattern(prompt, prompt_lower=None) -> bool`
+- `detect_prompt_injection(prompt, prompt_normalized=None) -> bool`
+- `detect_jailbreak(prompt, prompt_normalized=None) -> bool`
+- `detect_custom_pattern(prompt, prompt_normalized=None) -> bool`
 - `detect_role_spoofing(prompt) -> bool` — forged role turns and tags
 - `analyze_input(input_text) -> dict` (`is_safe`, `threats_detected`,
   `advisories`, `details`, ...); input over `max_content_length` is reported
@@ -339,12 +347,14 @@ Key methods:
 
 ### evaluate_agent and the eval toolkit
 
-`evaluate_agent(agent, data, *, metrics=None, judge=None, judge_criteria=None, judge_rubric=None, primary_metric=None, input_adapter="auto", output_extractor="auto", input_key=None, expected_key=None, capture_output=True, max_results=10_000, failure_threshold=1.0, concurrency=1, conversation_input="messages") -> EvaluationReport`
+`evaluate_agent(agent, data, *, metrics=None, judge=None, judge_criteria=None, judge_rubric=None, primary_metric=None, input_adapter="auto", output_extractor="auto", input_key=None, expected_key=None, capture_output=True, max_results=10_000, failure_threshold=1.0, concurrency=1, conversation_input="messages", deps=None) -> EvaluationReport`
 
 One-call golden-dataset evals for any supported framework agent (or callable):
 loads the dataset, discovers the framework run method, adapts inputs
 (LangGraph), unwraps framework-native outputs, and scores with deterministic
-checks, the per-row `checks` dispatcher, and/or an LLM-as-judge. See
+checks, the per-row `checks` dispatcher, and/or an LLM-as-judge. `deps` is for
+a [harness](harness.md) agent or composition: it is given to every run and
+never recorded; with any other agent it raises `TypeError`. See
 [Running Evals](evals.md).
 
 Companion utilities (importable from `adapt_agent.evaluation` and
@@ -362,7 +372,13 @@ Companion utilities (importable from `adapt_agent.evaluation` and
 - `adk_runner(target, *, app_name=..., user_id=..., message_factory=None, output_extractor=...)`
   — drive a Google ADK agent (or prebuilt `Runner`) synchronously with a fresh
   session per call.
-- `checks(default="exact_match", judge=None, aggregate="min")` — the per-row
+- `openai_agents_runner(agent, *, runner=None, run_kwargs=None, output_extractor=...)`
+  and `claude_agent_runner(options, *, query_fn=None, output_extractor=...)` —
+  the same for an OpenAI Agents SDK `Agent` and for Claude Agent SDK options.
+- `GoldenDataset` and `Example(inputs, expected=None, metadata={})` — the
+  dataset and its rows, also exported from `adapt_agent`. Load one with
+  `from_list`, `from_json`, `from_jsonl` or `from_csv`.
+- `checks(*, default="exact_match", judge=None, aggregate="min")` — the per-row
   check dispatcher metric (rows declare `{"check": ...}` in metadata).
 - `EvaluationHarness(metrics, ..., output_extractor=None, timeout=None, max_hung_calls=8)`
   — the underlying measurement engine; see
@@ -477,11 +493,23 @@ Key methods:
 
 Getters return snapshots: mutating them does not change what is stored.
 
+### OptimizableAgent
+
+`OptimizableAgent(runner, *, parameters=None, components=None, name="agent", exclude=None, replace=False)`
+is what the optimizers tune: a way to run the agent and the
+`Parameter(name, kind, value=None, candidates=None, bounds=None, ...)` objects
+bound to it, each of a `ParameterKind` (`PROMPT`, `FEW_SHOT`, `MODEL`,
+`HYPERPARAM`, `ROUTING`, `TOOL`, `SKILL`). Build one with `from_agent`,
+`from_components` or `from_callable`. All three names are exported from
+`adapt_agent` and `adapt_agent.optimization`. See
+[Wrapping any architecture](optimization.md#wrapping-any-architecture).
+
 ### AgentWorkflow
 
 `AgentWorkflow(components, *, runners=None, trace=False)` composes named SDK
-agents, Python callables and existing `OptimizableAgent` objects into one
-optimisation target. It is exported from `adapt_agent` and
+agents, Python callables, existing `OptimizableAgent` objects and
+[harness](harness.md) agents or compositions into one optimisation target. It is
+exported from `adapt_agent` and
 `adapt_agent.optimization`.
 
 ```python
@@ -545,10 +573,17 @@ Shared constructor options (keyword-only): `max_evals=50`, `seed=0`,
 - `repeats=None`, `detect_nondeterminism=True` — measure a non-deterministic
   target several times per comparison (`DEFAULT_NONDETERMINISTIC_REPEATS = 3`
   once noise is detected).
-- `holdout_fraction=0.25`, `min_holdout_rows=10` — the automatic held-out split.
+- `holdout_fraction=0.25`, `min_holdout_rows=10`, `holdout_mde=0.1` — the
+  automatic held-out split. It is taken only when it could confirm a gain of
+  `holdout_mde` (`None` leaves only the row minimum).
 - `allow_small_sample=True` — decide comparisons too small to be significant on
   the point estimate (reported `significant=False`); `False` accepts nothing
   unproven.
+- `correct_multiple_comparisons=True` — on the training basis, correct the
+  p-value for the number of candidates compared.
+- `allow_empty_search=False` — `True` returns the baseline when there is
+  nothing to tune, instead of raising `NoTunableParametersError`.
+- `on_trial=None` — called with each `Trial` as it is recorded.
 - `proposer_judge=None` — a separate judge for critique and prompt rewriting, so
   the model that writes a candidate is not the one that scores it.
 - `verify="holdout"`, `cv_folds=5` — how the final verdict is reached.
@@ -581,8 +616,9 @@ Shared constructor options (keyword-only): `max_evals=50`, `seed=0`,
   limits. `max_tokens` and `max_cost` count three spenders: the agent, the
   scoring judge, and the proposers' judge calls (critiques, prompt rewrites,
   tool suggestions). Each counts only what is reported; an agent or judge
-  that reports no usage is not limited by them. `max_cost` counts money only
-  for models given a price with `set_model_prices`. See
+  that reports no usage is not limited by them. `max_cost` counts the
+  `cost_usd` a framework reports itself, and otherwise needs a price for the
+  model, given with `set_model_prices`. See
   [budgets](optimization.md#budgets).
 - `checkpoint_path=None`, `checkpoint_tag=None` — append every measurement to
   a JSON Lines file and read it back on a re-run. A file written for other
@@ -615,6 +651,15 @@ read it here. `None` again once a run finishes.
 validation-gate fields `validation_baseline_score`, `validation_rejected`,
 `rejected_config`, `rejected_reason`. `improved` is `True` only for a
 significant gain. See [Optimization](optimization.md#what-improved-means).
+
+- `verified` — `True` when the gain was confirmed on rows the search never saw.
+- `headline_improvement` — the gain to quote: the held-out one when there was a
+  held-out check, otherwise the training one.
+- `inconclusive` — a held-out gain was seen but could not be confirmed.
+- `n_comparisons` — how many candidates the p-value was corrected for (`1` on
+  held-out rows). `alpha_corrected` — the significance level the verdict used.
+- `interrupted` — on a partial result, the class name of the exception that
+  stopped the run.
 
 - `min_detectable_effect` — the smallest mean gain the final check could have
   confirmed on its rows, for a single candidate chosen in advance.
@@ -687,16 +732,24 @@ rows could have been confirmed at all. It is what
 `get_provider(name, **kwargs) -> ModelProvider` (from `adapt_agent`, or
 `adapt_agent.optimization.providers`). `DEFAULT_MODELS` maps each provider name
 to the model used when none is given (`"anthropic": "claude-opus-5-5"`, ...).
-Providers that are not in it (Azure OpenAI, Groq, Together, OpenRouter, Ollama,
-Hugging Face) have no default and raise without `model=`. A
+Azure OpenAI, Groq, Together, OpenRouter, Ollama and Hugging Face have no
+default and raise without `model=`. `openai_responses` (the OpenAI Responses
+API) uses the same default as `openai`. A
 `ModelProvider(model, *, temperature=0.0, max_tokens=None, system=None, timeout=None, requests_per_minute=None, tokens_per_minute=None, rate_limiter=None)` offers:
 
 - `complete(prompt, **overrides) -> str`, and `acomplete(...)`, its async twin.
 - `complete_json(prompt, schema, **overrides) -> str` — output constrained to a
   JSON schema; raises `StructuredOutputUnsupported` (a `NotImplementedError`)
   before any request when the provider or its SDK cannot do it.
-- `last_usage` / `usage` — `TokenUsage(input_tokens, output_tokens, calls)` for
-  the latest call and the running total.
+- `respond(messages, *, tools=(), system=None, **settings) -> ModelResponse`,
+  and `arespond(...)`, its async twin — one turn of a conversation with tool
+  calling, which is what drives the [harness](harness.md). The message types are
+  in `adapt_agent.core.messages`. `supports_tools` says whether a provider has
+  it; one without raises `ToolCallingUnsupported` (a `NotImplementedError`).
+- `tunable_settings() -> list[SettingSpec]` — the request settings an optimizer
+  may search for this provider's model.
+- `last_usage` / `usage` — `TokenUsage(input_tokens, output_tokens, calls, cost_usd)`
+  for the latest call and the running total; `cost_usd` is `None` without a price.
 
 A call that succeeded but produced no usable answer raises a
 `ProviderResponseError` (attributes `kind`, `provider`, `model`, `stop_reason`,
@@ -738,6 +791,34 @@ Key methods:
 - `suggest_optimizations(agent_id) -> list[dict]`
 
 ---
+
+## Agent harness (experimental)
+
+`adapt_agent.harness` is outside the recorded public API while it settles, so
+any release may change it. The [harness guide](harness.md) documents all of it;
+this is an index of the names it exports.
+
+| Names | For | Guide |
+| --- | --- | --- |
+| `Agent`, `RunResult`, `GateVerdict` | The agent, and what a run returns. | [Quick start](harness.md#quick-start), [the result](harness.md#the-result) |
+| `tool`, `Tool`, `ToolDefinitionError` | Turning a function into a tool. | [Tools](harness.md#tools) |
+| `RunContext` | Dependencies and state a tool may read and the model never sees. | [Run context](harness.md#dependencies-and-the-run-context) |
+| `Hooks`, `HookContext`, `ModelRequest` | Your own code at fixed points in a run. | [Hooks](harness.md#hooks) |
+| `Approver`, `DEFER`, `PendingCall`, `Checkpoint` | Approving a call, or pausing the run until a person decides. | [Approvals](harness.md#approvals), [pausing and resuming](harness.md#pausing-and-resuming) |
+| `Budget` | A limit on a run's tokens or cost. | [Budgets](harness.md#budgets) |
+| `RetryOutput` | Sending a typed answer back to be corrected. | [Typed output](harness.md#typed-output) |
+| `Event`, `TextEvent`, `TextWithheld`, `ToolStarted`, `ToolFinished`, `Summarized`, `RunFinished` | What a streamed run yields. | [Streaming](harness.md#streaming) |
+| `Session`, `SessionBusyError`, `SessionSaveError` | A conversation carried from run to run. | [Sessions](harness.md#sessions) |
+| `Store`, `MemoryStore`, `FileStore`, `SQLiteStore` | Where sessions, checkpoints and notes are kept. | [Sessions in a store](harness.md#sessions-in-a-store) |
+| `Summarize`, `Summary`, `ServerCompaction`, `ClearToolResults` | Keeping a long conversation inside the context window. | [Context management](harness.md#context-management) |
+| `Memory`, `ContextProvider` | Notes that outlast a run, and other text and tools added to one. | [Memory](harness.md#memory-and-context-providers) |
+| `MCPServer`, `MCPServerError` | Tools from an MCP server. | [MCP tools](harness.md#mcp-tools) |
+| `AgentTool` | What `agent.as_tool()` returns: an agent as another agent's tool. | [Sub-agents](harness.md#sub-agents) |
+| `sequence`, `parallel`, `handoff`, `Composition`, `CompositionResult`, `CompositionCheckpoint` | Several agents run as one. `loop` is in `adapt_agent.harness.composition`. | [Composition](harness.md#composition) |
+| `RunLog` | A JSONL record of each run. | [Run logs](harness.md#run-logs) |
+| `TuningReport` | What `agent.optimize()` returns. | [Tuning in one call](harness.md#tuning-in-one-call) |
+| `ScriptedProvider` | A scripted model, for tests and examples. `reply` and `tool_calls` are in `adapt_agent.harness.testing`. | [Testing](harness.md#testing-with-a-scripted-model) |
+| `Message`, `ModelResponse`, `ToolSpec`, `WITHHELD` | The conversation as the harness holds it, and the placeholder for text the gate withheld. | [Streaming](harness.md#streaming) |
 
 ## Patches & Adapters
 
@@ -830,9 +911,15 @@ From `adapt_agent.optimization`:
 - `HungAgentError` (a `FatalEvaluationError`) — too many calls to the agent
   overran the harness `timeout` and are still running
   (`EvaluationHarness(max_hung_calls=)`).
+- `RowTimeoutError` — one call overran the harness `timeout`. Its row is
+  recorded as a failure (`error_type`) and is not retried.
 - `MetricNotApplicable` (a `ValueError`) — a metric has nothing to measure on
   this row; the harness leaves the row out of that metric's mean and counts it
   in `EvaluationReport.n_not_applicable`.
+
+`RunPausedError`, in `adapt_agent.optimization.evaluation`, marks a row whose
+[harness](harness.md#evaluation-and-optimisation) run paused for a person. The
+row counts as failed and the run is never resumed.
 
 `ProviderResponseError` and its subclasses live in
 `adapt_agent.optimization.providers` (see [Model providers](#model-providers)).

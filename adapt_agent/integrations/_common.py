@@ -16,7 +16,7 @@ from adapt_agent.core.governance import (
     DEFAULT_MAX_SCAN_SECONDS,
     GovernanceGate,
     ToolPolicy,
-    _role_of,
+    role_of,
     walk_texts,
 )
 from adapt_agent.exceptions import SecurityBlockedError
@@ -28,8 +28,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from adapt_agent.security.firewall import Firewall
 
 
-#: Default ``agent_id`` for a binding that does not name itself. A gate passed
-#: in keeps its own label unless the binding overrides it -- see `build_gate`.
+#: Default ``agent_id`` for a binding that does not name itself; see :func:`build_gate`.
 _DEFAULT_AGENT_ID = "agent"
 
 
@@ -124,6 +123,23 @@ class _GateView(GovernanceGate):
     _view_observer: Any
     _view_tap: tuple[Any, Any] | None
 
+    @classmethod
+    def over(cls, gate: GovernanceGate, agent_id: str | None, observer: Any) -> _GateView:
+        """A view sharing ``gate``'s attribute dictionary, with its own label and sink."""
+        view = object.__new__(cls)
+        view.__dict__ = gate.__dict__
+        view._view_agent_id = agent_id
+        view._view_observer = observer
+        view._view_tap = None
+        return view
+
+    def _view_merged(self, agent_id: str | None, observer: Any) -> tuple[str | None, Any]:
+        """The label and sink a view of this view gets: these, unless given new ones."""
+        return (
+            agent_id if agent_id is not None else self._view_agent_id,
+            observer if observer is not None else self._view_observer,
+        )
+
     @property
     def agent_id(self) -> str:
         own = self._view_agent_id
@@ -144,7 +160,7 @@ class _GateView(GovernanceGate):
             return inner
         tap = self._view_tap
         if tap is None or tap[0] is not inner:
-            tap = self._view_tap = (inner, _tap_defense(inner, observer, self))
+            tap = self._view_tap = (inner, tap_defense(inner, observer, self))
         return tap[1]
 
     @defense.setter
@@ -162,8 +178,7 @@ def gate_view(
     the sink it already has unless given new ones.
     """
     if isinstance(gate, _GateView):
-        agent_id = agent_id if agent_id is not None else gate._view_agent_id
-        observer = observer if observer is not None else gate._view_observer
+        agent_id, observer = gate._view_merged(agent_id, observer)
         if agent_id == gate._view_agent_id and observer is gate._view_observer:
             return gate
     wants_tap = (
@@ -174,41 +189,38 @@ def gate_view(
     if agent_id is None and not wants_tap:
         return gate
     try:
-        view = object.__new__(_GateView)
-        view.__dict__ = gate.__dict__
-        view._view_agent_id = agent_id
-        view._view_observer = observer if wants_tap else None
-        view._view_tap = None
-        return view
+        return _GateView.over(gate, agent_id, observer if wants_tap else None)
     except (AttributeError, TypeError):  # pragma: no cover - a gate without a __dict__
-        if agent_id is None:
-            return gate
-        clone = GovernanceGate(
-            firewall=gate.firewall,
-            defense=gate.defense,
-            policy_enforcer=gate.policy_enforcer,
-            block_on_violation=gate.block_on_violation,
-            agent_id=agent_id,
-            tool_policy=gate.tool_policy,
-            max_payload_chars=gate.max_payload_chars,
-            max_scan_seconds=gate.max_scan_seconds,
-            trusted_roles=gate.trusted_roles,
-        )
-        return clone
+        return gate if agent_id is None else relabelled_copy(gate, agent_id)
+
+
+def relabelled_copy(gate: GovernanceGate, agent_id: str) -> GovernanceGate:
+    """A new gate with ``gate``'s controls and options, reporting under ``agent_id``."""
+    return GovernanceGate(
+        firewall=gate.firewall,
+        defense=gate.defense,
+        policy_enforcer=gate.policy_enforcer,
+        block_on_violation=gate.block_on_violation,
+        agent_id=agent_id,
+        tool_policy=gate.tool_policy,
+        max_payload_chars=gate.max_payload_chars,
+        max_scan_seconds=gate.max_scan_seconds,
+        trusted_roles=gate.trusted_roles,
+    )
 
 
 _TAP_CLASSES: dict[type, type] = {}
 _TAP_LOCK = threading.Lock()
 
 
-def _tap_class(base: type) -> type:
+def tap_class(base: type) -> type:
     with _TAP_LOCK:
         found = _TAP_CLASSES.get(base)
         if found is None:
 
             def analyze_input(self: Any, input_text: str) -> Any:
                 result = cast(Any, base).analyze_input(self, input_text)
-                _report_advisories(self._tap_sink, result)
+                report_advisories(self._tap_sink, result)
                 return result
 
             found = type(
@@ -225,7 +237,7 @@ def _tap_class(base: type) -> type:
         return found
 
 
-def _tap_defense(defense: Any, observer: Any, gate: GovernanceGate) -> Any:
+def tap_defense(defense: Any, observer: Any, gate: GovernanceGate) -> Any:
     """``defense``, reporting its advisories to ``observer`` as it analyses.
 
     The same object in every way that matters -- same class (a subclass of it),
@@ -234,7 +246,7 @@ def _tap_defense(defense: Any, observer: Any, gate: GovernanceGate) -> Any:
     the untouched defense for one that cannot be viewed this way.
     """
     try:
-        tapped: Any = object.__new__(_tap_class(type(defense)))
+        tapped: Any = object.__new__(tap_class(type(defense)))
         tapped.__dict__ = defense.__dict__
         tapped._tap_sink = (weakref.ref(gate), observer)
         return tapped
@@ -242,7 +254,7 @@ def _tap_defense(defense: Any, observer: Any, gate: GovernanceGate) -> Any:
         return defense
 
 
-def _report_advisories(sink: Any, result: Any) -> None:
+def report_advisories(sink: Any, result: Any) -> None:
     """Log a scan's advisories. Never raises and never alters the result."""
     try:
         advisories = list(result.get("advisories") or ())
@@ -277,15 +289,13 @@ def traced(observer: Any, agent_id: str, operation: str) -> Iterator[None]:
     observer.start_trace(trace_id, agent_id, operation)
     try:
         yield
-    except BaseException as exc:
-        # BaseException, not Exception: `asyncio.CancelledError` derives from it,
-        # so a cancelled request would otherwise leave the span open forever.
-        _end_trace_error(observer, trace_id, exc)
+    except BaseException as exc:  # a cancelled request must close its span too
+        end_trace_error(observer, trace_id, exc)
         raise
     observer.end_trace(trace_id, status="completed")
 
 
-def _end_trace_error(observer: Any, trace_id: str, exc: BaseException) -> None:
+def end_trace_error(observer: Any, trace_id: str, exc: BaseException) -> None:
     """Close a span as failed, handing the exception over when the observer takes it.
 
     :class:`~adapt_agent.observability.AgentObserver` reads the threat labels
@@ -295,7 +305,7 @@ def _end_trace_error(observer: Any, trace_id: str, exc: BaseException) -> None:
     is called without the keyword rather than failing inside an ``except``.
     """
     summary = error_summary(exc)
-    if _accepts_keyword(observer.end_trace, "error"):
+    if accepts_keyword(observer.end_trace, "error"):
         observer.end_trace(trace_id, status="error", result=summary, error=exc)
     else:
         observer.end_trace(trace_id, status="error", result=summary)
@@ -315,7 +325,7 @@ def error_summary(exc: BaseException) -> str:
     return describe_error(exc, _MAX_ERROR_SUMMARY)
 
 
-def _accepts_keyword(func: Any, name: str) -> bool:
+def accepts_keyword(func: Any, name: str) -> bool:
     """Whether ``func`` can be called with keyword ``name``; ``False`` if unknowable."""
     try:
         parameters = inspect.signature(func).parameters.values()
@@ -399,9 +409,8 @@ class ScreenedItems:
         if walk.incomplete:
             return None
         digest = hashlib.blake2b(digest_size=16)
-        # The detector skips a trusted role's text: the same words from another
-        # role are a different question, and get a different answer.
-        digest.update(b"T" if trusted_roles and _role_of(item) in trusted_roles else b"U")
+        # The detector skips a trusted role's text, so the role is part of the digest.
+        digest.update(b"T" if trusted_roles and role_of(item) in trusted_roles else b"U")
         for text in walk.texts:
             raw = text.encode("utf-8", "surrogatepass")
             digest.update(len(raw).to_bytes(8, "little"))
@@ -413,11 +422,11 @@ class ScreenedItems:
         with self._lock:
             if not self._judges_as_before(gate):
                 self._clean.clear()
-                self._controls = _control_identities(gate)
+                self._controls = control_identities(gate)
                 self._config = controls_fingerprint(gate)
 
     def _judges_as_before(self, gate: GovernanceGate) -> bool:
-        controls = _control_identities(gate)
+        controls = control_identities(gate)
         return (
             len(controls) == len(self._controls)
             and all(a is b for a, b in zip(controls, self._controls, strict=True))
@@ -459,26 +468,27 @@ class ScreenedItems:
                 self._clean.popitem(last=False)
 
 
-#: Configuration a verdict depends on, read off a firewall or a detector as a
-#: backstop to its ``revision`` counter. Scalars are compared by value;
-#: collections by length, which is exact for the append-only pattern and filter
-#: lists.
+#: Settings a verdict depends on, backing up a control's ``revision``; see `control_fingerprint`.
 _CONFIG_SCALARS = ("max_content_length", "whitelist_mode", "normalize", "min_confidence")
 _CONFIG_SIZED = ("_blocked", "_allowed", "_custom_filters", "_attack_patterns_tuple")
 
 
-def _control_identity(control: Any) -> Any:
-    # A tapped detector shares its instance dictionary with the caller's: the
-    # dictionary, not the wrapper, is what identifies the control.
+def control_identity(control: Any) -> Any:
+    """What identifies a control: its instance dictionary, which a tapped detector shares."""
     state = getattr(control, "__dict__", None)
     return state if state is not None else control
 
 
-def _control_identities(gate: GovernanceGate) -> tuple[Any, ...]:
-    return (_control_identity(gate.firewall), _control_identity(gate.defense))
+def control_identities(gate: GovernanceGate) -> tuple[Any, ...]:
+    return (control_identity(gate.firewall), control_identity(gate.defense))
 
 
-def _control_fingerprint(control: Any) -> Any:
+def control_fingerprint(control: Any) -> Any:
+    """A control's ``revision`` counter, with its settings and pattern-list sizes as a backstop.
+
+    Scalars are compared by value; collections by length, which is exact for the
+    append-only pattern and filter lists.
+    """
     if control is None:
         return None
     revision = getattr(control, "revision", 0)
@@ -507,8 +517,8 @@ def controls_fingerprint(gate: GovernanceGate) -> tuple[Any, ...]:
     reused by a different object, a held reference cannot.
     """
     return (
-        _control_fingerprint(gate.firewall),
-        _control_fingerprint(gate.defense),
+        control_fingerprint(gate.firewall),
+        control_fingerprint(gate.defense),
         tuple(sorted(getattr(gate, "trusted_roles", ()) or ())),
     )
 
@@ -533,6 +543,12 @@ class RunScoped(Generic[_T]):
       displaced it;
     * ``None`` -- no run can be told from another, so nothing is remembered:
       every call gets a fresh ``throwaway()`` object.
+
+    The lock is re-entrant, and has to be. The callback that forgets a collected
+    run object runs on whichever thread happens to allocate at that moment,
+    which can be this one, inside :meth:`for_run` with the lock already held
+    (building the new run's state is an allocation). With a plain lock that
+    thread would wait for itself for ever.
     """
 
     def __init__(
@@ -547,12 +563,7 @@ class RunScoped(Generic[_T]):
         self._by_key: OrderedDict[Any, _T] = OrderedDict()
         self._by_object: dict[int, tuple[Any, _T]] = {}
         self._held: OrderedDict[int, tuple[Any, _T]] = OrderedDict()
-        # Re-entrant, and it has to be. `_forgetter`'s callback runs whenever a
-        # run object is collected -- on whichever thread happens to allocate at
-        # that moment, which can be this one, inside `for_run`, with the lock
-        # already held (building the new run's state is an allocation). With a
-        # plain lock that thread waits for itself for ever.
-        self._lock = threading.RLock()
+        self._lock = threading.RLock()  # re-entrant: see the class docstring
 
     def __len__(self) -> int:
         return len(self._by_key) + len(self._by_object) + len(self._held)
@@ -564,14 +575,22 @@ class RunScoped(Generic[_T]):
         if isinstance(run, (str, int, bytes)) or (
             isinstance(run, tuple) and isinstance(run, Hashable)
         ):
-            with self._lock:
-                if run in self._by_key:
-                    self._by_key.move_to_end(run)
-                    return self._by_key[run]
-                found = self._by_key[run] = self._factory()
-                while len(self._by_key) > self._max_runs:
-                    self._by_key.popitem(last=False)
-                return found
+            return self._for_key(run)
+        return self._for_object(run)
+
+    def _for_key(self, run: Hashable) -> _T:
+        """The state of a run identified by a plain id, newest runs kept."""
+        with self._lock:
+            if run in self._by_key:
+                self._by_key.move_to_end(run)
+                return self._by_key[run]
+            found = self._by_key[run] = self._factory()
+            while len(self._by_key) > self._max_runs:
+                self._by_key.popitem(last=False)
+            return found
+
+    def _for_object(self, run: Any) -> _T:
+        """The state of a run identified by an object: weakly referenced, or else held."""
         key = id(run)
         with self._lock:
             entry = self._by_object.get(key)
@@ -592,8 +611,7 @@ class RunScoped(Generic[_T]):
 
     def _forgetter(self, key: int) -> Any:
         def forget(ref: Any) -> None:
-            # May run re-entrantly under `for_run` (see `_lock`): it only ever
-            # removes the entry of the reference that died, never another's.
+            # May run inside for_run; it removes only the entry of the reference that died.
             with self._lock:
                 entry = self._by_object.get(key)
                 if entry is not None and entry[0] is ref:
@@ -721,25 +739,26 @@ def context_state(context: Any) -> dict[str, Any]:
     this the key is simply absent: a fail-closed enforcer (the default) then
     refuses every request, and a fail-open one reads it as "no violation" -- the
     rule never fires and nothing says so.
+
+    On OpenAI Agents the state is ``RunContextWrapper.context``: whatever the
+    caller passed to ``Runner.run(..., context=...)``, the conventional home for
+    the authorisation data a policy rule gates on.
     """
     # ADK: `Context.state`; some versions expose it via the session instead.
-    state = _as_mapping(getattr(context, "state", None))
+    state = as_mapping(getattr(context, "state", None))
     if state is not None:
         return state
     session = getattr(context, "session", None)
-    session_state = _as_mapping(getattr(session, "state", None))
+    session_state = as_mapping(getattr(session, "state", None))
     if session_state is not None:
         return session_state
-    # OpenAI Agents: `RunContextWrapper.context` is whatever the caller passed to
-    # `Runner.run(..., context=...)` -- the conventional home for authorization
-    # data a policy rule gates on.
     runtime = getattr(context, "context", None)
     if isinstance(runtime, Mapping):
         return dict(runtime)
     return {}
 
 
-def _as_mapping(state: Any) -> dict[str, Any] | None:
+def as_mapping(state: Any) -> dict[str, Any] | None:
     """A state object as a plain dict, or ``None`` if it is not one.
 
     ADK's ``State`` is not a :class:`~collections.abc.Mapping` -- it exposes

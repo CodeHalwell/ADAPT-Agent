@@ -31,7 +31,7 @@ from adapt_agent.optimization import (
     RandomSearchOptimizer,
 )
 from adapt_agent.optimization.metrics import Metric, exact_match
-from adapt_agent.optimization.optimizers import _Budget, _measure
+from adapt_agent.optimization.optimizers import _Budget, measure
 from adapt_agent.optimization.proposers import (
     CandidateProposer,
     LLMProposer,
@@ -83,7 +83,7 @@ def prompt_agent(candidates=CANDIDATES, hook=None):
     return state, calls, agent
 
 
-def _trials(result):
+def trials(result):
     return [(t.config, t.score, t.accepted, t.p_value) for t in result.history]
 
 
@@ -97,7 +97,7 @@ def test_aoptimize_returns_what_optimize_returns():
     expected = GridSearchOptimizer(harness()).optimize(sync_agent, rows(10))
 
     assert state["a.prompt"] == sync_state["a.prompt"] == "GOOD"
-    assert _trials(result) == _trials(expected)
+    assert trials(result) == trials(expected)
     assert (result.best_config, result.p_value, result.significant) == (
         expected.best_config,
         expected.p_value,
@@ -149,7 +149,7 @@ def test_aoptimize_drives_an_async_agent():
     assert loops and caller_loop not in loops
 
 
-def _blocking_agent(block_under="B3"):
+def blocking_agent(block_under="B3"):
     """An agent that parks its first call under ``block_under`` until released."""
     entered = threading.Event()
     release = threading.Event()
@@ -163,14 +163,13 @@ def _blocking_agent(block_under="B3"):
     return state, calls, agent, entered, release
 
 
-async def _cancel_once_blocked(optimizer, agent, data, entered, release):
+async def cancel_once_blocked(optimizer, agent, data, entered, release):
     task = asyncio.ensure_future(optimizer.aoptimize(agent, data))
     while not entered.is_set():
         await asyncio.sleep(0.001)
     task.cancel()
     await asyncio.sleep(0.01)
-    # The call in flight cannot be interrupted, and the caller does not get
-    # control back while the search thread may still be writing to the agent.
+    # The call in flight runs on: no control back while the thread may still write the agent.
     assert not task.done()
     release.set()
     with pytest.raises(asyncio.CancelledError) as info:
@@ -180,9 +179,9 @@ async def _cancel_once_blocked(optimizer, agent, data, entered, release):
 
 
 def test_cancelling_aoptimize_stops_at_the_next_row_and_restores_the_agent():
-    state, calls, agent, entered, release = _blocking_agent()
+    state, calls, agent, entered, release = blocking_agent()
     optimizer = GridSearchOptimizer(harness())
-    partial = asyncio.run(_cancel_once_blocked(optimizer, agent, rows(10), entered, release))
+    partial = asyncio.run(cancel_once_blocked(optimizer, agent, rows(10), entered, release))
 
     assert state["a.prompt"] == "BAD"  # as it arrived, not the candidate being measured
     assert calls.count("B3") == 1  # the row in flight finished; no other was started
@@ -201,9 +200,11 @@ def test_cancelling_aoptimize_stops_at_the_next_row_and_restores_the_agent():
 
 
 def test_a_timeout_around_aoptimize_restores_the_agent_and_leaves_the_partial_result():
-    # ``asyncio.wait_for`` cancels the call and raises TimeoutError in its
-    # place, so the partial result cannot travel on the exception.
-    state, _calls, agent, _entered, release = _blocking_agent()
+    """``asyncio.wait_for`` cancels the call and raises ``TimeoutError`` in its place.
+
+    So the partial result cannot travel on the exception.
+    """
+    state, _calls, agent, _entered, release = blocking_agent()
     optimizer = GridSearchOptimizer(harness())
 
     async def main():
@@ -220,15 +221,14 @@ def test_a_timeout_around_aoptimize_restores_the_agent_and_leaves_the_partial_re
 
 
 def test_a_pipeline_stage_does_not_swallow_a_cancellation():
-    # A stage that raises an ``Exception`` is skipped and the pipeline goes on;
-    # a cancellation must not be mistaken for one.
-    state, calls, agent, entered, release = _blocking_agent()
+    """A stage that raises an ``Exception`` is skipped; a cancellation must not pass for one."""
+    state, calls, agent, entered, release = blocking_agent()
     pipeline = PipelineOptimizer(
         harness(),
         [GridSearchOptimizer(harness(), max_evals=10), GridSearchOptimizer(harness())],
         max_evals=20,
     )
-    partial = asyncio.run(_cancel_once_blocked(pipeline, agent, rows(10), entered, release))
+    partial = asyncio.run(cancel_once_blocked(pipeline, agent, rows(10), entered, release))
     assert state["a.prompt"] == "BAD"
     assert calls.count("B3") == 1 and "B4" not in calls
     assert partial.interrupted == "CancelledError"
@@ -248,7 +248,7 @@ def test_a_cancellation_that_arrives_after_the_run_finished_still_untunes_the_ag
 
 
 def test_a_second_aoptimize_on_a_running_instance_is_refused_without_disturbing_it():
-    state, _calls, agent, entered, release = _blocking_agent()
+    state, _calls, agent, entered, release = blocking_agent()
     optimizer = GridSearchOptimizer(harness())
 
     async def main():
@@ -269,7 +269,7 @@ def test_a_second_aoptimize_on_a_running_instance_is_refused_without_disturbing_
 # -- 2. parallel candidates: random search and the evolutionary strategy ------------
 
 
-def _factory_agent(log):
+def factory_agent(log):
     """``(state, agent, factory)``: two knobs; every copy has its own state."""
     lock = threading.Lock()
 
@@ -302,7 +302,7 @@ def _factory_agent(log):
     return state, agent, lambda: build()[1]
 
 
-def _evolutionary(**kw):
+def evolutionary(**kw):
     return EvolutionaryOptimizer(
         harness(), proposers=[CandidateProposer()], population=6, generations=3, max_evals=30, **kw
     )
@@ -310,23 +310,23 @@ def _evolutionary(**kw):
 
 @pytest.mark.parametrize(
     "build",
-    [lambda **kw: RandomSearchOptimizer(harness(), max_evals=20, **kw), _evolutionary],
+    [lambda **kw: RandomSearchOptimizer(harness(), max_evals=20, **kw), evolutionary],
     ids=["random", "evolutionary"],
 )
 @pytest.mark.parametrize("seed", [0, 3])
 def test_parallel_candidates_give_the_serial_result(build, seed):
     serial_log: list = []
-    serial_state, serial_agent, _ = _factory_agent(serial_log)
+    serial_state, serial_agent, _ = factory_agent(serial_log)
     serial = build(seed=seed).optimize(serial_agent, rows(20))
 
     log: list = []
-    state, agent, factory = _factory_agent(log)
+    state, agent, factory = factory_agent(log)
     parallel = build(seed=seed, agent_factory=factory, candidate_workers=3).optimize(
         agent, rows(20)
     )
 
     assert len(serial.history) > 3
-    assert _trials(parallel) == _trials(serial)
+    assert trials(parallel) == trials(serial)
     assert parallel.best_config == serial.best_config
     assert (parallel.significant, parallel.p_value, parallel.n_comparisons) == (
         serial.significant,
@@ -342,8 +342,8 @@ def test_parallel_candidates_give_the_serial_result(build, seed):
 
 def test_random_search_is_reproducible_from_its_seed():
     def run(seed):
-        _state, agent, _ = _factory_agent([])
-        return _trials(
+        _state, agent, _ = factory_agent([])
+        return trials(
             RandomSearchOptimizer(harness(), max_evals=12, seed=seed).optimize(agent, rows(20))
         )
 
@@ -388,7 +388,7 @@ class _Writer:
         return self.complete("rewrite")
 
 
-def _llm_ascent(provider, **kw):
+def llm_ascent(provider, **kw):
     return CoordinateAscentOptimizer(
         harness(), proposers=[LLMProposer(_Writer(provider), rewrites=1)], rounds=1, **kw
     )
@@ -397,7 +397,7 @@ def _llm_ascent(provider, **kw):
 def test_what_the_proposer_spends_is_in_the_runs_usage():
     provider = _MeteredProvider()
     state, _calls, agent = prompt_agent(("BAD",))
-    result = _llm_ascent(provider).optimize(agent, rows(10))
+    result = llm_ascent(provider).optimize(agent, rows(10))
 
     assert state["a.prompt"] == "GOOD"  # the rewrite was proposed, measured and applied
     assert provider.calls == 4  # three critiques and one rewrite
@@ -415,10 +415,9 @@ def test_what_the_proposer_spends_is_in_the_runs_usage():
 def test_a_budget_is_checked_before_every_proposer_judge_call(limit, calls_allowed):
     provider = _MeteredProvider()
     state, _calls, agent = prompt_agent(("BAD",))
-    result = _llm_ascent(provider, **limit).optimize(agent, rows(10))
+    result = llm_ascent(provider, **limit).optimize(agent, rows(10))
 
-    # The agent reports no usage, so the judge is the only spender: the limit
-    # is crossed by a judge call and the next one is never made.
+    # The judge is the only spender: a judge call crosses the limit and the next is never made.
     assert provider.calls == calls_allowed
     assert result.usage["proposer_calls"] == calls_allowed
     assert result.budget_exhausted.startswith(next(iter(limit)))
@@ -492,7 +491,7 @@ class _ToolAdviser:
         return [{"name": "calculator", "description": "do sums"}]
 
 
-def _tool_agent():
+def tool_agent():
     state = {"a.tools": ["search", "browse"]}
     agent = OptimizableAgent.from_callable(
         lambda q: "no",
@@ -510,7 +509,7 @@ def _tool_agent():
 
 def test_tool_suggestions_are_counted_and_skipped_once_a_budget_is_spent():
     provider = _MeteredProvider()
-    _state, agent = _tool_agent()
+    _state, agent = tool_agent()
     result = CoordinateAscentOptimizer(
         harness(), judge=_ToolAdviser(provider), suggest_tools=True, rounds=1
     ).optimize(agent, rows(10))
@@ -520,7 +519,7 @@ def test_tool_suggestions_are_counted_and_skipped_once_a_budget_is_spent():
     assert any("calculator" in note for note in result.recommendations)
 
     provider = _MeteredProvider()
-    _state, agent = _tool_agent()
+    _state, agent = tool_agent()
     result = CoordinateAscentOptimizer(
         harness(), judge=_ToolAdviser(provider), suggest_tools=True, rounds=1, max_cost=0.4
     ).optimize(agent, rows(10))
@@ -532,8 +531,7 @@ def test_tool_suggestions_are_counted_and_skipped_once_a_budget_is_spent():
 
 
 def test_token_totals_are_counted_per_source():
-    # An agent that reports only a total used to vanish from the count as soon
-    # as a judge reported the input/output split.
+    """An agent reporting only a total used to vanish from the count once a judge split its own."""
     budget = _Budget()
     budget.usage = {
         "total_tokens": 1000.0,
@@ -567,8 +565,7 @@ def test_a_cv_run_interrupted_inside_a_fold_keeps_that_folds_trials():
     partial = info.value.partial_result
 
     assert state["a.prompt"] == "BAD"
-    # Fold one ran its whole grid; fold two had measured three configurations
-    # when the interrupt landed in its fourth. Those three used to be thrown away.
+    # Fold one ran its whole grid; fold two's three measured configurations used to be lost.
     assert [t.config["a.prompt"] for t in partial.history] == [
         *("BAD", "B1", "GOOD", "B3", "B4", "B5"),
         *("BAD", "B1", "GOOD"),
@@ -597,7 +594,7 @@ def test_a_cv_run_interrupted_in_its_last_search_keeps_every_trial():
 # -- 5. the minimum detectable effect after the selection adjustment ----------------
 
 
-def _no_effect_family(rng, n, candidates, base_rate=0.6):
+def no_effect_family(rng, n, candidates, base_rate=0.6):
     base = [1.0 if rng.random() < base_rate else 0.0 for _ in range(n)]
     return [
         [(1.0 if rng.random() < base_rate else 0.0) - b for b in base] for _ in range(candidates)
@@ -613,7 +610,7 @@ def test_the_adjusted_floor_is_the_plain_one_when_nothing_was_selected():
 
 def test_the_adjusted_floor_grows_with_the_number_of_candidates():
     rng = random.Random(0)
-    family = _no_effect_family(rng, 60, 50)
+    family = no_effect_family(rng, 60, 50)
     plain = min_detectable_effect(60, 0.05)
     floors = [
         selection_adjusted_min_detectable_effect(family[:size], 60, 0.05) for size in (1, 5, 50)
@@ -627,12 +624,11 @@ def test_the_adjusted_floor_grows_with_the_number_of_candidates():
 
 
 def test_no_gain_below_the_adjusted_floor_passes_the_adjusted_test():
-    # Twelve rows, so both the floor and the test enumerate every sign
-    # assignment and the bound is exact.
+    """Twelve rows: the floor and the test enumerate every sign pattern, so the bound is exact."""
     rng = random.Random(4)
     checked = 0
     for _ in range(40):
-        family = _no_effect_family(rng, 12, 6)
+        family = no_effect_family(rng, 12, 6)
         floor = selection_adjusted_min_detectable_effect(family, 12, 0.05)
         limit = 13 if floor is None else round(floor * 12)
         assert limit >= 5
@@ -646,7 +642,7 @@ def test_no_gain_below_the_adjusted_floor_passes_the_adjusted_test():
     assert checked > 50
 
 
-def _prompt_family_agent(n_candidates, seed=0, good=False):
+def prompt_family_agent(n_candidates, seed=0, good=False):
     """Candidates right on a random 60% of rows; ``GOOD`` (optional) on all."""
     rng = random.Random(seed)
     answers: dict[tuple[str, str], str] = {}
@@ -671,7 +667,7 @@ def _prompt_family_agent(n_candidates, seed=0, good=False):
 
 
 def test_the_result_reports_the_adjusted_floor_beside_the_plain_one():
-    _state, agent = _prompt_family_agent(20, good=True)
+    _state, agent = prompt_family_agent(20, good=True)
     result = GridSearchOptimizer(harness(), max_evals=30).optimize(agent, rows(60))
     assert result.significance_basis == "training" and result.n_comparisons == 21
     assert result.min_detectable_effect == pytest.approx(5 / 60)
@@ -683,7 +679,7 @@ def test_the_result_reports_the_adjusted_floor_beside_the_plain_one():
 
 
 def test_a_discarded_winner_is_told_what_could_have_been_confirmed():
-    _state, agent = _prompt_family_agent(20, seed=5)
+    _state, agent = prompt_family_agent(20, seed=5)
     result = GridSearchOptimizer(harness(), max_evals=30).optimize(agent, rows(30))
     assert result.significant is False
     assert result.min_detectable_effect == pytest.approx(5 / 30)
@@ -697,7 +693,7 @@ def test_one_candidate_or_a_held_out_check_has_nothing_to_adjust():
     assert single.n_comparisons == 1
     assert single.min_detectable_effect_adjusted == single.min_detectable_effect == 0.25
 
-    _state, agent = _prompt_family_agent(10, good=True)
+    _state, agent = prompt_family_agent(10, good=True)
     held = GridSearchOptimizer(harness(), max_evals=20).optimize(
         agent,
         rows(40),
@@ -712,7 +708,7 @@ def test_one_candidate_or_a_held_out_check_has_nothing_to_adjust():
 
 
 def test_the_uncorrected_test_reports_the_uncorrected_floor():
-    _state, agent = _prompt_family_agent(20, good=True)
+    _state, agent = prompt_family_agent(20, good=True)
     result = GridSearchOptimizer(
         harness(), max_evals=30, correct_multiple_comparisons=False
     ).optimize(agent, rows(60))
@@ -722,7 +718,7 @@ def test_the_uncorrected_test_reports_the_uncorrected_floor():
 # -- 6. constraints can count what the judge spends ---------------------------------
 
 
-def _judged_harness(provider):
+def judged_harness(provider):
     class Judge:
         complete = provider
 
@@ -749,24 +745,23 @@ class _PerCharacterProvider(_MeteredProvider):
 
 
 def test_measures_separate_the_agents_spend_from_the_judges():
-    report = _judged_harness(_MeteredProvider(cost=0.5)).evaluate(lambda q: "GOOD", rows(4))
-    assert _measure(report, "cost") is None and _measure(report, "tokens") is None
-    assert _measure(report, "judge_cost") == _measure(report, "total_cost") == pytest.approx(2.0)
-    assert _measure(report, "judge_tokens") == _measure(report, "total_tokens") == 480
+    report = judged_harness(_MeteredProvider(cost=0.5)).evaluate(lambda q: "GOOD", rows(4))
+    assert measure(report, "cost") is None and measure(report, "tokens") is None
+    assert measure(report, "judge_cost") == measure(report, "total_cost") == pytest.approx(2.0)
+    assert measure(report, "judge_tokens") == measure(report, "total_tokens") == 480
 
     both = dataclasses.replace(
         report,
         usage={**report.usage, "input_tokens": 10.0, "output_tokens": 5.0, "cost_usd": 0.25},
     )
-    assert _measure(both, "cost") == 0.25 and _measure(both, "tokens") == 15
-    assert _measure(both, "total_cost") == pytest.approx(2.25)
-    assert _measure(both, "total_tokens") == 495
+    assert measure(both, "cost") == 0.25 and measure(both, "tokens") == 15
+    assert measure(both, "total_cost") == pytest.approx(2.25)
+    assert measure(both, "total_tokens") == 495
 
-    # ``total_tokens`` is also a usage key some agents report. With no judge
-    # usage it still reads exactly that figure.
+    # Some agents report ``total_tokens`` themselves: with no judge usage it reads that figure.
     own = dataclasses.replace(report, usage={"total_tokens": 77.0, "input_tokens": 70.0})
-    assert _measure(own, "total_tokens") == 77.0
-    assert _measure(own, "total_cost") is None
+    assert measure(own, "total_tokens") == 77.0
+    assert measure(own, "total_cost") is None
 
 
 def test_a_constraint_on_total_cost_sees_a_candidate_that_is_dearer_to_grade():
@@ -779,21 +774,21 @@ def test_a_constraint_on_total_cost_sees_a_candidate_that_is_dearer_to_grade():
     # "GOOD" is four characters to grade where "no" is two.
     state = {"a.prompt": "short"}
     capped = GridSearchOptimizer(
-        _judged_harness(_PerCharacterProvider()), constraints={"total_cost": ("<=", 1.5)}
+        judged_harness(_PerCharacterProvider()), constraints={"total_cost": ("<=", 1.5)}
     ).optimize(agent_for(state), rows(10))
     assert capped.best_config == {} and state["a.prompt"] == "short"
     assert "total_cost" in capped.history[-1].constraint_violations[0]
 
     state = {"a.prompt": "short"}
     roomy = GridSearchOptimizer(
-        _judged_harness(_PerCharacterProvider()), constraints={"total_tokens": ("<=", 2.5)}
+        judged_harness(_PerCharacterProvider()), constraints={"total_tokens": ("<=", 2.5)}
     ).optimize(agent_for(state), rows(10))
     assert roomy.best_config == {"a.prompt": "long"}
 
     # ``cost`` stays the agent's own, and this agent reports none.
     with pytest.raises(ValueError, match="total_cost"):
         GridSearchOptimizer(
-            _judged_harness(_PerCharacterProvider()), constraints={"cost": ("<=", 1.5)}
+            judged_harness(_PerCharacterProvider()), constraints={"cost": ("<=", 1.5)}
         ).optimize(agent_for({"a.prompt": "short"}), rows(10))
 
 

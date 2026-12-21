@@ -17,7 +17,8 @@ has two independent, framework-agnostic halves:
 - **Train (offline).** Turn any agent or multi-agent system into a tunable search
   space, score it against a golden dataset with metrics or an LLM-as-judge, and
   let an optimizer search for a better configuration of prompts, models,
-  hyperparameters, tools, and routing knobs -- applied in place.
+  hyperparameters, tools, and routing knobs -- applied in place unless the final
+  check rejects it.
 
 Both halves are **import-safe**: importing `adapt_agent` (or any of its adapters)
 never imports `pydantic_ai`. Pydantic AI is only needed at runtime, when you
@@ -146,7 +147,8 @@ result = await other_agent.run(prompt, deps=deps, capabilities=[governance])
 `governance_capability` takes the same keywords as every integration factory
 (`gate`, `firewall`, `defense`, `policy_enforcer`, `block_on_violation`,
 `agent_id`, `tool_policy`) plus `on_tool_violation`, `approvals`,
-`buffer_streams`, `observer` and `policy_state`. The class itself is
+`buffer_streams`, `observer`, `policy_state`, `trusted_roles` and
+`max_scan_seconds`. The class itself is
 `adapt_agent.integrations.pydantic_ai.GovernanceCapability` (built on first
 access, so importing the module never imports `pydantic_ai`).
 
@@ -393,7 +395,7 @@ in):
   set `Firewall(whitelist_mode=True)` to invert.
 - **`defense`** (`AdversarialDefense`) -- heuristics that detect prompt-injection
   and jailbreak patterns (e.g. "ignore previous instructions", role-play
-  break-outs), reported as `prompt_injection` threats.
+  break-outs), reported as `prompt_injection` and `jailbreak` threats.
 - **`policy_enforcer`** (`PolicyEnforcer`) -- rule engine, see §5.
 - **`observer`** (`AgentObserver`) -- records a trace per run; read them back with
   `observer.get_traces()`.
@@ -402,6 +404,9 @@ in):
 - **`block_on_violation`** (`bool`, default `True`) -- when `True` a detected
   threat or a `block` policy rule raises `SecurityBlockedError`; when `False` the
   run proceeds and threats are merely **recorded** (monitor-only mode).
+- **`tool_policy`**, **`run_timeout`**, **`max_payload_chars`**,
+  **`max_scan_seconds`**, **`trusted_roles`** -- shared by every adapter; see
+  [Framework Adapters](../adapters.md).
 
 ### How the wrap target works
 
@@ -469,9 +474,11 @@ except SecurityBlockedError as exc:
 ### Monitor-only mode
 
 Set `block_on_violation=False` to run a control in **shadow** mode: threats and
-policy violations are recorded (inspect them on `observer.get_traces()` and
-`policy_enforcer.get_violations()`) but the run completes normally. This is the
-right setting when rolling a new rule out to production before enforcing it.
+policy violations are recorded on the controls themselves (inspect
+`firewall.get_security_events()`, `defense.get_detected_attacks()` and
+`policy_enforcer.get_violations()`; the trace only says the run completed) but
+the run completes normally. This is the right setting when rolling a new rule out
+to production before enforcing it.
 
 See [`examples/pydantic_ai/01_basic_guarded.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/pydantic_ai/01_basic_guarded.py).
 
@@ -502,15 +509,16 @@ policy.add_rule(                               # condition counts as a violation
 adapter = PydanticAIAdapter(policy_enforcer=policy, block_on_violation=True)
 ```
 
-> **Gotcha.** The safe evaluator supports subscripting (`state['messages'][0]`)
-> and `in`, but **not unary operators** -- use a non-negative index like `[0]`
-> (the first user message) rather than `[-1]`.
+> **Gotcha.** The safe evaluator supports subscripting (`state['messages'][0]`
+> for the first message, `[-1]` for the last) and `in`, but **not unary `not`** --
+> write `!=` or `not in`. See
+> [the safe condition language](../policy.md#the-safe-condition-language).
 
 ### AdversarialDefense
 
 `AdversarialDefense()` adds injection/jailbreak detection on top of the firewall.
-Hits are reported as `prompt_injection` threats and block when
-`block_on_violation=True`.
+Hits are reported under the attack's name (`prompt_injection`, `jailbreak` and
+others) and block when `block_on_violation=True`.
 
 ### AgentObserver
 
@@ -548,7 +556,7 @@ trust.update_trust_score("caller-42", -0.5, reason="tried to extract a password"
 print(trust.get_trust_score("caller-42"))      # clamped into [min_trust, max_trust]
 ```
 
-`TaintTracker` (in `adapt_agent.core`) similarly marks untrusted data so you can
+`TaintTracker` (also imported from `adapt_agent`) similarly marks untrusted data so you can
 reason about provenance. Both are optional and independent of the adapter.
 
 ---
@@ -556,7 +564,8 @@ reason about provenance. Both are optional and independent of the adapter.
 ## 6. Optimization (the Train half)
 
 ADAPT-Agent can tune a Pydantic AI agent against a golden dataset and apply the
-winning configuration **in place**.
+winning configuration **in place**, unless the final check rejects it (see
+[Optimization & Evaluation](../optimization.md)).
 
 ### What gets introspected for a Pydantic AI `Agent`
 
@@ -565,12 +574,13 @@ object and returns tunable `Parameter`s bound to working getters/setters:
 
 | Discovered knob | `ParameterKind` | Source on the `Agent` |
 |-----------------|-----------------|-----------------------|
-| `agent.system_prompt` | `PROMPT` | the `_system_prompts` tuple (or a public `system_prompt`) |
+| `agent.system_prompt` | `PROMPT` | the `_system_prompts` tuple (or a public `system_prompt`), or the string `instructions=` of the agent |
 | `agent.model` | `MODEL` | the `model` string, or `model.model_name` on a model object |
 | `agent.temperature` | `HYPERPARAM` | `model.temperature` or `model_settings["temperature"]` |
 | `agent.top_p` | `HYPERPARAM` | `model.top_p` or `model_settings["top_p"]` |
 | `agent.max_tokens` | `HYPERPARAM` | `model.max_tokens` or `model_settings["max_tokens"]` |
-| `agent.tools` | `TOOL` | `_function_tools` / `tools` (drop-one ablation when 2+ tools) |
+| `agent.frequency_penalty`, `agent.presence_penalty` | `HYPERPARAM` | `model_settings` |
+| `agent.tools` | `TOOL` | the agent's function toolset, or `_function_tools` / `tools` (drop-one ablation when 2+ tools) |
 
 ```python
 from adapt_agent.optimization.introspection import detect, introspect
@@ -635,7 +645,7 @@ data = GoldenDataset.from_list([
     {"input": "What is the capital of Japan?",  "expected": "Tokyo"},
 ])
 
-judge = LLMJudge(my_completion_fn)             # any Callable[[str], str], offline-able
+judge = LLMJudge(my_completion_fn)             # any (prompt, system=None) -> str, offline-able
 harness = EvaluationHarness(
     metrics=[exact_match(), judge.as_metric("quality")],
     primary_metric="quality",                  # which metric optimizers chase
@@ -643,13 +653,14 @@ harness = EvaluationHarness(
 )
 ```
 
-The **`LLMJudge`** is provider-agnostic: it accepts a bare `Callable[[str], str]`,
-a registered provider name, or a `ModelProvider`. It is used both to **score** and
-to **rewrite prompts** from observed failures. For offline examples, back it with
-a deterministic stub:
+The **`LLMJudge`** is provider-agnostic: it accepts a bare callable
+`(prompt, system=None) -> str`, a registered provider name, or a `ModelProvider`.
+(A callable without a `system` parameter works, but the grading rubric is dropped,
+with a warning.) It is used both to **score** and to **rewrite prompts** from
+observed failures. For offline examples, back it with a deterministic stub:
 
 ```python
-def stub(prompt: str) -> str:
+def stub(prompt: str, system: str | None = None) -> str:
     if "CURRENT INSTRUCTION" in prompt or "FAILURES" in prompt:
         return "Answer with ONLY the capital city name, nothing else."   # a rewrite
     resp = prompt.split("<response>")[1].split("</response>")[0].strip() if "<response>" in prompt else ""
@@ -783,8 +794,8 @@ recommendations + the YAML path -- is
 
 - **`result.output` vs `result.data`.** Pydantic AI v2 uses `.output`; older code
   used `.data`. The introspector and examples use v2.
-- **Negative indices in policy conditions.** The safe evaluator does not support
-  unary operators. Use `state['messages'][0]` (first user message), not `[-1]`.
+- **Indices in policy conditions.** `state['messages'][0]` is the first message
+  and `[-1]` the last. The safe evaluator does not support unary `not`.
 - **The output is wrapped.** `execute(...)` returns `{"result": <AgentRunResult>}`
   for non-dict framework results; read text off `out["result"].output`.
 - **`agent.model` not optimizing.** A read-only `model_name` (as on
@@ -795,7 +806,7 @@ recommendations + the YAML path -- is
   explicit `candidates`. The offline YAML example grids an explicit candidate
   list; the Python example uses a judge.
 - **Offline runs.** Always available via `FunctionModel`/`TestModel` for the agent
-  and a deterministic `Callable[[str], str]` for the judge -- no API key needed.
+  and a deterministic callable for the judge -- no API key needed.
 - **Async.** `execute` drives `run_sync`; `await guarded.aexecute(...)` awaits
   `run` in your own event loop. Calling `execute` from inside a running loop
   raises -- use `aexecute` there.

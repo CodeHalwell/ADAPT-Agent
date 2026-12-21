@@ -18,8 +18,31 @@ This first example does the minimum: wrap the agent with a ``Firewall``, run a
 safe input (succeeds), then a prompt-injection input (raises
 ``SecurityBlockedError``). To keep it runnable WITHOUT a Claude API key or the
 SDK installed, we substitute a tiny ``fake_query`` async generator that mimics
-the SDK's shape. Swapping in the real ``query`` is a one-line change (see the
-comment at the bottom of ``main``).
+the SDK's shape.
+
+Importing ADAPT-Agent never imports ``claude_agent_sdk``; the SDK is only needed
+to drive a *real* agent. The example still guards the import, so the real-SDK
+section is honest about the extra it needs. Swapping in the real ``query`` is a
+one-line change::
+
+    pip install 'adapt-agent[claude-agent]'   # or: pip install claude-agent-sdk
+
+    from claude_agent_sdk import query, ClaudeAgentOptions
+
+    options = ClaudeAgentOptions(
+        system_prompt="You are a concise, helpful assistant.",
+        model="claude-opus-5-5",
+        allowed_tools=[],        # no tools for this minimal agent
+        max_turns=1,
+    )
+    adapter = ClaudeAgentSDKAdapter(firewall=Firewall(), agent_id="claude")
+    guarded = adapter.wrap_agent(query)
+    # The adapter calls query(prompt=...) and drains the async stream for you;
+    # extra keyword arguments are forwarded to query().
+    guarded.execute({"messages": [{"role": "user", "content": "hi"}]}, options=options)
+
+No other change is required: the adapter only needs a callable that accepts a
+``prompt=`` keyword and returns an async stream of messages.
 
 Run it with:
 
@@ -32,16 +55,11 @@ from collections.abc import AsyncIterator
 from pprint import pprint
 from typing import Any
 
-# --- friendly import guard ------------------------------------------------- #
-# Importing ADAPT-Agent never imports claude_agent_sdk; the SDK is only needed
-# to drive a *real* agent. This example uses a fake stand-in, but we still guard
-# the import so the "use the real thing" path below is honest about the extra.
+# A friendly import guard: only the real-SDK section below needs the SDK.
 try:
     import claude_agent_sdk  # noqa: F401
 except ImportError:
-    # Not fatal here -- this example ships a fake. The guard documents the extra
-    # and matches the other examples; the real-SDK comment at the bottom relies
-    # on `pip install 'adapt-agent[claude-agent]'` (or `claude-agent-sdk`).
+    # Not fatal: this example ships a fake.
     claude_agent_sdk = None  # type: ignore[assignment]
 
 from adapt_agent import AdversarialDefense, AgentObserver, Firewall
@@ -49,9 +67,7 @@ from adapt_agent.adapters import ClaudeAgentSDKAdapter
 from adapt_agent.exceptions import SecurityBlockedError
 
 
-# --------------------------------------------------------------------------- #
 # A minimal stand-in for the SDK's `query` async generator.
-# --------------------------------------------------------------------------- #
 class _TextBlock:
     """Mimics ``claude_agent_sdk.TextBlock`` (carries ``.text``)."""
 
@@ -87,12 +103,16 @@ async def fake_query(*, prompt: str, options: Any = None) -> AsyncIterator[Any]:
 
 
 def build_guarded_agent():
-    """Wrap the (fake) ``query`` with a Firewall and an AdversarialDefense."""
-    # The Firewall screens every string in the payload (and the result). We add
-    # a custom blocked pattern catching the classic prompt-injection phrasing.
+    """Wrap the (fake) ``query`` with a Firewall and an AdversarialDefense.
+
+    The Firewall screens every string in the payload and in the result. Its
+    custom pattern catches the classic prompt-injection phrasing: ``[\\w ]*?``
+    tolerates "all", "previous", "all previous" and so on between the verb and
+    the noun. ``wrap_agent`` accepts the SDK's ``query`` function directly, or
+    any callable taking a ``prompt=`` keyword; here it gets the fake stand-in.
+    """
     firewall = Firewall(max_content_length=10_000)
-    # `[\w ]*?` tolerates "all", "previous", "all previous", etc. between the
-    # verb and the noun, so the classic injection phrasings all match.
+    # Matches "ignore instructions", "ignore all previous instructions" and the like.
     firewall.add_blocked_pattern(r"(?i)ignore[\w ]*?instructions")
 
     adapter = ClaudeAgentSDKAdapter(
@@ -103,8 +123,6 @@ def build_guarded_agent():
         block_on_violation=True,  # raise SecurityBlockedError on a detected threat
     )
 
-    # `wrap_agent` accepts the SDK's `query` function directly (or any callable
-    # taking a `prompt=` keyword). Here we pass our fake stand-in.
     guarded = adapter.wrap_agent(fake_query)
     return guarded
 
@@ -141,29 +159,6 @@ def main() -> None:
         )
         print("  hooks registered:", sorted(options.hooks))
         print("  pass it as query(prompt=..., options=options); see example 05 for tool calls.")
-
-    # ------------------------------------------------------------------ #
-    # Using the REAL Claude Agent SDK instead of fake_query:
-    #
-    #     pip install 'adapt-agent[claude-agent]'   # or: pip install claude-agent-sdk
-    #
-    #     from claude_agent_sdk import query, ClaudeAgentOptions
-    #
-    #     options = ClaudeAgentOptions(
-    #         system_prompt="You are a concise, helpful assistant.",
-    #         model="claude-opus-4-8",
-    #         allowed_tools=[],        # no tools for this minimal agent
-    #         max_turns=1,
-    #     )
-    #     adapter = ClaudeAgentSDKAdapter(firewall=Firewall(), agent_id="claude")
-    #     guarded = adapter.wrap_agent(query)
-    #     # The adapter calls query(prompt=...) and drains the async stream for you;
-    #     # extra keyword arguments are forwarded to query().
-    #     guarded.execute({"messages": [{"role": "user", "content": "hi"}]}, options=options)
-    #
-    # No other change is required -- the adapter only needs a callable that
-    # accepts a `prompt=` keyword and returns an async stream of messages.
-    # ------------------------------------------------------------------ #
 
 
 if __name__ == "__main__":

@@ -224,8 +224,7 @@ def test_adk_runner_awaits_async_session_creation():
 
 @pytest.mark.parametrize("asynchronous", [True, False])
 def test_adk_runner_creates_sessions_inside_a_running_loop(asynchronous):
-    # A notebook cell or an async web handler: the calling thread is already
-    # running a loop, where the async session API cannot be run to completion.
+    # A notebook cell or async handler: a loop is running, so the async session API can't finish.
     import asyncio
 
     fake = _FakeRunner(asynchronous_sessions=asynchronous)
@@ -405,25 +404,25 @@ class _ClaudeResultMessage:
         self.result = result
 
 
-def _fake_query(transcript):
+def fake_query(transcript):
     """A ``claude_agent_sdk.query``-shaped async generator factory."""
     calls = []
 
     def query(*, prompt, options):
         calls.append({"prompt": prompt, "options": options})
 
-        async def _stream():
+        async def stream():
             yield _AssistantMessage("thinking...")
             yield _ClaudeResultMessage(f"{transcript}: {prompt}")
 
-        return _stream()
+        return stream()
 
     return query, calls
 
 
 def test_claude_agent_runner_drives_query_and_extracts():
     options = object()
-    query, calls = _fake_query("answer")
+    query, calls = fake_query("answer")
     run = claude_agent_runner(options, query_fn=query)
     assert run("what is 2+2?") == "answer: what is 2+2?"
     # The prompt and the *same live* options object were passed through.
@@ -432,7 +431,7 @@ def test_claude_agent_runner_drives_query_and_extracts():
 
 def test_claude_agent_runner_reads_live_options_each_call():
     options = object()
-    query, calls = _fake_query("a")
+    query, calls = fake_query("a")
     run = claude_agent_runner(options, query_fn=query)
     run("one")
     run("two")
@@ -440,7 +439,7 @@ def test_claude_agent_runner_reads_live_options_each_call():
 
 
 def test_claude_agent_runner_output_extractor_none_returns_messages():
-    query, _ = _fake_query("raw")
+    query, _ = fake_query("raw")
     run = claude_agent_runner(object(), query_fn=query, output_extractor=None)
     messages = run("q")
     assert isinstance(messages, list) and len(messages) == 2
@@ -458,11 +457,7 @@ def test_claude_agent_runner_without_sdk_raises_helpful_error():
         claude_agent_runner(object())
 
 
-# -- framework_runner delegation -------------------------------------------------
-#
-# Objects that are not runnable on their own (no run method, not callable) are
-# delegated by detected framework instead of raising TypeError. Loader helpers
-# are monkeypatched so no SDK is needed.
+# -- framework_runner delegation: what it cannot run goes by its detected framework --
 
 
 class _FakeOpenAIAgent:
@@ -477,7 +472,7 @@ class _FakeOpenAIAgent:
 
 def test_framework_runner_delegates_openai_agents_shaped_agent(monkeypatch):
     fake = _FakeOpenAIRunner()
-    monkeypatch.setattr("adapt_agent.optimization.runners._load_openai_agents_runner", lambda: fake)
+    monkeypatch.setattr("adapt_agent.optimization.runners.load_openai_agents_runner", lambda: fake)
     agent = _FakeOpenAIAgent()
     run = framework_runner(agent)
     assert run("route me") == "final: route me"
@@ -493,8 +488,8 @@ class _FakeClaudeOptions:
 
 
 def test_framework_runner_delegates_claude_options(monkeypatch):
-    query, calls = _fake_query("claude")
-    monkeypatch.setattr("adapt_agent.optimization.runners._load_claude_agent_query", lambda: query)
+    query, calls = fake_query("claude")
+    monkeypatch.setattr("adapt_agent.optimization.runners.load_claude_agent_query", lambda: query)
     options = _FakeClaudeOptions()
     run = framework_runner(options)
     assert run("hello") == "claude: hello"
@@ -503,7 +498,7 @@ def test_framework_runner_delegates_claude_options(monkeypatch):
 
 def test_framework_runner_custom_input_adapter_applies_before_delegation(monkeypatch):
     fake = _FakeOpenAIRunner()
-    monkeypatch.setattr("adapt_agent.optimization.runners._load_openai_agents_runner", lambda: fake)
+    monkeypatch.setattr("adapt_agent.optimization.runners.load_openai_agents_runner", lambda: fake)
     run = framework_runner(_FakeOpenAIAgent(), input_adapter=lambda s: s.upper())
     assert run("shout") == "final: SHOUT"
 
@@ -521,8 +516,7 @@ def test_framework_runner_delegates_bare_adk_agent_to_adk_runner():
         instruction = "hi"
         sub_agents: list = []
 
-    # Reaching adk_runner's install-hint error (rather than TypeError) proves
-    # the bare agent was routed to the ADK driving machinery.
+    # adk_runner's install-hint error, not TypeError, proves the bare agent was routed to ADK.
     with pytest.raises(ImportError, match="google-adk"):
         framework_runner(BareAdkAgent())
 
@@ -533,14 +527,15 @@ def test_framework_runner_still_raises_for_unrunnable_unknown_objects():
 
 
 # -- a real Google ADK agent ----------------------------------------------------
-#
-# ADK 2.x ``LlmAgent`` inherits ``BaseNode.run(*, ctx, node_input)``. The generic
-# run-method probe used to grab it and fail on the first call, so the delegation
-# to ``adk_runner`` was never reached. The stub test above fakes an agent with no
-# ``run`` at all, so it could not see this.
 
 
-def _real_adk_agent():
+def real_adk_agent():
+    """A real ADK 2.x ``LlmAgent``, which inherits ``BaseNode.run(*, ctx, node_input)``.
+
+    The generic run-method probe used to grab that and fail on the first
+    call, so the delegation to ``adk_runner`` was never reached. The stub
+    test above fakes an agent with no ``run`` at all, so it could not see this.
+    """
     pytest.importorskip("google.adk")
     pytest.importorskip("google.genai")
     from google.adk.agents import LlmAgent
@@ -559,7 +554,7 @@ def _real_adk_agent():
 
 
 def test_framework_runner_drives_a_real_adk_llm_agent():
-    agent = _real_adk_agent()
+    agent = real_adk_agent()
     run = framework_runner(agent)
     assert run("hello") == "adk: hello"
     assert run("again") == "adk: again"
@@ -569,5 +564,5 @@ def test_framework_runner_drives_a_real_adk_workflow():
     pytest.importorskip("google.adk")
     from google.adk.workflow import Workflow
 
-    flow = Workflow(name="flow", edges=[("START", _real_adk_agent())])
+    flow = Workflow(name="flow", edges=[("START", real_adk_agent())])
     assert framework_runner(flow)("hello") == "adk: hello"

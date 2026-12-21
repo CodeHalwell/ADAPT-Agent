@@ -325,7 +325,7 @@ def test_the_agent_being_updated_is_not_its_own_eviction_victim():
 # ------------------------------------------------------------------------- taint
 
 
-def _fill(tracker: TaintTracker, n: int, source: str = "benign") -> None:
+def fill(tracker: TaintTracker, n: int, source: str = "benign") -> None:
     for i in range(n):
         tracker.mark_tainted(f"filler-{i}", [source])
 
@@ -335,7 +335,7 @@ def test_evicted_critical_data_does_not_read_clean():
     tracker.register_source("evil", "web", TaintLevel.CRITICAL)
     tracker.register_source("benign", "web", TaintLevel.LOW)
     tracker.mark_tainted("secret", ["evil"])
-    _fill(tracker, 1500)
+    fill(tracker, 1500)
     assert tracker.is_tainted("secret")
     assert tracker.get_taint_level("secret") is TaintLevel.CRITICAL
     assert [s.level for s in tracker.get_taint_sources("secret")] == [TaintLevel.CRITICAL]
@@ -345,7 +345,7 @@ def test_evicted_data_keeps_its_level_after_its_source_is_evicted_too():
     tracker = TaintTracker(max_tracked_items=5)
     tracker.register_source("evil", "web", TaintLevel.HIGH)
     tracker.mark_tainted("secret", ["evil"])
-    _fill(tracker, 6, source="other")
+    fill(tracker, 6, source="other")
     for i in range(10):  # evil is now unreferenced and can be evicted invisibly
         tracker.register_source(f"pad-{i}", "web", TaintLevel.LOW)
     assert "evil" not in tracker._taint_sources
@@ -357,7 +357,7 @@ def test_taint_survives_overflow_of_the_eviction_memory_by_saturating():
     tracker.register_source("evil", "web", TaintLevel.CRITICAL)
     tracker.register_source("benign", "web", TaintLevel.LOW)
     tracker.mark_tainted("secret", ["evil"])
-    _fill(tracker, 50)
+    fill(tracker, 50)
     assert tracker.get_stats()["saturated"] is True
     assert tracker.get_taint_level("secret") is TaintLevel.CRITICAL
     # An id it has never heard of reads as tainted rather than clean.
@@ -372,7 +372,7 @@ def test_sanitize_clears_an_evicted_item():
     tracker = TaintTracker(max_tracked_items=5)
     tracker.register_source("evil", "web", TaintLevel.HIGH)
     tracker.mark_tainted("secret", ["evil"])
-    _fill(tracker, 6, source="evil")
+    fill(tracker, 6, source="evil")
     assert tracker.get_taint_level("secret") is TaintLevel.HIGH
     tracker.sanitize("secret")
     assert not tracker.is_tainted("secret")
@@ -383,7 +383,7 @@ def test_propagation_from_an_evicted_item_carries_its_taint():
     tracker.register_source("evil", "web", TaintLevel.CRITICAL)
     tracker.register_source("benign", "web", TaintLevel.LOW)
     tracker.mark_tainted("secret", ["evil"])
-    _fill(tracker, 6)
+    fill(tracker, 6)
     tracker.propagate_taint("secret", "derived", "concat")
     assert tracker.get_taint_level("derived") is TaintLevel.CRITICAL
 

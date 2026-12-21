@@ -58,9 +58,7 @@ from adapt_agent.optimization import (
 from adapt_agent.optimization.config import parse_training_config, run_training
 from adapt_agent.optimization.introspection import introspect
 
-# --------------------------------------------------------------------------- #
-# 1. The multi-agent system (a triage agent with handoffs to specialists).    #
-# --------------------------------------------------------------------------- #
+# 1. The multi-agent system (a triage agent with handoffs to specialists).
 
 
 @function_tool
@@ -85,8 +83,7 @@ geography_agent = Agent(
     name="Geography",
     instructions="Answer geography questions.",
     handoff_description="Handles questions about capitals and locations.",
-    # Two tools, so introspection turns `geography.tools` into a real drop-one
-    # ABLATION search space (the optimizer can learn that area_lookup is dead weight).
+    # Two tools, so `geography.tools` becomes a real drop-one ABLATION search space.
     tools=[capital_lookup, area_lookup],
 )
 
@@ -104,21 +101,23 @@ triage_agent = Agent(
 )
 
 
-# --------------------------------------------------------------------------- #
-# 2. An OFFLINE runner so the example needs no API key. It reads the LIVE      #
-#    agents (instructions + which tools are still attached) so optimizing them #
-#    measurably changes behaviour. A real deployment uses Runner.run_sync.     #
-# --------------------------------------------------------------------------- #
+# 2. An OFFLINE runner, so the example needs no API key.
 
 
 def run_system(question: str) -> str:
-    """Drive the triage -> specialist flow deterministically and offline."""
+    """Drive the triage -> specialist flow deterministically and offline.
+
+    It reads the LIVE agents (their instructions, and which tools are still
+    attached), so optimizing them measurably changes behaviour; a real
+    deployment uses ``Runner.run_sync``. The specialist can only answer while
+    it still has its lookup tool (drop-one ablation may remove it), and answers
+    tersely only when its instructions ask for that.
+    """
     is_pop = "population" in question.lower()
     specialist = demographics_agent if is_pop else geography_agent
     country = "Japan" if "Japan" in question else "France"
 
-    # The specialist can only answer if it still has its lookup tool (drop-one
-    # ablation may remove it) and its instructions ask for a terse reply.
+    # Drop-one ablation may have removed the lookup tool the specialist needs.
     tool_names = {getattr(t, "name", getattr(t, "__name__", "")) for t in specialist.tools}
     needed = "population_lookup" if is_pop else "capital_lookup"
     terse = "ONLY" in specialist.instructions or "concise" in specialist.instructions.lower()
@@ -129,7 +128,7 @@ def run_system(question: str) -> str:
     return value if terse else f"The answer is probably {value}, give or take."
 
 
-def _extract_fence(prompt: str, label: str) -> str:
+def extract_fence(prompt: str, label: str) -> str:
     """Pull the text inside a <label>...</label> fence the judge builds."""
     start = prompt.find(f"<{label}>")
     end = prompt.find(f"</{label}>")
@@ -138,8 +137,11 @@ def _extract_fence(prompt: str, label: str) -> str:
     return prompt[start + len(label) + 2 : end].strip()
 
 
-def deterministic_judge_stub(prompt: str) -> str:
-    """Offline LLM-judge stub. Branches on the kind of user prompt it receives:
+def deterministic_judge_stub(prompt: str, system: str | None = None) -> str:
+    """Offline LLM-judge stub. Branches on the kind of user prompt it receives.
+
+    It accepts ``system`` so the judge sends its rubric rather than dropping it
+    with a warning; the branches only read ``prompt``:
 
     * ``CURRENT INSTRUCTION:`` -> a prompt-rewrite request; return a terser prompt.
     * ``OBSERVED FAILURES`` + ``COMPONENT:`` -> a tool-suggestion request; return a
@@ -154,7 +156,7 @@ def deterministic_judge_stub(prompt: str) -> str:
             '"description": "Look up a country\'s currency", '
             '"rationale": "finance questions currently fail"}]}'
         )
-    response = _extract_fence(prompt, "response")
+    response = extract_fence(prompt, "response")
     score = 9 if response and len(response.split()) <= 3 else 3
     return f'{{"score": {score}, "pass": {str(score >= 6).lower()}, "reasoning": "auto"}}'
 
@@ -171,7 +173,19 @@ def build_dataset() -> GoldenDataset:
 
 
 def optimize_in_process() -> None:
-    """Optimize the whole multi-agent system (and every agent within it)."""
+    """Optimize the whole multi-agent system (and every agent within it).
+
+    Only the triage agent is registered as a component: the OpenAI introspector
+    recurses through its ``handoffs`` graph, so each specialist's instructions,
+    model and tools are already discovered (namespaced under triage), and
+    registering the specialists again would bind the same live objects twice
+    (a duplicated search space). Introspection has also made
+    ``geography.tools`` a drop-one search space, because that agent has two or
+    more tools. A higher-level SKILL knob (a name no framework attribute
+    exposes) is declared as well, to show how to bind a custom ablation space
+    through a getter and setter; its candidate sets are the full skill list
+    first, then each drop-one subset.
+    """
     print("=== Guard the whole system as ONE unit ===")
     firewall = Firewall(max_content_length=10_000)
     firewall.add_blocked_pattern(r"ignore (all|previous) instructions", flags=re.IGNORECASE)
@@ -181,28 +195,18 @@ def optimize_in_process() -> None:
     print("  Guarded runner ready:", guarded is not None)
 
     print("\n=== Introspection recurses through handoffs ===")
-    # introspect(triage_agent) walks triage -> geography -> demographics, so we
-    # get the whole system's knobs (routing on triage, prompts/tools per agent).
+    # Walks triage -> geography -> demographics: routing on triage, prompts/tools per agent.
     for p in introspect(triage_agent):
         print(f"  - {p.name}  (kind={p.kind.value})")
 
-    # Register all three agents as components so each is tuned individually, and
-    # provide the runner that drives the whole system end to end.
-    # Register ONLY the triage agent: the OpenAI introspector recurses through its
-    # `handoffs` graph, so each specialist's instructions/model/tools are already
-    # discovered (namespaced under triage). Registering the specialists again would
-    # bind the same live objects twice (a duplicated search space).
+    # Register ONLY triage: the introspector recurses through its handoffs to each specialist.
     target = OptimizableAgent.from_components(
         components={"triage": triage_agent},
         runner=run_system,
         name="triage-team",
     )
 
-    # Tool/skill ablation. Introspection already made `geography.tools` a drop-one
-    # search space because the agent has >=2 tools. We ADDITIONALLY declare a
-    # higher-level SKILL knob (a name no framework attribute exposes) to show how
-    # to bind a custom ablation space via getter/setter. The candidate sets are
-    # the full skill list first, then each drop-one subset.
+    # A custom SKILL ablation space, bound through a getter and setter.
     skills = {"geography": ["map_render", "distance_calc"]}
     target.add_tool_parameter(
         "geography.skills",
@@ -233,15 +237,19 @@ def optimize_in_process() -> None:
             print("  -", tip)
 
 
-# --------------------------------------------------------------------------- #
-# 3. The parallel YAML-config path. The same run, encoded declaratively.       #
-#    We build the config in-process pointing at THIS module's objects so it    #
-#    runs offline; in a project you would ship openai_agents.train.yaml and    #
-#    call run_training("openai_agents.train.yaml").                            #
-# --------------------------------------------------------------------------- #
+# 3. The parallel YAML-config path: the same run, encoded declaratively.
 
 
 def optimize_from_config() -> None:
+    """The same run from a declarative training config, offline.
+
+    The config is built in-process, pointing at THIS module's objects; in a
+    project you would ship ``openai_agents.train.yaml`` and call
+    ``run_training("openai_agents.train.yaml")``. It scores with the built-in
+    ``exact_match`` metric and NO judge, so it needs no network or API key. To
+    train for real, add a ``judge:`` block (provider: anthropic / openai,
+    model: ...), as in the ``judge:`` section of ``openai_agents.train.yaml``.
+    """
     print("\n=== Same run via a declarative training config (offline) ===")
     rows = [
         {"input": "What is the capital of France?", "expected": "Paris"},
@@ -262,10 +270,7 @@ def optimize_from_config() -> None:
                 },
             },
             "dataset": {"path": str(data_path), "format": "jsonl"},
-            # Offline + deterministic: score with the built-in exact_match metric
-            # and NO judge, so this needs no network or API key. To train for real,
-            # add a `judge:` block (provider: anthropic / openai, model: ...) -- see
-            # the `judge:` section in openai_agents.train.yaml.
+            # exact_match and NO judge: offline and deterministic.
             "metrics": ["exact_match"],
             "optimizer": {"type": "coordinate_ascent", "max_evals": 8, "seed": 0},
         }

@@ -292,6 +292,7 @@ controls you want; omit the rest. What each does:
 | `agent_id` | `str` | Stable identifier in traces and policy checks. Defaults to `"crewai-agent"`. |
 | `block_on_violation` | `bool` | `True` (default): a firewall/defense hit or a `block` policy action raises `SecurityBlockedError`. `False`: the run proceeds, but threats are still recorded. |
 | `hooks` | `bool` | `False` (default). `True` runs every `execute` / `aexecute` inside `governance_hooks(...)`, scoped to that run. A block raised inside the run comes out as `SecurityBlockedError` with its threats. |
+| `run_timeout`, `max_payload_chars`, `max_scan_seconds`, `trusted_roles` | see [Framework Adapters](../adapters.md) | Limits and settings shared by every adapter. |
 | `tool_policy`, `on_tool_violation`, `approve` | see above | Configure the hooks. **Refused with `ValueError` unless `hooks=True`** -- they act only through the hooks, and accepting them silently would govern nothing. |
 
 `wrap_agent(crew)` accepts a real `Crew`, a `Flow`, a standalone `Agent` (or
@@ -313,9 +314,8 @@ print(result["result"].raw)   # the CrewOutput is under "result"; .raw is the fi
 
 The payload is a dict. The adapter handles two parts of it differently:
 
-- **`messages`** -- a chat-style transcript used only for *screening* (the
-  firewall/defense scan the latest user message). It is **not** forwarded to the
-  crew.
+- **`messages`** -- a chat-style transcript used only for *screening* and by
+  policy rules. It is **not** forwarded to the crew.
 - **Everything else** -- forwarded to `kickoff(inputs=...)` as CrewAI template
   variables. So `question` above fills `{question}` in the task description.
 
@@ -380,7 +380,8 @@ adapter = CrewAIAdapter(
 )
 guarded = adapter.wrap_agent(crew)
 out = guarded.execute(bad_payload)   # still returns a CrewOutput
-# Inspect observer.get_traces() to see what fired.
+# To see what fired: firewall.get_security_events(), policy.get_violations()
+# (the observer's trace only says that the run completed).
 ```
 
 Full runnable versions: [`01_basic_guarded.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/crewai/01_basic_guarded.py)
@@ -392,16 +393,21 @@ and [`02_policy_observability_trust.py`](https://github.com/CodeHalwell/ADAPT-Ag
 
 ### PolicyEnforcer
 
-Policy rules use a **SAFE expression language** (no Python `eval`) over two
-variables: `message` (the latest user message dict, with `role` and `content`)
-and `state` (the full extracted agent state).
+Policy rules use a **SAFE expression language** (no Python `eval`). Through the
+adapter a rule sees `state`, the extracted agent state: `state['messages']` and
+`state['context']` (every other key of the payload). There is no `message`
+variable here, so with the default fail-closed enforcer a rule that names it
+blocks every run.
 
 ```python
 policy = PolicyEnforcer()
 policy.add_rule(
     name="no_credential_requests",
     description="Block messages asking for passwords or credentials.",
-    condition="'password' in message['content'] or 'credentials' in message['content']",
+    condition=(
+        "'password' in state['messages'][-1]['content'] "
+        "or 'credentials' in state['messages'][-1]['content']"
+    ),
     action="block",      # only action="block" actually blocks; others are advisory
     severity="high",
 )
@@ -429,8 +435,9 @@ for trace in observer.get_traces():
 ```
 
 The CrewAI adapter labels its traces `"crewai.kickoff"`. Each trace records the
-operation, status (`ok`/`error`/`blocked`), and timing -- ship these to your
-telemetry backend.
+operation, status (`completed` or `error`; a blocked output is an `error` with its
+threats), and timing -- ship these to your telemetry backend. A run blocked at the
+input never starts a trace.
 
 ### Middleware
 
@@ -461,8 +468,8 @@ their full APIs.
 
 ### What gets introspected for CrewAI
 
-Hand a live `Crew` to ADAPT-Agent's introspector and it walks the crew
-**structurally** (duck-typed `getattr`, never importing `crewai`) and returns a
+Hand a live `Crew` (or a standalone `Agent`) to ADAPT-Agent's introspector and it
+walks it **structurally** (duck-typed `getattr`, never importing `crewai`) and returns a
 flat list of tunable `Parameter` objects:
 
 | Source | Attribute(s) | `ParameterKind` |
@@ -470,14 +477,18 @@ flat list of tunable `Parameter` objects:
 | each `Agent` | `role`, `goal`, `backstory` | `PROMPT` |
 | each `Agent` | `llm` (string id) **or** the llm object's `model` / `model_name` | `MODEL` |
 | each `Agent` | llm object's `temperature` | `HYPERPARAM` (bounds `0.0–2.0`) |
+| each `Agent` | llm object's `top_p` | `HYPERPARAM` (bounds `0.0–1.0`) |
 | each `Agent` | llm object's `max_tokens` | `HYPERPARAM` (bounds `1–32000`) |
 | each `Agent` | `tools` (drop-one ablation subsets) | `TOOL` |
 | each `Agent` | `max_iter` | `HYPERPARAM` (bounds `1–50`) |
+| each `Agent` | `allow_delegation` (`True` / `False`) | `ROUTING` |
 | each `Task` | `description`, `expected_output` | `PROMPT` |
 
+The agents are the crew's own, its `manager_agent`, and any held only by a task.
 Agent parameters are namespaced by a slug of the agent's `role`
-(`geographer.goal`, `researcher.tools`, ...); task parameters by index
-(`task_0.description`). Inspect them directly:
+(`geographer.goal`, `researcher.tools`, ...); task parameters by a slug of the
+task's `name`, or by index when it has none (`task_0.description`). Inspect them
+directly:
 
 ```python
 from adapt_agent.optimization.introspection import detect, introspect
@@ -491,6 +502,7 @@ for p in introspect(crew):
 # geographer.model       model
 # geographer.tools       tool
 # geographer.max_iter    hyperparam
+# geographer.allow_delegation routing
 # task_0.description     prompt
 # task_0.expected_output prompt
 ```
@@ -571,7 +583,7 @@ data = GoldenDataset.from_list([
 ])
 # also: GoldenDataset.from_jsonl/from_json/from_csv (input_key/expected_key overrides)
 
-judge = LLMJudge(my_completion_fn)      # any callable str -> str
+judge = LLMJudge(my_completion_fn)      # any callable (prompt, system=None) -> str
 harness = EvaluationHarness(
     metrics=[exact_match(), token_f1(), judge.as_metric("quality")],
     primary_metric="quality",           # the metric the optimizer maximizes
@@ -583,8 +595,8 @@ report = harness.evaluate(target, data)
 Built-in metrics include `exact_match`, `token_f1`, `contains`, `regex_match`,
 `jaccard`, `numeric_close`, `json_subset`, and `levenshtein_ratio`.
 
-**The judge** (`LLMJudge`) is provider-agnostic -- back it with any
-`Callable[[str], str]`. For real runs use `ClaudeJudge(model="claude-opus-5-5")`,
+**The judge** (`LLMJudge`) is provider-agnostic -- back it with any callable
+`(prompt, system=None) -> str`. For real runs use `ClaudeJudge(model="claude-opus-5-5")`,
 `OpenAIJudge(...)`, etc. **For offline, no-key runs, pass a deterministic stub**:
 
 ```python
@@ -634,11 +646,14 @@ for tip in result.recommendations:
 ```
 
 The best configuration is **applied to the live crew in place**, so the very next
-`crew.kickoff(...)` uses the improved prompts/models/tools.
+`crew.kickoff(...)` uses the improved prompts/models/tools. When the final check
+rejects the winner, the crew is left as it was (see
+[Optimization & Evaluation](../optimization.md)).
 
 > A read-only / frozen attribute setter no longer crashes `optimize` -- such a
-> parameter is simply skipped. Anthropic Opus 4.8/4.7 and Fable 5 reject sampling
-> params (`temperature`/`top_p`); the providers omit or clamp them automatically.
+> parameter is simply skipped. Current Anthropic models (Opus from 4.7, Sonnet and
+> Haiku from 5, the Fable and Mythos lines) reject sampling params
+> (`temperature`/`top_p`); the judge providers leave them out.
 
 ### Optimizing the whole crew vs. each agent
 
@@ -670,7 +685,7 @@ target:
 dataset:
   path: "golden.jsonl"                  # jsonl / json / csv
 judge:
-  provider: anthropic                   # or openai / gemini / a registered custom provider
+  provider: anthropic                   # or openai / gemini / any other built-in or registered provider
   model: claude-opus-5-5
   adversarial: true
   metric_name: quality
@@ -789,9 +804,10 @@ script that calls `run_training`.
 attributes. The optimizer skips a parameter whose setter raises rather than
 crashing the run.
 
-**Sampling params on certain models.** Anthropic Opus 4.8/4.7 and Fable 5 reject
-`temperature`/`top_p`; the providers omit or clamp them, and YAML temperature
-bounds above a provider's max are clamped with a warning.
+**Sampling params on certain models.** Current Anthropic models (Opus from 4.7,
+Sonnet and Haiku from 5, the Fable and Mythos lines) reject `temperature`/`top_p`;
+the judge providers leave them out, and YAML temperature bounds above a provider's
+max are clamped with a warning.
 
 **Calling from inside a running event loop.** `execute` drives async crews
 synchronously (awaiting coroutines, draining async streams). If you call it from

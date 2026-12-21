@@ -17,24 +17,19 @@ from __future__ import annotations
 import copy
 import dataclasses
 import importlib
+import json
 import math
 import re
+import re._constants as _sre_constants  # type: ignore[import-not-found,import-untyped,unused-ignore]
+import re._parser as _sre_parse  # type: ignore[import-not-found,import-untyped,unused-ignore]
 import unicodedata
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from .extractors import extract_output_text
+from .extractors import dataclass_to_dict, extract_output_text, model_to_dict, parse_json
 from .retry import note_declared_fallback
 
-try:  # Python 3.11+ moved the regex parser; the old name warns there.
-    import re._constants as _sre_constants  # type: ignore[import-not-found,import-untyped,unused-ignore]
-    import re._parser as _sre_parse  # type: ignore[import-not-found,import-untyped,unused-ignore]
-except ImportError:  # pragma: no cover - Python 3.10
-    import sre_constants as _sre_constants  # type: ignore[no-redef,unused-ignore]
-    import sre_parse as _sre_parse  # type: ignore[no-redef,unused-ignore]
-
-#: A bare metric function. Either ``(output, expected)`` or, for example-aware
-#: metrics wrapped in :class:`Metric`, ``(output, expected, example)``.
+#: A bare metric: ``(output, expected)``, or ``(output, expected, example)`` in a :class:`Metric`.
 MetricFn = Callable[..., float]
 
 
@@ -83,34 +78,35 @@ class Metric:
         self.fn = fn
         self.needs_example = needs_example
         self.structural = structural
-        self.on_error = None if on_error is None else _clamp(on_error)
-        #: The :class:`~adapt_agent.optimization.judge.LLMJudge` behind this
-        #: metric, when it is model-graded (set by ``LLMJudge.as_metric``).
+        self.on_error = None if on_error is None else clamp(on_error)
+        #: The LLM judge behind this metric when it is model-graded (set by ``as_metric``).
         self.judge: Any = None
 
     def __call__(self, output: Any, expected: Any, example: Any = None) -> float:
+        """Score one row, clamped to ``[0, 1]``.
+
+        A NaN or infinite score is a defect in the metric, so it fails the row
+        loudly: NaN compares false against both clamp bounds, and a metric that
+        returned NaN on every row used to give the run a perfect score.
+
+        On a failure, the metric's ``on_error`` travels with the exception. A
+        metric can dispatch to another (``checks`` routes each row to the scorer
+        that row declares) and the harness only sees the outermost one, whose
+        ``on_error`` says nothing about the metric that raised. Noting it here
+        covers any depth of wrapping, and ``note_declared_fallback`` keeps the
+        innermost: the metric nearest the failure answers for it.
+        """
         try:
             if self.needs_example:
                 raw = self.fn(output, expected, example)
             else:
                 raw = self.fn(output, expected)
-            # NaN compares false against both clamp bounds, so `max(0, min(1,
-            # nan))` used to come back as 1.0 -- a metric that returned NaN on
-            # every row gave the run a perfect score. A non-finite value is a
-            # defect in the metric, so it fails the row loudly instead.
-            _require_finite(self.name, raw)
+            require_finite(self.name, raw)
         except Exception as exc:
-            # The fallback belongs to the failure, so it travels with it. A
-            # metric can dispatch to another -- `checks` routes each row to the
-            # scorer that row declares -- and the harness only ever sees the
-            # outermost one, whose `on_error` says nothing about the metric
-            # that actually raised. Noting it here covers any depth of
-            # wrapping, and `note_declared_fallback` keeps the innermost:
-            # the metric nearest the failure is the one that answers for it.
             if self.on_error is not None:
                 note_declared_fallback(exc, self.on_error)
             raise
-        return _clamp(raw)
+        return clamp(raw)
 
     def renamed(self, name: str) -> Metric:
         """This metric under a different reporting name, everything else intact.
@@ -150,25 +146,20 @@ def coerce_metric(metric: Metric | MetricFn, *, default_name: str = "metric") ->
 
 #: Punctuation peeled off the *start* of a token: opening quotes and brackets.
 _LEADING_PUNCT = "\"'“‘«‹([{¿¡「『"
-#: Punctuation peeled off the *end* of a token: sentence punctuation, closing
-#: quotes and brackets. Deliberately an explicit list, not a Unicode category:
-#: ``%`` is category ``Po`` and ``-`` is ``Pd``, and stripping either changes
-#: what an answer *means* (``100%`` vs ``$100``, ``-5`` vs ``5``).
+#: Punctuation peeled off the end of a token; a list, not a category, so ``%`` and ``-`` stay.
 _TRAILING_PUNCT = ".,;:!?\"'”’»›)]}…。、，！？：；」』"
 
-#: Characters of scripts written without spaces between words. Each becomes its
-#: own token, so token metrics measure *something* on Japanese or Chinese text
-#: instead of comparing one giant "word" per sentence.
+#: A character of a script written without spaces (Japanese, Chinese, Thai): its own token.
 _UNSEGMENTED_CHAR = re.compile("[぀-ヿ㐀-䶿一-鿿豈-﫿฀-๿຀-໿က-႟]")
 
 _PUNCT_MODES = ("edge", "all", "none")
 
 
-def _to_text(value: Any) -> str:
+def to_text(value: Any) -> str:
     return value if isinstance(value, str) else ("" if value is None else str(value))
 
 
-def _punct_mode(strip_punct: bool | str) -> str:
+def punct_mode(strip_punct: bool | str) -> str:
     if strip_punct is True:
         return "edge"
     if strip_punct is False:
@@ -180,7 +171,7 @@ def _punct_mode(strip_punct: bool | str) -> str:
     return str(strip_punct)
 
 
-def _strip_edge_punct(token: str) -> str:
+def strip_edge_punct(token: str) -> str:
     return token.lstrip(_LEADING_PUNCT).rstrip(_TRAILING_PUNCT)
 
 
@@ -207,27 +198,26 @@ def normalize_text(
         unicode: Apply NFKC normalisation first, so composed and decomposed
             ``café``, and full-width and ASCII letters, compare equal.
     """
-    s = _to_text(text)
+    s = to_text(text)
     if unicode:
         s = unicodedata.normalize("NFKC", s)
     if lower:
         s = s.casefold()
-    mode = _punct_mode(strip_punct)
+    mode = punct_mode(strip_punct)
     if mode == "all":
         s = re.sub(r"[^\w\s]", " ", s)
         return re.sub(r"\s+", " ", s).strip()
     tokens = s.split()
     if mode == "edge":
-        tokens = [t for t in (_strip_edge_punct(tok) for tok in tokens) if t]
+        tokens = [t for t in (strip_edge_punct(tok) for tok in tokens) if t]
     return " ".join(tokens)
 
 
-def _tokens(text: Any, *, strip_punct: bool | str = True) -> list[str]:
+def tokens(text: Any, *, strip_punct: bool | str = True) -> list[str]:
     tokens: list[str] = []
     for token in normalize_text(text, strip_punct=strip_punct).split():
         if _UNSEGMENTED_CHAR.search(token):
-            # Split unsegmented script runs into single characters; keep any
-            # embedded Latin/number run whole.
+            # One token per unsegmented character; an embedded Latin or number run stays whole.
             tokens.extend(
                 piece
                 for piece in re.findall(
@@ -240,14 +230,13 @@ def _tokens(text: Any, *, strip_punct: bool | str = True) -> list[str]:
     return tokens
 
 
-def _clamp(value: Any) -> float:
+def clamp(value: Any) -> float:
     try:
         f = float(value)
     except (TypeError, ValueError):
         return 0.0
     if not math.isfinite(f):
-        # NaN slips through `max`/`min` (every comparison with it is False),
-        # which turned NaN into 1.0. A value with no meaning is no score.
+        # NaN slips through max and min, which used to make it 1.0: no meaning, no score.
         return 0.0
     return max(0.0, min(1.0, f))
 
@@ -256,7 +245,7 @@ class NonFiniteScoreError(ValueError):
     """A metric returned NaN or infinity, which is a defect in the metric."""
 
 
-def _require_finite(name: str, raw: Any) -> None:
+def require_finite(name: str, raw: Any) -> None:
     if isinstance(raw, bool) or raw is None:
         return
     try:
@@ -269,17 +258,10 @@ def _require_finite(name: str, raw: Any) -> None:
 
 # -- untrusted regular expressions --------------------------------------------
 
-#: Longest pattern accepted from a dataset row. Patterns written in code
-#: (``regex_match(pattern=...)``) are the author's and are not limited.
+#: Longest pattern accepted from a dataset row; a pattern written in code is not limited.
 MAX_ROW_PATTERN_LENGTH = 512
 
-
-#: Longest output a row-supplied pattern is run against when the optional
-#: ``regex`` package (which supports a matching timeout) is not installed.
-#: Python's ``re`` cannot be interrupted, and even a well-formed pattern with a
-#: single ``+`` is quadratic for an unanchored search, so the input is bounded
-#: instead: at this length the worst case the static screen admits is seconds,
-#: not hours.
+#: Longest output a row-supplied pattern runs against without ``regex`` (see compile_row_pattern).
 MAX_ROW_PATTERN_INPUT = 10_000
 
 #: Seconds a row-supplied pattern may run when ``regex`` *is* installed.
@@ -288,8 +270,7 @@ ROW_PATTERN_TIMEOUT = 2.0
 #: A bounded repeat this large behaves like an unbounded one for backtracking.
 _LARGE_REPEAT = 64
 
-#: Characters used to decide whether two single-character sub-patterns can
-#: match the same character (ASCII plus a few non-ASCII representatives).
+#: Characters tried to see whether two single-character sub-patterns overlap.
 _OVERLAP_SAMPLE = "".join(chr(c) for c in range(128)) + "éαЖ中٣ "
 
 
@@ -330,18 +311,18 @@ def check_untrusted_pattern(pattern: str) -> None:
     except re.error as exc:
         raise ValueError(f"row-supplied regex does not compile: {exc}") from exc
     hint = "or pass the pattern in code via regex_match(pattern=...)"
-    if _has_nested_repeat(parsed):
+    if has_nested_repeat(parsed):
         raise ValueError(
             f"row-supplied regex {pattern!r} nests a quantifier or alternation inside a "
             "quantified group, which can backtrack catastrophically; rewrite it "
             f"without the nesting, {hint}"
         )
-    if _has_backreference(parsed):
+    if has_backreference(parsed):
         raise ValueError(
             f"row-supplied regex {pattern!r} uses a backreference, which cannot be "
             f"matched in bounded time; rewrite it without one, {hint}"
         )
-    if _has_adjacent_overlapping_repeats(parsed):
+    if has_adjacent_overlapping_repeats(parsed):
         raise ValueError(
             f"row-supplied regex {pattern!r} has consecutive quantifiers that can match "
             "the same text (like \\d+\\d+), which backtracks polynomially; merge "
@@ -349,7 +330,7 @@ def check_untrusted_pattern(pattern: str) -> None:
         )
 
 
-def _repeat_ops() -> set[Any]:
+def repeat_opcodes() -> set[Any]:
     ops = {_sre_constants.MAX_REPEAT, _sre_constants.MIN_REPEAT}
     possessive = getattr(_sre_constants, "POSSESSIVE_REPEAT", None)
     if possessive is not None:
@@ -357,12 +338,12 @@ def _repeat_ops() -> set[Any]:
     return ops
 
 
-def _is_open_repeat(high: Any) -> bool:
+def is_open_repeat(high: Any) -> bool:
     """A repeat count large enough to backtrack like an unbounded one."""
     return high is _sre_constants.MAXREPEAT or high > _LARGE_REPEAT
 
 
-def _nullable(subpattern: Any) -> bool:
+def nullable(subpattern: Any) -> bool:
     """Whether ``subpattern`` can match the empty string."""
     try:
         low, _high = subpattern.getwidth()
@@ -371,11 +352,11 @@ def _nullable(subpattern: Any) -> bool:
     return bool(low == 0)
 
 
-def _repeat_limit(high: Any) -> float:
+def repeat_limit(high: Any) -> float:
     return math.inf if high is _sre_constants.MAXREPEAT else float(high)
 
 
-def _literal_branches_are_disjoint(branches: Any) -> bool:
+def literal_branches_are_disjoint(branches: Any) -> bool:
     """Alternatives that are plain literal strings starting with different characters.
 
     ``(yes|no)+`` is deterministic: the next character picks the branch, so
@@ -393,7 +374,7 @@ def _literal_branches_are_disjoint(branches: Any) -> bool:
     return True
 
 
-def _has_nested_repeat(subpattern: Any, *, outer: float = 0.0) -> bool:
+def has_nested_repeat(subpattern: Any, *, outer: float = 0.0) -> bool:
     """A quantifier (or ambiguous alternation) inside a quantified group.
 
     ``outer`` is the largest repeat count of the enclosing quantifiers: ``0``
@@ -405,45 +386,47 @@ def _has_nested_repeat(subpattern: Any, *, outer: float = 0.0) -> bool:
       (``(\\d{1,3}\\.){3}``): each iteration has ``k`` possible lengths, so
       there are at most ``k ** outer`` ways to match, and that is allowed up
       to :data:`_LARGE_REPEAT`. ``(a{1,8}){1,8}`` -- 8**8 ways -- is not.
+
+    An alternation under a quantifier nests too, unless its branches are
+    literals that the next character tells apart.
     """
-    repeat_ops = _repeat_ops()
+    repeat_ops = repeat_opcodes()
     for op, av in subpattern:
         if op in repeat_ops:
-            low, high, body = av
-            limit = _repeat_limit(high)
-            if limit > 1 and _nullable(body):
-                # (a?){30}, (a*)+: every iteration may consume nothing, so the
-                # engine tries every way of distributing the text over them.
+            if repeat_nests(av, outer):
                 return True
-            choices = limit - low + 1  # how many lengths this repeat can take
-            if choices > 1 and outer:
-                if outer == math.inf or choices == math.inf:
-                    return True
-                if outer * math.log(choices) > math.log(_LARGE_REPEAT):
-                    return True
-            inner_outer = max(outer, limit) if limit > 1 else outer
-            if _has_nested_repeat(body, outer=inner_outer):
-                return True
-        elif op is _sre_constants.SUBPATTERN:
-            if _has_nested_repeat(av[-1], outer=outer):
-                return True
-        elif op is _sre_constants.BRANCH:
-            if outer and not _literal_branches_are_disjoint(av[1]):
-                return True
-            if any(_has_nested_repeat(b, outer=outer) for b in av[1]):
-                return True
-        elif op in (_sre_constants.ASSERT, _sre_constants.ASSERT_NOT):
-            if _has_nested_repeat(av[1], outer=outer):
-                return True
-        elif getattr(_sre_constants, "ATOMIC_GROUP", None) is op:
-            if _has_nested_repeat(av, outer=outer):
-                return True
+            continue
+        if op is _sre_constants.BRANCH and outer and not literal_branches_are_disjoint(av[1]):
+            return True
+        if any(has_nested_repeat(child, outer=outer) for child in children(op, av)):
+            return True
     return False
 
 
-def _children(op: Any, av: Any) -> list[Any]:
+def repeat_nests(av: Any, outer: float) -> bool:
+    """:func:`has_nested_repeat` for one quantified item, ``av`` being ``(low, high, body)``."""
+    low, high, body = av
+    limit = repeat_limit(high)
+    if limit > 1 and nullable(body):
+        # (a?){30}, (a*)+: each iteration may match nothing, so every split of the text is tried.
+        return True
+    choices = limit - low + 1  # how many lengths this repeat can take
+    if choices > 1 and outer and too_many_ways(outer, choices):
+        return True
+    inner_outer = max(outer, limit) if limit > 1 else outer
+    return has_nested_repeat(body, outer=inner_outer)
+
+
+def too_many_ways(outer: float, choices: float) -> bool:
+    """Whether ``choices`` lengths per iteration, ``outer`` times over, is past the limit."""
+    if outer == math.inf or choices == math.inf:
+        return True
+    return outer * math.log(choices) > math.log(_LARGE_REPEAT)
+
+
+def children(op: Any, av: Any) -> list[Any]:
     """The sub-patterns directly inside one parsed item."""
-    if op in _repeat_ops():
+    if op in repeat_opcodes():
         return [av[2]]
     if op is _sre_constants.SUBPATTERN:
         return [av[-1]]
@@ -456,18 +439,18 @@ def _children(op: Any, av: Any) -> list[Any]:
     return []
 
 
-def _has_backreference(subpattern: Any) -> bool:
+def has_backreference(subpattern: Any) -> bool:
     groupref = {_sre_constants.GROUPREF, getattr(_sre_constants, "GROUPREF_EXISTS", None)}
     groupref.add(getattr(_sre_constants, "GROUPREF_IGNORE", None))
     for op, av in subpattern:
         if op in groupref:
             return True
-        if any(_has_backreference(child) for child in _children(op, av)):
+        if any(has_backreference(child) for child in children(op, av)):
             return True
     return False
 
 
-def _category_matcher(category: Any) -> Callable[[str], bool] | None:
+def category_matcher(category: Any) -> Callable[[str], bool] | None:
     name = str(category)
     base: Callable[[str], bool] | None
     if "DIGIT" in name:
@@ -491,14 +474,14 @@ def _category_matcher(category: Any) -> Callable[[str], bool] | None:
     return base
 
 
-def _code_range(lo: int, hi: int) -> Callable[[str], bool]:
-    def _test(ch: str) -> bool:
+def code_range(lo: int, hi: int) -> Callable[[str], bool]:
+    def test(ch: str) -> bool:
         return lo <= ord(ch) <= hi
 
-    return _test
+    return test
 
 
-def _class_matcher(items: Any) -> Callable[[str], bool] | None:
+def class_matcher(items: Any) -> Callable[[str], bool] | None:
     """A predicate for the members of a ``[...]`` class, else ``None``."""
     negate = False
     tests: list[Callable[[str], bool]] = []
@@ -506,122 +489,128 @@ def _class_matcher(items: Any) -> Callable[[str], bool] | None:
         if op is _sre_constants.NEGATE:
             negate = True
         elif op is _sre_constants.LITERAL:
-            tests.append(_code_range(av, av))
+            tests.append(code_range(av, av))
         elif op is _sre_constants.RANGE:
-            tests.append(_code_range(av[0], av[1]))
+            tests.append(code_range(av[0], av[1]))
         elif op is _sre_constants.CATEGORY:
-            test = _category_matcher(av)
+            test = category_matcher(av)
             if test is None:
                 return None
             tests.append(test)
         else:
             return None
 
-    def _match(ch: str) -> bool:
-        # Case-insensitive matching is the default for regex_match, so compare
-        # every case form: [a-z]+ and [A-Z]+ overlap under IGNORECASE.
+    def matches(ch: str) -> bool:
+        # regex_match ignores case by default, so [a-z]+ and [A-Z]+ overlap: try every case.
         forms = {ch, ch.lower(), ch.upper()}
         hit = any(test(form) for form in forms for test in tests)
         return hit != negate
 
-    return _match
+    return matches
 
 
-def _single_char_matcher(body: Any) -> Callable[[str], bool] | None:
+def single_char_matcher(body: Any) -> Callable[[str], bool] | None:
     """A predicate for a repeat body that is exactly one character class, else ``None``."""
     items = list(body)
     if len(items) != 1:
         return None
     op, av = items[0]
     if op is _sre_constants.SUBPATTERN:
-        return _single_char_matcher(av[-1])
+        return single_char_matcher(av[-1])
     if op is _sre_constants.LITERAL:
-        return _class_matcher([(op, av)])
+        return class_matcher([(op, av)])
     if op is _sre_constants.ANY:
-        return _always
+        return always
     if op is _sre_constants.IN:
-        return _class_matcher(av)
+        return class_matcher(av)
     return None
 
 
-def _first_char_matcher(body: Any) -> Callable[[str], bool] | None:
+def first_char_matcher(body: Any) -> Callable[[str], bool] | None:
     """A predicate for the mandatory first character of a multi-item body, else ``None``."""
     items = list(body)
     if not items:
         return None
     op, av = items[0]
     if op is _sre_constants.SUBPATTERN:
-        return _first_char_matcher(av[-1])
+        return first_char_matcher(av[-1])
     if op is _sre_constants.LITERAL:
-        return _class_matcher([(op, av)])
+        return class_matcher([(op, av)])
     if op is _sre_constants.ANY:
-        return _always
+        return always
     if op is _sre_constants.IN:
-        return _class_matcher(av)
+        return class_matcher(av)
     return None
 
 
-def _always(_ch: str) -> bool:
+def always(_ch: str) -> bool:
     return True
 
 
-def _may_overlap(first: Any, second: Any) -> bool:
-    """Whether two repeat bodies can match a common character (unsure -> ``True``)."""
-    a = _single_char_matcher(first)
-    # The later repeat only competes with the earlier one for the character it
-    # *starts* with: \d+(,\d{3})* is unambiguous because "," is not a digit.
-    b = _single_char_matcher(second) or _first_char_matcher(second)
+def may_overlap(first: Any, second: Any) -> bool:
+    """Whether two repeat bodies can match a common character (unsure -> ``True``).
+
+    The later repeat only competes with the earlier one for the character it
+    *starts* with: ``\\d+(,\\d{3})*`` is unambiguous because ``,`` is not a digit.
+    """
+    a = single_char_matcher(first)
+    b = single_char_matcher(second) or first_char_matcher(second)
     if a is None or b is None:
         return True
     return any(a(ch) and b(ch) for ch in _OVERLAP_SAMPLE)
 
 
-def _has_adjacent_overlapping_repeats(subpattern: Any) -> bool:
-    """Two open quantifiers in sequence, nothing mandatory between, overlapping."""
-    repeat_ops = _repeat_ops()
-    pending: list[Any] = []  # bodies of open repeats not yet "closed" by a mandatory item
+def has_adjacent_overlapping_repeats(subpattern: Any) -> bool:
+    """Two open quantifiers in sequence, nothing mandatory between, overlapping.
+
+    ``pending`` holds the bodies of the open repeats that no mandatory item has
+    closed off yet. A mandatory open repeat that shares no character with the
+    ones before it separates them from what follows: in ``\\d+\\D+\\d+`` the
+    two ``\\d+`` can never compete for the same text.
+    """
+    repeat_ops = repeat_opcodes()
+    pending: list[Any] = []
     for op, av in subpattern:
-        if op in repeat_ops and _is_open_repeat(av[1]):
+        if op in repeat_ops and is_open_repeat(av[1]):
             body = av[2]
-            if any(_may_overlap(prev, body) for prev in pending):
+            if any(may_overlap(prev, body) for prev in pending):
                 return True
-            if av[0] > 0:
-                # A mandatory repeat that shares no character with the ones
-                # before it separates them from what follows: in \d+\D+\d+
-                # the two \d+ can never compete for the same text.
-                pending = [body]
-            else:
-                pending.append(body)
-        elif op in repeat_ops:
-            # A small bounded repeat (x?, x{2,3}) between two open ones: it
-            # separates them only if it must consume something.
-            if av[0] > 0:
-                pending = []
-        elif op is _sre_constants.AT:
-            pass  # an anchor consumes nothing and separates nothing
-        else:
-            try:
-                low = _sre_parse.SubPattern(subpattern.state, [(op, av)]).getwidth()[0]
-            except Exception:  # noqa: BLE001
-                low = 1
-            if low > 0:
-                pending = []
-        if any(_has_adjacent_overlapping_repeats(child) for child in _children(op, av)):
+            pending = [body] if av[0] > 0 else [*pending, body]
+        elif must_consume(subpattern, op, av):
+            pending = []
+        if any(has_adjacent_overlapping_repeats(child) for child in children(op, av)):
             return True
     return False
 
 
-def _has_open_repeat(subpattern: Any) -> bool:
-    repeat_ops = _repeat_ops()
+def must_consume(subpattern: Any, op: Any, av: Any) -> bool:
+    """Whether one item of ``subpattern``, not an open repeat, must match some text.
+
+    A small bounded repeat (``x?``, ``x{2,3}``) must when its minimum is above
+    zero; an anchor consumes nothing; anything of unknown width is assumed to.
+    """
+    if op in repeat_opcodes():
+        return bool(av[0] > 0)
+    if op is _sre_constants.AT:
+        return False
+    try:
+        low = _sre_parse.SubPattern(subpattern.state, [(op, av)]).getwidth()[0]
+    except Exception:  # noqa: BLE001
+        low = 1
+    return bool(low > 0)
+
+
+def has_open_repeat(subpattern: Any) -> bool:
+    repeat_ops = repeat_opcodes()
     for op, av in subpattern:
-        if op in repeat_ops and _is_open_repeat(av[1]):
+        if op in repeat_ops and is_open_repeat(av[1]):
             return True
-        if any(_has_open_repeat(child) for child in _children(op, av)):
+        if any(has_open_repeat(child) for child in children(op, av)):
             return True
     return False
 
 
-def _compile_row_pattern(source: str, flags: int) -> Callable[[str], bool]:
+def compile_row_pattern(source: str, flags: int) -> Callable[[str], bool]:
     """Compile a row-supplied pattern into a bounded ``search`` predicate.
 
     Two bounds, because the static screen admits patterns that are still
@@ -632,6 +621,10 @@ def _compile_row_pattern(source: str, flags: int) -> Callable[[str], bool]:
     * otherwise the output is limited to :data:`MAX_ROW_PATTERN_INPUT`
       characters, and a longer output is a row error rather than a hang (or a
       silently truncated search).
+
+    The input limit is there because even a well-formed pattern with a single
+    ``+`` is quadratic for an unanchored search: at that length, the worst case
+    the static screen admits takes seconds, not hours.
     """
     check_untrusted_pattern(source)
     try:
@@ -646,7 +639,7 @@ def _compile_row_pattern(source: str, flags: int) -> Callable[[str], bool]:
             timed = None
         if timed is not None:
 
-            def _timed(text: str) -> bool:
+            def search_timed(text: str) -> bool:
                 try:
                     return timed.search(text, timeout=ROW_PATTERN_TIMEOUT) is not None
                 except TimeoutError as exc:
@@ -655,12 +648,12 @@ def _compile_row_pattern(source: str, flags: int) -> Callable[[str], bool]:
                         f"{ROW_PATTERN_TIMEOUT}s on this output"
                     ) from exc
 
-            return _timed
+            return search_timed
     compiled = re.compile(source, flags)
     # Without an open quantifier the search is linear, so nothing to bound.
-    bounded = _has_open_repeat(_sre_parse.parse(source))
+    bounded = has_open_repeat(_sre_parse.parse(source))
 
-    def _bounded(text: str) -> bool:
+    def search_bounded(text: str) -> bool:
         if bounded and len(text) > MAX_ROW_PATTERN_INPUT:
             raise ValueError(
                 f"output is {len(text)} characters, over the {MAX_ROW_PATTERN_INPUT}-"
@@ -670,7 +663,7 @@ def _compile_row_pattern(source: str, flags: int) -> Callable[[str], bool]:
             )
         return compiled.search(text) is not None
 
-    return _bounded
+    return search_bounded
 
 
 class MetricNotApplicable(ValueError):
@@ -687,7 +680,7 @@ class MetricNotApplicable(ValueError):
     """
 
 
-def _require_reference(name: str, expected: Any) -> None:
+def require_reference(name: str, expected: Any) -> None:
     """Decline to score a row that has no reference.
 
     ``expected is None`` means the row is unlabelled. Comparing an output to
@@ -715,21 +708,20 @@ def exact_match(*, normalize: bool = True, punctuation: bool | str = "edge") -> 
     ``punctuation="all"`` restores the older rule that erased every symbol
     (``"-5"`` equal to ``"5"``); ``normalize=False`` compares raw values.
     """
-    mode = _punct_mode(punctuation)
+    mode = punct_mode(punctuation)
 
-    def _fn(output: Any, expected: Any) -> float:
-        _require_reference("exact_match", expected)
-        if normalize:
-            out = normalize_text(output, strip_punct=mode)
-            exp = normalize_text(expected, strip_punct=mode)
-            if not out and not exp:
-                # Both normalised away to nothing. That is only a match if the
-                # raw texts agree: "?" is not the empty answer.
-                return 1.0 if _to_text(output).strip() == _to_text(expected).strip() else 0.0
+    def fn(output: Any, expected: Any) -> float:
+        require_reference("exact_match", expected)
+        if not normalize:
+            return 1.0 if output == expected else 0.0
+        out = normalize_text(output, strip_punct=mode)
+        exp = normalize_text(expected, strip_punct=mode)
+        if out or exp:
             return 1.0 if out == exp else 0.0
-        return 1.0 if output == expected else 0.0
+        # Both normalised away to nothing: a match only if the raw texts agree ("?" is not "").
+        return 1.0 if to_text(output).strip() == to_text(expected).strip() else 0.0
 
-    return Metric("exact_match", _fn)
+    return Metric("exact_match", fn)
 
 
 def contains(*, normalize: bool = True, word_boundary: bool | None = None) -> Metric:
@@ -746,29 +738,38 @@ def contains(*, normalize: bool = True, word_boundary: bool | None = None) -> Me
     """
     bounded = normalize if word_boundary is None else word_boundary
 
-    def _fn(output: Any, expected: Any) -> float:
-        _require_reference("contains", expected)
-        out = normalize_text(output) if normalize else _to_text(output)
-        exp = normalize_text(expected) if normalize else _to_text(expected)
+    def fn(output: Any, expected: Any) -> float:
+        require_reference("contains", expected)
+        out = normalize_text(output) if normalize else to_text(output)
+        exp = normalize_text(expected) if normalize else to_text(expected)
         if not exp:
             return 0.0
-        if not bounded:
-            return 1.0 if exp in out else 0.0
-        before = "" if _UNSEGMENTED_CHAR.match(exp[0]) or not _is_word(exp[0]) else r"(?<!\w)"
-        after = "" if _UNSEGMENTED_CHAR.match(exp[-1]) or not _is_word(exp[-1]) else r"(?!\w)"
-        return 1.0 if re.search(before + re.escape(exp) + after, out) else 0.0
+        found = contains_words(out, exp) if bounded else exp in out
+        return 1.0 if found else 0.0
 
-    return Metric("contains", _fn)
+    return Metric("contains", fn)
 
 
-def _is_word(char: str) -> bool:
+def contains_words(text: str, phrase: str) -> bool:
+    """Whether ``phrase`` occurs in ``text`` with a word boundary at each end that needs one."""
+    before = r"(?<!\w)" if needs_boundary(phrase[0]) else ""
+    after = r"(?!\w)" if needs_boundary(phrase[-1]) else ""
+    return re.search(before + re.escape(phrase) + after, text) is not None
+
+
+def needs_boundary(char: str) -> bool:
+    """A word character of a spaced script: a match may not run on past it."""
+    return not _UNSEGMENTED_CHAR.match(char) and is_word(char)
+
+
+def is_word(char: str) -> bool:
     return bool(re.match(r"\w", char))
 
 
-def _expected_pattern(
+def expected_pattern(
     expected: Any, flags: int, cache: dict[str, Callable[[str], bool]]
 ) -> Callable[[str], bool]:
-    source = _to_text(expected)
+    source = to_text(expected)
     if not source:
         raise ValueError(
             "regex_match has no pattern for this row: expected is empty and no "
@@ -776,7 +777,7 @@ def _expected_pattern(
         )
     search = cache.get(source)
     if search is None:
-        search = _compile_row_pattern(source, flags)
+        search = compile_row_pattern(source, flags)
         if len(cache) < 1024:
             cache[source] = search
     return search
@@ -812,22 +813,22 @@ def regex_match(
     row_search: Callable[[str], bool] | None = None
     compiled: re.Pattern[str] | None = None
     if pattern is not None and untrusted:
-        row_search = _compile_row_pattern(pattern, flags)
+        row_search = compile_row_pattern(pattern, flags)
     elif pattern is not None:
         compiled = re.compile(pattern, flags)
     cache: dict[str, Callable[[str], bool]] = _MetricCache()
 
-    def _fn(output: Any, expected: Any) -> float:
-        text = _to_text(output)
+    def fn(output: Any, expected: Any) -> float:
+        text = to_text(output)
         if pattern is None:
-            search = _expected_pattern(expected, flags, cache)
+            search = expected_pattern(expected, flags, cache)
             return float(search(text))
         if compiled is not None:
             return 1.0 if compiled.search(text) else 0.0
         assert row_search is not None
         return float(row_search(text))
 
-    return Metric("regex_match", _fn)
+    return Metric("regex_match", fn)
 
 
 def token_f1() -> Metric:
@@ -838,9 +839,9 @@ def token_f1() -> Metric:
     overlap instead of 0.0.
     """
 
-    def _fn(output: Any, expected: Any) -> float:
-        _require_reference("token_f1", expected)
-        pred, gold = _tokens(output), _tokens(expected)
+    def fn(output: Any, expected: Any) -> float:
+        require_reference("token_f1", expected)
+        pred, gold = tokens(output), tokens(expected)
         if not pred and not gold:
             return 1.0
         if not pred or not gold:
@@ -860,21 +861,21 @@ def token_f1() -> Metric:
         recall = overlap / len(gold)
         return 2 * precision * recall / (precision + recall)
 
-    return Metric("token_f1", _fn)
+    return Metric("token_f1", fn)
 
 
 def jaccard() -> Metric:
     """Jaccard similarity over the set of tokens."""
 
-    def _fn(output: Any, expected: Any) -> float:
-        _require_reference("jaccard", expected)
-        a, b = set(_tokens(output)), set(_tokens(expected))
+    def fn(output: Any, expected: Any) -> float:
+        require_reference("jaccard", expected)
+        a, b = set(tokens(output)), set(tokens(expected))
         if not a and not b:
             return 1.0
         union = a | b
         return len(a & b) / len(union) if union else 0.0
 
-    return Metric("jaccard", _fn)
+    return Metric("jaccard", fn)
 
 
 _NUMBER_PICKS = ("auto", "first", "last", "any")
@@ -903,16 +904,16 @@ def numeric_close(
     if which not in _NUMBER_PICKS:
         raise ValueError(f"which must be one of {_NUMBER_PICKS}, got {which!r}")
 
-    def _fn(output: Any, expected: Any) -> float:
-        _require_reference("numeric_close", expected)
-        exp_num = _extract_number(expected)
+    def fn(output: Any, expected: Any) -> float:
+        require_reference("numeric_close", expected)
+        exp_num = extract_number(expected)
         if exp_num is None or not math.isfinite(exp_num):
             return 0.0
         bound = tolerance * (abs(exp_num) if relative else 1.0)
-        candidates = _output_numbers(output, which)
+        candidates = output_numbers(output, which)
         return 1.0 if any(abs(n - exp_num) <= bound for n in candidates) else 0.0
 
-    return Metric("numeric_close", _fn)
+    return Metric("numeric_close", fn)
 
 
 def json_subset(*, strict_types: bool = True) -> Metric:
@@ -926,31 +927,31 @@ def json_subset(*, strict_types: bool = True) -> Metric:
     ```` ```json ```` fence or embedded in surrounding prose.
     """
 
-    def _fn(output: Any, expected: Any) -> float:
-        _require_reference("json_subset", expected)
-        out = _as_mapping(output)
-        exp = _as_mapping(expected)
+    def fn(output: Any, expected: Any) -> float:
+        require_reference("json_subset", expected)
+        out = as_mapping(output)
+        exp = as_mapping(expected)
         if out is None or exp is None or not exp:
             return 0.0
         matched = sum(
-            1 for k, v in exp.items() if k in out and _subset_match(v, out[k], strict_types)
+            1 for k, v in exp.items() if k in out and subset_match(v, out[k], strict_types)
         )
         return matched / len(exp)
 
-    return Metric("json_subset", _fn, structural=True)
+    return Metric("json_subset", fn, structural=True)
 
 
-def _subset_match(expected: Any, actual: Any, strict_types: bool) -> bool:
+def subset_match(expected: Any, actual: Any, strict_types: bool) -> bool:
     if isinstance(expected, dict):
         if not isinstance(actual, dict):
             return False
         return all(
-            k in actual and _subset_match(v, actual[k], strict_types) for k, v in expected.items()
+            k in actual and subset_match(v, actual[k], strict_types) for k, v in expected.items()
         )
     if isinstance(expected, (list, tuple)):
         if not isinstance(actual, (list, tuple)) or len(actual) != len(expected):
             return False
-        return all(_subset_match(e, a, strict_types) for e, a in zip(expected, actual, strict=True))
+        return all(subset_match(e, a, strict_types) for e, a in zip(expected, actual, strict=True))
     if strict_types and (isinstance(expected, bool) != isinstance(actual, bool)):
         return False
     return bool(expected == actual)
@@ -1002,18 +1003,17 @@ def field_match(
         raise ValueError(f"Unknown check {check!r}. Available: {sorted(BUILTIN_METRICS)}")
     inner = factory(**options)
 
-    def _fn(output: Any, expected: Any) -> float:
-        out, exp = _as_mapping(output), _as_mapping(expected)
-        _require_reference(name or field, expected)
+    def fn(output: Any, expected: Any) -> float:
+        out, exp = as_mapping(output), as_mapping(expected)
+        require_reference(name or field, expected)
         if out is None or exp is None or field not in exp or field not in out:
             return missing
         if exp[field] is None:
-            # An explicit null is a label here ("this field should be empty"),
-            # unlike a row with no `expected` at all.
-            return 1.0 if out[field] is None or _to_text(out[field]).strip() == "" else 0.0
+            # An explicit null is a label ("this field should be empty"), unlike no expected at all.
+            return 1.0 if out[field] is None or to_text(out[field]).strip() == "" else 0.0
         return inner(out[field], exp[field])
 
-    return Metric(name or field, _fn, structural=True)
+    return Metric(name or field, fn, structural=True)
 
 
 def field_metrics(fields: Sequence[str], **options: Any) -> list[Metric]:
@@ -1038,31 +1038,46 @@ def levenshtein_ratio() -> Metric:
     moved can be under-credited, never over-credited.
     """
 
-    def _fn(output: Any, expected: Any) -> float:
-        _require_reference("levenshtein_ratio", expected)
+    def fn(output: Any, expected: Any) -> float:
+        require_reference("levenshtein_ratio", expected)
         a, b = normalize_text(output), normalize_text(expected)
         if not a and not b:
             return 1.0
-        dist = _levenshtein(a, b)
+        dist = levenshtein(a, b)
         longest = max(len(a), len(b))
         return 1.0 - dist / longest if longest else 1.0
 
-    return Metric("levenshtein_ratio", _fn)
+    return Metric("levenshtein_ratio", fn)
 
 
-def _row_checks(
+def declared_checks(metadata: dict[str, Any]) -> list[Any] | None:
+    """The check specifications a row's metadata, or one of its turns, declares."""
+    spec = metadata.get("check", metadata.get("checks"))
+    if spec is None:
+        return None
+    return list(spec) if isinstance(spec, (list, tuple)) else [spec]
+
+
+def asks_for_judge(example: Any) -> bool:
+    """Whether :func:`checks` sends this row, or one of its turns, to the judge."""
+    return any(
+        is_judge_check(spec)
+        for metadata in (example.metadata, *(example.turns or ()))
+        for spec in declared_checks(metadata) or ()
+    )
+
+
+def row_checks(
     example: Any, default: Metric | None, judge: Metric | None, cache: dict[Any, Metric]
 ) -> list[Metric]:
-    meta = getattr(example, "metadata", None) or {}
-    spec = meta.get("check", meta.get("checks"))
-    if spec is None:
+    items = declared_checks(getattr(example, "metadata", None) or {})
+    if items is None:
         if default is None:
             raise ValueError("example declares no check and checks(default=None) was set")
         return [default]
-    items = spec if isinstance(spec, (list, tuple)) else [spec]
     if not items:
         raise ValueError("example declares an empty check list")
-    return [_resolve_check(item, judge, cache, untrusted=True) for item in items]
+    return [resolve_check(item, judge, cache, untrusted=True) for item in items]
 
 
 def checks(
@@ -1109,31 +1124,46 @@ def checks(
     """
     if aggregate not in ("min", "mean"):
         raise ValueError(f"aggregate must be 'min' or 'mean', got {aggregate!r}")
-    judge_metric = _judge_check_metric(judge)
-    resolved_default = None if default is None else _resolve_check(default, judge_metric, {})
+    judge_metric = judge_check_metric(judge)
+    resolved_default = None if default is None else resolve_check(default, judge_metric, {})
     cache: dict[Any, Metric] = _MetricCache()
 
-    def _fn(output: Any, expected: Any, example: Any = None) -> float:
-        metric_list = _row_checks(example, resolved_default, judge_metric, cache)
-        # The dispatcher is marked structural, so the harness hands it the
-        # *payload*. A row asking for a text check wants text, so flatten for
-        # those and only those -- the row is the only thing that knows, and it
-        # only knows at call time. Without this a structured output would score
-        # 0.0 against a row's `exact_match`, which is the mirror of the bug
-        # marking it structural fixes.
+    def fn(output: Any, expected: Any, example: Any = None) -> float:
+        metric_list = row_checks(example, resolved_default, judge_metric, cache)
+        # Only this row knows which of its checks want text, so flatten the payload for those.
         scores = [
             m(output if m.structural else extract_output_text(output), expected, example)
             for m in metric_list
         ]
         return min(scores) if aggregate == "min" else sum(scores) / len(scores)
 
-    return Metric("checks", _fn, needs_example=True, structural=True)
+    return Metric("checks", fn, needs_example=True, structural=True)
 
 
 _JUDGE_CHECK_NAMES = ("judge", "llm_judge")
 
 
-def _judge_check_metric(judge: Any) -> Metric | None:
+def is_judge_check(spec: Any) -> bool:
+    name = (spec.get("name") or spec.get("check")) if isinstance(spec, dict) else spec
+    return name in _JUDGE_CHECK_NAMES
+
+
+def mark_untrusted_pattern(name: str, params: dict[str, Any]) -> None:
+    """Have a row-supplied regex screened and bounded; refuse a ``pattern`` any other check gets.
+
+    A pattern from a dataset row is untrusted input, so it may only reach
+    :func:`regex_match`, directly or through ``field_match``, and always with
+    ``untrusted=True``.
+    """
+    if name == "regex_match" or (name == "field_match" and params.get("check") == "regex_match"):
+        params["untrusted"] = True
+        return
+    raise ValueError(
+        f"check {name!r} does not take a row-supplied 'pattern'; only regex_match does"
+    )
+
+
+def judge_check_metric(judge: Any) -> Metric | None:
     """Coerce the ``judge`` argument of :func:`checks` into a Metric (or None)."""
     if judge is None:
         return None
@@ -1143,7 +1173,7 @@ def _judge_check_metric(judge: Any) -> Metric | None:
     return coerce_metric(judge, default_name="judge")
 
 
-def _check_options(spec: Any) -> tuple[str, dict[str, Any]]:
+def check_options(spec: Any) -> tuple[str, dict[str, Any]]:
     if isinstance(spec, str):
         return spec, {}
     if not isinstance(spec, dict):
@@ -1155,7 +1185,7 @@ def _check_options(spec: Any) -> tuple[str, dict[str, Any]]:
     return name, params
 
 
-def _check_key(name: str, params: dict[str, Any]) -> Any:
+def check_key(name: str, params: dict[str, Any]) -> Any:
     try:
         key = (name, tuple(sorted(params.items())))
         hash(key)
@@ -1164,7 +1194,7 @@ def _check_key(name: str, params: dict[str, Any]) -> Any:
         return None
 
 
-def _resolve_check(
+def resolve_check(
     spec: Any,
     judge_metric: Metric | None,
     cache: dict[Any, Metric],
@@ -1174,28 +1204,21 @@ def _resolve_check(
     """Resolve a check and bound any regex read from a dataset row."""
     if callable(spec):
         return coerce_metric(spec)
-    spec, params = _check_options(spec)
+    spec, params = check_options(spec)
     if spec in _JUDGE_CHECK_NAMES:
         if judge_metric is None:
             raise ValueError(
                 f"example declares check {spec!r} but checks() was built without a judge"
             )
         return judge_metric
-    key = _check_key(spec, params)
+    key = check_key(spec, params)
     if key is not None and key in cache:
         return cache[key]
     factory = metric_factory(spec)
     if factory is None:
         raise KeyError(f"Unknown check {spec!r}. Available: {available_metric_names()}")
     if untrusted and "pattern" in params:
-        if spec == "regex_match" or (
-            spec == "field_match" and params.get("check") == "regex_match"
-        ):
-            params["untrusted"] = True
-        else:
-            raise ValueError(
-                f"check {spec!r} does not take a row-supplied 'pattern'; only regex_match does"
-            )
+        mark_untrusted_pattern(spec, params)
     metric = factory(**params)
     if key is not None:
         cache[key] = metric
@@ -1203,11 +1226,8 @@ def _resolve_check(
 
 
 # -- registry of built-in metric factories for config-driven use --------------
-#
-# Every factory is callable with no arguments (how :func:`get_metric` uses it);
-# most also accept keyword options (how :func:`checks` builds parameterised
-# per-row checks such as ``{"name": "numeric_close", "tolerance": 0.5}``).
 
+#: Built-in factories by name: each builds with no arguments, and most take options too.
 BUILTIN_METRICS: dict[str, Callable[..., Metric]] = {
     "exact_match": exact_match,
     "contains": contains,
@@ -1222,10 +1242,7 @@ BUILTIN_METRICS: dict[str, Callable[..., Metric]] = {
 }
 
 
-#: Metric families registered by other modules (trajectory metrics live in
-#: :mod:`adapt_agent.optimization.trajectory`). Kept apart from
-#: :data:`BUILTIN_METRICS`, whose keys are the text/structure built-ins, so a
-#: lookup by name -- :func:`get_metric`, a row's ``"check"`` -- finds both.
+#: Metric families other modules register (the trajectory metrics), found by name like built-ins.
 EXTENSION_METRICS: dict[str, Callable[..., Metric]] = {}
 
 
@@ -1270,9 +1287,7 @@ def get_metric(name: str) -> Metric:
 
 # -- low-level helpers --------------------------------------------------------
 
-#: A number as written in prose. The sign only counts when it is not glued to
-#: a preceding word or digit, so the ``-01`` inside ``2024-01-05`` is not read
-#: as minus one. Separators are captured raw and resolved by `_parse_number`.
+#: A number in prose; a sign glued to a word or digit (``2024-01-05``) is not a sign.
 _NUMBER_RE = re.compile(
     r"(?<![\w.])[-+−]?(?:\d+(?:[.,]\d+)*|[.,]\d+)(?:[eE][-+]?\d+)?|\d+(?:[.,]\d+)*"
 )
@@ -1281,7 +1296,7 @@ _NUMBER_RE = re.compile(
 _ANSWER_MARKER = re.compile(r"(?:answer|result|total|final|=|≈|is\s*:)", re.IGNORECASE)
 
 
-def _parse_number(token: str) -> float | None:
+def parse_number(token: str) -> float | None:
     """Resolve one regex match into a float, deciding what each separator means.
 
     A comma followed by exactly three digits is a thousands separator
@@ -1297,59 +1312,67 @@ def _parse_number(token: str) -> float | None:
     sign = ""
     if mantissa[:1] in "+-":
         sign, mantissa = mantissa[0], mantissa[1:]
-    has_dot, has_comma = "." in mantissa, "," in mantissa
-    if has_dot and has_comma:
-        if mantissa.rfind(",") > mantissa.rfind("."):
-            mantissa = mantissa.replace(".", "").replace(",", ".")
-        else:
-            mantissa = mantissa.replace(",", "")
-    elif has_comma:
-        groups = mantissa.split(",")
-        if len(groups) > 1 and all(len(g) == 3 for g in groups[1:]) and groups[0]:
-            mantissa = "".join(groups)
-        elif len(groups) == 2:
-            mantissa = groups[0] + "." + groups[1]
-        else:
-            return None
-    elif mantissa.count(".") > 1:
-        groups = mantissa.split(".")
-        if all(len(g) == 3 for g in groups[1:]) and groups[0]:
-            mantissa = "".join(groups)  # 1.000.000 (dot as thousands separator)
-        else:
-            return None
+    digits = resolve_separators(mantissa)
+    if digits is None:
+        return None
     try:
-        return float(sign + mantissa + exponent)
+        return float(sign + digits + exponent)
     except ValueError:
         return None
 
 
-def _numbers_in(text: str) -> list[tuple[int, float]]:
+def resolve_separators(mantissa: str) -> str | None:
+    """``mantissa`` with thousands separators dropped and a ``.`` decimal mark, else ``None``."""
+    has_dot, has_comma = "." in mantissa, "," in mantissa
+    if has_dot and has_comma:
+        if mantissa.rfind(",") > mantissa.rfind("."):
+            return mantissa.replace(".", "").replace(",", ".")
+        return mantissa.replace(",", "")
+    if has_comma:
+        groups = mantissa.split(",")
+        if is_thousands(groups):
+            return "".join(groups)
+        if len(groups) == 2:
+            return groups[0] + "." + groups[1]
+        return None
+    if mantissa.count(".") > 1:
+        groups = mantissa.split(".")
+        return "".join(groups) if is_thousands(groups) else None  # 1.000.000
+    return mantissa
+
+
+def is_thousands(groups: list[str]) -> bool:
+    """Whether separated groups read as thousands: a leading group, then threes."""
+    return len(groups) > 1 and all(len(g) == 3 for g in groups[1:]) and bool(groups[0])
+
+
+def numbers_in(text: str) -> list[tuple[int, float]]:
     found: list[tuple[int, float]] = []
     for match in _NUMBER_RE.finditer(text):
-        value = _parse_number(match.group(0))
+        value = parse_number(match.group(0))
         if value is not None and math.isfinite(value):
             found.append((match.start(), value))
     return found
 
 
-def _extract_number(value: Any) -> float | None:
+def extract_number(value: Any) -> float | None:
     """The reference number: the value itself, or the first number in its text."""
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
         return float(value)
-    numbers = _numbers_in(unicodedata.normalize("NFKC", _to_text(value)))
+    numbers = numbers_in(unicodedata.normalize("NFKC", to_text(value)))
     return numbers[0][1] if numbers else None
 
 
-def _output_numbers(value: Any, which: str) -> list[float]:
+def output_numbers(value: Any, which: str) -> list[float]:
     """The candidate answer number(s) in an output, per ``which``."""
     if isinstance(value, bool):
         return []
     if isinstance(value, (int, float)):
         return [float(value)] if math.isfinite(float(value)) else []
-    text = unicodedata.normalize("NFKC", _to_text(value))
-    numbers = _numbers_in(text)
+    text = unicodedata.normalize("NFKC", to_text(value))
+    numbers = numbers_in(text)
     if not numbers:
         return []
     if which == "any":
@@ -1367,7 +1390,7 @@ def _output_numbers(value: Any, which: str) -> list[float]:
     return [numbers[-1][1]]
 
 
-def _as_mapping(value: Any) -> dict[str, Any] | None:
+def as_mapping(value: Any) -> dict[str, Any] | None:
     """Coerce a structured output to a mapping, or ``None`` if it is not one.
 
     Accepts a dict, a JSON string, and a **model or dataclass**. The last matters
@@ -1375,45 +1398,31 @@ def _as_mapping(value: Any) -> dict[str, Any] | None:
     by the ``checks`` metric, which cannot be marked structural (the row decides
     at runtime), so automatic extraction leaves a Pydantic AI result as a model
     object. Without this the field would score a false 0.0.
+
+    Any object offering a dump is accepted, as the extractors'
+    :func:`~adapt_agent.optimization.extractors.model_to_dict` accepts it, so
+    the two agree. That is deliberately more permissive than the security-side
+    ``structured_fields``: there an unconvertible object would silently reach
+    a metric as itself, while here the worst case is a surprising score, never
+    a missed screen.
     """
     if isinstance(value, dict):
         return value
     if isinstance(value, str):
-        return _mapping_from_text(value)
+        return mapping_from_text(value)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        try:
-            return {f.name: getattr(value, f.name, None) for f in dataclasses.fields(value)}
-        except Exception:
-            return None
-    # Any object offering a dump. Deliberately more permissive than the
-    # security-side `_structured_fields`, and matched to
-    # `extractors._model_to_dict` so the two agree: there, an unconvertible
-    # object would silently reach a metric as itself; here the worst case is a
-    # surprising score, never a missed screen.
-    for attr in ("model_dump", "dict"):
-        method = getattr(value, attr, None)
-        if callable(method):
-            try:
-                dumped = method()
-            except Exception:
-                continue
-            if isinstance(dumped, dict):
-                return dumped
-    return None
+        return dataclass_to_dict(value)
+    return model_to_dict(value)
 
 
-def _mapping_from_text(text: str) -> dict[str, Any] | None:
+def mapping_from_text(text: str) -> dict[str, Any] | None:
     """Parse a JSON object out of model text: bare, fenced, or embedded in prose.
 
     Models wrap structured answers in a ```` ```json ```` fence or a sentence
     ("Result: {...}") far more often than they emit bare JSON, and scoring that
     0.0 measures the formatting, not the answer.
     """
-    import json
-
-    from .extractors import _parse_json
-
-    parsed = _parse_json(text)
+    parsed = parse_json(text)
     if isinstance(parsed, dict):
         return parsed
     start, end = text.find("{"), text.rfind("}")
@@ -1426,17 +1435,14 @@ def _mapping_from_text(text: str) -> dict[str, Any] | None:
     return None
 
 
-#: ``len(a) * len(b)`` up to which ``levenshtein_ratio`` is exact (the
-#: bit-parallel path, see :func:`_levenshtein_exact`). Past it the computation
-#: is confined to a diagonal band (see :func:`_levenshtein`).
+#: ``len(a) * len(b)`` up to which ``levenshtein_ratio`` is exact; past it a band is used.
 LEVENSHTEIN_EXACT_CELLS = 10_000_000_000
 
-#: Cells the banded fallback may fill; these are Python-level cells, so the
-#: budget is far smaller than the exact path's.
+#: Cells the banded fallback may fill: Python-level cells, so far fewer than the exact path's.
 LEVENSHTEIN_BAND_CELLS = 5_000_000
 
 
-def _levenshtein(a: str, b: str, *, max_cells: int | None = None) -> int:
+def levenshtein(a: str, b: str, *, max_cells: int | None = None) -> int:
     """Edit distance between ``a`` and ``b``; banded past ``max_cells``.
 
     Within the budget (``len(a) * len(b) <= max_cells``, default
@@ -1470,13 +1476,13 @@ def _levenshtein(a: str, b: str, *, max_cells: int | None = None) -> int:
     n, m = len(a), len(b)
     budget = LEVENSHTEIN_EXACT_CELLS if max_cells is None else max_cells
     if n * m <= budget:
-        return _levenshtein_exact(a, b)
+        return levenshtein_exact(a, b)
     if max_cells is None:
         budget = LEVENSHTEIN_BAND_CELLS
-    return _levenshtein_banded(a, b, max(1, budget // (2 * n)))
+    return levenshtein_banded(a, b, max(1, budget // (2 * n)))
 
 
-def _levenshtein_exact(a: str, b: str) -> int:
+def levenshtein_exact(a: str, b: str) -> int:
     """Exact edit distance, bit-parallel (Myers 1999, in Hyyro's formulation).
 
     ``b`` (the shorter string) becomes one bit per character of an arbitrary-
@@ -1509,7 +1515,7 @@ def _levenshtein_exact(a: str, b: str) -> int:
     return score
 
 
-def _levenshtein_banded(a: str, b: str, half_width: int) -> int:
+def levenshtein_banded(a: str, b: str, half_width: int) -> int:
     """Edit distance restricted to a band around the (scaled) diagonal.
 
     ``a`` is the longer string. Row ``i`` fills columns within ``half_width``
@@ -1517,30 +1523,37 @@ def _levenshtein_banded(a: str, b: str, half_width: int) -> int:
     consecutive rows overlap. Cells outside it count as unreachable.
     """
     n, m = len(a), len(b)
-    inf = n + m + 1
-    lo_prev, hi_prev = 0, min(m, half_width)
-    previous = list(range(lo_prev, hi_prev + 1))
+    unreachable = n + m + 1
+    lo_prev = 0
+    previous = list(range(min(m, half_width) + 1))
     for i in range(1, n + 1):
         centre = i * m // n
         lo, hi = max(0, centre - half_width), min(m, centre + half_width)
-        ca = a[i - 1]
-        current: list[int] = []
-        for j in range(lo, hi + 1):
-            best = inf
-            if lo_prev <= j <= hi_prev:  # deletion from a
-                best = previous[j - lo_prev] + 1
-            if j > 0:
-                if j - 1 >= lo:  # insertion into a
-                    left = current[j - 1 - lo] + 1
-                    if left < best:
-                        best = left
-                if lo_prev <= j - 1 <= hi_prev:  # substitution / match
-                    diag = previous[j - 1 - lo_prev] + (0 if ca == b[j - 1] else 1)
-                    if diag < best:
-                        best = diag
-            current.append(best)
-        previous, lo_prev, hi_prev = current, lo, hi
+        previous = band_row(previous, lo_prev, range(lo, hi + 1), a[i - 1], b, unreachable)
+        lo_prev = lo
     return min(previous[m - lo_prev], n + m)
+
+
+def band_row(
+    previous: list[int], lo_prev: int, columns: range, char: str, b: str, unreachable: int
+) -> list[int]:
+    """The next row of the banded table: ``columns`` of it, for ``char`` of the longer string.
+
+    ``previous`` is the row before, starting at column ``lo_prev``. A cell with
+    no neighbour inside the band starts as ``unreachable``.
+    """
+    hi_prev = lo_prev + len(previous) - 1
+    current: list[int] = []
+    for j in columns:
+        best = previous[j - lo_prev] + 1 if lo_prev <= j <= hi_prev else unreachable  # deletion
+        if j > columns.start and current[-1] + 1 < best:  # insertion
+            best = current[-1] + 1
+        if lo_prev < j <= hi_prev + 1:  # substitution or match
+            diag = previous[j - 1 - lo_prev] + (0 if char == b[j - 1] else 1)
+            if diag < best:
+                best = diag
+        current.append(best)
+    return current
 
 
 __all__ = [

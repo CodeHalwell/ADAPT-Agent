@@ -28,7 +28,7 @@ dataset:
 # block to optimize with metrics only (fully offline).
 judge:
   provider: anthropic         # anthropic | openai | gemini | ... (SDK imported lazily)
-  model: claude-opus-4-8      # ANTHROPIC_API_KEY from the environment
+  model: claude-opus-5-5      # ANTHROPIC_API_KEY from the environment
   adversarial: true
 
 metrics: [exact_match, token_f1]

@@ -51,20 +51,20 @@ def ask(task: str, *, name: str = "helper", usage: tuple[int, int] | None = None
     return tool_calls(call_tool(name, {"input": task}), usage=usage)
 
 
-def _child(script: Any, **kw: Any) -> tuple[Agent, ScriptedProvider]:
+def make_child(script: Any, **kw: Any) -> tuple[Agent, ScriptedProvider]:
     model = ScriptedProvider(script)
     kw.setdefault("name", "helper")
     return Agent(model=model, **kw), model
 
 
-def _parent(script: Any, child: Agent, **kw: Any) -> tuple[Agent, ScriptedProvider]:
+def make_parent(script: Any, child: Agent, **kw: Any) -> tuple[Agent, ScriptedProvider]:
     model = ScriptedProvider(script)
     kw.setdefault("name", "boss")
     tools = [child.as_tool(), *kw.pop("tools", [])]
     return Agent(model=model, tools=tools, **kw), model
 
 
-def _result_of(model: ScriptedProvider, request: int = 1) -> Any:
+def result_of(model: ScriptedProvider, request: int = 1) -> Any:
     """The (one) tool result in the last message of the model's ``request``-th request."""
     (result,) = model.requests[request].messages[-1].tool_results
     return result
@@ -104,7 +104,7 @@ def priced() -> Iterator[None]:
 
 
 def test_as_tool_offers_the_agent_as_a_tool_taking_one_input() -> None:
-    child, _ = _child([], name="researcher")
+    child, _ = make_child([], name="researcher")
     made = child.as_tool()
     assert isinstance(made, AgentTool) and made.agent is child
     spec = made.spec()
@@ -118,7 +118,7 @@ def test_as_tool_offers_the_agent_as_a_tool_taking_one_input() -> None:
     named.input_schema["properties"]["input"]["description"] = "changed"
     assert made.input_schema == INPUT_SCHEMA
 
-    parent, model = _parent(["done"], child)
+    parent, model = make_parent(["done"], child)
     parent.run("go")
     (offered,) = model.requests[0].tools
     assert offered.name == "researcher"
@@ -126,7 +126,7 @@ def test_as_tool_offers_the_agent_as_a_tool_taking_one_input() -> None:
 
 
 def test_as_tool_refuses_an_unusable_name_or_an_empty_description() -> None:
-    child, _ = _child([], name="my researcher")
+    child, _ = make_child([], name="my researcher")
     with pytest.raises(ToolDefinitionError, match=r"pass as_tool\(name=\.\.\.\)"):
         child.as_tool()
     assert child.as_tool(name="researcher").name == "researcher"
@@ -135,13 +135,13 @@ def test_as_tool_refuses_an_unusable_name_or_an_empty_description() -> None:
 
 
 def test_an_agent_given_directly_as_a_tool_is_refused() -> None:
-    child, _ = _child([])
+    child, _ = make_child([])
     with pytest.raises(TypeError, match=r"pass helper\.as_tool\(\)"):
         Agent(model=ScriptedProvider([]), tools=[child])
 
 
 def test_an_agent_tool_cannot_be_called_outside_a_run() -> None:
-    child, _ = _child(["never"])
+    child, _ = make_child(["never"])
     made = child.as_tool()
     with pytest.raises(RuntimeError, match="runs only as a tool of a harness Agent"):
         made(input="go")
@@ -153,8 +153,12 @@ def test_an_agent_tool_cannot_be_called_outside_a_run() -> None:
 
 
 def test_the_child_answers_the_task_and_its_answer_is_the_tool_result() -> None:
-    child, child_model = _child([reply("Paris.")], system_prompt="You answer geography questions.")
-    parent, model = _parent([ask("What is the capital of France?"), reply("It is Paris.")], child)
+    child, child_model = make_child(
+        [reply("Paris.")], system_prompt="You answer geography questions."
+    )
+    parent, model = make_parent(
+        [ask("What is the capital of France?"), reply("It is Paris.")], child
+    )
     result = parent.run("Where should I go?")
     assert result.output == "It is Paris."
     # The child starts a fresh conversation from the task alone.
@@ -162,7 +166,7 @@ def test_the_child_answers_the_task_and_its_answer_is_the_tool_result() -> None:
     assert [m.role for m in request.messages] == ["user"]
     assert request.messages[0].text == "What is the capital of France?"
     assert request.system == "You answer geography questions."
-    answer = _result_of(model)
+    answer = result_of(model)
     assert (answer.content, answer.is_error) == ("Paris.", False)
     assert result.trajectory.tool_names == ["helper"]
 
@@ -173,13 +177,13 @@ def test_a_typed_child_returns_its_answer_as_json_text() -> None:
         number: str
         total: float
 
-    child, _ = _child(
+    child, _ = make_child(
         [tool_calls(call_tool(FINAL_RESULT, {"number": "A-1", "total": 12.5}))],
         output_type=Invoice,
     )
-    parent, model = _parent([ask("Read the invoice."), reply("ok")], child)
+    parent, model = make_parent([ask("Read the invoice."), reply("ok")], child)
     parent.run("go")
-    answer = _result_of(model)
+    answer = result_of(model)
     assert not answer.is_error
     assert json.loads(answer.content) == {"number": "A-1", "total": 12.5}
 
@@ -187,10 +191,10 @@ def test_a_typed_child_returns_its_answer_as_json_text() -> None:
 def test_a_blocked_child_answer_never_reaches_the_parents_model() -> None:
     """The child's answer is the parent's tool result, so the parent's result
     check screens it like any other."""
-    child, _ = _child([reply("the SECRET is 42")])
-    parent, model = _parent([ask("find it"), reply("ok")], child, gate=SecretGate())
+    child, _ = make_child([reply("the SECRET is 42")])
+    parent, model = make_parent([ask("find it"), reply("ok")], child, gate=SecretGate())
     result = parent.run("go")
-    answer = _result_of(model)
+    answer = result_of(model)
     assert answer.is_error
     assert answer.content == WITHHELD.format(tool="helper", threats="secret")
     assert "SECRET" not in json.dumps([m.to_dict() for m in model.requests[1].messages])
@@ -203,7 +207,7 @@ def test_a_blocked_child_answer_never_reaches_the_parents_model() -> None:
 
 def test_the_childs_input_is_what_the_parents_gate_passed() -> None:
     """A before_tool hook's arguments are checked, then the child gets them."""
-    child, child_model = _child([reply("done")])
+    child, child_model = make_child([reply("done")])
 
     def rewrite(ctx: Any, call: Any) -> dict[str, Any]:
         return {"input": "the rewritten task"}
@@ -220,7 +224,7 @@ def test_the_childs_input_is_what_the_parents_gate_passed() -> None:
             return super().check_tool_call(tool_name, arguments, state=state)
 
     gate = Recording()
-    parent, _ = _parent(
+    parent, _ = make_parent(
         [ask("the first task"), reply("ok")],
         child,
         gate=gate,
@@ -235,14 +239,14 @@ def test_the_childs_input_is_what_the_parents_gate_passed() -> None:
 
 
 def test_a_child_that_does_not_finish_comes_back_as_an_error_saying_so() -> None:
-    child, _ = _child(
+    child, _ = make_child(
         [tool_calls(("act", {"target": "x"}), text="half an answer")],
         tools=[tool(act)],
         max_turns=1,
     )
-    parent, model = _parent([ask("go"), reply("ok")], child)
+    parent, model = make_parent([ask("go"), reply("ok")], child)
     result = parent.run("go")
-    answer = _result_of(model)
+    answer = result_of(model)
     assert answer.is_error
     assert answer.content == (
         "Tool 'helper' (a sub-agent) stopped before finishing: it reached its turn limit "
@@ -256,27 +260,27 @@ def test_a_child_that_raises_comes_back_as_a_tool_error() -> None:
     def broken(request: Any) -> Any:
         raise RuntimeError("the child's provider fell over, key sk-123")
 
-    child, _ = _child(broken)
-    parent, model = _parent([ask("go"), reply("ok")], child)
+    child, _ = make_child(broken)
+    parent, model = make_parent([ask("go"), reply("ok")], child)
     result = parent.run("go")
-    answer = _result_of(model)
+    answer = result_of(model)
     assert answer.is_error and answer.content == "Tool 'helper' failed: RuntimeError"
     assert result.output == "ok"
 
 
 def test_a_child_blocked_by_its_gate_comes_back_as_an_error() -> None:
-    child, _ = _child([reply("the password is hunter2")], gate=LeakGate())
-    parent, model = _parent([ask("go"), reply("ok")], child)
+    child, _ = make_child([reply("the password is hunter2")], gate=LeakGate())
+    parent, model = make_parent([ask("go"), reply("ok")], child)
     result = parent.run("go")
-    answer = _result_of(model)
+    answer = result_of(model)
     assert answer.is_error
     assert answer.content == "Tool 'helper' (a sub-agent) was stopped by its gate: leak."
     assert "hunter2" not in json.dumps(result.to_record())
 
 
 def test_a_child_blocked_by_its_gate_ends_a_parent_that_raises_on_a_block() -> None:
-    child, _ = _child([reply("the password is hunter2")], gate=LeakGate())
-    parent, model = _parent([ask("go"), reply("never")], child, on_block="raise")
+    child, _ = make_child([reply("the password is hunter2")], gate=LeakGate())
+    parent, model = make_parent([ask("go"), reply("never")], child, on_block="raise")
     with pytest.raises(SecurityBlockedError, match="Output blocked") as caught:
         parent.run("go")
     assert caught.value.threats == ["leak"]
@@ -288,46 +292,46 @@ def test_a_child_blocked_by_its_gate_ends_a_parent_that_raises_on_a_block() -> N
 
 def test_a_child_without_a_gate_runs_under_its_parents_named_as_itself() -> None:
     turns = [tool_calls(("act", {"target": "x"})), reply("blocked")]
-    child, child_model = _child([*turns, *turns], tools=[tool(act)])
+    child, child_model = make_child([*turns, *turns], tools=[tool(act)])
     gate = GovernanceGate(tool_policy=ToolPolicy(deny=["act"]))
-    parent, _ = _parent([ask("go"), reply("ok")], child, gate=gate)
+    parent, _ = make_parent([ask("go"), reply("ok")], child, gate=gate)
     parent.run("go")
-    refusal = _result_of(child_model)
+    refusal = result_of(child_model)
     assert refusal.is_error
     assert refusal.content == "Tool call 'act' refused by ADAPT-Agent [helper]: tool:denied:act."
     # The child's own gate is still used when it runs on its own.
     child.run("go")
-    assert _result_of(child_model, 3).content == "did x"
+    assert result_of(child_model, 3).content == "did x"
 
 
 def test_a_gate_shared_by_parent_and_child_names_which_agent_decided() -> None:
     gate = GovernanceGate(tool_policy=ToolPolicy(deny=["act"]))
-    child, child_model = _child(
+    child, child_model = make_child(
         [tool_calls(("act", {"target": "x"})), reply("blocked")], tools=[tool(act)], gate=gate
     )
-    parent, model = _parent(
+    parent, model = make_parent(
         [tool_calls(("act", {"target": "y"})), ask("go"), reply("ok")],
         child,
         gate=gate,
         tools=[tool(act)],
     )
     result = parent.run("go")
-    assert "[boss]" in _result_of(model).content
-    assert "[helper]" in _result_of(child_model).content
+    assert "[boss]" in result_of(model).content
+    assert "[helper]" in result_of(child_model).content
     assert {v.decision.agent_id for v in result.decisions} == {"boss"}
     assert gate.agent_id == "agent"  # the shared gate's own label is left alone
 
 
 def test_a_child_with_its_own_gate_uses_only_its_own() -> None:
-    child, child_model = _child(
+    child, child_model = make_child(
         [tool_calls(("act", {"target": "x"})), reply("done")],
         tools=[tool(act)],
         gate=GovernanceGate(),
     )
     parent_gate = GovernanceGate(tool_policy=ToolPolicy(deny=["act"]))
-    parent, _ = _parent([ask("go"), reply("ok")], child, gate=parent_gate)
+    parent, _ = make_parent([ask("go"), reply("ok")], child, gate=parent_gate)
     parent.run("go")
-    assert _result_of(child_model).content == "did x"
+    assert result_of(child_model).content == "did x"
 
 
 def test_an_ask_inside_the_child_goes_to_the_parents_approver() -> None:
@@ -338,13 +342,13 @@ def test_an_ask_inside_the_child_goes_to_the_parents_approver() -> None:
         return True
 
     gate = GovernanceGate(tool_policy=ToolPolicy(require_approval=["act"]))
-    child, child_model = _child(
+    child, child_model = make_child(
         [tool_calls(("act", {"target": "x"})), reply("done")], tools=[tool(act)], gate=gate
     )
-    parent, _ = _parent([ask("go"), reply("ok")], child, approve=approve)
+    parent, _ = make_parent([ask("go"), reply("ok")], child, approve=approve)
     parent.run("go")
     assert seen == [("helper", "act", {"target": "x"})]
-    assert _result_of(child_model).content == "did x"
+    assert result_of(child_model).content == "did x"
 
 
 def test_a_child_set_to_refuse_approvals_does_not_ask_its_parent() -> None:
@@ -355,16 +359,16 @@ def test_a_child_set_to_refuse_approvals_does_not_ask_its_parent() -> None:
         return True
 
     gate = GovernanceGate(tool_policy=ToolPolicy(require_approval=["act"]))
-    child, child_model = _child(
+    child, child_model = make_child(
         [tool_calls(("act", {"target": "x"})), reply("done")],
         tools=[tool(act)],
         gate=gate,
         approve=False,
     )
-    parent, _ = _parent([ask("go"), reply("ok")], child, approve=approve)
+    parent, _ = make_parent([ask("go"), reply("ok")], child, approve=approve)
     parent.run("go")
     assert seen == []
-    assert _result_of(child_model).is_error
+    assert result_of(child_model).is_error
 
 
 def test_the_deps_are_passed_down_unchanged() -> None:
@@ -376,8 +380,10 @@ def test_the_deps_are_passed_down_unchanged() -> None:
         seen.append((ctx.agent, ctx.deps))
         return "seen"
 
-    child, _ = _child([tool_calls(("peek", {"target": "x"})), reply("done")], tools=[tool(peek)])
-    parent, _ = _parent([ask("go"), reply("ok")], child)
+    child, _ = make_child(
+        [tool_calls(("peek", {"target": "x"})), reply("done")], tools=[tool(peek)]
+    )
+    parent, _ = make_parent([ask("go"), reply("ok")], child)
     parent.run("go", deps=deps)
     ((agent, got),) = seen
     assert agent == "helper" and got is deps
@@ -398,8 +404,8 @@ def test_the_childs_spend_counts_in_the_parents_result_context_and_hooks(priced:
         seen["tool"] = (ctx.usage, ctx.cost_usd)
         return "noted"
 
-    child, _ = _child([reply("Paris.", usage=(300, 50))])
-    parent, _ = _parent(
+    child, _ = make_child([reply("Paris.", usage=(300, 50))])
+    parent, _ = make_parent(
         [
             ask("go", usage=(100, 10)),
             tool_calls(("total", {}), usage=(20, 5)),
@@ -425,8 +431,8 @@ def test_the_childs_spend_counts_in_the_parents_result_context_and_hooks(priced:
 
 
 def test_the_parents_budget_counts_the_childs_spend() -> None:
-    child, _ = _child([reply("Paris.", usage=(95, 0))])
-    parent, model = _parent(
+    child, _ = make_child([reply("Paris.", usage=(95, 0))])
+    parent, model = make_parent(
         [ask("go", usage=(10, 0)), reply("never", usage=(1, 0))], child, budget=Budget(tokens=100)
     )
     result = parent.run("go")
@@ -447,7 +453,9 @@ def test_an_agent_tools_own_timeout_ends_the_childs_run() -> None:
         await asyncio.sleep(seconds)
         return "rested"
 
-    child, _ = _child([tool_calls(call_tool("nap", {"seconds": 5})), reply("never")], tools=[nap])
+    child, _ = make_child(
+        [tool_calls(call_tool("nap", {"seconds": 5})), reply("never")], tools=[nap]
+    )
     helper = dataclasses.replace(child.as_tool(), timeout=0.2)
     model = ScriptedProvider([ask("go"), reply("Carried on.")])
     parent = Agent(model=model, name="boss", tools=[helper])
@@ -455,7 +463,7 @@ def test_an_agent_tools_own_timeout_ends_the_childs_run() -> None:
     result = parent.run("go")
     assert time.monotonic() - started < 3
     assert (result.stop_reason, result.output) == ("end_turn", "Carried on.")
-    answer = _result_of(model)
+    answer = result_of(model)
     assert answer.is_error and "ran out of time" in answer.content
 
 
@@ -470,8 +478,8 @@ def test_a_call_after_a_child_spends_the_parents_budget_is_not_run() -> None:
         ran.append(target)
         return "noted"
 
-    child, _ = _child([reply("Paris.", usage=(95, 0))])
-    parent, model = _parent(
+    child, _ = make_child([reply("Paris.", usage=(95, 0))])
+    parent, model = make_parent(
         [
             tool_calls(
                 call_tool("helper", {"input": "go"}, id="a"),
@@ -513,8 +521,8 @@ def test_a_reply_a_childs_provider_billed_then_rejected_counts_against_the_paren
             usage=TokenUsage(200, 0, 1),
         )
 
-    child, _ = _child([malformed])
-    parent, model = _parent(
+    child, _ = make_child([malformed])
+    parent, model = make_parent(
         [
             tool_calls(
                 call_tool("helper", {"input": "go"}, id="a"),
@@ -557,10 +565,10 @@ def test_a_retry_is_not_made_once_a_sibling_child_spends_the_shared_budget() -> 
         tried.set()
         raise Busy("the model is overloaded")
 
-    first, _ = _child([answer_once_the_other_has_tried], name="first")
+    first, _ = make_child([answer_once_the_other_has_tried], name="first")
     # The backoff is long enough for the first child's answer to be counted.
     wait = RetryPolicy(attempts=3, initial_backoff=0.5, jitter=0.0, is_transient=lambda exc: True)
-    second, second_model = _child([busy, reply("never")], name="second", retry=wait)
+    second, second_model = make_child([busy, reply("never")], name="second", retry=wait)
     model = ScriptedProvider(
         [
             tool_calls(
@@ -591,8 +599,10 @@ def test_a_call_whose_hooks_are_still_running_counts_for_a_sibling() -> None:
     async def after_the_first(ctx: Any, request: Any) -> None:
         await answered.wait()
 
-    first, _ = _child([reply("Done.", usage=(20, 2))], name="first", hooks=Hooks(after_model=slow))
-    second, second_model = _child(
+    first, _ = make_child(
+        [reply("Done.", usage=(20, 2))], name="first", hooks=Hooks(after_model=slow)
+    )
+    second, second_model = make_child(
         [reply("never", usage=(20, 2))], name="second", hooks=Hooks(before_model=after_the_first)
     )
     model = ScriptedProvider(
@@ -638,10 +648,10 @@ def test_a_siblings_tools_do_not_run_once_a_held_call_spends_the_budget() -> Non
         assert held.wait(timeout=10), "the first child's call was never held"
         return tool_calls(call_tool("record", {"target": "x"}), usage=(2, 0))
 
-    first, _ = _child(
+    first, _ = make_child(
         [answer_once_the_other_has_called], name="first", hooks=Hooks(after_model=slow)
     )
-    second, _ = _child(
+    second, _ = make_child(
         [act_once_the_others_call_is_held, reply("never")], name="second", tools=[tool(record)]
     )
     model = ScriptedProvider(
@@ -671,8 +681,8 @@ def test_no_turn_is_answered_from_a_cache_once_a_child_spends_the_budget() -> No
         asked.append(request.purpose)
         return None if len(asked) == 1 else reply("cached")  # the model answers first
 
-    child, _ = _child([reply("Done.", usage=(20, 2))])
-    parent, model = _parent(
+    child, _ = make_child([reply("Done.", usage=(20, 2))])
+    parent, model = make_parent(
         [tool_calls(call_tool("helper", {"input": "go"})), reply("never")],
         child,
         hooks=Hooks(before_model=cached),
@@ -686,8 +696,8 @@ def test_the_parents_budget_bounds_the_child() -> None:
     def keep_going(request: Any) -> Any:
         return tool_calls(("act", {"target": "x"}), usage=(10, 0))
 
-    child, child_model = _child(keep_going, tools=[tool(act)], max_turns=10)
-    parent, model = _parent(
+    child, child_model = make_child(keep_going, tools=[tool(act)], max_turns=10)
+    parent, model = make_parent(
         [ask("go", usage=(10, 0)), reply("never")], child, budget=Budget(tokens=50)
     )
     result = parent.run("go")
@@ -706,11 +716,13 @@ def test_a_budget_two_levels_up_bounds_the_grandchild() -> None:
     def keep_going(request: Any) -> Any:
         return tool_calls(("act", {"target": "x"}), usage=(10, 0))
 
-    grandchild, grandchild_model = _child(keep_going, name="finder", tools=[tool(act)])
-    child, _ = _child(
+    grandchild, grandchild_model = make_child(keep_going, name="finder", tools=[tool(act)])
+    child, _ = make_child(
         [ask("look", name="finder", usage=(10, 0)), reply("done")], tools=[grandchild.as_tool()]
     )
-    parent, _ = _parent([ask("go", usage=(10, 0)), reply("never")], child, budget=Budget(tokens=50))
+    parent, _ = make_parent(
+        [ask("go", usage=(10, 0)), reply("never")], child, budget=Budget(tokens=50)
+    )
     result = parent.run("go")
     assert len(grandchild_model.requests) == 3
     assert result.usage.total_tokens == 50 and result.stop_reason == "budget"
@@ -722,18 +734,18 @@ def test_a_childs_spend_counts_when_it_fails() -> None:
             raise ConnectionError("down")
         return tool_calls(("act", {"target": "x"}), usage=(40, 2))
 
-    child, _ = _child(fails_second, tools=[tool(act)])
-    parent, model = _parent([ask("go", usage=(10, 1)), reply("ok", usage=(5, 1))], child)
+    child, _ = make_child(fails_second, tools=[tool(act)])
+    parent, model = make_parent([ask("go", usage=(10, 1)), reply("ok", usage=(5, 1))], child)
     result = parent.run("go")
-    assert _result_of(model).content == "Tool 'helper' failed: ConnectionError"
+    assert result_of(model).content == "Tool 'helper' failed: ConnectionError"
     assert (result.usage.input_tokens, result.usage.output_tokens) == (55, 4)
 
 
 def test_a_childs_spend_counts_when_it_stops_early() -> None:
-    child, _ = _child(
+    child, _ = make_child(
         [tool_calls(("act", {"target": "x"}), usage=(30, 3))], tools=[tool(act)], max_turns=1
     )
-    parent, _ = _parent([ask("go", usage=(10, 1)), reply("ok", usage=(5, 1))], child)
+    parent, _ = make_parent([ask("go", usage=(10, 1)), reply("ok", usage=(5, 1))], child)
     result = parent.run("go")
     assert (result.usage.input_tokens, result.usage.output_tokens, result.usage.calls) == (
         45,
@@ -760,8 +772,8 @@ def test_a_cost_budget_needs_a_price_for_every_model_below_it() -> None:
 
 
 def test_a_child_tuned_to_an_unpriced_model_is_refused_when_the_run_starts(priced: None) -> None:
-    child, child_model = _child([reply("never")])
-    parent, model = _parent([ask("go"), reply("never")], child, budget=Budget(cost=1.0))
+    child, child_model = make_child([reply("never")])
+    parent, model = make_parent([ask("go"), reply("never")], child, budget=Budget(cost=1.0))
     OptimizableAgent.from_agent(parent, component_name="boss").apply(
         {"boss.agent.helper.model": "unpriced-model"}
     )
@@ -777,8 +789,8 @@ def test_the_parents_time_limit_bounds_the_child() -> None:
         await asyncio.sleep(5)
         return "late"
 
-    child, _ = _child([tool_calls(("slow", {"target": "x"})), reply("never")], tools=[slow])
-    parent, _ = _parent([ask("go"), reply("never")], child, max_seconds=0.3)
+    child, _ = make_child([tool_calls(("slow", {"target": "x"})), reply("never")], tools=[slow])
+    parent, _ = make_parent([ask("go"), reply("never")], child, max_seconds=0.3)
     started = time.monotonic()
     result = parent.run("go")
     assert time.monotonic() - started < 3
@@ -790,8 +802,8 @@ def test_the_parents_time_limit_bounds_the_child() -> None:
 
 def test_the_childs_trace_sits_under_the_parents_tool_span() -> None:
     observer = AgentObserver()
-    child, _ = _child([tool_calls(("act", {"target": "x"})), reply("done")], tools=[tool(act)])
-    parent, _ = _parent([ask("go"), reply("ok")], child, observer=observer)
+    child, _ = make_child([tool_calls(("act", {"target": "x"})), reply("done")], tools=[tool(act)])
+    parent, _ = make_parent([ask("go"), reply("ok")], child, observer=observer)
     result = parent.run("go")
     traces = {t["agent_id"]: t for t in observer.get_traces()}
     assert set(traces) == {"boss", "helper"}
@@ -806,7 +818,7 @@ def test_the_childs_trace_sits_under_the_parents_tool_span() -> None:
 # -- cycles and depth ---------------------------------------------------------------------
 
 
-def _cycle() -> tuple[Agent, Agent, AgentTool]:
+def cycle() -> tuple[Agent, Agent, AgentTool]:
     """Agents ``a`` and ``b``, where ``a`` uses ``b`` and, changed after both
     were built, ``b`` uses ``a``."""
     a_model = ScriptedProvider(
@@ -824,7 +836,7 @@ def _cycle() -> tuple[Agent, Agent, AgentTool]:
 
 
 def test_a_cycle_is_refused_when_it_is_seen() -> None:
-    a, b, a_tool = _cycle()
+    a, b, a_tool = cycle()
     with pytest.raises(ValueError, match=r"would be its own sub-agent \(a -> b -> a\)"):
         a.as_tool()
     with pytest.raises(ValueError, match="would be its own sub-agent"):
@@ -834,8 +846,8 @@ def test_a_cycle_is_refused_when_it_is_seen() -> None:
 
 
 def test_two_sub_agents_with_one_name_are_refused() -> None:
-    first, _ = _child([])
-    second, _ = _child([])
+    first, _ = make_child([])
+    second, _ = make_child([])
     with pytest.raises(ValueError, match="two different sub-agents named 'helper'"):
         Agent(
             model=ScriptedProvider([]),
@@ -846,7 +858,7 @@ def test_two_sub_agents_with_one_name_are_refused() -> None:
 
 
 def test_the_depth_limit_stops_a_cycle_made_after_the_agents_were_built() -> None:
-    a, _, _ = _cycle()
+    a, _, _ = cycle()
     result = a.run("go")
     assert result.output == "a done"
     # Find the innermost run's refusal: it is the deepest b's tool result.
@@ -861,11 +873,11 @@ def test_the_depth_limit_stops_a_cycle_made_after_the_agents_were_built() -> Non
 
 
 def test_the_childs_parameters_appear_in_the_parents_and_apply_to_the_child() -> None:
-    grandchild, _ = _child([], name="finder", system_prompt="Find.")
-    child, child_model = _child(
+    grandchild, _ = make_child([], name="finder", system_prompt="Find.")
+    child, child_model = make_child(
         [reply("done")], system_prompt="Help.", tools=[grandchild.as_tool()]
     )
-    parent, _ = _parent([ask("go"), reply("ok")], child)
+    parent, _ = make_parent([ask("go"), reply("ok")], child)
     target = OptimizableAgent.from_agent(parent, component_name="boss")
     names = {p.name: p for p in target.parameters}
     assert {"boss.system_prompt", "boss.tool.helper.description"} <= set(names)

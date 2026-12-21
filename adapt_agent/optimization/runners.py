@@ -76,6 +76,12 @@ def framework_runner(
     thread, supply a custom runner to ``OptimizableAgent.from_agent``, e.g.
     ``runner=lambda text: graph.invoke(langgraph_inputs(text), config=thread_config)``.
 
+    Framework detection comes before the generic run-method probe. Some
+    frameworks' agent objects carry a method that merely shares a probed name
+    without being the entry point: a Google ADK 2.x ``LlmAgent`` inherits
+    ``BaseNode.run(*, ctx, node_input)``, which the probe would grab and then
+    fail on with a confusing ``TypeError`` at the first call.
+
     Args:
         agent: A framework agent (LangGraph compiled graph, Microsoft Agent
             Framework ``Agent``, Pydantic AI ``Agent``, CrewAI ``Crew``,
@@ -106,21 +112,16 @@ def framework_runner(
             :func:`~adapt_agent.optimization.evaluation.require_finished`). It
             is never resumed, and an evaluation counts the row as failed.
     """
-    adapter = _resolve_input_adapter(agent, input_adapter)
-    # Framework detection comes *before* the generic run-method probe. Some
-    # frameworks' agent objects carry a method that merely shares a probed name
-    # without being the entry point: a Google ADK 2.x ``LlmAgent`` inherits
-    # ``BaseNode.run(*, ctx, node_input)``, which the probe would grab and then
-    # fail on with a confusing ``TypeError`` at the first call.
-    delegated = _delegated_runner(agent, output_extractor)
+    adapter = resolve_input_adapter(agent, input_adapter)
+    delegated = delegated_runner(agent, output_extractor)
     if delegated is not None:
         if adapter is None:
             return delegated
 
-        def _adapted(input_data: Any) -> Any:
+        def adapted(input_data: Any) -> Any:
             return delegated(adapter(input_data))
 
-        return _adapted
+        return adapted
     from adapt_agent.optimization.introspection import detect
     from adapt_agent.optimization.introspection.microsoft_agent_framework import (
         check_isolatable,
@@ -130,29 +131,27 @@ def framework_runner(
 
     runner: Callable[[Any], Any]
     if workflow_of(agent) is not None:
-        # Fail here, once, rather than on every row: the harness records a
-        # per-row isolation failure as a zero score, not a stop.
+        # Fail once, here: a failure on every row would be scored as zero, not stop the run.
         check_isolatable(agent)
         runner = partial(run_workflow, agent)
     elif detect(agent) == "langgraph" and getattr(agent, "checkpointer", None):
-        runner = partial(_invoke_fresh_thread, agent)
+        runner = partial(invoke_fresh_thread, agent)
     else:
         runner = resolve_runner(agent)
 
-    def _run(input_data: Any) -> Any:
+    def run(input_data: Any) -> Any:
         if adapter is not None:
             input_data = adapter(input_data)
-        # A harness run that paused is refused here, before an extractor could
-        # flatten it to its empty answer (an AgentWorkflow step, say).
-        output = require_finished(_materialize(runner(input_data)))
+        # Refuse a paused harness run before an extractor could flatten it to its empty answer.
+        output = require_finished(materialize(runner(input_data)))
         if output_extractor is not None:
             output = output_extractor(output)
         return output
 
-    return _run
+    return run
 
 
-def _invoke_fresh_thread(graph: Any, state: Any) -> Any:
+def invoke_fresh_thread(graph: Any, state: Any) -> Any:
     thread_id = f"adapt-eval-{uuid.uuid4().hex}"
     return graph.invoke(state, config={"configurable": {"thread_id": thread_id}})
 
@@ -214,25 +213,25 @@ def adk_runner(
         ImportError: When ``google-adk`` (or ``google-genai`` for default
             message packing) is needed but not installed.
     """
-    factory = None if _is_adk_runner_like(target) else inmemory_runner_factory(target, app_name)
-    make_message = message_factory if message_factory is not None else _adk_user_message
+    factory = None if is_adk_runner_like(target) else inmemory_runner_factory(target, app_name)
+    make_message = message_factory if message_factory is not None else adk_user_message
 
-    def _run(input_data: Any) -> Any:
+    def run(input_data: Any) -> Any:
         runner = factory() if factory is not None else target
         session_app_name = getattr(runner, "app_name", None) or app_name
         session_id = f"adapt-eval-{uuid.uuid4().hex}"
-        _ensure_session(runner, session_app_name, user_id, session_id)
+        ensure_session(runner, session_app_name, user_id, session_id)
         events = runner.run(
             user_id=user_id,
             session_id=session_id,
             new_message=make_message(input_data),
         )
-        output = _materialize(events)
+        output = materialize(events)
         if output_extractor is not None:
             output = output_extractor(output)
         return output
 
-    return _run
+    return run
 
 
 def openai_agents_runner(
@@ -278,7 +277,7 @@ def openai_agents_runner(
         loop (the SDK's own constraint); drive evals from sync code, or pass a
         ``runner`` wrapping the async API appropriately.
     """
-    run_cls = runner if runner is not None else _load_openai_agents_runner()
+    run_cls = runner if runner is not None else load_openai_agents_runner()
     run_method = getattr(run_cls, "run_sync", None)
     if not callable(run_method):
         run_method = getattr(run_cls, "run", None)
@@ -289,13 +288,13 @@ def openai_agents_runner(
         )
     kwargs = dict(run_kwargs or {})
 
-    def _run(input_data: Any) -> Any:
-        output = _materialize(run_method(agent, input_data, **kwargs))
+    def run(input_data: Any) -> Any:
+        output = materialize(run_method(agent, input_data, **kwargs))
         if output_extractor is not None:
             output = output_extractor(output)
         return output
 
-    return _run
+    return run
 
 
 def claude_agent_runner(
@@ -334,21 +333,21 @@ def claude_agent_runner(
         ImportError: When ``claude-agent-sdk`` is needed (no ``query_fn``
             supplied) but not installed.
     """
-    fn = query_fn if query_fn is not None else _load_claude_agent_query()
+    fn = query_fn if query_fn is not None else load_claude_agent_query()
 
-    def _run(input_data: Any) -> Any:
-        output = _materialize(fn(prompt=input_data, options=options))
+    def run(input_data: Any) -> Any:
+        output = materialize(fn(prompt=input_data, options=options))
         if output_extractor is not None:
             output = output_extractor(output)
         return output
 
-    return _run
+    return run
 
 
 # -- internals -----------------------------------------------------------------
 
 
-def _delegated_runner(
+def delegated_runner(
     agent: Any, output_extractor: Callable[[Any], Any] | None
 ) -> Callable[[Any], Any] | None:
     """Build a runner for an object that is only drivable via framework machinery.
@@ -382,7 +381,7 @@ def delegated_framework(agent: Any) -> str | None:
     return detected if detected in ("openai_agents", "claude_agent", "google_adk") else None
 
 
-def _load_openai_agents_runner() -> Any:
+def load_openai_agents_runner() -> Any:
     try:
         from agents import Runner
     except ImportError as exc:  # pragma: no cover - exercised without the SDK
@@ -394,7 +393,7 @@ def _load_openai_agents_runner() -> Any:
     return Runner
 
 
-def _load_claude_agent_query() -> Any:
+def load_claude_agent_query() -> Any:
     try:
         from claude_agent_sdk import query
     except ImportError as exc:  # pragma: no cover - exercised without the SDK
@@ -406,7 +405,7 @@ def _load_claude_agent_query() -> Any:
     return query
 
 
-def _resolve_input_adapter(
+def resolve_input_adapter(
     agent: Any, input_adapter: Callable[[Any], Any] | str | None
 ) -> Callable[[Any], Any] | None:
     if input_adapter is None:
@@ -414,8 +413,7 @@ def _resolve_input_adapter(
     if callable(input_adapter):
         return input_adapter
     if input_adapter == AUTO:
-        # Local import: introspection loads its (framework-free) sub-modules on
-        # first use; keep that off this module's import path.
+        # Imported here, to keep introspection's sub-modules off this module's import path.
         from adapt_agent.optimization.introspection import detect
         from adapt_agent.optimization.introspection.langgraph import is_compiled_graph
 
@@ -423,21 +421,20 @@ def _resolve_input_adapter(
             detected = detect(agent)
         except Exception:
             detected = None
-        # A plain LangChain runnable is detected as "langgraph" too, but takes
-        # its input as it comes: a chain's prompt variables, a chat model's text.
+        # A plain LangChain runnable is detected as "langgraph" too, but takes its input unchanged.
         return langgraph_inputs if detected == "langgraph" and is_compiled_graph(agent) else None
     raise ValueError(f"input_adapter must be a callable, None, or 'auto', got {input_adapter!r}")
 
 
-def _materialize(value: Any) -> Any:
+def materialize(value: Any) -> Any:
     """Await coroutines and drain (a)sync generators into concrete values."""
     # Imported lazily; reuses the adapters' resolver. No framework SDK involved.
-    from adapt_agent.adapters._governed import _resolve_result
+    from adapt_agent.adapters._governed import resolve_result
 
-    return _resolve_result(value)
+    return resolve_result(value)
 
 
-def _is_adk_runner_like(obj: Any) -> bool:
+def is_adk_runner_like(obj: Any) -> bool:
     """A Google ADK ``Runner``: callable ``run`` plus a ``session_service``."""
     return callable(getattr(obj, "run", None)) and hasattr(obj, "session_service")
 
@@ -455,7 +452,7 @@ def inmemory_runner_factory(agent: Any, app_name: str) -> Callable[[], Any]:
     return partial(InMemoryRunner, agent=agent, app_name=app_name)
 
 
-def _ensure_session(runner: Any, app_name: str, user_id: str, session_id: str) -> None:
+def ensure_session(runner: Any, app_name: str, user_id: str, session_id: str) -> None:
     """Create the eval session on the runner's session service (sync or async)."""
     service = getattr(runner, "session_service", None)
     if service is None:
@@ -466,10 +463,10 @@ def _ensure_session(runner: Any, app_name: str, user_id: str, session_id: str) -
         create = getattr(service, "create_session_sync", None)
     if not callable(create):
         return
-    _outside_running_loop(lambda: create(app_name=app_name, user_id=user_id, session_id=session_id))
+    outside_running_loop(lambda: create(app_name=app_name, user_id=user_id, session_id=session_id))
 
 
-def _outside_running_loop(call: Callable[[], Any]) -> Any:
+def outside_running_loop(call: Callable[[], Any]) -> Any:
     """Run ``call`` and materialise its result, even from inside a running loop.
 
     A synchronous runner is often called from a thread that is already running
@@ -480,17 +477,17 @@ def _outside_running_loop(call: Callable[[], Any]) -> Any:
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return _materialize(call())
-    from adapt_agent.adapters._governed import _aresolve_result
+        return materialize(call())
+    from adapt_agent.adapters._governed import aresolve_result
 
-    async def _complete() -> Any:
-        return await _aresolve_result(call())
+    async def complete() -> Any:
+        return await aresolve_result(call())
 
     with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(copy_context().run, asyncio.run, _complete()).result()
+        return pool.submit(copy_context().run, asyncio.run, complete()).result()
 
 
-def _adk_user_message(input_data: Any) -> Any:
+def adk_user_message(input_data: Any) -> Any:
     """Pack a dataset input into a ``google.genai`` user ``Content`` message."""
     if not isinstance(input_data, str):
         # Already Content-shaped (or an explicit framework payload): pass through.

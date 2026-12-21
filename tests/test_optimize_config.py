@@ -11,24 +11,22 @@ from adapt_agent.optimization.config import (
     DatasetSpec,
     ParameterSpec,
     TrainingConfigError,
-    _build_parameter,
-    _resolve_object,
-    _validate_bounds,
     build_dataset,
+    build_parameter,
     load_training_config,
     parse_training_config,
+    resolve_object,
     run_training,
+    validate_bounds,
 )
 
 
-def _write(path, text):
+def write(path, text):
     path.write_text(textwrap.dedent(text), encoding="utf-8")
     return str(path)
 
 
-# --------------------------------------------------------------------------- #
-# parsing & validation                                                        #
-# --------------------------------------------------------------------------- #
+# -- parsing and validation --
 
 
 def test_parse_minimal_config():
@@ -97,7 +95,7 @@ def test_judge_spec_parsed():
 
 
 def test_load_yaml_file(tmp_path):
-    path = _write(
+    path = write(
         tmp_path / "train.yaml",
         """
         target:
@@ -121,9 +119,7 @@ def test_load_missing_file():
         load_training_config("/no/such/file.yaml")
 
 
-# --------------------------------------------------------------------------- #
-# temperature clamping (the headline error-handling requirement)              #
-# --------------------------------------------------------------------------- #
+# -- temperature clamping (the headline error-handling requirement) --
 
 
 def test_temperature_bounds_clamped_with_default_max(caplog):
@@ -134,7 +130,7 @@ def test_temperature_bounds_clamped_with_default_max(caplog):
         attr_path="chat_client.temperature",
         bounds=(0.0, 5.0),
     )
-    bounds = _validate_bounds(spec)
+    bounds = validate_bounds(spec)
     assert bounds == (0.0, 2.0)  # clamped to the default allowable range
 
 
@@ -146,13 +142,13 @@ def test_temperature_bounds_clamped_to_provider_max():
         bounds=(-1.0, 1.8),
         max_temperature=1.0,
     )
-    assert _validate_bounds(spec) == (0.0, 1.0)
+    assert validate_bounds(spec) == (0.0, 1.0)
 
 
 def test_temperature_bounds_entirely_above_max_collapse_not_inverted():
     # [3.0, 4.0] with max 2.0 must clamp BOTH ends -> (2.0, 2.0), never (3.0, 2.0).
     spec = ParameterSpec(name="t", kind="hyperparam", attr="temperature", bounds=(3.0, 4.0))
-    low, high = _validate_bounds(spec)
+    low, high = validate_bounds(spec)
     assert low <= high
     assert (low, high) == (2.0, 2.0)
 
@@ -179,28 +175,26 @@ def test_non_temperature_bounds_not_clamped():
     spec = ParameterSpec(
         name="max_round_count", kind="routing", attr="max_round_count", bounds=(4, 12)
     )
-    assert _validate_bounds(spec) == (4, 12)
+    assert validate_bounds(spec) == (4, 12)
 
 
 def test_bounds_low_gt_high_rejected():
     spec = ParameterSpec(name="t", kind="hyperparam", attr="temperature", bounds=(2.0, 1.0))
     with pytest.raises(TrainingConfigError):
-        _validate_bounds(spec)
+        validate_bounds(spec)
 
 
-# --------------------------------------------------------------------------- #
-# object resolution & parameter binding                                       #
-# --------------------------------------------------------------------------- #
+# -- object resolution and parameter binding --
 
 
 def test_resolve_object_and_factory():
-    assert _resolve_object("builtins:str") is str
-    assert _resolve_object("builtins:list()") == []
+    assert resolve_object("builtins:str") is str
+    assert resolve_object("builtins:list()") == []
 
 
 def test_resolve_object_bad_spec():
     with pytest.raises(TrainingConfigError):
-        _resolve_object("no_colon_here")
+        resolve_object("no_colon_here")
 
 
 def test_build_parameter_binds_live_attr():
@@ -216,7 +210,7 @@ def test_build_parameter_binds_live_attr():
         attr="prompt",
         candidates=["a", "b"],
     )
-    param = _build_parameter(spec, {"c": comp})
+    param = build_parameter(spec, {"c": comp})
     assert param.read() == "old"
     param.write("new")
     assert comp.prompt == "new"
@@ -226,17 +220,15 @@ def test_build_parameter_binds_live_attr():
 def test_build_parameter_unknown_component():
     spec = ParameterSpec(name="p", kind="prompt", component="missing", attr="x")
     with pytest.raises(TrainingConfigError):
-        _build_parameter(spec, {})
+        build_parameter(spec, {})
 
 
-# --------------------------------------------------------------------------- #
-# end-to-end run (offline, no judge)                                          #
-# --------------------------------------------------------------------------- #
+# -- end-to-end run (offline, no judge) --
 
 
 def test_run_training_end_to_end(tmp_path, monkeypatch):
     # A tiny project module the config will import.
-    module = _write(
+    module = write(
         tmp_path / "mini_app.py",
         """
         SHARED = {"prefix": ""}
@@ -253,7 +245,7 @@ def test_run_training_end_to_end(tmp_path, monkeypatch):
     assert module
     monkeypatch.syspath_prepend(str(tmp_path))
 
-    data = _write(
+    data = write(
         tmp_path / "golden.jsonl",
         """
         {"input": "France", "expected": "ANSWER:France"}
@@ -339,7 +331,7 @@ def test_min_improvement_threaded_into_default_optimizer():
 
 
 @pytest.fixture(autouse=True)
-def _cleanup_mini_app():
+def cleanup_mini_app():
     yield
     sys.modules.pop("mini_app", None)
 
@@ -348,15 +340,15 @@ def _cleanup_mini_app():
 
 
 def test_optimizer_acceptance_settings_are_parsed_and_passed_on() -> None:
-    from adapt_agent.optimization.config import OptimizerSpec, _optional_bool, _optional_number
+    from adapt_agent.optimization.config import OptimizerSpec, optional_bool, optional_number
 
     raw = {"alpha": 0.1, "repeats": 3, "holdout_fraction": "0.3", "allow_small_sample": False}
     spec = OptimizerSpec(
-        alpha=_optional_number(raw, "alpha", float),
-        repeats=_optional_number(raw, "repeats", int),
-        holdout_fraction=_optional_number(raw, "holdout_fraction", float),
-        allow_small_sample=_optional_bool(raw, "allow_small_sample"),
-        detect_nondeterminism=_optional_bool(raw, "detect_nondeterminism"),
+        alpha=optional_number(raw, "alpha", float),
+        repeats=optional_number(raw, "repeats", int),
+        holdout_fraction=optional_number(raw, "holdout_fraction", float),
+        allow_small_sample=optional_bool(raw, "allow_small_sample"),
+        detect_nondeterminism=optional_bool(raw, "detect_nondeterminism"),
     )
     assert spec.acceptance_kwargs() == {
         "alpha": 0.1,
@@ -374,43 +366,43 @@ def test_optimizer_acceptance_settings_are_parsed_and_passed_on() -> None:
 def test_malformed_acceptance_settings_are_config_errors(key: str, value: object) -> None:
     from adapt_agent.optimization.config import (
         TrainingConfigError,
-        _optional_bool,
-        _optional_number,
+        optional_bool,
+        optional_number,
     )
 
     with pytest.raises(TrainingConfigError, match=f"optimizer.{key}"):
         if key == "allow_small_sample":
-            _optional_bool({key: value}, key)
+            optional_bool({key: value}, key)
         else:
-            _optional_number({key: value}, key, float)
+            optional_number({key: value}, key, float)
 
 
 def test_the_default_pipeline_refuses_a_setting_it_cannot_honour() -> None:
     from adapt_agent.optimization.config import (
         OptimizerSpec,
         TrainingConfigError,
-        _pipeline_acceptance_kwargs,
+        pipeline_acceptance_kwargs,
     )
 
-    assert _pipeline_acceptance_kwargs(OptimizerSpec(alpha=0.1)) == {"alpha": 0.1}
+    assert pipeline_acceptance_kwargs(OptimizerSpec(alpha=0.1)) == {"alpha": 0.1}
     with pytest.raises(TrainingConfigError, match="detect_nondeterminism"):
-        _pipeline_acceptance_kwargs(OptimizerSpec(detect_nondeterminism=False))
+        pipeline_acceptance_kwargs(OptimizerSpec(detect_nondeterminism=False))
 
 
 # --- run limits in the config and as run_training overrides -----------------
 
 
-def _limits_config(tmp_path, optimizer):
+def limits_config(tmp_path, optimizer):
     data = tmp_path / "rows.jsonl"
     data.write_text('{"input": "a", "expected": "a"}\n')
     return {
-        "target": {"entrypoint": "tests.test_optimize_config:_limits_agent"},
+        "target": {"entrypoint": "tests.test_optimize_config:limits_agent"},
         "dataset": {"path": str(data)},
         "optimizer": optimizer,
     }
 
 
-def _limits_agent(payload):
+def limits_agent(payload):
     return payload
 
 
@@ -418,7 +410,7 @@ def test_run_limits_parse_into_the_optimizer_spec(tmp_path):
     from adapt_agent.optimization.config import parse_training_config
 
     config = parse_training_config(
-        _limits_config(
+        limits_config(
             tmp_path,
             {
                 "max_agent_calls": 50,
@@ -447,7 +439,7 @@ def test_a_run_limit_must_be_positive(tmp_path, key):
     from adapt_agent.optimization.config import TrainingConfigError, parse_training_config
 
     with pytest.raises(TrainingConfigError, match=key):
-        parse_training_config(_limits_config(tmp_path, {key: 0}))
+        parse_training_config(limits_config(tmp_path, {key: 0}))
 
 
 def test_run_limits_reach_the_built_optimizer_and_harness(tmp_path, monkeypatch):
@@ -461,13 +453,13 @@ def test_run_limits_reach_the_built_optimizer_and_harness(tmp_path, monkeypatch)
 
     for strategy in ("default", "grid"):
         config = training.parse_training_config(
-            _limits_config(tmp_path, {"type": strategy, "max_agent_calls": 7})
+            limits_config(tmp_path, {"type": strategy, "max_agent_calls": 7})
         )
         harness = training.build_harness(config, None)
         optimizer = training.build_optimizer(config, harness, None)
         assert optimizer.max_agent_calls == 7
 
-    config = training.parse_training_config(_limits_config(tmp_path, {"type": "grid"}))
+    config = training.parse_training_config(limits_config(tmp_path, {"type": "grid"}))
     monkeypatch.setattr(training.GridSearchOptimizer, "optimize", fake_optimize, raising=True)
     assert training.run_training(config, max_agent_calls=3, timeout=2.5, max_seconds=None)
     assert seen["optimizer"].max_agent_calls == 3
@@ -479,7 +471,7 @@ def test_run_limits_reach_the_built_optimizer_and_harness(tmp_path, monkeypatch)
 def test_run_training_refuses_an_unknown_or_non_positive_override(tmp_path):
     from adapt_agent.optimization import config as training
 
-    config = training.parse_training_config(_limits_config(tmp_path, {"type": "grid"}))
+    config = training.parse_training_config(limits_config(tmp_path, {"type": "grid"}))
     with pytest.raises(TypeError, match="max_evals"):
         training.run_training(config, max_evals=3)
     with pytest.raises(training.TrainingConfigError, match="max_seconds"):
@@ -489,6 +481,6 @@ def test_run_training_refuses_an_unknown_or_non_positive_override(tmp_path):
 def test_a_training_config_can_cap_spend(tmp_path):
     from adapt_agent.optimization.config import parse_training_config
 
-    spec = parse_training_config(_limits_config(tmp_path, {"max_cost": 2.5})).optimizer
+    spec = parse_training_config(limits_config(tmp_path, {"max_cost": 2.5})).optimizer
     assert spec.max_cost == 2.5
     assert spec.limit_kwargs()["max_cost"] == 2.5

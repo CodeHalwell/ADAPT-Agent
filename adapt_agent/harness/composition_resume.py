@@ -62,26 +62,26 @@ from adapt_agent.harness.result import (
 from adapt_agent.harness.resume import (
     Checkpoint,
     State,
-    _call_from_dict,
-    _call_to_dict,
-    _count,
-    _flag,
-    _list,
-    _mapping,
-    _messages,
-    _number,
-    _run_state,
-    _summary_from_dict,
-    _text,
-    _verdict_from_dict,
-    _verdict_to_dict,
+    call_from_dict,
+    call_to_dict,
     check_agent,
     check_answers,
+    checked_list,
+    count,
+    flag,
+    mapping,
+    number,
+    read_messages,
+    run_state,
+    summary_from_dict,
+    text,
+    verdict_from_dict,
+    verdict_to_dict,
     with_spend,
 )
 from adapt_agent.harness.stores import decode, encode, json_copy
 from adapt_agent.harness.taint import Carried, from_data, to_data
-from adapt_agent.harness.tools import _coerce, to_jsonable
+from adapt_agent.harness.tools import coerce, to_jsonable
 from adapt_agent.optimization.extractors import Trajectory
 from adapt_agent.optimization.providers import TokenUsage
 
@@ -159,7 +159,7 @@ def to_record(state: CompositionState) -> dict[str, Any]:
         "kind": state.kind,
         "agents": list(state.agents),
         "position": json_copy(state.position, "the composition's position"),
-        "results": [_result_to_dict(result) for result in state.done],
+        "results": [result_to_dict(result) for result in state.done],
         "paused": [
             {
                 "agent": step.agent,
@@ -241,7 +241,7 @@ def read(record: Mapping[str, Any]) -> CompositionState:
             f"version {COMPOSITION_CHECKPOINT_VERSION}"
         )
     try:
-        return _read(record)
+        return read_state(record)
     except ValueError:
         raise
     except (KeyError, TypeError, AttributeError) as exc:
@@ -250,49 +250,51 @@ def read(record: Mapping[str, Any]) -> CompositionState:
         ) from None
 
 
-def _read(record: Mapping[str, Any]) -> CompositionState:
-    agents = [_text(name, "agent name", empty=False) for name in _list(record["agents"], "agents")]
+def read_state(record: Mapping[str, Any]) -> CompositionState:
+    agents = [
+        text(name, "agent name", empty=False) for name in checked_list(record["agents"], "agents")
+    ]
     if len(set(agents)) != len(agents):
         raise ValueError("the composition's checkpoint names an agent twice")
-    position = _mapping(record["position"], "position")
-    done = [_result_from_dict(item) for item in _list(record["results"], "results")]
-    paused = [_paused_from_dict(item) for item in _list(record["paused"], "paused steps")]
+    position = mapping(record["position"], "position")
+    done = [result_from_dict(item) for item in checked_list(record["results"], "results")]
+    paused = [paused_from_dict(item) for item in checked_list(record["paused"], "paused steps")]
     names = [step.agent for step in paused]
     if len(set(names)) != len(names):
         raise ValueError("the composition's checkpoint holds two paused runs of one agent")
     if any(name not in agents for name in [*names, *(result.agent for result in done)]):
         raise ValueError("the composition's checkpoint names a step that is not one of its agents")
-    spend = _mapping(record["spend"], "spend")
+    spend = mapping(record["spend"], "spend")
     return CompositionState(
-        run_id=_text(record["run_id"], "run id", empty=False),
-        composition=_text(record["composition"], "composition", empty=False),
-        kind=_text(record["kind"], "kind", empty=False),
+        run_id=text(record["run_id"], "run id", empty=False),
+        composition=text(record["composition"], "composition", empty=False),
+        kind=text(record["kind"], "kind", empty=False),
         agents=agents,
         position=json_copy(dict(position), "the composition's position"),
         done=done,
         paused=paused,
-        state=_run_state(record["state"]),
-        usage=_usage(spend),
-        unpriced=_flag(spend["unpriced"], "unpriced"),
-        unmetered=_flag(spend["unmetered"], "unmetered"),
+        state=run_state(record["state"]),
+        usage=usage(spend),
+        unpriced=flag(spend["unpriced"], "unpriced"),
+        unmetered=flag(spend["unmetered"], "unmetered"),
         taint=from_data(record["taint"]),
-        duration_s=_seconds(record["duration_s"]),
-        stretch=_count(record["stretch"], "stretch"),
+        duration_s=seconds(record["duration_s"]),
+        stretch=count(record["stretch"], "stretch"),
     )
 
 
-def _paused_from_dict(data: Any) -> PausedStep:
-    data = _mapping(data, "paused step")
-    agent = _text(data["agent"], "paused step's agent", empty=False)
-    checkpoint = Checkpoint(_mapping(data["checkpoint"], "paused step's checkpoint"))
+def paused_from_dict(data: Any) -> PausedStep:
+    data = mapping(data, "paused step")
+    agent = text(data["agent"], "paused step's agent", empty=False)
+    checkpoint = Checkpoint(mapping(data["checkpoint"], "paused step's checkpoint"))
     if checkpoint.agent != agent:
         raise ValueError(f"the paused step {agent!r} holds a run of agent {checkpoint.agent!r}")
     if not checkpoint.pending:
         raise ValueError(f"the paused step {agent!r} is waiting on no call")
-    return PausedStep(agent, checkpoint, _flag(data["exit_requested"], "exit requested"))
+    return PausedStep(agent, checkpoint, flag(data["exit_requested"], "exit requested"))
 
 
-def _result_to_dict(result: RunResult) -> dict[str, Any]:
+def result_to_dict(result: RunResult) -> dict[str, Any]:
     """A finished step's result, as the composition's checkpoint keeps it: its
     conversation with its hidden marks, as an agent's checkpoint keeps one."""
     return {
@@ -315,47 +317,51 @@ def _result_to_dict(result: RunResult) -> dict[str, Any]:
         "hidden": to_marks(result.messages),
         "trajectory": {
             "steps": result.trajectory.steps or 0,
-            "tool_calls": [_call_to_dict(call) for call in result.trajectory.tool_calls],
+            "tool_calls": [call_to_dict(call) for call in result.trajectory.tool_calls],
         },
-        "decisions": [_verdict_to_dict(verdict) for verdict in result.decisions],
-        "summaries": [_summary_to_dict(summary) for summary in result.summaries],
+        "decisions": [verdict_to_dict(verdict) for verdict in result.decisions],
+        "summaries": [summary_to_dict(summary) for summary in result.summaries],
         "data": to_jsonable(result.data),
         "taint": to_data((result.taint_level, result.taint_sources)),
     }
 
 
-def _result_from_dict(data: Any) -> RunResult:
-    data = _mapping(data, "step result")
-    trajectory = _mapping(data["trajectory"], "step trajectory")
+def result_from_dict(data: Any) -> RunResult:
+    data = mapping(data, "step result")
+    trajectory = mapping(data["trajectory"], "step trajectory")
     cost = data["cost_usd"]
-    if cost is not None and (not _number(cost) or not math.isfinite(cost)):
+    if cost is not None and (not number(cost) or not math.isfinite(cost)):
         raise ValueError("a step's cost is not a number")
     level, sources = from_data(data["taint"])
     return RunResult(
-        output=_text(data["output"], "step output"),
-        messages=_messages(data["messages"], data.get("hidden", [])),
+        output=text(data["output"], "step output"),
+        messages=read_messages(data["messages"], data.get("hidden", [])),
         trajectory=Trajectory(
-            [_call_from_dict(item) for item in _list(trajectory["tool_calls"], "tool calls")],
-            _count(trajectory["steps"], "steps"),
+            [call_from_dict(item) for item in checked_list(trajectory["tool_calls"], "tool calls")],
+            count(trajectory["steps"], "steps"),
         ),
-        decisions=[_verdict_from_dict(item) for item in _list(data["decisions"], "decisions")],
-        usage=_usage(_mapping(data["usage"], "step usage")),
+        decisions=[
+            verdict_from_dict(item) for item in checked_list(data["decisions"], "decisions")
+        ],
+        usage=usage(mapping(data["usage"], "step usage")),
         cost_usd=None if cost is None else float(cost),
-        stop_reason=_text(data["stop_reason"], "step stop reason", empty=False),
-        model=_text(data["model"], "step model"),
-        run_id=_text(data["run_id"], "step run id", empty=False),
-        duration_s=_seconds(data["duration_s"]),
-        agent=_text(data["agent"], "step agent", empty=False),
-        summaries=[_summary_from_dict(item) for item in _list(data["summaries"], "summaries")],
+        stop_reason=text(data["stop_reason"], "step stop reason", empty=False),
+        model=text(data["model"], "step model"),
+        run_id=text(data["run_id"], "step run id", empty=False),
+        duration_s=seconds(data["duration_s"]),
+        agent=text(data["agent"], "step agent", empty=False),
+        summaries=[
+            summary_from_dict(item) for item in checked_list(data["summaries"], "summaries")
+        ],
         data=data["data"],
-        provider=_text(data["provider"], "step provider"),
-        fallback_calls=_count(data["fallback_calls"], "fallback calls"),
+        provider=text(data["provider"], "step provider"),
+        fallback_calls=count(data["fallback_calls"], "fallback calls"),
         taint_level=level,
         taint_sources=sources,
     )
 
 
-def _summary_to_dict(summary: Summary) -> dict[str, Any]:
+def summary_to_dict(summary: Summary) -> dict[str, Any]:
     return {
         "turn": summary.turn,
         "text": summary.text,
@@ -364,20 +370,20 @@ def _summary_to_dict(summary: Summary) -> dict[str, Any]:
     }
 
 
-def _usage(spend: Mapping[str, Any]) -> TokenUsage:
+def usage(spend: Mapping[str, Any]) -> TokenUsage:
     cost = spend["cost_usd"]
-    if cost is not None and (not _number(cost) or not math.isfinite(cost)):
+    if cost is not None and (not number(cost) or not math.isfinite(cost)):
         raise ValueError("the checkpoint's spent cost is not a number")
     return TokenUsage(
-        _count(spend["input_tokens"], "input tokens"),
-        _count(spend["output_tokens"], "output tokens"),
-        _count(spend["calls"], "calls"),
+        count(spend["input_tokens"], "input tokens"),
+        count(spend["output_tokens"], "output tokens"),
+        count(spend["calls"], "calls"),
         None if cost is None else float(cost),
     )
 
 
-def _seconds(value: Any) -> float:
-    if not _number(value) or not math.isfinite(value) or value < 0:
+def seconds(value: Any) -> float:
+    if not number(value) or not math.isfinite(value) or value < 0:
         raise ValueError("the checkpoint's duration is not a number of seconds")
     return float(value)
 
@@ -534,7 +540,7 @@ def prepare(
     for paused in state.paused:
         agent = members[paused.agent]
         restored = paused.checkpoint.state()
-        _check_step(agent, restored, controls)
+        check_step(agent, restored, controls)
         decided, answered = routed[paused.agent]
         try:
             decided, answered, below = check_answers(restored, decided, answered)
@@ -544,7 +550,7 @@ def prepare(
             _Resuming(restored, paused.checkpoint.to_record(), decided, answered, below),
             paused.exit_requested,
         )
-    done = [_typed(result, members[result.agent]) for result in state.done]
+    done = [typed(result, members[result.agent]) for result in state.done]
     return Resumed(state, checkpoint.to_record(), done, steps)
 
 
@@ -562,14 +568,14 @@ def check_composition(composition: Composition, state: CompositionState) -> None
             f"{state.agents!r}, not by {composition.kind} {composition.name!r} over {names!r}; "
             "resume it with the composition that ran it"
         )
-    if not _fits(composition, state):
+    if not fits(composition, state):
         raise ValueError(
             f"the checkpoint of run {state.run_id} does not say where the run stands: its "
             "position does not fit its finished and paused steps"
         )
 
 
-def _fits(composition: Composition, state: CompositionState) -> bool:
+def fits(composition: Composition, state: CompositionState) -> bool:
     """Whether the checkpoint's position fits its finished and paused steps,
     so the resumed run carries each paused step on first."""
     at = state.position
@@ -611,7 +617,7 @@ def _fits(composition: Composition, state: CompositionState) -> bool:
     return False
 
 
-def _check_step(agent: Agent, restored: State, controls: set[str]) -> None:
+def check_step(agent: Agent, restored: State, controls: set[str]) -> None:
     """As :func:`~adapt_agent.harness.resume.check_agent`, for a step that may
     also wait on a tool its composition offers it (a transfer, ``exit_loop``):
     such a call can only have waited for approval, and the composition must
@@ -649,16 +655,12 @@ def route(
             right kind of answer, is checked against the step's own run next
             (see :func:`~adapt_agent.harness.resume.check_answers`).
     """
-    decisions = {} if decisions is None else decisions
-    results = {} if results is None else results
-    for label, given in (("decisions", decisions), ("results", results)):
-        if not isinstance(given, Mapping):
-            raise ValueError(f"{label} must be a mapping of call keys, not {type(given).__name__}")
+    answers = labelled_answers(decisions, results)
     waiting = {call.key: (step, call) for step in paused for call in step.pending}
     routed: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
         step.agent: ({}, {}) for step in paused
     }
-    for slot, (label, given) in enumerate((("decisions", decisions), ("results", results))):
+    for slot, (label, given) in enumerate(answers):
         for key, value in given.items():
             found = waiting.get(key) if isinstance(key, str) else None
             if found is None:
@@ -672,12 +674,27 @@ def route(
     return routed
 
 
-def _typed(result: RunResult, agent: Agent) -> RunResult:
+def labelled_answers(
+    decisions: Mapping[str, Any] | None, results: Mapping[str, Any] | None
+) -> tuple[tuple[str, Mapping[str, Any]], tuple[str, Mapping[str, Any]]]:
+    """``decisions`` and ``results``, each with its label, ``None`` read as
+    none; anything but a mapping is refused."""
+    answers = (
+        ("decisions", {} if decisions is None else decisions),
+        ("results", {} if results is None else results),
+    )
+    for label, given in answers:
+        if not isinstance(given, Mapping):
+            raise ValueError(f"{label} must be a mapping of call keys, not {type(given).__name__}")
+    return answers
+
+
+def typed(result: RunResult, agent: Agent) -> RunResult:
     """``result`` with its typed answer read back into its agent's output type."""
     if agent.output_type is None or result.data is None:
         return result
     try:
-        data = _coerce(agent.output_type, result.data)
+        data = coerce(agent.output_type, result.data)
     except Exception as exc:  # noqa: BLE001 - reported as a malformed checkpoint
         raise ValueError(
             f"the checkpoint's answer of step {agent.name!r} cannot be read as its output "

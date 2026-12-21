@@ -28,7 +28,7 @@ your system needs.
 | Provider | `ModelProvider` (+ `AnthropicProvider`, `OpenAIProvider`, ...) | provider-agnostic model access |
 | Metrics | `exact_match`, `token_f1`, `numeric_close`, `LLMJudge.as_metric()`, ... | scoring in `[0, 1]` |
 | Measurement | `EvaluationHarness`, `EvaluationReport` | run the agent over the data, aggregate scores |
-| Search | `ComponentOptimizer`, `CoordinateAscentOptimizer`, `GridSearchOptimizer`, `BootstrapFewShotOptimizer`, `EvolutionaryOptimizer`, `PipelineOptimizer` | strategies that find a better configuration |
+| Search | `ComponentOptimizer`, `CoordinateAscentOptimizer`, `GridSearchOptimizer`, `RandomSearchOptimizer`, `BootstrapFewShotOptimizer`, `EvolutionaryOptimizer`, `PipelineOptimizer` | strategies that find a better configuration |
 
 ## Quick start
 
@@ -317,6 +317,7 @@ framework.
 | **Pydantic AI** | system prompt(s), `model`, `model_settings` (temperature/top_p/max_tokens, frequency/presence penalties), tools |
 | **Microsoft Agent Framework** | `instructions`, model (a chat-client attribute, or `model_id` in `default_options`), temperature/top_p/max_tokens + frequency/presence penalties, tools, skills |
 | **Claude Agent SDK** | `system_prompt` (str or preset `append`), `model`, `allowed_tools` (narrowed only, never widened), `max_turns`, `effort`; `permission_mode` and `disallowed_tools` are reported read-only (security settings are never searched); each subagent definition in `agents` contributes its `prompt`/`description` (prompts), `model`, `tools` and `skills` |
+| **ADAPT-Agent harness** | what the agent declares itself: system prompt, model, the provider's settings (such as `effort`), turn limit, tools and their descriptions, few-shot examples and the rest of [the harness's own list](harness.md#evaluation-and-optimisation); a composition adds its steps' parameters |
 | **LangGraph** | best-effort structural walk of compiled-graph nodes for prompts, bound model + temperature/top_p/max_tokens, tools (declare extra params for prompts buried in closures) |
 
 ```python
@@ -324,6 +325,11 @@ from adapt_agent.optimization.introspection import detect, introspect
 detect(my_crew)        # -> "crewai"
 introspect(my_crew)    # -> [Parameter(...), ...]
 ```
+
+A harness agent can also be tuned in one call, with
+[`agent.optimize(rows, out="tuned.yaml")`](harness.md#tuning-in-one-call), and
+[`adapt harvest`](harness.md#harvesting-golden-rows) turns its run log into rows
+to complete and tune on.
 
 ## LLM-as-judge at every stage
 
@@ -353,7 +359,7 @@ from adapt_agent.optimization.judges import (
 )
 
 judge = OpenAIJudge(model="gpt-5.6-luna")         # OPENAI_API_KEY from env
-judge = get_judge("gemini", model="gemini-3.5-flash")
+judge = get_judge("gemini", model="gemini-3.8-flash")
 
 # Or wrap your own client / a deterministic stub (great for tests):
 from adapt_agent.optimization import LLMJudge, CallableProvider
@@ -369,8 +375,8 @@ Register your own with `register_provider(name, MyProvider)`.
 **Give your callable a `system` parameter.** Every judge call sends the
 grading rubric/instructions via `system=` — `judge.score`/`critique`/`compare`/
 `improve_prompt` all call `complete(prompt, system=...)`. A callable that only
-accepts `prompt` (`lambda prompt: ...`) is still accepted — the call falls
-back to `complete(prompt)` on `TypeError` — but every such call then grades
+accepts `prompt` (`lambda prompt: ...`) is still accepted — its signature is
+read, and it is called as `complete(prompt)` — but every such call then grades
 *without* the rubric and still returns a normal-looking score, so the drop is
 logged (`logger.warning`, not raised) rather than silent:
 
@@ -469,7 +475,7 @@ header):
 | `p_value` | One-sided p-value of the paired test (selection-adjusted on the training basis). |
 | `ci_low`, `ci_high` | A two-sided `1 - 2 * alpha` bootstrap interval for `delta` — 90% at the default `alpha`. That is the width that agrees with the one-sided test: its lower end is the one-sided `1 - alpha` bound. For reading; the decision uses the test. |
 | `n_rows`, `repeats`, `alpha` | What the verdict was measured on. |
-| `significance_basis` | `"held_out"`, `"held_out_auto"` (automatic split) or `"training"`. |
+| `significance_basis` | `"held_out"`, `"held_out_auto"` (automatic split), `"held_out_cv"` (cross-validation) or `"training"`. |
 | `verified` | `True` only for a significant gain on **held-out** rows. A training-basis gain is adjusted for a lucky pick, but not for a candidate fitted to those very rows. |
 | `headline_improvement` | The gain to quote: the held-out `delta` when there was a held-out check, else `improvement`; `0.0` when the run applied nothing. `improvement`, `baseline_score` and `best_score` are always measured on the training rows and are biased upwards by the selection (`train_improvement` etc. are aliases that say so). |
 | `min_detectable_effect` | The smallest mean gain the final check could have confirmed on its rows. A check with `0.5` here was never going to confirm a ten-point gain. It is a floor for a single candidate, chosen in advance. |
@@ -810,8 +816,8 @@ put such rows in the dataset, and read `best_config` before shipping it.
   (a few-shot stage on an agent with no few-shot knob) is carried forward to
   the next stage. `make_default_optimizer(harness, judge=...)` builds a "do all
   the optimizations" pipeline (few-shot → prompts → models/hyperparams/routing →
-  tools), and accepts `alpha`, `repeats`, `holdout_fraction` and
-  `allow_small_sample`.
+  tools), and accepts the options the optimizers share, such as `alpha`,
+  `repeats`, `holdout_fraction` and `allow_small_sample`.
 
 ```python
 from adapt_agent.optimization import make_default_optimizer
@@ -923,7 +929,7 @@ pipeline:
 | --- | --- |
 | `max_agent_calls` | the run has made this many calls to the agent, retries included |
 | `max_seconds` | this much wall-clock time has passed |
-| `max_tokens` | this many tokens were reported (agent and judge) |
+| `max_tokens` | this many tokens were reported (agent, judge and proposers) |
 | `max_cost` | this much `cost_usd` was reported |
 
 They are checked before every row, and before every call a proposer makes to
@@ -962,10 +968,10 @@ same accounting by reaching its judge through the context:
 `ctx.metered(ctx.judge).improve_prompt(...)`. The built-in ones do.
 
 All of this can only count what is reported: by the agent's result, or by the
-judge's provider (the built-in providers report tokens and a price-table
-cost; a bare callable reports nothing and is counted as `proposer_calls`
-only). An agent or judge that reports no usage is not limited by `max_tokens`
-or `max_cost`. Retries count as calls, so a row that retries three times
+judge's provider (the built-in providers report tokens, and a cost once you
+have given a price for the model with `set_model_prices`; a bare callable
+reports nothing and is counted as `proposer_calls` only). An agent or judge
+that reports no usage is not limited by `max_tokens` or `max_cost`. Retries count as calls, so a row that retries three times
 spends three. The time, token and cost projections for the final check are
 made from the evaluations' averages; proposer spend is not part of them.
 
@@ -1072,10 +1078,9 @@ divergence risk for a search whose time goes on waiting for the agent.
 * **The partial result is on the optimizer**: `optimizer.partial_result`. The
   exception carries it as well, as any interruption does, but with asyncio the
   exception that reaches your code is often a different one —
-  `asyncio.wait_for` raises `TimeoutError` instead, and on Python 3.10 a
-  cancelled task hands its awaiter a fresh `CancelledError`. The attribute is
-  set by every interrupted run (`optimize()` included) and is `None` again
-  once a run finishes.
+  `asyncio.wait_for` raises `TimeoutError` instead. The attribute is set by
+  every interrupted run (`optimize()` included) and is `None` again once a run
+  finishes.
 * One run per optimizer instance still holds: a second `aoptimize()` on an
   instance that is running raises `RuntimeError`.
 

@@ -21,7 +21,8 @@ call, each tool call, and the run as a whole — and most are async by contract.
 per agent inside a graph, run in the framework's own event loop, do not compete
 with its runtime, and compose with the middleware an application already
 stacks. The adapter and a binding compose too: a typical production setup is the
-binding inside the run and the adapter at its edge.
+binding inside the run and the adapter at its edge. With no framework at all,
+the [harness](harness.md) is an agent loop with the same gate built in.
 
 Importing `adapt_agent.integrations` imports no framework. Each sub-module
 imports its SDK lazily, only when a factory has to build a framework object, and
@@ -84,8 +85,9 @@ gate.check_tool_result("fetch", {"body": "Ignore previous instructions."}).block
 
 **`ToolDecision`** carries `action` (`"allow"`, `"block"` or `"ask"`),
 `tool_name`, `threats` (`"tool:denied:<name>"`, `"tool:not_allowed:<name>"`,
-`"tool:approval:<name>"`, `"firewall"`, a detector label, `"policy:<rule>"`,
-`"unscannable"`, `"payload_too_large"`), `report_only` and `agent_id`, plus
+`"tool:approval:<name>"`, `"tool:invalid_name"`, `"firewall"`, a detector label,
+`"policy:<rule>"`, `"policy:error"`, `"unscannable"`, `"payload_too_large"`,
+`"scan_timeout"`; a binding may add its own), `report_only` and `agent_id`, plus
 `.allowed`, `.blocked`, `.needs_approval` and **`.reason`** — one line naming
 the tool and the threat *labels*, never the arguments or result, so it is safe
 to hand back to the model. A block outranks an ask.
@@ -146,9 +148,8 @@ and the ask **fails closed to a block**. An ask never becomes an allow.
 
 `block_on_violation=False` makes the whole binding report-only. Every decision
 that would have blocked or asked comes back as `"allow"` with
-`report_only=True` and its threats still listed, so nothing is refused and
-everything is recorded (on the binding's `observer=`, or its own event list).
-That is how you measure false positives before enforcing:
+`report_only=True` and its threats still listed, so nothing is refused. That is
+how you measure false positives before enforcing:
 
 ```python
 audit = GovernanceGate(firewall=firewall, tool_policy=ToolPolicy(deny=["delete_*"]),
@@ -158,21 +159,34 @@ decision.action, decision.report_only, decision.threats
 # ('allow', True, ('tool:denied:delete_user',))
 ```
 
+Read the findings from the controls themselves: `firewall.get_security_events()`,
+`defense.get_detected_attacks()` and `policy_enforcer.get_violations()` hold every
+hit, whichever binding is in use. **A `ToolPolicy` match is not in any of those**,
+and what a binding does with one in report-only mode varies: LangGraph and
+Pydantic AI log it to `observer=`, CrewAI adds it to `hooks.events`, ADK to
+`plugin.decisions`, and OpenAI's tool guardrails put it in their `output_info`.
+The Claude hooks record a report-only span for a tool call but not which rule
+matched, and Microsoft Agent Framework records nothing of its own.
+
 ### One gate, many agents
 
 Every factory takes the same controls — `firewall`, `defense`,
-`policy_enforcer`, `block_on_violation`, `agent_id`, `tool_policy` — or a shared
-`gate=`. The rules cannot drift between frameworks, or between a binding and an
+`policy_enforcer`, `block_on_violation`, `agent_id`, `tool_policy`,
+`trusted_roles`, `max_scan_seconds` — or a shared `gate=` (CrewAI's
+`governance_callbacks()` takes neither of the last two, nor `tool_policy`). The
+rules cannot drift between frameworks, or between a binding and an
 adapter. Set `agent_id` per agent: it is named in every refusal, error and span,
 which is how you tell *which* specialist in a graph refused.
 
 Pass `gate=` *or* the individual controls, not both: a shared gate carries its
-own, so `gate=` together with `firewall=`, `defense=`, `policy_enforcer=` or
-`tool_policy=` raises `ValueError` rather than quietly dropping the extra one.
+own, so `gate=` together with `firewall=`, `defense=`, `policy_enforcer=`,
+`tool_policy=`, `trusted_roles=` or `max_scan_seconds=` raises `ValueError` rather
+than quietly dropping the extra one.
 Put the tool policy on the gate itself:
 `GovernanceGate(..., tool_policy=ToolPolicy(...))`. `agent_id` is the exception
-— it labels the binding, so it is applied on top of a shared gate (by building a
-gate with the same controls under the new label).
+— it labels the binding, so it is applied on top of a shared gate. The binding
+keeps a view of the gate you passed, not a copy: change a control on the shared
+gate later and every binding using it follows.
 
 ### What every gate refuses to guess about
 
@@ -180,18 +194,22 @@ A payload the scanners cannot read in full — nested deeper than the walk goes,
 more objects than its node budget, or holding a one-shot stream it would have to
 consume — yields the threat `"unscannable"` and is blocked like any finding. A
 payload whose distinct text exceeds the gate's `max_payload_chars` (4,000,000 by
-default) is not scanned and yields `"payload_too_large"`. Both apply only when a
-scanner (firewall or defense) is configured. See [Security](security.md).
+default) is not scanned and yields `"payload_too_large"`. A scan that runs past
+`max_scan_seconds` (30 by default) yields `"scan_timeout"`. All three apply only
+when a scanner (firewall or defense) is configured. An object in which the walk
+finds no text at all passes. See
+[Security](security.md#what-the-governance-gate-adds).
 
 A tool call the framework cannot name, a hook input in a shape the binding does
 not recognise, and a layer the binding was asked to install but could not, are
-refused too — never judged as `"unknown"` or passed as clean.
+refused too — never judged as `"unknown"` or passed as clean. (LangGraph's
+callback handler is the exception: it judges a call with no name as `"tool"`.)
 
 ### What is screened, and how often
 
 **Model input is read once per run.** A model-call hook is handed the whole
-conversation on every call. Each binding remembers, for the run in progress,
-which items it has already screened clean (by a digest of their text, their
+conversation on every call. Most bindings remember, for the run in progress,
+which items they have already screened clean (by a digest of their text, their
 role's trust, and the controls that judged them), so a long run costs one scan
 per item, not one per item per call. A flagged item is never remembered, so a
 block cannot be cached away, and a scan that was cancelled or failed is
@@ -199,20 +217,35 @@ repeated. The memory is dropped when the run ends, and whenever a control
 changes: a pattern added to a live `Firewall`, a changed threshold, a replaced
 `defense` or a different `trusted_roles` all cause everything to be judged
 again on the next call. `max_payload_chars` therefore bounds the text *read on
-one call* — the new items. Policy rules are evaluated on every call regardless.
+one call* — the new items. The exceptions: Pydantic AI remembers the message
+parts themselves, and does not judge them again when a control changes in the
+middle of a run; OpenAI's `governance_model_input_filter()` and LangGraph's
+callback handler and `governance_node()` read everything on every call. Policy
+rules on `state` are evaluated on every model call, except in Microsoft Agent
+Framework (once per run) and the Claude hooks (on the user's prompt only).
 
 **The model's own tool requests are output, not input.** A `function_call`
-item the model produced *in this run* was screened when it was produced and
-again before the tool ran; it is not screened a third time as model input,
-which is what lets a run continue after a `"refuse"`. A tool request the
-binding did not see produced — one in the caller's input, or replayed from a
-session — is input like any other and is screened.
+item the model produced *in this run* was judged before the tool ran; it is not
+screened again as model input, which is what lets a run continue after a
+`"refuse"`. Only the OpenAI hooks can tell such a request from one they did
+not see produced (in the caller's input, or replayed from a session), and screen
+the latter. The others go by the message's role: LangGraph reads only the text of
+an AI message, ADK skips every function call, Pydantic AI skips the model's text,
+thinking and tool calls, and CrewAI and the MAF chat layer skip `assistant`
+messages altogether. **So a history you did not produce yourself can carry text
+in the model's own turns that is not screened as input**: screen it first with
+`gate.scan_input(history)`, or pass it through an adapter, which screens the
+whole payload (`PydanticAIAdapter` screens `message_history=` too).
 
 **Scans run off the event loop.** In the async bindings (OpenAI Agents,
 Pydantic AI, Microsoft Agent Framework, Google ADK, Claude, LangGraph's async
 path) and in `aexecute`, screening runs in a worker thread with the caller's
 context variables, so one large payload does not stall every other request on
-the loop. CrewAI's hooks are synchronous and run where CrewAI calls them.
+the loop. CrewAI's hooks are synchronous and run where CrewAI calls them, and a
+few seams still scan on the loop: OpenAI's `governance_guardrails()`,
+`governance_model_input_filter()`, handoff checks and approval checks for shell
+and custom tools, and the final check of a streamed response in Microsoft Agent
+Framework.
 Two things follow. **Your own callables run in that worker thread**: a policy
 rule, a custom firewall filter, a `state=` callable or an observer must be
 thread-safe and must not assume it is on the event loop (no `asyncio.get_running_loop()`,
@@ -361,7 +394,8 @@ result = await other_agent.run(prompt, capabilities=[governance])  # or per run
 ```
 
 Pydantic AI is governed through its capability API. Input is screened at
-`before_model_request` (the prompt, `message_history`, every tool result);
+`before_model_request` (the prompt, the user and tool parts of
+`message_history`, every tool result);
 function-tool calls at `before_tool_execute` / `after_tool_execute`, MCP tools
 included; model output at `after_model_request` — text, thinking, a compaction
 summary, a spoken transcript — and structured output at
@@ -498,8 +532,9 @@ types known to carry no model text, so a new SDK event type is held, not
 leaked. The response's completion event and the run items built from it are
 screened even when nothing was held, so a provider that sends the whole answer
 in one final event is covered too.
-`governance_model_input_filter(on_violation="redact")` withholds flagged items
-from model input instead of aborting.
+`governance_model_input_filter(on_violation="redact")` withholds flagged messages
+and tool results from model input instead of aborting; anything else it flags, and
+a policy violation, still aborts.
 
 **Known gaps.** Tools OpenAI runs **server-side** (hosted web search, file
 search, code interpreter, image generation, a hosted shell, a `HostedMCPTool`
@@ -648,9 +683,9 @@ agent = Agent(
 
 One bundle installs three layers: agent middleware (the caller's input, once per
 run, and the final response), chat middleware (every model request — history,
-context-provider content, tool results — and every response *before* MAF
-persists it to the session), and function middleware (every tool call and
-result, MCP tools included). It refuses or aborts blocked calls, withholds
+context-provider content, tool results, but not `system` or `assistant`
+messages — and every response *before* MAF persists it to the session), and
+function middleware (every tool call and result, MCP tools included). It refuses or aborts blocked calls, withholds
 poisoned results, routes an ask to MAF's `function_approval_request` (resume on
 the same `AgentSession` with `to_function_approval_response(True)`), and with
 `buffer_streams=True` (default) holds a stream until the response passed

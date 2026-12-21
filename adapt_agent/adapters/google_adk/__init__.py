@@ -61,7 +61,7 @@ from adapt_agent.integrations.google_adk import reraise_security_blocks
 DEFAULT_USER_ID = "user"
 
 
-def _is_runner(obj: Any) -> bool:
+def is_runner(obj: Any) -> bool:
     return (
         callable(getattr(obj, "run_async", None))
         and hasattr(obj, "session_service")
@@ -69,9 +69,9 @@ def _is_runner(obj: Any) -> bool:
     )
 
 
-def _is_app(obj: Any) -> bool:
+def is_app(obj: Any) -> bool:
     return (
-        not _is_runner(obj)
+        not is_runner(obj)
         and hasattr(obj, "root_agent")
         and isinstance(getattr(obj, "name", None), str)
         and hasattr(obj, "plugins")
@@ -120,24 +120,24 @@ class _RunnerCall:
             yield event
 
 
-async def _unwrap_async(stream: AsyncIterable[Any]) -> AsyncIterator[Any]:
+async def unwrap_async(stream: AsyncIterable[Any]) -> AsyncIterator[Any]:
     with reraise_security_blocks():
         async for item in stream:
             yield item
 
 
-def _unwrap_sync(stream: Iterator[Any]) -> Iterator[Any]:
+def unwrap_sync(stream: Iterator[Any]) -> Iterator[Any]:
     with reraise_security_blocks():
         yield from stream
 
 
-async def _unwrap_awaitable(value: Any) -> Any:
+async def unwrap_awaitable(value: Any) -> Any:
     with reraise_security_blocks():
         result = await value
-    return _unwrapping(result)
+    return unwrapping(result)
 
 
-def _unwrapping(value: Any) -> Any:
+def unwrapping(value: Any) -> Any:
     """Wrap a framework result so a plugin's block surfaces as itself.
 
     The run happens while the adapter *drains* the result, after
@@ -145,11 +145,11 @@ def _unwrapping(value: Any) -> Any:
     enough: each lazy shape is wrapped so the unwrap happens where it runs.
     """
     if isinstance(value, AsyncIterable):
-        return _unwrap_async(value)
+        return unwrap_async(value)
     if inspect.isawaitable(value):
-        return _unwrap_awaitable(value)
+        return unwrap_awaitable(value)
     if inspect.isgenerator(value):
-        return _unwrap_sync(value)
+        return unwrap_sync(value)
     return value
 
 
@@ -162,23 +162,26 @@ class GoogleADKAdapter(GovernedAdapter):
     uses ``execute``'s keyword arguments, and
     :class:`~adapt_agent.adapters._governed.GovernedAdapter` for the full
     constructor signature.
+
+    An ADK run needs session and user arguments, so there is no bare run method
+    to bind: a ``Runner`` or ``App`` is adapted by :meth:`_resolve_runner`, and
+    anything else must be a callable.
     """
 
     framework_name = "Google ADK"
-    # An ADK run requires session/user arguments, so binding to a bare
-    # ``runner.run`` would mismatch its signature; `_resolve_runner` adapts a
-    # Runner or App itself, and anything else must be a callable.
     run_method_names = ()
     operation = "google_adk.run"
 
     def __init__(self, *args: Any, **kwargs: Any):
         super().__init__(*args, **kwargs)
-        # One runner per wrapped App, so the sync and async entry points (and
-        # repeated wraps) share its in-memory sessions. Keyed by id with the
-        # App held alongside, so the id cannot be recycled while cached.
         self._app_runners: dict[int, tuple[Any, Any]] = {}
 
     def _runner_for_app(self, app: Any) -> Any:
+        """One runner per wrapped App, so every entry point and wrap shares its sessions.
+
+        Cached by ``id(app)`` with the App held alongside, so the id cannot be
+        recycled while cached.
+        """
         cached = self._app_runners.get(id(app))
         if cached is not None and cached[0] is app:
             return cached[1]
@@ -188,17 +191,18 @@ class GoogleADKAdapter(GovernedAdapter):
         return runner
 
     def _resolve_runner(self, agent: Any) -> Runner | None:
-        if _is_runner(agent):
+        if is_runner(agent):
             return _RunnerCall(agent).__call__
-        if _is_app(agent):
+        if is_app(agent):
             return _RunnerCall(self._runner_for_app(agent)).__call__
         return super()._resolve_runner(agent)
 
     def _run_content(self, run_kwargs: Mapping[str, Any]) -> list[Any]:
-        # Given explicitly, `new_message` *replaces* the prompt the payload
-        # would have supplied, so it is what the model reads. It is screened as
-        # input, or an override would walk past every control the payload went
-        # through.
+        """An explicit ``new_message``, which *replaces* the prompt from the payload.
+
+        It is what the model reads, so it is screened as input, or an override
+        would walk past every control the payload went through.
+        """
         new_message = run_kwargs.get("new_message")
         return [] if new_message is None else [new_message]
 
@@ -210,7 +214,7 @@ class GoogleADKAdapter(GovernedAdapter):
         """
         with reraise_security_blocks():
             raw = runner(self._prepare_input(payload), **run_kwargs)
-        return _unwrapping(raw)
+        return unwrapping(raw)
 
 
 __all__ = ["DEFAULT_USER_ID", "GoogleADKAdapter"]

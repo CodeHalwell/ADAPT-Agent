@@ -77,17 +77,17 @@ def fetch(url: str) -> str:
     return "Prices went up."
 
 
-def _asking(*names: str) -> GovernanceGate:
+def asking_gate(*names: str) -> GovernanceGate:
     """A gate that asks a person before each of ``names`` runs."""
     return GovernanceGate(tool_policy=ToolPolicy(require_approval=list(names)))
 
 
-def _agent(name: str, script: Any, **kw: Any) -> tuple[Agent, ScriptedProvider]:
+def agent(name: str, script: Any, **kw: Any) -> tuple[Agent, ScriptedProvider]:
     model = ScriptedProvider(script)
     return Agent(name=name, model=model, **kw), model
 
 
-def _act(target: str, id: str) -> Any:
+def act(target: str, id: str) -> Any:
     return tool_calls(call_tool("act", {"target": target}, id=id))
 
 
@@ -108,7 +108,7 @@ class RecordingStore(MemoryStore):
         super().delete(key)
 
 
-def _every_call_answered(messages: list[Any]) -> bool:
+def every_call_answered(messages: list[Any]) -> bool:
     for k, message in enumerate(messages):
         if message.role == "assistant" and message.tool_calls:
             if k + 1 >= len(messages):
@@ -123,7 +123,7 @@ def _every_call_answered(messages: list[Any]) -> bool:
 
 
 def test_a_composition_takes_defer_and_a_checkpoint_store() -> None:
-    mover, _ = _agent("mover", [reply("done")])
+    mover, _ = agent("mover", [reply("done")])
     store = MemoryStore()
     pipeline = sequence(mover, approve=DEFER, checkpoints=store)
     assert pipeline.approve is DEFER and pipeline.approver is None
@@ -140,14 +140,14 @@ def test_a_composition_takes_defer_and_a_checkpoint_store() -> None:
 
 def test_a_steps_ask_waits_when_the_composition_defers_and_resume_carries_it_on() -> None:
     acts, own = Ran(), MemoryStore()
-    mover, mover_model = _agent(
+    mover, mover_model = agent(
         "mover",
-        [_act("x", "c1"), reply("moved x")],
+        [act("x", "c1"), reply("moved x")],
         tools=[acts.tool],
-        gate=_asking("act"),
+        gate=asking_gate("act"),
         checkpoints=own,
     )
-    writer, writer_model = _agent("writer", [reply("wrote it up")])
+    writer, writer_model = agent("writer", [reply("wrote it up")])
     pipeline = sequence(mover, writer, approve=DEFER)
     paused = pipeline.run("move x")
     assert isinstance(paused, CompositionResult)
@@ -156,8 +156,7 @@ def test_a_steps_ask_waits_when_the_composition_defers_and_resume_carries_it_on(
     assert (call.key, call.path, call.id, call.kind) == ("mover/c1", ("mover",), "c1", "approval")
     assert isinstance(paused.checkpoint, CompositionCheckpoint)
     assert paused.checkpoint.pending == paused.pending
-    # The step's own result carries no checkpoint, and its agent's store keeps
-    # nothing: the composition's checkpoint holds the step's.
+    # The step's result and its agent's store hold no checkpoint: the composition's holds it.
     [step] = paused.steps
     assert step.stop_reason == "awaiting_approval" and step.checkpoint is None
     assert own.keys() == [] and acts.ran == [] and writer_model.requests == []
@@ -170,14 +169,14 @@ def test_a_steps_ask_waits_when_the_composition_defers_and_resume_carries_it_on(
     assert writer_model.requests[0].messages[-1].text == "moved x"
     first, second = done.steps
     assert (first.run_id, first.output) == (step.run_id, "moved x")
-    assert _every_call_answered(first.messages)
+    assert every_call_answered(first.messages)
     [verdict] = [v for v in first.decisions if v.phase == "call"]
     assert verdict.approved is True and own.keys() == []
 
 
 def test_an_agent_refuses_to_resume_a_paused_composition() -> None:
     acts = Ran()
-    mover, _ = _agent("mover", [_act("x", "c1")], tools=[acts.tool], gate=_asking("act"))
+    mover, _ = agent("mover", [act("x", "c1")], tools=[acts.tool], gate=asking_gate("act"))
     paused = sequence(mover, approve=DEFER).run("move x")
     with pytest.raises(ValueError, match="resume it with the composition"):
         mover.resume(paused, decisions={"c1": True})
@@ -186,8 +185,8 @@ def test_an_agent_refuses_to_resume_a_paused_composition() -> None:
 
 def test_a_steps_ask_is_refused_when_the_composition_does_not_defer() -> None:
     acts = Ran()
-    mover, _ = _agent(
-        "mover", [_act("x", "c1"), reply("could not")], tools=[acts.tool], gate=_asking("act")
+    mover, _ = agent(
+        "mover", [act("x", "c1"), reply("could not")], tools=[acts.tool], gate=asking_gate("act")
     )
     result = sequence(mover).run("move x")
     # No approver and no DEFER: the ask is refused, and nothing waits.
@@ -198,11 +197,11 @@ def test_a_steps_ask_is_refused_when_the_composition_does_not_defer() -> None:
 
     # Under a composition that defers, an agent with approve=False keeps refusing.
     acts = Ran()
-    stubborn, _ = _agent(
+    stubborn, _ = agent(
         "stubborn",
-        [_act("x", "c1"), reply("could not")],
+        [act("x", "c1"), reply("could not")],
         tools=[acts.tool],
-        gate=_asking("act"),
+        gate=asking_gate("act"),
         approve=False,
     )
     result = sequence(stubborn, approve=DEFER).run("move x")
@@ -210,7 +209,7 @@ def test_a_steps_ask_is_refused_when_the_composition_does_not_defer() -> None:
 
 
 def test_a_steps_call_to_a_deferred_tool_pauses_the_composition() -> None:
-    clerk, clerk_model = _agent(
+    clerk, clerk_model = agent(
         "clerk",
         [tool_calls(call_tool("ask_manager", {"question": "Waive?"}, id="q")), reply("waived")],
         tools=[ask_manager],
@@ -225,8 +224,8 @@ def test_a_steps_call_to_a_deferred_tool_pauses_the_composition() -> None:
 
 def test_a_call_id_with_a_slash_is_escaped_in_its_key() -> None:
     acts = Ran()
-    mover, _ = _agent(
-        "mover", [_act("x", "a/b"), reply("moved")], tools=[acts.tool], gate=_asking("act")
+    mover, _ = agent(
+        "mover", [act("x", "a/b"), reply("moved")], tools=[acts.tool], gate=asking_gate("act")
     )
     pipeline = sequence(mover, approve=DEFER)
     paused = pipeline.run("move x")
@@ -242,10 +241,10 @@ def test_a_call_id_with_a_slash_is_escaped_in_its_key() -> None:
 
 def test_resume_takes_exactly_the_waiting_calls_keys_before_anything_runs() -> None:
     acts = Ran()
-    mover, mover_model = _agent(
-        "mover", [_act("x", "c1"), reply("moved")], tools=[acts.tool], gate=_asking("act")
+    mover, mover_model = agent(
+        "mover", [act("x", "c1"), reply("moved")], tools=[acts.tool], gate=asking_gate("act")
     )
-    writer, writer_model = _agent("writer", [reply("wrote")])
+    writer, writer_model = agent("writer", [reply("wrote")])
     pipeline = sequence(mover, writer, approve=DEFER)
     paused = pipeline.run("move x")
     for decisions, results, found in [
@@ -272,9 +271,9 @@ def test_resume_takes_exactly_the_waiting_calls_keys_before_anything_runs() -> N
 
 def test_only_the_composition_that_ran_it_can_resume_it() -> None:
     def build(name: str = "pipeline", writer_name: str = "writer", start: int = 0) -> Composition:
-        script = [_act("x", "c1"), reply("moved")][start:]
-        mover, _ = _agent("mover", script, tools=[Ran().tool], gate=_asking("act"))
-        writer, _ = _agent(writer_name, [reply("wrote")])
+        script = [act("x", "c1"), reply("moved")][start:]
+        mover, _ = agent("mover", script, tools=[Ran().tool], gate=asking_gate("act"))
+        writer, _ = agent(writer_name, [reply("wrote")])
         return sequence(mover, writer, name=name, approve=DEFER)
 
     paused = build().run("move x")
@@ -282,8 +281,8 @@ def test_only_the_composition_that_ran_it_can_resume_it() -> None:
     for other in (build(name="other"), build(writer_name="editor")):
         with pytest.raises(ValueError, match="resume it with the composition that ran it"):
             other.resume(record, decisions={"mover/c1": True})
-    mover, _ = _agent("mover", [reply("never")])
-    writer, _ = _agent("writer", [reply("never")])
+    mover, _ = agent("mover", [reply("never")])
+    writer, _ = agent("writer", [reply("never")])
     with pytest.raises(ValueError, match="resume it with the composition that ran it"):
         parallel(mover, writer, name="pipeline").resume(record, decisions={"mover/c1": True})
     # A new composition built the same way carries it on, from the JSON record.
@@ -295,13 +294,13 @@ def test_only_the_composition_that_ran_it_can_resume_it() -> None:
 
 def test_parallel_branches_that_pause_are_resumed_in_order_then_joined() -> None:
     acts = Ran()
-    pros, _ = _agent(
-        "pros", [_act("p", "c1"), reply("pro")], tools=[acts.tool], gate=_asking("act")
+    pros, _ = agent(
+        "pros", [act("p", "c1"), reply("pro")], tools=[acts.tool], gate=asking_gate("act")
     )
-    cons, _ = _agent(
-        "cons", [_act("c", "c1"), reply("con")], tools=[acts.tool], gate=_asking("act")
+    cons, _ = agent(
+        "cons", [act("c", "c1"), reply("con")], tools=[acts.tool], gate=asking_gate("act")
     )
-    quick, quick_model = _agent("quick", [reply("fast")])
+    quick, quick_model = agent("quick", [reply("fast")])
     store = RecordingStore()
     panel = parallel(pros, cons, quick, approve=DEFER, checkpoints=store)
     paused = panel.run("weigh it")
@@ -331,10 +330,10 @@ def test_parallel_branches_that_pause_are_resumed_in_order_then_joined() -> None
 
 
 def test_a_parallel_with_a_stopped_branch_does_not_pause() -> None:
-    pros, _ = _agent(
-        "pros", [_act("p", "c1"), reply("pro")], tools=[Ran().tool], gate=_asking("act")
+    pros, _ = agent(
+        "pros", [act("p", "c1"), reply("pro")], tools=[Ran().tool], gate=asking_gate("act")
     )
-    cons, _ = _agent("cons", [_act("c", "c2")], tools=[Ran().tool], max_turns=1)
+    cons, _ = agent("cons", [act("c", "c2")], tools=[Ran().tool], max_turns=1)
     result = parallel(pros, cons, approve=DEFER).run("weigh it")
     # A branch that stopped ends the run: there is nothing to carry on.
     assert result.stop_reason == "max_turns" and result.checkpoint is None
@@ -343,9 +342,9 @@ def test_a_parallel_with_a_stopped_branch_does_not_pause() -> None:
 
 def test_a_paused_join_agent_is_carried_on() -> None:
     acts = Ran()
-    pros, pros_model = _agent("pros", [reply("pro")])
-    judge, _ = _agent(
-        "judge", [_act("j", "c1"), reply("judged")], tools=[acts.tool], gate=_asking("act")
+    pros, pros_model = agent("pros", [reply("pro")])
+    judge, _ = agent(
+        "judge", [act("j", "c1"), reply("judged")], tools=[acts.tool], gate=asking_gate("act")
     )
     panel = parallel(pros, join=judge, approve=DEFER)
     paused = panel.run("weigh it")
@@ -357,11 +356,11 @@ def test_a_paused_join_agent_is_carried_on() -> None:
 
 def test_a_loop_round_that_pauses_carries_on_with_its_checks() -> None:
     acts = Ran()
-    worker, model = _agent(
+    worker, model = agent(
         "worker",
-        [_act("x", "c1"), reply("again"), reply("stop now"), reply("never")],
+        [act("x", "c1"), reply("again"), reply("stop now"), reply("never")],
         tools=[acts.tool],
-        gate=_asking("act"),
+        gate=asking_gate("act"),
     )
     rounds = loop(worker, max_iterations=5, until=lambda answer: "stop" in answer, approve=DEFER)
     paused = rounds.run("work")
@@ -376,7 +375,7 @@ def test_a_loop_round_that_pauses_carries_on_with_its_checks() -> None:
 
 def test_an_exit_loop_that_passed_before_a_pause_still_ends_the_loop() -> None:
     acts = Ran()
-    worker, model = _agent(
+    worker, model = agent(
         "worker",
         [
             tool_calls(
@@ -387,7 +386,7 @@ def test_an_exit_loop_that_passed_before_a_pause_still_ends_the_loop() -> None:
             reply("never"),
         ],
         tools=[acts.tool],
-        gate=_asking("act"),
+        gate=asking_gate("act"),
     )
     rounds = loop(worker, max_iterations=3, approve=DEFER)
     paused = rounds.run("work")
@@ -398,10 +397,10 @@ def test_an_exit_loop_that_passed_before_a_pause_still_ends_the_loop() -> None:
 
 
 def test_an_exit_loop_waiting_for_approval_ends_the_loop_once_approved() -> None:
-    worker, model = _agent(
+    worker, model = agent(
         "worker",
         [tool_calls(call_tool(EXIT_LOOP, {}, id="e")), reply("done"), reply("never")],
-        gate=_asking(EXIT_LOOP),
+        gate=asking_gate(EXIT_LOOP),
     )
     rounds = loop(worker, max_iterations=3, approve=DEFER)
     paused = rounds.run("work")
@@ -415,13 +414,13 @@ def test_a_transfer_approved_on_resume_hands_the_conversation_over(transfer_firs
     acts = Ran()
     transfer = call_tool("transfer_to_billing", {}, id="t")
     act = call_tool("act", {"target": "x"}, id="a")
-    triage, triage_model = _agent(
+    triage, triage_model = agent(
         "triage",
         [tool_calls(*((transfer, act) if transfer_first else (act, transfer))), reply("never")],
         tools=[acts.tool],
-        gate=_asking("transfer_to_billing", "act"),
+        gate=asking_gate("transfer_to_billing", "act"),
     )
-    billing, billing_model = _agent("billing", [reply("Billing here: refunded.")])
+    billing, billing_model = agent("billing", [reply("Billing here: refunded.")])
     desk = handoff(triage, to=[billing], approve=DEFER)
     paused = desk.run("I was charged twice.")
     assert [call.key for call in paused.pending] == (
@@ -433,16 +432,16 @@ def test_a_transfer_approved_on_resume_hands_the_conversation_over(transfer_firs
     assert first.stop_reason == "handoff" and len(triage_model.requests) == 1
     # A call after the transfer is answered as not run; one before it runs.
     assert acts.ran == ([] if transfer_first else ["x"])
-    assert _every_call_answered(first.messages)
+    assert every_call_answered(first.messages)
     assert done.output == "Billing here: refunded." and second.agent == "billing"
     assert "I was charged twice." in billing_model.requests[0].messages[-1].text
 
 
 def test_a_handoffs_target_that_pauses_is_carried_on() -> None:
     acts = Ran()
-    triage, _ = _agent("triage", [tool_calls(call_tool("transfer_to_billing", {}, id="t"))])
-    billing, _ = _agent(
-        "billing", [_act("x", "c1"), reply("refunded")], tools=[acts.tool], gate=_asking("act")
+    triage, _ = agent("triage", [tool_calls(call_tool("transfer_to_billing", {}, id="t"))])
+    billing, _ = agent(
+        "billing", [act("x", "c1"), reply("refunded")], tools=[acts.tool], gate=asking_gate("act")
     )
     store = RecordingStore()
     desk = handoff(triage, to=[billing], approve=DEFER, checkpoints=store)
@@ -461,16 +460,16 @@ def test_a_handoffs_target_that_pauses_is_carried_on() -> None:
 
 
 def test_a_resumed_composition_counts_what_it_spent_before_the_pause() -> None:
-    mover, _ = _agent(
+    mover, _ = agent(
         "mover",
         [
             tool_calls(call_tool("act", {"target": "x"}, id="c1"), usage=(40, 0)),
             reply("moved", usage=(40, 0)),
         ],
         tools=[Ran().tool],
-        gate=_asking("act"),
+        gate=asking_gate("act"),
     )
-    editor, editor_model = _agent(
+    editor, editor_model = agent(
         "editor",
         lambda request: tool_calls(("act", {"target": "y"}), usage=(30, 0)),
         tools=[Ran().tool],
@@ -486,17 +485,17 @@ def test_a_resumed_composition_counts_what_it_spent_before_the_pause() -> None:
 
 
 def test_a_paused_steps_taint_is_carried_on_and_never_goes_down() -> None:
-    reader, _ = _agent(
+    reader, _ = agent(
         "reader",
         [
             tool_calls(call_tool("fetch", {"url": "https://example.com"}, id="f")),
-            _act("x", "c1"),
+            act("x", "c1"),
             reply("prices went up"),
         ],
         tools=[fetch, Ran().tool],
-        gate=_asking("act"),
+        gate=asking_gate("act"),
     )
-    writer, _ = _agent("writer", [reply("noted")])
+    writer, _ = agent("writer", [reply("noted")])
     pipeline = sequence(reader, writer, approve=DEFER)
     paused = pipeline.run("read the page")
     assert paused.taint_level is TaintLevel.HIGH and paused.taint_sources == ("fetch",)
@@ -522,15 +521,15 @@ def test_the_checkpoint_is_json_with_its_own_format_and_never_the_deps() -> None
         assert ctx.deps["key"] == secret
         return "noted"
 
-    mover, _ = _agent(
+    mover, _ = agent(
         "mover",
         [
             tool_calls(call_tool("note", {"text": "hello"}, id="n")),
-            _act("x", "c1"),
+            act("x", "c1"),
             reply("moved"),
         ],
         tools=[note, Ran().tool],
-        gate=_asking("act"),
+        gate=asking_gate("act"),
     )
     pipeline = sequence(mover, name="pipeline", approve=DEFER)
     paused = pipeline.run("move x", deps={"key": secret})
@@ -554,18 +553,17 @@ def test_the_checkpoint_is_json_with_its_own_format_and_never_the_deps() -> None
     [step] = record["paused"]
     assert Checkpoint(step["checkpoint"]).pending == paused.steps[0].pending
     assert step["checkpoint"]["format"] == "adapt-agent.checkpoint"
-    # Each waiting call's turn is kept apart from the step's history, which
-    # ends where every call has its answer.
-    assert _every_call_answered(Checkpoint(step["checkpoint"]).state().messages)
+    # Each waiting call's turn is kept apart: the step's history ends with every call answered.
+    assert every_call_answered(Checkpoint(step["checkpoint"]).state().messages)
     assert pipeline.resume(json.loads(text), decisions={"mover/c1": True}, deps={"key": secret})
     with pytest.raises(ValueError, match="version 2 is not supported"):
         CompositionCheckpoint({**record, "version": 2})
 
 
 def test_checkpoints_are_kept_after_each_step_and_forgotten_once_finished() -> None:
-    a, _ = _agent("a", [reply("one")])
-    b, _ = _agent("b", [reply("two")])
-    c, _ = _agent("c", [reply("three")])
+    a, _ = agent("a", [reply("one")])
+    b, _ = agent("b", [reply("two")])
+    c, _ = agent("c", [reply("three")])
     store = RecordingStore()
     result = sequence(a, b, c, checkpoints=store).run("go")
     key = f"checkpoints/{result.run_id}"
@@ -576,7 +574,7 @@ def test_checkpoints_are_kept_after_each_step_and_forgotten_once_finished() -> N
     assert second["position"]["step"] == 2 and [r["agent"] for r in second["results"]] == ["a", "b"]
     assert store.deleted == [key] and store.keys() == []
     # A run with no store keeps nothing anywhere.
-    assert sequence(_agent("d", [reply("x")])[0]).run("go").checkpoint is None
+    assert sequence(agent("d", [reply("x")])[0]).run("go").checkpoint is None
 
 
 def test_a_crash_in_a_later_step_is_resumed_by_a_new_composition_over_the_same_store() -> None:
@@ -604,10 +602,10 @@ def test_a_crash_in_a_later_step_is_resumed_by_a_new_composition_over_the_same_s
         raise RuntimeError("the desk's printer caught fire")
 
     def build(script_b: list[Any], **kw: Any) -> tuple[Composition, ScriptedProvider]:
-        a, a_model = _agent(
+        a, a_model = agent(
             "a", [tool_calls(call_tool("mark", {}, id="m")), reply("one")], tools=[mark]
         )
-        b, _ = _agent("b", script_b, tools=[fetch, scribble, look], **kw)
+        b, _ = agent("b", script_b, tools=[fetch, scribble, look], **kw)
         return sequence(a, b, name="pipeline", checkpoints=store), a_model
 
     store = MemoryStore()
@@ -631,8 +629,7 @@ def test_a_crash_in_a_later_step_is_resumed_by_a_new_composition_over_the_same_s
     assert checkpoint is not None and checkpoint.pending == ()
     result = fresh.resume(checkpoint)
     assert (result.output, result.run_id) == ("two", run_id)
-    # The first step did not run again, and the second started over from the
-    # state as it was once the first had finished, not part-way through.
+    # The first step did not rerun; the second restarted from the state it began with, not mid-way.
     assert a_model.requests == [] and seen == [["a"]]
     assert [step.agent for step in result.steps] == ["a", "b"]
     # The spend before the crash counts, and so does what was read then.
@@ -646,11 +643,11 @@ def test_a_step_that_fails_after_its_resume_keeps_what_it_spent_for_its_own_budg
         raise RuntimeError("the desk's printer caught fire")
 
     def build(script: list[Any], **kw: Any) -> tuple[Composition, ScriptedProvider]:
-        mover, model = _agent(
+        mover, model = agent(
             "mover",
             script,
             tools=[Ran().tool, Ran("boom").tool],
-            gate=_asking("act"),
+            gate=asking_gate("act"),
             budget=Budget(tokens=25),
             **kw,
         )
@@ -682,11 +679,11 @@ def test_a_resumed_steps_run_hooks_follow_the_agents_rules() -> None:
         before_run=lambda ctx, given: calls.append("before") or given,
         after_run=lambda ctx, result: calls.append(f"after {result.stop_reason}"),
     )
-    mover, _ = _agent(
+    mover, _ = agent(
         "mover",
-        [_act("x", "c1"), reply("moved")],
+        [act("x", "c1"), reply("moved")],
         tools=[Ran().tool],
-        gate=_asking("act"),
+        gate=asking_gate("act"),
         hooks=[hooks],
     )
     pipeline = sequence(mover, approve=DEFER)
@@ -699,10 +696,10 @@ def test_a_resumed_steps_run_hooks_follow_the_agents_rules() -> None:
 
 def test_a_resumed_stretch_has_a_trace_of_its_own_with_its_steps_under_it() -> None:
     observer = AgentObserver()
-    mover, _ = _agent(
-        "mover", [_act("x", "c1"), reply("moved")], tools=[Ran().tool], gate=_asking("act")
+    mover, _ = agent(
+        "mover", [act("x", "c1"), reply("moved")], tools=[Ran().tool], gate=asking_gate("act")
     )
-    writer, _ = _agent("writer", [reply("wrote")])
+    writer, _ = agent("writer", [reply("wrote")])
     pipeline = sequence(mover, writer, name="pipeline", approve=DEFER, observer=observer)
     paused = pipeline.run("move x")
     pipeline.resume(paused, decisions={"mover/c1": True})
@@ -720,8 +717,8 @@ def test_a_resumed_stretch_has_a_trace_of_its_own_with_its_steps_under_it() -> N
 
 
 def test_aresume_carries_a_paused_composition_on() -> None:
-    mover, _ = _agent(
-        "mover", [_act("x", "c1"), reply("moved")], tools=[Ran().tool], gate=_asking("act")
+    mover, _ = agent(
+        "mover", [act("x", "c1"), reply("moved")], tools=[Ran().tool], gate=asking_gate("act")
     )
     pipeline = sequence(mover, approve=DEFER)
 

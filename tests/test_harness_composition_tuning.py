@@ -37,7 +37,7 @@ from adapt_agent.harness import (
 )
 from adapt_agent.harness.composition import loop
 from adapt_agent.harness.testing import call_tool, reply, tool_calls
-from adapt_agent.harness.tuning import TuningReport, _worker_factory, tuning_target
+from adapt_agent.harness.tuning import TuningReport, tuning_target, worker_factory
 from adapt_agent.optimization import AgentWorkflow, evaluate_agent
 from adapt_agent.optimization.dataset import GoldenDataset
 from adapt_agent.optimization.evaluation import (
@@ -75,7 +75,7 @@ def lookup_order(order_id: str) -> dict:
     return {"order_id": order_id, "status": ORDERS[order_id]}
 
 
-def _research(request: Any) -> Any:
+def research(request: Any) -> Any:
     """Looks the order up only when told to; otherwise guesses."""
     last = request.messages[-1]
     if last.tool_results:
@@ -87,16 +87,16 @@ def _research(request: Any) -> Any:
     return reply(f"{order_id}: on its way")
 
 
-def _write(request: Any) -> Any:
+def write(request: Any) -> Any:
     order_id, status = request.messages[-1].text.split(": ")
     return reply(f"Order {order_id} is {status}.")
 
 
-def _pipeline(*, tools: list[Any] | None = None, **kw: Any) -> tuple[Composition, Agent, Agent]:
+def make_pipeline(*, tools: list[Any] | None = None, **kw: Any) -> tuple[Composition, Agent, Agent]:
     """researcher -> writer, with ``LOOK`` the researcher's one prompt candidate."""
     researcher = Agent(
         name="researcher",
-        model=ScriptedProvider(_research),
+        model=ScriptedProvider(research),
         system_prompt=PROMPT,
         system_prompt_candidates=[LOOK],
         tools=tools or [lookup_order],
@@ -105,25 +105,25 @@ def _pipeline(*, tools: list[Any] | None = None, **kw: Any) -> tuple[Composition
     )
     writer = Agent(
         name="writer",
-        model=ScriptedProvider(_write),
+        model=ScriptedProvider(write),
         run_log=kw.pop("write_log", None),
         budget=kw.pop("writer_budget", None),
     )
     return sequence(researcher, writer, name="pipeline", **kw), researcher, writer
 
 
-def _rows(orders: list[str] | None = None) -> list[dict[str, Any]]:
+def make_rows(orders: list[str] | None = None) -> list[dict[str, Any]]:
     return [
         {"input": f"Where is order {n}?", "expected": f"Order {n} is {ORDERS[n]}."}
         for n in (orders or list(ORDERS))
     ]
 
 
-def _lines(path: Path) -> list[str]:
+def lines(path: Path) -> list[str]:
     return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
 
 
-def _polish(request: Any) -> Any:
+def polish_once(request: Any) -> Any:
     """One round of a loop: adds a ``+``."""
     return reply(request.messages[-1].text + "+")
 
@@ -139,9 +139,9 @@ def no_prices() -> Iterator[None]:
 
 
 def test_a_composition_is_tuned_in_one_call_and_its_step_prompt_kept(tmp_path: Path) -> None:
-    pipeline, researcher, writer = _pipeline()
+    pipeline, researcher, writer = make_pipeline()
     out = tmp_path / "tuned.yaml"
-    report = pipeline.optimize(_rows(), metrics=["exact_match"], out=out, max_evals=20)
+    report = pipeline.optimize(make_rows(), metrics=["exact_match"], out=out, max_evals=20)
 
     assert isinstance(report, TuningReport)
     assert report.agent == "pipeline" and report.kind == "sequence"
@@ -164,7 +164,7 @@ def test_a_composition_is_tuned_in_one_call_and_its_step_prompt_kept(tmp_path: P
 
 
 def test_a_loops_rounds_are_tuned_with_its_steps() -> None:
-    writer = Agent(name="writer", model=ScriptedProvider(_polish))
+    writer = Agent(name="writer", model=ScriptedProvider(polish_once))
     polish = loop(writer, max_iterations=2, name="polish")
     rows = [{"input": f"draft {i}", "expected": f"draft {i}+++"} for i in range(8)]
     report = polish.optimize(rows, metrics=["exact_match"], max_evals=20)
@@ -174,13 +174,13 @@ def test_a_loops_rounds_are_tuned_with_its_steps() -> None:
 
 
 def test_the_parameters_are_named_by_step() -> None:
-    pipeline, _, _ = _pipeline()
+    pipeline, _, _ = make_pipeline()
     names = [p.name for p in tuning_target(pipeline).parameters]
     assert names == [p.name for p in pipeline.parameters()]
     assert {"researcher.system_prompt", "writer.system_prompt", "writer.model"} <= set(names)
     assert all(name.startswith(("researcher.", "writer.")) for name in names)
 
-    writer = Agent(name="writer", model=ScriptedProvider(_polish))
+    writer = Agent(name="writer", model=ScriptedProvider(polish_once))
     names = [
         p.name for p in tuning_target(loop(writer, max_iterations=2, name="polish")).parameters
     ]
@@ -202,10 +202,10 @@ def test_the_parameters_are_named_by_step() -> None:
 
 def test_max_cost_needs_a_price_for_every_steps_model(no_prices: None) -> None:
     set_model_prices({"scripted": (1.0, 2.0)})
-    pipeline, _, writer = _pipeline()
+    pipeline, _, writer = make_pipeline()
     writer.model_candidates = ["unpriced-model"]
     with pytest.raises(ValueError, match="composition 'pipeline'.*unpriced-model"):
-        pipeline.optimize(_rows(), metrics=["exact_match"], max_cost=1.0)
+        pipeline.optimize(make_rows(), metrics=["exact_match"], max_cost=1.0)
 
 
 # -- the search's runs -----------------------------------------------------------------------
@@ -214,12 +214,12 @@ def test_max_cost_needs_a_price_for_every_steps_model(no_prices: None) -> None:
 def test_the_searchs_runs_are_kept_out_of_every_run_log(tmp_path: Path) -> None:
     research_log, write_log = tmp_path / "research.jsonl", tmp_path / "write.jsonl"
     store = MemoryStore()
-    pipeline, researcher, writer = _pipeline(
+    pipeline, researcher, writer = make_pipeline(
         research_log=RunLog(research_log), write_log=RunLog(write_log), research_store=store
     )
     kept = researcher.run_log, writer.run_log
     pipeline.run("Where is order 1040?")
-    assert len(_lines(research_log)) == 1 and len(_lines(write_log)) == 1
+    assert len(lines(research_log)) == 1 and len(lines(write_log)) == 1
 
     # The composition's own checkpoint store is set aside too.
     own = MemoryStore()
@@ -232,20 +232,20 @@ def test_the_searchs_runs_are_kept_out_of_every_run_log(tmp_path: Path) -> None:
     def own_now() -> Any:
         return pipeline.checkpoints
 
-    report = pipeline.optimize(_rows(), metrics=["exact_match"], max_evals=20, on_trial=look)
+    report = pipeline.optimize(make_rows(), metrics=["exact_match"], max_evals=20, on_trial=look)
     assert report.improved
     assert during and all(seen == (None, None, None, None) for seen in during)
     assert own_now() is own and own.keys() == []
-    assert len(_lines(research_log)) == 1 and len(_lines(write_log)) == 1  # none of the search's
+    assert len(lines(research_log)) == 1 and len(lines(write_log)) == 1  # none of the search's
     assert (researcher.run_log, writer.run_log) == kept and researcher.checkpoints is store
     pipeline.run("Where is order 1041?")
-    assert len(_lines(research_log)) == 2 and len(_lines(write_log)) == 2
+    assert len(lines(research_log)) == 2 and len(lines(write_log)) == 2
 
     def stop(trial: Any) -> None:
         raise KeyboardInterrupt
 
     with pytest.raises(KeyboardInterrupt):
-        pipeline.optimize(_rows(), metrics=["exact_match"], max_evals=20, on_trial=stop)
+        pipeline.optimize(make_rows(), metrics=["exact_match"], max_evals=20, on_trial=stop)
     # Put back however the search ends.
     assert (researcher.run_log, writer.run_log) == kept and researcher.checkpoints is store
 
@@ -274,7 +274,7 @@ def test_deps_reach_every_step_of_every_run_and_factory_copies_log_nothing(
     built: list[tuple[Agent, Agent]] = []
 
     def build() -> Composition:
-        made, researcher, writer = _pipeline(
+        made, researcher, writer = make_pipeline(
             tools=[lookup_order], research_log=RunLog(log), write_log=RunLog(log)
         )
         researcher.system_prompt = LOOK  # every run calls the tool
@@ -284,7 +284,7 @@ def test_deps_reach_every_step_of_every_run_and_factory_copies_log_nothing(
     pipeline = build()
     out = tmp_path / "tuned.yaml"
     report = pipeline.optimize(
-        _rows(),
+        make_rows(),
         metrics=["exact_match"],
         deps=secret,
         out=out,
@@ -297,33 +297,37 @@ def test_deps_reach_every_step_of_every_run_and_factory_copies_log_nothing(
     # The copies agent_factory built ran too, with the deps, and logged nothing.
     assert len(built) == 3
     assert all(r.provider.requests and w.provider.requests for r, w in built[1:])
-    assert _lines(log) == []
+    assert lines(log) == []
     for text in (out.read_text(encoding="utf-8"), json.dumps(report.to_dict(), default=repr)):
         assert "SECRET-DEPS" not in text
 
     # A factory must build a composition like the one tuned.
     with pytest.raises(TypeError, match="harness composition, not Agent"):
-        _worker_factory(lambda: built[0][0], None, like=pipeline)()
+        worker_factory(lambda: built[0][0], None, like=pipeline)()
 
 
 # -- tuned= ----------------------------------------------------------------------------------
 
 
-def _tuned_file(tmp_path: Path) -> Path:
+def tuned_file(tmp_path: Path) -> Path:
     out = tmp_path / "tuned.yaml"
-    assert _pipeline()[0].optimize(_rows(), metrics=["exact_match"], out=out, max_evals=20).improved
+    assert (
+        make_pipeline()[0]
+        .optimize(make_rows(), metrics=["exact_match"], out=out, max_evals=20)
+        .improved
+    )
     return out
 
 
 def test_a_tuned_config_is_applied_when_the_composition_is_built(tmp_path: Path) -> None:
-    out = _tuned_file(tmp_path)
+    out = tuned_file(tmp_path)
     researcher = Agent(
         name="researcher",
-        model=ScriptedProvider(_research),
+        model=ScriptedProvider(research),
         system_prompt=PROMPT,
         tools=[lookup_order],
     )
-    writer = Agent(name="writer", model=ScriptedProvider(_write))
+    writer = Agent(name="writer", model=ScriptedProvider(write))
     pipeline = sequence(researcher, writer, name="pipeline", tuned=out)
     assert researcher.system_prompt == LOOK
     assert pipeline.tuned_config == {"researcher.system_prompt": LOOK}
@@ -339,7 +343,7 @@ def test_each_runner_applies_a_tuned_config_to_its_steps_and_itself(tmp_path: Pa
         "writer:\n  system_prompt: Polish the text.\n",
         encoding="utf-8",
     )
-    writer = Agent(name="writer", model=ScriptedProvider(_polish))
+    writer = Agent(name="writer", model=ScriptedProvider(polish_once))
     polish = loop(writer, max_iterations=2, name="polish", tuned=path)
     assert polish.max_iterations == 3 and writer.system_prompt == "Polish the text."
     assert polish.run("draft").output == "draft+++"
@@ -393,14 +397,14 @@ def test_a_loops_rounds_out_of_bounds_are_refused(tmp_path: Path) -> None:
 
 
 def test_a_drifted_config_warns_and_is_still_applied(tmp_path: Path) -> None:
-    out = _tuned_file(tmp_path)
+    out = tuned_file(tmp_path)
     researcher = Agent(
         name="researcher",
-        model=ScriptedProvider(_research),
+        model=ScriptedProvider(research),
         system_prompt="Another prompt.",
         tools=[lookup_order],
     )
-    writer = Agent(name="writer", model=ScriptedProvider(_write))
+    writer = Agent(name="writer", model=ScriptedProvider(write))
     with pytest.warns(UserWarning, match=r"different baseline"):
         sequence(researcher, writer, name="pipeline", tuned=out)
     assert researcher.system_prompt == LOOK  # applied, and not silently
@@ -412,7 +416,7 @@ def test_a_tuned_step_model_needs_a_price_under_a_cost_budget(
     set_model_prices({"scripted": (1.0, 2.0)})
     path = tmp_path / "tuned.yaml"
     path.write_text("writer:\n  model: unpriced-model\n", encoding="utf-8")
-    pipeline, _, writer = _pipeline(tuned=path)  # no budget, no price needed
+    pipeline, _, writer = make_pipeline(tuned=path)  # no budget, no price needed
     assert writer.model_id == "unpriced-model"
 
     # Under the composition's budget, or under a step agent's own.
@@ -429,13 +433,12 @@ def test_a_tuned_step_model_needs_a_price_under_a_cost_budget(
 
 
 def test_agentworkflow_takes_a_composition_as_one_component() -> None:
-    pipeline, researcher, _ = _pipeline()
+    pipeline, researcher, _ = make_pipeline()
     assert detect(pipeline) == "adapt_harness"
     workflow = AgentWorkflow({"pipeline": pipeline, "shout": str.upper})
     target = workflow.sequence("pipeline", "shout")
     names = {p.name for p in target.parameters}
-    # Prefixed by the component name, as an agent's are; the composition's
-    # own names already start with it, keyed by its own name.
+    # Prefixed by the component name, as an agent's are (its own names already start with it).
     assert {"pipeline.researcher.system_prompt", "pipeline.writer.system_prompt"} <= names
     assert all(name.startswith(("pipeline.researcher.", "pipeline.writer.")) for name in names)
     assert {p.component for p in target.parameters} == {"pipeline"}
@@ -444,7 +447,7 @@ def test_agentworkflow_takes_a_composition_as_one_component() -> None:
     assert researcher.system_prompt == LOOK
     assert target.run("Where is order 1043?") == "ORDER 1043 IS LOST."
 
-    writer = Agent(name="writer", model=ScriptedProvider(_polish))
+    writer = Agent(name="writer", model=ScriptedProvider(polish_once))
     polish = loop(writer, max_iterations=2, name="polish")
     names = {p.name for p in AgentWorkflow({"polish": polish}).sequence("polish").parameters}
     assert {"polish.max_iterations", "polish.writer.system_prompt"} <= names
@@ -453,9 +456,9 @@ def test_agentworkflow_takes_a_composition_as_one_component() -> None:
 
 
 def test_a_workflow_with_a_composition_is_tuned_as_one_target() -> None:
-    pipeline, researcher, _ = _pipeline()
+    pipeline, researcher, _ = make_pipeline()
     target = AgentWorkflow({"pipeline": pipeline, "shout": str.upper}).sequence("pipeline", "shout")
-    rows = [{**row, "expected": row["expected"].upper()} for row in _rows()]
+    rows = [{**row, "expected": row["expected"].upper()} for row in make_rows()]
     optimizer = make_default_optimizer(EvaluationHarness([exact_match()]), max_evals=20)
     result = optimizer.optimize(target, GoldenDataset.from_list(rows))
     assert result.baseline_score == 0.0 and result.best_score == 1.0
@@ -464,7 +467,7 @@ def test_a_workflow_with_a_composition_is_tuned_as_one_target() -> None:
 
 
 def test_the_cli_finds_a_composition_as_it_finds_an_agent() -> None:
-    pipeline, researcher, _ = _pipeline()
+    pipeline, researcher, _ = make_pipeline()
     target = wrap(pipeline)
     names = {p.name for p in target.parameters}
     assert {"agent.researcher.system_prompt", "agent.writer.system_prompt"} <= names
@@ -481,14 +484,14 @@ def refund(order_id: str) -> str:
     raise AssertionError("a deferred tool is never run by the harness")
 
 
-def _refunds(request: Any) -> Any:
+def refunds(request: Any) -> Any:
     if request.messages[-1].tool_results:
         return reply("Refunded.")
     return tool_calls(("refund", {"order_id": "1040"}))
 
 
-def _desk(**kw: Any) -> Agent:
-    return Agent(name="desk", model=ScriptedProvider(_refunds), tools=[refund], **kw)
+def desk(**kw: Any) -> Agent:
+    return Agent(name="desk", model=ScriptedProvider(refunds), tools=[refund], **kw)
 
 
 def quiet(output: Any, expected: Any) -> float:
@@ -500,10 +503,10 @@ ASKS = [{"input": f"Refund order {n}.", "expected": ""} for n in ORDERS]
 
 
 def test_a_paused_run_is_a_failed_row_never_a_finished_one() -> None:
-    paused = _desk().run("Refund order 1040.")
+    paused = desk().run("Refund order 1040.")
     assert paused.stop_reason == "awaiting_approval" and paused.output == ""
 
-    report = evaluate_agent(_desk(), ASKS[:2], metrics=[quiet])
+    report = evaluate_agent(desk(), ASKS[:2], metrics=[quiet])
     assert report.n_errors == 2 and report.aggregate["quiet"] == 0.0
     row, _ = report.results
     assert row.error_type == "RunPausedError" and not row.transient and row.attempts == 1
@@ -515,7 +518,7 @@ def test_a_paused_run_is_a_failed_row_never_a_finished_one() -> None:
 def test_a_paused_run_is_never_retried_or_excused() -> None:
     """Even under a retry policy that would excuse anything."""
     harness = EvaluationHarness([quiet], retry=RetryPolicy(is_transient=lambda exc: True))
-    agent = _desk()
+    agent = desk()
     report = harness.evaluate(agent, GoldenDataset.from_list(ASKS[:1]))
     (row,) = report.results
     assert row.error_type == "RunPausedError" and not row.transient and row.attempts == 1
@@ -523,7 +526,7 @@ def test_a_paused_run_is_never_retried_or_excused() -> None:
 
 
 def test_require_finished_reads_the_class_marker() -> None:
-    paused = _desk().run("Refund order 1040.")
+    paused = desk().run("Refund order 1040.")
     with pytest.raises(RunPausedError, match="waiting on refund"):
         require_finished(paused)
     finished = Agent(name="a", model=ScriptedProvider([reply("Done.")])).run("go")
@@ -538,15 +541,15 @@ def test_require_finished_reads_the_class_marker() -> None:
     with pytest.raises(RunPausedError, match="'p' paused"):
         require_finished(dataclasses.replace(result, stop_reason="awaiting_approval"))
     # A finished one is scored as before.
-    pipeline, researcher, _ = _pipeline()
+    pipeline, researcher, _ = make_pipeline()
     researcher.system_prompt = LOOK
-    report = evaluate_agent(pipeline, _rows(), metrics=["exact_match"])
+    report = evaluate_agent(pipeline, make_rows(), metrics=["exact_match"])
     assert report.n_errors == 0 and report.aggregate["exact_match"] == 1.0
 
 
 def test_the_search_scores_paused_runs_as_failed_and_keeps_no_checkpoint() -> None:
     store = MemoryStore()
-    agent = _desk(checkpoints=store, system_prompt_candidates=["Refund what is asked."])
+    agent = desk(checkpoints=store, system_prompt_candidates=["Refund what is asked."])
     report = agent.optimize(ASKS, metrics=[quiet], max_evals=5)
     assert report.result.baseline_score == 0.0 and not report.improved
     # A paused candidate run is not left waiting in the store for a resumer.
@@ -562,7 +565,7 @@ def test_a_factory_copy_keeps_no_checkpoint_either() -> None:
 
     def build() -> Agent:
         stores.append(MemoryStore())
-        return _desk(checkpoints=stores[-1], system_prompt_candidates=["Refund what is asked."])
+        return desk(checkpoints=stores[-1], system_prompt_candidates=["Refund what is asked."])
 
     build().optimize(ASKS, metrics=[quiet], max_evals=5, agent_factory=build, candidate_workers=2)
     assert len(stores) > 1 and all(store.keys("checkpoints/") == [] for store in stores)
@@ -570,7 +573,7 @@ def test_a_factory_copy_keeps_no_checkpoint_either() -> None:
 
 def test_a_workflow_step_that_pauses_fails_its_row() -> None:
     """The step's text extractor would flatten a paused run to ``""``."""
-    target = AgentWorkflow({"desk": _desk()}).sequence("desk")
+    target = AgentWorkflow({"desk": desk()}).sequence("desk")
     with pytest.raises(RunPausedError):
         target.run("Refund order 1040.")
     report = evaluate_agent(target, ASKS[:2], metrics=[quiet])

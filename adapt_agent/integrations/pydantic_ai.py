@@ -225,7 +225,7 @@ def governance_capability(
         ValueError: On an unknown ``on_tool_violation``.
         ImportError: If ``pydantic_ai`` is not installed.
     """
-    cls = _capability_class()
+    cls = capability_class()
     return cls(
         gate=gate,
         firewall=firewall,
@@ -248,54 +248,24 @@ _CAPABILITY_CLASS: Any = None
 
 
 def __getattr__(name: str) -> Any:
-    # `GovernanceCapability` subclasses a Pydantic AI type, so defining it at
-    # import would import the SDK -- and this package must import without it.
+    """Build ``GovernanceCapability`` on first access.
+
+    It subclasses a Pydantic AI type, so defining it at import would import the
+    SDK -- and this package must import without it.
+    """
     if name == "GovernanceCapability":
-        return _capability_class()
+        return capability_class()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the seam
+def capability_class() -> Any:
+    """Build :class:`GovernanceCapability` on first use, and cache it."""
     global _CAPABILITY_CLASS
     if _CAPABILITY_CLASS is not None:
         return _CAPABILITY_CLASS
+    sdk = _PydanticAI()
 
-    capabilities = optional_import(
-        "pydantic_ai.capabilities", "pydantic-ai", "governance_capability"
-    )
-    exceptions = optional_import("pydantic_ai.exceptions", "pydantic-ai", "governance_capability")
-    messages = optional_import("pydantic_ai.messages", "pydantic-ai", "governance_capability")
-    models = optional_import("pydantic_ai.models", "pydantic-ai", "governance_capability")
-    wrapper = optional_import("pydantic_ai.models.wrapper", "pydantic-ai", "governance_capability")
-    tools = optional_import("pydantic_ai.tools", "pydantic-ai", "governance_capability")
-
-    def _part_types(*names: str) -> tuple[type, ...]:
-        found = (getattr(messages, name, None) for name in names)
-        return tuple(kind for kind in found if isinstance(kind, type))
-
-    # Everything a model reads that the developer did not write: the user's
-    # prompt, and whatever a tool returned -- a function tool (a request part),
-    # or a provider-hosted one such as web search or code execution, whose
-    # return arrives *inside* the model's response and is replayed with the
-    # history. System prompts and instructions are the developer's own.
-    tool_return_parts = _part_types(
-        "BaseToolReturnPart", "ToolReturnPart", "NativeToolReturnPart", "BuiltinToolReturnPart"
-    )
-    hosted_return_parts = _part_types("NativeToolReturnPart", "BuiltinToolReturnPart")
-    untrusted_parts = (
-        messages.UserPromptPart,
-        messages.RetryPromptPart,
-        *tool_return_parts,
-        *_part_types("RetryFeedbackPart", "CompactionPart", "SpeechPart"),
-    )
-    # What the model itself wrote in a response, beyond plain text.
-    authored_parts = (
-        messages.TextPart,
-        *_part_types("ThinkingPart", "CompactionPart", "SpeechPart"),
-    )
-    speech_parts = _part_types("SpeechPart")
-
-    class _ScreenedStreamModel(wrapper.WrapperModel):  # type: ignore[name-defined]
+    class _ScreenedStreamModel(sdk.wrapper.WrapperModel):  # type: ignore[name-defined]
         """Drains a streamed response, screens it, then replays it.
 
         Buffering at the *model* is what makes this sound. Pydantic AI's
@@ -325,340 +295,432 @@ def _capability_class() -> Any:  # noqa: C901 - one class, its hooks are the sea
                 events = [event async for event in live]
                 response = live.get()
             await self._governance._screen_response(response, model_request_parameters)
-            yield models.CompletedStreamedResponse(
+            yield sdk.models.CompletedStreamedResponse(
                 response, model_request_parameters=model_request_parameters, replay_events=events
             )
 
-    class GovernanceCapability(capabilities.AbstractCapability):  # type: ignore[name-defined]
+    class GovernanceCapability(
+        _GovernanceHooks, sdk.capabilities.AbstractCapability  # type: ignore[name-defined]
+    ):
         """ADAPT-Agent governance bound to Pydantic AI's capability hooks.
 
         See :mod:`adapt_agent.integrations.pydantic_ai` for what each hook
         screens, the tool verdict modes, the policy state and streaming.
         """
 
-        def __init__(
-            self,
-            *,
-            gate: GovernanceGate | None = None,
-            firewall: Firewall | None = None,
-            defense: AdversarialDefense | None = None,
-            policy_enforcer: PolicyEnforcer | None = None,
-            block_on_violation: bool = True,
-            agent_id: str = "agent",
-            tool_policy: ToolPolicy | None = None,
-            trusted_roles: Iterable[str] = (),
-            max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
-            on_tool_violation: str = "raise",
-            approvals: bool = True,
-            buffer_streams: bool = True,
-            observer: Any = None,
-            policy_state: Callable[[Any], Mapping[str, Any]] | None = None,
-        ) -> None:
-            if on_tool_violation not in _TOOL_VIOLATION_MODES:
-                raise ValueError(
-                    f"on_tool_violation must be one of {_TOOL_VIOLATION_MODES}, "
-                    f"got {on_tool_violation!r}"
-                )
-            self.gate = build_gate(
-                gate=gate,
-                firewall=firewall,
-                defense=defense,
-                policy_enforcer=policy_enforcer,
-                block_on_violation=block_on_violation,
-                agent_id=agent_id,
-                tool_policy=tool_policy,
-                trusted_roles=trusted_roles,
-                max_scan_seconds=max_scan_seconds,
-                observer=observer,
-            )
-            self.on_tool_violation = on_tool_violation
-            self.approvals = approvals
-            self.buffer_streams = buffer_streams
-            self.observer = observer
-            self.policy_state = policy_state
-            # Per-run state, replaced by `for_run`. Parts are kept (not just their
-            # ids) so a collected part's id can never be reused by a new one.
-            self._screened: dict[int, Any] = {}
-            self._asked: list[ToolDecision] = []
-
-        # -- per-run isolation ------------------------------------------------
-
-        async def for_run(self, ctx: Any) -> Any:
-            # One instance may serve many concurrent runs; what was screened and
-            # what is awaiting approval belong to a single run.
-            fresh = copy.copy(self)
-            fresh._screened = {}
-            fresh._asked = []
-            return fresh
-
-        # -- state ------------------------------------------------------------
-
-        def _state(self, ctx: Any, texts: list[dict[str, Any]]) -> dict[str, Any]:
-            if self.policy_state is not None:
-                extra = {
-                    key: value
-                    for key, value in dict(self.policy_state(ctx)).items()
-                    if isinstance(key, str)
-                }
-            else:
-                extra = deps_state(getattr(ctx, "deps", None))
-            return as_state(texts, **extra)
-
-        # -- run --------------------------------------------------------------
-
-        async def on_run_error(self, ctx: Any, *, error: BaseException) -> Any:
-            # An ask was raised but nothing can pause: Pydantic AI aborts with a
-            # configuration error. The tool did not run, so this already failed
-            # closed -- re-raise it as the security refusal it is, so the caller
-            # can see the threats. (`on_run_error`, not `wrap_run`: Pydantic AI
-            # keeps the original error when `wrap_run` raises a different one.)
-            if not isinstance(error, exceptions.UserError) or not self._asked:
-                raise error
-            threats = [t for decision in self._asked for t in decision.threats]
-            raise SecurityBlockedError(
-                f"{self._asked[0].reason} This run cannot pause for approval: add "
-                "DeferredToolRequests to the agent's output_type (or use a "
-                "HandleDeferredToolCalls capability), or pass approvals=False.",
-                threats,
-            ) from error
-
-        # -- model requests ---------------------------------------------------
-
-        async def wrap_model_request(self, ctx: Any, *, request_context: Any, handler: Any) -> Any:
-            with traced(self.observer, self.gate.agent_id, "pydantic_ai.model_request"):
-                return await handler(request_context)
-
-        async def before_model_request(self, ctx: Any, request_context: Any) -> Any:
-            # `{"role", "content"}` dicts -- the shape the adapter hands policy
-            # too, so a rule like `state['messages'][0]['content']` reads the same
-            # through either binding instead of failing to evaluate (and, under
-            # a fail-closed enforcer, blocking every request).
-            texts: list[dict[str, Any]] = []
-            pending: list[Any] = []
-            for message in request_context.messages:
-                for part in getattr(message, "parts", ()):
-                    if not isinstance(part, untrusted_parts) or id(part) in self._screened:
-                        continue
-                    pending.append(part)
-                    content = _part_content(part)
-                    # A RetryPromptPart's non-string content is Pydantic's own
-                    # validation report on the model's arguments, not new input.
-                    if isinstance(part, messages.RetryPromptPart) and not isinstance(content, str):
-                        continue
-                    role = "user" if isinstance(part, messages.UserPromptPart) else "tool"
-                    texts.append({"role": role, "content": content})
-            # Policy runs on every request, even with nothing new to screen: a
-            # tool may have changed `deps` since the last one. Off the event
-            # loop: a scan of a long tool return is CPU work.
-            state = self._state(ctx, texts)
-            await asyncio.to_thread(self.gate.review_input, texts, state=state)
-            await self._withdraw_refused_hosted_tools(ctx, request_context)
-            # Remembered only once the review has passed: a scan that was
-            # cancelled or failed must be repeated, not taken as a pass.
-            for part in pending:
-                self._screened[id(part)] = part
-            return request_context
-
-        async def _withdraw_refused_hosted_tools(self, ctx: Any, request_context: Any) -> None:
-            """Take the hosted tools the gate would not let run out of the request.
-
-            A provider-hosted tool is called and answered inside the model
-            request: there is no call to refuse later. What can be decided is
-            whether the model is offered the tool at all, so the tool policy and
-            the tool-scoped rules are applied to its name here. An ``ask`` has
-            nothing to pause, and is a refusal.
-            """
-            parameters: Any = getattr(request_context, "model_request_parameters", None)
-            field = next(
-                (
-                    name
-                    for name in ("native_tools", "builtin_tools")
-                    if getattr(parameters, name, None)
-                ),
-                None,
-            )
-            if field is None or not _is_dataclass_instance(parameters):
-                return
-            offered = list(getattr(parameters, field))
-            state = self._state(ctx, [])
-
-            def judge() -> list[ToolDecision]:
-                return [
-                    self.gate.check_tool_call(_hosted_tool_name(tool), {}, state=state)
-                    for tool in offered
-                ]
-
-            kept = []
-            for tool, decision in zip(offered, await asyncio.to_thread(judge), strict=True):
-                self._observe(decision)
-                if decision.resolve(approvals_supported=False) != "block":
-                    kept.append(tool)
-            if len(kept) != len(offered):
-                request_context.model_request_parameters = dataclasses.replace(
-                    parameters, **{field: kept}
-                )
-
-        async def after_model_request(
-            self, ctx: Any, *, request_context: Any, response: Any
-        ) -> Any:
-            await self._review_response(response, [])
-            return response
-
-        async def _review_response(self, response: Any, extra: list[Any]) -> None:
-            """Screen one model response: what it wrote, and what hosted tools fed it.
-
-            A provider-hosted tool (web search, code execution, a hosted MCP
-            server) runs inside the model request, so no tool hook ever sees
-            it; its return part is the first -- and only -- place the content
-            is visible. It is screened as the tool result it is. The model has
-            already read it, so a block here ends the run rather than
-            preventing the read; ``on_tool_violation="refuse"`` cannot apply.
-            """
-            authored = [*_response_texts(response), *extra]
-            hosted = [
-                part
-                for part in response.parts
-                if isinstance(part, hosted_return_parts) and id(part) not in self._screened
-            ]
-
-            def review() -> list[ToolDecision]:
-                self.gate.review_output(authored)
-                return [
-                    self.gate.check_tool_result(
-                        str(getattr(part, "tool_name", "") or "hosted_tool"),
-                        getattr(part, "content", None),
-                    )
-                    for part in hosted
-                ]
-
-            for part, decision in zip(hosted, await asyncio.to_thread(review), strict=True):
-                self._observe(decision)
-                if decision.blocked:
-                    raise SecurityBlockedError(decision.reason, list(decision.threats))
-                self._screened[id(part)] = part
+        _pai = sdk
 
         def get_wrapper_model(self, model: Any) -> Any:
             return _ScreenedStreamModel(model, self) if self.buffer_streams else None
 
-        async def _screen_response(self, response: Any, parameters: Any) -> None:
-            output_tools = {tool.name for tool in getattr(parameters, "output_tools", ())}
-            await self._review_response(
-                response,
-                [
-                    part.args
-                    for part in response.parts
-                    if isinstance(part, messages.ToolCallPart) and part.tool_name in output_tools
-                ],
-            )
-
-        # -- output -----------------------------------------------------------
-
-        async def after_output_validate(self, ctx: Any, *, output_context: Any, output: Any) -> Any:
-            # Plain text was screened at `after_model_request`; a deferred-request
-            # bundle is not an answer (its calls are screened when they run).
-            if not isinstance(output, (str, tools.DeferredToolRequests)):
-                await asyncio.to_thread(self.gate.review_output, output)
-            return output
-
-        # -- tools ------------------------------------------------------------
-
-        async def wrap_tool_execute(
-            self, ctx: Any, *, call: Any, tool_def: Any, args: Any, handler: Any
-        ) -> Any:
-            with traced(self.observer, self.gate.agent_id, f"pydantic_ai.tool:{tool_def.name}"):
-                return await handler(args)
-
-        async def before_tool_execute(
-            self, ctx: Any, *, call: Any, tool_def: Any, args: Any
-        ) -> Any:
-            decision = await asyncio.to_thread(
-                self.gate.check_tool_call, tool_def.name, args, state=self._state(ctx, [])
-            )
-            self._observe(decision)
-            action = decision.resolve(approvals_supported=self.approvals)
-            if action == "ask":
-                # Set only by the caller's DeferredToolResults on resume; the
-                # model cannot forge it. It satisfies the ask and nothing else:
-                # this call was re-screened above and a block still blocks.
-                if getattr(ctx, "tool_call_approved", False):
-                    return args
-                self._asked.append(decision)
-                raise exceptions.ApprovalRequired(
-                    metadata={
-                        "adapt_agent": {
-                            "reason": decision.reason,
-                            "threats": list(decision.threats),
-                            "agent_id": decision.agent_id,
-                        }
-                    }
-                )
-            if action == "block":
-                self._refuse(decision)
-            return args
-
-        async def after_tool_execute(
-            self, ctx: Any, *, call: Any, tool_def: Any, args: Any, result: Any
-        ) -> Any:
-            decision = await asyncio.to_thread(
-                self.gate.check_tool_result,
-                tool_def.name,
-                with_rendering(result),
-                state=self._state(ctx, []),
-            )
-            self._observe(decision)
-            if decision.blocked:
-                self._refuse(decision)
-            return result
-
-        def _refuse(self, decision: ToolDecision) -> None:
-            if self.on_tool_violation == "refuse":
-                raise exceptions.ToolFailed(decision.reason)
-            raise SecurityBlockedError(decision.reason, list(decision.threats))
-
-        def _observe(self, decision: ToolDecision) -> None:
-            log = getattr(self.observer, "log", None)
-            if not decision.threats or not callable(log):
-                return
-            log(
-                "warning",
-                decision.reason,
-                decision.agent_id,
-                {
-                    "action": decision.action,
-                    "tool": decision.tool_name,
-                    "threats": list(decision.threats),
-                    "report_only": decision.report_only,
-                },
-            )
-
-    def _is_dataclass_instance(value: Any) -> bool:
-        return dataclasses.is_dataclass(value) and not isinstance(value, type)
-
-    def _hosted_tool_name(tool: Any) -> str:
-        # `unique_id` is the tool's kind ("web_search"), or the kind and an id
-        # where several may be offered ("mcp_server:docs").
-        return str(getattr(tool, "unique_id", None) or getattr(tool, "kind", None) or "hosted_tool")
-
-    def _part_content(part: Any) -> Any:
-        if isinstance(part, speech_parts):
-            return getattr(part, "transcript", None)
-        return getattr(part, "content", None)
-
-    def _response_texts(response: Any) -> list[Any]:
-        # Text, and the rest of what the model wrote: thinking (returned to the
-        # caller and replayed to the model), a compaction summary, a spoken
-        # transcript. Binary file parts carry no text and are not screened.
-        return [
-            content
-            for part in response.parts
-            if isinstance(part, authored_parts)
-            and isinstance(content := _part_content(part), str)
-            and content
-        ]
-
     GovernanceCapability.__module__ = __name__
     _CAPABILITY_CLASS = GovernanceCapability
     return GovernanceCapability
+
+
+class _PydanticAI:
+    """The Pydantic AI modules the capability uses, and the message parts it screens.
+
+    ``untrusted_parts`` is everything a model reads that the developer did not
+    write: the user's prompt, and whatever a tool returned -- a function tool (a
+    request part), or a provider-hosted one such as web search or code
+    execution, whose return arrives *inside* the model's response and is
+    replayed with the history. System prompts and instructions are the
+    developer's own. ``authored_parts`` is what the model itself wrote in a
+    response, beyond plain text.
+    """
+
+    def __init__(self) -> None:
+        self.capabilities = optional_import(
+            "pydantic_ai.capabilities", "pydantic-ai", "governance_capability"
+        )
+        self.exceptions = optional_import(
+            "pydantic_ai.exceptions", "pydantic-ai", "governance_capability"
+        )
+        self.messages = optional_import(
+            "pydantic_ai.messages", "pydantic-ai", "governance_capability"
+        )
+        self.models = optional_import("pydantic_ai.models", "pydantic-ai", "governance_capability")
+        self.wrapper = optional_import(
+            "pydantic_ai.models.wrapper", "pydantic-ai", "governance_capability"
+        )
+        self.tools = optional_import("pydantic_ai.tools", "pydantic-ai", "governance_capability")
+        tool_return_parts = self.part_types(
+            "BaseToolReturnPart", "ToolReturnPart", "NativeToolReturnPart", "BuiltinToolReturnPart"
+        )
+        self.hosted_return_parts = self.part_types("NativeToolReturnPart", "BuiltinToolReturnPart")
+        self.untrusted_parts = (
+            self.messages.UserPromptPart,
+            self.messages.RetryPromptPart,
+            *tool_return_parts,
+            *self.part_types("RetryFeedbackPart", "CompactionPart", "SpeechPart"),
+        )
+        self.authored_parts = (
+            self.messages.TextPart,
+            *self.part_types("ThinkingPart", "CompactionPart", "SpeechPart"),
+        )
+        self.speech_parts = self.part_types("SpeechPart")
+
+    def part_types(self, *names: str) -> tuple[type, ...]:
+        """The message part classes of these names that this Pydantic AI version has."""
+        found = (getattr(self.messages, name, None) for name in names)
+        return tuple(kind for kind in found if isinstance(kind, type))
+
+    def part_content(self, part: Any) -> Any:
+        """The text of a part: a spoken part's transcript, otherwise its content."""
+        if isinstance(part, self.speech_parts):
+            return getattr(part, "transcript", None)
+        return getattr(part, "content", None)
+
+    def response_texts(self, response: Any) -> list[Any]:
+        """Everything the model wrote in a response that has text to screen.
+
+        Text, and the rest of what the model wrote: thinking (returned to the
+        caller and replayed to the model), a compaction summary, a spoken
+        transcript. Binary file parts carry no text and are not screened.
+        """
+        return [
+            content
+            for part in response.parts
+            if isinstance(part, self.authored_parts)
+            and isinstance(content := self.part_content(part), str)
+            and content
+        ]
+
+
+class _GovernanceHooks:
+    """The hooks of ``GovernanceCapability``, defined without importing Pydantic AI.
+
+    :func:`capability_class` mixes this into a subclass of Pydantic AI's
+    ``AbstractCapability`` on first use, and sets ``_pai`` there.
+    """
+
+    _pai: _PydanticAI
+
+    def __init__(
+        self,
+        *,
+        gate: GovernanceGate | None = None,
+        firewall: Firewall | None = None,
+        defense: AdversarialDefense | None = None,
+        policy_enforcer: PolicyEnforcer | None = None,
+        block_on_violation: bool = True,
+        agent_id: str = "agent",
+        tool_policy: ToolPolicy | None = None,
+        trusted_roles: Iterable[str] = (),
+        max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
+        on_tool_violation: str = "raise",
+        approvals: bool = True,
+        buffer_streams: bool = True,
+        observer: Any = None,
+        policy_state: Callable[[Any], Mapping[str, Any]] | None = None,
+    ) -> None:
+        if on_tool_violation not in _TOOL_VIOLATION_MODES:
+            raise ValueError(
+                f"on_tool_violation must be one of {_TOOL_VIOLATION_MODES}, "
+                f"got {on_tool_violation!r}"
+            )
+        self.gate = build_gate(
+            gate=gate,
+            firewall=firewall,
+            defense=defense,
+            policy_enforcer=policy_enforcer,
+            block_on_violation=block_on_violation,
+            agent_id=agent_id,
+            tool_policy=tool_policy,
+            trusted_roles=trusted_roles,
+            max_scan_seconds=max_scan_seconds,
+            observer=observer,
+        )
+        self.on_tool_violation = on_tool_violation
+        self.approvals = approvals
+        self.buffer_streams = buffer_streams
+        self.observer = observer
+        self.policy_state = policy_state
+        # Per-run state, replaced by `for_run`.
+        self._screened: dict[int, Any] = {}
+        self._asked: list[ToolDecision] = []
+
+    # -- per-run isolation ----------------------------------------------------
+
+    async def for_run(self, ctx: Any) -> Any:
+        """A copy of this capability with its own per-run state.
+
+        One instance may serve many concurrent runs; what was screened and what
+        is awaiting approval belong to a single run. Screened parts are kept,
+        not just their ids, so a collected part's id can never be reused by a
+        new one.
+        """
+        fresh = copy.copy(self)
+        fresh._screened = {}
+        fresh._asked = []
+        return fresh
+
+    # -- state ----------------------------------------------------------------
+
+    def _state(self, ctx: Any, texts: list[dict[str, Any]]) -> dict[str, Any]:
+        if self.policy_state is not None:
+            extra = {
+                key: value
+                for key, value in dict(self.policy_state(ctx)).items()
+                if isinstance(key, str)
+            }
+        else:
+            extra = deps_state(getattr(ctx, "deps", None))
+        return as_state(texts, **extra)
+
+    # -- run ------------------------------------------------------------------
+
+    async def on_run_error(self, ctx: Any, *, error: BaseException) -> Any:
+        """Re-raise an ask that nothing could pause for as a security refusal.
+
+        An ask was raised but nothing can pause: Pydantic AI aborts with a
+        configuration error. The tool did not run, so this already failed
+        closed; it is re-raised as the security refusal it is, so the caller
+        can see the threats. This is ``on_run_error``, not ``wrap_run``:
+        Pydantic AI keeps the original error when ``wrap_run`` raises a
+        different one.
+        """
+        if not isinstance(error, self._pai.exceptions.UserError) or not self._asked:
+            raise error
+        threats = [t for decision in self._asked for t in decision.threats]
+        raise SecurityBlockedError(
+            f"{self._asked[0].reason} This run cannot pause for approval: add "
+            "DeferredToolRequests to the agent's output_type (or use a "
+            "HandleDeferredToolCalls capability), or pass approvals=False.",
+            threats,
+        ) from error
+
+    # -- model requests -------------------------------------------------------
+
+    async def wrap_model_request(self, ctx: Any, *, request_context: Any, handler: Any) -> Any:
+        with traced(self.observer, self.gate.agent_id, "pydantic_ai.model_request"):
+            return await handler(request_context)
+
+    async def before_model_request(self, ctx: Any, request_context: Any) -> Any:
+        """Screen, as input, what reaches the model that this run has not screened yet.
+
+        Policy runs on every request, even with nothing new to screen: a tool
+        may have changed ``deps`` since the last one. The review runs off the
+        event loop, as a scan of a long tool return is CPU work. Parts are
+        remembered only once the review has passed: a scan that was cancelled
+        or failed must be repeated, not taken as a pass.
+        """
+        texts, pending = self._unscreened_input(request_context)
+        state = self._state(ctx, texts)
+        await asyncio.to_thread(self.gate.review_input, texts, state=state)
+        await self._withdraw_refused_hosted_tools(ctx, request_context)
+        for part in pending:
+            self._screened[id(part)] = part
+        return request_context
+
+    def _unscreened_input(self, request_context: Any) -> tuple[list[dict[str, Any]], list[Any]]:
+        """The untrusted parts of a request not yet screened, and their texts to review.
+
+        The texts are ``{"role", "content"}`` dicts -- the shape the adapter
+        hands policy too, so a rule like ``state['messages'][0]['content']``
+        reads the same through either binding instead of failing to evaluate
+        (and, under a fail-closed enforcer, blocking every request). A
+        ``RetryPromptPart``'s non-string content is Pydantic's own validation
+        report on the model's arguments, not new input, so it has no text here.
+        """
+        messages = self._pai.messages
+        texts: list[dict[str, Any]] = []
+        pending: list[Any] = []
+        for message in request_context.messages:
+            for part in getattr(message, "parts", ()):
+                if not isinstance(part, self._pai.untrusted_parts) or id(part) in self._screened:
+                    continue
+                pending.append(part)
+                content = self._pai.part_content(part)
+                if isinstance(part, messages.RetryPromptPart) and not isinstance(content, str):
+                    continue
+                role = "user" if isinstance(part, messages.UserPromptPart) else "tool"
+                texts.append({"role": role, "content": content})
+        return texts, pending
+
+    async def _withdraw_refused_hosted_tools(self, ctx: Any, request_context: Any) -> None:
+        """Take the hosted tools the gate would not let run out of the request.
+
+        A provider-hosted tool is called and answered inside the model
+        request: there is no call to refuse later. What can be decided is
+        whether the model is offered the tool at all, so the tool policy and
+        the tool-scoped rules are applied to its name here. An ``ask`` has
+        nothing to pause, and is a refusal.
+        """
+        parameters: Any = getattr(request_context, "model_request_parameters", None)
+        field = next(
+            (name for name in ("native_tools", "builtin_tools") if getattr(parameters, name, None)),
+            None,
+        )
+        if field is None or not is_dataclass_instance(parameters):
+            return
+        offered = list(getattr(parameters, field))
+        state = self._state(ctx, [])
+
+        def judge() -> list[ToolDecision]:
+            return [
+                self.gate.check_tool_call(hosted_tool_name(tool), {}, state=state)
+                for tool in offered
+            ]
+
+        kept = []
+        for tool, decision in zip(offered, await asyncio.to_thread(judge), strict=True):
+            self._observe(decision)
+            if decision.resolve(approvals_supported=False) != "block":
+                kept.append(tool)
+        if len(kept) != len(offered):
+            request_context.model_request_parameters = dataclasses.replace(
+                parameters, **{field: kept}
+            )
+
+    async def after_model_request(self, ctx: Any, *, request_context: Any, response: Any) -> Any:
+        await self._review_response(response, [])
+        return response
+
+    async def _review_response(self, response: Any, extra: list[Any]) -> None:
+        """Screen one model response: what it wrote, and what hosted tools fed it.
+
+        A provider-hosted tool (web search, code execution, a hosted MCP
+        server) runs inside the model request, so no tool hook ever sees
+        it; its return part is the first -- and only -- place the content
+        is visible. It is screened as the tool result it is. The model has
+        already read it, so a block here ends the run rather than
+        preventing the read; ``on_tool_violation="refuse"`` cannot apply.
+        """
+        authored = [*self._pai.response_texts(response), *extra]
+        hosted = [
+            part
+            for part in response.parts
+            if isinstance(part, self._pai.hosted_return_parts) and id(part) not in self._screened
+        ]
+
+        def review() -> list[ToolDecision]:
+            self.gate.review_output(authored)
+            return [
+                self.gate.check_tool_result(
+                    str(getattr(part, "tool_name", "") or "hosted_tool"),
+                    getattr(part, "content", None),
+                )
+                for part in hosted
+            ]
+
+        for part, decision in zip(hosted, await asyncio.to_thread(review), strict=True):
+            self._observe(decision)
+            if decision.blocked:
+                raise SecurityBlockedError(decision.reason, list(decision.threats))
+            self._screened[id(part)] = part
+
+    async def _screen_response(self, response: Any, parameters: Any) -> None:
+        output_tools = {tool.name for tool in getattr(parameters, "output_tools", ())}
+        await self._review_response(
+            response,
+            [
+                part.args
+                for part in response.parts
+                if isinstance(part, self._pai.messages.ToolCallPart)
+                and part.tool_name in output_tools
+            ],
+        )
+
+    # -- output ---------------------------------------------------------------
+
+    async def after_output_validate(self, ctx: Any, *, output_context: Any, output: Any) -> Any:
+        """Screen a structured output.
+
+        Plain text was screened at ``after_model_request``; a deferred-request
+        bundle is not an answer (its calls are screened when they run).
+        """
+        if not isinstance(output, (str, self._pai.tools.DeferredToolRequests)):
+            await asyncio.to_thread(self.gate.review_output, output)
+        return output
+
+    # -- tools ----------------------------------------------------------------
+
+    async def wrap_tool_execute(
+        self, ctx: Any, *, call: Any, tool_def: Any, args: Any, handler: Any
+    ) -> Any:
+        with traced(self.observer, self.gate.agent_id, f"pydantic_ai.tool:{tool_def.name}"):
+            return await handler(args)
+
+    async def before_tool_execute(self, ctx: Any, *, call: Any, tool_def: Any, args: Any) -> Any:
+        """Check a call's validated arguments before the tool runs.
+
+        An ask is satisfied by ``ctx.tool_call_approved``, which only the
+        caller's ``DeferredToolResults`` sets, on resume; the model cannot
+        forge it. It satisfies the ask and nothing else: the call has just been
+        screened again, and a block still blocks.
+        """
+        decision = await asyncio.to_thread(
+            self.gate.check_tool_call, tool_def.name, args, state=self._state(ctx, [])
+        )
+        self._observe(decision)
+        action = decision.resolve(approvals_supported=self.approvals)
+        if action == "ask":
+            if getattr(ctx, "tool_call_approved", False):
+                return args
+            self._asked.append(decision)
+            raise self._pai.exceptions.ApprovalRequired(
+                metadata={
+                    "adapt_agent": {
+                        "reason": decision.reason,
+                        "threats": list(decision.threats),
+                        "agent_id": decision.agent_id,
+                    }
+                }
+            )
+        if action == "block":
+            self._refuse(decision)
+        return args
+
+    async def after_tool_execute(
+        self, ctx: Any, *, call: Any, tool_def: Any, args: Any, result: Any
+    ) -> Any:
+        decision = await asyncio.to_thread(
+            self.gate.check_tool_result,
+            tool_def.name,
+            with_rendering(result),
+            state=self._state(ctx, []),
+        )
+        self._observe(decision)
+        if decision.blocked:
+            self._refuse(decision)
+        return result
+
+    def _refuse(self, decision: ToolDecision) -> None:
+        if self.on_tool_violation == "refuse":
+            raise self._pai.exceptions.ToolFailed(decision.reason)
+        raise SecurityBlockedError(decision.reason, list(decision.threats))
+
+    def _observe(self, decision: ToolDecision) -> None:
+        log = getattr(self.observer, "log", None)
+        if not decision.threats or not callable(log):
+            return
+        log(
+            "warning",
+            decision.reason,
+            decision.agent_id,
+            {
+                "action": decision.action,
+                "tool": decision.tool_name,
+                "threats": list(decision.threats),
+                "report_only": decision.report_only,
+            },
+        )
+
+
+def is_dataclass_instance(value: Any) -> bool:
+    """Whether ``value`` is a dataclass instance (not a dataclass type)."""
+    return dataclasses.is_dataclass(value) and not isinstance(value, type)
+
+
+def hosted_tool_name(tool: Any) -> str:
+    """The name a provider-hosted tool is judged by.
+
+    ``unique_id`` is the tool's kind (``"web_search"``), or the kind and an id
+    where several may be offered (``"mcp_server:docs"``).
+    """
+    return str(getattr(tool, "unique_id", None) or getattr(tool, "kind", None) or "hosted_tool")
 
 
 def governance_output_validator(
@@ -706,7 +768,7 @@ def governance_output_validator(
         trusted_roles=trusted_roles,
         max_scan_seconds=max_scan_seconds,
     )
-    _reject_unsupported(resolved)
+    reject_unsupported(resolved)
 
     def adapt_governance_validator(output: Any) -> Any:
         resolved.review_output(output)
@@ -715,7 +777,7 @@ def governance_output_validator(
     return adapt_governance_validator
 
 
-def _reject_unsupported(gate: GovernanceGate) -> None:
+def reject_unsupported(gate: GovernanceGate) -> None:
     """Refuse the controls an output validator cannot honour.
 
     An output validator sees only the result, so three of the gate's controls
@@ -801,8 +863,7 @@ def install_governance(
     return agent
 
 
-# `GovernanceCapability` is reachable as an attribute (built on first access)
-# but deliberately not listed: a star-import would then import the SDK.
+# `GovernanceCapability` is left out on purpose: a star-import would import the SDK.
 __all__ = [
     "deps_state",
     "governance_capability",

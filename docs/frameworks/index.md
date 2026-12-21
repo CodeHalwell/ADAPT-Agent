@@ -4,6 +4,8 @@ ADAPT-Agent governs and optimizes agents built with seven frameworks. Each guide
 below is a self-contained walkthrough, from a tiny guarded agent to a governed,
 optimized multi-agent system, with runnable offline examples under
 [`examples/<framework>/`](https://github.com/CodeHalwell/ADAPT-Agent/tree/main/examples).
+Not using a framework? The experimental [agent harness](../harness.md) runs the
+agent loop itself, behind the same gate.
 
 Every framework gets the same three things:
 
@@ -26,7 +28,10 @@ Every framework gets the same three things:
 The bindings and the adapter can share one gate (`gate=adapter.gate`, or a
 `GovernanceGate` you build), so the same `Firewall`, `AdversarialDefense`,
 `PolicyEnforcer` and `ToolPolicy` decide in both. Put the tool policy on the gate
-you share: a factory given `gate=` takes only `agent_id` besides it.
+you share: a factory given `gate=` refuses any other control beside it, so of the
+gate's own settings only `agent_id` can be changed there. Without `gate=`, every
+factory in the table below also takes the gate's `trusted_roles=` and
+`max_scan_seconds=` (see [Framework Adapters](../adapters.md)).
 
 ## The native bindings at a glance
 
@@ -67,10 +72,10 @@ The floors are the versions `pyproject.toml` declares: for each framework, the
 lowest release at which the whole test suite passes against it, found by
 bisecting its releases. Below a floor the binding does not hold (a blocked
 streamed answer is still delivered on older Pydantic AI, a denied MCP tool call
-goes through on older OpenAI Agents), so the extra refuses to install there. The
-CI job that installs each framework at its floor (`frameworks-floor`) stays
-non-blocking until it has been seen green; the guides are written against the
-latest releases. Install **one framework per environment**: they
+goes through on older OpenAI Agents), so the extra refuses to install there. A
+blocking CI job (`frameworks-floor`) installs each framework at its floor and
+runs the test suite against it; the guides are written against the latest
+releases. Install **one framework per environment**: they
 constrain each other's dependencies, and `adapt-agent[all]` leaves CrewAI out for
 that reason.
 
@@ -116,10 +121,15 @@ Every binding and adapter reports the same threat labels (on
 | `firewall` | a blocked pattern, custom filter or length cap of the `Firewall` |
 | `prompt_injection`, `jailbreak`, `role_spoofing`, `custom_pattern` | `AdversarialDefense` |
 | `content_too_long` | `AdversarialDefense` input over its `max_content_length` (nothing scanned) |
+| `encoded_content_unscanned` | `AdversarialDefense` input holding more encoded text (base64, hex, percent-encoding) than its decoder reads |
+| `classifier`, `classifier_error` | the `classifier` given to `AdversarialDefense` judged the text an attack, or raised, timed out or gave no usable verdict |
 | `unscannable` | content the gate could not fully walk (too deep, too many nodes, an unreadable object) -- blocked rather than passed unseen |
 | `payload_too_large` | a payload over the gate's `max_payload_chars` budget |
+| `scan_timeout` | a payload the gate could not finish scanning within `max_scan_seconds` (30 by default) |
 | `policy:<rule>` | a `block` (or, on a tool call, `require_approval`) policy rule |
+| `policy:error` | a policy handler raised while the gate judged a tool call |
 | `tool:denied:<name>`, `tool:not_allowed:<name>`, `tool:approval:<name>` | the `ToolPolicy` deny list, allow-list and approval list |
+| `tool:invalid_name` | a tool call whose name is not a string, or holds characters that cannot be seen |
 
 ## The adapters
 
@@ -131,7 +141,7 @@ Every binding and adapter reports the same threat labels (on
 | Pydantic AI | `PydanticAIAdapter` | an `Agent` (`.run_sync` / `.run`) |
 | CrewAI | `CrewAIAdapter` | a `Crew` (`.kickoff` / `.akickoff`) |
 | OpenAI Agents SDK | `OpenAIAgentsAdapter` | an `Agent`, driven through `Runner` |
-| Claude Agent SDK | `ClaudeAgentSDKAdapter` | the SDK's `query` function |
+| Claude Agent SDK | `ClaudeAgentSDKAdapter` | the SDK's `query` function, or a connected `ClaudeSDKClient` |
 
 An adapter forwards extra keyword arguments of `execute(input, **run_kwargs)` /
 `aexecute(...)` to the framework's run method. With pre-middleware configured it

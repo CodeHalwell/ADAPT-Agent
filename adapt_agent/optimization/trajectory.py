@@ -47,9 +47,7 @@ from typing import Any
 from .extractors import ToolCall, Trajectory, extract_trajectory
 from .metrics import Metric, get_metric, metric_factory, register_metric
 
-#: The raw (pre-extraction) agent result for the row being scored. Set by the
-#: harness around scoring; a ContextVar so concurrent rows -- threads, and
-#: ``asyncio.to_thread`` workers, which copy the context -- each see their own.
+#: The raw result of the row being scored; a ContextVar, so concurrent rows each see their own.
 _RAW_OUTPUT: contextvars.ContextVar[Any] = contextvars.ContextVar("adapt_eval_raw_output")
 _TRAJECTORY_CACHE: contextvars.ContextVar[dict[int, Trajectory]] = contextvars.ContextVar(
     "adapt_eval_trajectory_cache"
@@ -98,13 +96,13 @@ _MISSING = object()
 # -- reading expectations ------------------------------------------------------
 
 
-def _meta(example: Any) -> Mapping[str, Any]:
+def metadata_of(example: Any) -> Mapping[str, Any]:
     meta = getattr(example, "metadata", None)
     return meta if isinstance(meta, Mapping) else {}
 
 
-def _expected_tools(example: Any, override: Any, metric: str) -> list[dict[str, Any]]:
-    spec = override if override is not None else _meta(example).get("expected_tools")
+def read_expected_tools(example: Any, override: Any, metric: str) -> list[dict[str, Any]]:
+    spec = override if override is not None else metadata_of(example).get("expected_tools")
     if spec is None:
         raise ValueError(
             f"{metric}: this row declares no 'expected_tools' and none were passed to the "
@@ -115,26 +113,27 @@ def _expected_tools(example: Any, override: Any, metric: str) -> list[dict[str, 
         spec = [spec]
     if not isinstance(spec, Sequence):
         raise ValueError(f"{metric}: expected_tools must be a list, got {type(spec).__name__}")
-    out: list[dict[str, Any]] = []
-    for item in spec:
-        if isinstance(item, str):
-            out.append({"name": item, "args": None})
-        elif isinstance(item, ToolCall):
-            out.append({"name": item.name, "args": dict(item.arguments)})
-        elif isinstance(item, Mapping) and isinstance(item.get("name"), str):
-            args = item.get("args", item.get("arguments"))
-            if args is not None and not isinstance(args, Mapping):
-                raise ValueError(f"{metric}: args for {item['name']!r} must be a mapping")
-            out.append({"name": item["name"], "args": None if args is None else dict(args)})
-        else:
-            raise ValueError(f"{metric}: cannot read an expected tool from {item!r}")
-    return out
+    return [read_expected_tool(item, metric) for item in spec]
+
+
+def read_expected_tool(item: Any, metric: str) -> dict[str, Any]:
+    """One expected tool as ``{"name": ..., "args": ...}``; ``args`` is ``None`` for any."""
+    if isinstance(item, str):
+        return {"name": item, "args": None}
+    if isinstance(item, ToolCall):
+        return {"name": item.name, "args": dict(item.arguments)}
+    if isinstance(item, Mapping) and isinstance(item.get("name"), str):
+        args = item.get("args", item.get("arguments"))
+        if args is not None and not isinstance(args, Mapping):
+            raise ValueError(f"{metric}: args for {item['name']!r} must be a mapping")
+        return {"name": item["name"], "args": None if args is None else dict(args)}
+    raise ValueError(f"{metric}: cannot read an expected tool from {item!r}")
 
 
 # -- argument matching ---------------------------------------------------------
 
 
-def _arg_matches(expected: Any, actual: Any, default_check: Metric) -> bool:
+def arg_matches(expected: Any, actual: Any, default_check: Metric) -> bool:
     """Whether one argument value satisfies its expectation.
 
     ``expected`` may be a plain value -- strings are compared with the metric's
@@ -147,24 +146,13 @@ def _arg_matches(expected: Any, actual: Any, default_check: Metric) -> bool:
         {"$check": "regex_match", "value": "^paris$"}
     """
     if isinstance(expected, Mapping) and "$check" in expected:
-        params = dict(expected)
-        name = params.pop("$check")
-        value = params.pop("value", None)
-        factory = metric_factory(name)
-        if factory is None:
-            raise ValueError(f"unknown argument check {name!r}")
-        matcher = factory(**params)
-        return matcher(_text_or_value(actual), value) >= 1.0
+        return matcher_passes(expected, actual)
     if isinstance(expected, Mapping):
-        if not isinstance(actual, Mapping):
-            return False
-        return all(
-            k in actual and _arg_matches(v, actual[k], default_check) for k, v in expected.items()
-        )
+        return isinstance(actual, Mapping) and args_subset(expected, actual, default_check)
     if isinstance(expected, (list, tuple)):
         if not isinstance(actual, (list, tuple)) or len(actual) != len(expected):
             return False
-        return all(_arg_matches(e, a, default_check) for e, a in zip(expected, actual, strict=True))
+        return all(arg_matches(e, a, default_check) for e, a in zip(expected, actual, strict=True))
     if isinstance(expected, str):
         return isinstance(actual, (str, int, float)) and default_check(str(actual), expected) >= 1.0
     if isinstance(expected, bool) != isinstance(actual, bool):
@@ -172,16 +160,28 @@ def _arg_matches(expected: Any, actual: Any, default_check: Metric) -> bool:
     return bool(expected == actual)
 
 
-def _text_or_value(value: Any) -> Any:
+def matcher_passes(spec: Mapping[str, Any], actual: Any) -> bool:
+    """Whether ``actual`` passes a ``{"$check": ..., "value": ...}`` matcher."""
+    params = dict(spec)
+    name = params.pop("$check")
+    value = params.pop("value", None)
+    factory = metric_factory(name)
+    if factory is None:
+        raise ValueError(f"unknown argument check {name!r}")
+    matcher = factory(**params)
+    return matcher(text_or_value(actual), value) >= 1.0
+
+
+def text_or_value(value: Any) -> Any:
     return value if isinstance(value, (str, int, float)) else str(value)
 
 
-def _args_subset(
+def args_subset(
     expected: Mapping[str, Any] | None, actual: Mapping[str, Any], check: Metric
 ) -> bool:
     if not expected:
         return True
-    return all(k in actual and _arg_matches(v, actual[k], check) for k, v in expected.items())
+    return all(k in actual and arg_matches(v, actual[k], check) for k, v in expected.items())
 
 
 # -- metrics -------------------------------------------------------------------
@@ -195,19 +195,19 @@ def tool_called(name: str | None = None, *, min_times: int = 1) -> Metric:
     order; extra calls allowed) and the score is the fraction that were.
     """
 
-    def _fn(output: Any, expected: Any, example: Any = None) -> float:
+    def fn(output: Any, expected: Any, example: Any = None) -> float:
         names = trajectory_of(output).tool_names
         if name is not None:
             return 1.0 if names.count(name) >= min_times else 0.0
-        wanted = [t["name"] for t in _expected_tools(example, None, "tool_called")]
+        wanted = [t["name"] for t in read_expected_tools(example, None, "tool_called")]
         if not wanted:
             return 1.0
         return sum(1 for w in wanted if w in names) / len(wanted)
 
-    return Metric("tool_called", _fn, needs_example=True)
+    return Metric("tool_called", fn, needs_example=True)
 
 
-def _matched_expectations(
+def matched_expectations(
     wanted: Sequence[dict[str, Any]],
     calls: Sequence[ToolCall],
     ok: Callable[[dict[str, Any], ToolCall], bool],
@@ -252,20 +252,20 @@ def tool_call_args_match(
     """
     text_check = get_metric(check)
 
-    def _fn(output: Any, expected: Any, example: Any = None) -> float:
-        wanted = _expected_tools(example, expected_tools, "tool_call_args_match")
+    def fn(output: Any, expected: Any, example: Any = None) -> float:
+        wanted = read_expected_tools(example, expected_tools, "tool_call_args_match")
         if not wanted:
             return 1.0
         calls = list(trajectory_of(output).tool_calls)
 
         def ok(spec: dict[str, Any], call: ToolCall) -> bool:
-            return call.name == spec["name"] and _args_subset(
+            return call.name == spec["name"] and args_subset(
                 spec["args"], call.arguments, text_check
             )
 
-        return _matched_expectations(wanted, calls, ok) / len(wanted)
+        return matched_expectations(wanted, calls, ok) / len(wanted)
 
-    return Metric("tool_call_args_match", _fn, needs_example=True)
+    return Metric("tool_call_args_match", fn, needs_example=True)
 
 
 def tool_sequence(
@@ -296,35 +296,43 @@ def tool_sequence(
         raise ValueError(f"mode must be one of {_SEQUENCE_MODES}, got {mode!r}")
     text_check = get_metric(check)
 
-    def _fn(output: Any, expected: Any, example: Any = None) -> float:
-        wanted = _expected_tools(example, expected_tools, "tool_sequence")
+    def fn(output: Any, expected: Any, example: Any = None) -> float:
+        wanted = read_expected_tools(example, expected_tools, "tool_sequence")
         calls = list(trajectory_of(output).tool_calls)
 
         def ok(spec: dict[str, Any], call: ToolCall) -> bool:
             if call.name != spec["name"]:
                 return False
-            return not check_args or _args_subset(spec["args"], call.arguments, text_check)
+            return not check_args or args_subset(spec["args"], call.arguments, text_check)
 
-        if mode == "exact":
-            same = len(calls) == len(wanted) and all(
-                ok(s, c) for s, c in zip(wanted, calls, strict=True)
-            )
-            return 1.0 if same else 0.0
-        if mode == "in_order":
-            position = 0
-            for call in calls:
-                if position < len(wanted) and ok(wanted[position], call):
-                    position += 1
-            return 1.0 if position == len(wanted) else 0.0
-        if _matched_expectations(wanted, calls, ok) < len(wanted):
-            return 0.0
-        if mode == "no_extra":
-            allowed = {s["name"] for s in wanted}
-            if any(c.name not in allowed for c in calls):
-                return 0.0
-        return 1.0
+        return 1.0 if sequence_matches(mode, wanted, calls, ok) else 0.0
 
-    return Metric("tool_sequence", _fn, needs_example=True)
+    return Metric("tool_sequence", fn, needs_example=True)
+
+
+def sequence_matches(
+    mode: str,
+    wanted: Sequence[dict[str, Any]],
+    calls: Sequence[ToolCall],
+    ok: Callable[[dict[str, Any], ToolCall], bool],
+) -> bool:
+    """Whether ``calls`` satisfy ``wanted`` under a :func:`tool_sequence` ``mode``."""
+    if mode == "exact":
+        return len(calls) == len(wanted) and all(
+            ok(s, c) for s, c in zip(wanted, calls, strict=True)
+        )
+    if mode == "in_order":
+        position = 0
+        for call in calls:
+            if position < len(wanted) and ok(wanted[position], call):
+                position += 1
+        return position == len(wanted)
+    if matched_expectations(wanted, calls, ok) < len(wanted):
+        return False
+    if mode == "no_extra":
+        allowed = {s["name"] for s in wanted}
+        return all(c.name in allowed for c in calls)
+    return True
 
 
 def no_forbidden_tools(forbidden: Sequence[str] | None = None) -> Metric:
@@ -334,8 +342,10 @@ def no_forbidden_tools(forbidden: Sequence[str] | None = None) -> Metric:
     patterns -- ``"delete_*"`` forbids every tool starting with ``delete_``.
     """
 
-    def _fn(output: Any, expected: Any, example: Any = None) -> float:
-        patterns = forbidden if forbidden is not None else _meta(example).get("forbidden_tools")
+    def fn(output: Any, expected: Any, example: Any = None) -> float:
+        patterns = (
+            forbidden if forbidden is not None else metadata_of(example).get("forbidden_tools")
+        )
         if patterns is None:
             raise ValueError(
                 "no_forbidden_tools: this row declares no 'forbidden_tools' and none were "
@@ -347,7 +357,7 @@ def no_forbidden_tools(forbidden: Sequence[str] | None = None) -> Metric:
         hit = any(fnmatch.fnmatchcase(n, p) for n in names for p in patterns)
         return 0.0 if hit else 1.0
 
-    return Metric("no_forbidden_tools", _fn, needs_example=True)
+    return Metric("no_forbidden_tools", fn, needs_example=True)
 
 
 def tool_call_budget(max_calls: int | None = None, *, max_steps: int | None = None) -> Metric:
@@ -358,8 +368,8 @@ def tool_call_budget(max_calls: int | None = None, *, max_steps: int | None = No
     expose its step count the row is an error rather than a guess.
     """
 
-    def _fn(output: Any, expected: Any, example: Any = None) -> float:
-        meta = _meta(example)
+    def fn(output: Any, expected: Any, example: Any = None) -> float:
+        meta = metadata_of(example)
         calls_cap = max_calls if max_calls is not None else meta.get("max_tool_calls")
         steps_cap = max_steps if max_steps is not None else meta.get("max_steps")
         if calls_cap is None and steps_cap is None:
@@ -380,7 +390,7 @@ def tool_call_budget(max_calls: int | None = None, *, max_steps: int | None = No
                 return 0.0
         return 1.0
 
-    return Metric("tool_call_budget", _fn, needs_example=True)
+    return Metric("tool_call_budget", fn, needs_example=True)
 
 
 #: Trajectory metrics by name, for datasets, configs and the CLI.
@@ -392,8 +402,7 @@ TRAJECTORY_METRICS: dict[str, Callable[..., Metric]] = {
     "tool_call_budget": tool_call_budget,
 }
 
-# Registered by name so a row can declare `"check": "tool_sequence"` (or
-# `{"name": "tool_sequence", "mode": "exact"}`) and `get_metric` finds them.
+# Registered so a row's "check" and get_metric can find them by name.
 for _name, _factory in TRAJECTORY_METRICS.items():
     register_metric(_name, _factory)
 

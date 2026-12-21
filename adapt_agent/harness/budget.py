@@ -118,16 +118,13 @@ class Spend:
         self._lock = threading.Lock()
         #: Where everything added here is added too (see the class docstring).
         self.parent = parent
-        #: Tokens and calls summed over everything added; ``cost_usd`` is the
-        #: cost, ``None`` while nothing added had a known price.
+        #: Everything added, summed; ``cost_usd`` is ``None`` while nothing had a known price.
         self.usage = TokenUsage()
         #: Whether anything was added whose cost is unknown.
         self.unpriced = False
-        #: Whether a model call was made whose provider reported no usage, so
-        #: that neither its tokens nor its cost are known.
+        #: Whether a provider reported no usage for a call, so its tokens and cost are unknown.
         self.unmetered = False
-        # The provider calls of model calls still in progress, here and in the
-        # runs below (see :meth:`hold`).
+        # The provider calls of model calls in progress, here and below (see :meth:`hold`).
         self._held: list[list[tuple[str, TokenUsage | None]]] = []
 
     def add(self, usage: TokenUsage, cost: float | None) -> None:

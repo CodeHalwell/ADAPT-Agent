@@ -145,9 +145,11 @@ cannot be evaluated when `n` is missing. That case is decided at run time by
 
 The default is fail-closed because a control that could not reach a verdict
 should not report that all is well. The cost is that it is loud: a `block` rule
-that reads a key your state never carries refuses **every** request until you
-supply the key or fix the rule. That is the intended signal — the alternative
-was a rule that looked installed and never fired.
+that compares a key your state never carries with `<` or `>` refuses **every**
+request until you supply the key or fix the rule. That is the intended signal —
+the alternative was a rule that looked installed and never fired. (With `==` or
+`in` a missing key is not an error by default: see
+[Missing keys](#missing-keys-and-strict_lookups).)
 
 !!! warning "One enforcer per scope"
     `check_state` puts only `state` in scope and `check_message` only
@@ -318,7 +320,8 @@ are recorded but do not block. See [Framework Adapters](adapters.md).
 (`logger.exception`), the remaining rules are still evaluated, and the violation
 stands -- so a buggy handler cannot hide a later `block` rule or turn a
 violation into a pass. The one exception is `SecurityBlockedError`: a handler
-may raise that on purpose to refuse the request, and it propagates.
+may raise that on purpose to refuse the request, and it propagates (raised while
+the gate is deciding a tool call, it is a block labelled `policy:error`).
 
 ---
 
@@ -352,6 +355,11 @@ cannot be paused, so `add_rule` raises `ValueError` rather than install a rule
 nothing could act on. Everything above applies unchanged: an unevaluable tool
 rule (say it reads `state[...]` and the caller passed no state) is a violation
 under the default fail-closed setting.
+
+In a [harness](harness.md) run the gate passes the run itself as `state`, so a
+tool rule can read `state['tool_call_count']`, or `state['tainted']` to be
+stricter once the run has read untrusted content: see
+[taint tracking](harness.md#taint-tracking).
 
 ---
 

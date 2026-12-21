@@ -131,8 +131,7 @@ def test_distrust_floor_protects_low_score_over_lru():
     tm.update_trust_score("ok1", 0.1)  # 0.6
     tm.update_trust_score("ok2", 0.1)  # 0.6 -> triggers eviction
 
-    # Strict LRU would evict "bad"; distrust floor protects it and evicts a
-    # higher-scored candidate instead.
+    # Strict LRU would evict "bad"; the distrust floor keeps it and evicts a higher score.
     assert "bad" in tm._trust_scores
     assert tm.get_trust_score("bad") == 0.0
     assert len(tm._trust_scores) == 2

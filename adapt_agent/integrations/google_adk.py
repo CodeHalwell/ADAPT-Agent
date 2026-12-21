@@ -229,9 +229,7 @@ DEFAULT_PLUGIN_NAME = "adapt_agent_governance"
 
 _MODES = ("raise", "refuse")
 
-#: Live runs: how much already-delivered text of a turn is screened again with
-#: each new event, so that a match split across events is caught. A match longer
-#: than this many characters *plus* the event that completes it can be missed.
+#: Live runs: how much delivered text of a turn is screened again with each event.
 LIVE_SCREEN_WINDOW = 4096
 
 #: How many tool decisions a plugin keeps in ``decisions``.
@@ -279,7 +277,9 @@ def reraise_security_blocks() -> Iterator[None]:
             for event in runner.run(user_id="u", session_id="s", new_message=msg):
                 ...
 
-    Any other exception propagates unchanged.
+    Any other exception propagates unchanged. The block is raised ``from None``:
+    its own traceback already points at the hook that blocked, and chaining the
+    ADK wrapper back on would make a cycle.
     """
     try:
         yield
@@ -289,15 +289,13 @@ def reraise_security_blocks() -> Iterator[None]:
         found = find_security_error(exc)
         if found is None:
             raise
-        # `from None`: the original's own traceback already points at the hook
-        # that blocked; chaining the ADK wrapper back on would make a cycle.
         raise found from None
 
 
 # -- shared machinery ---------------------------------------------------------------
 
 
-def _session_state(context: Any) -> dict[str, Any]:
+def session_state(context: Any) -> dict[str, Any]:
     """The ADK session state visible to ``context``, pending writes included.
 
     ADK's ``State`` is not a ``Mapping`` -- it merges the committed session
@@ -318,12 +316,12 @@ def _session_state(context: Any) -> dict[str, Any]:
     return context_state(context)
 
 
-def _text_of(content: Any) -> str:
+def text_of(content: Any) -> str:
     parts = getattr(content, "parts", None) or []
     return "".join(getattr(part, "text", None) or "" for part in parts)
 
 
-def _check_mode(option: str, value: str) -> None:
+def check_mode(option: str, value: str) -> None:
     if value not in _MODES:
         raise ValueError(f"{option} must be 'raise' or 'refuse', got {value!r}")
 
@@ -352,6 +350,10 @@ class _Governor:
 
     One implementation, so the two bindings cannot drift; each review call
     site appears exactly once, so a hook that stops screening is caught.
+
+    ``decisions`` keeps the latest tool decisions, report-only ones included,
+    which is how a ``block_on_violation=False`` rollout sees what *would* have
+    been refused. It is bounded, so a long-lived plugin cannot grow without limit.
     """
 
     def __init__(
@@ -368,8 +370,8 @@ class _Governor:
         label_per_agent: bool,
         tools_governed: bool,
     ):
-        _check_mode("on_block", on_block)
-        _check_mode("on_tool_violation", on_tool_violation)
+        check_mode("on_block", on_block)
+        check_mode("on_tool_violation", on_tool_violation)
         if stream_holdback is not None:
             if not buffer_stream:
                 raise ValueError("stream_holdback needs buffer_stream=True")
@@ -388,21 +390,16 @@ class _Governor:
         self.label_per_agent = label_per_agent
         self.tools_governed = tools_governed
         self._gates: dict[str, GovernanceGate] = {}
-        # History items already screened clean, per invocation (see
-        # `_review_request`).
+        # History items already screened clean, per invocation.
         self._runs = RunScreens()
         self._streams: dict[tuple[str, ...], _Stream] = {}
         # Live (bidi) runs: one tail of already-screened text per model turn.
         self._live: dict[tuple[str, ...], _LiveTurn] = {}
-        #: Whether this binding also sees the run's events (the plugin does;
-        #: per-agent callbacks do not, and say so once when they meet a live run).
+        #: Whether this binding also sees the run's events: the plugin does, callbacks do not.
         self.screens_events = False
         self._warned_live = False
         self._refused_invocations: set[str] = set()
-        #: The most recent tool decisions, newest last -- report-only ones
-        #: included, which is how a ``block_on_violation=False`` rollout sees
-        #: what *would* have been refused. Bounded, so a long-lived plugin
-        #: cannot grow without limit.
+        #: Recent tool decisions, newest last, report-only ones included; bounded.
         self.decisions: collections.deque[ToolDecision] = collections.deque(
             maxlen=_DECISION_HISTORY
         )
@@ -433,10 +430,13 @@ class _Governor:
         state: Mapping[str, Any],
         run: Any = None,
     ) -> list[str]:
+        """Screen a request: one message, or a model request's whole history.
+
+        A model request carries the whole history on every call; only what has
+        not already been screened clean is read again.
+        """
         # `state=` is required, or a configured policy_enforcer never runs.
         if isinstance(payload, list):
-            # A model request: the whole history, every call. Only what has not
-            # already been screened clean is read again.
             return review_history(resolved, payload, self._runs.for_run(run), state=state)
         return resolved.review_input(payload, state=state)
 
@@ -447,37 +447,43 @@ class _Governor:
 
     def before_model(self, context: Any, llm_request: Any) -> Any:
         resolved = self.gate_for(context)
-        if _is_live(context):
+        if is_live(context):
             self._note_live(context)
         contents = getattr(llm_request, "contents", None)
-        screened = _without_function_calls(contents) if self.tools_governed else contents
+        screened = without_function_calls(contents) if self.tools_governed else contents
         try:
             with traced(self.observer, resolved.agent_id, "google_adk.model_request"):
                 self._review_request(
                     resolved,
                     screened,
-                    as_state(contents, **_session_state(context)),
-                    _run_key(context),
+                    as_state(contents, **session_state(context)),
+                    run_key(context),
                 )
         except SecurityBlockedError as exc:
             if self.on_block == "raise":
                 raise
-            return _refusal_response(self.refusal_text, resolved.agent_id, exc.threats)
+            return refusal_response(self.refusal_text, resolved.agent_id, exc.threats)
         return None  # None = proceed to the model
 
     def after_model(self, context: Any, llm_response: Any) -> Any:
+        """Screen the model's response, or buffer one streamed chunk of it.
+
+        With no holdback, the chunks this hook was handed are joined and
+        screened here, once, rather than trusted to come back in the final
+        response: a final that carries no text, or other text, is no reason to
+        pass what was actually streamed.
+        """
         resolved = self.gate_for(context)
-        if _is_live(context):
+        if is_live(context):
             return self._after_model_live(context, resolved, llm_response)
         partial = getattr(llm_response, "partial", None) is True
         if self.buffer_stream and partial:
             return self._buffer_partial(context, resolved, llm_response)
-        stream = self._streams.pop(_stream_key(context), None) if self.buffer_stream else None
+        stream = self._streams.pop(stream_key(context), None) if self.buffer_stream else None
         try:
             with traced(self.observer, resolved.agent_id, "google_adk.model_response"):
                 if stream is not None and stream.blocked:
-                    # The aggregate already failed; a final that somehow
-                    # differs must not be what slips through.
+                    # The aggregate already failed: a differing final must not slip through.
                     raise SecurityBlockedError(
                         f"Output blocked by security controls [{resolved.agent_id}]",
                         stream.threats,
@@ -487,18 +493,14 @@ class _Governor:
                     stream is not None
                     and self.stream_holdback is None
                     and stream.text
-                    and stream.text != _text_of(content)
+                    and stream.text != text_of(content)
                 ):
-                    # The chunks this hook was handed, joined: screened here,
-                    # once, rather than trusted to come back in the final
-                    # response. A final event that carries no text, or other
-                    # text, is no reason to pass what was actually streamed.
                     self._review_response(resolved, stream.text)
                 self._review_response(resolved, content)
         except SecurityBlockedError as exc:
             if self.on_block == "raise":
                 raise
-            return _refusal_response(self.refusal_text, resolved.agent_id, exc.threats)
+            return refusal_response(self.refusal_text, resolved.agent_id, exc.threats)
         return None  # None = keep the model's own response
 
     # -- live (bidi) runs ---------------------------------------------------------
@@ -515,7 +517,7 @@ class _Governor:
         a flagged one.
         """
         self._note_live(context)
-        spoken = _transcript_of(llm_response, "output_transcription")
+        spoken = transcript_of(llm_response, "output_transcription")
         try:
             with traced(self.observer, resolved.agent_id, "google_adk.live_response"):
                 content = getattr(llm_response, "content", None)
@@ -526,7 +528,7 @@ class _Governor:
         except SecurityBlockedError as exc:
             if self.on_block == "raise":
                 raise
-            return _refusal_response(self.refusal_text, resolved.agent_id, exc.threats)
+            return refusal_response(self.refusal_text, resolved.agent_id, exc.threats)
         return None
 
     def live_event(self, invocation_context: Any, event: Any) -> Any:
@@ -541,6 +543,9 @@ class _Governor:
         event is never delivered: ``on_block="raise"`` aborts the run;
         ``"refuse"`` replaces it with the refusal and empties the rest of the
         turn. Returns the replacement event, or ``None`` to keep the original.
+
+        The tail is :data:`LIVE_SCREEN_WINDOW` characters, so a match longer than
+        that *plus* the event that completes it can be missed.
         """
         author = getattr(event, "author", None)
         if author == "user":
@@ -553,11 +558,11 @@ class _Governor:
         ends_turn = bool(
             getattr(event, "turn_complete", None) or getattr(event, "interrupted", None)
         )
-        text = _event_text(event)
+        text = event_text(event)
         turn = self._live.get(key)
         try:
             if turn is not None and turn.blocked:
-                return _withheld_event(event, "") if _carries_output(event) else None
+                return withheld_event(event, "") if carries_output(event) else None
             if not text:
                 return None
             if turn is None:
@@ -572,7 +577,7 @@ class _Governor:
                 turn.threats = list(exc.threats)
                 if self.on_block == "raise":
                     raise
-                return _withheld_event(event, self.refusal_text)
+                return withheld_event(event, self.refusal_text)
             turn.tail = window[-LIVE_SCREEN_WINDOW:]
             return None
         finally:
@@ -595,16 +600,18 @@ class _Governor:
         )
 
     def _buffer_partial(self, context: Any, resolved: GovernanceGate, llm_response: Any) -> Any:
-        """Screen one streamed chunk as part of the aggregate; release what is safe."""
-        key = _stream_key(context)
+        """Screen one streamed chunk as part of the aggregate; release what is safe.
+
+        With no holdback nothing is released before the final response, and
+        `after_model` screens the text collected here once, when the response
+        completes: scanning the growing aggregate on every chunk would be
+        quadratic work for no release.
+        """
+        key = stream_key(context)
         stream = self._streams.setdefault(key, _Stream())
         if not stream.blocked:
-            stream.text += _text_of(getattr(llm_response, "content", None))
+            stream.text += text_of(getattr(llm_response, "content", None))
         if not stream.blocked and self.stream_holdback is not None:
-            # With no holdback nothing is released before the final response,
-            # and `after_model` screens the text collected here once, when the
-            # response completes: scanning the growing aggregate on every chunk
-            # would be quadratic work for no release.
             try:
                 self._review_response(resolved, stream.text)
             except SecurityBlockedError as exc:
@@ -614,20 +621,25 @@ class _Governor:
                     self._streams.pop(key, None)
                     raise
         if stream.blocked:
-            return _partial_response("")
+            return partial_response("")
         if self.stream_holdback is None:
-            return _partial_response("")
+            return partial_response("")
         releasable = max(len(stream.text) - self.stream_holdback, stream.released)
         delta = stream.text[stream.released : releasable]
         stream.released = releasable
-        return _partial_response(delta)
+        return partial_response(delta)
 
     # -- the user message ---------------------------------------------------
 
     def on_user_message(self, invocation_context: Any, user_message: Any) -> Any:
+        """Screen the user's message; a flagged one is replaced, not merely flagged.
+
+        The session keeps whatever this returns, and a stored injection would be
+        re-screened -- and refused -- on every later turn of the conversation.
+        """
         resolved = self.gate
         session = getattr(invocation_context, "session", None)
-        state = _session_state(session) if session is not None else {}
+        state = session_state(session) if session is not None else {}
         try:
             with traced(self.observer, resolved.agent_id, "google_adk.user_message"):
                 self._review_request(resolved, user_message, as_state([user_message], **state))
@@ -637,17 +649,14 @@ class _Governor:
             invocation_id = getattr(invocation_context, "invocation_id", None)
             if isinstance(invocation_id, str):
                 self._refused_invocations.add(invocation_id)
-            # Replaced, not merely flagged: the session keeps whatever this
-            # returns, and a stored injection would be re-screened -- and
-            # refused -- on every later turn of the conversation.
-            return _content("user", WITHHELD_MESSAGE)
+            return content("user", WITHHELD_MESSAGE)
         return None
 
     def before_run(self, invocation_context: Any) -> Any:
         invocation_id = getattr(invocation_context, "invocation_id", None)
         if invocation_id in self._refused_invocations:
             self._refused_invocations.discard(invocation_id)
-            return _content("model", self.refusal_text)
+            return content("model", self.refusal_text)
         return None
 
     def after_run(self, invocation_context: Any) -> None:
@@ -664,10 +673,10 @@ class _Governor:
 
     def before_tool(self, tool: Any, args: Any, tool_context: Any) -> dict[str, Any] | None:
         resolved = self.gate_for(tool_context)
-        name = _tool_name(tool)
+        name = tool_name(tool)
         try:
             with traced(self.observer, resolved.agent_id, "google_adk.tool_call"):
-                decision = resolved.check_tool_call(name, args, state=_session_state(tool_context))
+                decision = resolved.check_tool_call(name, args, state=session_state(tool_context))
                 self.decisions.append(decision)
                 if decision.needs_approval:
                     return self._ask(decision, tool_context)
@@ -680,7 +689,12 @@ class _Governor:
         return None  # None = run the tool
 
     def _ask(self, decision: ToolDecision, tool_context: Any) -> dict[str, Any] | None:
-        """Route an "ask" to ADK's tool-confirmation flow, or fail closed."""
+        """Route an "ask" to ADK's tool-confirmation flow, or fail closed.
+
+        A paused call skips summarisation: the pause is not a tool result for the
+        model to summarise, and without that ADK calls the model again, which
+        calls the tool again.
+        """
         confirmation = getattr(tool_context, "tool_confirmation", None)
         if confirmation is not None:
             if getattr(confirmation, "confirmed", False) is True:
@@ -694,9 +708,6 @@ class _Governor:
             else:
                 actions = getattr(tool_context, "actions", None)
                 if actions is not None:
-                    # The pause is not a tool result for the model to summarise;
-                    # without this ADK calls the model again, which calls the
-                    # tool again.
                     actions.skip_summarization = True
                 return {"error": f"{decision.reason} Awaiting a human decision; it has not run."}
         # Never an allow: an ask nobody can answer must not run unseen.
@@ -708,6 +719,11 @@ class _Governor:
         )
 
     def _can_confirm(self, tool_context: Any) -> bool:
+        """Whether ADK can pause this call for a human.
+
+        A live (bidi) run cannot: it relays the confirmation error to the model
+        and closes the call, with no way to resume it.
+        """
         if not self.approvals or not callable(getattr(tool_context, "request_confirmation", None)):
             return False
         if not getattr(tool_context, "function_call_id", None):
@@ -718,8 +734,6 @@ class _Governor:
                 invocation = get_ic()
             except Exception:
                 return False
-            # A live (bidi) run relays the confirmation error to the model and
-            # closes the call; it has no way to resume it.
             if getattr(invocation, "live_request_queue", None) is not None:
                 return False
         return True
@@ -728,11 +742,11 @@ class _Governor:
         self, tool: Any, args: Any, tool_context: Any, result: Any
     ) -> dict[str, Any] | None:
         resolved = self.gate_for(tool_context)
-        name = _tool_name(tool)
+        name = tool_name(tool)
         try:
             with traced(self.observer, resolved.agent_id, "google_adk.tool_result"):
                 decision = resolved.check_tool_result(
-                    name, result, state=_session_state(tool_context)
+                    name, result, state=session_state(tool_context)
                 )
                 self.decisions.append(decision)
                 if decision.blocked:
@@ -744,13 +758,12 @@ class _Governor:
         except SecurityBlockedError as exc:
             if self.on_tool_violation == "raise":
                 raise
-            # A replacement, never the original: the next model call must not
-            # see the content that was blocked.
+            # A replacement, never the original: the next model call must not see it.
             return {"error": exc.reason}
         return None  # None = keep the tool's own result
 
 
-def _without_function_calls(contents: Any) -> Any:
+def without_function_calls(contents: Any) -> Any:
     """The request history minus the model's own function calls.
 
     Those calls were the model's *output*: screened as such when produced, and
@@ -772,18 +785,18 @@ def _without_function_calls(contents: Any) -> Any:
     return kept
 
 
-def _tool_name(tool: Any) -> str:
+def tool_name(tool: Any) -> str:
     name = getattr(tool, "name", None)
     return name if isinstance(name, str) else type(tool).__name__
 
 
-def _run_key(context: Any) -> Any:
+def run_key(context: Any) -> Any:
     """The invocation a callback belongs to, or ``None`` when it does not say."""
     invocation_id = getattr(context, "invocation_id", None)
     return invocation_id if isinstance(invocation_id, str) and invocation_id else None
 
 
-def _stream_key(context: Any) -> tuple[str, ...]:
+def stream_key(context: Any) -> tuple[str, ...]:
     """One buffer per model call: the invocation, the agent and its branch."""
     return (
         str(getattr(context, "invocation_id", "")),
@@ -792,7 +805,7 @@ def _stream_key(context: Any) -> tuple[str, ...]:
     )
 
 
-def _invocation_of(context: Any) -> Any:
+def invocation_of(context: Any) -> Any:
     """The ``InvocationContext`` behind a callback or tool context, if it has one."""
     if hasattr(context, "live_request_queue"):
         return context
@@ -805,24 +818,24 @@ def _invocation_of(context: Any) -> Any:
     return getattr(context, "_invocation_context", None)
 
 
-def _is_live(context: Any) -> bool:
+def is_live(context: Any) -> bool:
     """Whether ``context`` belongs to a live (bidi-streaming) run."""
-    return getattr(_invocation_of(context), "live_request_queue", None) is not None
+    return getattr(invocation_of(context), "live_request_queue", None) is not None
 
 
-def _transcript_of(carrier: Any, field: str) -> str:
+def transcript_of(carrier: Any, field: str) -> str:
     text = getattr(getattr(carrier, field, None), "text", None)
     return text if isinstance(text, str) else ""
 
 
-def _event_text(event: Any) -> str:
+def event_text(event: Any) -> str:
     """The model text an event delivers: content text, then spoken transcription."""
-    return _text_of(getattr(event, "content", None)) + _transcript_of(event, "output_transcription")
+    return text_of(getattr(event, "content", None)) + transcript_of(event, "output_transcription")
 
 
-def _carries_output(event: Any) -> bool:
+def carries_output(event: Any) -> bool:
     """Whether an event carries model output (text, speech, media) rather than tool traffic."""
-    if _transcript_of(event, "output_transcription"):
+    if transcript_of(event, "output_transcription"):
         return True
     parts = getattr(getattr(event, "content", None), "parts", None) or []
     return any(
@@ -832,7 +845,7 @@ def _carries_output(event: Any) -> bool:
     )
 
 
-def _withheld_event(event: Any, text: str) -> Any:
+def withheld_event(event: Any, text: str) -> Any:
     """What replaces a live event: ``text`` (possibly none) for its content and speech.
 
     ADK merges the fields set here onto the original event, so its identity,
@@ -848,12 +861,12 @@ def _withheld_event(event: Any, text: str) -> Any:
     )
 
 
-def _content(role: str, text: str) -> Any:
+def content(role: str, text: str) -> Any:
     genai_types = optional_import("google.genai.types", "google-adk", "the ADK governance plugin")
     return genai_types.Content(role=role, parts=[genai_types.Part(text=text)])
 
 
-def _partial_response(text: str) -> Any:
+def partial_response(text: str) -> Any:
     """A partial ``LlmResponse`` carrying only ``text`` (possibly none)."""
     llm_response = optional_import("google.adk.models.llm_response", "google-adk", "buffer_stream")
     genai_types = optional_import("google.genai.types", "google-adk", "buffer_stream")
@@ -863,7 +876,7 @@ def _partial_response(text: str) -> Any:
     )
 
 
-def _refusal_response(text: str, agent_id: str, threats: list[str]) -> Any:
+def refusal_response(text: str, agent_id: str, threats: list[str]) -> Any:
     """Build an ADK ``LlmResponse`` carrying ``text``, short-circuiting the model.
 
     The refusal is an ordinary response, so unlike the raising path it carries no
@@ -979,7 +992,7 @@ def governance_plugin(
     base_plugin = optional_import(
         "google.adk.plugins.base_plugin", "google-adk", "governance_plugin"
     )
-    cls = _plugin_class(base_plugin.BasePlugin)
+    cls = plugin_class(base_plugin.BasePlugin)
     return cls(
         name=name,
         governor=governor,
@@ -991,7 +1004,7 @@ def governance_plugin(
 _PLUGIN_CLASSES: dict[type, type] = {}
 
 
-def _plugin_class(base: type) -> type:
+def plugin_class(base: type) -> type:
     """Define the plugin class against ADK's ``BasePlugin``, once.
 
     Defined lazily so this module imports without ADK installed.
@@ -1049,7 +1062,7 @@ def _plugin_class(base: type) -> type:
 
         async def on_event_callback(self, *, invocation_context: Any, event: Any) -> Any:
             # Live runs only: elsewhere the model callbacks have seen the text.
-            if not self.screen_output or not _is_live(invocation_context):
+            if not self.screen_output or not is_live(invocation_context):
                 return None
             return await asyncio.to_thread(self.governor.live_event, invocation_context, event)
 
@@ -1255,7 +1268,7 @@ def mcp_toolset_kwargs(
         raise ValueError("mcp_toolset_kwargs needs a tool_policy (directly or on the gate)")
 
     def tool_filter(tool: Any, readonly_context: Any = None) -> bool:
-        name = _tool_name(tool)
+        name = tool_name(tool)
         exposed = f"{tool_name_prefix}_{name}" if tool_name_prefix else name
         action, _ = policy.verdict(exposed)
         return action != BLOCK

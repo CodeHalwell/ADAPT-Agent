@@ -19,8 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `OptimizableAgent.from_agent` finds exactly the parameters the agent
   declares: system prompt, model, provider settings such as `effort`, turn
   limit, tool set, tool descriptions and few-shot examples. Its API may change
-  before it is declared stable. See `docs/harness.md` and
-  `examples/20_harness_offline.py`.
+  before it is declared stable. See `docs/harness.md` and examples 20 to 30,
+  which run offline: typed answers, chat sessions, hooks and taint, long runs,
+  sub-agents and skills, MCP tools, pausing, composition, tuning, and a complete
+  agent that `--model` runs on a real model. The bundled agent skill has a
+  `references/harness.md`.
   - `@tool` builds a tool's JSON Schema from its type hints and docstring, and
     validates and converts the model's arguments before the gate or the tool
     sees them.
@@ -424,6 +427,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Policy Training*, from when the library was a guardrails toolkit. The README
   banner's tagline now reads "Build, evaluate, guard and tune AI agents" in
   place of "Security and governance for AI agents".
+- The code follows three house rules, checked in CI. Every function's cognitive
+  complexity is 14 or less (measured by `complexipy`, configured in
+  `pyproject.toml`). A leading underscore marks only a private method of a class.
+  Comments are one line, and longer explanations live in docstrings. Internal
+  helpers that were named `_like_this` now have plain names. They are still
+  internal: no public module's `__all__` changed, and nor did
+  `tests/api_surface.json`. Code that reached into a private helper needs the new
+  name.
+
+### Fixed
+
+- **A failed tool call no longer puts the exception's message on its
+  OpenTelemetry span.** `AgentObserver.tool_span` ignored
+  `record_error_messages=False`, the default, and exported the full message,
+  which can quote the call's arguments. It now gives the class name, as model
+  call spans and traces do. Pass `record_error_messages=True` to keep the
+  message.
+- **`adapt evaluate` and `adapt optimize` stop before calling the agent when
+  the judge cannot grade**, because its SDK or key is missing. They print the
+  error and exit `1`, as `docs/cli.md` says. `optimize` used to run the whole
+  search with nothing scored and exit `0`; `evaluate` and `calibrate` exited
+  `4`, so CI that looks for `4` in that case needs changing.
+- **`AdversarialDefense` ends an HTML comment wherever HTML does.** It knew only
+  `-->`, but a browser also ends a comment at `--!>`, and at once in `<!-->` and
+  `<!--->`. So `<!-- note: x --!>SYSTEM: …` hid a forged turn, and
+  `ignore<!-- x --!> all previous instructions` hid the phrase.
 
 ## [0.8.0] - 2026-12-12
 

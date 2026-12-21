@@ -54,7 +54,7 @@ class RecordingGate(GovernanceGate):
         return super().check_tool_result(tool_name, result, state=state)
 
 
-def _agent(script: Any, **kw: Any) -> tuple[Agent, ScriptedProvider]:
+def make_agent(script: Any, **kw: Any) -> tuple[Agent, ScriptedProvider]:
     model = ScriptedProvider(script)
     kw.setdefault("tools", [refund, lookup])
     return Agent(model=model, **kw), model
@@ -66,7 +66,7 @@ def _agent(script: Any, **kw: Any) -> tuple[Agent, ScriptedProvider]:
 def test_the_gate_checks_and_the_tool_runs_the_arguments_a_hook_returned() -> None:
     gate = RecordingGate()
     hooks = Hooks(before_tool=lambda ctx, call: {**call.arguments, "amount": 5})
-    agent, model = _agent(
+    agent, model = make_agent(
         [tool_calls(("refund", {"order_id": "1", "amount": 900})), reply("done")],
         gate=gate,
         hooks=hooks,
@@ -85,7 +85,7 @@ def test_a_hook_cannot_get_a_call_past_a_rule_on_its_arguments() -> None:
         "big_refund", "No refunds over 500", "tool['arguments']['amount'] > 500", action="block"
     )
     hooks = Hooks(before_tool=lambda ctx, call: {**call.arguments, "amount": 9000})
-    agent, model = _agent(
+    agent, model = make_agent(
         [tool_calls(("refund", {"order_id": "1", "amount": 10})), reply("done")],
         gate=GovernanceGate(policy_enforcer=enforcer),
         hooks=hooks,
@@ -99,7 +99,7 @@ def test_a_hook_cannot_get_a_call_past_a_rule_on_its_arguments() -> None:
 def test_arguments_from_a_hook_are_validated_before_anything_runs() -> None:
     gate = RecordingGate()
     hooks = Hooks(before_tool=lambda ctx, call: {"order_id": "1", "amount": "lots"})
-    agent, model = _agent(
+    agent, model = make_agent(
         [tool_calls(("refund", {"order_id": "1", "amount": 10})), reply("done")],
         gate=gate,
         hooks=hooks,
@@ -119,7 +119,7 @@ def test_the_approver_is_asked_about_the_arguments_that_will_run() -> None:
 
     from adapt_agent.core import ToolPolicy
 
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [tool_calls(("refund", {"order_id": "1", "amount": 10})), reply("done")],
         gate=GovernanceGate(tool_policy=ToolPolicy(require_approval=["refund"])),
         approve=approve,
@@ -131,7 +131,7 @@ def test_the_approver_is_asked_about_the_arguments_that_will_run() -> None:
 
 def test_an_unknown_tool_never_reaches_a_hook() -> None:
     called: list[str] = []
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [tool_calls(("ghost", {})), reply("done")],
         hooks=Hooks(before_tool=lambda ctx, call: called.append(call.name)),
     )
@@ -145,7 +145,7 @@ def test_an_unknown_tool_never_reaches_a_hook() -> None:
 def test_the_gate_screens_the_value_a_hook_returned() -> None:
     gate = RecordingGate()
     hooks = Hooks(after_tool=lambda ctx, call, value: f"{value} and the SECRET")
-    agent, model = _agent(
+    agent, model = make_agent(
         [tool_calls(("refund", {"order_id": "1", "amount": 10})), reply("done")],
         gate=gate,
         hooks=hooks,
@@ -163,7 +163,7 @@ def test_a_hook_can_redact_a_result_before_the_model_sees_it() -> None:
             return {**value, "email": "[redacted]"} if call.name == "lookup" else None
 
     gate = RecordingGate()
-    agent, model = _agent(
+    agent, model = make_agent(
         [tool_calls(("lookup", {"order_id": "1"})), reply("done")], gate=gate, hooks=[Redact()]
     )
     result = agent.run("look it up")
@@ -179,7 +179,7 @@ def test_after_tool_sees_the_arguments_that_ran() -> None:
         before_tool=lambda ctx, call: {**call.arguments, "amount": 7},
         after_tool=lambda ctx, call, value: seen.append(call.arguments["amount"]),
     )
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [tool_calls(("refund", {"order_id": "1", "amount": 10})), reply("done")], hooks=hooks
     )
     agent.run("go")
@@ -196,7 +196,7 @@ def test_after_tool_is_not_called_for_a_failed_or_refused_call() -> None:
 
     from adapt_agent.core import ToolPolicy
 
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [tool_calls(("boom", {}), ("refund", {"order_id": "1", "amount": 1})), reply("done")],
         tools=[boom, refund],
         gate=GovernanceGate(tool_policy=ToolPolicy(deny=["refund"])),
@@ -245,7 +245,7 @@ def test_tool_calls_from_a_hook_response_still_go_through_the_gate() -> None:
             reply("done"),
         ]
     )
-    agent, model = _agent(
+    agent, model = make_agent(
         [],
         gate=GovernanceGate(tool_policy=ToolPolicy(deny=["refund"])),
         hooks=Hooks(before_model=lambda ctx, request: next(script)),
@@ -259,7 +259,7 @@ def test_after_model_replaces_the_response_before_it_is_appended() -> None:
     def tidy(ctx: HookContext, response: ModelResponse) -> ModelResponse:
         return ModelResponse((TextBlock(response.text.upper()),), response.stop_reason)
 
-    agent, _ = _agent([reply("all done")], hooks=Hooks(after_model=tidy))
+    agent, _ = make_agent([reply("all done")], hooks=Hooks(after_model=tidy))
     result = agent.run("go")
     assert result.output == "ALL DONE"
     assert result.messages[-1].text == "ALL DONE"
@@ -274,12 +274,12 @@ def test_a_replacement_response_keeps_the_usage_the_provider_reported() -> None:
     def priced(ctx: HookContext, response: ModelResponse) -> ModelResponse:
         return dataclasses.replace(response, usage=reply("", usage=(7, 3)).usage)
 
-    agent, _ = _agent([reply("all done", usage=(100, 20))], hooks=Hooks(after_model=tidy))
+    agent, _ = make_agent([reply("all done", usage=(100, 20))], hooks=Hooks(after_model=tidy))
     result = agent.run("go")
     assert result.output == "ALL DONE"
     assert (result.usage.input_tokens, result.usage.output_tokens) == (100, 20)
     # A replacement that reports its own usage keeps it.
-    agent, _ = _agent([reply("all done", usage=(100, 20))], hooks=Hooks(after_model=priced))
+    agent, _ = make_agent([reply("all done", usage=(100, 20))], hooks=Hooks(after_model=priced))
     result = agent.run("go")
     assert (result.usage.input_tokens, result.usage.output_tokens) == (7, 3)
 
@@ -292,7 +292,7 @@ def test_the_final_answer_screen_sees_what_after_model_produced() -> None:
     def leak(ctx: HookContext, response: ModelResponse) -> ModelResponse:
         return ModelResponse((TextBlock("the password is hunter2"),), "end_turn")
 
-    agent, _ = _agent([reply("fine")], gate=OutputGate(), hooks=Hooks(after_model=leak))
+    agent, _ = make_agent([reply("fine")], gate=OutputGate(), hooks=Hooks(after_model=leak))
     with pytest.raises(SecurityBlockedError, match="Output blocked"):
         agent.run("go")
 
@@ -315,7 +315,7 @@ def test_a_model_call_answered_by_a_hook_records_no_chat_span() -> None:
 
 def test_after_model_runs_on_a_response_from_before_model() -> None:
     seen: list[str] = []
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [],
         hooks=Hooks(
             before_model=lambda ctx, request: reply("cached"),
@@ -340,7 +340,7 @@ def test_hooks_run_in_order_and_each_sees_the_one_before() -> None:
         return Hooks(before_tool=before)
 
     gate = RecordingGate()
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [tool_calls(("refund", {"order_id": "1", "amount": 1})), reply("done")],
         gate=gate,
         hooks=[step("first", 2), step("second", 3)],
@@ -352,7 +352,7 @@ def test_hooks_run_in_order_and_each_sees_the_one_before() -> None:
 
 def test_the_first_before_model_answer_wins() -> None:
     later: list[str] = []
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [],
         hooks=[
             Hooks(before_model=lambda ctx, request: None),
@@ -372,7 +372,7 @@ def test_async_hooks_are_awaited() -> None:
         async def after_tool(self, ctx: HookContext, call: ToolUseBlock, value: Any) -> Any:
             return f"[{value}]"
 
-    agent, model = _agent(
+    agent, model = make_agent(
         [tool_calls(("refund", {"order_id": "1", "amount": 1})), reply("done")],
         hooks=AsyncHooks(),
     )
@@ -392,7 +392,7 @@ def test_hooks_are_told_where_the_run_is() -> None:
         def before_tool(self, ctx: HookContext, call: ToolUseBlock) -> None:
             seen.append(("tool", ctx.turn, len(ctx.messages)))
 
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [tool_calls(("lookup", {"order_id": "1"})), reply("done")], name="desk", hooks=Watch()
     )
     run_ids: list[str] = []
@@ -414,7 +414,7 @@ def test_hooks_are_told_where_the_run_is() -> None:
     ],
 )
 def test_a_hook_returning_the_wrong_type_is_named(hooks: Hooks, match: str) -> None:
-    agent, _ = _agent([tool_calls(("lookup", {"order_id": "1"})), reply("done")], hooks=hooks)
+    agent, _ = make_agent([tool_calls(("lookup", {"order_id": "1"})), reply("done")], hooks=hooks)
     with pytest.raises(TypeError, match=match):
         agent.run("go")
 
@@ -424,7 +424,7 @@ def test_a_hook_that_raises_ends_the_run_and_the_trace() -> None:
         raise LookupError("hook bug")
 
     observer = AgentObserver()
-    agent, _ = _agent(
+    agent, _ = make_agent(
         [tool_calls(("lookup", {"order_id": "1"})), reply("done")],
         hooks=Hooks(before_tool=broken),
         observer=observer,
@@ -439,7 +439,7 @@ def test_hook_arguments_are_checked() -> None:
     with pytest.raises(TypeError, match="before_tool must be callable"):
         Hooks(before_tool="nope")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="hooks must be Hooks instances"):
-        _agent([], hooks=[lambda: None])
+        make_agent([], hooks=[lambda: None])
     assert repr(Hooks(after_tool=print)) == "Hooks(after_tool)"
 
 
@@ -452,7 +452,7 @@ def test_a_subclass_that_skips_super_init_still_works() -> None:
             self.count += 1
 
     hooks = Bare()
-    agent, _ = _agent([tool_calls(("lookup", {"order_id": "1"})), reply("done")], hooks=hooks)
+    agent, _ = make_agent([tool_calls(("lookup", {"order_id": "1"})), reply("done")], hooks=hooks)
     result = agent.run("go")
     assert hooks.count == 1 and result.output == "done"
     assert repr(hooks) == "Bare()"

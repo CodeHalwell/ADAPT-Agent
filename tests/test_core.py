@@ -66,8 +66,7 @@ def test_policy_enforcer_evaluate_condition():
     assert enforcer._evaluate_condition("item in {'a', 'b', 'c'}", context) is True
     assert enforcer._evaluate_condition("item in {'a': 1, 'b': 2}", context) is True
 
-    # Error handling: a condition that cannot be evaluated is a violation by
-    # default (fail-closed), and "no violation" only when that is asked for.
+    # An unevaluable condition is a violation (fail-closed) unless fail_closed=False.
     lenient = PolicyEnforcer(fail_closed=False)
     for unevaluable in ("import os", "unknown_var == 1"):  # bad syntax, unknown name
         assert enforcer._evaluate_condition(unevaluable, context) is True

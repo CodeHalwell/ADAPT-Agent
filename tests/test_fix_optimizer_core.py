@@ -289,8 +289,7 @@ def test_max_agent_calls_stops_the_search_and_still_reaches_a_verdict():
     result = GridSearchOptimizer(harness(), max_agent_calls=40).optimize(agent, rows(8))
     assert "max_agent_calls=40" in result.budget_exhausted
     assert result.agent_calls == len(calls)
-    # Never past the limit, and not wastefully short of it: whole passes of
-    # eight rows, with the last one kept back for the final check.
+    # Never past the limit, nor far short: whole passes of eight, the last kept for the final check.
     assert 32 <= len(calls) <= 40
     assert result.n_evals <= 4
     assert any("budget" in note.lower() for note in result.recommendations)
@@ -390,7 +389,7 @@ def test_a_checkpoint_lets_a_killed_run_resume_without_paying_twice(tmp_path):
 # -- the exported file --------------------------------------------------------
 
 
-def _tuned(tmp_path, name, **state_kw):
+def tuned(tmp_path, name, **state_kw):
     state = {"a.prompt": "BAD", "a.lr": 0.1}
 
     def run(question):
@@ -411,20 +410,20 @@ def _tuned(tmp_path, name, **state_kw):
 
 def test_a_json_export_round_trips_small_floats_as_numbers(tmp_path):
     """YAML 1.1 reads ``5e-05`` as a string; a .json file is read as JSON."""
-    _, _, result, path = _tuned(tmp_path, "tuned.json")
+    _, _, result, path = tuned(tmp_path, "tuned.json")
     assert result.best_config == {"a.lr": 5e-05}
     loaded = load_tuned_config(path)
     assert loaded == {"a.lr": 5e-05} and isinstance(loaded["a.lr"], float)
 
 
 def test_a_yaml_export_round_trips_small_floats_as_numbers(tmp_path):
-    _, _, _, path = _tuned(tmp_path, "tuned.yaml")
+    _, _, _, path = tuned(tmp_path, "tuned.yaml")
     loaded = load_tuned_config(path)
     assert loaded == {"a.lr": 5e-05} and isinstance(loaded["a.lr"], float)
 
 
 def test_the_export_carries_provenance_and_detects_a_drifted_baseline(tmp_path):
-    state, agent, result, path = _tuned(tmp_path, "tuned.yaml")
+    state, agent, result, path = tuned(tmp_path, "tuned.yaml")
     loaded = load_tuned_config(path)
     assert isinstance(loaded, TunedConfig)
     assert loaded.provenance["schema_version"] == 1
@@ -476,8 +475,7 @@ def test_a_call_budget_is_never_overshot_and_a_partial_pass_is_not_scored():
         harness(), max_agent_calls=28, detect_nondeterminism=False
     ).optimize(agent, rows(8))
     assert len(calls) == 28 == result.agent_calls  # stopped mid-pass, on the row
-    # Baseline (8) + two whole trials (16) + four rows of a third, discarded.
-    # (The grid's first point is the baseline itself, read from the cache.)
+    # Baseline (8), two whole trials (16), four rows of a third; the grid's first point is cached.
     assert result.n_evals == 3
     assert all(t.complete for t in result.history)
     assert state["a.prompt"] == "BAD"
@@ -538,7 +536,7 @@ def test_row_budgets_hold_under_harness_concurrency():
 # -- constraints: a gain that costs too much elsewhere is not accepted ----------
 
 
-def _costly_agent():
+def costly_agent():
     """``GOOD`` is right everywhere but costs three times the tokens."""
     state = {"a.prompt": "BAD"}
 
@@ -555,7 +553,7 @@ def _costly_agent():
 
 
 def test_a_candidate_that_breaks_a_constraint_is_not_accepted():
-    state, agent, evaluator = _costly_agent()
+    state, agent, evaluator = costly_agent()
     unconstrained = GridSearchOptimizer(evaluator).optimize(agent, rows(8))
     assert unconstrained.best_config == {"a.prompt": "GOOD"}
 
@@ -571,7 +569,7 @@ def test_a_candidate_that_breaks_a_constraint_is_not_accepted():
 
 
 def test_a_constraint_can_be_absolute_or_name_a_metric():
-    state, agent, evaluator = _costly_agent()
+    state, agent, evaluator = costly_agent()
     result = GridSearchOptimizer(
         evaluator, constraints={"input_tokens": ("<=", 100, "absolute")}
     ).optimize(agent, rows(8))
@@ -594,7 +592,7 @@ def test_a_constraint_can_be_absolute_or_name_a_metric():
 
 
 def test_constraints_hold_against_the_pipelines_baseline_in_every_stage():
-    state, agent, evaluator = _costly_agent()
+    state, agent, evaluator = costly_agent()
     pipeline = PipelineOptimizer(
         evaluator,
         [GridSearchOptimizer(evaluator), GridSearchOptimizer(evaluator)],
@@ -622,7 +620,7 @@ def test_a_constraint_on_a_measure_nobody_reports_is_refused_before_the_search()
 # -- candidates in parallel, on copies of the agent ----------------------------
 
 
-def _factory_agent(log, delay=0.0):
+def factory_agent(log, delay=0.0):
     """Returns ``(state, agent, factory)``; every copy has its own state."""
     import threading
     import time
@@ -651,14 +649,14 @@ def _factory_agent(log, delay=0.0):
 
 def test_agent_factory_gives_the_same_result_as_the_sequential_search():
     log: list = []
-    state, agent, factory = _factory_agent(log)
+    state, agent, factory = factory_agent(log)
     parallel = GridSearchOptimizer(harness(), agent_factory=factory).optimize(agent, rows(8))
     assert state["a.prompt"] == "GOOD"
     copies = {owner for owner, _ in log if owner != id(state)}
     assert 1 < len(copies) <= 4  # candidates ran on copies, not on the caller's agent
 
     sequential_log: list = []
-    seq_state, seq_agent, _ = _factory_agent(sequential_log)
+    seq_state, seq_agent, _ = factory_agent(sequential_log)
     sequential = GridSearchOptimizer(harness()).optimize(seq_agent, rows(8))
     assert [(t.config, t.score, t.accepted) for t in parallel.history] == [
         (t.config, t.score, t.accepted) for t in sequential.history
@@ -672,14 +670,14 @@ def test_agent_factory_runs_candidates_concurrently():
     import time
 
     log: list = []
-    _, agent, factory = _factory_agent(log, delay=0.01)
+    _, agent, factory = factory_agent(log, delay=0.01)
     started = time.perf_counter()
     GridSearchOptimizer(harness(), agent_factory=factory, detect_nondeterminism=False).optimize(
         agent, rows(8)
     )
     parallel = time.perf_counter() - started
 
-    _, agent, _ = _factory_agent([], delay=0.01)
+    _, agent, _ = factory_agent([], delay=0.01)
     started = time.perf_counter()
     GridSearchOptimizer(harness(), detect_nondeterminism=False).optimize(agent, rows(8))
     assert parallel < 0.8 * (time.perf_counter() - started)
@@ -701,7 +699,7 @@ def test_an_agent_factory_building_a_different_agent_is_refused():
 
 def test_parallel_candidates_respect_the_call_budget():
     log: list = []
-    _, agent, factory = _factory_agent(log)
+    _, agent, factory = factory_agent(log)
     result = GridSearchOptimizer(
         harness(), agent_factory=factory, max_agent_calls=30, detect_nondeterminism=False
     ).optimize(agent, rows(8))
@@ -713,7 +711,7 @@ def test_parallel_candidates_respect_the_call_budget():
 # -- a checkpoint belongs to one optimisation -----------------------------------
 
 
-def _checkpointed(path, **kw):
+def checkpointed(path, **kw):
     _, agent = prompt_agent(**kw)
     return GridSearchOptimizer(harness(), checkpoint_path=path), agent
 
@@ -722,12 +720,12 @@ def test_a_checkpoint_from_another_dataset_is_refused(tmp_path):
     from adapt_agent.exceptions import CheckpointMismatchError
 
     path = tmp_path / "run.jsonl"
-    optimizer, agent = _checkpointed(path)
+    optimizer, agent = checkpointed(path)
     optimizer.optimize(agent, rows(8))
     before = path.read_text()
 
     calls = []
-    optimizer, agent = _checkpointed(path, calls=calls)
+    optimizer, agent = checkpointed(path, calls=calls)
     with pytest.raises(CheckpointMismatchError, match="different dataset") as info:
         optimizer.optimize(agent, rows(9))
     assert isinstance(info.value, ValueError)
@@ -739,7 +737,7 @@ def test_a_checkpoint_from_other_metrics_or_another_search_space_is_refused(tmp_
     from adapt_agent.optimization.metrics import contains
 
     path = tmp_path / "run.jsonl"
-    optimizer, agent = _checkpointed(path)
+    optimizer, agent = checkpointed(path)
     optimizer.optimize(agent, rows(8))
 
     _, agent = prompt_agent()
@@ -758,13 +756,13 @@ def test_a_checkpoint_from_other_metrics_or_another_search_space_is_refused(tmp_
 
 def test_a_checkpoint_cut_off_mid_line_is_resumed_and_stays_readable(tmp_path):
     path = tmp_path / "run.jsonl"
-    optimizer, agent = _checkpointed(path, candidates=("BAD", "B1", "GOOD"))
+    optimizer, agent = checkpointed(path, candidates=("BAD", "B1", "GOOD"))
     optimizer.optimize(agent, rows(8))
     whole = path.read_text()
     path.write_text(whole + '{"type": "evaluation", "key": "abc", "rep', encoding="utf-8")
 
     calls = []
-    optimizer, agent = _checkpointed(path, candidates=("BAD", "B1", "GOOD"), calls=calls)
+    optimizer, agent = checkpointed(path, candidates=("BAD", "B1", "GOOD"), calls=calls)
     result = optimizer.optimize(agent, rows(8))
     assert result.best_config == {"a.prompt": "GOOD"}
     assert "B1" not in calls  # the finished evaluations were still reused

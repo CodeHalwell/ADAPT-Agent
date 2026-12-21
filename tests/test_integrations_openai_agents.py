@@ -196,18 +196,18 @@ class _ToolContext:
         return self._approved
 
 
-def _firewall() -> Firewall:
+def make_firewall() -> Firewall:
     firewall = Firewall()
     firewall.add_blocked_pattern("FORBIDDEN")
     return firewall
 
 
-def _input(guardrails: dict[str, Any], ctx: _ToolContext) -> _Output:
+def run_input_guardrail(guardrails: dict[str, Any], ctx: _ToolContext) -> _Output:
     guard = guardrails["tool_input_guardrails"][0]
     return asyncio.run(guard.guardrail_function(types.SimpleNamespace(context=ctx, agent=None)))
 
 
-def _output(guardrails: dict[str, Any], ctx: _ToolContext, result: Any) -> _Output:
+def output(guardrails: dict[str, Any], ctx: _ToolContext, result: Any) -> _Output:
     guard = guardrails["tool_output_guardrails"][0]
     data = types.SimpleNamespace(context=ctx, agent=None, output=result)
     return asyncio.run(guard.guardrail_function(data))
@@ -217,14 +217,16 @@ def _output(guardrails: dict[str, Any], ctx: _ToolContext, result: Any) -> _Outp
 
 
 def test_a_clean_call_and_result_are_allowed(oa):
-    guards = oa.governance_tool_guardrails(firewall=_firewall())
-    assert _input(guards, _ToolContext("search", {"q": "weather"})).behavior == {"type": "allow"}
-    assert _output(guards, _ToolContext("search"), "sunny").behavior == {"type": "allow"}
+    guards = oa.governance_tool_guardrails(firewall=make_firewall())
+    assert run_input_guardrail(guards, _ToolContext("search", {"q": "weather"})).behavior == {
+        "type": "allow"
+    }
+    assert output(guards, _ToolContext("search"), "sunny").behavior == {"type": "allow"}
 
 
 def test_a_flagged_argument_is_refused_with_a_content_free_message(oa):
-    guards = oa.governance_tool_guardrails(firewall=_firewall(), agent_id="ops")
-    verdict = _input(guards, _ToolContext("search", {"q": "FORBIDDEN"}))
+    guards = oa.governance_tool_guardrails(firewall=make_firewall(), agent_id="ops")
+    verdict = run_input_guardrail(guards, _ToolContext("search", {"q": "FORBIDDEN"}))
     assert verdict.behavior["type"] == "reject_content"
     assert "FORBIDDEN" not in verdict.behavior["message"]
     assert verdict.output_info == {
@@ -240,14 +242,14 @@ def test_raise_mode_maps_onto_raise_exception(oa):
     guards = oa.governance_tool_guardrails(
         tool_policy=ToolPolicy(deny=["shell"]), on_tool_violation="raise"
     )
-    verdict = _input(guards, _ToolContext("shell"))
+    verdict = run_input_guardrail(guards, _ToolContext("shell"))
     assert verdict.behavior == {"type": "raise_exception"}
     assert verdict.output_info["threats"] == ["tool:denied:shell"]
 
 
 def test_a_flagged_result_is_replaced_not_passed_on(oa):
-    guards = oa.governance_tool_guardrails(firewall=_firewall())
-    verdict = _output(guards, _ToolContext("fetch"), {"page": "FORBIDDEN text"})
+    guards = oa.governance_tool_guardrails(firewall=make_firewall())
+    verdict = output(guards, _ToolContext("fetch"), {"page": "FORBIDDEN text"})
     assert verdict.behavior["type"] == "reject_content"
     assert "FORBIDDEN" not in verdict.behavior["message"]
 
@@ -258,13 +260,15 @@ def test_result_screening_can_be_switched_off(oa):
 
 def test_an_ask_runs_only_with_an_approval_on_record(oa):
     guards = oa.governance_tool_guardrails(tool_policy=ToolPolicy(require_approval=["wire"]))
-    assert _input(guards, _ToolContext("wire")).behavior["type"] == "reject_content"
-    assert _input(guards, _ToolContext("wire", approved=True)).behavior == {"type": "allow"}
+    assert run_input_guardrail(guards, _ToolContext("wire")).behavior["type"] == "reject_content"
+    assert run_input_guardrail(guards, _ToolContext("wire", approved=True)).behavior == {
+        "type": "allow"
+    }
 
 
 def test_report_only_allows_and_still_reports(oa):
-    guards = oa.governance_tool_guardrails(firewall=_firewall(), block_on_violation=False)
-    verdict = _input(guards, _ToolContext("search", {"q": "FORBIDDEN"}))
+    guards = oa.governance_tool_guardrails(firewall=make_firewall(), block_on_violation=False)
+    verdict = run_input_guardrail(guards, _ToolContext("search", {"q": "FORBIDDEN"}))
     assert verdict.behavior == {"type": "allow"}
     assert verdict.output_info["report_only"] is True
     assert verdict.output_info["threats"] == ["firewall"]
@@ -279,20 +283,20 @@ def test_a_tool_rule_reads_parsed_arguments_and_the_run_context(oa):
         action="block",
     )
     guards = oa.governance_tool_guardrails(policy_enforcer=policy)
-    assert _input(guards, _ToolContext("wire", {"amount": 50}, trust=0)).output_info["threats"] == [
-        "policy:untrusted_wire"
-    ]
-    assert _input(guards, _ToolContext("wire", {"amount": 50}, trust=5)).behavior == {
+    assert run_input_guardrail(guards, _ToolContext("wire", {"amount": 50}, trust=0)).output_info[
+        "threats"
+    ] == ["policy:untrusted_wire"]
+    assert run_input_guardrail(guards, _ToolContext("wire", {"amount": 50}, trust=5)).behavior == {
         "type": "allow"
     }
 
 
 def test_the_observer_records_each_decision(oa):
     observer = AgentObserver()
-    guards = oa.governance_tool_guardrails(firewall=_firewall(), observer=observer)
-    _input(guards, _ToolContext("search", {"q": "ok"}))
-    _input(guards, _ToolContext("search", {"q": "FORBIDDEN"}))
-    _output(guards, _ToolContext("search"), "fine")
+    guards = oa.governance_tool_guardrails(firewall=make_firewall(), observer=observer)
+    run_input_guardrail(guards, _ToolContext("search", {"q": "ok"}))
+    run_input_guardrail(guards, _ToolContext("search", {"q": "FORBIDDEN"}))
+    output(guards, _ToolContext("search"), "fine")
     assert [(t["operation"], t["status"]) for t in observer.get_traces()] == [
         ("openai_agents.tool_call", "completed"),
         ("openai_agents.tool_call", "error"),
@@ -332,7 +336,7 @@ def test_govern_tools_walks_handoffs_agents_as_tools_and_mcp_servers(oa):
     triage.mcp_servers = [server]
     billing.handoffs = [triage]  # a cycle
 
-    oa.govern_tools(triage, firewall=_firewall())
+    oa.govern_tools(triage, firewall=make_firewall())
 
     for tool in (inner_tool, as_tool, billing_tool, support_tool, server):
         assert [g.name for g in tool.tool_input_guardrails] == ["adapt-agent"]
@@ -387,21 +391,31 @@ def test_a_pending_ask_is_not_refused_by_a_pre_approval_guardrail_pass(oa):
     guards = {"tool_input_guardrails": wire.tool_input_guardrails}
 
     assert asyncio.run(wire.needs_approval(_ToolContext("wire"), {}, "c7")) is True
-    assert _input(guards, _ToolContext("wire", call_id="c7")).behavior == {"type": "allow"}
+    assert run_input_guardrail(guards, _ToolContext("wire", call_id="c7")).behavior == {
+        "type": "allow"
+    }
     # A different call that was never sent for approval still fails closed.
-    assert _input(guards, _ToolContext("wire", call_id="c8")).behavior["type"] == "reject_content"
+    assert (
+        run_input_guardrail(guards, _ToolContext("wire", call_id="c8")).behavior["type"]
+        == "reject_content"
+    )
 
 
 def test_one_tools_cached_verdict_is_never_spent_on_another_tool(oa):
-    # One governor serves every tool on the agent. A paused `search` call left
-    # an "allow" behind; a `nuke` call reusing its id and arguments must still
-    # meet the deny rule rather than collect that verdict.
+    """One governor serves every tool on the agent.
+
+    A paused ``search`` call left an "allow" behind; a ``nuke`` call reusing its
+    id and arguments must still meet the deny rule rather than collect that verdict.
+    """
     search, nuke = _FunctionTool("search", needs_approval=True), _FunctionTool("nuke")
     oa.govern_tools([search, nuke], tool_policy=ToolPolicy(deny=["nuke"]))
     guards = {"tool_input_guardrails": nuke.tool_input_guardrails}
 
     assert asyncio.run(search.needs_approval(_ToolContext("search"), {}, "c1")) is True
-    assert _input(guards, _ToolContext("nuke", call_id="c1")).behavior["type"] == "reject_content"
+    assert (
+        run_input_guardrail(guards, _ToolContext("nuke", call_id="c1")).behavior["type"]
+        == "reject_content"
+    )
 
 
 def test_a_pending_ask_for_one_tool_does_not_wave_another_through(oa):
@@ -410,12 +424,17 @@ def test_a_pending_ask_for_one_tool_does_not_wave_another_through(oa):
     guards = {"tool_input_guardrails": pay.tool_input_guardrails}
 
     assert asyncio.run(wire.needs_approval(_ToolContext("wire"), {}, "c1")) is True
-    assert _input(guards, _ToolContext("pay", call_id="c1")).behavior["type"] == "reject_content"
+    assert (
+        run_input_guardrail(guards, _ToolContext("pay", call_id="c1")).behavior["type"]
+        == "reject_content"
+    )
 
 
 def test_a_cached_verdict_is_not_reused_once_the_policy_state_has_changed(oa):
-    # An abandoned run leaves its verdict behind. A later run that reuses the
-    # call id under different session state is judged afresh.
+    """An abandoned run leaves its verdict behind.
+
+    A later run that reuses the call id under different session state is judged afresh.
+    """
     policy = PolicyEnforcer()
     policy.add_rule("low", "d", "tool['name'] == 'wire' and state['tier'] == 'low'", "block")
     wire = _FunctionTool("wire", needs_approval=True)
@@ -423,18 +442,24 @@ def test_a_cached_verdict_is_not_reused_once_the_policy_state_has_changed(oa):
     guards = {"tool_input_guardrails": wire.tool_input_guardrails}
 
     assert asyncio.run(wire.needs_approval(_ToolContext("wire", tier="high"), {}, "c1")) is True
-    refused = _input(guards, _ToolContext("wire", call_id="c1", approved=True, tier="low"))
+    refused = run_input_guardrail(
+        guards, _ToolContext("wire", call_id="c1", approved=True, tier="low")
+    )
     assert refused.behavior["type"] == "reject_content"
 
     # The same state, by contrast, reuses the verdict and lets the call run.
     assert asyncio.run(wire.needs_approval(_ToolContext("wire", tier="high"), {}, "c2")) is True
-    allowed = _input(guards, _ToolContext("wire", call_id="c2", approved=True, tier="high"))
+    allowed = run_input_guardrail(
+        guards, _ToolContext("wire", call_id="c2", approved=True, tier="high")
+    )
     assert allowed.behavior == {"type": "allow"}
 
 
 def test_shell_tools_auto_reject_a_block_and_leave_an_ask_for_a_human(oa):
     shell = _ShellTool()
-    oa.govern_tools(shell, firewall=_firewall(), tool_policy=ToolPolicy(require_approval=["shell"]))
+    oa.govern_tools(
+        shell, firewall=make_firewall(), tool_policy=ToolPolicy(require_approval=["shell"])
+    )
     action = types.SimpleNamespace(commands=["ls"])
 
     async def flow(commands: list[str], call_id: str) -> tuple[bool, Any]:
@@ -483,7 +508,7 @@ class _RunContext:
 
 
 def test_run_hooks_screen_model_input_and_output(oa):
-    hooks = oa.governance_run_hooks(firewall=_firewall(), agent_id="run")
+    hooks = oa.governance_run_hooks(firewall=make_firewall(), agent_id="run")
     with pytest.raises(SecurityBlockedError) as blocked:
         asyncio.run(hooks.on_llm_start(_RunContext(), None, "s", [{"content": "FORBIDDEN"}]))
     assert blocked.value.threats == ["firewall"] and "[run]" in blocked.value.reason
@@ -493,16 +518,15 @@ def test_run_hooks_screen_model_input_and_output(oa):
 
 
 def test_the_tool_backstop_skips_governed_tools_and_stops_the_rest(oa):
-    firewall = _firewall()
+    firewall = make_firewall()
     hooks = oa.governance_run_hooks(firewall=firewall, tool_policy=ToolPolicy(deny=["nuke"]))
     governed = _FunctionTool("nuke")
     oa.govern_tools(governed, firewall=firewall, tool_policy=ToolPolicy(deny=["nuke"]))
 
     asyncio.run(hooks.on_tool_start(_ToolContext("nuke"), None, governed))  # its own seam decides
-    # ...but only a seam under the same controls: a gate that knows nothing of
-    # the hooks' tool policy does not excuse them from applying it.
+    # ...but only a seam under the same controls: a gate without the hooks' policy is no excuse.
     elsewhere = _FunctionTool("nuke")
-    oa.govern_tools(elsewhere, firewall=_firewall())
+    oa.govern_tools(elsewhere, firewall=make_firewall())
     with pytest.raises(SecurityBlockedError):
         asyncio.run(hooks.on_tool_start(_ToolContext("nuke"), None, elsewhere))
     with pytest.raises(SecurityBlockedError):
@@ -536,7 +560,7 @@ def test_run_hooks_delegate_to_the_apps_hooks_after_governance(oa):
         async def on_handoff(self, context, from_agent, to_agent):
             seen.append("handoff")
 
-    hooks = oa.governance_run_hooks(firewall=_firewall(), inner=Inner())
+    hooks = oa.governance_run_hooks(firewall=make_firewall(), inner=Inner())
     with pytest.raises(SecurityBlockedError):
         asyncio.run(hooks.on_llm_start(_RunContext(), None, "s", ["FORBIDDEN"]))
     asyncio.run(hooks.on_llm_start(_RunContext(), None, "s", ["hi"]))
@@ -549,12 +573,12 @@ def test_agent_hooks_gain_the_tool_backstop_and_report_only(oa):
     hooks = oa.governance_agent_hooks(tool_policy=ToolPolicy(deny=["nuke"]))
     with pytest.raises(SecurityBlockedError):
         asyncio.run(hooks.on_tool_start(_ToolContext("nuke"), None, _FunctionTool("nuke")))
-    quiet = oa.governance_agent_hooks(firewall=_firewall(), block_on_violation=False)
+    quiet = oa.governance_agent_hooks(firewall=make_firewall(), block_on_violation=False)
     asyncio.run(quiet.on_llm_start(_RunContext(), None, "s", ["FORBIDDEN"]))  # no raise
 
 
 def test_guardrails_report_only_never_trip(oa):
-    guards = oa.governance_guardrails(firewall=_firewall(), block_on_violation=False)
+    guards = oa.governance_guardrails(firewall=make_firewall(), block_on_violation=False)
     guard = guards["input_guardrails"][0]
     verdict = asyncio.run(guard.guardrail_function(_RunContext(), None, "FORBIDDEN"))
     assert verdict.tripwire_triggered is False and verdict.output_info["threats"] == ["firewall"]
@@ -563,20 +587,20 @@ def test_guardrails_report_only_never_trip(oa):
 # -- the model-input filter ----------------------------------------------------------------
 
 
-def _call_model_data(items: list[Any], **context: Any) -> Any:
+def call_model_data(items: list[Any], **context: Any) -> Any:
     return types.SimpleNamespace(
         model_data=_ModelInputData(input=items, instructions="sys"), agent=None, context=context
     )
 
 
 def test_the_filter_redacts_tool_results_and_messages(oa):
-    flt = oa.governance_model_input_filter(firewall=_firewall(), on_violation="redact")
+    flt = oa.governance_model_input_filter(firewall=make_firewall(), on_violation="redact")
     items = [
         {"role": "user", "content": "hi"},
         {"type": "function_call_output", "call_id": "c1", "output": "FORBIDDEN page"},
         {"role": "user", "content": "FORBIDDEN"},
     ]
-    sent = asyncio.run(flt(_call_model_data(items)))
+    sent = asyncio.run(flt(call_model_data(items)))
     assert sent.instructions == "sys"
     assert sent.input[0] == {"role": "user", "content": "hi"}
     assert sent.input[1]["output"] == "[withheld by ADAPT-Agent: firewall]"
@@ -585,18 +609,18 @@ def test_the_filter_redacts_tool_results_and_messages(oa):
 
 
 def test_the_filter_fails_closed_on_what_it_cannot_redact(oa):
-    flt = oa.governance_model_input_filter(firewall=_firewall(), on_violation="redact")
+    flt = oa.governance_model_input_filter(firewall=make_firewall(), on_violation="redact")
     call = {"type": "function_call", "name": "x", "arguments": "FORBIDDEN"}
     with pytest.raises(SecurityBlockedError):
-        asyncio.run(flt(_call_model_data([call])))
+        asyncio.run(flt(call_model_data([call])))
 
     policy = PolicyEnforcer()
     policy.add_rule("low", "d", "state['trust'] < 1", action="block")
     flt = oa.governance_model_input_filter(policy_enforcer=policy, on_violation="redact")
     with pytest.raises(SecurityBlockedError) as blocked:
-        asyncio.run(flt(_call_model_data([{"role": "user", "content": "hi"}], trust=0)))
+        asyncio.run(flt(call_model_data([{"role": "user", "content": "hi"}], trust=0)))
     assert blocked.value.threats == ["policy:low"]
-    sent = asyncio.run(flt(_call_model_data([{"role": "user", "content": "hi"}], trust=5)))
+    sent = asyncio.run(flt(call_model_data([{"role": "user", "content": "hi"}], trust=5)))
     assert sent.input == [{"role": "user", "content": "hi"}]
 
 
@@ -604,15 +628,15 @@ def test_the_filter_raises_by_default_and_runs_the_inner_filter_first(oa):
     def inner(data: Any) -> Any:
         return _ModelInputData(input=[{"role": "user", "content": "FORBIDDEN"}], instructions=None)
 
-    flt = oa.governance_model_input_filter(firewall=_firewall(), inner=inner)
+    flt = oa.governance_model_input_filter(firewall=make_firewall(), inner=inner)
     with pytest.raises(SecurityBlockedError):
-        asyncio.run(flt(_call_model_data([{"role": "user", "content": "hi"}])))
+        asyncio.run(flt(call_model_data([{"role": "user", "content": "hi"}])))
 
 
 # -- streaming -----------------------------------------------------------------------------
 
 
-def _raw(kind: str, **fields: Any) -> Any:
+def raw(kind: str, **fields: Any) -> Any:
     return types.SimpleNamespace(
         type="raw_response_event", data=types.SimpleNamespace(type=kind, **fields)
     )
@@ -633,19 +657,19 @@ class _FakeStream:
         self.cancelled = True
 
 
-def _response(text: str) -> list[Any]:
+def response(text: str) -> list[Any]:
     item = types.SimpleNamespace(type="message")
     return [
-        _raw("response.created"),
-        _raw("response.output_item.added", item=item),
-        _raw("response.output_text.delta", delta=text[:4]),
-        _raw("response.output_text.delta", delta=text[4:]),
-        _raw("response.output_text.done", text=text),
-        _raw("response.completed"),
+        raw("response.created"),
+        raw("response.output_item.added", item=item),
+        raw("response.output_text.delta", delta=text[:4]),
+        raw("response.output_text.delta", delta=text[4:]),
+        raw("response.output_text.done", text=text),
+        raw("response.completed"),
     ]
 
 
-def _drain(stream: Any) -> tuple[list[Any], BaseException | None]:
+def drain(stream: Any) -> tuple[list[Any], BaseException | None]:
     got: list[Any] = []
 
     async def main() -> None:
@@ -660,15 +684,15 @@ def _drain(stream: Any) -> tuple[list[Any], BaseException | None]:
 
 
 def test_a_clean_response_is_released_in_order(oa):
-    events = _response("hello world")
-    got, error = _drain(oa.govern_stream(_FakeStream(events), firewall=_firewall()))
+    events = response("hello world")
+    got, error = drain(oa.govern_stream(_FakeStream(events), firewall=make_firewall()))
     assert error is None
     assert [e.data.type for e in got] == [e.data.type for e in events]
 
 
 def test_a_flagged_response_is_withheld_and_the_run_cancelled(oa):
-    source = _FakeStream(_response("FORBIDDEN text") + _response("later"))
-    got, error = _drain(oa.govern_stream(source, firewall=_firewall()))
+    source = _FakeStream(response("FORBIDDEN text") + response("later"))
+    got, error = drain(oa.govern_stream(source, firewall=make_firewall()))
     assert isinstance(error, SecurityBlockedError)
     assert [e.data.type for e in got] == ["response.created"]  # no text of it delivered
     assert source.cancelled is True
@@ -677,15 +701,15 @@ def test_a_flagged_response_is_withheld_and_the_run_cancelled(oa):
 def test_non_text_events_are_not_held(oa):
     call = types.SimpleNamespace(type="function_call")
     events = [
-        _raw("response.created"),
-        _raw("response.output_item.added", item=call),
-        _raw("response.function_call_arguments.delta", delta='{"q": 1}'),
-        _raw("response.output_text.delta", delta="note"),
+        raw("response.created"),
+        raw("response.output_item.added", item=call),
+        raw("response.function_call_arguments.delta", delta='{"q": 1}'),
+        raw("response.output_text.delta", delta="note"),
     ]
     seen: list[str] = []
 
     async def main() -> None:
-        stream = oa.govern_stream(_FakeStream(events), firewall=_firewall())
+        stream = oa.govern_stream(_FakeStream(events), firewall=make_firewall())
         async for event in stream:
             seen.append(event.data.type)
             if event.data.type == "response.function_call_arguments.delta":
@@ -698,9 +722,9 @@ def test_non_text_events_are_not_held(oa):
 
 def test_a_report_only_stream_releases_and_records(oa):
     stream = oa.govern_stream(
-        _FakeStream(_response("FORBIDDEN")), firewall=_firewall(), block_on_violation=False
+        _FakeStream(response("FORBIDDEN")), firewall=make_firewall(), block_on_violation=False
     )
-    got, error = _drain(stream)
+    got, error = drain(stream)
     assert error is None and len(got) == 6 and stream.threats == ["firewall"]
 
 
@@ -818,32 +842,32 @@ def test_the_adapter_surfaces_interruptions_on_the_async_path():
     assert out["interruptions"] == [pending]
 
 
-def _unfinished(*deltas: str, end: str | None = "response.failed") -> list[Any]:
+def unfinished(*deltas: str, end: str | None = "response.failed") -> list[Any]:
     """A response whose text never gets its full-text ``done`` event."""
     item = types.SimpleNamespace(type="message")
-    events = [_raw("response.created"), _raw("response.output_item.added", item=item)]
+    events = [raw("response.created"), raw("response.output_item.added", item=item)]
     events += [
-        _raw("response.output_text.delta", delta=delta, item_id="m1", content_index=0)
+        raw("response.output_text.delta", delta=delta, item_id="m1", content_index=0)
         for delta in deltas
     ]
     if end is not None:
-        events.append(_raw(end))
+        events.append(raw(end))
     return events
 
 
 @pytest.mark.parametrize("end", ["response.failed", "response.incomplete", None])
 def test_a_response_that_never_completes_is_screened_assembled(oa, end):
     """Without the full-text event there are only deltas; they are joined first."""
-    source = _FakeStream(_unfinished("FORB", "IDDEN", end=end))
-    got, error = _drain(oa.govern_stream(source, firewall=_firewall()))
+    source = _FakeStream(unfinished("FORB", "IDDEN", end=end))
+    got, error = drain(oa.govern_stream(source, firewall=make_firewall()))
     assert isinstance(error, SecurityBlockedError)
     assert [e.data.type for e in got] == ["response.created"]
     assert source.cancelled is True
 
 
 def test_an_unfinished_clean_response_is_still_released(oa):
-    events = _unfinished("hel", "lo")
-    got, error = _drain(oa.govern_stream(_FakeStream(events), firewall=_firewall()))
+    events = unfinished("hel", "lo")
+    got, error = drain(oa.govern_stream(_FakeStream(events), firewall=make_firewall()))
     assert error is None and [e.data.type for e in got] == [e.data.type for e in events]
 
 
@@ -851,13 +875,13 @@ def test_deltas_of_different_parts_are_not_joined_to_each_other(oa):
     """Two content parts are two texts; gluing them would invent a match."""
     item = types.SimpleNamespace(type="message")
     events = [
-        _raw("response.created"),
-        _raw("response.output_item.added", item=item),
-        _raw("response.output_text.delta", delta="FORB", item_id="m1", content_index=0),
-        _raw("response.output_text.delta", delta="IDDEN", item_id="m1", content_index=1),
-        _raw("response.completed"),
+        raw("response.created"),
+        raw("response.output_item.added", item=item),
+        raw("response.output_text.delta", delta="FORB", item_id="m1", content_index=0),
+        raw("response.output_text.delta", delta="IDDEN", item_id="m1", content_index=1),
+        raw("response.completed"),
     ]
-    got, error = _drain(oa.govern_stream(_FakeStream(events), firewall=_firewall()))
+    got, error = drain(oa.govern_stream(_FakeStream(events), firewall=make_firewall()))
     assert error is None and len(got) == len(events)
 
 
@@ -871,8 +895,7 @@ def test_a_handoff_the_tool_policy_denies_is_hidden_and_cannot_be_taken(oa):
     oa.govern_tools(triage, tool_policy=ToolPolicy(allow=["lookup", "transfer_to_support"]))
 
     bare, kept = triage.handoffs
-    # The bare agent became a real Handoff, so it has a seam to govern; the
-    # listed one was governed as a copy, the caller's object left as it was.
+    # A bare agent becomes a Handoff (a seam to govern); a listed one is governed as a copy.
     assert isinstance(bare, _Handoff) and isinstance(kept, _Handoff) and kept is not listed
     assert kept.tool_name == listed.tool_name and listed.is_enabled is True
     assert asyncio.run(bare.is_enabled(None, triage)) is False  # not offered to the model
@@ -897,7 +920,7 @@ def test_governing_handoffs_twice_does_not_stack_the_wrappers(oa):
 def test_handoffs_are_left_alone_without_a_tool_policy(oa):
     billing = _Agent("billing")
     triage = _Agent("triage", handoffs=[billing])
-    oa.govern_tools(triage, firewall=_firewall())
+    oa.govern_tools(triage, firewall=make_firewall())
     assert triage.handoffs == [billing]  # still the bare agent
 
 
@@ -930,7 +953,7 @@ def test_a_tool_and_a_handoff_added_later_are_governed_when_the_agent_starts(oa)
 
     asyncio.run(triage.hooks.on_start(_RunContext(), triage))
 
-    verdict = _input(
+    verdict = run_input_guardrail(
         {"tool_input_guardrails": late_tool.tool_input_guardrails}, _ToolContext("drop_table")
     )
     assert verdict.behavior["type"] == "reject_content"
@@ -939,7 +962,7 @@ def test_a_tool_and_a_handoff_added_later_are_governed_when_the_agent_starts(oa)
     assert shared.is_enabled is True
     assert asyncio.run(governed.is_enabled(None, triage)) is False
     # The agent behind the new handoff was reached, and will resolve its own additions.
-    assert billing.tools[0].tool_input_guardrails and oa._is_ours(billing.hooks)
+    assert billing.tools[0].tool_input_guardrails and oa.is_ours(billing.hooks)
 
 
 def test_resolving_again_changes_nothing_once_everything_is_governed(oa):
@@ -960,7 +983,7 @@ def test_a_handoff_added_mid_turn_is_judged_when_the_model_takes_it(oa):
     triage.handoffs.append(_Handoff(_Agent("support")))
     # The SDK has already read the handoffs for this turn when `on_llm_start` fires.
     asyncio.run(triage.hooks.on_llm_start(run, triage, "s", []))
-    assert all(oa._is_ours(h.on_invoke_handoff) for h in triage.handoffs)
+    assert all(oa.is_ours(h.on_invoke_handoff) for h in triage.handoffs)
 
     def response(name: str) -> Any:
         call = {"type": "function_call", "name": name, "arguments": "{}"}
@@ -977,7 +1000,7 @@ def test_a_handoff_added_mid_turn_is_judged_when_the_model_takes_it(oa):
 
 
 def test_a_function_tool_without_the_guardrail_is_judged_in_the_agents_tool_hooks(oa):
-    triage, firewall = _Agent("triage"), _firewall()
+    triage, firewall = _Agent("triage"), make_firewall()
     oa.govern_tools(triage, firewall=firewall, tool_policy=ToolPolicy(deny=["drop_table"]))
     listed_late = _FunctionTool("drop_table")  # e.g. from an MCP server added mid-run
     with pytest.raises(SecurityBlockedError) as blocked:
@@ -1009,7 +1032,7 @@ def test_the_apps_agent_hooks_are_kept_and_not_wrapped_twice(oa):
     mine = Mine()
     triage = _Agent("triage")
     triage.hooks = mine
-    oa.govern_tools(triage, firewall=_firewall())
+    oa.govern_tools(triage, firewall=make_firewall())
     oa.govern_tools(triage, tool_policy=ToolPolicy(deny=["x"]))  # other controls: replaced
     assert triage.hooks.__adapt_agent_original__ is mine
 
@@ -1021,7 +1044,7 @@ def test_the_apps_agent_hooks_are_kept_and_not_wrapped_twice(oa):
 
 def test_a_seamless_tool_added_later_is_warned_about_once(oa):
     triage = _Agent("triage")
-    oa.govern_tools(triage, firewall=_firewall())
+    oa.govern_tools(triage, firewall=make_firewall())
     triage.tools.append(_HostedMCPTool())  # no approval callback: runs server-side
     with pytest.warns(RuntimeWarning, match="hosted_mcp"):
         asyncio.run(triage.hooks.on_start(_RunContext(), triage))
@@ -1033,16 +1056,16 @@ def test_govern_tools_fails_loudly_when_the_sdk_drops_its_private_links(oa):
     as_tool = _FunctionTool("research")
     as_tool._is_agent_tool = True  # an agent-as-tool, but no `_agent_instance`
     with pytest.raises(RuntimeError, match="_agent_instance"):
-        oa.govern_tools(_Agent("outer", tools=[as_tool]), firewall=_firewall())
+        oa.govern_tools(_Agent("outer", tools=[as_tool]), firewall=make_firewall())
 
     orphan = _Handoff(_Agent("support"))
     del orphan._agent_ref
     with pytest.raises(RuntimeError, match="_agent_ref"):
-        oa.govern_tools(_Agent("triage", handoffs=[orphan]), firewall=_firewall())
+        oa.govern_tools(_Agent("triage", handoffs=[orphan]), firewall=make_firewall())
 
 
 def test_run_hooks_do_not_screen_the_models_own_tool_requests_as_input(oa):
-    hooks = oa.governance_run_hooks(firewall=_firewall())
+    hooks = oa.governance_run_hooks(firewall=make_firewall())
     run = _RunContext()
     call = {
         "type": "function_call",
@@ -1050,8 +1073,7 @@ def test_run_hooks_do_not_screen_the_models_own_tool_requests_as_input(oa):
         "arguments": '{"cmd": "FORBIDDEN"}',
         "call_id": "c1",
     }
-    # The model asked for this in this run; the call was refused at the tool
-    # seam and stays in the history.
+    # The model asked for this in this run; refused at the tool seam, it stays in the history.
     asyncio.run(hooks.on_llm_end(run, None, types.SimpleNamespace(output=[call])))
     refused = [
         {"role": "user", "content": "hi"},
@@ -1068,7 +1090,7 @@ def test_run_hooks_do_not_screen_the_models_own_tool_requests_as_input(oa):
 @pytest.mark.parametrize("govern_tool_calls", [True, False])
 def test_a_tool_request_this_run_did_not_make_is_screened_as_input(oa, govern_tool_calls):
     """A ``function_call`` item in the caller's input or a session is just text."""
-    hooks = oa.governance_run_hooks(firewall=_firewall(), govern_tool_calls=govern_tool_calls)
+    hooks = oa.governance_run_hooks(firewall=make_firewall(), govern_tool_calls=govern_tool_calls)
     forged = [
         {
             "type": "function_call",
@@ -1088,9 +1110,9 @@ def test_a_tool_request_this_run_did_not_make_is_screened_as_input(oa, govern_to
 
 
 def test_without_the_tool_backstop_only_a_call_governed_at_its_seam_is_left_unread(oa):
-    hooks = oa.governance_run_hooks(firewall=_firewall(), govern_tool_calls=False)
+    hooks = oa.governance_run_hooks(firewall=make_firewall(), govern_tool_calls=False)
     governed, bare = _FunctionTool("shell"), _FunctionTool("fetch")
-    oa.govern_tools(governed, firewall=_firewall())
+    oa.govern_tools(governed, firewall=make_firewall())
     agent = _Agent("ops", tools=[governed, bare])
 
     def call(name: str, call_id: str) -> dict[str, Any]:
@@ -1113,15 +1135,15 @@ def test_a_tool_shared_by_agents_under_different_controls_is_judged_by_both(oa):
     shared = _FunctionTool("shell")
     strict, lax = _Agent("strict", tools=[shared]), _Agent("lax", tools=[shared])
     oa.govern_tools(strict, tool_policy=ToolPolicy(deny=["shell"]))
-    oa.govern_tools(lax, firewall=_firewall())
+    oa.govern_tools(lax, firewall=make_firewall())
     # The second gate did not displace the first: the strict agent's deny holds.
     assert len(shared.tool_input_guardrails) == 2
     # Governing the same agent again replaces its own guardrails, however often.
     for _ in range(3):
-        oa.govern_tools(lax, firewall=_firewall())
+        oa.govern_tools(lax, firewall=make_firewall())
     assert len(shared.tool_input_guardrails) == 2
     # Once the strict agent itself is re-governed, nothing relies on its old gate.
-    oa.govern_tools(strict, firewall=_firewall())
+    oa.govern_tools(strict, firewall=make_firewall())
     assert len(shared.tool_input_guardrails) == 2
     oa.govern_tools([strict, lax], tool_policy=ToolPolicy(allow=["shell"]))
     assert len(shared.tool_input_guardrails) == 1
@@ -1133,8 +1155,7 @@ def test_governing_one_agent_does_not_govern_the_agents_that_share_its_handoffs(
     handoffs = [shared]
     strict, lax = _Agent("strict", handoffs=handoffs), _Agent("lax", handoffs=handoffs)
     oa.govern_tools(strict, tool_policy=ToolPolicy(deny=["transfer_to_*"]))
-    # The list both agents were built with -- as `Agent.clone()` shares it -- and
-    # the Handoff in it are untouched.
+    # The list both agents share (as `Agent.clone()` shares it) and its Handoff are untouched.
     assert lax.handoffs is handoffs and handoffs == [shared] and shared.is_enabled is True
     oa.govern_tools(lax, tool_policy=ToolPolicy(allow=["transfer_to_support"]))
     (denied,), (allowed,) = strict.handoffs, lax.handoffs
@@ -1157,30 +1178,29 @@ def test_the_handoff_backstop_applies_its_own_policy_to_a_handoff_another_gate_g
     asyncio.run(same.on_handoff(_RunContext(), triage, support))
 
 
-def _completed(text: str) -> Any:
+def completed(text: str) -> Any:
     message = types.SimpleNamespace(
         type="message", content=[types.SimpleNamespace(type="output_text", text=text)]
     )
     call = types.SimpleNamespace(type="function_call", name="shell", arguments="FORBIDDEN")
     response = types.SimpleNamespace(output=[message, call], instructions="never say FORBIDDEN")
-    return _raw("response.completed", response=response)
+    return raw("response.completed", response=response)
 
 
 def test_a_response_that_arrives_only_in_its_completion_event_is_screened(oa):
     """A provider that streams no deltas: the end event is the whole response."""
-    source = _FakeStream([_raw("response.created"), _completed("FORBIDDEN leaked")])
-    got, error = _drain(oa.govern_stream(source, firewall=_firewall()))
+    source = _FakeStream([raw("response.created"), completed("FORBIDDEN leaked")])
+    got, error = drain(oa.govern_stream(source, firewall=make_firewall()))
     assert isinstance(error, SecurityBlockedError) and source.cancelled is True
     assert [e.data.type for e in got] == ["response.created"]
 
-    # Only the output is judged: not the echoed instructions, nor a tool request
-    # (the tool seam's to decide).
-    clean = _FakeStream([_raw("response.created"), _completed("hello")])
-    got, error = _drain(oa.govern_stream(clean, firewall=_firewall()))
+    # Only the output is judged: not echoed instructions, nor a tool request (the tool seam's).
+    clean = _FakeStream([raw("response.created"), completed("hello")])
+    got, error = drain(oa.govern_stream(clean, firewall=make_firewall()))
     assert error is None and len(got) == 2
 
 
-def _run_item(name: str, text: str) -> Any:
+def run_item(name: str, text: str) -> Any:
     raw = types.SimpleNamespace(type="message", content=[types.SimpleNamespace(text=text)])
     return types.SimpleNamespace(
         type="run_item_stream_event", name=name, item=types.SimpleNamespace(raw_item=raw)
@@ -1188,19 +1208,19 @@ def _run_item(name: str, text: str) -> Any:
 
 
 def test_a_run_item_with_no_screened_response_behind_it_is_screened(oa):
-    source = _FakeStream([_run_item("message_output_created", "FORBIDDEN leaked")])
-    got, error = _drain(oa.govern_stream(source, firewall=_firewall()))
+    source = _FakeStream([run_item("message_output_created", "FORBIDDEN leaked")])
+    got, error = drain(oa.govern_stream(source, firewall=make_firewall()))
     assert isinstance(error, SecurityBlockedError) and got == [] and source.cancelled is True
 
     # A tool call's item is the tool seam's business, and passes.
-    passing = _FakeStream([_run_item("tool_called", "FORBIDDEN"), _run_item("tool_output", "x")])
-    got, error = _drain(oa.govern_stream(passing, firewall=_firewall()))
+    passing = _FakeStream([run_item("tool_called", "FORBIDDEN"), run_item("tool_output", "x")])
+    got, error = drain(oa.govern_stream(passing, firewall=make_firewall()))
     assert error is None and len(got) == 2
 
     # Behind a screened completion event the item is not read a second time.
     counted = _CountingFirewall()
-    events = [_completed("hello"), _run_item("message_output_created", "hello")]
-    got, error = _drain(oa.govern_stream(_FakeStream(events), firewall=counted))
+    events = [completed("hello"), run_item("message_output_created", "hello")]
+    got, error = drain(oa.govern_stream(_FakeStream(events), firewall=counted))
     assert error is None and len(got) == 2 and counted.outputs.count("hello") == 1
 
 
@@ -1218,17 +1238,17 @@ def test_a_client_tools_input_fragments_stream_with_its_item_not_after_it(oa):
     """Held, they were released only at the end of the response -- after the item."""
     item = types.SimpleNamespace(type="custom_tool_call")
     events = [
-        _raw("response.created"),
-        _raw("response.output_item.added", item=item),
-        _raw("response.custom_tool_call_input.delta", delta="ls"),
-        _raw("response.custom_tool_call_input.done", input="ls"),
-        _raw("response.shell_call_command.delta", delta="ls"),
-        _raw("response.output_item.done", item=item),
+        raw("response.created"),
+        raw("response.output_item.added", item=item),
+        raw("response.custom_tool_call_input.delta", delta="ls"),
+        raw("response.custom_tool_call_input.done", input="ls"),
+        raw("response.shell_call_command.delta", delta="ls"),
+        raw("response.output_item.done", item=item),
     ]
     seen: list[str] = []
 
     async def main() -> None:
-        stream = oa.govern_stream(_FakeStream([*events, _raw("response.failed")]), firewall=None)
+        stream = oa.govern_stream(_FakeStream([*events, raw("response.failed")]), firewall=None)
         async for event in stream:
             seen.append(event.data.type)
 
@@ -1239,21 +1259,21 @@ def test_a_client_tools_input_fragments_stream_with_its_item_not_after_it(oa):
 def test_an_unrecognised_stream_event_is_held_and_screened(oa):
     """Text in an event type this binding has never heard of must not stream out."""
     events = [
-        _raw("response.created"),
-        _raw("response.brand_new_text.delta", delta="FORBIDDEN"),
-        _raw("response.completed"),
+        raw("response.created"),
+        raw("response.brand_new_text.delta", delta="FORBIDDEN"),
+        raw("response.completed"),
     ]
     source = _FakeStream(events)
-    got, error = _drain(oa.govern_stream(source, firewall=_firewall()))
+    got, error = drain(oa.govern_stream(source, firewall=make_firewall()))
     assert isinstance(error, SecurityBlockedError) and source.cancelled is True
     assert [e.data.type for e in got] == ["response.created"]
 
     clean = [
-        _raw("response.created"),
-        _raw("response.brand_new_text.delta", delta="hello"),
-        _raw("response.completed"),
+        raw("response.created"),
+        raw("response.brand_new_text.delta", delta="hello"),
+        raw("response.completed"),
     ]
-    got, error = _drain(oa.govern_stream(_FakeStream(clean), firewall=_firewall()))
+    got, error = drain(oa.govern_stream(_FakeStream(clean), firewall=make_firewall()))
     assert error is None and len(got) == 3
 
 
@@ -1262,7 +1282,7 @@ def test_a_tool_result_is_screened_by_what_it_renders_to(oa):
         def __str__(self) -> str:
             return "page says FORBIDDEN"
 
-    hooks = oa.governance_run_hooks(firewall=_firewall())
+    hooks = oa.governance_run_hooks(firewall=make_firewall())
     tool = types.SimpleNamespace(name="fetch")
     with pytest.raises(SecurityBlockedError):
         asyncio.run(hooks.on_tool_end(_RunContext(), None, tool, Page()))
