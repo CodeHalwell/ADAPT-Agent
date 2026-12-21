@@ -136,8 +136,7 @@ def test_get_stats():
     assert stats["propagation_count"] == 1
 
     dist = stats["taint_level_distribution"]
-    # Distinct sources are counted once regardless of how many data items they
-    # taint: s1 (HIGH) and s2 (LOW) each appear once.
+    # Each distinct source counts once, however many items it taints.
     assert dist["high"] == 1
     assert dist["low"] == 1
 
@@ -188,8 +187,7 @@ def test_eviction_prefers_unreferenced_source():
     tracker.register_source("ref1", "user_input", TaintLevel.HIGH)
     tracker.mark_tainted("d1", ["ref1"])  # ref1 is referenced
 
-    # Third registration exceeds the cap (the new source is protected). The
-    # unreferenced source must be dropped, never the referenced one.
+    # Over the cap, the unreferenced source goes: never a referenced one, nor the new one.
     tracker.register_source("ref2", "user_input", TaintLevel.HIGH)
 
     assert "unref_old" not in tracker._taint_sources

@@ -128,11 +128,6 @@ def test_taint_tracker_get_stats():
     assert stats["tainted_data_count"] == 3
     assert stats["propagation_count"] == 1
 
-    # Each distinct source is counted once by its level, regardless of how many
-    # data items it taints:
-    #   source1 (HIGH) taints data1, data3
-    #   source2 (LOW)  taints data1, data3
-    #   source3 (HIGH) taints data2
-    # So: HIGH -> {source1, source3} = 2, LOW -> {source2} = 1
+    # Each distinct source counts once by level: HIGH {source1, source3}, LOW {source2}.
     assert stats["taint_level_distribution"][TaintLevel.HIGH.value] == 2
     assert stats["taint_level_distribution"][TaintLevel.LOW.value] == 1

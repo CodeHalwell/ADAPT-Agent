@@ -122,13 +122,17 @@ def test_langgraph_model_middleware_screens_the_response() -> None:
 def test_adk_stream_is_screened_as_its_aggregate_not_chunk_by_chunk(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A match split across two partial chunks is caught on the second one."""
+    """A match split across two partial chunks is caught on the second one.
+
+    A stream holdback is set, so each chunk is screened as it arrives (with
+    none, the stream is screened once, whole, at the final response), and it is
+    longer than the chunk, so nothing is released yet.
+    """
     from types import SimpleNamespace
 
     from adapt_agent.integrations import google_adk as adk
 
-    # The held-back placeholder is an ADK response object; its text is all
-    # that matters here, and building it would need ADK installed.
+    # Only the placeholder's text matters, and building the ADK object needs ADK installed.
     monkeypatch.setattr(adk, "partial_response", lambda text: text)
     firewall = Firewall()
     firewall.add_blocked_pattern(r"SECRET-TOKEN")
@@ -140,9 +144,6 @@ def test_adk_stream_is_screened_as_its_aggregate_not_chunk_by_chunk(
         refusal_text="refused",
         approvals=False,
         buffer_stream=True,
-        # A holdback, so each chunk is screened as it arrives (with none, the
-        # stream is screened once, whole, at the final response) -- and one
-        # longer than the chunk, so nothing is released yet.
         stream_holdback=64,
         label_per_agent=False,
         tools_governed=False,
