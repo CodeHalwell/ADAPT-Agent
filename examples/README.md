@@ -28,6 +28,8 @@ python examples/14_end_to_end_support_desk.py     # everything together
 | Test a change that needs two agents to agree | [`19`](19_joint_optimisation.py) and the [joint search guide](live_benchmark/README.md#try-two-changes-together) |
 | Build the agent on ADAPT-Agent's own loop, governed at every step (experimental) | [`20`](20_harness_offline.py) and the [harness guide](../docs/harness.md) |
 | Turn a harness agent's logged runs into a tuned config it loads at the next start (experimental) | [`21`](21_harness_tuning_loop.py) and [tuning in one call](../docs/harness.md#tuning-in-one-call) |
+| Run several harness agents as one, with one trace, one budget and governed handoffs (experimental) | [`22`](22_harness_composition.py) and [composition](../docs/harness.md#composition) |
+| Pause a harness run for a person and carry it on in another process (experimental) | [`23`](23_harness_pause_resume.py) and [pausing and resuming](../docs/harness.md#pausing-and-resuming) |
 | Compare six workflows on seven SDKs with a local model | [Run the benchmark](live_benchmark/README.md) or [read the Qwen results](live_benchmark/RESULTS.md) |
 | Check whether a saved configuration improves unseen cases | [`16`](16_measure_performance.py) and the [experiment guide](performance/README.md) |
 | Do any of this from a shell, or gate CI on eval scores | [`15`](15_cli_tour.py) |
@@ -61,6 +63,8 @@ python examples/14_end_to_end_support_desk.py     # everything together
 | Training from a config file | `TrainingConfig`, `adapt-agent train` | 07, `train.example.yaml` |
 | Runtime performance hints | `AgentOptimizer` | 13 |
 | An agent loop with the gate built in (experimental) | `adapt_agent.harness.Agent`, `tool`, `ScriptedProvider` | 20 |
+| Several harness agents run as one (experimental) | `sequence`, `parallel`, `loop`, `handoff` | 22 |
+| Pausing a harness run, checkpoints and resuming (experimental) | `DEFER`, `deferred=True`, `SQLiteStore`, `agent.resume`, `Session.resume` | 23 |
 | Command line | `adapt-agent ...` | 15 |
 
 ## The examples
@@ -298,6 +302,30 @@ read from the run log. The tuned config is written to a file, and a new agent
 built with `tuned=` loads it and answers correctly. A scripted model stands in
 for a real one, so it runs offline in a temporary folder. The harness is
 experimental.
+
+### `22_harness_composition.py`
+
+Three harness agents run as one with `handoff`: `triage` passes a refund case
+on, `orders` checks the order, and `refunds` pays it back. Triage's gate denies
+`transfer_to_refunds`, so its first handoff is refused, shows in the verdicts
+and the trajectory, and triage carries on and hands the case to orders. The
+example prints the run's one trace, from an in-memory `AgentObserver`, with
+each agent's run under the composition's, and its one budget: what the three
+agents spent against the limit, and the same desk stopped part-way by a
+smaller one. Scripted models stand in for real ones, so it runs offline. The
+harness is experimental.
+
+### `23_harness_pause_resume.py`
+
+A support agent with `approve=DEFER` and a deferred tool: a refund waits for a
+person's approval, and a question to the warehouse waits for its answer, so
+the run pauses with its state in an SQLite database. A new `Agent` object, as
+a new process would build it, loads the checkpoint, has a wrongly keyed answer
+refused, then carries the run on with a decision and a result keyed by
+`PendingCall.key`. Then a session kept in the same database holds its paused
+run, refuses new input, and `Session.resume` finishes it. A scripted model
+stands in for a real one, so it runs offline in a temporary folder. The
+harness is experimental.
 
 ## Per-framework example ladders
 
