@@ -150,6 +150,7 @@ from adapt_agent.harness.output import (
 from adapt_agent.harness.result import GateVerdict, RunResult, Summary
 from adapt_agent.harness.run_context import RunContext
 from adapt_agent.harness.runlog import error_record
+from adapt_agent.harness.stores import json_copy
 from adapt_agent.harness.subagents import (
     MAX_DEPTH,
     AgentTool,
@@ -276,13 +277,18 @@ async def run(
     sync_model: bool,
     deps: Any = None,
     taint: Carried | None = None,
+    state: dict[str, Any] | None = None,
 ) -> RunResult:
     """Run ``agent`` once. ``sync_model`` calls ``respond`` on a worker thread
     instead of ``arespond`` (see :meth:`Agent.run <adapt_agent.harness.Agent.run>`).
     ``deps`` are the caller's dependencies (see :mod:`~adapt_agent.harness.run_context`).
     ``taint`` is the taint ``history`` carries, when that is known (a session's);
-    ``None`` judges it from what the history holds (see :mod:`~adapt_agent.harness.taint`)."""
-    return await _Run(agent, sync_model, deps=deps, taint=taint).execute(input_data, history)
+    ``None`` judges it from what the history holds (see :mod:`~adapt_agent.harness.taint`).
+    ``state`` is the run's state, by reference (a session's working copy of its
+    own); ``None`` starts from an empty one."""
+    return await _Run(agent, sync_model, deps=deps, taint=taint, state=state).execute(
+        input_data, history
+    )
 
 
 async def stream(
@@ -293,6 +299,7 @@ async def stream(
     keep: Callable[[RunResult], object] | None = None,
     deps: Any = None,
     taint: Carried | None = None,
+    state: dict[str, Any] | None = None,
 ) -> AsyncGenerator[Event, None]:
     """Run ``agent`` once, yielding events as it goes (see
     :mod:`adapt_agent.harness.events`). Leaving the loop early cancels the run.
@@ -300,10 +307,10 @@ async def stream(
     :class:`RunFinished` carries the result without what the gate kept from
     view (see :meth:`_Run.public`). ``keep``, if given, is called with the full
     result, the replay record, just before it is yielded: a session keeps that.
-    ``taint`` is as for :func:`run`.
+    ``taint`` and ``state`` are as for :func:`run`.
     """
     queue: asyncio.Queue[Any] = asyncio.Queue()
-    run = _Run(agent, sync_model=False, emit=queue.put_nowait, deps=deps, taint=taint)
+    run = _Run(agent, sync_model=False, emit=queue.put_nowait, deps=deps, taint=taint, state=state)
     task = asyncio.ensure_future(run.execute(input_data, history))
     task.add_done_callback(lambda _: queue.put_nowait(_DONE))
     try:
@@ -329,11 +336,19 @@ class _Run:
         deps: Any = None,
         parent: ParentRun | None = None,
         taint: Carried | None = None,
+        state: dict[str, Any] | None = None,
     ):
         self.agent = agent
         #: The caller's dependencies: held by reference, given to tools, hooks
         #: and the instructions, and never recorded.
         self.deps = deps
+        if state is None:
+            state = {} if parent is None else parent.state
+        #: The run's state (see RunContext.state): a session's working copy of
+        #: its state, or for a sub-agent's run, its parent's; else an empty
+        #: one. Held by reference, as the deps are, and never recorded; every
+        #: check's state holds a copy of it (see _state).
+        self.state = state
         self.provider = agent.provider
         self.sync_model = sync_model
         #: Where events go when the run is streamed; ``None`` otherwise.
@@ -1519,6 +1534,7 @@ class _Run:
             gate=self.base_gate,
             observer=self.observer,
             span_id=getattr(span, "span_id", None),
+            state=self.state,
         )
 
     def _absorb(self, child: _Run, call: ToolUseBlock) -> None:
@@ -1755,8 +1771,9 @@ class _Run:
         return dataclasses.replace(context, deps=self.deps)
 
     def _run_context(self) -> RunContext[Any]:
-        """Where the run is, for a tool or the instructions: the deps by
-        reference, and a copy of the usage, so changing it changes nothing."""
+        """Where the run is, for a tool or the instructions: the deps and the
+        run's state by reference, and a copy of the usage, so changing it
+        changes nothing."""
         return RunContext(
             deps=self.deps,
             run_id=self.run_id,
@@ -1764,6 +1781,7 @@ class _Run:
             turn=self.turns,
             usage=copy.copy(self.usage),
             cost_usd=self.spend.cost,
+            state=self.state,
         )
 
     def _state(
@@ -1781,6 +1799,13 @@ class _Run:
 
         ``tainted``, ``taint_level`` and ``taint_sources`` say what untrusted
         content the run has read so far (see :mod:`~adapt_agent.harness.taint`).
+
+        ``session_state`` is a copy of the run's state as it stands: a
+        session's (see :attr:`Session.state
+        <adapt_agent.harness.session.Session.state>`), with what the run's
+        tools have written to it so far, or an empty dict outside a session.
+        Copying it checks it holds only what JSON can, so no object (a
+        dependency, say) reaches a check: a ``TypeError`` ends the run.
         """
         handled = [*self.calls, *(c for c in self._pending if c is not current)]
         return {
@@ -1790,6 +1815,7 @@ class _Run:
             "tool_calls": [{"name": c.name, "arguments": c.arguments} for c in handled],
             "tool_call_count": len(handled),
             **self.taint.state(),
+            "session_state": json_copy(self.state, "the run's state"),
         }
 
     def _remaining(self) -> float | None:

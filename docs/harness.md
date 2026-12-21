@@ -185,8 +185,10 @@ start. See the [security model](security.md) and
 
 **Policy rules see the run.** `check_tool_call` receives the run state as
 `state`: `agent_id`, `turn`, `messages`, `tool_calls` and `tool_call_count`,
-and what untrusted content the run has read: `tainted`, `taint_level` and
-`taint_sources` (see [Taint tracking](#taint-tracking)). A rule can use it:
+what untrusted content the run has read: `tainted`, `taint_level` and
+`taint_sources` (see [Taint tracking](#taint-tracking)), and a copy of the
+session's state as `session_state` (see [Session state](#session-state)). A
+rule can use it:
 
 ```python
 from adapt_agent.core import GovernanceGate, PolicyEnforcer
@@ -452,7 +454,9 @@ the run state sees three keys:
   model wrote the summary from what it read.
 - **A [session](#sessions) carries it.** Each run starts with the taint of the
   run before it, and a saved session keeps it. A run that raises leaves the
-  session's taint as it was, along with its conversation.
+  session's taint as it was, along with its conversation. A
+  [fork](#forking) starts with the taint of the whole conversation it was cut
+  from.
 - **A [sub-agent](#sub-agents) carries it both ways.** It starts with its
   parent's taint, since its task was written by a model that read what the
   parent read. Its own taint, with the names of the tools whose results raised
@@ -541,6 +545,7 @@ print(model.requests[0].system)  # ends "The signed-in user is u1."
 | `turn` | Model calls made so far: `0` for the instructions; for a tool, the call that asked for it. |
 | `usage` | The tokens used so far, as the [budget](#budgets) counts them, [sub-agents'](#sub-agents) included: a copy, so changing it changes nothing. |
 | `cost_usd` | What they cost so far, each call priced for the model that answered it, or `None` when a price is not known. |
+| `state` | The run's state, by reference: in a session's run, a working copy of its [state](#session-state), which the session takes on when the run succeeds; otherwise an empty dict that ends with the run. |
 
 - **The model never sees or sets the context.** The parameter is left out of
   the tool's schema and its argument checks, and an argument the model sends
@@ -561,7 +566,8 @@ print(model.requests[0].system)  # ends "The signed-in user is u1."
 - **Deps are never recorded.** They stay out of the transcript, the
   `RunResult` and `to_record()`, the events a stream yields, a saved session,
   the state the gate's policy rules read, the trace, and an evaluation's or a
-  tuning run's reports and files. What a tool returns
+  tuning run's reports and files. A tool that puts one in the
+  [session state](#session-state) ends the run. What a tool returns
   is another matter: the model is shown it and the run records it, so a tool
   should not return a secret it found in its deps.
 
@@ -1033,6 +1039,179 @@ provider are dropped when the history is sent. **A saved session is trusted
 input**: its messages go back to the model, provider blocks included, and those
 blocks (signed thinking, encrypted reasoning) are sent as they are, unscreened.
 Keep session files where only your application can write them.
+
+### Sessions in a store
+
+A session can live in a store, which keeps it under a key, saves it after each
+successful run and loads it when it is opened again, in this process or
+another:
+
+```python
+from adapt_agent.harness import Agent, FileStore, ScriptedProvider, Session
+from adapt_agent.harness.testing import reply
+
+agent = Agent(model=ScriptedProvider([reply("It has shipped."), reply("On Tuesday.")]))
+store = FileStore("sessions")
+
+session = agent.session(store=store, key="support-1042")  # opened, or a new one
+session.run("Where is order 1042?")  # saved to sessions/support-1042.json
+
+later = Session.open(store, "support-1042", agent)  # the same, from the store
+later.run("When will it arrive?")
+print(store.keys())  # ['support-1042']
+```
+
+`agent.session(store=..., key=...)` and `Session.open(store, key, agent)` do
+the same: open the session the store keeps under `key`, or start a new one if
+it keeps none. The record is exactly `to_dict()`, so `from_dict()` reads it,
+and a `FileStore` file is one `Session.load()` reads too.
+
+| Store | Keeps each record |
+|---|---|
+| `MemoryStore()` | In this process only, for tests and short jobs. |
+| `FileStore(directory)` | As a JSON file under `directory`: `sessions/support-1042` is `sessions/support-1042.json`. |
+| `SQLiteStore(path)` | In one table (`adapt_agent_records`) of an SQLite database, through the standard library's `sqlite3`. |
+
+Anything with their four methods (`put`, `get`, `delete` and `keys`) is a
+`Store`. A store gives back a fresh copy of a record each time, and refuses a
+record JSON cannot hold when it is put. A key is a short path: letters, digits
+and `. _ - :`, in segments joined by `/`, so a key can never name a place
+outside its store.
+
+- **`FileStore`** writes each record to a temporary file beside it, flushes it
+  to disk, then moves it into place, so a write that fails part-way leaves the
+  record as it was. The directories and files it makes are readable by their
+  owner only. A key whose path under the directory passes through a link
+  (a symbolic link or a junction) is refused, whether to read, write or
+  delete, so a link cannot lead a key outside. Capitals, `.` and `:` are
+  written as `~` and two hex digits (`Desk` is `~44esk.json`), so keys that
+  differ only in case stay apart where the file system ignores case. `keys()`
+  lists only the records the store wrote.
+- **`SQLiteStore`** makes a new database file readable by its owner only, and
+  keeps to its own table, so the database may hold yours too. One store is
+  safe to use from several threads. Call `close()` when done, or use it in a
+  `with` block. `SQLiteStore(":memory:")` keeps records in this process only.
+
+**Saving is part of a run's success.** If the save after a run fails, the
+session does not move on: its conversation, taint and state stay as the store
+holds them, and `SessionSaveError` is raised from the store's error. Its
+`result` is the run's result, so you can see what the run did: its tools did
+run. A streamed run is saved before `RunFinished` is yielded, and a failed save
+raises from the `async for` instead. `reset()` saves the new, empty
+conversation the same way. `save()` with no path saves the session to its store
+at once, for a change to its [state](#session-state) made between runs.
+
+**A store holds trusted input**, as a saved session file does: what it keeps
+goes back to the model as history, provider blocks included. Keep its
+directory or database where only your application can write.
+
+### Session state
+
+`session.state` is a dict of your own, saved with the session: who the user
+is, what they have verified, what is in their basket. Policy rules read it, and
+so do tools:
+
+```python
+from adapt_agent.core import GovernanceGate, PolicyEnforcer
+from adapt_agent.harness import Agent, RunContext, ScriptedProvider, tool
+from adapt_agent.harness.testing import reply, tool_calls
+
+
+@tool
+def verify_identity(ctx: RunContext) -> str:
+    """Check who the user is."""
+    ctx.state["verified"] = True  # what your own code established
+    return "verified"
+
+
+@tool
+def refund(order_id: str) -> str:
+    """Refund an order."""
+    return f"refunded {order_id}"
+
+
+policy = PolicyEnforcer()
+policy.add_rule(
+    "refund_needs_verification",
+    "A refund needs a verified user",
+    "tool['name'] == 'refund' and state['session_state']['verified'] != True",
+    action="block",
+)
+model = ScriptedProvider(
+    [
+        tool_calls(("refund", {"order_id": "1042"})),
+        tool_calls(("verify_identity", {})),
+        tool_calls(("refund", {"order_id": "1042"})),
+        reply("Order 1042 is refunded."),
+    ]
+)
+agent = Agent(
+    model=model,
+    tools=[verify_identity, refund],
+    gate=GovernanceGate(policy_enforcer=policy),
+)
+session = agent.session(state={"tier": "gold"})
+result = session.run("Please refund order 1042.")
+print([v.outcome for v in result.decisions if v.phase == "call"])  # ['block', 'allow', 'allow']
+print(session.state)  # {'tier': 'gold', 'verified': True}
+```
+
+- **Policy rules read a copy** as `state['session_state']`: every check in a
+  session's run is given one, as the state stands then. A key that is not
+  there reads as `None`, so write a rule that blocks unless the value is
+  there, as above, and it fails closed. Outside a session it is `{}`.
+- **Tools read and write it** as `ctx.state` on their
+  [`RunContext`](#dependencies-and-the-run-context). Each run works on a copy,
+  held by reference like the deps, which the session takes on when the run
+  succeeds and drops when it raises (a failed save included). The checks after
+  a tool's write see it, so a write can let a later call through: write only
+  what your own code has established, never a value the model chose, to a key
+  a rule relies on. Tools that run concurrently share it, as they share the
+  deps. A [sub-agent's](#sub-agents) run uses its parent's state, so the
+  parent's rules hold inside it too. Outside a session, `ctx.state` is an empty
+  dict that ends with the run.
+- **Only what JSON holds**: `None`, booleans, numbers, strings, and lists and
+  dicts of them with string keys. The state is checked when a run starts, at
+  every check (a value a tool left that JSON cannot hold ends the run with
+  `TypeError` before it reaches one), when the session takes it on and when it
+  is saved. So it never holds a dependency; nor should it hold a secret taken
+  from one, since it is saved, and policy rules read it.
+- It is not part of a `RunResult`, its record, a run log or the events a
+  stream yields. Change it between runs; `reset()` keeps it.
+
+### Forking
+
+`session.fork(at=...)` is a new session holding the conversation up to a
+point. The session it came from is not changed.
+
+```python
+from adapt_agent.harness import Agent, ScriptedProvider
+from adapt_agent.harness.testing import reply
+
+agent = Agent(model=ScriptedProvider([reply("A."), reply("B."), reply("C.")]))
+session = agent.session()
+first = session.run("Question one?")
+session.run("Question two?")
+
+retry = session.fork(at=len(first.messages))  # as it stood after the first run
+retry.run("A different question two?")
+print(len(session.messages), len(retry.messages))  # 4 4
+```
+
+- `at` counts messages, as `session.messages` lists them: all of them by
+  default. `len(earlier.messages)`, for an earlier result of the session, is
+  the end of that run (unless a [summary](#summarize) has replaced the
+  conversation since). A point that would leave a tool call without its answer
+  raises `ValueError`, so the fork's history is one a provider accepts.
+- The fork keeps what the gate kept from view in the messages it keeps (see
+  [streaming](#streaming)), and starts with a copy of the state.
+- It carries the [taint](#taint-tracking) of the whole conversation, even when
+  it is cut before the result that raised it: a session does not record where
+  its taint came from, so a fork never starts lower.
+- A fork is in no store unless you give a key: `session.fork(key="support-1042-b")`
+  keeps it in the same store under that key, saved at once. A key the store
+  already holds is refused.
+- A session cannot fork while a run is going (`SessionBusyError`).
 
 ---
 
