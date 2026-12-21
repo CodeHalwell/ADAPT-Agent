@@ -49,6 +49,7 @@ from adapt_agent.adapters._governed import (
     GovernedEnvelope,
     Runner,
     _extract_prompt,
+    first_method,
 )
 from adapt_agent.exceptions import AdapterError, MissingDependencyError
 
@@ -100,13 +101,12 @@ def produced(result: Any) -> Any:
     """The part of a run result that the run itself generated.
 
     Anything that is not recognisably a ``RunResult`` is returned whole, so an
-    unknown shape is screened in full rather than partly.
+    unknown shape is screened in full rather than partly. Pending approvals are
+    run items too: what they carry is screened, not the agent attached to them.
     """
     if isinstance(result, GovernedEnvelope):
         view = dict(result)
         view["result"] = produced(result.get("result"))
-        # Pending approvals are run items too: screen what they carry, not the
-        # agent attached to them.
         if isinstance(view.get("interruptions"), list):
             view["interruptions"] = [item_payload(item) for item in view["interruptions"]]
         return view
@@ -158,29 +158,30 @@ class OpenAIAgentsAdapter(GovernedAdapter):
     operation = "openai_agents.run"
 
     def _resolve_runner(self, agent: Any) -> Runner | None:
-        # An object exposing run_sync/run (e.g. a custom runner) or a plain
-        # callable is used as-is.
+        """Use a custom runner or plain callable as-is, else drive an SDK ``Agent``.
+
+        The SDK's ``Runner`` is imported lazily, so importing this module stays
+        cheap. Run keyword arguments (``session``, ``context``, ``run_config``,
+        ``hooks``, ``max_turns``) must reach ``Runner.run_sync``: a lambda taking
+        only the prompt turned every one of them into a ``TypeError``.
+        """
         runner = super()._resolve_runner(agent)
         if runner is not None:
             return runner
-        # Otherwise treat ``agent`` as an OpenAI Agent and drive it through the
-        # SDK's Runner, imported lazily so importing this module stays cheap.
-        # Run keyword arguments (session, context, run_config, hooks, max_turns)
-        # must reach `Runner.run_sync`: a lambda taking only the prompt turned
-        # every one of them into a TypeError.
         return lambda prompt, **run_kwargs: self._run_with_sdk(agent, prompt, **run_kwargs)
 
     def _resolve_async_runner(self, agent: Any) -> Runner | None:
-        # A custom runner exposing `run`/`run_sync` is handled by the base class.
-        for name in self.async_run_method_names:
-            candidate = getattr(agent, name, None)
-            if callable(candidate):
-                return cast(Runner, candidate)
+        """Prefer ``run`` on a custom runner, else drive an SDK ``Agent`` asynchronously.
+
+        A directly-wrapped SDK ``Agent`` exposes no run method, so the base
+        class would fall back to the *synchronous* ``Runner.run_sync`` lambda
+        and ``aexecute`` would block the caller's event loop.
+        """
+        runner = first_method(agent, self.async_run_method_names)
+        if runner is not None:
+            return runner
         if callable(agent):
             return cast(Runner, agent)
-        # A directly-wrapped SDK ``Agent`` exposes neither, so without this the
-        # base class would fall back to the *synchronous* `Runner.run_sync`
-        # lambda and `aexecute` would block the caller's event loop.
         return lambda prompt, **run_kwargs: self._arun_with_sdk(agent, prompt, **run_kwargs)
 
     @staticmethod

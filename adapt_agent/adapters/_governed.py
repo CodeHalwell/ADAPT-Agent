@@ -88,8 +88,7 @@ from adapt_agent.integrations._common import end_trace_error, gate_view, record_
 from adapt_agent.observability import AgentObserver
 from adapt_agent.security.firewall import Firewall
 
-#: A callable that runs a framework agent given its prepared input. Accepts
-#: arbitrary call signatures (some adapters call it with keyword arguments).
+#: Runs a framework agent on its prepared input; some adapters pass keyword arguments too.
 Runner = Callable[..., Any]
 
 
@@ -98,33 +97,28 @@ def resolve_result(value: Any, timeout: float | None = None) -> Any:
 
     * Coroutines are run to completion on the calling thread's own long-lived
       event loop (see :class:`_Bridge`), and cancelled with
-      :class:`TimeoutError` after ``timeout`` seconds if given.
-    * Async generators / async iterators are drained into a list -- unless the
-      object is also a sync iterable, which is then iterated instead.
+      :class:`TimeoutError` after ``timeout`` seconds if given. They go through
+      :func:`aresolve_result` rather than a bare await: an async run method
+      often *returns* a stream, and draining it belongs in the same task as the
+      await. Sharing the resolver also keeps the sync and async paths from
+      drifting apart.
+    * Async generators and custom async iterators (``__aiter__``), which
+      streaming SDKs often return, are drained into a list -- unless the object
+      is also a sync iterable, which is then iterated instead. That is the right
+      reading of a sync call, and CrewAI's ``CrewStreamingOutput`` from
+      ``kickoff`` has no async iterator behind ``__aiter__`` at all: it raises
+      "Async iterator not available".
     * Sync generators are materialised into a list.
 
     Raises:
         AdapterError: If an awaitable is produced while an event loop is already
             running on this thread (where blocking is unsafe).
     """
-    # ``AsyncIterable`` covers both ``async def`` generators and custom async
-    # iterators (``__aiter__``/``__anext__``), which streaming SDKs often return.
     if isinstance(value, AsyncIterable):
-        # An object offering both protocols is a sync stream when a sync run
-        # method returned it: CrewAI's `CrewStreamingOutput` from `kickoff`
-        # has no async iterator behind `__aiter__`, which raises "Async
-        # iterator not available". Iterating synchronously is also simply the
-        # right reading of a sync call, so `__iter__` wins here.
         if isinstance(value, Iterable):
             return list(value)
         return run_coro(drain_async_gen(value), value, timeout)
     if inspect.isawaitable(value):
-        # Through the async resolver rather than a bare await, for two reasons.
-        # The awaited value may itself be a stream -- an async run method often
-        # *returns* one rather than being one -- and draining it belongs in the
-        # same task as the await. Sharing the resolver also stops the sync and
-        # async paths drifting apart, which is how this bug reached only one of
-        # them.
         return run_coro(aresolve_result(value), value, timeout)
     if inspect.isgenerator(value):
         return list(value)
@@ -138,19 +132,18 @@ async def aresolve_result(value: Any) -> Any:
     owns a running loop, nothing is blocked and no new loop is created -- so
     ``contextvars`` set by the caller (OpenTelemetry's active span, request-scoped
     state) remain visible to the framework call.
+
+    An awaitable is resolved recursively, because an async run method is often a
+    coroutine that *returns* a stream: stopping at the first await would hand a
+    live generator to output screening, which finds no text in it, and to the
+    caller, who expects a list. A sync generator is drained in a worker thread,
+    because a streaming SDK does blocking work *between* yields.
     """
     if isinstance(value, AsyncIterable):
         return [item async for item in value]
     if inspect.isawaitable(value):
-        # Recursively: an async run method is often a coroutine that *returns* a
-        # stream rather than being one, and stopping at the first await handed
-        # the live generator to output screening -- which found no text, and to
-        # the caller, which got a generator where the envelope documents a list.
         return await aresolve_result(await value)
     if inspect.isgenerator(value):
-        # In a worker: a sync generator from a streaming SDK does blocking work
-        # *between* yields, so draining it here would stall the loop even though
-        # creating it did not.
         return await asyncio.to_thread(list, value)
     return value
 
@@ -248,13 +241,17 @@ def discard_inherited(loop: asyncio.AbstractEventLoop) -> None:
         _INHERITED.append(loop)
 
 
-#: Inherited loops that could not be closed safely; kept alive so that garbage
-#: collection never closes them either.
+#: Inherited loops that could not be closed safely, kept so garbage collection never closes them.
 _INHERITED: list[Any] = []
 
 
 def dispose(loop: asyncio.AbstractEventLoop, pid: int) -> None:
-    """Cancel whatever is left on ``loop`` and close it. Never raises."""
+    """Cancel whatever is left on ``loop`` and close it. Never raises.
+
+    Every wait is bounded: this runs from a finalizer and at interpreter exit,
+    and an async generator whose cleanup never returns must not hold either for
+    ever.
+    """
     try:
         if loop.is_closed():
             return
@@ -269,9 +266,6 @@ def dispose(loop: asyncio.AbstractEventLoop, pid: int) -> None:
                 task.cancel()
             if pending:
                 loop.run_until_complete(asyncio.wait(pending, timeout=CANCEL_GRACE_SECONDS))
-            # Bounded like the wait above: this runs from a finalizer and at
-            # interpreter exit, and an async generator whose cleanup never
-            # returns must not be able to hold either for ever.
             closing = loop.create_task(loop.shutdown_asyncgens())
             loop.run_until_complete(asyncio.wait({closing}, timeout=CANCEL_GRACE_SECONDS))
             if not closing.done():
@@ -405,7 +399,12 @@ class _Bridge:
         return mine is not None and mine.loop is loop
 
     def run(self, coro: Any, timeout: float | None = None) -> Any:
-        """Run ``coro`` on this thread's loop and return its result."""
+        """Run ``coro`` on this thread's loop and return its result.
+
+        A ``KeyboardInterrupt`` on this thread, or a ``SystemExit`` raised by the
+        run, stops the run too -- or it would keep calling the model for an
+        answer nobody is waiting for -- and then reaches this caller.
+        """
         mine = self._mine()
         loop = mine.loop
         main = loop.create_task(coro if timeout is None else run_bounded(coro, timeout, sync=True))
@@ -416,9 +415,6 @@ class _Bridge:
                 self._retire(mine)
             raise
         except BaseException:
-            # KeyboardInterrupt on this thread, or SystemExit raised by the run:
-            # stop the run too, or it keeps calling the model for an answer
-            # nobody is waiting for -- then let the exception reach this caller.
             if not main.done() and not self._unwind(loop, main):
                 self._retire(mine)
             raise
@@ -457,8 +453,7 @@ class _Bridge:
             mine.close()
 
     def _after_fork(self) -> None:
-        # Only the forking thread exists in the child; every loop is the
-        # parent's. Drop them without disturbing the selector they share.
+        """Drop the parent's loops in a forked child without disturbing their shared selector."""
         self._lock = threading.Lock()
         loops, self._all = list(self._all), weakref.WeakSet()
         for mine in loops:
@@ -472,6 +467,16 @@ _BRIDGE = _Bridge()
 
 
 def run_coro(coro: Any, source: Any = None, timeout: float | None = None) -> Any:
+    """Run ``coro`` to completion for a synchronous caller.
+
+    With no loop running here, it runs on this thread's bridge loop. Inside a run
+    this thread is driving -- a sync tool the framework called inline started
+    another sync run -- that loop is busy with the outer run, so the inner one
+    goes to this thread's helper. Inside anybody else's loop blocking is
+    impossible: ``coro`` and ``source``, the framework's own coroutine or async
+    generator, are closed (see :func:`close_unawaited`) and
+    :class:`AdapterError` is raised.
+    """
     try:
         running = asyncio.get_running_loop()
     except RuntimeError:
@@ -479,15 +484,8 @@ def run_coro(coro: Any, source: Any = None, timeout: float | None = None) -> Any
     if running is None:
         return _BRIDGE.run(coro, timeout)
     if _BRIDGE.owns(running):
-        # A sync tool the framework called inline, inside a run this thread is
-        # driving, started another sync run. The loop underneath is busy with
-        # the outer run, so the inner one goes to this thread's helper.
         return _BRIDGE.run_nested(coro, timeout)
     coro.close()
-    # Close the framework's own coroutine/async generator too. It was created
-    # by calling the run method and is now never awaited; without this Python
-    # emits a spurious "coroutine was never awaited" RuntimeWarning that
-    # points at the framework rather than at the real problem below.
     close_unawaited(source)
     raise AdapterError(
         "Cannot synchronously run an async agent from inside a running event "
@@ -503,7 +501,9 @@ def close_unawaited(value: Any) -> None:
 
     A coroutine must be closed explicitly or Python emits "coroutine was never
     awaited", pointing at the framework's run method rather than at the real
-    problem (a sync call from inside a running loop).
+    problem (a sync call from inside a running loop). A wrapper coroutine that
+    was never started still holds, as an argument, the coroutine it was going to
+    await; that one is closed too, or it would be collected unawaited.
 
     An **async generator has no synchronous ``close()``** -- only ``aclose()``,
     itself a coroutine that cannot be awaited from here. That is deliberately
@@ -517,10 +517,6 @@ def close_unawaited(value: Any) -> None:
     if value is None:
         return
     if inspect.iscoroutine(value) and value.cr_frame is not None:
-        # A wrapper coroutine that was never started still holds the coroutine
-        # it was going to await as an argument; closing only the wrapper leaves
-        # that one to be collected unawaited, and the warning names the
-        # framework's run method.
         for held in list(value.cr_frame.f_locals.values()):
             if inspect.iscoroutine(held):
                 close_unawaited(held)
@@ -530,6 +526,15 @@ def close_unawaited(value: Any) -> None:
             close()
         except Exception:  # pragma: no cover - close() should not raise
             pass
+
+
+def first_method(agent: Any, names: Iterable[str]) -> Runner | None:
+    """The first callable attribute of ``agent`` named in ``names``, or ``None``."""
+    for name in names:
+        candidate = getattr(agent, name, None)
+        if callable(candidate):
+            return cast(Runner, candidate)
+    return None
 
 
 class GovernedEnvelope(dict):  # noqa: UP006 - a dict subclass, deliberately untyped
@@ -566,6 +571,13 @@ class GovernedAdapter(BaseAdapter):
         run_method_names: Method names to look for on the wrapped object, in
             priority order. The first callable match becomes the runner. If none
             match and the object itself is callable, the object is used directly.
+        async_run_method_names: Run methods preferred by
+            :meth:`_GovernedAgent.aexecute`, async-native first. A framework
+            exposing both styles (LangGraph ``ainvoke``/``invoke``, CrewAI
+            ``kickoff_async``/``kickoff``, Pydantic AI ``run``/``run_sync``) must
+            be driven by the async one there, or ``aexecute`` blocks the very
+            event loop it exists to cooperate with. Empty falls back to
+            :attr:`run_method_names`.
         operation: Trace operation label recorded by the observer.
 
     Args:
@@ -607,12 +619,6 @@ class GovernedAdapter(BaseAdapter):
 
     framework_name: str = "Governed"
     run_method_names: tuple[str, ...] = ("invoke",)
-    #: Run methods preferred by :meth:`_GovernedAgent.aexecute`, async-native
-    #: first. A framework exposing both styles (LangGraph ``ainvoke``/``invoke``,
-    #: CrewAI ``kickoff_async``/``kickoff``, Pydantic AI ``run``/``run_sync``)
-    #: must be driven by the async one there, or ``aexecute`` blocks the very
-    #: event loop it exists to cooperate with. Empty falls back to
-    #: :attr:`run_method_names`.
     async_run_method_names: tuple[str, ...] = ()
     operation: str = "invoke"
 
@@ -654,8 +660,7 @@ class GovernedAdapter(BaseAdapter):
         self.block_on_violation = block_on_violation
         self.tool_policy = tool_policy
         self.max_payload_chars = max_payload_chars
-        # Built once now for its validation: a bad option should fail at
-        # construction, not on the first request.
+        # Built now so that a bad option fails at construction, not on the first request.
         self.gate  # noqa: B018
 
     # -- framework-specific hooks ---------------------------------------------
@@ -667,13 +672,10 @@ class GovernedAdapter(BaseAdapter):
         :attr:`run_method_names`, then falls back to the object itself if it is
         callable. Subclasses may override to support runner/agent frameworks.
         """
-        for name in self.run_method_names:
-            candidate = getattr(agent, name, None)
-            if callable(candidate):
-                return cast(Runner, candidate)
-        if callable(agent):
+        runner = first_method(agent, self.run_method_names)
+        if runner is None and callable(agent):
             return cast(Runner, agent)
-        return None
+        return runner
 
     def _resolve_async_runner(self, agent: Any) -> Runner | None:
         """Return the runner :meth:`aexecute` should use, preferring async.
@@ -682,11 +684,10 @@ class GovernedAdapter(BaseAdapter):
         async-specific methods or the object exposes none of them -- a purely
         synchronous framework is still callable from ``aexecute``.
         """
-        for name in self.async_run_method_names:
-            candidate = getattr(agent, name, None)
-            if callable(candidate):
-                return cast(Runner, candidate)
-        return self._resolve_runner(agent)
+        runner = first_method(agent, self.async_run_method_names)
+        if runner is None:
+            return self._resolve_runner(agent)
+        return runner
 
     def _prepare_input(self, payload: Any) -> Any:
         """Transform the (post-middleware) payload into the runner's argument.
@@ -724,10 +725,7 @@ class GovernedAdapter(BaseAdapter):
             AdapterError: If no runnable entry point can be resolved.
         """
         if not self.validate_agent(agent):
-            # An adapter with no run_method_names wraps a *callable* by design
-            # (Google ADK: a run needs session/user arguments, so there is no
-            # zero-argument method to bind). Saying "expected one of ''" there
-            # reads as a broken adapter rather than as the wrong argument.
+            # With no run methods (Google ADK) the adapter takes a callable by design.
             expected = (
                 f"Expected one of {', '.join(self.run_method_names)!r} or a plain callable."
                 if self.run_method_names
@@ -807,8 +805,7 @@ class GovernedAdapter(BaseAdapter):
             max_scan_seconds=self.max_scan_seconds,
             trusted_roles=self.trusted_roles,
         )
-        # The detector's advisories (findings below its `min_confidence`,
-        # which never block) go to the observer, when there is one.
+        # Advisories (findings below min_confidence, which never block) go to the observer.
         return gate_view(gate, observer=self.observer)
 
     def _screen_input(self, payload: Any) -> list[str]:
@@ -865,8 +862,6 @@ class _GovernedAgent:
         self._adapter = adapter
         # ``wrap_agent`` validates the agent first, so a runner always resolves.
         self._runner: Runner = cast(Runner, adapter._resolve_runner(agent))
-        # Resolved separately so `aexecute` uses the framework's async entry
-        # point where one exists, rather than blocking on its sync twin.
         self._arunner: Runner = cast(Runner, adapter._resolve_async_runner(agent))
         self._last_state: AgentState = {"messages": [], "context": {}}
 
@@ -953,10 +948,7 @@ class _GovernedAgent:
                 result = await self._arun(payload, run_kwargs)
             else:
                 result = await run_bounded(self._arun(payload, run_kwargs), timeout)
-        except BaseException as exc:
-            # BaseException, not Exception: `asyncio.CancelledError` derives from
-            # BaseException, so a cancelled request would otherwise leave the
-            # observer span open forever.
+        except BaseException as exc:  # a cancelled request must close its span too
             self._trace_error(trace_id, exc)
             raise
         return await self._aafter(trace_id, result, input_data=payload)
@@ -988,10 +980,7 @@ class _GovernedAgent:
             return self._adapter._call_runner(runner, payload, **run_kwargs)
         return await asyncio.to_thread(self._adapter._call_runner, runner, payload, **run_kwargs)
 
-    # -- shared governance stages ---------------------------------------------
-    # execute() and aexecute() differ only in how the framework result is
-    # materialised; keeping the stages here means governance can never drift
-    # between the two call styles.
+    # -- governance stages shared by execute() and aexecute() ----------------
 
     def _before(self, input_data: Any) -> tuple[str, Any]:
         """Stages 1-3: input screening, policy, pre-middleware. Opens the trace."""
@@ -1027,11 +1016,11 @@ class _GovernedAgent:
         cannot drift apart. Returns the payload the agent should receive.
         """
         adapter = self._adapter
-        middleware = adapter.middleware
-        rewrites = middleware is not None and middleware.has_input_stages
-        if rewrites and not isinstance(input_data, dict):
-            # Refused before anything runs: skipping a configured stage would
-            # be a control that is accepted and silently does nothing.
+        rewriter = adapter.middleware
+        if rewriter is not None and not rewriter.has_input_stages:
+            rewriter = None
+        if rewriter is not None and not isinstance(input_data, dict):
+            # Refused before anything runs: a configured stage must never be silently skipped.
             raise AdapterError(
                 f"{type(adapter).__name__} has pre-middleware configured, which "
                 f"processes dict payloads, but execute() received a "
@@ -1039,57 +1028,72 @@ class _GovernedAgent:
                 f"through an adapter without pre-middleware."
             )
 
-        # 1. Input screening.
-        in_threats = yield input_data
-        if in_threats and adapter.block_on_violation:
-            self._refused(in_threats, stage="input")
-            raise SecurityBlockedError("Input blocked by security controls", in_threats)
-
-        # 2. Policy enforcement against the extracted state.
-        #
-        # Policy is evaluated *whatever* the blocking mode: `check_state` is what
-        # records violations and fires warn/log handlers, so gating the call on
-        # `block_on_violation` would turn the documented report-only rollout into
-        # silence -- no auditing at all, rather than auditing without refusal.
-        # Only the refusal itself is conditional.
-        #
-        # The state is evaluated but NOT committed to `_last_state` here. A
-        # refused request must leave the wrapped agent exactly as it found it:
-        # committing first meant `get_state()` returned the very payload policy
-        # had just blocked, and an output block left the request's input there
-        # as if it had been served. `_after` commits, on success only.
+        threats = yield input_data
+        self._refuse_input(threats)
         if isinstance(input_data, dict):
             candidate_state = adapter.extract_state(input_data)
         else:
             candidate_state = self._foreign_state(input_data)
+        self._enforce_policy(candidate_state)
+        if rewriter is None:
+            return input_data
+        return (yield from self._pre_middleware(input_data, rewriter))
+
+    def _refuse_input(self, threats: list[str]) -> None:
+        """Stage 1's verdict: refuse an input the controls flagged, when blocking."""
+        if threats and self._adapter.block_on_violation:
+            self._refused(threats, stage="input")
+            raise SecurityBlockedError("Input blocked by security controls", threats)
+
+    def _enforce_policy(self, candidate_state: AgentState) -> None:
+        """Stage 2: evaluate policy against the state extracted from the input.
+
+        Policy is evaluated *whatever* the blocking mode: ``check_state`` is what
+        records violations and fires warn/log handlers, so gating the call on
+        ``block_on_violation`` would turn the documented report-only rollout
+        into silence -- no auditing at all, rather than auditing without
+        refusal. Only the refusal itself is conditional.
+
+        The state is evaluated but NOT committed to ``_last_state`` here. A
+        refused request must leave the wrapped agent exactly as it found it:
+        committing first meant ``get_state()`` returned the very payload policy
+        had just blocked, and an output block left the request's input there as
+        if it had been served. ``_finish`` commits, on success only.
+        """
+        adapter = self._adapter
         blocking = adapter.gate.policy_violations(candidate_state)
         if blocking and adapter.block_on_violation:
             policy_threats = [f"policy:{v}" for v in blocking]
             self._refused(policy_threats, stage="policy")
             raise SecurityBlockedError("Input blocked by policy", policy_threats)
 
-        # 3. Pre-middleware, then screening of whatever it changed. Stage 1
-        # saw the caller's payload, not the one the agent will get: text a
-        # middleware adds (retrieved context, a template, a rewritten prompt)
-        # would otherwise reach the agent unscreened.
-        payload = input_data
-        if middleware is not None and rewrites:
-            scanning = adapter.firewall is not None or adapter.defense is not None
-            # Snapshot first: a middleware may mutate nested objects in place,
-            # which the shallow copy `process_input` makes does not isolate.
-            before = set(walk_texts(input_data).texts) if scanning else set()
-            payload = middleware.process_input(input_data)
-            if scanning:
-                after = walk_texts(payload)
-                if after.incomplete or not before.issuperset(after.texts):
-                    rewritten_threats = yield payload
-                    if rewritten_threats and adapter.block_on_violation:
-                        self._refused(rewritten_threats, stage="middleware")
-                        raise SecurityBlockedError(
-                            "Input blocked by security controls after pre-middleware",
-                            rewritten_threats,
-                        )
+    def _pre_middleware(
+        self, input_data: dict[str, Any], middleware: Middleware
+    ) -> Generator[Any, list[str], Any]:
+        """Stage 3: run pre-middleware, then screen whatever it changed.
 
+        Stage 1 saw the caller's payload, not the one the agent will get: text a
+        middleware adds (retrieved context, a template, a rewritten prompt)
+        would otherwise reach the agent unscreened. The texts are snapshotted
+        before the middleware runs, because it may mutate nested objects in
+        place, which the shallow copy ``process_input`` makes does not isolate.
+        """
+        adapter = self._adapter
+        scanning = adapter.firewall is not None or adapter.defense is not None
+        before = set(walk_texts(input_data).texts) if scanning else set()
+        payload = middleware.process_input(input_data)
+        if not scanning:
+            return payload
+        after = walk_texts(payload)
+        if not after.incomplete and before.issuperset(after.texts):
+            return payload
+        rewritten_threats = yield payload
+        if rewritten_threats and adapter.block_on_violation:
+            self._refused(rewritten_threats, stage="middleware")
+            raise SecurityBlockedError(
+                "Input blocked by security controls after pre-middleware",
+                rewritten_threats,
+            )
         return payload
 
     def _foreign_state(self, input_data: Any) -> AgentState:
@@ -1174,13 +1178,15 @@ class _GovernedAgent:
         return result
 
     def _finish(self, trace_id: str, result: Any) -> dict[str, Any]:
+        """Close the trace as completed and record the run's state from its result.
+
+        A non-dict framework result (``AgentRunResult``, ``CrewOutput``, ...) is
+        wrapped in a :class:`GovernedEnvelope`, so ``get_state()`` reflects the
+        latest run rather than stale input.
+        """
         adapter = self._adapter
         if adapter.observer is not None:
             adapter.observer.end_trace(trace_id, status="completed")
-
-        # Track state from the actual returned payload. Non-dict framework
-        # results (AgentRunResult, CrewOutput, ...) are wrapped in {"result": ...}
-        # so get_state() reflects the latest execution rather than stale input.
         output_payload = result if isinstance(result, dict) else GovernedEnvelope(result=result)
         state = adapter.extract_state(output_payload)
         self._last_state = state
@@ -1200,9 +1206,7 @@ class _GovernedAgent:
         return self._last_state if mine is None else mine
 
 
-#: Per-context record of each wrapped agent's last state. A ``ContextVar`` holds
-#: an immutable mapping keyed by ``id(agent)``; the weak reference guards
-#: against an id being reused after its agent is collected.
+#: Per-context record of each wrapped agent's last state; see :func:`remember_state`.
 _RUN_STATES: contextvars.ContextVar[tuple[tuple[int, Any, AgentState], ...]] = (
     contextvars.ContextVar("adapt_agent_run_states", default=())
 )
@@ -1211,6 +1215,12 @@ _MAX_REMEMBERED = 32
 
 
 def remember_state(agent: Any, state: AgentState) -> None:
+    """Record ``state`` as ``agent``'s last state in the current context.
+
+    The record is an immutable tuple of ``(id(agent), weak reference, state)``
+    entries; the weak reference guards against an id being reused after its
+    agent is collected.
+    """
     key = id(agent)
     try:
         ref: Any = weakref.ref(agent)

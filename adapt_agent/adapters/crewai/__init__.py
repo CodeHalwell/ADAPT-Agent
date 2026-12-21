@@ -108,8 +108,7 @@ class CrewAIAdapter(GovernedAdapter):
 
     framework_name = "CrewAI"
     run_method_names = ("kickoff", "kickoff_async", "run")
-    #: ``akickoff`` is the native coroutine; ``kickoff_async`` is, on a Crew, a
-    #: thread hop around ``kickoff`` and the only async entry on older releases.
+    #: ``akickoff`` is native; ``kickoff_async`` is a thread hop, and all older releases have.
     async_run_method_names = ("akickoff", "kickoff_async", "kickoff", "run")
     operation = "crewai.kickoff"
 
@@ -185,24 +184,25 @@ class CrewAIAdapter(GovernedAdapter):
             surface(exc)
             raise
         if inspect.isawaitable(raw):
-            # A coroutine runs only when awaited, after the ``with`` above has
-            # exited; the hooks have to be registered for the awaiting itself.
+            # A coroutine runs later, when awaited, so the hooks must be registered for the await.
             return self._scoped(governance, raw)
         return raw
 
     def _bind(self, runner: Runner, payload: dict[str, Any], run_kwargs: dict[str, Any]) -> Any:
-        """Return a thunk calling ``runner`` the way its signature wants."""
+        """Return a thunk calling ``runner`` the way its signature wants.
+
+        A standalone ``Agent`` runs ``kickoff(messages)``: handing it the
+        crew-style inputs dict (messages stripped, so ``{}``) is a validation
+        error and drops the very question it must answer. A crew is called with
+        the idiomatic ``kickoff(inputs=...)`` where its runner supports it.
+        """
         if self._takes_messages(runner):
-            # A standalone ``Agent`` runs ``kickoff(messages)``. Handing it the
-            # crew-style inputs dict (messages stripped, so ``{}``) is a
-            # validation error and drops the very question it must answer.
             messages = payload.get("messages")
             asked: Any = (
                 messages if isinstance(messages, list) and messages else _extract_prompt(payload)
             )
             return lambda: runner(asked, **run_kwargs)
         inputs = self._prepare_input(payload)
-        # Prefer the idiomatic ``kickoff(inputs=...)`` call when supported.
         if self._accepts_kwarg(runner, "inputs"):
             return lambda: runner(inputs=inputs, **run_kwargs)
         return lambda: runner(inputs, **run_kwargs)
