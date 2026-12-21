@@ -566,9 +566,19 @@ class _Run:
         #: stretch the run id and the stretch's number.
         self.trace_id = self.run_id if not self.stretch else f"{self.run_id}-{self.stretch}"
         #: Whether a call the gate says needs approval waits for a person's
-        #: decision (``approve=DEFER``), pausing the run. Only a top-level run
-        #: can wait (see _can_pause).
-        self.defer = agent.approve is DEFER and self._can_pause()
+        #: decision, pausing the run: under ``approve=DEFER``, or for a child
+        #: left at ``approve=None`` with no approver above it when the run
+        #: above can pause for it. Only a run that can pause waits (see
+        #: _can_pause).
+        self.defer = self._can_pause() and (
+            agent.approve is DEFER
+            or (
+                parent is not None
+                and parent.pausable
+                and agent.approve is None
+                and self.approver is None
+            )
+        )
         #: Where the run keeps its checkpoints (``checkpoints=``): only a
         #: top-level run keeps any, since only it can be resumed.
         self.store = agent.checkpoints if parent is None else None
@@ -2129,18 +2139,17 @@ class _Run:
     # -- pausing, checkpoints and resuming ------------------------------------------
 
     def _can_pause(self) -> bool:
-        """Whether this run can pause for a call that waits: only a top-level
-        run, since only it is given back to the caller to resume.
+        """Whether this run can pause for a call that waits: a top-level run,
+        which is given back to the caller to resume, or a run whose
+        :class:`~adapt_agent.harness.subagents.ParentRun` says the run above
+        can pause for it (``pausable``).
 
-        A sub-agent's run never pauses, and nor does a composition step's
-        (each is given a :class:`~adapt_agent.harness.subagents.ParentRun`):
-        a call its gate asks about is refused as it would be with no
-        approver, and a call to a deferred tool is answered as not run (see
-        :meth:`_defer`). Carrying a child's or a step's pause up through
-        :class:`~adapt_agent.harness.subagents.ParentRun` is left for later;
-        this is the one place that decides it.
+        Otherwise a sub-agent's run, or a composition step's, never pauses: a
+        call its gate asks about is refused as it would be with no approver,
+        and a call to a deferred tool is answered as not run (see
+        :meth:`_defer`). This is the one place that decides it.
         """
-        return self.parent is None
+        return self.parent is None or self.parent.pausable
 
     def _restore(self, resuming: _Resuming) -> None:
         """Take up the state a resumed run carries on from: its history,

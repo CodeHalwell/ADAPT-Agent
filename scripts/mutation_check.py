@@ -3279,15 +3279,15 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-defer-without-defer-pauses",
         _HARNESS_LOOP,
-        "self.defer = agent.approve is DEFER and self._can_pause()",
-        "self.defer = self._can_pause()",
+        "            agent.approve is DEFER\n            or (\n",
+        "            True\n            or (\n",
         "without approve=DEFER, an ask with no approver is refused, never paused",
         tests=_TESTS_HARNESS_RESUME,
     ),
     Mutant(
         "harness-subagent-pauses",
         _HARNESS_LOOP,
-        "        return self.parent is None\n",
+        "        return self.parent is None or self.parent.pausable\n",
         "        return True\n",
         "a sub-agent's run never pauses: its asks are refused and its deferred calls not run",
         tests=_TESTS_HARNESS_RESUME,
