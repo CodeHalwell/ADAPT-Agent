@@ -66,6 +66,7 @@ dev = [
     "black~=26.10",
     "ruff~=0.17.6",
     "mypy>=1.0",
+    "complexipy~=9.0",
     "build>=1.0",
     # In-memory span exporter for the OpenTelemetry bridge tests.
     "opentelemetry-sdk>=1.27",
@@ -248,6 +249,10 @@ ignore = [
 # Examples guard optional-framework imports with `try: import X / except ImportError:
 # raise SystemExit(...)`; chaining the ImportError there adds noise, not signal.
 "examples/**" = ["B904"]
+
+[tool.complexipy]
+paths = ["adapt_agent", "scripts", "examples", "tests"]
+max-complexity-allowed = 14
 
 [tool.mypy]
 python_version = "3.11"

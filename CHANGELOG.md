@@ -424,6 +424,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Policy Training*, from when the library was a guardrails toolkit. The README
   banner's tagline now reads "Build, evaluate, guard and tune AI agents" in
   place of "Security and governance for AI agents".
+- The code follows three house rules, checked in CI. Every function's cognitive
+  complexity is 14 or less (measured by `complexipy`, configured in
+  `pyproject.toml`). A leading underscore marks only a private method of a class.
+  Comments are one line, and longer explanations live in docstrings. Internal
+  helpers that were named `_like_this` now have plain names. They are still
+  internal: no public module's `__all__` changed, and nor did
+  `tests/api_surface.json`. Code that reached into a private helper needs the new
+  name.
 
 ## [0.8.0] - 2026-12-12
 

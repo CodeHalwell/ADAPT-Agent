@@ -66,7 +66,7 @@ breaks the library is noticed without a commit), and as the gate of a release:
 
 | Job | What it runs |
 | --- | --- |
-| `lint` | `ruff check .`, `black --check .`, `mypy adapt_agent`, and `scripts/check_action_refs.py` (every workflow action is pinned to a commit that really is the release its comment names). |
+| `lint` | `ruff check .`, `black --check .`, `mypy adapt_agent`, `complexipy` and `scripts/check_conventions.py` (the house rules below), and `scripts/check_action_refs.py` (every workflow action is pinned to a commit that really is the release its comment names). |
 | `test` | `pip install -e ".[dev]"` -- **no framework, no pydantic** -- and the whole suite with `--cov-fail-under=85`, on Python 3.11, 3.12, 3.13 and 3.14. |
 | `test-os` | The whole suite (minus `timing` tests) on macOS and Windows, Python 3.12. Non-blocking (`continue-on-error`) until it has been seen green on those runners. |
 | `audit` | `pip-audit` over the runtime dependencies (what `pip install adapt-agent` pulls in). |
@@ -220,7 +220,27 @@ Before opening a pull request, make sure the following all pass:
 ruff check adapt_agent tests examples scripts   # Lint
 black adapt_agent tests examples scripts        # Format (CI runs black --check)
 mypy adapt_agent                                # Static type checking
+complexipy --failed                             # Cognitive complexity
+python scripts/check_conventions.py             # Naming and comments
 ```
+
+Three house rules keep the code easy to follow. CI checks each one:
+
+- **Cognitive complexity of 14 or less per function**, as `complexipy` measures it
+  (the paths and the limit are in `[tool.complexipy]` in `pyproject.toml`). Bring a
+  function under the limit by splitting it into well-named steps, returning early
+  and replacing long `if`/`elif` chains with a table. Don't squeeze the same logic
+  into fewer lines.
+- **A leading underscore marks a private method, and nothing else.** Methods of a
+  class can be `_private`. Module-level functions and nested functions have plain
+  names. A module's `__all__` says what is public.
+- **Comments are one line.** If a piece of code needs a paragraph to explain it,
+  give it a name: extract a function and put the explanation in its docstring. Keep
+  a one-line comment for a reason the code cannot show (a platform quirk, an SDK's
+  behaviour, why a path fails closed).
+
+Prefer the simple version (KISS), and don't repeat yourself (DRY): when the same
+logic appears twice, give it one home.
 
 ADAPT-Agent ships a PEP 561 `py.typed` marker, so the public API is expected to be
 fully type-annotated. Please add type hints to any new code and keep `mypy` clean.
@@ -266,7 +286,8 @@ A pull request is ready to merge when:
 
 - [ ] Tests have been added or updated for the change.
 - [ ] Coverage remains at 85% or higher.
-- [ ] `ruff check .`, `black .`, and `mypy adapt_agent` all pass.
+- [ ] `ruff check .`, `black .`, `mypy adapt_agent`, `complexipy --failed` and
+  `python scripts/check_conventions.py` all pass.
 - [ ] Documentation has been updated where relevant.
 - [ ] `CHANGELOG.md` has been updated.
 - [ ] CI is green.
