@@ -53,6 +53,7 @@ from adapt_agent.harness.result import GateVerdict, RunResult, Summary
 from adapt_agent.harness.run_context import RunContext
 from adapt_agent.harness.runlog import RunLog
 from adapt_agent.harness.session import Session, SessionBusyError
+from adapt_agent.harness.stores import MemoryStore, Store
 from adapt_agent.harness.subagents import AgentTool
 from adapt_agent.harness.testing import ScriptedProvider
 from adapt_agent.harness.tools import Tool, ToolDefinitionError, tool
@@ -71,6 +72,7 @@ __all__ = [
     "Hooks",
     "MCPServer",
     "MCPServerError",
+    "MemoryStore",
     "Message",
     "ModelRequest",
     "ModelResponse",
@@ -83,6 +85,7 @@ __all__ = [
     "ServerCompaction",
     "Session",
     "SessionBusyError",
+    "Store",
     "Summarize",
     "Summarized",
     "Summary",
