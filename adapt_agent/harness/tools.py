@@ -114,6 +114,12 @@ class Tool:
             ``False`` puts it in the agent's tool pool: it is not offered to
             the model, and a call to it is refused as a call to an unknown
             tool, until the ``<name>.tools`` parameter switches it on.
+        deferred: A person, or a job elsewhere, answers the call: the harness
+            never calls ``fn``. The gate checks the call as usual; once it
+            passes, the run pauses with the call pending, and resumes with its
+            result, which the gate's result check screens like any other (see
+            :mod:`adapt_agent.harness.resume`). ``fn``'s signature still gives
+            the schema.
     """
 
     fn: Callable[..., Any]
@@ -125,6 +131,7 @@ class Tool:
     timeout: float | None = None
     untrusted: bool = False
     enabled: bool = True
+    deferred: bool = False
     #: The schema arguments are checked against, when it differs from
     #: ``input_schema`` (a strict tool accepts omitted optional arguments).
     validation_schema: dict[str, Any] | None = dataclasses.field(default=None, repr=False)
@@ -142,6 +149,8 @@ class Tool:
             raise ToolDefinitionError(f"timeout must be a positive number, not {self.timeout!r}")
         if not isinstance(self.enabled, bool):
             raise ToolDefinitionError(f"enabled must be True or False, not {self.enabled!r}")
+        if not isinstance(self.deferred, bool):
+            raise ToolDefinitionError(f"deferred must be True or False, not {self.deferred!r}")
         if not isinstance(self.input_schema, Mapping):
             raise ToolDefinitionError("input_schema must be a JSON Schema object (a mapping)")
         self.input_schema = dict(self.input_schema)
@@ -260,6 +269,7 @@ def tool(
     timeout: float | None = None,
     untrusted: bool = False,
     enabled: bool = True,
+    deferred: bool = False,
 ) -> Callable[[_F], Tool]: ...
 
 
@@ -274,6 +284,7 @@ def tool(
     timeout: float | None = None,
     untrusted: bool = False,
     enabled: bool = True,
+    deferred: bool = False,
 ) -> Tool | Callable[[Callable[..., Any]], Tool]:
     """Turn a function into a :class:`Tool`, as ``@tool`` or ``@tool(...)``.
 
@@ -288,6 +299,8 @@ def tool(
         untrusted: See :class:`Tool`.
         enabled: See :class:`Tool`. ``@tool(enabled=False)`` declares a tool
             for an agent's tool pool.
+        deferred: See :class:`Tool`. ``@tool(deferred=True)`` declares a tool
+            a person, or a job elsewhere, answers.
 
     Raises:
         ToolDefinitionError: A parameter's type hint has no JSON Schema form,
@@ -317,6 +330,7 @@ def tool(
             timeout=timeout,
             untrusted=untrusted,
             enabled=enabled,
+            deferred=deferred,
         )
 
     return build(fn) if fn is not None else build

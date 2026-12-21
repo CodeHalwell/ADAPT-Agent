@@ -200,6 +200,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     sub-agent that can read untrusted content ends its group as well.
     `RunResult.taint_level` and `taint_sources`, and the run log's records
     (a failed run's included), report it by tool name only.
+  - **Pausing and resuming** (`approve=DEFER`, `@tool(deferred=True)`,
+    `checkpoints=`, `agent.resume()`). Under `DEFER`, a call the gate says
+    needs approval waits for a person instead of being refused, and a
+    deferred tool's call waits for its result once the gate has passed it:
+    the turn's other calls are answered, and the run ends with
+    `stop_reason="awaiting_approval"` and `RunResult.pending`.
+    `agent.resume(paused, decisions=..., results=...)` carries it on as the
+    same run, with its counters, spend, budget and taint; anything but an
+    answer for exactly the waiting calls raises `ValueError` before anything
+    runs. The restored history is screened again, an approved call is
+    checked by the gate again with the arguments it was paused with, and a
+    deferred result goes through the `after_tool` hooks and the result
+    check. With a `Store`, a run keeps a JSON checkpoint at each turn
+    boundary, so a run that fails, or pauses, can be resumed from it in
+    another process by a new agent. Sub-agents never pause.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,
