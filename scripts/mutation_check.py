@@ -2569,6 +2569,22 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=("tests/test_harness_subagents.py",),
     ),
     Mutant(
+        "harness-budget-held-calls-unchecked-above",
+        _HARNESS_LOOP,
+        "            reached = reached or _with_held(spend).reached(budget)\n",
+        "            reached = reached or spend.reached(budget)\n",
+        "a sibling's call whose hooks still run stops another sub-agent's tries and tools",
+        tests=("tests/test_harness_subagents.py",),
+    ),
+    Mutant(
+        "harness-budget-held-calls-unchecked-here",
+        _HARNESS_LOOP,
+        "        reached = _with_held(self.spend).reached(self.budget)\n",
+        "        reached = self.spend.reached(self.budget)\n",
+        "a run's own calls in progress count against its budget before a further try",
+        tests=("tests/test_harness_budget.py", "tests/test_harness_integration.py"),
+    ),
+    Mutant(
         "harness-typed-answer-text-unscreened",
         _HARNESS_LOOP,
         "        # tool-call turn's is: screened first.\n        await self._show(message)\n",

@@ -612,6 +612,55 @@ def test_a_call_whose_hooks_are_still_running_counts_for_a_sibling() -> None:
     assert result.usage.total_tokens == 22
 
 
+def test_a_siblings_tools_do_not_run_once_a_held_call_spends_the_budget() -> None:
+    """A sub-agent's tool calls are checked against the budget above it with
+    a sibling's call counted while that call's hooks still run: the second
+    child's reply came back after the first child's call spent the budget, so
+    its tools do not run."""
+    called, held = threading.Event(), threading.Event()
+    ran: list[str] = []
+
+    def record(target: str) -> str:
+        """Record a target."""
+        ran.append(target)
+        return "ok"
+
+    def answer_once_the_other_has_called(request: RecordedRequest) -> Any:
+        assert called.wait(timeout=10), "the second child never called its model"
+        return reply("Done.", usage=(20, 2))
+
+    async def slow(ctx: Any, response: Any) -> None:
+        held.set()
+        await asyncio.sleep(0.3)  # long enough for the sibling's reply to come back
+
+    def act_once_the_others_call_is_held(request: RecordedRequest) -> Any:
+        called.set()
+        assert held.wait(timeout=10), "the first child's call was never held"
+        return tool_calls(call_tool("record", {"target": "x"}), usage=(2, 0))
+
+    first, _ = _child(
+        [answer_once_the_other_has_called], name="first", hooks=Hooks(after_model=slow)
+    )
+    second, _ = _child(
+        [act_once_the_others_call_is_held, reply("never")], name="second", tools=[tool(record)]
+    )
+    model = ScriptedProvider(
+        [
+            tool_calls(
+                call_tool("first", {"input": "go"}, id="a"),
+                call_tool("second", {"input": "go"}, id="b"),
+            ),
+            reply("never"),
+        ]
+    )
+    tools = [dataclasses.replace(child.as_tool(), parallel_safe=True) for child in (first, second)]
+    parent = Agent(model=model, name="boss", tools=tools, budget=Budget(tokens=10))
+    result = parent.run("go")
+    assert ran == []  # the budget was spent before the second child's tools could run
+    assert result.stop_reason == "budget"
+    assert result.usage.total_tokens == 24
+
+
 def test_no_turn_is_answered_from_a_cache_once_a_child_spends_the_budget() -> None:
     """Once a sub-agent's spend reaches the parent's budget, the parent stops:
     a ``before_model`` hook that would answer from a cache is not asked for

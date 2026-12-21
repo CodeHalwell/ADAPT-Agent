@@ -800,10 +800,17 @@ class _Run:
 
     def _budget_reached(self) -> bool:
         """Whether the run's spend has reached its budget, or (for a
-        sub-agent's run) the spend of a run above it has reached that run's."""
-        reached = self.spend.reached(self.budget)
+        sub-agent's run) the spend of a run above it has reached that run's.
+
+        Each spend counts the calls it holds (see :func:`_with_held`): those of
+        model calls still in progress, this run's and those of the runs below,
+        a sibling sub-agent's among them. So a reply's tool calls do not run,
+        nor does a further try start, once a call whose hooks are still running
+        has spent the budget.
+        """
+        reached = _with_held(self.spend).reached(self.budget)
         for spend, budget in self.above:
-            reached = reached or spend.reached(budget)
+            reached = reached or _with_held(spend).reached(budget)
         if reached is not None:
             logger.info("%s: the run's budget is spent (%s)", self.agent.name, reached)
         return reached is not None
@@ -870,14 +877,9 @@ class _Run:
         """Whether what the run has spent, with the calls made so far for the
         model call in progress, has reached its budget, or what a run above it
         has spent has reached that run's: no further call may be made then.
-        What a run above has spent includes the calls of model calls still in
-        progress below it, a sibling sub-agent's among them."""
-        if _with_held(self.spend).reached(self.budget) is not None:
-            return True
-        for above, budget in self.above:  # no run above it may go past its own
-            if _with_held(above).reached(budget) is not None:
-                return True
-        return False
+        The calls in progress are held on each spend, so this is
+        :meth:`_budget_reached`."""
+        return self._budget_reached()
 
     def _count_rejected(self, link: _Link, exc: Exception) -> None:
         """Count a try whose answer the provider rejected after reporting the
