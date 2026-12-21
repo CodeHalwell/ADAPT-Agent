@@ -587,6 +587,11 @@ async def _checkpoint_of(agent: Agent, state: Any) -> Checkpoint:
         return state
     if isinstance(state, RunResult):
         if state.checkpoint is not None:
+            if not isinstance(state.checkpoint, Checkpoint):
+                raise ValueError(
+                    f"run {state.run_id} is a composition's; resume it with the composition, "
+                    "not an agent"
+                )
             return state.checkpoint
         if state.stop_reason != AWAITING_APPROVAL:
             raise ValueError(
@@ -2623,12 +2628,16 @@ class _Run:
         reached = "budget" if self._budget_reached() else None
         return reached or ("timeout" if self._expired() else None)
 
-    def _close_waiting(self, message: Message, waiting: Waiting, why: str) -> ToolResultBlock:
+    def _close_waiting(
+        self, message: Message, waiting: Waiting, why: str, *, decided: bool = False
+    ) -> ToolResultBlock:
         """Answer a call that waited as not run, in its held place: the run
         ends before it could be answered. An approval's ask is recorded as not
-        approved. A sub-agent's call, which ran, is answered as a sub-agent
-        that stopped: its paused run is not carried on."""
-        if waiting.kind == APPROVAL:
+        approved, unless its verdict is recorded already (``decided``: the
+        time limit cut it off after the gate's check on resume). A sub-agent's
+        call, which ran, is answered as a sub-agent that stopped: its paused
+        run is not carried on."""
+        if waiting.kind == APPROVAL and not decided:
             assert waiting.decision is not None
             self._record(GateVerdict("call", waiting.call.id, waiting.decision, False), None)
         if waiting.below is not None:
@@ -2683,11 +2692,18 @@ class _Run:
             if limit is not None:
                 answers[each.place] = self._close_waiting(message, each, _LIMIT_REASONS[limit])
                 continue
+            recorded = len(self.decisions)
             outcome = await self._bounded(self._answer_waiting(each))
             if outcome is None:
                 limit = "timeout"
+                # A call the gate checked again before the time ran out has its
+                # one verdict; it is answered as a call cut off by the limit is.
+                decided = any(
+                    verdict.phase == "call" and verdict.tool_use_id == each.call.id
+                    for verdict in self.decisions[recorded:]
+                )
                 answers[each.place] = self._close_waiting(
-                    message, each, "it did not finish within the run's time limit"
+                    message, each, "it did not finish within the run's time limit", decided=decided
                 )
                 continue
             if isinstance(outcome, Waiting):

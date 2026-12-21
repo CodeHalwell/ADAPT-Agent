@@ -175,6 +175,15 @@ def test_a_steps_ask_waits_when_the_composition_defers_and_resume_carries_it_on(
     assert verdict.approved is True and own.keys() == []
 
 
+def test_an_agent_refuses_to_resume_a_paused_composition() -> None:
+    acts = Ran()
+    mover, _ = _agent("mover", [_act("x", "c1")], tools=[acts.tool], gate=_asking("act"))
+    paused = sequence(mover, approve=DEFER).run("move x")
+    with pytest.raises(ValueError, match="resume it with the composition"):
+        mover.resume(paused, decisions={"c1": True})
+    assert acts.ran == []
+
+
 def test_a_steps_ask_is_refused_when_the_composition_does_not_defer() -> None:
     acts = Ran()
     mover, _ = _agent(

@@ -1171,7 +1171,10 @@ outside its store.
 session does not move on: its conversation, taint and state stay as the store
 holds them, and `SessionSaveError` is raised from the store's error. Its
 `result` is the run's result, so you can see what the run did: its tools did
-run. A streamed run is saved before `RunFinished` is yielded, and a failed save
+run. After a [resume](#a-paused-run-in-a-session), the session also lets go of
+the run it carried on, paused or failed, which cannot be carried on twice, and
+stays at the conversation it held; `save()` then writes it as it now is. A
+streamed run is saved before `RunFinished` is yielded, and a failed save
 raises from the `async for` instead. `reset()` saves the new, empty
 conversation the same way. `save()` with no path saves the session to its store
 at once, for a change to its [state](#session-state) made between runs.
@@ -1583,7 +1586,8 @@ run again.
 Without a checkpoint store, resuming a state once is yours to see to: each
 resume carries the run on from the state it is given, so resuming the same
 `RunResult` or record twice runs its calls twice. A
-[session](#a-paused-run-in-a-session) resumes its paused run once for you.
+[session in a store](#a-paused-run-in-a-session) resumes its paused run once
+for you: it takes the run up in its own record first.
 
 A [sub-agent's](#sub-agents-that-pause) paused run is taken up with its
 parent's, whose checkpoint holds it: its own `checkpoints=` store, which keeps
@@ -1648,6 +1652,16 @@ print(done.output, later.pending)  # Order 1042 is refunded. ()
   keeps: still paused if its calls still wait, else as a
   [failed run](#a-failed-run-in-a-session). Without a store the session stays
   paused, and resuming it again answers the calls again.
+- **A session in a store resumes its paused run once**, even when the agent
+  keeps no checkpoints. Before any call is answered, the resume replaces the
+  session's record with one whose paused run is marked as taken up, only if
+  the store still keeps the record this session object last read or wrote,
+  in one step where the store can (as in [resuming once](#resuming-once)).
+  Of two sessions opened from one record, one carries the run on; the
+  other's resume raises `ValueError` with nothing run, as does a session
+  opened while the run is taken up. A resume that raises puts the record back
+  where it can, so the session stays paused. One whose process died while
+  resuming stays taken up: `reset()` moves it on.
 - **A streamed session run can pause** without a checkpoint store, since the
   session keeps the full record; `session.resume` carries it on, and
   `session.astream_resume(decisions=..., results=...)` carries it on as a

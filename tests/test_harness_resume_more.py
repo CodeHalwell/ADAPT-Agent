@@ -29,6 +29,7 @@ from adapt_agent.harness import (
     RunFinished,
     RunResult,
     Session,
+    SessionSaveError,
     SQLiteStore,
     Store,
     TextEvent,
@@ -767,3 +768,153 @@ def test_a_checkpoint_from_a_stream_copy_resumed_through_a_session_is_refused() 
     assert isinstance(kept, Checkpoint)
     with pytest.raises(ValueError, match="does not start from this session"):
         session.resume(kept, decisions={"b": True})
+
+
+# -- a session in a store resumes its paused run once -----------------------------------
+
+
+class FailingPuts(MemoryStore):
+    """A store whose puts fail while ``failing`` is set; swaps still work."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failing = False
+
+    def put(self, key: str, record: Any) -> None:
+        if self.failing:
+            raise OSError("disk full")
+        super().put(key, record)
+
+
+class CountingSwaps(MemoryStore):
+    """A store that counts its swaps."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.swaps = 0
+
+    def swap(self, key: str, expected: Any, record: Any) -> bool:
+        self.swaps += 1
+        return super().swap(key, expected, record)
+
+
+def test_two_sessions_opened_from_one_record_resume_its_paused_run_once(store: Store) -> None:
+    desk = Desk()
+    agent = _agent(desk, [_refund_turn(), reply("Refunded.")])  # no checkpoint store
+    first = agent.session(store=store, key="sessions/s1")
+    assert first.run("Refund order 1").stop_reason == "awaiting_approval"
+    one, two = (Session.open(store, "sessions/s1", agent) for _ in range(2))
+
+    assert one.resume(decisions={"b": True}).output == "Refunded."
+    # The store has moved on from the record the others opened: nothing runs.
+    for other in (two, first):
+        with pytest.raises(ValueError, match="no longer keeps the session as this object"):
+            other.resume(decisions={"b": True})
+    assert desk.ran == [("lookup", "1"), ("refund", "1")]
+    assert Session.open(store, "sessions/s1", agent).pending == ()
+
+
+def test_a_session_opened_while_its_run_is_taken_up_does_not_resume_it() -> None:
+    store, ran, meanwhile = MemoryStore(), [], []
+
+    @tool
+    def refund(order_id: str) -> str:
+        """Refund an order."""
+        ran.append(order_id)
+        if len(ran) == 1:  # while the first resume runs, another worker tries
+            other = Session.open(store, "s", agent)
+            meanwhile.append([call.key for call in other.pending])
+            try:
+                other.resume(decisions={"b": True})
+            except ValueError as exc:
+                meanwhile.append(str(exc))
+        return f"refunded {order_id}"
+
+    desk = Desk()
+    agent = _agent(desk, [_refund_turn(), reply("Refunded.")], tools=[desk.lookup, refund])
+    session = agent.session(store=store, key="s")
+    session.run("Refund order 1")
+    assert session.resume(decisions={"b": True}).output == "Refunded."
+    assert ran == ["1"] and session.pending == ()
+    assert meanwhile[0] == ["b"] and "taken up by a resume already" in meanwhile[1]
+    assert "paused" not in (store.get("s") or {})
+
+
+def test_a_stored_sessions_resume_that_raises_puts_its_record_back(store: Store) -> None:
+    desk = Desk(crashes=1)
+    agent = _agent(desk, [_refund_turn(), reply("Refunded.")])
+    session = agent.session(store=store, key="s")
+    session.run("Refund order 1")
+    before = store.get("s")
+    with pytest.raises(Crash):
+        session.resume(decisions={"b": True})
+    assert store.get("s") == before and [call.key for call in session.pending] == ["b"]
+    # Without a checkpoint store, resuming again answers the call again.
+    again = Session.open(store, "s", agent)
+    assert again.resume(decisions={"b": True}).output == "Refunded."
+    assert desk.ran == [("lookup", "1"), ("refund", "1"), ("refund", "1")]
+
+
+def test_a_stored_sessions_resume_refused_for_its_answers_changes_nothing() -> None:
+    store = CountingSwaps()
+    desk = Desk()
+    agent = _agent(desk, [_refund_turn(), reply("Refunded.")])
+    session = agent.session(store=store, key="s")
+    session.run("Refund order 1")
+    before = store.get("s")
+    with pytest.raises(ValueError, match="not waiting"):
+        session.resume(decisions={"b": True, "zz": False})
+    assert store.swaps == 0 and store.get("s") == before
+    assert session.resume(decisions={"b": True}).output == "Refunded."
+    assert store.swaps == 1
+
+
+@pytest.mark.parametrize("checkpoints", [False, True])
+def test_a_session_whose_save_fails_after_a_resume_lets_the_run_go(checkpoints: bool) -> None:
+    desk, kept = Desk(), FailingPuts()
+    extra: dict[str, Any] = {"checkpoints": MemoryStore()} if checkpoints else {}
+    agent = _agent(desk, [_refund_turn(), reply("Refunded."), reply("Hello.")], **extra)
+    session = agent.session(store=kept, key="s")
+    session.run("Refund order 1")
+    kept.failing = True
+    with pytest.raises(SessionSaveError) as raised:
+        session.resume(decisions={"b": True})
+    assert raised.value.result is not None and raised.value.result.output == "Refunded."
+    # The run was carried on and cannot be again: the session lets it go, and
+    # stays at the conversation it held, taking new input.
+    assert session.pending == () and session.failed is None
+    with pytest.raises(ValueError, match="no paused run, nor a failed one"):
+        session.resume(decisions={"b": True})
+    kept.failing = False
+    session.save()
+    assert "paused" not in (kept.get("s") or {})
+    assert session.run("Hi").output == "Hello."
+    assert desk.ran == [("lookup", "1"), ("refund", "1")]
+
+
+# -- a resumed call cut off by the time limit -----------------------------------------------
+
+
+def test_a_resumed_call_cut_off_by_the_time_limit_keeps_its_one_verdict() -> None:
+    release, started = threading.Event(), []
+
+    @tool
+    def refund(order_id: str) -> str:
+        """Refund an order."""
+        started.append(order_id)
+        release.wait(5)
+        return f"refunded {order_id}"
+
+    desk = Desk()
+    agent = _agent(
+        desk, [_refund_turn(), reply("unused")], tools=[desk.lookup, refund], max_seconds=0.3
+    )
+    paused = agent.run("Refund order 1")
+    try:
+        done = agent.resume(paused, decisions={"b": True})
+    finally:
+        release.set()
+    assert done.stop_reason == "timeout" and started == ["1"]
+    # Approved and checked again, it started: one verdict, not a denial after it.
+    verdicts = [v.approved for v in done.decisions if v.phase == "call" and v.tool_use_id == "b"]
+    assert verdicts == [True]

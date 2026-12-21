@@ -244,11 +244,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     store does not keep, raises `ValueError`: of two at once, one goes ahead,
     across processes with a `FileStore` on a local file system or an
     `SQLiteStore`, within one process with a `MemoryStore`, through the
-    stores' new `swap()`. There is no lease. A session whose run raises, with
-    a checkpoint store, holds the run in `Session.failed` and saves it, and
-    `session.resume()` carries it on, at least once; a checkpoint that does
-    not start from the session as it stands (another session's, or one from
-    before the session moved on) is refused.
+    stores' new `swap()`. There is no lease. A session in a store takes its
+    paused run up in its own record the same way, so two sessions opened
+    from one record cannot both resume it, even when the agent keeps no
+    checkpoints; and if its save after a resume fails, it lets go of the run
+    it carried on rather than holding a run that cannot be resumed. A
+    session whose run raises, with a checkpoint store, holds the run in
+    `Session.failed` and saves it, and `session.resume()` carries it on, at
+    least once; a checkpoint that does not start from the session as it
+    stands (another session's, or one from before the session moved on) is
+    refused.
   - **Sub-agents pause with their parent.** A sub-agent's call to a deferred
     tool waits, as a top-level run's does, and so does its ask when it would
     go up to an agent with `DEFER`, at any depth: the parent's call to the

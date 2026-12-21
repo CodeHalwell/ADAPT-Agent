@@ -72,7 +72,9 @@ on with :meth:`Session.resume`, the session takes no new input: a run raises
 to decide. The resumed stretch works on a copy of :attr:`Session.state`, as
 every run of the session does, and the session moves on as it ends (or pauses
 again). Denying every call (``decisions={id: False}``) is how to move on
-without running them.
+without running them. A session in a store resumes its paused run once, even
+when the agent keeps no checkpoints: it takes the run up in its own record
+first (see :meth:`Session.resume`).
 
 **A failed run** (see :mod:`adapt_agent.harness.resume`): when a run of the
 session raises and the agent keeps checkpoints (``Agent(checkpoints=...)``),
@@ -114,12 +116,16 @@ from adapt_agent.harness.events import Event
 from adapt_agent.harness.result import PendingCall, RunResult
 from adapt_agent.harness.resume import (
     AWAITING_APPROVAL,
+    CLAIMED,
     Checkpoint,
     Origin,
+    check_agent,
+    check_answers,
     checkpoint_key,
+    claimed,
     origin_of,
 )
-from adapt_agent.harness.stores import Store, check_key, encode, json_copy
+from adapt_agent.harness.stores import Store, check_key, encode, json_copy, swap
 from adapt_agent.harness.taint import CLEAN, Carried, from_data, to_data
 
 if TYPE_CHECKING:
@@ -145,7 +151,10 @@ class SessionSaveError(RuntimeError):
     """A session in a store could not be saved, so it did not move on.
 
     Raised from the store's own error. The session is left as the store holds
-    it, so you may run it again, or open it again from the store.
+    it, so you may run it again, or open it again from the store. After a
+    resume, it also lets go of the run it carried on (paused or failed),
+    which cannot be carried on again, and stays at the conversation it held:
+    :meth:`Session.save` writes it as it now is.
 
     Attributes:
         result: The result of the run the session did not take on (the full
@@ -187,6 +196,9 @@ class Session:
         # The store the session is kept in, and its key there (see open).
         self._store: Store | None = None
         self._key: str | None = None
+        # The record this object last read from its store, or wrote there:
+        # what a resume expects the store to keep (see _take_up).
+        self._kept: dict[str, Any] | None = None
         # The run the session holds paused, waiting for a person (see resume).
         self._paused: Checkpoint | None = None
         # The id of a run of the session that raised, whose checkpoint the
@@ -396,6 +408,14 @@ class Session:
         as a failed run. Without a checkpoint store the session stays paused,
         and resuming it again answers its calls again.
 
+        A session in a store whose agent keeps no checkpoints takes its
+        paused run up in its own record before anything runs: the store's
+        record is replaced with one whose run is marked as taken up, only if
+        it is still the record this object last read or wrote (see
+        :func:`~adapt_agent.harness.stores.swap`). So of two sessions opened
+        from one record, one carries the run on. A resume that raises puts
+        the record back where it can.
+
         Args:
             checkpoint: A checkpoint of a run of this session to carry on in
                 place of the one it holds, such as one a process that died
@@ -405,9 +425,10 @@ class Session:
         Raises:
             ValueError: The session holds no paused or failed run, the
                 checkpoint does not start from the session as it stands, the
-                agent's store no longer keeps the state, or ``decisions`` and
-                ``results`` do not answer exactly the calls it waits on.
-                Nothing has run.
+                agent's store no longer keeps the state, the session's store
+                no longer keeps the session as this object holds it, or
+                ``decisions`` and ``results`` do not answer exactly the calls
+                it waits on. Nothing has run.
             SessionBusyError: Another run of the session is going.
             SessionSaveError: As for :meth:`run`.
         """
@@ -417,6 +438,7 @@ class Session:
         with self._busy():
             held, working = self._to_resume(checkpoint)
             origin = self._origin()
+            kept = self._take_up(decisions, results)
             try:
                 result = _run_to_completion(
                     lambda: loop.resume(
@@ -431,9 +453,10 @@ class Session:
                     )
                 )
             except BaseException:
+                self._put_back(kept, held)
                 self._after_failure(origin)
                 raise
-            return self._keep(result, working)
+            return self._keep_resumed(result, working)
 
     async def aresume(
         self,
@@ -447,6 +470,7 @@ class Session:
         with self._busy():
             held, working = self._to_resume(checkpoint)
             origin = self._origin()
+            kept = self._take_up(decisions, results)
             try:
                 result = await loop.resume(
                     self.agent,
@@ -459,9 +483,10 @@ class Session:
                     origin=origin,
                 )
             except BaseException:
+                self._put_back(kept, held)
                 self._after_failure(origin)
                 raise
-            return self._keep(result, working)
+            return self._keep_resumed(result, working)
 
     async def astream_resume(
         self,
@@ -484,6 +509,7 @@ class Session:
         with self._busy():
             held, working = self._to_resume(checkpoint)
             origin = self._origin()
+            kept = self._take_up(decisions, results)
             try:
                 async with contextlib.aclosing(
                     loop.stream_resume(
@@ -491,7 +517,7 @@ class Session:
                         held,
                         decisions=decisions,
                         results=results,
-                        keep=lambda result: self._keep(result, working),
+                        keep=lambda result: self._keep_resumed(result, working),
                         deps=deps,
                         run_state=working,
                         origin=origin,
@@ -502,6 +528,7 @@ class Session:
             except SessionSaveError:
                 raise  # the run ended; the session did not take it on
             except BaseException:
+                self._put_back(kept, held)
                 self._after_failure(origin)
                 raise
 
@@ -558,6 +585,83 @@ class Session:
             )
         return checkpoint, _checked_state(checkpoint.state().state)
 
+    def _take_up(
+        self, decisions: Mapping[str, bool] | None, results: Mapping[str, Any] | None
+    ) -> dict[str, Any] | None:
+        """Take the paused run the session holds up in the session's store,
+        once, where nothing else does: when the agent keeps no checkpoints,
+        the run is kept only in the session's own record. The record is
+        replaced with one whose paused run is marked as taken up, only if the
+        store still keeps the record this object last read or wrote (see
+        :func:`~adapt_agent.harness.stores.swap`), so of two sessions opened
+        from the same record, one carries the run on. The run, and the
+        ``decisions`` and ``results`` that answer it, are checked first, as the
+        resume checks them, so a resume refused for them changes nothing.
+
+        Returns the record as it was, to put back if the resume raises (see
+        :meth:`_put_back`); ``None`` when there is nothing to take up here:
+        no paused run, no store, or an agent that keeps checkpoints, whose
+        store takes the run up (see :mod:`adapt_agent.harness.resume`).
+
+        Raises:
+            ValueError: The run has been taken up already, or the store no
+                longer keeps the session as this object holds it. Nothing has
+                run.
+        """
+        held = self._paused
+        if held is None or self._store is None or self._key is None:
+            return None
+        if self.agent.checkpoints is not None:
+            return None
+        restored = held.state()
+        check_agent(self.agent, restored)
+        check_answers(restored, decisions, results)
+        record = held.to_record()
+        kept = self._kept
+        if record.get(CLAIMED) or kept is None:
+            raise ValueError(
+                f"session {self._key!r}'s paused run {held.run_id} has been taken up by a "
+                "resume already; reset the session to move on"
+            )
+        taken = self._data(
+            self._messages,
+            self._taint,
+            _checked_state(self._state),
+            Checkpoint(claimed(record, origin=None, state=None)),
+        )
+        if not swap(self._store, self._key, kept, taken):
+            raise ValueError(
+                f"session {self._key!r}'s paused run {held.run_id} cannot be resumed here: the "
+                "store no longer keeps the session as this object holds it (the run has been "
+                "resumed already, or the session has moved on since); open it again from the "
+                "store"
+            )
+        self._kept = taken
+        self._paused = Checkpoint(taken["paused"])  # no second resume from this object
+        return kept
+
+    def _put_back(self, kept: dict[str, Any] | None, held: Checkpoint) -> None:
+        """After a resume that :meth:`_take_up` took up raised: put the
+        session back in its store as it was, holding ``held`` paused, so it
+        can be carried on again, as a session whose agent keeps no
+        checkpoints can (at least once: a call that ran before the resume
+        raised runs again). If the store has changed since, or the swap
+        fails, the session stays as the store keeps it, its run taken up.
+        Never raises: the resume's own error is what the caller sees."""
+        if kept is None:
+            return
+        assert self._store is not None and self._key is not None and self._kept is not None
+        try:
+            if swap(self._store, self._key, self._kept, kept):
+                self._kept, self._paused = kept, held
+        except Exception as exc:  # noqa: BLE001 - the resume's own error is raised
+            logger.warning(
+                "session %s did not put its paused run %s back after a resume that raised: %s",
+                self._key,
+                held.run_id,
+                type(exc).__name__,
+            )
+
     def _digest(self) -> str:
         """The session as it stands, hashed: its id, conversation, taint and
         state. Each checkpoint of a run it starts carries it (see
@@ -602,9 +706,9 @@ class Session:
             failed = None if paused is not None else checkpoint.run_id
             if self._store is not None and self._key is not None:
                 state = _checked_state(self._state)
-                self._store.put(
-                    self._key, self._data(self._messages, self._taint, state, paused, failed)
-                )
+                record = self._data(self._messages, self._taint, state, paused, failed)
+                self._store.put(self._key, record)
+                self._kept = record
             self._paused, self._failed = paused, failed
         except Exception as exc:  # noqa: BLE001 - the run's own error is raised
             logger.warning(
@@ -643,6 +747,18 @@ class Session:
         self._paused = paused
         self._failed = None  # a failed run no longer starts from the session as it is
         return result
+
+    def _keep_resumed(self, result: RunResult, working: dict[str, Any]) -> RunResult:
+        """:meth:`_keep` for a resumed run. If the session cannot be saved,
+        it lets go of the run it carried on, paused or failed, which cannot be
+        carried on again, and stays at the conversation it held; the
+        :class:`SessionSaveError` carries the run's result."""
+        try:
+            return self._keep(result, working)
+        except SessionSaveError:
+            self._paused = None
+            self._failed = None
+            raise
 
     # -- forking ------------------------------------------------------------------
 
@@ -824,7 +940,9 @@ class Session:
                     "Session.open(store, key, agent)"
                 )
             with self._busy():
-                self._store.put(self._key, self.to_dict())
+                record = self.to_dict()
+                self._store.put(self._key, record)
+                self._kept = record
             return
         text = json.dumps(self.to_dict(), ensure_ascii=False, indent=1)
         target = os.fspath(path)
@@ -872,7 +990,7 @@ class Session:
             )
         data = store.get(check_key(key))
         session = cls(agent) if data is None else cls.from_dict(data, agent)
-        session._store, session._key = store, key
+        session._store, session._key, session._kept = store, key, data
         return session
 
     def _put(self, record: dict[str, Any], result: RunResult | None) -> None:
@@ -887,6 +1005,7 @@ class Session:
                 f"moved on: {type(exc).__name__}: {exc}",
                 result,
             ) from exc
+        self._kept = record
 
 
 def _paused_in(result: RunResult) -> Checkpoint | None:
