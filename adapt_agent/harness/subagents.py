@@ -28,6 +28,13 @@ The two runs are governed and measured as one:
   its parent's policy by having none). A gate ``ask`` inside the child goes to
   the child's approver, or to its parent's when the child was given none
   (``approve=False`` keeps the child refusing).
+- **Pausing.** A child's call to a deferred tool waits, as a top-level run's
+  does, and so does its ask when it would go up to an agent with
+  ``approve=DEFER``: the parent's call to the agent tool waits, and the
+  parent pauses with the child, holding its paused run in the parent's
+  checkpoint and re-reporting its calls under the call's id (see
+  :mod:`~adapt_agent.harness.resume`). Resuming the parent carries the child
+  on as the same run, its answer then checked as any child's is.
 - **Spend.** The child's tokens and cost are added to the parent's spend as
   they are spent, so they count against the parent's budget, show in the
   parent's :class:`~adapt_agent.harness.result.RunResult` and in its

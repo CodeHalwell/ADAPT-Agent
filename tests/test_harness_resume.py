@@ -584,7 +584,7 @@ def test_a_deferred_call_an_approver_approves_waits_once() -> None:
     assert agent.resume(paused, results={"h": "fine"}).output == "ok"
 
 
-# -- sub-agents never pause ---------------------------------------------------------------
+# -- a sub-agent that does not wait (see test_harness_nested_pause.py for one that does) ---
 
 
 def _parent_of(child: Agent, script_text: str, **kw: Any) -> tuple[Agent, ScriptedProvider]:
@@ -594,10 +594,12 @@ def _parent_of(child: Agent, script_text: str, **kw: Any) -> tuple[Agent, Script
     return Agent(model=model, tools=[child.as_tool("helper")], name="parent", **kw), model
 
 
-@pytest.mark.parametrize(
-    ("child_approve", "parent_approve"), [(DEFER, None), (None, DEFER), (DEFER, DEFER)]
-)
-def test_a_sub_agents_ask_is_refused_under_defer(child_approve: Any, parent_approve: Any) -> None:
+@pytest.mark.parametrize(("child_approve", "parent_approve"), [(False, DEFER), (None, None)])
+def test_a_sub_agents_ask_is_refused_when_it_does_not_wait(
+    child_approve: Any, parent_approve: Any
+) -> None:
+    # approve=False keeps a sub-agent refusing under a parent that defers, and
+    # without DEFER anywhere an ask with no approver is refused, as at the top.
     desk = Desk()
     child, child_model = _agent(
         desk,
@@ -611,21 +613,6 @@ def test_a_sub_agents_ask_is_refused_under_defer(child_approve: Any, parent_appr
     assert desk.ran == []
     assert "was not approved" in child_model.requests[1].messages[-1].tool_results[0].content
     assert parent_model.requests[1].messages[-1].tool_results[0].content == "could not refund"
-
-
-def test_a_sub_agents_deferred_call_is_answered_as_not_run() -> None:
-    desk = Desk()
-    child, child_model = _agent(
-        desk,
-        [tool_calls(call_tool("ask_human", {"question": "q"}, id="h")), reply("no answer")],
-        name="child",
-    )
-    parent, parent_model = _parent_of(child, "done", approve=DEFER)
-    result = parent.run("go")
-    assert result.stop_reason == "end_turn" and result.pending == ()
-    answer = child_model.requests[1].messages[-1].tool_results[0]
-    assert answer.is_error and "sub-agent's run cannot wait" in answer.content
-    assert parent_model.requests[1].messages[-1].tool_results[0].content == "no answer"
 
 
 # -- checkpoints ---------------------------------------------------------------------------

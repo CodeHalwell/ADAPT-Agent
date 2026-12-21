@@ -75,7 +75,11 @@ and for each tool call, inside an ``execute_tool`` span::
                                                     starting from this run's taint and
                                                     spending against this run's budget; its
                                                     output is the value; not finished ->
-                                                    error result)
+                                                    error result; paused -> the call
+                                                    waits, the child's paused run
+                                                    held with it, and on resume the
+                                                    child carries on and its output
+                                                    goes on from here)
     after_tool hooks                                may replace the value
     gate.check_tool_result                          blocked -> "[withheld by ADAPT-Agent: ...]"
     an untrusted tool's result, passed              -> the run is tainted (before any
@@ -117,7 +121,7 @@ import inspect
 import logging
 import time
 import uuid
-from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from adapt_agent.core.governance import ALLOW, ASK, BLOCK, GovernanceGate, ToolDecision
@@ -184,6 +188,7 @@ from adapt_agent.harness.result import APPROVAL, DEFERRED, GateVerdict, RunResul
 from adapt_agent.harness.resume import (
     AWAITING_APPROVAL,
     DEFER,
+    NESTED,
     Checkpoint,
     Paused,
     State,
@@ -238,6 +243,12 @@ class _DeadlineReached(Exception):
 
 class _BudgetReached(Exception):
     """The run's budget was spent before a model call (see ``_Run._call_model``)."""
+
+
+class _SubAgentPaused(Exception):
+    """A sub-agent's run paused: its call waits in this run (see
+    ``_Run._sub_answer``). The paused run is kept by the call, so the call
+    waits whatever an ``around_tool`` hook makes of this."""
 
 
 class _WrapperFailed(Exception):
@@ -304,6 +315,12 @@ _NOT_DEFERRED = (
 _NOT_DEFERRED_IN_STEP = (
     "Tool call {tool!r} was not run: it is a deferred tool, and a composition step's "
     "run cannot wait for its result."
+)
+#: The answer to an agent tool's call whose sub-agent's run paused, when the
+#: call has no id of its own to name the sub-agent's waiting calls under.
+_NO_ID_BELOW = (
+    "Tool {tool!r} (a sub-agent) stopped before finishing: its call has no id of its own, "
+    "so no decision or result could name the calls it waits on."
 )
 #: The answer to a ``final_result`` call whose validators ran out the run's time.
 _UNCHECKED_ANSWER = (
@@ -398,10 +415,15 @@ async def resume(
     sync_model: bool,
     deps: Any = None,
     run_state: dict[str, Any] | None = None,
+    parent: ParentRun | None = None,
 ) -> RunResult:
     """Carry on the run ``state`` holds: a paused :class:`RunResult`, a
     :class:`~adapt_agent.harness.resume.Checkpoint` or a checkpoint record
     (see :mod:`adapt_agent.harness.resume`).
+
+    ``parent`` is given to carry on a nested run (a sub-agent's) under the run
+    above it, as it was started: what it takes from that run (see
+    :class:`~adapt_agent.harness.subagents.ParentRun`), now.
 
     Everything is checked before anything runs: the agent must be the one that
     ran it, and ``decisions`` and ``results`` must answer exactly the calls it
@@ -419,12 +441,13 @@ async def resume(
     checkpoint = await _checkpoint_of(agent, state)
     restored = checkpoint.state()
     check_agent(agent, restored)
-    decided, given = check_answers(restored, decisions, results)
-    resuming = _Resuming(restored, checkpoint.to_record(), decided, given)
+    decided, given, below = check_answers(restored, decisions, results)
+    resuming = _Resuming(restored, checkpoint.to_record(), decided, given, below)
     run = _Run(
         agent,
         sync_model,
         deps=deps,
+        parent=parent,
         taint=restored.taint,
         state=restored.state if run_state is None else run_state,
         resume=resuming,
@@ -467,8 +490,8 @@ async def _checkpoint_of(agent: Agent, state: Any) -> Checkpoint:
                 "resumed already"
             )
         found = Checkpoint(record)
-        waiting = [(call.id, call.kind) for call in found.pending]
-        if found.run_id != state.run_id or waiting != [(c.id, c.kind) for c in state.pending]:
+        waiting = [(call.key, call.kind) for call in found.pending]
+        if found.run_id != state.run_id or waiting != [(c.key, c.kind) for c in state.pending]:
             raise ValueError(
                 f"the checkpoint kept for run {state.run_id} is not the state it paused with: "
                 "the run has moved on since"
@@ -485,12 +508,17 @@ async def _checkpoint_of(agent: Agent, state: Any) -> Checkpoint:
 @dataclasses.dataclass
 class _Resuming:
     """What a resumed run starts from: the state read back, the record it was
-    read from, and the decisions and results given, by call id."""
+    read from, and the decisions and results given, by call id; and for each
+    call that holds a sub-agent's paused run, by its id, the decisions and
+    results for that run's calls, by key."""
 
     state: State
     record: dict[str, Any]
     decided: dict[str, bool]
     given: dict[str, Any]
+    below: dict[str, tuple[dict[str, bool], dict[str, Any]]] = dataclasses.field(
+        default_factory=dict
+    )
 
 
 class _Run:
@@ -580,7 +608,8 @@ class _Run:
             )
         )
         #: Where the run keeps its checkpoints (``checkpoints=``): only a
-        #: top-level run keeps any, since only it can be resumed.
+        #: top-level run keeps any, since only it can be resumed; a child that
+        #: pauses is kept in its parent's checkpoint.
         self.store = agent.checkpoints if parent is None else None
         offered = agent.run_tools()
         # Only what is offered: a call to any other name (a pooled tool not
@@ -711,9 +740,14 @@ class _Run:
         self._waiting_ids: set[str] = set()
         # The turn the run paused in, or, resumed, is answering first.
         self._paused: Paused | None = None
-        # On resume, the decisions and results given, by call id.
+        # On resume, the decisions and results given, by call id; and for a
+        # call that holds a sub-agent's paused run, those for its calls.
         self._decided: dict[str, bool] = {}
         self._given: dict[str, Any] = {}
+        self._answers_below: dict[str, tuple[dict[str, bool], dict[str, Any]]] = {}
+        # The paused run of each sub-agent call whose run paused, by the call
+        # (its id), until the call is held as waiting (see _sub_answer and _ran).
+        self._paused_below: dict[int, Checkpoint] = {}
         # The last checkpoint record put in the store (or carried on from): a
         # run that raises puts it again, with its spend brought up to date.
         self._kept_record: dict[str, Any] | None = None
@@ -1761,7 +1795,7 @@ class _Run:
         span: Any,
         pending: ToolCall | None,
         place: int | None = None,
-    ) -> _Outcome:
+    ) -> _Outcome | Waiting:
         """Run a call that passed its checks: the tool, the ``after_tool`` hooks
         and the result check.
 
@@ -1769,6 +1803,8 @@ class _Run:
         alongside others. If another call in the group has already failed, it
         does not start: its checks can finish after that failure, before the
         group is cancelled.
+
+        An agent tool's call whose sub-agent's run paused waits (see :meth:`_ran`).
         """
         if pending is not None and self._batch_failed:
             raise asyncio.CancelledError
@@ -1776,29 +1812,63 @@ class _Run:
             self.emit(ToolStarted(self.turns, copy.deepcopy(call)))  # not the live call
         if isinstance(tool, ControlTool):
             return self._control(call, tool)
+        return await self._ran(
+            call, tool, self._invoke(call, tool, kwargs, span), span, pending, place
+        )
+
+    async def _ran(
+        self,
+        call: ToolUseBlock,
+        tool: Tool,
+        running: Coroutine[Any, Any, Any],
+        span: Any,
+        current: ToolCall | None,
+        place: int | None = None,
+    ) -> _Outcome | Waiting:
+        """The outcome of a call's tool, ``running``: its value through
+        :meth:`_finish`, or its failure as an error result.
+
+        For an agent tool, ``running`` is its sub-agent's run, or on resume
+        that run carried on (see :meth:`_sub_resume`). If that run paused, the
+        call waits for it (see :meth:`_hold`), whatever an ``around_tool``
+        hook made of the pause: the sub-agent's waiting calls come first, and
+        what it has read reaches this run only with its answer.
+        """
+        outcome: _Outcome | None = None
+        value: Any = None
         try:
-            value = await self._invoke(call, tool, kwargs, span)
+            value = await running
         except SecurityBlockedError:
             raise
         except _WrapperFailed as failed:
             raise failed.error  # noqa: B904 - the wrapper's own error, as it raised it
+        except _SubAgentPaused:
+            pass  # the call waits: see below
         except SubAgentStopped as stopped:  # the harness's own words, none of the child's
-            return self._error(call, str(stopped), ran=True)
+            outcome = self._error(call, str(stopped), ran=True)
         except _TIMEOUTS as exc:
             if tool.timeout is None:
-                return self._error(
+                outcome = self._error(
                     call, f"Tool {call.name!r} failed: {error_summary(exc)}", ran=True
                 )
-            return self._error(
-                call, f"Tool {call.name!r} timed out after {tool.timeout:g}s.", ran=True
-            )
+            else:
+                outcome = self._error(
+                    call, f"Tool {call.name!r} timed out after {tool.timeout:g}s.", ran=True
+                )
         except Exception as exc:  # noqa: BLE001 - reported to the model, which can recover
-            return self._error(call, f"Tool {call.name!r} failed: {error_summary(exc)}", ran=True)
+            outcome = self._error(
+                call, f"Tool {call.name!r} failed: {error_summary(exc)}", ran=True
+            )
         finally:
             # What the sub-agent runs of this call read, if it is an agent tool:
             # it taints this run only if the result check below passes the answer.
             read_below = self._read_below.pop(id(call), None)
-        return await self._finish(call, tool, value, span, pending, place, read_below)
+            paused_below = self._paused_below.pop(id(call), None)
+        if paused_below is not None:
+            return self._hold(call, paused_below)
+        if outcome is not None:
+            return outcome
+        return await self._finish(call, tool, value, span, current, place, read_below)
 
     async def _finish(
         self,
@@ -1905,7 +1975,8 @@ class _Run:
         answer. A child that did not finish raises
         :class:`~adapt_agent.harness.subagents.SubAgentStopped`, answered as an
         error result, and so does one whose gate blocked it, unless this run
-        raises on a block; any other error is the tool's failure.
+        raises on a block; any other error is the tool's failure. A child that
+        paused makes the call wait (see :meth:`_sub_answer`).
         """
         if self.depth >= MAX_DEPTH:
             raise SubAgentStopped(
@@ -1919,7 +1990,61 @@ class _Run:
             taint=self.taint.carried(),  # its task was written by a model that read this
         )
         try:
-            result = await child.execute(kwargs["input"], ())
+            result = await self._unblocked(call, child.execute(kwargs["input"], ()))
+        finally:
+            self._absorb(child, call)
+        return self._sub_answer(call, result)
+
+    async def _sub_resume(self, waiting: Waiting, tool: AgentTool, span: Any) -> str:
+        """Carry on the sub-agent's paused run that ``waiting`` holds, with
+        the decisions and results given for its calls, and return its final
+        output, as :meth:`_sub_run` returns a child's.
+
+        It carries on as the same child run, under this run as it is now: its
+        spend adds to this run's, and this run's remaining budget, the budgets
+        above it, its time (or sooner the agent tool's ``timeout``), approver,
+        gate, observer and state bound and serve it, as they serve a child
+        started now (see :meth:`_as_parent`). Its own gate checks its approved
+        calls again. What it has read is kept for :meth:`_ran`, as a child's
+        is; if it pauses again, so does the call.
+        """
+        call = waiting.call
+        assert waiting.below is not None
+        decided, given = self._answers_below.get(call.id, ({}, {}))
+        above = self._as_parent(span, tool.timeout)
+        running = resume(
+            tool.agent,
+            waiting.below,
+            decisions=decided,
+            results=given,
+            sync_model=self.sync_model,
+            deps=self.deps,
+            run_state=self.state,
+            parent=above,
+        )
+        result = await self._unblocked(call, running)
+        self._read_below.setdefault(id(call), Taint()).add(result.taint_level, result.taint_sources)
+        return self._sub_answer(call, result)
+
+    def _sub_answer(self, call: ToolUseBlock, result: RunResult) -> str:
+        """A child's final output, as the tool's value.
+
+        A child that paused is kept by ``call``, which waits for it (see
+        :meth:`_ran`); one that did not finish raises
+        :class:`~adapt_agent.harness.subagents.SubAgentStopped`.
+        """
+        if result.stop_reason == AWAITING_APPROVAL and result.checkpoint is not None:
+            self._paused_below[id(call)] = result.checkpoint
+            raise _SubAgentPaused
+        return sub_answer(call.name, result)
+
+    async def _unblocked(self, call: ToolUseBlock, running: Awaitable[RunResult]) -> RunResult:
+        """Await a sub-agent's run, started or carried on. If its gate
+        blocked it, this run raises the block when it raises on a block, and
+        otherwise the call is answered with an error result naming the
+        threats."""
+        try:
+            return await running
         except SecurityBlockedError as exc:
             if self.agent.on_block == "raise":
                 raise
@@ -1927,9 +2052,6 @@ class _Run:
             raise SubAgentStopped(
                 f"Tool {call.name!r} (a sub-agent) was stopped by its gate: {found}."
             ) from None
-        finally:
-            self._absorb(child, call)
-        return sub_answer(call.name, result)
 
     def _as_parent(self, span: Any, timeout: float | None = None) -> ParentRun:
         """This run as a sub-agent's run sees it, for the call ``span`` times.
@@ -1955,6 +2077,9 @@ class _Run:
             observer=self.observer,
             span_id=getattr(span, "span_id", None),
             state=self.state,
+            # The child pauses where this run would, and this run with it.
+            pausable=self._can_pause(),
+            defer=self.defer,
         )
 
     def _absorb(self, child: _Run, call: ToolUseBlock) -> None:
@@ -2183,6 +2308,7 @@ class _Run:
             self.messages.append(state.paused.message)
         self._decided = resuming.decided
         self._given = resuming.given
+        self._answers_below = resuming.below
         self._kept_record = resuming.record
 
     def _restored(self) -> list[Message]:
@@ -2328,6 +2454,21 @@ class _Run:
         self._waiting_ids.add(call.id)
         return Waiting(copy.deepcopy(call), kind, decision)
 
+    def _hold(self, call: ToolUseBlock, below: Checkpoint) -> _Outcome | Waiting:
+        """``call``, an agent tool's, waits for its sub-agent's paused run,
+        ``below``: this run pauses with it, and reports each of that run's
+        waiting calls under ``call``'s id (see :meth:`Waiting.reported
+        <adapt_agent.harness.resume.Waiting.reported>`).
+
+        As for :meth:`_wait`, a call with no id of its own cannot be named in
+        a key, so it cannot wait: the sub-agent's run is not carried on, and
+        the call is answered as a sub-agent that stopped.
+        """
+        if not call.id or call.id in self._waiting_ids:
+            return self._error(call, _NO_ID_BELOW.format(tool=call.name), ran=True)
+        self._waiting_ids.add(call.id)
+        return Waiting(copy.deepcopy(call), NESTED, None, below=below)
+
     def _defer(
         self, call: ToolUseBlock, decision: ToolDecision, place: int | None
     ) -> _Outcome | Waiting:
@@ -2352,10 +2493,28 @@ class _Run:
     def _close_waiting(self, message: Message, waiting: Waiting, why: str) -> ToolResultBlock:
         """Answer a call that waited as not run, in its held place: the run
         ends before it could be answered. An approval's ask is recorded as not
-        approved."""
+        approved. A sub-agent's call, which ran, is answered as a sub-agent
+        that stopped: its paused run is not carried on."""
         if waiting.kind == APPROVAL:
+            assert waiting.decision is not None
             self._record(GateVerdict("call", waiting.call.id, waiting.decision, False), None)
+        if waiting.below is not None:
+            return self._stop_below(message, waiting, why)
         return self._unrun(message, message.tool_calls[waiting.place], why, slot=waiting.slot)
+
+    def _stop_below(self, message: Message, waiting: Waiting, why: str) -> ToolResultBlock:
+        """Answer a sub-agent's call that waited, in its held place, as a
+        sub-agent that stopped before finishing, in the harness's own words."""
+        call = waiting.call  # as the gate passed it, and as it ran
+        text = f"Tool {call.name!r} (a sub-agent) stopped before finishing: {why}."
+        self.calls[waiting.slot] = ToolCall(call.name, dict(call.arguments), text, call.id)
+        made = message.tool_calls[waiting.place]
+        if made.arguments != call.arguments:
+            hide_call(message, made)  # the gate never passed what the model wrote
+        block = ToolResultBlock(call.id, text, is_error=True)
+        if self.emit is not None:
+            self.emit(ToolFinished(self.turns, copy.deepcopy(call), block))
+        return block
 
     def _close_paused(self, why: str) -> None:
         """End a resumed run before it could answer its paused turn: each call
@@ -2424,7 +2583,11 @@ class _Run:
         """Answer one call the run waited on, inside its own ``execute_tool``
         span: a deferred call with the result given, through the
         ``after_tool`` hooks and the result check (see :meth:`_finish`); an
-        approval with the person's decision (see :meth:`_recheck`)."""
+        approval with the person's decision (see :meth:`_recheck`); a
+        sub-agent's call by carrying its paused run on (see
+        :meth:`_sub_resume`), whose answer then goes through :meth:`_ran` as a
+        child's does when it first runs. The ``around_tool`` hooks wrapped
+        that run when it started; they do not wrap it again."""
         call = waiting.call
         if self.observer is not None:
             spans: Any = self.observer.tool_span(
@@ -2436,6 +2599,7 @@ class _Run:
             tool = self.tools.get(call.name)
             if tool is None:  # an MCP tool its server no longer offers
                 if waiting.kind == APPROVAL:
+                    assert waiting.decision is not None
                     self._record(GateVerdict("call", call.id, waiting.decision, False), None)
                 known = ", ".join(sorted(self.tools)) or "none"
                 return self._error(
@@ -2445,6 +2609,11 @@ class _Run:
             held = self.calls[waiting.slot]
             if waiting.kind == DEFERRED:
                 return await self._finish(call, tool, self._given[call.id], span, held)
+            if waiting.kind == NESTED:
+                assert isinstance(tool, AgentTool)  # check_agent made sure
+                return await self._ran(
+                    call, tool, self._sub_resume(waiting, tool, span), span, held
+                )
             return await self._recheck(waiting, tool, span, held)
 
     async def _recheck(
@@ -2463,6 +2632,7 @@ class _Run:
         call = waiting.call
         if not self._decided[call.id]:
             asked = waiting.decision
+            assert asked is not None
             self._record(GateVerdict("call", call.id, asked, False), None)
             found = ", ".join(asked.threats) or "approval required"
             refusal = f"Tool call {call.name!r} was not approved: {found}."
