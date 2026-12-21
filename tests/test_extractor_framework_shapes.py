@@ -117,8 +117,8 @@ def test_record_objects_with_a_role_field_are_returned_unchanged():
 
 
 def test_an_assistant_turn_that_cannot_be_read_falls_back_to_the_scan():
-    # ``content`` is a shape this module does not know; the earlier readable
-    # turn is used rather than declaring the answer empty.
+    """``content`` is a shape this module does not know, so the earlier readable turn is used
+    rather than declaring the answer empty."""
     value = [
         {"role": "assistant", "content": "first"},
         {"role": "assistant", "content": {"blob": 1}},
