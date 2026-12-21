@@ -116,7 +116,7 @@ from adapt_agent.harness.result import (
 from adapt_agent.harness.stores import Store, check_key, decode, encode, json_copy, swap
 from adapt_agent.harness.subagents import MAX_DEPTH, AgentTool
 from adapt_agent.harness.taint import Carried, from_data, to_data
-from adapt_agent.harness.tools import to_jsonable
+from adapt_agent.harness.tools import Tool, to_jsonable
 from adapt_agent.optimization.extractors import ToolCall
 from adapt_agent.optimization.providers import TokenUsage
 
@@ -133,9 +133,7 @@ CHECKPOINT_PREFIX = "checkpoints/"
 #: The stop reason of a run that paused for the calls in ``RunResult.pending``.
 AWAITING_APPROVAL = "awaiting_approval"
 
-#: The kind of a waiting call that started a sub-agent whose run paused: it is
-#: answered once that run, carried on, finishes. Never a :class:`PendingCall`'s
-#: kind: the sub-agent's own waiting calls are reported in its place.
+#: The kind of a waiting call that started a sub-agent whose run paused (see :class:`Waiting`).
 NESTED = "nested"
 
 
@@ -156,8 +154,7 @@ class _Defer:
         return "DEFER"
 
 
-#: ``Agent(approve=DEFER)``: a call the gate says needs approval waits for a
-#: person's decision, and the run pauses with ``stop_reason="awaiting_approval"``.
+#: ``Agent(approve=DEFER)``: a call that needs approval waits, and the run pauses for a decision.
 DEFER = _Defer()
 
 
@@ -178,7 +175,10 @@ class Waiting:
             gave, the arguments the ``before_tool`` hooks settled on).
         kind: :data:`~adapt_agent.harness.result.APPROVAL`,
             :data:`~adapt_agent.harness.result.DEFERRED`, or :data:`NESTED`
-            for an agent tool's call whose sub-agent's run paused.
+            for an agent tool's call whose sub-agent's run paused. A nested
+            call is answered once that run, carried on, finishes, and is never
+            a :class:`PendingCall`'s kind: the sub-agent's own waiting calls
+            are reported in its place.
         decision: The gate's verdict on the call: the ``ask`` for an
             approval. ``None`` for a nested call, which the gate passed and
             which ran.
@@ -268,8 +268,7 @@ class State:
     #: The run's state (RunContext.state), as JSON data.
     state: dict[str, Any] = dataclasses.field(default_factory=dict)
     paused: Paused | None = None
-    #: For a stretch a session started: the session as it stood then (see
-    #: Origin); ``None`` for any other.
+    #: For a stretch a session started, the session as it stood then (see Origin).
     origin: str | None = None
 
 
@@ -279,6 +278,8 @@ def to_record(state: State) -> dict[str, Any]:
     The messages are written with their hidden marks, as a saved session's
     are, so that whatever the gate kept from view stays out of every copy a
     resumed run shows. Tool results in the trajectory are written as JSON data.
+    The run's state is checked to hold only what JSON can: a run whose state
+    holds anything else (a dependency, say) fails rather than keep it.
     """
     record: dict[str, Any] = {
         "format": CHECKPOINT_FORMAT,
@@ -325,8 +326,6 @@ def to_record(state: State) -> dict[str, Any]:
         "taint": to_data(state.taint),
         "duration_s": state.duration_s,
         "stretch": state.stretch,
-        # Checked to hold only what JSON can: a run whose state holds anything
-        # else (a dependency, say) fails rather than keep it.
         "state": json_copy(state.state, "the run's state"),
     }
     if state.origin is not None:
@@ -489,44 +488,64 @@ def paused_from_dict(data: Any, calls: Sequence[ToolCall], depth: int) -> Paused
     made = message.tool_calls
     if message.role != "assistant" or not made:
         raise ValueError("the checkpoint's paused turn is not a turn of tool calls")
+    answers = answers_from_list(data["answers"], len(made))
+    waiting = [
+        waiting_from_dict(item, made, calls, depth)
+        for item in checked_list(data["waiting"], "waiting calls")
+    ]
+    check_waiting(waiting, answers)
+    waiting.sort(key=lambda each: each.place)
+    return Paused(message, answers, waiting)
+
+
+def answers_from_list(data: Any, calls: int) -> list[ToolResultBlock | None]:
+    """The paused turn's answers, one per call: a tool result, or ``None`` for a call waiting."""
     answers: list[ToolResultBlock | None] = []
-    for item in checked_list(data["answers"], "answers"):
+    for item in checked_list(data, "answers"):
         block = None if item is None else block_from_dict(mapping(item, "answer"))
         if block is not None and not isinstance(block, ToolResultBlock):
             raise ValueError("an answer in the checkpoint's paused turn is not a tool result")
         answers.append(block)
-    if len(answers) != len(made):
+    if len(answers) != calls:
         raise ValueError("the checkpoint's paused turn does not answer each of its calls once")
-    waiting: list[Waiting] = []
-    for item in checked_list(data["waiting"], "waiting calls"):
-        item = mapping(item, "waiting call")
-        call = mapping(item["call"], "waiting call")
-        arguments = call["arguments"]
-        if not isinstance(arguments, Mapping):
-            raise ValueError("a waiting call's arguments must be a mapping")
-        kind = item["kind"]
-        if kind not in (APPROVAL, DEFERRED, NESTED):
-            raise ValueError(
-                f"a waiting call's kind must be {APPROVAL!r}, {DEFERRED!r} or {NESTED!r}"
-            )
-        place, slot = item["place"], item["slot"]
-        if type(place) is not int or not 0 <= place < len(made):
-            raise ValueError("a waiting call names no call in the checkpoint's paused turn")
-        if type(slot) is not int or not 0 <= slot < len(calls):
-            raise ValueError("a waiting call names no place in the checkpoint's trajectory")
-        ran = ToolUseBlock(
-            text(call["id"], "call id", empty=False),
-            text(call["name"], "tool name", empty=False),
-            dict(arguments),
-        )
-        if (ran.id, ran.name) != (made[place].id, made[place].name):
-            raise ValueError("a waiting call is not the call the paused turn holds at its place")
-        if kind == NESTED:
-            waiting.append(Waiting(ran, kind, None, place, slot, below(item, depth)))
-        else:
-            if "below" in item:
-                raise ValueError("only a sub-agent's call holds a paused run")
-            waiting.append(Waiting(ran, kind, decision_from_dict(item["decision"]), place, slot))
+    return answers
+
+
+def waiting_from_dict(
+    data: Any, made: Sequence[ToolUseBlock], calls: Sequence[ToolCall], depth: int
+) -> Waiting:
+    """A waiting call :func:`waiting_to_dict` wrote, checked against the paused
+    turn's calls ``made`` and the trajectory's ``calls``."""
+    item = mapping(data, "waiting call")
+    call = mapping(item["call"], "waiting call")
+    arguments = call["arguments"]
+    if not isinstance(arguments, Mapping):
+        raise ValueError("a waiting call's arguments must be a mapping")
+    kind = item["kind"]
+    if kind not in (APPROVAL, DEFERRED, NESTED):
+        raise ValueError(f"a waiting call's kind must be {APPROVAL!r}, {DEFERRED!r} or {NESTED!r}")
+    place, slot = item["place"], item["slot"]
+    if type(place) is not int or not 0 <= place < len(made):
+        raise ValueError("a waiting call names no call in the checkpoint's paused turn")
+    if type(slot) is not int or not 0 <= slot < len(calls):
+        raise ValueError("a waiting call names no place in the checkpoint's trajectory")
+    ran = ToolUseBlock(
+        text(call["id"], "call id", empty=False),
+        text(call["name"], "tool name", empty=False),
+        dict(arguments),
+    )
+    if (ran.id, ran.name) != (made[place].id, made[place].name):
+        raise ValueError("a waiting call is not the call the paused turn holds at its place")
+    if kind == NESTED:
+        return Waiting(ran, kind, None, place, slot, below(item, depth))
+    if "below" in item:
+        raise ValueError("only a sub-agent's call holds a paused run")
+    return Waiting(ran, kind, decision_from_dict(item["decision"]), place, slot)
+
+
+def check_waiting(waiting: Sequence[Waiting], answers: Sequence[ToolResultBlock | None]) -> None:
+    """Refuse waiting calls that are not distinct, and a paused turn that
+    leaves a call neither answered nor waiting."""
     places = [each.place for each in waiting]
     ids = [each.call.id for each in waiting]
     if not waiting or len(set(places)) != len(places) or len(set(ids)) != len(ids):
@@ -535,8 +554,6 @@ def paused_from_dict(data: Any, calls: Sequence[ToolCall], depth: int) -> Paused
         raise ValueError("the checkpoint's waiting calls must hold distinct places")
     if any((block is None) != (k in places) for k, block in enumerate(answers)):
         raise ValueError("the checkpoint's paused turn must answer every call that is not waiting")
-    waiting.sort(key=lambda each: each.place)
-    return Paused(message, answers, waiting)
 
 
 def below(item: Mapping[str, Any], depth: int) -> Checkpoint:
@@ -555,8 +572,6 @@ def below(item: Mapping[str, Any], depth: int) -> Checkpoint:
 # -- taking a checkpoint up once -----------------------------------------------------------
 
 #: The field of a checkpoint record a resume sets when it takes the record up.
-#: A copy of a paused result that a stream yielded is never resumed from a
-#: record that has it: the state it paused with has been taken up already.
 CLAIMED = "claimed"
 
 
@@ -592,7 +607,11 @@ def claimed(
     stretch the resume starts (one after the record's), marked :data:`CLAIMED`,
     starting from ``origin`` (left out for a resume no session started), and
     holding ``state`` when the resumed run works on a state of its own (a
-    session's), else the record's."""
+    session's), else the record's.
+
+    A copy of a paused result that a stream yielded is never resumed from a
+    record marked :data:`CLAIMED`: the state it paused with has been taken up
+    already."""
     taken = decode(encode(record))
     taken["stretch"] = count(record["stretch"], "stretch") + 1
     taken[CLAIMED] = True
@@ -751,25 +770,34 @@ def check_agent(agent: Agent, state: State) -> None:
     tools = {item.name: item for item in agent.run_tools()}
     servers = [f"mcp__{server.name}__" for server in agent.run_servers()]
     for each in state.paused.waiting:
-        name = each.call.name
-        tool = tools.get(name)
-        if tool is None and not any(name.startswith(prefix) for prefix in servers):
-            raise ValueError(
-                f"run {state.run_id} is waiting on a call to {name!r}, which agent "
-                f"{agent.name!r} does not offer"
-            )
-        if each.kind == DEFERRED and (tool is None or not tool.deferred):
-            raise ValueError(
-                f"run {state.run_id} is waiting on a result for {name!r}, which is not a "
-                f"deferred tool of agent {agent.name!r}"
-            )
+        tool = tools.get(each.call.name)
+        check_offered(agent, state.run_id, each, tool, servers)
         if each.below is not None:
             if not isinstance(tool, AgentTool):
                 raise ValueError(
                     f"run {state.run_id} is waiting on a sub-agent's run started by a call to "
-                    f"{name!r}, which is not an agent tool of agent {agent.name!r}"
+                    f"{each.call.name!r}, which is not an agent tool of agent {agent.name!r}"
                 )
             check_agent(tool.agent, each.below.state())
+
+
+def check_offered(
+    agent: Agent, run_id: str, each: Waiting, tool: Tool | None, servers: Sequence[str]
+) -> None:
+    """Refuse a waiting call to a tool ``agent`` does not offer (an MCP tool
+    counts as offered under a server's ``servers`` prefix), and a deferred
+    call to a tool that is not deferred."""
+    name = each.call.name
+    if tool is None and not any(name.startswith(prefix) for prefix in servers):
+        raise ValueError(
+            f"run {run_id} is waiting on a call to {name!r}, which agent "
+            f"{agent.name!r} does not offer"
+        )
+    if each.kind == DEFERRED and (tool is None or not tool.deferred):
+        raise ValueError(
+            f"run {run_id} is waiting on a result for {name!r}, which is not a "
+            f"deferred tool of agent {agent.name!r}"
+        )
 
 
 def check_answers(
@@ -798,13 +826,25 @@ def check_answers(
     for label, given in (("decisions", decisions), ("results", results)):
         if not isinstance(given, Mapping):
             raise ValueError(f"{label} must be a mapping of call keys, not {type(given).__name__}")
-    # Every waiting call by its key, at every depth: a call of this run by its
-    # id, one in a sub-agent's paused run by its path and id.
     waiting = {call.key: call.kind for call in reported(state)}
     if not waiting and (decisions or results):
         raise ValueError(
             f"run {state.run_id} is not waiting on any call, so it takes no decisions or results"
         )
+    check_named(waiting, decisions, results)
+    for key, value in decisions.items():
+        if type(value) is not bool:
+            raise ValueError(f"the decision for call {key!r} must be True or False, not {value!r}")
+    decided, decisions_below = route(decisions)
+    given, results_below = route(results)
+    return decided, given, answers_below(state, decisions_below, results_below)
+
+
+def check_named(
+    waiting: Mapping[str, str], decisions: Mapping[str, Any], results: Mapping[str, Any]
+) -> None:
+    """Refuse ``decisions`` and ``results`` unless they name exactly the calls
+    in ``waiting`` (each key's kind) that wait for a decision and a result."""
     approvals = {key for key, kind in waiting.items() if kind == APPROVAL}
     deferred = {key for key, kind in waiting.items() if kind == DEFERRED}
     for key in decisions:
@@ -831,17 +871,21 @@ def check_answers(
     missing = sorted(deferred - set(results))
     if missing:
         raise ValueError(f"results must name every deferred call: {names(missing)}")
-    for key, value in decisions.items():
-        if type(value) is not bool:
-            raise ValueError(f"the decision for call {key!r} must be True or False, not {value!r}")
-    decided, routed_decisions = route(decisions)
-    given, routed_results = route(results)
+
+
+def answers_below(
+    state: State,
+    decisions: Mapping[str, dict[str, bool]],
+    results: Mapping[str, dict[str, Any]],
+) -> dict[str, tuple[dict[str, bool], dict[str, Any]]]:
+    """For each waiting call that holds a sub-agent's paused run, by its id,
+    the decisions and results :func:`route` sent that run."""
     below: dict[str, tuple[dict[str, bool], dict[str, Any]]] = {}
     for each in [] if state.paused is None else state.paused.waiting:
         if each.below is not None:
             held = each.call.id
-            below[held] = (routed_decisions.get(held, {}), routed_results.get(held, {}))
-    return decided, given, below
+            below[held] = (decisions.get(held, {}), results.get(held, {}))
+    return below
 
 
 def route(given: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:

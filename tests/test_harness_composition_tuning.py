@@ -438,8 +438,7 @@ def test_agentworkflow_takes_a_composition_as_one_component() -> None:
     workflow = AgentWorkflow({"pipeline": pipeline, "shout": str.upper})
     target = workflow.sequence("pipeline", "shout")
     names = {p.name for p in target.parameters}
-    # Prefixed by the component name, as an agent's are; the composition's
-    # own names already start with it, keyed by its own name.
+    # Prefixed by the component name, as an agent's are (its own names already start with it).
     assert {"pipeline.researcher.system_prompt", "pipeline.writer.system_prompt"} <= names
     assert all(name.startswith(("pipeline.researcher.", "pipeline.writer.")) for name in names)
     assert {p.component for p in target.parameters} == {"pipeline"}

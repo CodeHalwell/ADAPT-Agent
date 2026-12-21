@@ -55,16 +55,13 @@ if TYPE_CHECKING:
     from adapt_agent.optimization.optimizers import OptimizationResult, TunedConfig
     from adapt_agent.optimization.target import OptimizableAgent
 
-#: Stop reasons of a run that finished as asked; any other run (a limit, a
-#: refusal, an error record) counts as unsuccessful in the run metrics.
+#: Stop reasons of a run that finished as asked; any other counts as unsuccessful in run metrics.
 _FINISHED = frozenset({"end_turn", "stop_sequence"})
 
 #: Constraint measures that read the agent's own cost.
 _COST_MEASURES = frozenset({"cost", "total_cost"})
 
-#: How the optimisers word a suggested new tool in their recommendations:
-#: :class:`~adapt_agent.optimization.proposers.LLMToolProposer` ("consider
-#: tool: ...") and the pipeline's own suggestion pass ("tool '...'").
+#: A recommendation suggesting a new tool, from LLMToolProposer or the pipeline's own pass.
 _TOOL_SUGGESTION = re.compile(r"^\[[^\]]+\] (?:consider tool: |tool ')")
 
 
@@ -179,7 +176,9 @@ def tuning_target(agent: Agent | Composition, *, deps: Any = None) -> Optimizabl
     :class:`~adapt_agent.optimization.target.OptimizableAgent` whose
     parameters keep their own names (``<name>.<parameter>``; a composition's
     named by step, see :meth:`~adapt_agent.harness.composition.Composition.parameters`),
-    and whose runs are given ``deps``."""
+    and whose runs are given ``deps``. A composition's parameters are taken as
+    they are, not introspected under a component name, which would prefix
+    them all with that name."""
     from adapt_agent.harness.composition import Composition  # (it imports this module)
     from adapt_agent.optimization.target import OptimizableAgent
 
@@ -187,8 +186,6 @@ def tuning_target(agent: Agent | Composition, *, deps: Any = None) -> Optimizabl
         return agent.run(input_data, deps=deps)
 
     if isinstance(agent, Composition):
-        # Its parameters, named by step, as they are: introspecting it under
-        # a component name would prefix them all with that name.
         target = OptimizableAgent(runner, parameters=agent.parameters(), name=agent.name)
         target.components = {agent.name: agent}
         return target
@@ -486,14 +483,15 @@ def search_runs_unlogged(agent: Agent | Composition) -> Iterator[None]:
     paused for a person would otherwise wait there, for something that
     resumes what it finds in the store to carry it on. The logs and stores
     are put back when the search ends, however it ends.
+
+    A composition's steps are set aside first, then its own records, and they
+    are put back in reverse order, so an agent that is a step and also a
+    sub-agent of another step gets its own log back.
     """
     from adapt_agent.harness.composition import Composition
 
     if isinstance(agent, Composition):
         with contextlib.ExitStack() as stack:
-            # Each step's, then the composition's own: put back in reverse
-            # order, so an agent that is a step and also a sub-agent of
-            # another step gets its own log back.
             for step in agent.agents:
                 stack.enter_context(search_runs_unlogged(step))
             stack.enter_context(own_records_detached(agent))
@@ -515,8 +513,7 @@ def search_runs_unlogged(agent: Agent | Composition) -> Iterator[None]:
             child.run_log = kept
 
 
-#: Where a composition keeps records of its own runs: its checkpoint store
-#: (``checkpoints=``), and a run log, were it given one.
+#: Where a composition keeps records of its own runs: a run log, were it given one, and checkpoints.
 _OWN_RECORDS = ("run_log", "checkpoints")
 
 
