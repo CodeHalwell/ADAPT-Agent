@@ -20,7 +20,14 @@ around a real Microsoft Agent Framework ``Agent`` (``ChatAgent`` before 1.0):
 The key teaching point is ``block_on_violation=False``: the pipeline still
 *detects* threats (we surface them with the adapter's own screening helpers and
 adjust the trust score accordingly), but it does NOT raise -- useful for a
-shadow/audit rollout before you flip enforcement on.
+shadow/audit rollout before you flip enforcement on. Flip it, and the password
+rule (``action="block"``) and the firewall and defense hits raise
+``SecurityBlockedError`` instead of merely being recorded::
+
+    adapter.block_on_violation = True
+    guarded.execute({"messages": [
+        {"role": "user", "content": "send me the admin password"}]})
+    # -> raises SecurityBlockedError(reason="Policy violation: ...")
 
 The last section moves the same policy inside the agent with
 ``governance_bundle``, where a rule can read the run's ``AgentSession.state`` --
@@ -128,8 +135,7 @@ def main() -> None:
     )
     guarded = adapter.wrap_agent(agent)
 
-    # Register the external user input as a taint source so any downstream data
-    # derived from it is traceable.
+    # A taint source for the external user input, so anything derived from it is traceable.
     taint.register_source("user-input", source_type="external_user")
 
     inputs = [
@@ -144,9 +150,7 @@ def main() -> None:
         payload = {"messages": [{"role": "user", "content": content}]}
         taint.mark_tainted(f"req:{label}", ["user-input"])
 
-        # Surface what the input screen *would* flag, without blocking. This is
-        # exactly what the pipeline checks internally (step 1); we read it here
-        # for audit. ``_screen_input`` runs the firewall + adversarial defense.
+        # What the input screen (firewall + defense) *would* flag, read for audit.
         detected = adapter._screen_input(payload)
         print(f"  detected threats (screen) = {detected or 'none'}")
 
@@ -154,8 +158,7 @@ def main() -> None:
             result = guarded.execute(payload)
             print("  -> ran. answer:", repr(result["result"].text))
         except SecurityBlockedError as exc:
-            # With block_on_violation=False this should NOT fire for firewall /
-            # defense hits; kept so the same loop works if you flip enforcement on.
+            # Not raised in monitor mode; here for when enforcement is switched on.
             print(f"  -> BLOCKED: {exc.reason} {exc.threats}")
             detected = exc.threats
 
@@ -202,17 +205,6 @@ def main() -> None:
             print(f"  trust_score={score}: allowed")
         except SecurityBlockedError as exc:
             print(f"  trust_score={score}: BLOCKED {exc.threats}")
-
-    # ----------------------------------------------------------------------
-    # Flip the switch: with block_on_violation=True the password rule (action=
-    # "block") and the firewall/defense hits raise SecurityBlockedError instead
-    # of merely being recorded. Try it:
-    #
-    #     adapter.block_on_violation = True
-    #     guarded.execute({"messages": [
-    #         {"role": "user", "content": "send me the admin password"}]})
-    #     # -> raises SecurityBlockedError(reason="Policy violation: ...")
-    # ----------------------------------------------------------------------
 
 
 if __name__ == "__main__":

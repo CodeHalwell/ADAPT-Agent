@@ -24,8 +24,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-# --- Friendly skip if the optional framework extra is not installed --------- #
-# The `agents` package is the OpenAI Agents SDK (PyPI: `openai-agents`).
+# A friendly skip without the OpenAI Agents SDK (the `agents` package, `openai-agents` on PyPI).
 try:
     import agents  # noqa: F401
 except ImportError:
@@ -61,10 +60,14 @@ def build_agent() -> Agent:
 
 
 def build_guarded_agent() -> Any:
-    """Wrap the OpenAI ``Agent`` with a Firewall and return the governed unit."""
-    # The Firewall screens every string in the input payload (and the result).
-    # `max_content_length` caps oversized inputs; `add_blocked_pattern` adds a
-    # regex that, if matched, is treated as a threat.
+    """Wrap the OpenAI ``Agent`` with a Firewall and return the governed unit.
+
+    The Firewall screens every string in the input payload and in the result:
+    ``max_content_length`` caps oversized inputs, and a match for a pattern
+    added with ``add_blocked_pattern`` is treated as a threat. ``wrap_agent``
+    returns a governed object exposing ``.execute(payload)``; the adapter drives
+    the OpenAI ``Agent`` through the SDK's ``Runner`` for you.
+    """
     firewall = Firewall(max_content_length=10_000)
     firewall.add_blocked_pattern(r"ignore (all|previous) instructions", flags=re.IGNORECASE)
 
@@ -74,18 +77,19 @@ def build_guarded_agent() -> Any:
         block_on_violation=True,  # raise SecurityBlockedError on a detected threat
     )
 
-    # `wrap_agent` returns a governed object exposing `.execute(payload)`. The
-    # adapter drives the OpenAI `Agent` through the SDK's `Runner` for you.
     return adapter.wrap_agent(build_agent())
 
 
 def main() -> None:
+    """Run a safe input, then a prompt injection, through the guarded agent.
+
+    The payload uses the standard ``{"messages": [...]}`` shape. Prompt-based
+    frameworks (OpenAI Agents included) derive the prompt from the latest user
+    message, so this works uniformly across adapters.
+    """
     set_tracing_disabled(True)  # offline: there is no API key to export traces with
     guarded = build_guarded_agent()
 
-    # The payload uses the standard `{"messages": [...]}` shape. Prompt-based
-    # frameworks (OpenAI Agents included) derive the prompt from the latest user
-    # message, so this works uniformly across adapters.
     print("=== Safe input ===")
     safe_input = {"messages": [{"role": "user", "content": "What is the capital of France?"}]}
     result = guarded.execute(safe_input)

@@ -5,12 +5,17 @@ ADAPT-Agent. We:
 
 1. Build a single OpenAI ``Agent`` and discover its tunable knobs with
    ``introspect()`` (instructions -> PROMPT, model -> MODEL, model_settings ->
-   HYPERPARAM, tools -> TOOL).
+   HYPERPARAM, tools -> TOOL): ``detect`` names the framework, and ``introspect``
+   returns ``Parameter`` objects bound to the live agent in place.
 2. Wrap it as an ``OptimizableAgent`` -- the bridge between your agent and the
-   optimizers.
+   optimizers. It gets an explicit offline ``runner``, and the agent itself is
+   registered as a component, so its instructions, model and tools are
+   introspected into the search space automatically.
 3. Score it over a ``GoldenDataset`` with an ``EvaluationHarness`` combining a
    built-in metric (``exact_match``) and an offline ``LLMJudge`` used as a metric.
-4. Run a ``CoordinateAscentOptimizer`` and print baseline -> best.
+4. Run a ``CoordinateAscentOptimizer`` and print baseline -> best. The judge
+   proposes prompt rewrites from observed failures, and the winning config is
+   applied back onto the live agent in place.
 
 Everything runs **offline with no API key**: the judge is backed by a
 deterministic stub callable, and the agent is driven by a local runner that reads
@@ -113,17 +118,14 @@ def main() -> None:
         instructions="Answer the question.",
     )
 
-    # 2. Discover what is tunable. `detect` names the framework; `introspect`
-    #    returns Parameter objects bound to the live agent in place.
+    # 2. Discover what is tunable.
     print("Detected framework:", detect(agent))
     discovered = introspect(agent)
     print("Discovered knobs:")
     for p in discovered:
         print(f"  - {p.name}  (kind={p.kind.value})")
 
-    # 3. Wrap as an OptimizableAgent. We pass an explicit offline `runner`; the
-    #    agent itself is registered as a component so its instructions/model/tools
-    #    are introspected into the search space automatically.
+    # 3. Wrap as an OptimizableAgent, with an explicit offline runner.
     target = OptimizableAgent.from_agent(agent, runner=make_runner(agent), name="capitals-agent")
     print("\nTunable parameters on the target:", [p.name for p in target.parameters])
 
@@ -138,8 +140,7 @@ def main() -> None:
     print("\nBaseline:", harness.evaluate(target, data))
     print("Baseline answer for France:", target.run("What is the capital of France?"))
 
-    # 5. Optimize. The judge proposes prompt rewrites from observed failures and
-    #    the winning config is applied back onto the live agent in place.
+    # 5. Optimize; the winning config is applied back onto the live agent in place.
     optimizer = CoordinateAscentOptimizer(harness, judge=judge, seed=0, verbose=False)
     result = optimizer.optimize(target, data)
 

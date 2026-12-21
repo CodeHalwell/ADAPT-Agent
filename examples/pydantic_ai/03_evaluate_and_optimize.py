@@ -19,6 +19,13 @@ prompt instructs it to answer with the bare city name does it return clean
 single-word answers. The optimizer discovers that rewrite and the score climbs.
 No API key or network is required.
 
+The offline ``FunctionModel`` exposes a read-only ``model_name``, so the
+discovered ``agent.model`` knob has no working setter. ADAPT-Agent handles this
+gracefully: it logs a warning and marks the knob non-optimizable rather than
+crashing. The example quietens that one warning so its output stays focused on
+the prompt optimization. Its runner unwraps the ``AgentRunResult`` that
+``run_sync`` returns to the plain ``.output`` string the harness scores.
+
 Run it with:
 
     python examples/pydantic_ai/03_evaluate_and_optimize.py
@@ -124,11 +131,7 @@ def deterministic_judge_stub(prompt: str) -> str:
 
 
 def main() -> None:
-    # The offline FunctionModel exposes a read-only ``model_name``, so the
-    # discovered "agent.model" knob has no working setter. ADAPT-Agent handles
-    # this gracefully -- it logs a warning and marks the knob non-optimizable
-    # rather than crashing. We quiet that one warning so this teaching example's
-    # output stays focused on the prompt optimization.
+    # Quieten the warning for the read-only model knob (see the module docstring).
     logging.getLogger("adapt_agent.optimization.parameters").setLevel(logging.ERROR)
 
     agent = build_agent()
@@ -139,8 +142,7 @@ def main() -> None:
     for param in introspect(agent):
         print(f"  - {param.name:22} kind={param.kind.value:10} value={param.value!r}")
 
-    # 2. A runner the harness can call with a plain input string. Pydantic AI's
-    #    run_sync returns an AgentRunResult; we unwrap .output to a clean string.
+    # 2. A runner the harness can call with a plain string, returning a plain string.
     def run(question: str) -> str:
         return agent.run_sync(question).output
 
@@ -166,8 +168,7 @@ def main() -> None:
     print("\nBaseline:", harness.evaluate(target, data))
     print("Baseline answer:", run("What is the capital of France?"))
 
-    # 5. Optimize. CoordinateAscent tunes one knob at a time; the judge proposes
-    #    prompt rewrites from failures and the winner is applied in place.
+    # 5. Optimize one knob at a time; the winning prompt rewrite is applied in place.
     optimizer = CoordinateAscentOptimizer(harness, judge=judge, seed=0, verbose=False)
     result = optimizer.optimize(target, data)
 

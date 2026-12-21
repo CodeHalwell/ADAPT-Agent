@@ -66,8 +66,7 @@ def main() -> None:
 
     defense = AdversarialDefense()
 
-    # Policy conditions run against the extracted AgentState via check_state.
-    # `state` has keys: messages, context, and (when present) trust_score.
+    # Conditions see the extracted state: messages, context and (when present) trust_score.
     policy = PolicyEnforcer()
     policy.add_rule(
         name="flag_untrusted_context",
