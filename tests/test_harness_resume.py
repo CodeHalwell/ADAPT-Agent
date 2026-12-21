@@ -787,8 +787,16 @@ def test_the_budget_covers_the_whole_run() -> None:
 
 
 def test_max_seconds_bounds_each_stretch_and_waiting_is_not_counted() -> None:
+    turns = [_refund_turn(), reply("done")]
+
+    def answer(request: Any) -> Any:
+        # Long enough to measure on any clock: on Windows before Python 3.13,
+        # time.monotonic() moves on only every 15.6 ms.
+        time.sleep(0.05)
+        return turns.pop(0)
+
     desk = Desk()
-    agent, _ = _agent(desk, [_refund_turn(), reply("done")], max_seconds=0.3)
+    agent, _ = _agent(desk, answer, max_seconds=0.3)
     paused = agent.run("go")
     time.sleep(0.4)  # a person deciding
     started = time.monotonic()
