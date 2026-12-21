@@ -109,47 +109,54 @@ _ResultT = TypeVar("_ResultT")
 
 @dataclass
 class Trial:
-    """A single evaluated configuration in the optimization history."""
+    """A single evaluated configuration in the optimization history.
+
+    Attributes:
+        complete: ``False`` when transient provider failures cost this trial
+            some rows, so its ``score`` is a mean over a subset and is not
+            comparable with any other.
+        n_transient_errors: How many rows were dropped for transient failures.
+        delta: Mean per-row delta against the incumbent this trial was
+            compared with (``None`` when no per-row comparison was possible).
+        p_value: One-sided p-value of that paired comparison.
+        significant: Whether the paired comparison was significant (``None``:
+            not assessed).
+        n_rows: Rows the paired comparison covered.
+        repeats: Measurements of this configuration averaged into ``score``.
+        error: Why this candidate was never measured: its configuration could
+            not be written to the agent (a setter raised or had no effect, a
+            value was out of bounds). ``None`` for a measured trial. An errored
+            trial has ``score=0.0``, ``complete=False`` and is never accepted;
+            the score is a placeholder, not a measurement.
+        constraint_violations: The ``constraints`` this trial broke
+            (``"tokens 240 is not <= 1.5 x baseline 80"``). A trial that breaks
+            one is never accepted, whatever it scored.
+        compared_score: The trial's mean over the rows it was actually
+            *compared* on, when that differs from ``score``: a few-shot block
+            is never judged on the rows its demonstrations were copied from, so
+            those rows are left out here. ``None`` when no rows were excluded.
+            ``score`` stays the mean over every row, so it remains comparable
+            across trials; this is the figure the accept/reject decision
+            (``delta``) and population ranking used.
+        n_excluded_rows: How many rows were left out of the comparison (see
+            ``compared_score``).
+    """
 
     config: dict[str, Any]
     score: float
     strategy: str
     accepted: bool = False
     metrics: dict[str, float] = field(default_factory=dict)
-    #: False when transient provider failures cost this trial some rows, so its
-    #: ``score`` is a mean over a subset and is not comparable with any other.
     complete: bool = True
-    #: How many rows were dropped for transient failures.
     n_transient_errors: int = 0
-    #: Mean per-row delta against the incumbent this trial was compared with
-    #: (``None`` when no per-row comparison was possible).
     delta: float | None = None
-    #: One-sided p-value of that paired comparison.
     p_value: float | None = None
-    #: Whether the paired comparison was significant (``None``: not assessed).
     significant: bool | None = None
-    #: Rows the paired comparison covered.
     n_rows: int = 0
-    #: Measurements of this configuration averaged into :attr:`score`.
     repeats: int = 1
-    #: Why this candidate was never measured: its configuration could not be
-    #: written to the agent (a setter raised or had no effect, a value was out
-    #: of bounds). ``None`` for a measured trial. An errored trial has
-    #: ``score=0.0``, ``complete=False`` and is never accepted; the score is a
-    #: placeholder, not a measurement.
     error: str | None = None
-    #: The ``constraints`` this trial broke (``"tokens 240 is not <= 1.5 x
-    #: baseline 80"``). A trial that breaks one is never accepted, whatever it
-    #: scored.
     constraint_violations: list[str] = field(default_factory=list)
-    #: The trial's mean over the rows it was actually *compared* on, when that
-    #: differs from :attr:`score`: a few-shot block is never judged on the rows
-    #: its demonstrations were copied from, so those rows are left out here.
-    #: ``None`` when no rows were excluded. :attr:`score` stays the mean over
-    #: every row, so it remains comparable across trials; this is the figure
-    #: the accept/reject decision (:attr:`delta`) and population ranking used.
     compared_score: float | None = None
-    #: How many rows were left out of the comparison (see :attr:`compared_score`).
     n_excluded_rows: int = 0
 
     def to_dict(self) -> dict[str, Any]:
@@ -170,16 +177,20 @@ class Trial:
 #: Version of the exported-config layout (the ``_provenance`` block).
 CONFIG_SCHEMA_VERSION = 1
 
-#: Reserved top-level name: the exported file's own metadata block. A tuned
-#: parameter using it could be written but never reloaded, so it is described
-#: instead -- see :meth:`OptimizationResult.to_config` and
-#: :func:`load_tuned_config`.
+#: The exported file's own metadata block: a tuned parameter by this name is described instead.
 _PROVENANCE_KEY = "_provenance"
 
 
 @dataclass
 class OptimizationResult:
     """The outcome of an optimization run.
+
+    Fields are appended, never inserted. This dataclass is public and
+    positional construction is a supported call shape, so a field placed in
+    the middle silently rebinds every argument after it: ``recommendations``
+    was the eighth positional, and putting a flag in front of it once assigned
+    the caller's list to a boolean and left the recommendations empty -- lost
+    on serialisation, with no error raised.
 
     Args:
         best_config: The winning configuration (parameter name -> value).
@@ -189,20 +200,132 @@ class OptimizationResult:
         history: Every :class:`Trial` evaluated, in order.
         best_report: The :class:`EvaluationReport` for the winning configuration.
         validation_score: Score of ``best_config`` on a held-out set, if provided.
+        recommendations: Advisory, human-readable suggestions gathered during the
+            run (e.g. new tools/skills the judge proposes). These are never applied
+            automatically -- the optimizer only *selects* among existing tools.
         validation_complete: Whether that score covered every held-out row.
+            ``False`` when transient provider failures cost the validation pass
+            some rows, so :attr:`validation_score` is a mean over a subset and
+            is not comparable with :attr:`best_score`. ``True`` when there was
+            no validation set at all -- there is nothing partial about not
+            running.
+        duration_seconds: Wall-clock seconds for the whole ``optimize`` call
+            (baseline, search, and validation). ``0.0`` for a hand-built result
+            never produced by a real run. Reported alongside the per-trial
+            elapsed time in verbose logging (see :meth:`Optimizer._record`), so
+            a long run's total cost is visible in the same place its progress
+            was.
         validation_baseline_score: Score of the *untuned* agent on the same
-            held-out set, when it was measured (the validation gate needs it).
+            held-out set, when it was measured (the validation gate needs it);
+            ``None`` when not measured.
         validation_rejected: ``True`` when the search found a configuration
             that beat the baseline on the training data but showed no gain over
             the baseline on the held-out set, so it was **not** applied. In
             that case ``best_config`` is empty, the agent is left as it was,
-            and the discarded configuration is in ``rejected_config``.
+            and the discarded configuration is in ``rejected_config``. See
+            :class:`Optimizer`'s ``validation_gate``.
         rejected_config: The configuration the final verdict discarded (on
             held-out data, or as not significant on the training rows; see
-            ``rejected_reason``).
-        recommendations: Advisory, human-readable suggestions gathered during the
-            run (e.g. new tools/skills the judge proposes). These are never applied
-            automatically -- the optimizer only *selects* among existing tools.
+            ``rejected_reason``). Kept for inspection, never applied.
+        significant: Whether the gain of ``best_config`` over the untuned agent
+            passed the paired significance test (see
+            :mod:`adapt_agent.optimization.significance`). ``None`` only on a
+            hand-built result that carries no such evidence; a run always sets
+            it. When ``False`` the result is not an improvement, whatever the
+            two means say.
+        delta: Mean per-row delta behind that verdict (tuned minus untuned).
+        p_value: One-sided p-value of the paired test.
+        ci_low: Lower end of the two-sided ``1 - 2 * alpha`` interval for
+            :attr:`delta` (bootstrap): 90% at ``alpha=0.05``, the width that
+            matches the one-sided test.
+        ci_high: Upper end of that interval.
+        n_rows: Rows the verdict was measured on.
+        repeats: Measurements per configuration averaged into each row of the
+            verdict.
+        alpha: Significance level used.
+        significance_basis: Which rows the verdict was measured on:
+            ``"held_out"`` (the ``val_dataset``), ``"held_out_auto"`` (an
+            automatic split of the golden set), or ``"training"`` (the rows the
+            search selected on, which flatters the winner). Empty when nothing
+            was compared.
+        nondeterministic: The target's per-row results changed between two
+            runs of the same configuration, so every comparison was re-measured
+            ``repeats`` times.
+        untuned_parameters: Parameters in this optimizer's search space that no
+            trial ever varied (the budget ran out, or no candidate was
+            produced). A warning names them too; they were left exactly as they
+            were.
+        rejected_reason: Why ``rejected_config`` was discarded, in one line
+            (``""`` when nothing was).
+        min_detectable_effect: The smallest mean gain the final check could
+            have confirmed on its rows, for a pass/fail metric (see
+            :func:`~adapt_agent.optimization.significance.min_detectable_effect`).
+            A held-out set of 10 rows gives ``0.5``: nothing short of a 50-point
+            gain can be confirmed there. ``None`` when nothing was compared or
+            the rows are too few for any outcome to be significant.
+        inconclusive: The final check found a positive gain that it could not
+            confirm: the point estimate favours the tuned configuration but the
+            test is not significant. Distinct from a check that found **no**
+            gain. The configuration was not applied; it is in
+            :attr:`rejected_config`.
+        n_comparisons: Candidate configurations the search compared before the
+            final check. On the training basis the winner's p-value is adjusted
+            for having been selected among them (:attr:`p_value` is the
+            adjusted one): picking the best of fifty candidates and testing it
+            at 5% on the rows that picked it is a 35% false-positive rate, not
+            5%. ``1`` on the held-out basis, where one configuration is tested
+            once on rows the search never saw.
+        alpha_corrected: The significance level the verdict actually used.
+            :attr:`alpha` unless some candidates' per-row results were
+            unavailable for the selection adjustment, in which case the level
+            is divided to cover them.
+        agent_calls: Calls made to the agent over the whole run, retries
+            included.
+        usage: Token usage / cost summed over every evaluation of the run, as
+            reported by the agent's results and by a provider-backed judge
+            (``judge_*`` keys). Empty when nothing reported usage.
+        budget_exhausted: Which run budget stopped the search early
+            (``max_agent_calls``, ``max_seconds``, ``max_tokens`` or
+            ``max_cost``, with the figures), or ``""`` when none did. The final
+            check still ran on what was found.
+        interrupted: Set on the partial result attached to an exception that
+            interrupted the run (``exc.partial_result``): the exception's class
+            name. ``""`` for a run that finished.
+        restore_failed: ``True`` on a partial result when the agent could not
+            be put back to :attr:`baseline_config` after the interruption (a
+            setter raised). The live agent may then still hold a candidate
+            configuration.
+        baseline_rows: What the baseline pass (the untuned agent on the search
+            rows) ran into: ``baseline_rows`` rows were run; on
+            ``baseline_errors`` of them the agent raised (scored 0), and
+            ``baseline_transient_errors`` more were dropped as transient
+            provider failures. ``baseline_first_error`` is the first error
+            message, ``""`` when there was none. All zero / empty when the run
+            stopped before its baseline. See :attr:`baseline_failed`.
+        baseline_errors: See ``baseline_rows``.
+        baseline_transient_errors: See ``baseline_rows``.
+        baseline_first_error: See ``baseline_rows``.
+        baseline_fingerprint: ``{parameter: short hash}`` of the untuned agent's
+            exportable values. Exported with the config so a later ``apply``
+            can tell that the agent it is applied to is not the one that was
+            tuned.
+        cv_folds: Folds of the cross-validated check (``verify="cv"``); ``0``
+            otherwise.
+        cv_agreement: Share of those folds whose own search arrived at the
+            configuration that was applied. Low agreement with a significant
+            pooled gain means the *search* reliably finds something better, but
+            not the same thing twice.
+        min_detectable_effect_adjusted: :attr:`min_detectable_effect` after the
+            selection adjustment: the smallest mean gain the final check could
+            have confirmed for a winner picked as the best of
+            :attr:`n_comparisons` candidates on the rows that picked it (see
+            :func:`~adapt_agent.optimization.significance.selection_adjusted_min_detectable_effect`).
+            Equal to :attr:`min_detectable_effect` when one configuration was
+            tested once (any held-out basis, a single candidate, a
+            non-deterministic target re-measured after the selection); larger
+            on the training basis, the more candidates were compared. ``None``
+            when nothing was compared, or when no gain at all could have been
+            confirmed beside that many candidates.
     """
 
     best_config: dict[str, Any]
@@ -214,142 +337,44 @@ class OptimizationResult:
     validation_score: float | None = None
     recommendations: list[str] = field(default_factory=list)
 
-    # -- fields added after 0.3.0 -----------------------------------------
-    #
-    # Appended, never inserted. This dataclass is public and positional
-    # construction is a supported call shape, so a field placed in the
-    # middle silently rebinds every argument after it: `recommendations`
-    # was the eighth positional, and putting this flag in front of it
-    # assigned the caller's list to a boolean and left the recommendations
-    # empty -- lost on serialisation, with no error raised.
-    #: False when transient provider failures cost the validation pass some
-    #: rows, so :attr:`validation_score` is a mean over a subset and is not
-    #: comparable with :attr:`best_score`. ``True`` when there was no
-    #: validation set at all -- there is nothing partial about not running.
+    # -- fields added after 0.3.0 (appended, never inserted: see the docstring)
     validation_complete: bool = True
-    #: Wall-clock seconds for the whole ``optimize`` call (baseline, search,
-    #: and validation). ``0.0`` for a hand-built result never produced by a
-    #: real run. Reported alongside the per-trial elapsed time in verbose
-    #: logging (see :meth:`Optimizer._record`), so a long run's total cost is
-    #: visible in the same place its progress was.
     duration_seconds: float = 0.0
-    #: Held-out score of the untuned agent; ``None`` when not measured.
     validation_baseline_score: float | None = None
-    #: The tuned config won on training data, lost on held-out data, and was
-    #: discarded. See :class:`Optimizer`'s ``validation_gate``.
     validation_rejected: bool = False
-    #: What the gate discarded -- kept for inspection, never applied.
     rejected_config: dict[str, Any] = field(default_factory=dict)
-    #: Whether the gain of ``best_config`` over the untuned agent passed the
-    #: paired significance test (see :mod:`adapt_agent.optimization.significance`).
-    #: ``None`` only on a hand-built result that carries no such evidence; a
-    #: run always sets it. When ``False`` the result is not an improvement,
-    #: whatever the two means say.
     significant: bool | None = None
-    #: Mean per-row delta behind that verdict (tuned minus untuned).
     delta: float | None = None
-    #: One-sided p-value of the paired test.
     p_value: float | None = None
-    #: Two-sided ``1 - 2 * alpha`` interval for :attr:`delta` (bootstrap): 90%
-    #: at ``alpha=0.05``, the width that matches the one-sided test.
     ci_low: float | None = None
     ci_high: float | None = None
-    #: Rows the verdict was measured on.
     n_rows: int = 0
-    #: Measurements per configuration averaged into each row of the verdict.
     repeats: int = 1
-    #: Significance level used.
     alpha: float | None = None
-    #: Which rows the verdict was measured on: ``"held_out"`` (the
-    #: ``val_dataset``), ``"held_out_auto"`` (an automatic split of the golden
-    #: set), or ``"training"`` (the rows the search selected on, which flatters
-    #: the winner). Empty when nothing was compared.
     significance_basis: str = ""
-    #: The target's per-row results changed between two runs of the same
-    #: configuration, so every comparison was re-measured ``repeats`` times.
     nondeterministic: bool = False
-    #: Parameters in this optimizer's search space that no trial ever varied
-    #: (the budget ran out, or no candidate was produced). A warning names
-    #: them too; they were left exactly as they were.
     untuned_parameters: list[str] = field(default_factory=list)
-    #: Why ``rejected_config`` was discarded, in one line ("" when nothing was).
     rejected_reason: str = ""
 
     # -- fields added in 0.7.0 ----------------------------------------------
-    #: The smallest mean gain the final check could have confirmed on its
-    #: rows, for a pass/fail metric (see
-    #: :func:`~adapt_agent.optimization.significance.min_detectable_effect`).
-    #: A held-out set of 10 rows gives ``0.5``: nothing short of a 50-point
-    #: gain can be confirmed there. ``None`` when nothing was compared or the
-    #: rows are too few for any outcome to be significant.
     min_detectable_effect: float | None = None
-    #: The final check found a positive gain that it could not confirm: the
-    #: point estimate favours the tuned configuration but the test is not
-    #: significant. Distinct from a check that found **no** gain. The
-    #: configuration was not applied; it is in :attr:`rejected_config`.
     inconclusive: bool = False
-    #: Candidate configurations the search compared before the final check.
-    #: On the training basis the winner's p-value is adjusted for having been
-    #: selected among them (:attr:`p_value` is the adjusted one): picking the
-    #: best of fifty candidates and testing it at 5% on the rows that picked it
-    #: is a 35% false-positive rate, not 5%. ``1`` on the held-out basis,
-    #: where one configuration is tested once on rows the search never saw.
     n_comparisons: int = 1
-    #: The significance level the verdict actually used. :attr:`alpha` unless
-    #: some candidates' per-row results were unavailable for the selection
-    #: adjustment, in which case the level is divided to cover them.
     alpha_corrected: float | None = None
-    #: Calls made to the agent over the whole run, retries included.
     agent_calls: int = 0
-    #: Token usage / cost summed over every evaluation of the run, as reported
-    #: by the agent's results and by a provider-backed judge (``judge_*``
-    #: keys). Empty when nothing reported usage.
     usage: dict[str, float] = field(default_factory=dict)
-    #: Which run budget stopped the search early (``max_agent_calls``,
-    #: ``max_seconds``, ``max_tokens`` or ``max_cost``, with the figures), or
-    #: ``""`` when none did. The final check still ran on what was found.
     budget_exhausted: str = ""
-    #: Set on the partial result attached to an exception that interrupted the
-    #: run (``exc.partial_result``): the exception's class name. ``""`` for a
-    #: run that finished.
     interrupted: str = ""
-    #: ``True`` on a partial result when the agent could not be put back to
-    #: :attr:`baseline_config` after the interruption (a setter raised). The
-    #: live agent may then still hold a candidate configuration.
     restore_failed: bool = False
-    #: What the baseline pass (the untuned agent on the search rows) ran into.
-    #: ``baseline_rows`` rows were run; on ``baseline_errors`` of them the
-    #: agent raised (scored 0), and ``baseline_transient_errors`` more were
-    #: dropped as transient provider failures. ``baseline_first_error`` is the
-    #: first error message, ``""`` when there was none. All zero / empty when
-    #: the run stopped before its baseline. See :attr:`baseline_failed`.
     baseline_rows: int = 0
     baseline_errors: int = 0
     baseline_transient_errors: int = 0
     baseline_first_error: str = ""
-    #: ``{parameter: short hash}`` of the untuned agent's exportable values.
-    #: Exported with the config so a later ``apply`` can tell that the agent
-    #: it is applied to is not the one that was tuned.
     baseline_fingerprint: dict[str, str] = field(default_factory=dict)
-    #: Folds of the cross-validated check (``verify="cv"``); ``0`` otherwise.
     cv_folds: int = 0
-    #: Share of those folds whose own search arrived at the configuration that
-    #: was applied. Low agreement with a significant pooled gain means the
-    #: *search* reliably finds something better, but not the same thing twice.
     cv_agreement: float | None = None
 
     # -- fields added after 0.7.0 --------------------------------------------
-    #: :attr:`min_detectable_effect` after the selection adjustment: the
-    #: smallest mean gain the final check could have confirmed for a winner
-    #: picked as the best of :attr:`n_comparisons` candidates on the rows that
-    #: picked it (see
-    #: :func:`~adapt_agent.optimization.significance.selection_adjusted_min_detectable_effect`).
-    #: Equal to :attr:`min_detectable_effect` when one configuration was
-    #: tested once (any held-out basis, a single candidate, a
-    #: non-deterministic target re-measured after the selection); larger on
-    #: the training basis, the more candidates were compared. ``None`` when
-    #: nothing was compared, or when no gain at all could have been confirmed
-    #: beside that many candidates.
     min_detectable_effect_adjusted: float | None = None
 
     @property
@@ -495,124 +520,93 @@ class OptimizationResult:
             the provenance block or unexportable parameters, so the return value
             is exactly the config that will apply cleanly).
         """
-        nested: dict[str, Any] = {}
-        unexportable: dict[str, str] = {}
-        # A bare name that is also a component prefix -- `{"agent": 1,
-        # "agent.temperature": 0.2}` -- cannot share the top level with its own
-        # namespace. Written first it is indexed into as a mapping (`TypeError`);
-        # written second it overwrites the component's knobs. Both outcomes
-        # depend only on dict ordering, so the collision is resolved up front:
-        # the qualified knobs are the ones that can round-trip, and the bare
-        # name is described instead.
-        namespaces = {name.partition(".")[0] for name in self.best_config if "." in name}
-        for name, value in self.best_config.items():
-            component, _, knob = name.partition(".")
-            if component == _PROVENANCE_KEY:
-                # The file's own metadata block owns this name, and
-                # `load_tuned_config` skips it on the way back in. Writing a
-                # tuned parameter there would export a value that never
-                # reloads -- and in JSON would be overwritten by the real
-                # provenance. Described, so the loss is visible rather than
-                # silent.
-                unexportable[name] = describe(value)
-            elif not knob and name in namespaces:
-                unexportable[name] = describe(value)
-            elif not knob and isinstance(value, dict):
-                # A bare name written as a top-level mapping is indistinguishable
-                # from a component section on reload, so `load_tuned_config`
-                # would return it as "<name>.<key>" and `apply()` would skip it.
-                # Ambiguous beats wrong: describe it rather than export a value
-                # that cannot come back as itself.
-                unexportable[name] = describe(value)
-            elif not is_exportable(value):
-                # A TOOL/SKILL parameter holds live callables or SDK objects. They
-                # cannot be written to YAML/JSON, and a string standing in for one
-                # would corrupt the agent if `apply()` later wrote it back over the
-                # real tool list. So they are described, not exported -- the file
-                # records which were selected, for review, and stays safely
-                # reloadable.
-                unexportable[name] = describe(value)
-            elif knob:
-                nested.setdefault(component, {})[knob] = value
-            else:
-                # A parameter with no "<component>." prefix stays at the top
-                # level as a scalar. Filing it under a synthetic component would
-                # rename it on the way out, and `load_tuned_config` could not
-                # recover the original -- `apply()` would then silently skip it,
-                # breaking the round trip this method exists to provide.
-                nested[name] = value
-
+        nested, unexportable = self._export_body()
         if path is not None:
             destination = Path(path)
             destination.parent.mkdir(parents=True, exist_ok=True)
             if destination.suffix.lower() == ".json":
-                import json
-
-                payload = dict(nested)
-                provenance = self._provenance() if header else {}
-                if unexportable:
-                    provenance["unexportable"] = unexportable
-                if provenance:
-                    payload[_PROVENANCE_KEY] = provenance
-                text = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-                reloaded = json.loads(text)
+                text, reloaded = self._json_export(nested, unexportable, header)
             else:
-                import yaml
-
-                body = dict(nested)
-                if header:
-                    # The machine-readable half of the provenance: what
-                    # `load_tuned_config` needs to tell a stale file from a
-                    # current one. The scores stay in the comment header.
-                    body[_PROVENANCE_KEY] = self._provenance_stamp()
-                text = yaml.safe_dump(body, sort_keys=True, allow_unicode=True, width=100)
-                reloaded = yaml.safe_load(text)
-                if unexportable:
-                    # Reported even when `header=False`: silently dropping a
-                    # tuned parameter is worse than a couple of comment lines.
-                    text = (
-                        "# Not exported (live objects, descriptive only):\n"
-                        + "".join(f"#   {k}: {v}\n" for k, v in sorted(unexportable.items()))
-                    ) + text
-                if header:
-                    provenance = self._provenance()
-                    text = (
-                        "# Tuned by adapt-agent.\n"
-                        f"{self._headline_comment()}"
-                        f"# training rows (selection-biased): "
-                        f"baseline={provenance['baseline_score']:.4f} "
-                        f"best={provenance['best_score']:.4f} "
-                        f"improvement={provenance['improvement']:+.4f} "
-                        f"validation={provenance['validation_score']}"
-                        f"{'' if provenance['validation_complete'] else ' (PARTIAL)'} "
-                        f"over {provenance['n_evals']} evals in "
-                        f"{provenance['duration_seconds']:.1f}s.\n"
-                        f"# significant={provenance['significant']} "
-                        f"verified={provenance['verified']} "
-                        f"p={fmt_p(provenance['p_value'])} n_rows={provenance['n_rows']} "
-                        f"repeats={provenance['repeats']} "
-                        f"basis={provenance['significance_basis'] or 'none'} "
-                        f"comparisons={provenance['n_comparisons']}.\n"
-                        "# Review this diff before committing: prompts here were "
-                        "machine-written.\n"
-                    ) + text
-            # Checked before anything is written: a value the file format
-            # cannot hand back as itself would otherwise be discovered at the
-            # next deploy, as a different agent.
-            round_trip = {k: v for k, v in (reloaded or {}).items() if k != _PROVENANCE_KEY}
-            if round_trip != nested:
-                changed = sorted(
-                    key
-                    for key in set(nested) | set(round_trip)
-                    if nested.get(key) != round_trip.get(key)
-                )
-                raise ValueError(
-                    f"Refusing to write {destination}: the configuration would not read back "
-                    f"as itself in this format (changed under: {changed}). Export to "
-                    f"{'YAML' if destination.suffix.lower() == '.json' else 'JSON'} instead."
-                )
+                text, reloaded = self._yaml_export(nested, unexportable, header)
+            refuse_lossy_export(destination, nested, reloaded)
             destination.write_text(text, encoding="utf-8")
         return nested
+
+    def _export_body(self) -> tuple[dict[str, Any], dict[str, str]]:
+        """``(nested config, a description of each value left out of it)``."""
+        nested: dict[str, Any] = {}
+        unexportable: dict[str, str] = {}
+        namespaces = {name.partition(".")[0] for name in self.best_config if "." in name}
+        for name, value in self.best_config.items():
+            component, _, knob = name.partition(".")
+            if not exports_as_itself(name, value, namespaces):
+                unexportable[name] = describe(value)
+            elif knob:
+                nested.setdefault(component, {})[knob] = value
+            else:
+                nested[name] = (
+                    value  # a bare name stays a top-level scalar, so it reloads as itself
+                )
+        return nested, unexportable
+
+    def _json_export(
+        self, nested: dict[str, Any], unexportable: dict[str, str], header: bool
+    ) -> tuple[str, Any]:
+        """``(file text, what it parses back as)``; provenance goes in ``"_provenance"``."""
+        payload = dict(nested)
+        provenance = self._provenance() if header else {}
+        if unexportable:
+            provenance["unexportable"] = unexportable
+        if provenance:
+            payload[_PROVENANCE_KEY] = provenance
+        text = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+        return text, json.loads(text)
+
+    def _yaml_export(
+        self, nested: dict[str, Any], unexportable: dict[str, str], header: bool
+    ) -> tuple[str, Any]:
+        """``(file text, what it parses back as)``; provenance goes in comments and a stamp."""
+        import yaml
+
+        body = dict(nested)
+        if header:
+            # The machine-readable half: what tells a stale file from a current one.
+            body[_PROVENANCE_KEY] = self._provenance_stamp()
+        text = yaml.safe_dump(body, sort_keys=True, allow_unicode=True, width=100)
+        reloaded = yaml.safe_load(text)
+        if unexportable:
+            # Even with header=False: silently dropping a tuned parameter is worse.
+            text = (
+                "# Not exported (live objects, descriptive only):\n"
+                + "".join(f"#   {k}: {v}\n" for k, v in sorted(unexportable.items()))
+            ) + text
+        if header:
+            text = self._yaml_header() + text
+        return text, reloaded
+
+    def _yaml_header(self) -> str:
+        """The comment block that records what the tuning run bought."""
+        provenance = self._provenance()
+        return (
+            "# Tuned by adapt-agent.\n"
+            f"{self._headline_comment()}"
+            f"# training rows (selection-biased): "
+            f"baseline={provenance['baseline_score']:.4f} "
+            f"best={provenance['best_score']:.4f} "
+            f"improvement={provenance['improvement']:+.4f} "
+            f"validation={provenance['validation_score']}"
+            f"{'' if provenance['validation_complete'] else ' (PARTIAL)'} "
+            f"over {provenance['n_evals']} evals in "
+            f"{provenance['duration_seconds']:.1f}s.\n"
+            f"# significant={provenance['significant']} "
+            f"verified={provenance['verified']} "
+            f"p={fmt_p(provenance['p_value'])} n_rows={provenance['n_rows']} "
+            f"repeats={provenance['repeats']} "
+            f"basis={provenance['significance_basis'] or 'none'} "
+            f"comparisons={provenance['n_comparisons']}.\n"
+            "# Review this diff before committing: prompts here were "
+            "machine-written.\n"
+        )
 
     def _headline_comment(self) -> str:
         """The unbiased figure, first, when there is one."""
@@ -649,9 +643,7 @@ class OptimizationResult:
             "best_score": self.best_score,
             "improvement": self.improvement,
             "validation_score": self.validation_score,
-            # Travels with the score it qualifies. A partial validation is the
-            # same number as a whole one until something says otherwise, and a
-            # persisted result is read long after the run's logs are gone.
+            # Travels with the score it qualifies: the file outlives the run's logs.
             "validation_complete": self.validation_complete,
             "validation_baseline_score": self.validation_baseline_score,
             "validation_rejected": self.validation_rejected,
@@ -745,8 +737,7 @@ class _ValidationGate:
     #: The winner was discarded, by the held-out check *or* the training one.
     discarded: bool = False
     reason: str = ""
-    #: A verdict was reached (False only for a nested pipeline stage, whose
-    #: pipeline decides for it).
+    #: A verdict was reached (``False`` for a nested stage, whose pipeline decides for it).
     assessed: bool = True
     #: A positive gain that could not be confirmed (see ``OptimizationResult``).
     inconclusive: bool = False
@@ -756,9 +747,7 @@ class _ValidationGate:
     alpha_used: float | None = None
     #: Smallest gain the check could have confirmed on its rows.
     mde: float | None = None
-    #: The same for a winner selected among ``n_comparisons`` candidates, when
-    #: the verdict was selection-adjusted (``mde_is_adjusted``); otherwise the
-    #: result reports ``mde`` for both.
+    #: The same for a winner picked among ``n_comparisons`` (reported when ``mde_is_adjusted``).
     mde_adjusted: float | None = None
     mde_is_adjusted: bool = False
 
@@ -785,13 +774,11 @@ class _Budget:
     reason: str = ""
     #: Candidates measured in parallel account from several threads.
     lock: Any = field(default_factory=threading.Lock, repr=False, compare=False)
-    #: Calls the final check will still need (the held-out passes), so the
-    #: search stops early enough to leave room for them.
+    #: Calls the final check will still need, so the search stops early enough to leave them.
     reserve: Callable[[], int] | None = None
     #: False once the search is over: the final check is always allowed to run.
     armed: bool = True
-    #: Set by ``aoptimize()`` when its task is cancelled: the run stops at the
-    #: next row boundary (see :meth:`check_cancelled`).
+    #: Set when an ``aoptimize()`` task is cancelled (see :meth:`check_cancelled`).
     cancel: threading.Event | None = None
 
     def check_cancelled(self) -> None:
@@ -804,6 +791,14 @@ class _Budget:
         """
         if self.cancel is not None and self.cancel.is_set():
             raise asyncio.CancelledError("aoptimize() was cancelled")
+
+    def stop_if_spent(self, where: str, outcome: str) -> None:
+        """Raise :class:`_BudgetStop` once a limit is reached, while the search is on."""
+        if not self.armed:
+            return
+        reason = self.exhausted()
+        if reason:
+            raise _BudgetStop(f"Run budget reached {where}: {reason}. {outcome}")
 
     def add_usage(self, prefix: str, numbers: dict[str, float]) -> None:
         """Add ``numbers`` to the run's usage under ``prefix`` (thread-safe)."""
@@ -872,39 +867,54 @@ class _Budget:
         if self.reason:
             return self.reason
         elapsed = time.perf_counter() - self.started_at
-        held = 0
-        if self.reserve is not None:
-            try:
-                held = max(0, int(self.reserve()))
-            except Exception:  # an estimate; never the reason a run fails
-                held = 0
-        per_call = (lambda total: held * total / self.agent_calls) if self.agent_calls else None
+        self.reason = self._limit_reached(elapsed, self._held_back())
+        return self.reason
+
+    def _held_back(self) -> int:
+        """Calls kept for the final check: an estimate, never the reason a run fails."""
+        if self.reserve is None:
+            return 0
+        try:
+            return max(0, int(self.reserve()))
+        except Exception:
+            return 0
+
+    def _with_final_check(self, spent: float, evaluated: float, held: int) -> float:
+        """``spent`` plus ``held`` more calls at the rate ``evaluated`` was spent per call."""
+        if not self.agent_calls:
+            return spent
+        return spent + held * evaluated / self.agent_calls
+
+    def _limit_reached(self, elapsed: float, held: int) -> str:
         kept = f", {held} call(s) kept for the final check" if held else ""
         if self.max_agent_calls is not None and self.agent_calls + held >= self.max_agent_calls:
-            if held >= self.max_agent_calls:
-                self.reason = (
-                    f"max_agent_calls={self.max_agent_calls} is smaller than the {held} "
-                    f"call(s) the final check alone needs ({self.agent_calls} made)"
-                )
-            else:
-                self.reason = (
-                    f"max_agent_calls={self.max_agent_calls} ({self.agent_calls} made{kept})"
-                )
-        elif self.max_seconds is not None and (
-            elapsed + (per_call(elapsed) if per_call else 0.0) >= self.max_seconds
+            return self._calls_reason(self.max_agent_calls, held, kept)
+        if (
+            self.max_seconds is not None
+            and self._with_final_check(elapsed, elapsed, held) >= self.max_seconds
         ):
-            self.reason = f"max_seconds={self.max_seconds:g} ({elapsed:.1f}s elapsed{kept})"
-        elif self.max_tokens is not None and (
-            self.tokens() + (per_call(self.tokens(evaluation_only=True)) if per_call else 0.0)
+            return f"max_seconds={self.max_seconds:g} ({elapsed:.1f}s elapsed{kept})"
+        if (
+            self.max_tokens is not None
+            and self._with_final_check(self.tokens(), self.tokens(evaluation_only=True), held)
             >= self.max_tokens
         ):
-            self.reason = f"max_tokens={self.max_tokens} ({self.tokens():.0f} used{kept})"
-        elif self.max_cost is not None and (
-            self.cost() + (per_call(self.cost(evaluation_only=True)) if per_call else 0.0)
+            return f"max_tokens={self.max_tokens} ({self.tokens():.0f} used{kept})"
+        if (
+            self.max_cost is not None
+            and self._with_final_check(self.cost(), self.cost(evaluation_only=True), held)
             >= self.max_cost
         ):
-            self.reason = f"max_cost={self.max_cost:g} ({self.cost():.4f} spent{kept})"
-        return self.reason
+            return f"max_cost={self.max_cost:g} ({self.cost():.4f} spent{kept})"
+        return ""
+
+    def _calls_reason(self, limit: int, held: int, kept: str) -> str:
+        if held >= limit:
+            return (
+                f"max_agent_calls={limit} is smaller than the {held} "
+                f"call(s) the final check alone needs ({self.agent_calls} made)"
+            )
+        return f"max_agent_calls={limit} ({self.agent_calls} made{kept})"
 
 
 class _BudgetStop(BudgetExhaustedError):
@@ -925,13 +935,9 @@ class _PassGuard:
 
     def before_row(self) -> None:
         self.budget.check_cancelled()
-        if self.budget.armed:
-            reason = self.budget.exhausted()
-            if reason:
-                raise _BudgetStop(
-                    f"Run budget reached part-way through a dataset pass: {reason}. The partial "
-                    "pass was discarded."
-                )
+        self.budget.stop_if_spent(
+            "part-way through a dataset pass", "The partial pass was discarded."
+        )
         with self.budget.lock:
             self.budget.in_flight += 1
 
@@ -946,8 +952,7 @@ class _PassGuard:
 #: Prefix of the ``usage`` keys that hold what proposers spent on their judge.
 _PROPOSER_PREFIX = "proposer_"
 
-#: Judge methods that reach the model. A call to one through a
-#: :class:`_MeteredJudge` is checked against the run budgets and counted.
+#: Judge methods that reach the model: through a :class:`_MeteredJudge` each is budgeted.
 _METERED_CALLS = frozenset(
     {"improve_prompt", "critique", "suggest_tools", "compare", "score", "red_team"}
 )
@@ -988,17 +993,10 @@ class _MeteredJudge:
         return call
 
     def _charge(self, fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
-        from adapt_agent.optimization.extractors import usage_numbers
-
         budget = self._budget
         budget.check_cancelled()
-        if self._enforce and budget.armed:
-            reason = budget.exhausted()
-            if reason:
-                raise _BudgetStop(
-                    f"Run budget reached before a proposer's judge call: {reason}. The call "
-                    "was not made."
-                )
+        if self._enforce:
+            budget.stop_if_spent("before a proposer's judge call", "The call was not made.")
         provider = getattr(self._judge, "complete", None)
         reset = getattr(provider, "_reset_thread_usage", None)
         read = getattr(provider, "_thread_usage", None)
@@ -1011,23 +1009,27 @@ class _MeteredJudge:
         try:
             return fn(*args, **kwargs)
         finally:
-            spent: dict[str, float] = {}
-            try:
-                if callable(read):
-                    spent = dict(usage_numbers(read()) or {})
-                else:
-                    last = getattr(provider, "last_usage", None)
-                    if last is not None and last is not before:
-                        spent = dict(usage_numbers(last) or {})
-            except Exception:
-                spent = {}
+            spent = reported_usage(provider, read, before)
             spent["calls"] = 1.0
             budget.add_usage(_PROPOSER_PREFIX, spent)
 
 
-#: Default ``repeats`` once a target is found to be non-deterministic: enough
-#: to halve the per-row variance's effect on a comparison, and each one costs a
-#: pass over the dataset for both incumbent and challenger.
+def reported_usage(provider: Any, read: Any, before: Any) -> dict[str, float]:
+    """What a judge's provider says its last call spent (empty when it says nothing)."""
+    from adapt_agent.optimization.extractors import usage_numbers
+
+    try:
+        if callable(read):
+            return dict(usage_numbers(read()) or {})
+        last = getattr(provider, "last_usage", None)
+        if last is not None and last is not before:
+            return dict(usage_numbers(last) or {})
+    except Exception:
+        pass
+    return {}
+
+
+#: Default ``repeats`` for a non-deterministic target; each is a dataset pass for both sides.
 DEFAULT_NONDETERMINISTIC_REPEATS = 3
 
 #: Sentinel for "attribute was absent" when a pipeline borrows a stage.
@@ -1189,6 +1191,11 @@ class Optimizer:
     configuration it arrived with and the exception is re-raised carrying
     ``partial_result``: an :class:`OptimizationResult` with the history so
     far and the best configuration found (unverified) in ``rejected_config``.
+    The same object is left on :attr:`partial_result` (``None`` once a run
+    finishes), the place to read it after a cancelled ``aoptimize()``: asyncio
+    may hand the awaiter a different exception than the one that carries it (a
+    ``TimeoutError`` from ``asyncio.wait_for``; a fresh ``CancelledError`` from
+    a cancelled task on Python 3.10).
         allow_small_sample: A comparison over fewer rows than any outcome
             could make significant (five at ``alpha=0.05``) cannot reach a
             verdict. ``True`` (default) decides such comparisons on the point
@@ -1302,38 +1309,29 @@ class Optimizer:
         checkpoint_path: str | Path | None = None,
         checkpoint_tag: str | None = None,
     ):
-        check_budget("max_evals", max_evals)
-        if max_agent_calls is not None:
-            check_budget("max_agent_calls", max_agent_calls)
-        if max_tokens is not None:
-            check_budget("max_tokens", max_tokens)
-        for label, limit in (("max_seconds", max_seconds), ("max_cost", max_cost)):
-            if limit is not None and (
-                isinstance(limit, bool) or not isinstance(limit, (int, float)) or not limit > 0
-            ):
-                raise ValueError(f"{label} must be a positive number, got {limit!r}")
-        if holdout_mde is not None and not 0.0 < holdout_mde <= 1.0:
-            raise ValueError(f"holdout_mde must be in (0, 1] or None, got {holdout_mde!r}")
-        if on_trial is not None and not callable(on_trial):
-            raise TypeError("on_trial must be callable")
-        if not 0.0 < alpha < 1.0:
-            raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
-        if repeats is not None:
-            check_budget("repeats", repeats)
-        if not 0.0 <= holdout_fraction < 1.0:
-            raise ValueError(f"holdout_fraction must be in [0, 1), got {holdout_fraction!r}")
-        check_budget("min_holdout_rows", min_holdout_rows)
-        if min_improvement < 0:
-            raise ValueError(f"min_improvement must be >= 0, got {min_improvement!r}")
+        check_run_budgets(max_evals, max_agent_calls, max_tokens, max_seconds, max_cost)
+        check_measurement_options(
+            holdout_mde=holdout_mde,
+            on_trial=on_trial,
+            alpha=alpha,
+            repeats=repeats,
+            holdout_fraction=holdout_fraction,
+            min_holdout_rows=min_holdout_rows,
+            min_improvement=min_improvement,
+        )
         if validation_tolerance is not None:
-            # Accepting it silently would promise a behaviour that no longer
-            # exists: the gate now requires a held-out gain.
+            # Accepting it silently would promise a gate that no longer exists.
             warnings.warn(
                 "validation_tolerance is no longer used: the validation gate now requires a "
                 "held-out gain (see min_improvement and alpha), not merely no regression.",
                 FutureWarning,
                 stacklevel=2,
             )
+        check_verification(verify, cv_folds)
+        parsed_constraints = parse_constraints(constraints)
+        if agent_factory is not None and not callable(agent_factory):
+            raise ValueError("agent_factory must be a callable returning a fresh agent")
+        check_budget("candidate_workers", candidate_workers)
         self.harness = harness
         self.max_evals = max_evals
         self.seed = seed
@@ -1347,17 +1345,10 @@ class Optimizer:
         self.min_holdout_rows = min_holdout_rows
         self.allow_small_sample = allow_small_sample
         self.holdout_mde = holdout_mde
-        if verify not in ("holdout", "cv"):
-            raise ValueError(f"verify must be 'holdout' or 'cv', got {verify!r}")
-        if isinstance(cv_folds, bool) or not isinstance(cv_folds, int) or cv_folds < 2:
-            raise ValueError(f"cv_folds must be an integer of at least 2, got {cv_folds!r}")
         self.verify = verify
         self.cv_folds = cv_folds
         self._cv_inner = False
-        self.constraints = parse_constraints(constraints)
-        if agent_factory is not None and not callable(agent_factory):
-            raise ValueError("agent_factory must be a callable returning a fresh agent")
-        check_budget("candidate_workers", candidate_workers)
+        self.constraints = parsed_constraints
         self.agent_factory = agent_factory
         self.candidate_workers = candidate_workers
         self._workers: list[OptimizableAgent] | None = None
@@ -1371,39 +1362,24 @@ class Optimizer:
         self.on_trial = on_trial
         self.checkpoint_path = Path(checkpoint_path) if checkpoint_path is not None else None
         self.checkpoint_tag = checkpoint_tag
-        #: The partial result of the last run on this instance that was
-        #: interrupted (the one attached to the exception as
-        #: ``exc.partial_result``); ``None`` once a run finishes. The place to
-        #: read it after a cancelled ``aoptimize()``: asyncio may hand the
-        #: awaiter a different exception than the one that carries it (a
-        #: ``TimeoutError`` from ``asyncio.wait_for``; a fresh
-        #: ``CancelledError`` from a cancelled task on Python 3.10).
+        #: The partial result of the last interrupted run (see *Interruption* above).
         self.partial_result: OptimizationResult | None = None
-        # One optimisation at a time per instance: the run's budget, cache and
-        # trial log live on it.
+        # One optimisation at a time: the run's budget, cache and trial log live here.
         self._run_lock = threading.Lock()
-        # (rows, agent errors, transient errors, first error) of this run's
-        # baseline pass, for the result.
+        # (rows, agent errors, transient errors, first error) of this run's baseline pass.
         self._baseline_stats: tuple[int, int, int, str] | None = None
-        # Run-level spend and the on-disk trial log: owned per ``optimize``
-        # call, or injected by a PipelineOptimizer so its stages share them.
+        # Run-level spend and trial log: owned per run, or injected by a pipeline.
         self._budget: _Budget | None = None
         self._checkpoint: _Checkpoint | None = None
         self._trial_rows: list[tuple[float | None, ...] | None] | None = None
-        # Why no automatic hold-out was taken, when one was skipped as
-        # underpowered (reported in the result's recommendations).
+        # Why an automatic hold-out was skipped as underpowered, for the recommendations.
         self._holdout_note = ""
-        # Per-run measurement mode, set by ``optimize`` (or a pipeline that
-        # owns this stage): whether the target is non-deterministic and how
-        # many measurements each comparison averages.
+        # This run's measurement mode: is the target non-deterministic, and how many repeats.
         self._nondeterministic = False
         self._repeats_eff = repeats if repeats is not None else 1
-        # Few-shot candidates' source rows: (parameter, repr(value)) -> row
-        # indices. A demonstration block is never scored on the rows it was
-        # copied from. Shared across a pipeline's stages.
+        # (parameter, repr(few-shot block)) -> the rows it was copied from, never scored on.
         self._demo_rows: dict[tuple[str, str], frozenset[int]] = {}
-        # True while a PipelineOptimizer runs this optimizer as a stage: the
-        # pipeline owns the split, the non-determinism check and the verdict.
+        # A pipeline stage: the pipeline owns the split, the non-determinism check and verdict.
         self._nested = False
         self.judge = judge
         self.proposer_judge = proposer_judge
@@ -1411,22 +1387,17 @@ class Optimizer:
         self.cache_evaluations = cache_evaluations
         self.verbose = verbose
         self._rng = random.Random(seed)
-        # Set per-run by the search strategy before evaluating candidates; the
-        # baseline values every candidate config is composed on top of.
+        # The baseline every candidate is composed on, set by the strategy before its search.
         self._baseline_snapshot: dict[str, Any] = {}
         # Shared advisory-suggestion sink, replaced per ``optimize`` call.
         self._recommendations: list[str] = []
         # Log the shared-judge warning once per optimizer, not once per run.
         self._shared_judge_warned = False
-        # Evaluation-report cache: owned per ``optimize`` call, or injected by
-        # a PipelineOptimizer so its stages share hits. ``None`` = no cache.
+        # Report cache: owned per run, or injected by a pipeline so stages share hits.
         self._eval_cache: dict[str, EvaluationReport] | None = None
         # Datasets the cache's keys refer to by id, kept alive with it.
         self._cache_pins: dict[int, Any] = {}
-        # Wall-clock start of the current ``optimize`` call, for verbose
-        # per-trial elapsed-time logging and the result's duration_seconds.
-        # Reset at the top of every call, since one optimizer instance is
-        # commonly reused across several runs.
+        # Wall-clock start of the current run (reset per call), for logs and duration_seconds.
         self._run_started_at: float = 0.0
 
     # -- public API ------------------------------------------------------------
@@ -4968,6 +4939,63 @@ def check_budget(name: str, value: Any) -> None:
         raise ValueError(f"{name} must be a positive integer, got {value!r}")
 
 
+def check_positive_number(name: str, value: Any) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
+        raise ValueError(f"{name} must be a positive number, got {value!r}")
+
+
+def check_run_budgets(
+    max_evals: Any,
+    max_agent_calls: Any,
+    max_tokens: Any,
+    max_seconds: Any,
+    max_cost: Any,
+) -> None:
+    """Refuse a trial budget or run budget that could not mean what was typed."""
+    check_budget("max_evals", max_evals)
+    if max_agent_calls is not None:
+        check_budget("max_agent_calls", max_agent_calls)
+    if max_tokens is not None:
+        check_budget("max_tokens", max_tokens)
+    if max_seconds is not None:
+        check_positive_number("max_seconds", max_seconds)
+    if max_cost is not None:
+        check_positive_number("max_cost", max_cost)
+
+
+def check_measurement_options(
+    *,
+    holdout_mde: Any,
+    on_trial: Any,
+    alpha: Any,
+    repeats: Any,
+    holdout_fraction: Any,
+    min_holdout_rows: Any,
+    min_improvement: Any,
+) -> None:
+    """Refuse an out-of-range setting of how candidates are measured and compared."""
+    if holdout_mde is not None and not 0.0 < holdout_mde <= 1.0:
+        raise ValueError(f"holdout_mde must be in (0, 1] or None, got {holdout_mde!r}")
+    if on_trial is not None and not callable(on_trial):
+        raise TypeError("on_trial must be callable")
+    if not 0.0 < alpha < 1.0:
+        raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
+    if repeats is not None:
+        check_budget("repeats", repeats)
+    if not 0.0 <= holdout_fraction < 1.0:
+        raise ValueError(f"holdout_fraction must be in [0, 1), got {holdout_fraction!r}")
+    check_budget("min_holdout_rows", min_holdout_rows)
+    if min_improvement < 0:
+        raise ValueError(f"min_improvement must be >= 0, got {min_improvement!r}")
+
+
+def check_verification(verify: Any, cv_folds: Any) -> None:
+    if verify not in ("holdout", "cv"):
+        raise ValueError(f"verify must be 'holdout' or 'cv', got {verify!r}")
+    if isinstance(cv_folds, bool) or not isinstance(cv_folds, int) or cv_folds < 2:
+        raise ValueError(f"cv_folds must be an integer of at least 2, got {cv_folds!r}")
+
+
 def compose(snapshot: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
     """The live state ``config`` produces on top of ``snapshot``."""
     if not config:
@@ -5268,6 +5296,50 @@ def describe(value: Any) -> str:
     if name:
         return f"{module}:{name}" if module else str(name)
     return f"<{type(value).__name__}>"
+
+
+def exports_as_itself(name: str, value: Any, namespaces: set[str]) -> bool:
+    """Whether ``name`` and ``value`` would reload from an exported file as themselves.
+
+    Four kinds would not, and are described in the file instead:
+
+    * a name in the ``_provenance`` component: the file's own metadata block,
+      which :func:`load_tuned_config` skips (and JSON would overwrite);
+    * a bare name that is also a component prefix (``{"agent": 1,
+      "agent.temperature": 0.2}``). It cannot share the top level with its own
+      namespace: written first it was indexed into as a mapping, written
+      second it overwrote the component's knobs, depending only on dict order;
+    * a bare name holding a mapping, indistinguishable from a component
+      section on reload (``apply()`` would then skip it);
+    * a live object, such as a ``TOOL``/``SKILL`` parameter's callables or SDK
+      objects. No encoder can write one, and a stand-in string would corrupt
+      the agent if ``apply()`` later wrote it back over the real tool list.
+    """
+    component, _, knob = name.partition(".")
+    if component == _PROVENANCE_KEY:
+        return False
+    if not knob and (name in namespaces or isinstance(value, dict)):
+        return False
+    return is_exportable(value)
+
+
+def refuse_lossy_export(destination: Path, nested: dict[str, Any], reloaded: Any) -> None:
+    """Raise, before anything is written, if the file would not read back as ``nested``.
+
+    A value the format cannot hand back as itself would otherwise be
+    discovered at the next deploy, as a different agent.
+    """
+    round_trip = {k: v for k, v in (reloaded or {}).items() if k != _PROVENANCE_KEY}
+    if round_trip == nested:
+        return
+    changed = sorted(
+        key for key in set(nested) | set(round_trip) if nested.get(key) != round_trip.get(key)
+    )
+    raise ValueError(
+        f"Refusing to write {destination}: the configuration would not read back "
+        f"as itself in this format (changed under: {changed}). Export to "
+        f"{'YAML' if destination.suffix.lower() == '.json' else 'JSON'} instead."
+    )
 
 
 def load_tuned_config(path: str | Path, *, agent: Any = None) -> TunedConfig:
