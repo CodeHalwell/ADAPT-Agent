@@ -14,6 +14,7 @@ import importlib.util
 import sys
 import textwrap
 import warnings
+from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
@@ -58,6 +59,16 @@ def firewall() -> Firewall:
     return fw
 
 
+async def streamed(contents: list[Any]) -> AsyncIterator[ChatResponseUpdate]:
+    """Stream ``contents`` as a model would: text a word at a time, anything else whole."""
+    for item in contents:
+        if item.type != "text":
+            yield ChatResponseUpdate(role="assistant", contents=[item])
+            continue
+        for word in item.text.split(" "):
+            yield ChatResponseUpdate(role="assistant", contents=[Content.from_text(word + " ")])
+
+
 class FakeClient(FunctionInvocationLayer, ChatMiddlewareLayer, BaseChatClient):
     """A scripted model. Each step is a reply string or a list of ``Content``."""
 
@@ -71,18 +82,7 @@ class FakeClient(FunctionInvocationLayer, ChatMiddlewareLayer, BaseChatClient):
         step = self.script.pop(0)
         contents = step if isinstance(step, list) else [Content.from_text(step)]
         if stream:
-
-            async def updates():
-                for item in contents:
-                    if item.type == "text":
-                        for word in item.text.split(" "):
-                            yield ChatResponseUpdate(
-                                role="assistant", contents=[Content.from_text(word + " ")]
-                            )
-                    else:
-                        yield ChatResponseUpdate(role="assistant", contents=[item])
-
-            return self._build_response_stream(updates())
+            return self._build_response_stream(streamed(contents))
 
         async def response():
             return ChatResponse(
@@ -763,8 +763,7 @@ def test_the_chat_layer_reads_each_message_once_over_a_tool_loop():
     )
     run(agent.run("the one user message"))
     assert len(client.calls) == 5
-    # Five model calls carried the user's message. The run boundary reads it
-    # once and the chat layer once -- not once per call.
+    # Five calls carried it; the run boundary and the chat layer read it once each.
     assert seen.count("the one user message") <= 2
 
 
