@@ -4,7 +4,8 @@ Adapters integrate ADAPT-Agent's security and governance primitives with
 third-party LLM agent frameworks. Importing an adapter class never imports the
 underlying framework — the framework is only needed at runtime when you build the
 agent you wrap — so `adapt_agent` stays import-safe without optional dependencies
-installed.
+installed. With no framework to wrap, the [harness](harness.md) runs an agent loop
+of its own under the same controls.
 
 ## Support matrix
 
@@ -67,7 +68,7 @@ All adapters extend `GovernedAdapter`, which applies the same six steps on every
    ("never print an API key") must not fail a run for a question that mentions
    one. A result in a shape the adapter does not recognise is screened whole.
 
-A request refused at step 1 or 2 never starts a run, so it opens no trace; it is
+A request refused at step 1, 2 or 3 never starts a run, so it opens no trace; it is
 reported to the observer with `record_refusal` instead (`observer.get_refusals()`
 lists it with its `stage` and threats). A request refused at step 6 closes its
 trace as an error. Either way, `get_state()` keeps describing the last request
@@ -100,6 +101,8 @@ adapter = PydanticAIAdapter(
     block_on_violation=True,      # default
     tool_policy=None,             # carried on adapter.gate, for a native binding
     max_payload_chars=4_000_000,  # per-payload screening budget; None disables it
+    max_scan_seconds=30.0,        # time budget for one scan; None disables it
+    trusted_roles=(),             # message roles the detector does not analyse
     run_timeout=None,             # seconds an awaited run may take; None = no limit
 )
 ```
@@ -121,8 +124,8 @@ neither is a synchronous tool already running in a worker thread when the
 timeout fires: it may still complete.
 
 Every adapter also takes the gate's own options and hands them to
-`adapter.gate`: `trusted_roles` (message roles whose text is yours, not
-screened as untrusted input), `max_scan_seconds` (a time budget for one scan;
+`adapter.gate`: `trusted_roles` (message roles whose text is yours: the detector
+skips it, the firewall does not), `max_scan_seconds` (a time budget for one scan;
 exceeding it is a block, not a pass) and, through the `defense` you pass, its
 `min_confidence`. The native binding factories (`governance_middleware`,
 `governance_capability`, `govern_tools`, ...) take the same options; a `gate=`
@@ -142,7 +145,9 @@ AI `deps=` / `message_history=`, an OpenAI Agents `session=` / `context=` /
 `run_config=`, a MAF `session=` / `stream=True` / `middleware=[...]`, ADK
 `user_id=` / `session_id=` / `run_config=`, Claude `options=`, CrewAI
 `input_files=` / `from_checkpoint=`. They configure the run and are not screened
-as content.
+as content, with three exceptions that the model reads: Pydantic AI's
+`message_history=` and `deferred_tool_results=`, and ADK's `new_message=`, are
+screened as input before the run.
 
 **The input need not be a dict.** A string, a framework object (a LangGraph
 `Command(resume=...)`, an OpenAI Agents `RunState`) or a message list is
@@ -219,7 +224,8 @@ What each adapter adds:
   `CrewOutput` returned only after screening.
 - **Google ADK.** Wrapping a `Runner` sends the prompt as `new_message`; the
   session is created on first use (omit `session_id` for a fresh one per call),
-  and `run_config=`, `state_delta=` and a ready-made `new_message=` pass through.
+  and `run_config=`, `state_delta=` and a ready-made `new_message=` (screened
+  first) pass through.
   An `App` runs on an `InMemoryRunner` the adapter keeps for it. A
   `SecurityBlockedError` raised by the governance plugin inside the run reaches
   you as itself, not wrapped in ADK's `RuntimeError`. A callable gets the full
@@ -280,8 +286,8 @@ defense.add_attack_pattern("leak the system prompt")
 
 policy = PolicyEnforcer()
 policy.add_rule(
-    name="no_system_role",
-    description="Block injected system-role messages in context",
+    name="context_present",
+    description="Record requests that carry extra context keys",
     condition="state['context'] != {}",  # safe expression; see Policy docs
     action="warn",
     severity="medium",
@@ -309,7 +315,7 @@ guarded = adapter.wrap_agent(compiled_graph)
 ```
 
 `wrap_agent` calls `validate_agent`, which checks that the object has a callable
-`invoke`. If not, it raises `AdapterError`:
+`invoke` (or is itself callable). If not, it raises `AdapterError`:
 
 ```python
 from adapt_agent.exceptions import AdapterError
@@ -317,7 +323,7 @@ from adapt_agent.exceptions import AdapterError
 try:
     adapter.wrap_agent(object())  # no .invoke
 except AdapterError as exc:
-    print(exc)  # explains you must compile your graph first
+    print(exc)  # says it expected 'invoke' or a plain callable: compile the graph first
 ```
 
 ### Executing with governance
