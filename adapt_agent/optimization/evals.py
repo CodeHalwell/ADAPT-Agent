@@ -195,8 +195,7 @@ def evaluate_agent(
 
 def with_deps(agent: Any, deps: Any) -> Callable[..., Any]:
     """A harness agent's (or composition's) ``run`` with ``deps`` given to every call."""
-    # The harness marks its Agent and Composition classes, so they are
-    # recognised without importing it.
+    # The harness marks its Agent and Composition classes, so it need not be imported here.
     kind = type(agent)
     if not (
         getattr(kind, "_adapt_harness_agent", False)

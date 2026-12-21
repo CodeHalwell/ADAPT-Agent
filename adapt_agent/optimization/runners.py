@@ -76,6 +76,12 @@ def framework_runner(
     thread, supply a custom runner to ``OptimizableAgent.from_agent``, e.g.
     ``runner=lambda text: graph.invoke(langgraph_inputs(text), config=thread_config)``.
 
+    Framework detection comes before the generic run-method probe. Some
+    frameworks' agent objects carry a method that merely shares a probed name
+    without being the entry point: a Google ADK 2.x ``LlmAgent`` inherits
+    ``BaseNode.run(*, ctx, node_input)``, which the probe would grab and then
+    fail on with a confusing ``TypeError`` at the first call.
+
     Args:
         agent: A framework agent (LangGraph compiled graph, Microsoft Agent
             Framework ``Agent``, Pydantic AI ``Agent``, CrewAI ``Crew``,
@@ -107,11 +113,6 @@ def framework_runner(
             is never resumed, and an evaluation counts the row as failed.
     """
     adapter = resolve_input_adapter(agent, input_adapter)
-    # Framework detection comes *before* the generic run-method probe. Some
-    # frameworks' agent objects carry a method that merely shares a probed name
-    # without being the entry point: a Google ADK 2.x ``LlmAgent`` inherits
-    # ``BaseNode.run(*, ctx, node_input)``, which the probe would grab and then
-    # fail on with a confusing ``TypeError`` at the first call.
     delegated = delegated_runner(agent, output_extractor)
     if delegated is not None:
         if adapter is None:
@@ -130,8 +131,7 @@ def framework_runner(
 
     runner: Callable[[Any], Any]
     if workflow_of(agent) is not None:
-        # Fail here, once, rather than on every row: the harness records a
-        # per-row isolation failure as a zero score, not a stop.
+        # Fail once, here: a failure on every row would be scored as zero, not stop the run.
         check_isolatable(agent)
         runner = partial(run_workflow, agent)
     elif detect(agent) == "langgraph" and getattr(agent, "checkpointer", None):
@@ -142,8 +142,7 @@ def framework_runner(
     def run(input_data: Any) -> Any:
         if adapter is not None:
             input_data = adapter(input_data)
-        # A harness run that paused is refused here, before an extractor could
-        # flatten it to its empty answer (an AgentWorkflow step, say).
+        # Refuse a paused harness run before an extractor could flatten it to its empty answer.
         output = require_finished(materialize(runner(input_data)))
         if output_extractor is not None:
             output = output_extractor(output)
@@ -414,8 +413,7 @@ def resolve_input_adapter(
     if callable(input_adapter):
         return input_adapter
     if input_adapter == AUTO:
-        # Local import: introspection loads its (framework-free) sub-modules on
-        # first use; keep that off this module's import path.
+        # Imported here, to keep introspection's sub-modules off this module's import path.
         from adapt_agent.optimization.introspection import detect
         from adapt_agent.optimization.introspection.langgraph import is_compiled_graph
 
@@ -423,8 +421,7 @@ def resolve_input_adapter(
             detected = detect(agent)
         except Exception:
             detected = None
-        # A plain LangChain runnable is detected as "langgraph" too, but takes
-        # its input as it comes: a chain's prompt variables, a chat model's text.
+        # A plain LangChain runnable is detected as "langgraph" too, but takes its input unchanged.
         return langgraph_inputs if detected == "langgraph" and is_compiled_graph(agent) else None
     raise ValueError(f"input_adapter must be a callable, None, or 'auto', got {input_adapter!r}")
 

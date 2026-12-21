@@ -61,26 +61,25 @@ from adapt_agent.optimization.providers import (
     TogetherProvider,
 )
 
-# Judge-level keyword arguments (everything except ``complete``, which the
-# provider-specific constructors supply themselves), shared by those
-# constructors so their signatures stay consistent. Forwarded verbatim to
-# :class:`LLMJudge`.
-#
-# Read off the signature rather than listed by hand. The hand-written list said
-# "everything except ``complete``" while silently omitting ``retry`` -- so
-# ``AnthropicJudge(retry=...)`` forwarded it to the *provider* and raised
-# ``TypeError``, making the option unreachable from all 13 provider judges. A
-# list that has to be updated in a second file every time the base gains an
-# option will fall behind again; derived, it cannot.
-#
-# Safe because the two constructors share no parameter names -- there is a test
-# pinning that, since an overlap would silently route an argument to the wrong
-# one.
+#: The judge-level keyword arguments, read off LLMJudge's signature (see split_kwargs).
 _JUDGE_KW = frozenset(inspect.signature(LLMJudge.__init__).parameters) - {"self", "complete"}
 
 
 def split_kwargs(kwargs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Partition kwargs into (judge_kwargs, provider_kwargs)."""
+    """Partition kwargs into (judge_kwargs, provider_kwargs).
+
+    The judge-level arguments are everything :class:`LLMJudge` takes except
+    ``complete``, which the provider-specific constructors supply themselves,
+    and they are forwarded to it verbatim. The set is read off the signature
+    rather than listed by hand: the hand-written list silently omitted
+    ``retry``, so ``AnthropicJudge(retry=...)`` passed it to the *provider*
+    and raised ``TypeError``, from all 13 provider judges. A list kept in step
+    by hand in a second file falls behind again; derived, it cannot.
+
+    This is safe because the two constructors share no parameter names. A test
+    pins that, since an overlap would silently send an argument to the wrong
+    one.
+    """
     judge_kw = {k: kwargs.pop(k) for k in list(kwargs) if k in _JUDGE_KW}
     return judge_kw, kwargs
 
@@ -98,18 +97,12 @@ class ProviderJudge(LLMJudge):
     over the class :attr:`default_model`.
     """
 
-    # Concrete subclasses set this to a concrete provider class. Declared
-    # annotation-only so the abstract base is never assigned here.
+    # Each concrete subclass sets a provider class; annotation-only, so the base never has one.
     provider_cls: type[ModelProvider]
     default_model: str | None = None
 
     def __init__(self, model: str | None = None, **kwargs: Any):
         judge_kw, provider_kw = split_kwargs(dict(kwargs))
-        # Model precedence (explicit): the positional/explicit ``model`` argument
-        # wins over a ``model=`` passed inside ``**kwargs``, which in turn wins
-        # over the class :attr:`default_model`. Passing ``model=`` both
-        # positionally and via kwargs is therefore unambiguous -- the positional
-        # value is used and the kwargs one is dropped.
         chosen = model if model is not None else provider_kw.get("model")
         if chosen is None:
             chosen = self.default_model
