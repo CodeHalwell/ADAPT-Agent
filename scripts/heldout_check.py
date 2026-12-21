@@ -74,9 +74,7 @@ print("\\n".join(m.id for m in module.MUTANTS))
 """
 
 
-#: Files at the repository root that decide *which* tests pytest collects or
-#: how it runs them. ``pyproject.toml`` is among them, so the scratch tree is
-#: run from source (``PYTHONPATH``) and never installed from it.
+#: Files at the repository root that decide *which* tests pytest collects, or how it runs them.
 _PYTEST_CONTROL_FILES = (
     "pyproject.toml",
     "pytest.ini",
@@ -115,8 +113,27 @@ def removed_mutants(base: Path, head: Path) -> list[str]:
     return sorted(before - (after or set()))
 
 
+def use_base_pytest_config(base: Path, work: Path) -> None:
+    """Give ``work`` the base branch's pytest settings and root-level hooks, or none.
+
+    The head's configuration could otherwise deselect a base test
+    (``addopts = "--deselect ..."``) and pass without touching it.
+    """
+    for name in _PYTEST_CONTROL_FILES:
+        (work / name).unlink(missing_ok=True)
+        if (base / name).is_file():
+            shutil.copy2(base / name, work / name)
+
+
 def run_base_tests(base: Path, head: Path, timeout: float) -> tuple[bool, list[str], str]:
     """Run the base branch's ``tests/`` against the head's code.
+
+    Which tests run is part of what is held out, not just their text, so
+    nothing on the head's side may narrow the run: pytest's settings come from
+    the base branch (:func:`use_base_pytest_config`), ``tests`` is named
+    explicitly rather than left to ``testpaths``, and ``PYTEST_ADDOPTS`` is
+    dropped. As ``pyproject.toml`` is then the base branch's, the scratch tree
+    is run from source through ``PYTHONPATH`` and never installed.
 
     Returns ``(passed, failing test ids, summary line)``.
     """
@@ -126,31 +143,19 @@ def run_base_tests(base: Path, head: Path, timeout: float) -> tuple[bool, list[s
 
         def ignore(directory: str, names: list[str]) -> set[str]:
             skipped = set(_IGNORED(directory, names))
-            # A base checkout placed inside the head tree (as CI does) must not
-            # be copied into the scratch tree it is being compared against.
+            # A base checkout inside the head tree (as in CI) must not be copied into the scratch.
             skipped.update(n for n in names if (Path(directory) / n).resolve() == base_resolved)
             return skipped
 
         shutil.copytree(head, work, ignore=ignore)
         shutil.rmtree(work / "tests", ignore_errors=True)
         shutil.copytree(base / "tests", work / "tests", ignore=_IGNORED)
-
-        # Which tests run is part of what is held out, not just their text. The
-        # head's pytest configuration could otherwise deselect a base test
-        # (`addopts = "--deselect ..."`) and pass without touching it. So every
-        # file pytest reads its settings or root-level hooks from is taken from
-        # the base branch, and removed when the base branch has none.
-        for name in _PYTEST_CONTROL_FILES:
-            (work / name).unlink(missing_ok=True)
-            if (base / name).is_file():
-                shutil.copy2(base / name, work / name)
+        use_base_pytest_config(base, work)
 
         env = dict(os.environ)
         env["PYTHONPATH"] = str(work)  # the scratch copy, not an installed package
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["CI"] = "1"  # derandomized property tests: same examples every run
-        # `tests` is named explicitly rather than left to `testpaths`, and
-        # PYTEST_ADDOPTS is dropped so the environment cannot narrow the run.
         env.pop("PYTEST_ADDOPTS", None)
         cmd = [sys.executable, "-m", "pytest", "tests", "-q", "--no-cov", "-p", "no:cacheprovider"]
         try:
