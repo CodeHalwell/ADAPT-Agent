@@ -1456,8 +1456,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "defense-stack-keeps-descendants",
         _DEFENSE,
-        "cut = bisect.bisect_left(removable_sequences, closed_sequence)",
-        "cut = len(removable)",
+        "cut = bisect.bisect_left(self._removable_sequences, closed)",
+        "cut = len(self._removable)",
         "closing a scope removes its descendants",
         tests=_TESTS_DETECTOR,
     ),
