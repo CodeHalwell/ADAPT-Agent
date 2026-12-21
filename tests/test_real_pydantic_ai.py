@@ -139,9 +139,12 @@ class Tools:
 
 
 def run(coro: Any) -> Any:
-    # `asyncio.run` drops the thread's default loop when it finishes; one that
-    # an earlier `run_sync` in the same test left open would then be collected
-    # unclosed.
+    """``asyncio.run``, once the thread's default loop is closed.
+
+    ``asyncio.run`` drops the thread's default loop when it finishes; one that
+    an earlier ``run_sync`` in the same test left open would then be collected
+    unclosed.
+    """
     close_default_loop()
     return asyncio.run(coro)
 
@@ -511,8 +514,7 @@ def test_a_delegate_agent_is_governed_and_its_answer_screened_by_the_parent() ->
 
         return Agent(script.model, tools=[ask_specialist], capabilities=[cap]), script
 
-    # The parent's run-level coverage does not reach the delegate's run by itself:
-    # handing the capability to the delegate's run is what governs its tools.
+    # The parent's capability does not reach the delegate's run; handing it over does.
     parent, _ = parent_for(delegate, [cap])
     with pytest.raises(SecurityBlockedError):
         parent.run_sync("go")

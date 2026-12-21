@@ -265,8 +265,7 @@ class Lab:
             cwd=str(self.home),
             hooks=hooks,
             mcp_servers={"lab": self._server},
-            # Pre-approved by the user's own settings: only a hook stands between
-            # the model and the tool.
+            # Pre-approved by the user's own settings: only a hook stands between model and tool.
             allowed_tools=list(allowed),
             setting_sources=[],
         )
@@ -288,10 +287,13 @@ class Lab:
 
 @pytest.fixture
 def lab_factory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    """Make labs whose CLI sees only an allow-listed environment.
+
+    The CLI inherits this process's environment. It is stripped to an
+    allow-list first -- names only are looked at, no value is read -- so that
+    no key, token, proxy or session setting of the machine can reach the CLI.
+    """
     labs: list[Lab] = []
-    # The CLI inherits this process's environment. Strip it to an allow-list
-    # first -- names only are looked at, no value is read -- so that no key,
-    # token, proxy or session setting of the machine can reach the CLI.
     for name in list(os.environ):
         if name not in _INHERITED:
             monkeypatch.delenv(name)
@@ -467,8 +469,11 @@ def test_a_hook_that_outlives_its_timeout_refuses_the_tool(lab_factory: Any) -> 
     lab = lab_factory()
 
     def slow_state() -> dict[str, Any]:
-        # Far longer than the matcher's timeout: the hook answers only once the
-        # CLI has given up on it and finished the turn (or, bounded, never).
+        """Far longer than the matcher's timeout.
+
+        The hook answers only once the CLI has given up on it and finished the
+        turn (or, bounded, never).
+        """
         lab.answered.wait(60)
         return {}
 
@@ -481,8 +486,7 @@ def test_a_hook_that_outlives_its_timeout_refuses_the_tool(lab_factory: Any) -> 
     assert lab.ran == []  # the CLI did not run the tool without a verdict
     sent = lab.model.tool_result_sent()
     assert sent.get("is_error") is True
-    # It did not wait for the hook either: the refusal reached the model while
-    # the hook was still undecided.
+    # Nor did it wait for the hook: the refusal reached the model while it was undecided.
     assert lab.model.times[-1] - started < 30
     assert lab.result().is_error is False  # the run itself went on
 
