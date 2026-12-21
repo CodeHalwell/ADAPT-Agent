@@ -12,14 +12,12 @@ from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Any, cast
 
-from adapt_agent.core.types import AgentMessage, AgentState, PolicyRule
+from adapt_agent.core.types import AgentMessage, AgentState, PolicyRule, latest_of_severity
 from adapt_agent.exceptions import SecurityBlockedError
 
 logger = logging.getLogger(__name__)
 
-# Maximum number of AST nodes allowed in a single condition. This bounds CPU on
-# pathological-but-shallow conditions (e.g. a flat 250-element literal) that the
-# depth cap alone would not catch.
+#: Most AST nodes in one condition: bounds CPU on a shallow but huge one (a flat 250-element literal).
 MAX_CONDITION_NODES = 200
 
 
@@ -54,18 +52,13 @@ def parse_condition(condition: str) -> ast.Expression:
     return tree
 
 
-#: Names a condition may reference. ``check_state`` binds ``state``,
-#: ``check_message`` binds ``message`` and ``check_tool`` binds ``tool`` (plus
-#: ``state`` when the caller has one); nothing else is ever in scope.
+#: Names a condition may reference: each ``check_*`` binds its own (``check_tool`` also ``state``).
 CONDITION_NAMES = frozenset({"state", "message", "tool"})
 
-#: The name that scopes a rule to tool calls. A rule whose condition mentions it
-#: is evaluated by :meth:`PolicyEnforcer.check_tool` and by nothing else.
+#: The name that scopes a rule to tool calls: only :meth:`PolicyEnforcer.check_tool` evaluates it.
 TOOL_SCOPE = "tool"
 
-#: Rule action that asks for a human decision instead of refusing outright.
-#: Only meaningful on a tool-scoped rule: a framework can pause *a tool call*
-#: for approval, but has no way to pause a message that already arrived.
+#: Rule action that asks a human instead of refusing; only a tool call can be paused for that.
 REQUIRE_APPROVAL = "require_approval"
 
 
@@ -79,22 +72,16 @@ def condition_names(condition: str) -> frozenset[str]:
     return frozenset(node.id for node in ast.walk(tree) if isinstance(node, ast.Name))
 
 
-#: The rule actions the enforcer knows. ``add_rule`` refuses anything else: the
-#: gate compares ``action == "block"``, so a typo such as ``"Block"`` or
-#: ``"deny"`` was accepted and then enforced nothing at all.
+#: The rule actions the enforcer knows; ``add_rule`` refuses any other spelling.
 VALID_ACTIONS = frozenset({"warn", "block", "modify", REQUIRE_APPROVAL})
 
 #: The rule severities ``add_rule`` accepts (the same set the CLI validates).
 VALID_SEVERITIES = frozenset({"low", "medium", "high", "critical"})
 
-#: Largest number of expression levels the evaluator will descend. Checked at
-#: registration (``validate_condition``) as well as at run time, so a rule that
-#: could only ever error is refused rather than installed.
+#: Deepest the evaluator descends; also checked at registration, so a rule that must error is refused.
 MAX_EVAL_DEPTH = 50
 
-#: Violation records keep a bounded summary of the offending data, never the
-#: object itself: the live state keeps changing after the violation, and holding
-#: it would pin arbitrary conversation content in memory.
+#: Bounds of the summary a violation record keeps instead of the data (see ``_summarise``).
 _SUMMARY_MAX_KEYS = 20
 _SUMMARY_MAX_STR = 64
 _SUMMARY_SCALAR_KEYS = ("role", "name")
@@ -178,39 +165,52 @@ def validate_condition(condition: str) -> None:
             "levels and could never be evaluated"
         )
     for node in ast.walk(tree):
-        if isinstance(node, _SUPPORTED_NODES):
-            if isinstance(node, ast.Name) and node.id not in CONDITION_NAMES:
-                raise ValueError(
-                    f"Unknown name {node.id!r} in condition; only "
-                    f"{sorted(CONDITION_NAMES)} are available"
-                )
-            if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
-                raise ValueError("Slices are not supported in conditions")
-            if isinstance(node, ast.UnaryOp) and not (
-                isinstance(node.op, (ast.USub, ast.UAdd))
-                and isinstance(node.operand, ast.Constant)
-                and type(node.operand.value) in (int, float)
-            ):
-                raise ValueError(
-                    "Unary +/- is only supported on a numeric literal (e.g. -1), "
-                    "not on an expression"
-                )
-        elif isinstance(node, ast.cmpop):
-            if type(node) not in PolicyEnforcer._OPERATORS:
-                raise ValueError(f"Unsupported comparison in condition: {type(node).__name__}")
-        elif isinstance(node, ast.operator):
-            if type(node) not in PolicyEnforcer._BINOPS:
-                raise ValueError(f"Unsupported operator in condition: {type(node).__name__}")
-        else:
-            raise ValueError(
-                f"Unsupported construct in condition: {type(node).__name__} "
-                "(conditions allow literals, state[...]/message[...]/tool[...] lookups, "
-                "comparisons, and/or, numeric + - * /, and negative literals)"
-            )
+        check_condition_node(node)
 
 
-#: Comparisons that order their operands (as opposed to testing equality or
-#: membership); a bool on either side of one is an evaluation error.
+def check_condition_node(node: ast.AST) -> None:
+    """Raise ``ValueError`` unless the evaluator supports ``node``."""
+    if isinstance(node, _SUPPORTED_NODES):
+        check_supported_node(node)
+    elif isinstance(node, ast.cmpop):
+        if type(node) not in PolicyEnforcer._OPERATORS:
+            raise ValueError(f"Unsupported comparison in condition: {type(node).__name__}")
+    elif isinstance(node, ast.operator):
+        if type(node) not in PolicyEnforcer._BINOPS:
+            raise ValueError(f"Unsupported operator in condition: {type(node).__name__}")
+    else:
+        raise ValueError(
+            f"Unsupported construct in condition: {type(node).__name__} "
+            "(conditions allow literals, state[...]/message[...]/tool[...] lookups, "
+            "comparisons, and/or, numeric + - * /, and negative literals)"
+        )
+
+
+def check_supported_node(node: ast.AST) -> None:
+    """Refuse the forms of a supported node the evaluator rejects: other names, slices, ``-x``."""
+    if isinstance(node, ast.Name) and node.id not in CONDITION_NAMES:
+        raise ValueError(
+            f"Unknown name {node.id!r} in condition; only "
+            f"{sorted(CONDITION_NAMES)} are available"
+        )
+    if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
+        raise ValueError("Slices are not supported in conditions")
+    if isinstance(node, ast.UnaryOp) and not is_signed_number(node):
+        raise ValueError(
+            "Unary +/- is only supported on a numeric literal (e.g. -1), not on an expression"
+        )
+
+
+def is_signed_number(node: ast.UnaryOp) -> bool:
+    """Whether ``node`` is ``-`` or ``+`` applied to a numeric literal, such as ``-1``."""
+    return (
+        isinstance(node.op, (ast.USub, ast.UAdd))
+        and isinstance(node.operand, ast.Constant)
+        and type(node.operand.value) in (int, float)
+    )
+
+
+#: Comparisons that order their operands; a bool on either side of one is an evaluation error.
 _ORDERING_OPS = (ast.Lt, ast.LtE, ast.Gt, ast.GtE)
 _EQUALITY_OPS = (ast.Eq, ast.NotEq)
 _PLAIN_CONTAINERS = (list, tuple, set, frozenset, dict)
@@ -223,8 +223,12 @@ def bool_meets_number(left: Any, right: Any) -> bool:
     return isinstance(left, (int, float)) and isinstance(right, (int, float))
 
 
-#: Context key under which a failed ``state[...]`` lookup is noted during one
-#: rule's evaluation. An object, not a string, so no condition can name it.
+def non_finite(value: Any) -> bool:
+    """Whether ``value`` is a float NaN or infinity."""
+    return isinstance(value, float) and not math.isfinite(value)
+
+
+#: Context key noting a failed lookup in one rule's evaluation; not a string, so no condition names it.
 _MISSED_LOOKUP: Any = object()
 
 
@@ -294,24 +298,23 @@ class PolicyEnforcer:
                 control rather than a convenience, and make sure every key a
                 rule reads is always present (use ``state['k'] == None`` to
                 test an explicit ``None``; that still works).
+
+        Per-rule outcome counts are kept so a rule that has only ever *errored*
+        can be found; an entry dies with its rule. A lock guards the rule table
+        and those counters: the check paths read a snapshot of the rules, so a
+        concurrent add or remove can neither break iteration nor stall a
+        check, and only the counter update (``x += 1`` on a dict item is not
+        atomic) needs it.
         """
         self.max_violations = max_violations
         self.fail_closed = fail_closed
         self.strict_lookups = strict_lookups
         self._rules: dict[str, PolicyRule] = {}
-        # ⚡ Bolt: Replace O(N) list.pop(0) ring buffer with O(1) collections.deque
         self._violations: deque[dict[str, Any]] = deque(maxlen=max_violations)
-        # Per-rule outcome counts, so a rule that has only ever *errored* can be
-        # found. Bounded by the number of rules (entries die with their rule).
         self._rule_stats: dict[str, dict[str, int]] = {}
         self._rule_handlers: dict[str, Callable] = {}
-        # Guards the rule table and the per-rule counters. The check paths read a
-        # snapshot of the rules, so a concurrent add/remove can neither break
-        # iteration nor stall a check; only the counter update needs the lock
-        # (``x += 1`` on a dict item is not atomic).
         self._lock = threading.Lock()
-        #: Bumped on every change that can alter a verdict (a rule added,
-        #: replaced or removed, or a setting). A cache of verdicts keyed on it is never stale.
+        #: Bumped by every change that can alter a verdict, so a cache of verdicts keyed on it is never stale.
         self.revision = 0
 
     #: Settings whose change alters a verdict; assigning one bumps ``revision``.
@@ -352,27 +355,27 @@ class PolicyEnforcer:
             ValueError: on an unknown action or severity, an unevaluable
                 condition (see :func:`validate_condition`), or
                 ``require_approval`` on a rule that is not tool-scoped.
+
+        Every check here is a security control. The actions are a closed set
+        because the gate compares ``action == "block"``: an unrecognised
+        spelling such as ``"Block"`` or ``"deny"`` used to be accepted and then
+        silently never enforced, the worst kind of control. The condition's
+        length is capped before it is parsed, against CPU exhaustion. And a
+        condition the evaluator could never evaluate -- broken syntax, too many
+        AST nodes, a call or attribute access, an unknown name -- is refused up
+        front: such a rule is vacuous, never firing (fail-open) or firing on
+        everything (fail-closed).
         """
-        # SECURITY: a closed set. The gate compares ``action == "block"``, so an
-        # unrecognised spelling used to be accepted and then silently never
-        # enforced -- the worst kind of control.
         if action not in VALID_ACTIONS:
             raise ValueError(f"Invalid action {action!r}; expected one of {sorted(VALID_ACTIONS)}")
         if severity not in VALID_SEVERITIES:
             raise ValueError(
                 f"Invalid severity {severity!r}; expected one of {sorted(VALID_SEVERITIES)}"
             )
-        # SECURITY: Prevent CPU exhaustion DoS attacks by limiting the length of conditions parsed into ASTs
         if len(condition) > 1024:
             raise ValueError(
                 f"Condition length {len(condition)} exceeds maximum allowed length of 1024"
             )
-
-        # SECURITY: Reject, up front, any condition the evaluator could never
-        # evaluate -- broken syntax, too many AST nodes (CPU bound), an
-        # unsupported construct such as a call or attribute access, or a name
-        # other than ``state``/``message``. Such a rule is vacuous: it would
-        # never fire (fail-open) or fire on everything (fail-closed).
         validate_condition(condition)
         if action == REQUIRE_APPROVAL and TOOL_SCOPE not in condition_names(condition):
             raise ValueError(
@@ -390,8 +393,7 @@ class PolicyEnforcer:
         }
         with self._lock:
             self._rules[name] = rule
-            # A re-registered rule is a new rule: old counts would describe the
-            # condition it replaced.
+            # A re-registered rule starts new counts: the old ones describe the condition it replaced.
             self._rule_stats[name] = {"violation": 0, "pass": 0, "error": 0, "unresolved": 0}
             self.revision += 1
 
@@ -454,7 +456,7 @@ class PolicyEnforcer:
         self._rule_handlers[action] = handler
 
     def check_message(self, message: AgentMessage) -> list[str]:
-        """Check a message against all policy rules.
+        """Check a message against all policy rules but the tool-scoped ones.
 
         Args:
             message: Message to check
@@ -462,22 +464,11 @@ class PolicyEnforcer:
         Returns:
             List of violated rule names
         """
-        violations = []
-        # ⚡ Bolt: Hoist context instantiation outside the loop to avoid redundant object creation
-        context = {"message": message}
-
-        for rule_name, rule in tuple(self._rules.items()):
-            if is_tool_rule(rule):
-                continue  # scoped to check_tool; `tool` is never in scope here
-            if self._check_rule(rule_name, rule, context):
-                violations.append(rule_name)
-                self._record_violation(rule_name, "message", message)
-                self._handle_violation(rule)
-
-        return violations
+        rules = self._scoped_rules(tool_rules=False)
+        return self._apply_rules(rules, {"message": message}, "message", message)
 
     def check_state(self, state: AgentState) -> list[str]:
-        """Check agent state against all policy rules.
+        """Check agent state against all policy rules but the tool-scoped ones.
 
         Args:
             state: Agent state to check
@@ -485,19 +476,8 @@ class PolicyEnforcer:
         Returns:
             List of violated rule names
         """
-        violations = []
-        # ⚡ Bolt: Hoist context instantiation outside the loop to avoid redundant object creation
-        context = {"state": state}
-
-        for rule_name, rule in tuple(self._rules.items()):
-            if is_tool_rule(rule):
-                continue  # scoped to check_tool; `tool` is never in scope here
-            if self._check_rule(rule_name, rule, context):
-                violations.append(rule_name)
-                self._record_violation(rule_name, "state", state)
-                self._handle_violation(rule)
-
-        return violations
+        rules = self._scoped_rules(tool_rules=False)
+        return self._apply_rules(rules, {"state": state}, "state", state)
 
     def check_tool(
         self,
@@ -539,17 +519,31 @@ class PolicyEnforcer:
             Names of the violated tool-scoped rules. Look each up with
             :meth:`get_rule` to act on its ``action``.
         """
-        violations = []
         context: dict[Any, Any] = {"tool": tool, "state": state if state is not None else {}}
+        return self._apply_rules(self._scoped_rules(tool_rules=True), context, "tool", tool)
 
-        for rule_name, rule in tuple(self._rules.items()):
-            if not is_tool_rule(rule):
-                continue
+    def _scoped_rules(self, *, tool_rules: bool) -> list[tuple[str, PolicyRule]]:
+        """A snapshot of the rules scoped to tool calls, or of all the others."""
+        return [
+            (name, rule)
+            for name, rule in tuple(self._rules.items())
+            if is_tool_rule(rule) == tool_rules
+        ]
+
+    def _apply_rules(
+        self,
+        rules: list[tuple[str, PolicyRule]],
+        context: dict[Any, Any],
+        violation_type: str,
+        data: Any,
+    ) -> list[str]:
+        """Evaluate ``rules`` in order, recording and handling each violation; return their names."""
+        violations = []
+        for rule_name, rule in rules:
             if self._check_rule(rule_name, rule, context):
                 violations.append(rule_name)
-                self._record_violation(rule_name, "tool", tool)
+                self._record_violation(rule_name, violation_type, data)
                 self._handle_violation(rule)
-
         return violations
 
     def evaluate_rules(
@@ -605,25 +599,13 @@ class PolicyEnforcer:
         Returns:
             List of violation records
         """
-        # Snapshot first: a check on another thread may append while we scan.
-        violations = list(self._violations)
-
+        violations = list(self._violations)  # a snapshot: another thread's check may append
         if severity:
-            # ⚡ Bolt: Fast path for finding limited recent violations with a specific severity
             if limit:
-                results = []
-                for v in reversed(violations):
-                    if v["severity"] == severity:
-                        results.append(v)
-                        if len(results) >= limit:
-                            break
-                results.reverse()
-                return results
+                return latest_of_severity(violations, severity, limit)
             return [v for v in violations if v["severity"] == severity]
-
         if limit:
             return violations[-limit:]
-
         return violations
 
     def _evaluate_condition(
@@ -736,140 +718,168 @@ class PolicyEnforcer:
         ]
 
     def _eval_node(self, node: ast.AST, context: dict[str, Any], depth: int = 0) -> Any:
-        if depth > 50:
-            raise ValueError(
-                "Maximum evaluation depth exceeded (DoS protection)"
-            )  # = MAX_EVAL_DEPTH
-        # NOTE: ``type(node) is X`` dispatch is intentionally used instead of
-        # ``isinstance`` for speed in this hot path. mypy cannot narrow on
-        # identity checks, so each branch uses ``cast`` (a zero-cost, runtime
-        # no-op) to access the concrete node's attributes.
+        """Evaluate one node of a condition with the evaluator for its exact type.
+
+        Dispatch is on ``type(node)``, not ``isinstance``, for speed in this hot
+        path; each evaluator ``cast``s the node to its concrete type for mypy.
+        """
+        if depth > MAX_EVAL_DEPTH:
+            raise ValueError("Maximum evaluation depth exceeded (DoS protection)")
         node_type = type(node)
-        if node_type is ast.Constant:
-            return cast(ast.Constant, node).value
-        elif node_type is ast.Name:
-            name_node = cast(ast.Name, node)
-            if name_node.id in context:
-                return context[name_node.id]
-            raise ValueError(f"Unknown variable: {name_node.id}")
-        elif node_type is ast.List:
-            return [self._eval_node(elt, context, depth + 1) for elt in cast(ast.List, node).elts]
-        elif node_type is ast.Tuple:
-            return tuple(
-                self._eval_node(elt, context, depth + 1) for elt in cast(ast.Tuple, node).elts
-            )
-        elif node_type is ast.Set:
-            return {self._eval_node(elt, context, depth + 1) for elt in cast(ast.Set, node).elts}
-        elif node_type is ast.Dict:
-            dict_node = cast(ast.Dict, node)
-            return {
-                self._eval_node(k, context, depth + 1): self._eval_node(v, context, depth + 1)
-                for k, v in zip(dict_node.keys, dict_node.values, strict=False)
-                if k is not None
-            }
-        elif node_type is ast.Compare:
-            cmp_node = cast(ast.Compare, node)
-            left = self._eval_node(cmp_node.left, context, depth + 1)
-            for op, comp in zip(cmp_node.ops, cmp_node.comparators, strict=False):
-                right = self._eval_node(comp, context, depth + 1)
-                # NaN compares False with everything, so `x > 100` on a NaN is a
-                # quiet pass; an infinity is as unrepresentative. Neither is a
-                # verdict, so they are an evaluation error (fail-closed).
-                if (isinstance(left, float) and not math.isfinite(left)) or (
-                    isinstance(right, float) and not math.isfinite(right)
-                ):
-                    raise ValueError("Comparison involves a non-finite number (NaN or infinity)")
-                op_type = type(op)
-                if op_type not in self._OPERATORS:
-                    raise ValueError(f"Unsupported operator: {op_type}")
-                # ``True > 500`` is a well-formed ``False`` in Python, so a
-                # state carrying ``amount=True`` walked past ``amount > 500``.
-                # A bool is not a quantity: ordering one is an error.
-                if op_type in _ORDERING_OPS and (isinstance(left, bool) or isinstance(right, bool)):
-                    raise ValueError("Ordering comparison involves a bool, not a number")
-                # ``True == 1`` holds in Python, so ``state['attempts'] == 1``
-                # matched a state carrying ``attempts=True`` and ``1 in [True]``
-                # found it. Same answer as for orderings: mixing the two kinds
-                # is an error, not a verdict.
-                if op_type in _EQUALITY_OPS:
-                    if bool_meets_number(left, right):
-                        raise ValueError("Comparison mixes a bool with a number")
-                elif isinstance(right, _PLAIN_CONTAINERS) and any(
-                    bool_meets_number(left, member) for member in right
-                ):
-                    raise ValueError("Membership test mixes a bool with a number")
-                if not self._OPERATORS[op_type](left, right):
-                    return False
-                left = right
-            return True
-        elif node_type is ast.BoolOp:
-            bool_node = cast(ast.BoolOp, node)
-            bool_op_type = type(bool_node.op)
-            # Python semantics: `and`/`or` yield one of their *operands*, not a
-            # bool. Returning True/False here made `(0 or state['x']) < 1` mean
-            # something different in a rule than in Python -- and, worse, made
-            # a comparison Python refuses (`0 < None`) quietly succeed.
-            result: Any = None
-            if bool_op_type is ast.And:
-                for value in bool_node.values:
-                    result = self._eval_node(value, context, depth + 1)
-                    if not result:
-                        return result
-                return result
-            elif bool_op_type is ast.Or:
-                for value in bool_node.values:
-                    result = self._eval_node(value, context, depth + 1)
-                    if result:
-                        return result
-                return result
-            raise ValueError(f"Unsupported boolean operator: {bool_op_type}")
-        elif node_type is ast.BinOp:
-            bin_node = cast(ast.BinOp, node)
-            left = self._eval_node(bin_node.left, context, depth + 1)
-            right = self._eval_node(bin_node.right, context, depth + 1)
-            bin_op_type = type(bin_node.op)
-            if bin_op_type not in self._BINOPS:
-                raise ValueError(f"Unsupported binary operator: {bin_op_type}")
-            if isinstance(left, bool) or isinstance(right, bool):
-                raise ValueError("Arithmetic involves a bool, not a number")
-            if bin_op_type is ast.Mult and not (
-                isinstance(left, numbers.Real) and isinstance(right, numbers.Real)
-            ):
-                # Sequence repetition (`'a' * 400000000`) allocates without bound.
-                raise ValueError("`*` is only supported between numbers")
-            return self._BINOPS[bin_op_type](left, right)
-        elif node_type is ast.UnaryOp:
-            un_node = cast(ast.UnaryOp, node)
-            operand = self._eval_node(un_node.operand, context, depth + 1)
-            if type(operand) not in (int, float):
-                raise ValueError("Unary +/- is only supported on numbers")
-            if type(un_node.op) is ast.USub:
-                return -operand
-            if type(un_node.op) is ast.UAdd:
-                return +operand
-            raise ValueError(f"Unsupported unary operator: {type(un_node.op)}")
-        elif node_type is ast.Subscript:
-            sub_node = cast(ast.Subscript, node)
-            val = self._eval_node(sub_node.value, context, depth + 1)
-            slice_type = type(sub_node.slice)
-            if slice_type is ast.Slice:
-                raise ValueError("Slices are not supported")
-            slice_val = self._eval_node(sub_node.slice, context, depth + 1)
-            try:
-                return val[slice_val]
-            except (KeyError, IndexError, TypeError):
-                # By default deliberately not an error: `state['flag'] == True`
-                # should be a quiet "no" when the flag is absent. But it is
-                # noted, so a rule whose lookups have *never* resolved can be
-                # reported -- and under ``strict_lookups`` it is an error.
-                context[_MISSED_LOOKUP] = True
-                if self.strict_lookups:
-                    raise ValueError(
-                        f"Lookup of {slice_val!r} found nothing (strict_lookups)"
-                    ) from None
-                return None
-        else:
+        evaluate = self._EVALUATORS.get(node_type)
+        if evaluate is None:
             raise ValueError(f"Unsupported AST node: {node_type}")
+        return evaluate(self, node, context, depth + 1)
+
+    def _eval_constant(self, node: ast.AST, context: dict[str, Any], depth: int) -> Any:
+        return cast(ast.Constant, node).value
+
+    def _eval_name(self, node: ast.AST, context: dict[str, Any], depth: int) -> Any:
+        name = cast(ast.Name, node).id
+        if name in context:
+            return context[name]
+        raise ValueError(f"Unknown variable: {name}")
+
+    def _eval_list(self, node: ast.AST, context: dict[str, Any], depth: int) -> Any:
+        return [self._eval_node(elt, context, depth) for elt in cast(ast.List, node).elts]
+
+    def _eval_tuple(self, node: ast.AST, context: dict[str, Any], depth: int) -> Any:
+        return tuple(self._eval_node(elt, context, depth) for elt in cast(ast.Tuple, node).elts)
+
+    def _eval_set(self, node: ast.AST, context: dict[str, Any], depth: int) -> Any:
+        return {self._eval_node(elt, context, depth) for elt in cast(ast.Set, node).elts}
+
+    def _eval_dict(self, node: ast.AST, context: dict[str, Any], depth: int) -> Any:
+        dict_node = cast(ast.Dict, node)
+        return {
+            self._eval_node(k, context, depth): self._eval_node(v, context, depth)
+            for k, v in zip(dict_node.keys, dict_node.values, strict=False)
+            if k is not None
+        }
+
+    def _eval_compare(self, node: ast.AST, context: dict[str, Any], depth: int) -> Any:
+        cmp_node = cast(ast.Compare, node)
+        left = self._eval_node(cmp_node.left, context, depth)
+        for op, comp in zip(cmp_node.ops, cmp_node.comparators, strict=False):
+            right = self._eval_node(comp, context, depth)
+            op_type = type(op)
+            self._check_comparable(op_type, left, right)
+            if not self._OPERATORS[op_type](left, right):
+                return False
+            left = right
+        return True
+
+    def _check_comparable(self, op_type: type, left: Any, right: Any) -> None:
+        """Raise when comparing ``left`` with ``right`` by ``op_type`` is no verdict.
+
+        NaN compares false with everything, so ``x > 100`` on a NaN is a quiet
+        pass, and an infinity is as unrepresentative. ``True > 500`` is a
+        well-formed ``False`` in Python, so a state carrying ``amount=True``
+        walked past ``amount > 500``: a bool is not a quantity. ``True == 1``
+        holds in Python, so ``state['attempts'] == 1`` matched a state carrying
+        ``attempts=True`` and ``1 in [True]`` found it. Each is an evaluation
+        error rather than a verdict, so it fails closed.
+        """
+        if non_finite(left) or non_finite(right):
+            raise ValueError("Comparison involves a non-finite number (NaN or infinity)")
+        if op_type not in self._OPERATORS:
+            raise ValueError(f"Unsupported operator: {op_type}")
+        if op_type in _ORDERING_OPS and (isinstance(left, bool) or isinstance(right, bool)):
+            raise ValueError("Ordering comparison involves a bool, not a number")
+        if op_type in _EQUALITY_OPS:
+            if bool_meets_number(left, right):
+                raise ValueError("Comparison mixes a bool with a number")
+        elif isinstance(right, _PLAIN_CONTAINERS) and any(
+            bool_meets_number(left, member) for member in right
+        ):
+            raise ValueError("Membership test mixes a bool with a number")
+
+    def _eval_bool_op(self, node: ast.AST, context: dict[str, Any], depth: int) -> Any:
+        """``and`` and ``or`` yield one of their operands, as in Python, not a bool.
+
+        Returning ``True``/``False`` made ``(0 or state['x']) < 1`` mean
+        something different in a rule than in Python, and made a comparison
+        Python refuses (``0 < None``) quietly succeed.
+        """
+        bool_node = cast(ast.BoolOp, node)
+        bool_op_type = type(bool_node.op)
+        result: Any = None
+        if bool_op_type is ast.And:
+            for value in bool_node.values:
+                result = self._eval_node(value, context, depth)
+                if not result:
+                    return result
+            return result
+        if bool_op_type is ast.Or:
+            for value in bool_node.values:
+                result = self._eval_node(value, context, depth)
+                if result:
+                    return result
+            return result
+        raise ValueError(f"Unsupported boolean operator: {bool_op_type}")
+
+    def _eval_bin_op(self, node: ast.AST, context: dict[str, Any], depth: int) -> Any:
+        bin_node = cast(ast.BinOp, node)
+        left = self._eval_node(bin_node.left, context, depth)
+        right = self._eval_node(bin_node.right, context, depth)
+        bin_op_type = type(bin_node.op)
+        if bin_op_type not in self._BINOPS:
+            raise ValueError(f"Unsupported binary operator: {bin_op_type}")
+        if isinstance(left, bool) or isinstance(right, bool):
+            raise ValueError("Arithmetic involves a bool, not a number")
+        if bin_op_type is ast.Mult and not (
+            isinstance(left, numbers.Real) and isinstance(right, numbers.Real)
+        ):
+            # Sequence repetition (`'a' * 400000000`) allocates without bound.
+            raise ValueError("`*` is only supported between numbers")
+        return self._BINOPS[bin_op_type](left, right)
+
+    def _eval_unary_op(self, node: ast.AST, context: dict[str, Any], depth: int) -> Any:
+        un_node = cast(ast.UnaryOp, node)
+        operand = self._eval_node(un_node.operand, context, depth)
+        if type(operand) not in (int, float):
+            raise ValueError("Unary +/- is only supported on numbers")
+        if type(un_node.op) is ast.USub:
+            return -operand
+        if type(un_node.op) is ast.UAdd:
+            return +operand
+        raise ValueError(f"Unsupported unary operator: {type(un_node.op)}")
+
+    def _eval_subscript(self, node: ast.AST, context: dict[str, Any], depth: int) -> Any:
+        """Look a key up; a key that is not there is ``None`` unless ``strict_lookups``.
+
+        Not an error by default, so that ``state['flag'] == True`` is a quiet
+        "no" when the flag is absent. The miss is noted, so a rule whose
+        lookups have *never* resolved can be reported.
+        """
+        sub_node = cast(ast.Subscript, node)
+        val = self._eval_node(sub_node.value, context, depth)
+        if type(sub_node.slice) is ast.Slice:
+            raise ValueError("Slices are not supported")
+        slice_val = self._eval_node(sub_node.slice, context, depth)
+        try:
+            return val[slice_val]
+        except (KeyError, IndexError, TypeError):
+            context[_MISSED_LOOKUP] = True
+            if self.strict_lookups:
+                raise ValueError(
+                    f"Lookup of {slice_val!r} found nothing (strict_lookups)"
+                ) from None
+            return None
+
+    _EVALUATORS: dict[type[ast.AST], Callable[..., Any]] = {
+        ast.Constant: _eval_constant,
+        ast.Name: _eval_name,
+        ast.List: _eval_list,
+        ast.Tuple: _eval_tuple,
+        ast.Set: _eval_set,
+        ast.Dict: _eval_dict,
+        ast.Compare: _eval_compare,
+        ast.BoolOp: _eval_bool_op,
+        ast.BinOp: _eval_bin_op,
+        ast.UnaryOp: _eval_unary_op,
+        ast.Subscript: _eval_subscript,
+    }
 
     @staticmethod
     def _summarise(data: Any) -> Any:
@@ -878,6 +888,8 @@ class PolicyEnforcer:
         Keeps what is needed to triage a violation -- the type, the size and the
         key names (capped), plus a role/name when there is one -- and none of the
         values, so the history cannot pin conversation content or grow with it.
+        The object itself is never kept: the live state goes on changing after
+        the violation.
         """
         if isinstance(data, Mapping):
             summary: dict[str, Any] = {

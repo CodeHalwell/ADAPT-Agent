@@ -13,6 +13,18 @@ share its code:
 
 When one of these fails, Hypothesis prints a minimal counter-example. Either
 the implementation or the oracle is wrong; both are short enough to decide.
+
+The generators use a small alphabet on purpose: with three letters and a space,
+a random blocked literal turns up inside random text often enough that every
+verdict is exercised, instead of nearly every example being trivially
+"served". The letters are ones no *structural* key contains ("messages",
+"role", "content", "trust_score", "meta", ...). Dict keys are scanned like any
+other string, so a literal such as "a" would block every request on the key
+"messages" alone and the properties would say nothing about the content. For
+the same reason, in the route comparisons the length cap sits above the
+longest structural key ("trust_score"): the adapter scans keys and a
+message-only hook does not, and that documented difference is not what these
+properties are about.
 """
 
 from __future__ import annotations
@@ -43,14 +55,7 @@ from tests import governance_model as model  # noqa: E402
 
 # -- generators -----------------------------------------------------------------
 
-# A small alphabet on purpose: with three letters and a space, a random blocked
-# literal turns up inside random text often enough that every verdict is
-# exercised, instead of nearly every example being trivially "served".
-#
-# The letters are ones no *structural* key contains ("messages", "role",
-# "content", "trust_score", "meta", ...). Dict keys are scanned like any other
-# string, so a literal such as "a" would block every request on the key
-# "messages" alone and the properties would say nothing about the content.
+# Small, and in no structural key, so verdicts vary on content alone (see the module docstring).
 _ALPHABET = "xyz "
 _text = st.text(alphabet=_ALPHABET, max_size=12)
 _literal = st.text(alphabet=_ALPHABET, min_size=1, max_size=3)
@@ -223,10 +228,7 @@ def test_sync_and_async_entry_points_agree(controls, payload, reply):
     assert len(outcomes) == 1, outcomes
 
 
-# For the route comparisons the cap sits above the longest structural key
-# ("trust_score"), for the same reason the alphabet avoids key letters: the
-# adapter scans keys and a message-only hook does not, and that documented
-# difference is not what these properties are about.
+# The cap sits above the longest structural key, "trust_score" (see the module docstring).
 _route_controls = st.builds(
     model.Controls,
     blocked=st.lists(_literal, max_size=2).map(tuple),
@@ -408,8 +410,7 @@ class _RestrictMul(ast.NodeTransformer):
 
     def visit_Compare(self, node: ast.Compare) -> ast.AST:
         self.generic_visit(node)
-        # Lazily, as a chain is: a later operand is not evaluated once an
-        # earlier link is false.
+        # Lazily, as a chain is: a later operand is not evaluated once an earlier link is false.
         thunks = [
             ast.Lambda(ast.arguments([], [], None, [], [], None, []), operand)
             for operand in (node.left, *node.comparators)
@@ -439,8 +440,7 @@ def python_outcome(expression: str) -> str:
         tree = ast.fix_missing_locations(_RestrictMul().visit(ast.parse(expression, mode="eval")))
         value = eval(  # noqa: S307
             compile(tree, "<condition>", "eval"),
-            # One namespace: the thunks `same` takes are closures, which read
-            # globals, not the locals of an `eval`.
+            # One namespace: the thunks `same` takes are closures, which read globals.
             {
                 "__builtins__": {},
                 "state": _STATE,
@@ -455,16 +455,12 @@ def python_outcome(expression: str) -> str:
 
 
 @given(expression=_expressions)
-# Counter-examples this property has found, pinned so they are re-checked on
-# every run instead of only when the generator happens to draw them. Both:
-# `and`/`or` returned True/False rather than an operand, so a comparison Python
-# refuses (`0 < None`) quietly evaluated to a verdict.
+# `and`/`or` returned True/False, not an operand, so `0 < None` quietly gave a verdict.
 @example(expression="(0 < (0 or state['none']) <= 0)")
 @example(expression="((0 or 2) == 2)")
 @example(expression="((1 and state['s']) == 'ab')")
 @example(expression="((state['z'] and 1) + 1)")
-# A bool is not a quantity: `True > 500` is a well-formed `False` in Python,
-# which let `amount=True` walk past an `amount > 500` rule.
+# A bool is not a quantity: `True > 500` let `amount=True` past an `amount > 500` rule.
 @example(expression="(0 < True)")
 @example(expression="(state['flag'] + 1)")
 def test_the_policy_evaluator_agrees_with_python_on_the_supported_grammar(expression):
@@ -476,6 +472,14 @@ def test_the_policy_evaluator_agrees_with_python_on_the_supported_grammar(expres
     never quietly decide. The two deliberate restrictions (no sequence
     repetition; no bool in arithmetic or an ordering) are applied to the Python
     side as well, so everything else is still held to exact agreement.
+
+    The ``@example`` cases are counter-examples this property has found, pinned
+    so they are re-checked on every run instead of only when the generator
+    happens to draw them. In the first four, ``and``/``or`` returned True/False
+    rather than an operand, so a comparison Python refuses (``0 < None``)
+    quietly evaluated to a verdict. In the last two, a bool was treated as a
+    quantity: ``True > 500`` is a well-formed ``False`` in Python, which let
+    ``amount=True`` walk past an ``amount > 500`` rule.
     """
     enforcer = PolicyEnforcer()
     try:

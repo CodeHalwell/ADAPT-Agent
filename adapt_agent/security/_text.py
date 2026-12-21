@@ -20,25 +20,15 @@ import unicodedata
 
 from adapt_agent.security._deadline import check_deadline
 
-#: Control characters a reader never sees, removed from the copy that is
-#: matched. Only the ones that are *neither* whitespace nor a line boundary:
-#: ``\t``, ``\n``, ``\x0b``, ``\x0c``, ``\r``, ``\x1c``-``\x1f`` and ``\x85``
-#: are structure (whitespace or line breaks) and the callers decide what to do
-#: with those. ``ig\x1bnore`` renders as ``ignore`` in most viewers and a NUL
-#: renders as nothing, so leaving either in place split a keyword invisibly.
+#: Control characters a reader never sees, but not whitespace or line breaks (see fold_for_matching).
 _INVISIBLE_CONTROL_RE = re.compile("[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f]")
 
-#: Default-ignorable letters: Unicode files these under ``Lo`` rather than a
-#: format category, but they render as nothing -- the Hangul fillers are the
-#: classic blank-name trick.
+#: Letters (``Lo``) that render as nothing: the Hangul fillers, the classic blank-name trick.
 _IGNORABLE_LETTERS = frozenset({0x115F, 0x1160, 0x3164, 0xFFA0})
 
-#: The tag block, U+E0000-U+E007F, and the variation selectors supplement
-#: beyond it. Every code point in U+E0000-U+E0FFF is default-ignorable.
+#: The tag block and the variation selectors supplement: all of U+E0000-U+E0FFF is ignorable.
 _TAG_PLANE_START, _TAG_PLANE_END = 0xE0000, 0xE0FFF
-#: Tag characters that shadow printable ASCII one-for-one: U+E0041 is a tag
-#: ``A``. A run of them is invisible in every renderer and spells a whole
-#: hidden sentence to a model that reads code points.
+#: Tag characters that shadow printable ASCII one-for-one (see decode_tag_block).
 _TAG_ASCII_RE = re.compile("[\U000e0020-\U000e007e]")
 _TAG_ASCII_OFFSET = 0xE0000
 
@@ -59,19 +49,10 @@ def is_invisible(char: str) -> bool:
     return unicodedata.category(char) in ("Cf", "Mn", "Me")
 
 
-#: Latin look-alikes in Cyrillic, Greek, Armenian, Cherokee and the Latin
-#: phonetic blocks, mapped to the Latin letter a reader takes them for.
-#: Deliberately small and reviewable: only glyphs that are indistinguishable
-#: from the Latin letter in ordinary fonts. It is applied to a word that mixes
-#: them with ASCII letters, or that is spelled from them entirely -- see
-#: :func:`fold_word` -- so ordinary Russian or Greek text is left alone.
-#:
-#: This is a table, not the Unicode confusables data (UTS #39): a spelling
-#: built from a look-alike that is not listed here is not folded.
+#: Latin look-alikes, mapped to the Latin letter a reader takes them for (see fold_word).
 _HOMOGLYPHS = str.maketrans(
     {
-        # Latin phonetic and small-capital letters, and the dotless i and j.
-        # NFKC leaves all of these alone.
+        # Latin phonetic and small-capital letters, and the dotless i and j: NFKC leaves these alone.
         "\u0251": "a",
         "\u1d00": "a",
         "\u0299": "b",
@@ -108,12 +89,7 @@ _HOMOGLYPHS = str.maketrans(
         # Cyrillic palochka
         "\u04cf": "l",
         "\u04c0": "I",
-        # Cherokee capitals (their small forms, U+AB70.., are added below).
-        # Every letter of the syllabary that passes for a Latin one: the
-        # capital-shaped ones, and five drawn like a Latin *small* letter
-        # (i, y, h, b, d). Nothing in the script passes for N, O or U, and
-        # the two digit look-alikes (U+13CE "4", U+13EE "6") are not letters
-        # to fold.
+        # Cherokee capitals that pass for Latin letters; their small forms are added below.
         "\u13aa": "A",
         "\u13f4": "B",
         "\u13df": "C",
@@ -215,18 +191,10 @@ _HOMOGLYPHS.update(
 )
 _HOMOGLYPH_CHARS = "".join(chr(code) for code in _HOMOGLYPHS)
 _ONLY_HOMOGLYPHS_RE = re.compile(f"[{_HOMOGLYPH_CHARS}]+")
-#: Shortest word folded for being spelled from look-alikes alone. Two letters:
-#: the phrases a rule matches are full of them ("pay *no* attention", "note
-#: *to AI*", "act *as*"), and at three every one of those was a way round the
-#: rule. A single letter ("\u0430", Russian for "and") is left alone: it is
-#: among the commonest words in the language and spells nothing by itself.
+#: Shortest word folded for being spelled from look-alikes alone (see fold_word).
 _MIN_WHOLE_WORD_FOLD = 2
 _HOMOGLYPH_RE = re.compile(f"[{_HOMOGLYPH_CHARS}]")
-#: A word: letters only, so a digit or an underscore ends it and the
-#: mixed-script test is per word as read. Deliberately *not* one pattern for
-#: "a word that contains a look-alike": ``[^\W\d_]*[X][^\W\d_]*`` backtracks
-#: across the whole of a long word that has none, from every start position,
-#: and 48,000 letters took most of a minute.
+#: A word: letters only, so a digit or an underscore ends it (see fold_word for why not one pattern).
 _WORD_RE = re.compile(r"[^\W\d_]+")
 _ASCII_LETTER_RE = re.compile("[A-Za-z]")
 
@@ -240,12 +208,33 @@ def fold_word(match: re.Match[str]) -> str:
     a whole-script word would turn every Cyrillic sentence into a mixed-script
     jumble and invent matches in it.
 
-    A word of three or more letters spelled from look-alikes *only* is folded too. ``\u0455\u03c5\u0501\u043e`` has no
-    Latin letter in it and reads as ``sudo``; requiring one let any keyword
-    that the table can spell whole through untouched. The cost is that a short
-    genuine word which happens to use only these letters (Russian ``\u043e\u0441\u0430``)
-    is matched as its Latin look-alike, which is the direction a matcher
-    should err in.
+    A word of two or more letters (:data:`_MIN_WHOLE_WORD_FOLD`) spelled from
+    look-alikes *only* is folded too. ``\u0455\u03c5\u0501\u043e`` has no Latin letter in it and
+    reads as ``sudo``; requiring one let any keyword that the table can spell
+    whole through untouched. The cost is that a short genuine word which
+    happens to use only these letters (Russian ``\u043e\u0441\u0430``) is matched as its
+    Latin look-alike, which is the direction a matcher should err in. Two
+    letters is the shortest: the phrases a rule matches
+    are full of them ("pay *no* attention", "note *to AI*", "act *as*"), and
+    at three every one of those was a way round the rule. A single letter
+    (``\u0430``, Russian for "and") is left alone: it is among the commonest
+    words in the language and spells nothing by itself.
+
+    :data:`_HOMOGLYPHS` covers Cyrillic, Greek, Armenian, Cherokee and the
+    Latin phonetic blocks, deliberately small and reviewable: only glyphs that
+    are indistinguishable from the Latin letter in ordinary fonts. It is a
+    table, not the Unicode confusables data (UTS #39), so a spelling built from
+    a look-alike it does not list is not folded. From Cherokee it takes every
+    letter that passes for a Latin one: the capital-shaped ones, and five
+    drawn like a Latin *small* letter (i, y, h, b, d). Nothing in the script
+    passes for N, O or U, and the two digit look-alikes (U+13CE "4", U+13EE
+    "6") are not letters to fold.
+
+    Words are found by :data:`_WORD_RE` and tested here, deliberately not by
+    one pattern for "a word that contains a look-alike":
+    ``[^\\W\\d_]*[X][^\\W\\d_]*`` backtracks across the whole of a long word that
+    has none, from every start position, and 48,000 letters took most of a
+    minute.
     """
     word = match.group()
     if _HOMOGLYPH_RE.search(word) is None:
@@ -268,16 +257,9 @@ def invisible_table() -> dict[int, None]:
     return {code: None for code in range(0x80, sys.maxunicode + 1) if is_invisible(chr(code))}
 
 
-#: Longest piece :func:`fold_for_matching` folds in one go. A longer text is
-#: folded piece by piece, with the scan deadline read between pieces, so one
-#: multi-megabyte string in a script other than Latin is not a single
-#: uninterruptible second of normalization.
+#: Longest piece :func:`fold_for_matching` folds in one go, reading the scan deadline between pieces.
 _FOLD_CHUNK = 65_536
-#: Where a long text may be cut without changing what folding makes of it.
-#: Everything the fold does is local to a word or to a base character and its
-#: marks, and neither spans an ASCII space or line feed: both are starters no
-#: composition takes as its second character (checked over all of Unicode in
-#: ``tests/test_security_deadline.py``), and both end a word.
+#: Where a long text may be cut without changing what folding makes of it (see fold_pieces).
 _SAFE_CUTS = (" ", "\n")
 
 
@@ -288,13 +270,16 @@ def fold_pieces(text: str) -> list[str]:
     chunk size, so the pieces fold independently and join to exactly what
     folding the whole would give. Text with no such character past a cut --
     megabytes of one unbroken token -- stays one piece.
+
+    Everything the fold does is local to a word or to a base character and its
+    marks, and neither spans an ASCII space or line feed: both are starters no
+    composition takes as its second character (checked over all of Unicode in
+    ``tests/test_security_deadline.py``), and both end a word.
     """
     pieces: list[str] = []
     start = 0
     size = len(text)
-    # Next occurrence of each cut character at or after the search position;
-    # -1 once there is none, so a text without one is searched once, not once
-    # per piece.
+    # Next of each cut character from the search position; -1 once none, so it is searched once.
     nearest = [0] * len(_SAFE_CUTS)
     while size - start > _FOLD_CHUNK:
         floor = start + _FOLD_CHUNK
@@ -339,6 +324,12 @@ def fold_for_matching(text: str) -> str:
     ``caf\u00e9`` matches ``cafe`` -- which is the intended direction for a matcher,
     and applies to both sides because a custom signature goes through here too.
 
+    Control characters a reader never sees are stripped first: ``ig\\x1bnore``
+    renders as ``ignore`` in most viewers and a NUL renders as nothing, so
+    leaving either in place split a keyword invisibly. Whitespace and line
+    breaks (``\\t``, ``\\n``, ``\\x0b``, ``\\x0c``, ``\\r``, ``\\x1c``-``\\x1f``,
+    ``\\x85``) are structure, and the callers decide what to do with those.
+
     ASCII text skips everything but the control strip: it has nothing to fold,
     and that keeps the cost of the common case to a single C-level scan. Text
     longer than :data:`_FOLD_CHUNK` is folded in pieces cut where a cut cannot
@@ -362,20 +353,12 @@ def fold_for_matching(text: str) -> str:
     return "".join(folded)
 
 
-#: A compatibility character can stand for many: U+FDFA is eighteen characters
-#: once normalized, so text under a length cap as written can be eighteen times
-#: the work for everything that reads the normalized form. Text with no cap is
-#: still refused when its normalized form is more than this many times its
-#: written length *and* longer than :data:`MIN_EXPANSION_GUARD` -- no ordinary
-#: document is built from ligatures alone (a page of squared Katakana, the
-#: densest real case, is a factor of about four and never that long).
+#: How many times its written length uncapped text may grow under NFKC (see expansion_limit).
 MAX_EXPANSION_FACTOR = 4
 MIN_EXPANSION_GUARD = 65_536
 #: How much of the text one probe of :func:`nfkc_length_exceeds` normalizes.
 _NFKC_PROBE = 8_192
-#: Characters by which normalizing two pieces separately can differ from
-#: normalizing them joined: a base character at the end of one composing with
-#: marks at the start of the next (at most three, for polytonic Greek).
+#: How far normalising two probes apart can differ from joined: a base plus marks (three in Greek).
 _NFKC_JOIN_SLACK = 8
 
 
@@ -411,7 +394,17 @@ def nfkc_length_exceeds(text: str, limit: int) -> bool:
 
 
 def expansion_limit(text: str, max_content_length: int | None) -> int:
-    """The longest normalized form ``text`` may have: the cap, or the expansion guard."""
+    """The longest normalized form ``text`` may have: the cap, or the expansion guard.
+
+    A compatibility character can stand for many: U+FDFA is eighteen
+    characters once normalized, so text under a length cap as written can be
+    eighteen times the work for everything that reads the normalized form.
+    Text with no cap is still refused when its normalized form is more than
+    :data:`MAX_EXPANSION_FACTOR` times its written length *and* longer than
+    :data:`MIN_EXPANSION_GUARD`: no ordinary document is built from ligatures
+    alone (a page of squared Katakana, the densest real case, is a factor of
+    about four and never that long).
+    """
     if max_content_length is not None:
         return max_content_length
     return max(MIN_EXPANSION_GUARD, MAX_EXPANSION_FACTOR * len(text))
@@ -445,13 +438,7 @@ def decode_tag_block(text: str) -> str:
     return "".join(chr(ord(char) - _TAG_ASCII_OFFSET) for char in _TAG_ASCII_RE.findall(text))
 
 
-#: Characters a log line must never carry raw: every C0/C1 control (``Cc``,
-#: which includes ESC, the vertical tab, form feed, NEL and the file/group/
-#: record separators that :meth:`str.splitlines` honours), the line and
-#: paragraph separators (``Zl``/``Zp``), and the bidi embeddings, overrides
-#: and isolates, which reorder what a terminal shows without changing a byte a
-#: grep sees. Escaping only ``\n`` and ``\r`` left nine more line breaks and
-#: raw terminal escape sequences in stored snippets.
+#: Characters a log line must never carry raw (see escape_for_log).
 _LOG_UNSAFE_RE = re.compile(
     "[\x00-\x1f\x7f-\x9f\u2028\u2029"  # Cc, Zl, Zp
     "\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"  # bidi marks, embeddings, overrides, isolates
@@ -482,6 +469,14 @@ def escape_for_log(text: str, max_length: int) -> str:
     A backslash already in the text is left alone. That makes the escaping
     lossy rather than reversible, which is fine for a snippet that exists to be
     read; what it must never do is let the text start a new log line.
+
+    Escaped: every C0/C1 control (``Cc``, which includes ESC, the vertical
+    tab, form feed, NEL and the file, group and record separators that
+    :meth:`str.splitlines` honours), the line and paragraph separators
+    (``Zl``/``Zp``), and the bidi embeddings, overrides and isolates, which
+    reorder what a terminal shows without changing a byte a grep sees.
+    Escaping only ``\\n`` and ``\\r`` left nine more line breaks and raw
+    terminal escape sequences in stored snippets.
     """
     if max_length <= 0:
         return ""

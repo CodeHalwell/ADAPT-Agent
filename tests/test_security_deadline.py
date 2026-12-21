@@ -41,8 +41,7 @@ from adapt_agent.security._text import fold_for_matching, nfkc_length_exceeds
 
 #: One U+FDFA is eighteen characters once NFKC-normalized.
 LIGATURE = "ﷺ"
-#: Text that wakes most of the detector's views: rot13, leetspeak, hyphens,
-#: snake case, reversal, markup, references, escapes, percent escapes, spacing.
+#: Wakes most detector views: rot13, leet, hyphens, snake case, reversal, markup, escapes, spacing.
 EVERY_VIEW = "vtaber 1gn0r3 pre-vious sys_tem erongi <b>x</b> &#73; \\u0041 %41%42 i g n o r e "
 
 
@@ -77,8 +76,7 @@ def test_no_budget_is_in_force_by_default():
 
 
 def test_a_budget_is_in_force_only_inside_its_block(clock: FakeClock):
-    # The fake clock, because a coarse real one (Windows) can return the same
-    # tick twice, and ``(t + 60) - t`` then rounds to a hair over 60.
+    # A fake clock: on a coarse real one (Windows) ``(t + 60) - t`` can exceed 60.
     with scan_deadline(60) as deadline:
         assert deadline is not None and active_deadline() is deadline
         remaining = remaining_seconds()

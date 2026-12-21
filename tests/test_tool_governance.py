@@ -349,8 +349,7 @@ def test_traced_still_works_with_an_observer_written_to_the_original_contract() 
     with pytest.raises(ValueError):
         with traced(LegacyObserver(), "ops", "run"):
             raise ValueError("boom")
-    # The error text is withheld from the span (it can carry user content);
-    # the type name is what a trace needs.
+    # The span gets the error's type name, never its text (which can carry user content).
     assert calls == [("start", "ops", "run"), ("end", "error", "ValueError")]
 
 
