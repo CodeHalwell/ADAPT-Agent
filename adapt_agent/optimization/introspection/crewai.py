@@ -24,8 +24,10 @@ from typing import Any
 
 from adapt_agent.optimization.introspection import (
     bind_attr,
+    bind_hyperparams,
     named_components,
     register,
+    slug,
     tool_subset_candidates,
 )
 from adapt_agent.optimization.parameters import Parameter, ParameterKind
@@ -47,51 +49,14 @@ def predicate(obj: Any) -> bool:
         return False
 
 
-def slug(text: Any) -> str | None:
-    """Slugify a role string (lowercase, spaces -> underscores). ``None`` if empty."""
-    if not isinstance(text, str):
-        return None
-    slug = text.strip().lower().replace(" ", "_")
-    return slug or None
-
-
 def introspect_llm(llm: Any, component: str) -> list[Parameter]:
     """Introspect an LLM *object* held on an agent's ``llm`` attribute."""
-    params: list[Parameter] = []
     model = bind_attr(llm, "model", f"{component}.model", ParameterKind.MODEL, component=component)
     if model is None:
         model = bind_attr(
             llm, "model_name", f"{component}.model", ParameterKind.MODEL, component=component
         )
-    candidates = [
-        model,
-        bind_attr(
-            llm,
-            "temperature",
-            f"{component}.temperature",
-            ParameterKind.HYPERPARAM,
-            component=component,
-            bounds=(0.0, 2.0),
-        ),
-        bind_attr(
-            llm,
-            "top_p",
-            f"{component}.top_p",
-            ParameterKind.HYPERPARAM,
-            component=component,
-            bounds=(0.0, 1.0),
-        ),
-        bind_attr(
-            llm,
-            "max_tokens",
-            f"{component}.max_tokens",
-            ParameterKind.HYPERPARAM,
-            component=component,
-            bounds=(1, 32000),
-        ),
-    ]
-    params.extend(p for p in candidates if p is not None)
-    return params
+    return ([] if model is None else [model]) + bind_hyperparams(llm, component)
 
 
 def template_prompt(obj: Any, field: str, name: str, component: str) -> Parameter | None:
@@ -194,11 +159,7 @@ def introspect_agent(agent: Any, component: str, clients: set[int]) -> list[Para
     if max_iter is not None:
         params.append(max_iter)
 
-    # ``allow_delegation`` decides whether this agent may hand work to its
-    # crew-mates -- a routing switch, and with explicit candidates a genuinely
-    # searchable one: the optimizer can measure whether delegation helps or
-    # just adds hops. Bound only when it is a real bool, so a Mock-ish or
-    # unset attribute never turns into a knob.
+    # Only a real bool is a routing switch; an unset or mock attribute never becomes a knob.
     if isinstance(getattr(agent, "allow_delegation", None), bool):
         delegation = bind_attr(
             agent,

@@ -129,8 +129,8 @@ def test_tools_are_optimizable_with_drop_one_candidates() -> None:
 
 
 def test_single_tool_has_no_ablation_candidates() -> None:
-    # The shared make_agent has a single tool: bound for visibility but no
-    # drop-one candidates (nothing to ablate to).
+    """The shared make_agent has a single tool: bound for visibility but no
+    drop-one candidates (nothing to ablate to)."""
     params = introspect(make_agent())
     by_name = {p.name: p for p in params}
     assert by_name["support_bot.tools"].kind is ParameterKind.TOOL
@@ -153,15 +153,7 @@ def test_skills_are_introspected_as_skill_kind() -> None:
     assert skills.candidates[0] == ["summarize", "translate"]
 
 
-# -- current SDK layout -------------------------------------------------------
-#
-# The fakes above mirror the *older* attribute shape. Current releases moved the
-# client to `.client` and put the prompt, tools and sampling settings inside a
-# `default_options` mapping -- and because the fakes only knew the old shape,
-# the suite stayed green while real agents yielded nothing tunable at all. These
-# tests pin the current layout; `test_real_agent_framework_agent_is_introspectable`
-# below pins it against the actual SDK, which is the only thing that catches the
-# next rename.
+# -- current SDK layout: `.client`, with the rest in `default_options` ----------
 
 
 class FakeClient:
@@ -170,7 +162,16 @@ class FakeClient:
 
 
 class FakeOptionsAgent:
-    """Mirrors `agent_framework.Agent`: `.client`, no `.instructions`, options dict."""
+    """Mirrors `agent_framework.Agent`: `.client`, no `.instructions`, options dict.
+
+    The fakes above mirror the *older* attribute shape. Current releases moved
+    the client to `.client` and put the prompt, tools and sampling settings
+    inside a `default_options` mapping -- and because the fakes only knew the
+    old shape, the suite stayed green while real agents yielded nothing tunable
+    at all. These tests pin the current layout;
+    `test_real_agent_framework_agent_is_introspectable` below pins it against
+    the actual SDK, which is the only thing that catches the next rename.
+    """
 
     def __init__(self, name, default_options, client=None) -> None:
         self.name = name

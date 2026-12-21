@@ -16,12 +16,20 @@ raises, returning ``[]`` when nothing recognisable is found. Introspection is
 necessarily incomplete for hand-written nodes: prompts buried in *their*
 closures cannot be reached structurally. The two prebuilt constructors --
 ``langgraph.prebuilt.create_react_agent`` and ``langchain.agents.create_agent``
--- are special-cased through their closure cells (see "prebuilt agents" below):
-their system prompt and model are tunable, ``create_agent``'s tool list can be
-narrowed, and ``create_react_agent``'s tools are reported read-only because
-their schemas are baked into the bound model. Users can always declare extra
+-- are special-cased through their closure cells: their system prompt and model
+are tunable, ``create_agent``'s tool list can be narrowed, and
+``create_react_agent``'s tools are reported read-only because their schemas are
+baked into the bound model. Users can always declare extra
 :class:`~adapt_agent.optimization.parameters.Parameter` objects explicitly on the
 ``OptimizableAgent`` for prompts this structural walk cannot see.
+
+Neither prebuilt constructor keeps its prompt, model or tools on an attribute of
+anything the compiled graph exposes: the node function is a closure over them.
+Python closures hold their variables in *cells*, which can be read and rebound
+(``cell.cell_contents``), and that is the only route to them. It leans on the
+variable names those two constructors use, so every access is checked, a
+missing name simply yields no parameter, and each write is read back and undone
+if it did not take.
 
 This module duck-types everything and never imports ``langgraph``; importing it
 with nothing installed succeeds. Importing it registers the introspector under
@@ -30,19 +38,18 @@ the ``"langgraph"`` key.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from adapt_agent.optimization.introspection import (
     bind_attr,
+    bind_hyperparams,
     register,
     tool_subset_candidates,
 )
 from adapt_agent.optimization.parameters import Parameter, ParameterKind
 
-#: Attribute names that, if present, signal the object belongs to *another*
-#: framework's introspector. We refuse to match anything carrying these so we do
-#: not steal CrewAI crews, OpenAI/Pydantic agents, Claude SDK options, or a
-#: Microsoft Agent Framework ``Agent`` (formerly ``ChatAgent``) (``instructions`` + ``chat_client``).
+#: Attributes that mark another framework's object, which this introspector must not claim.
 _FOREIGN_MARKERS = (
     "agents",
     "handoffs",
@@ -60,9 +67,10 @@ def predicate(obj: Any) -> bool:
     A compiled graph has a callable ``invoke`` and either a ``nodes`` attribute
     or a callable ``get_graph``. We reject objects carrying other frameworks'
     markers (``agents``/``handoffs``/``sub_agents``/``kickoff``/``instructions``/
-    ``allowed_tools``/``chat_client``) to avoid false positives -- in particular a
-    Microsoft Agent Framework ``Agent`` (formerly ``ChatAgent``) (``instructions`` + ``chat_client``)
-    must never be hijacked here.
+    ``allowed_tools``/``chat_client``) to avoid false positives, so CrewAI crews,
+    OpenAI and Pydantic AI agents and Claude SDK options are never stolen -- in
+    particular a Microsoft Agent Framework ``Agent`` (formerly ``ChatAgent``)
+    (``instructions`` + ``chat_client``) must never be hijacked here.
     """
     try:
         if not callable(getattr(obj, "invoke", None)):
@@ -79,8 +87,7 @@ def predicate(obj: Any) -> bool:
         return False
 
 
-#: Attributes to follow, in order, when digging a user's node object out of the
-#: wrappers LangGraph puts around it.
+#: Attributes to follow, in order, to dig a user's node object out of LangGraph's wrappers.
 _UNWRAP_ATTRS = ("runnable", "bound", "func", "afunc", "__self__")
 
 
@@ -208,37 +215,7 @@ def model_object_params(model: Any, component: str) -> list[Parameter]:
                 model, "model", f"{component}.model", ParameterKind.MODEL, component=component
             )
         )
-    params.append(
-        bind_attr(
-            model,
-            "temperature",
-            f"{component}.temperature",
-            ParameterKind.HYPERPARAM,
-            component=component,
-            bounds=(0.0, 2.0),
-        )
-    )
-    params.append(
-        bind_attr(
-            model,
-            "top_p",
-            f"{component}.top_p",
-            ParameterKind.HYPERPARAM,
-            component=component,
-            bounds=(0.0, 1.0),
-        )
-    )
-    params.append(
-        bind_attr(
-            model,
-            "max_tokens",
-            f"{component}.max_tokens",
-            ParameterKind.HYPERPARAM,
-            component=component,
-            bounds=(1, 32000),
-        )
-    )
-    return [p for p in params if p is not None]
+    return [p for p in params if p is not None] + bind_hyperparams(model, component)
 
 
 def tool_param(runnable: Any, component: str) -> Parameter | None:
@@ -261,16 +238,7 @@ def tool_param(runnable: Any, component: str) -> Parameter | None:
     return None
 
 
-# -- prebuilt agents ------------------------------------------------------------
-#
-# ``langgraph.prebuilt.create_react_agent`` and ``langchain.agents.create_agent``
-# do not keep their prompt, model or tools on an attribute of anything the
-# compiled graph exposes: the node function is a closure over them. Python
-# closures hold their variables in *cells*, which can be read and rebound
-# (``cell.cell_contents``), and that is the only route to them. It leans on the
-# variable names those two constructors use, so every access is checked, a
-# missing name simply yields no parameter, and each write is read back and
-# undone if it did not take.
+# -- prebuilt agents, reached through closure cells (see the module docstring) --
 
 
 def closure_cells(func: Any) -> dict[str, Any]:
@@ -412,84 +380,96 @@ def agent_tool_params(nodes: dict[Any, Any]) -> list[Parameter]:
     for name, node in nodes.items():
         bound = getattr(node, "bound", None)
         registry = tool_registry(bound)
-        if registry is None:
-            continue
-        component = name if isinstance(name, str) and name else "tools"
-        baseline = dict(registry)
-        injected = getattr(bound, "_injected_args", None)
-        baseline_injected = dict(injected) if isinstance(injected, dict) else None
-        offered = offered_tools(nodes)
-        tools = list(baseline.values())
-        param_name = f"{component}.tools"
-
-        def getter(registry: dict = registry) -> Any:
-            return list(registry.values())
-
-        if offered is None:
-            return [
-                Parameter(
-                    name=param_name,
-                    kind=ParameterKind.TOOL,
-                    value=tools,
-                    getter=getter,
-                    component=component,
-                    mutable=False,
-                    metadata={
-                        "source": "closure:ToolNode",
-                        "read_only_reason": "the model's tool schemas are fixed when the agent is built",
-                    },
-                )
-            ]
-
-        def setter(
-            value: Any,
-            registry: dict = registry,
-            offered: list = offered,
-            baseline: dict = baseline,
-            injected: Any = injected,
-            baseline_injected: Any = baseline_injected,
-        ) -> None:
-            if not isinstance(value, (list, tuple)) or not value:
-                raise ValueError("tools must be a non-empty list of the agent's own tools")
-            chosen: dict[str, Any] = {}
-            for tool in value:
-                tool_name = getattr(tool, "name", None)
-                if not isinstance(tool_name, str) or baseline.get(tool_name) is not tool:
-                    raise ValueError(f"{tool!r} is not one of the agent's tools")
-                chosen[tool_name] = tool
-            ordered = {n: t for n, t in baseline.items() if n in chosen}
-            before = (list(offered), dict(registry))
-            # Anything in the offered list that is not a registry tool (a
-            # provider built-in, passed as a dict) is not ours to drop.
-            offered[:] = [t for t in offered if getattr(t, "name", None) not in baseline] + list(
-                ordered.values()
-            )
-            registry.clear()
-            registry.update(ordered)
-            if isinstance(injected, dict) and baseline_injected is not None:
-                injected.clear()
-                injected.update({n: a for n, a in baseline_injected.items() if n in ordered})
-            if list(registry) != list(ordered) or any(
-                getattr(t, "name", None) in baseline and t not in ordered.values() for t in offered
-            ):
-                offered[:] = before[0]
-                registry.clear()
-                registry.update(before[1])
-                raise RuntimeError("narrowing the agent's tools did not take effect")
-
-        return [
-            Parameter(
-                name=param_name,
-                kind=ParameterKind.TOOL,
-                value=tools,
-                candidates=tool_subset_candidates(tools),
-                getter=getter,
-                setter=setter,
-                component=component,
-                metadata={"source": "closure:default_tools+ToolNode"},
-            )
-        ]
+        if registry is not None:
+            component = name if isinstance(name, str) and name else "tools"
+            return [tool_node_param(bound, registry, offered_tools(nodes), component)]
     return []
+
+
+def tool_node_param(
+    bound: Any, registry: dict[str, Any], offered: list[Any] | None, component: str
+) -> Parameter:
+    """The TOOL parameter for a ``ToolNode``: narrowable with ``offered``, else read-only."""
+    tools = list(registry.values())
+
+    def getter() -> Any:
+        return list(registry.values())
+
+    if offered is None:
+        return Parameter(
+            name=f"{component}.tools",
+            kind=ParameterKind.TOOL,
+            value=tools,
+            getter=getter,
+            component=component,
+            mutable=False,
+            metadata={
+                "source": "closure:ToolNode",
+                "read_only_reason": "the model's tool schemas are fixed when the agent is built",
+            },
+        )
+    return Parameter(
+        name=f"{component}.tools",
+        kind=ParameterKind.TOOL,
+        value=tools,
+        candidates=tool_subset_candidates(tools),
+        getter=getter,
+        setter=tool_narrower(bound, registry, offered),
+        component=component,
+        metadata={"source": "closure:default_tools+ToolNode"},
+    )
+
+
+def chosen_tools(value: Any, baseline: dict[str, Any]) -> dict[str, Any]:
+    """The agent's own tools named in ``value``, in the agent's order.
+
+    Raises ``ValueError`` for an empty value or for anything that is not one of
+    the tools the agent was built with.
+    """
+    if not isinstance(value, (list, tuple)) or not value:
+        raise ValueError("tools must be a non-empty list of the agent's own tools")
+    chosen: dict[str, Any] = {}
+    for tool in value:
+        tool_name = getattr(tool, "name", None)
+        if not isinstance(tool_name, str) or baseline.get(tool_name) is not tool:
+            raise ValueError(f"{tool!r} is not one of the agent's tools")
+        chosen[tool_name] = tool
+    return {n: t for n, t in baseline.items() if n in chosen}
+
+
+def tool_narrower(
+    bound: Any, registry: dict[str, Any], offered: list[Any]
+) -> Callable[[Any], None]:
+    """A setter that narrows the offered list and the ``ToolNode`` registry together.
+
+    The write is read back; if it did not take, both are restored and the
+    error raised.
+    """
+    baseline = dict(registry)
+    injected = getattr(bound, "_injected_args", None)
+    baseline_injected = dict(injected) if isinstance(injected, dict) else None
+
+    def setter(value: Any) -> None:
+        ordered = chosen_tools(value, baseline)
+        before = (list(offered), dict(registry))
+        # Provider built-ins in the offered list (dicts, not registry tools) are not ours to drop.
+        offered[:] = [t for t in offered if getattr(t, "name", None) not in baseline] + list(
+            ordered.values()
+        )
+        registry.clear()
+        registry.update(ordered)
+        if isinstance(injected, dict) and baseline_injected is not None:
+            injected.clear()
+            injected.update({n: a for n, a in baseline_injected.items() if n in ordered})
+        if list(registry) != list(ordered) or any(
+            getattr(t, "name", None) in baseline and t not in ordered.values() for t in offered
+        ):
+            offered[:] = before[0]
+            registry.clear()
+            registry.update(before[1])
+            raise RuntimeError("narrowing the agent's tools did not take effect")
+
+    return setter
 
 
 def offered_tools(nodes: dict[Any, Any]) -> list[Any] | None:

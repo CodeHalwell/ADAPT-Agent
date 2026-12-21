@@ -42,10 +42,14 @@ from copy import deepcopy
 from typing import Any
 
 from adapt_agent.optimization.introspection import (
+    PENALTY_KNOBS,
+    SAMPLING_KNOBS,
     bind_attr,
+    bind_hyperparams,
     bind_mapping_key,
     named_components,
     register,
+    slug,
     tool_subset_candidates,
 )
 from adapt_agent.optimization.parameters import Parameter, ParameterKind
@@ -130,38 +134,8 @@ def is_chat_agent(obj: Any) -> bool:
         return False
 
 
-def slug(text: Any) -> str | None:
-    """Slugify a name string (lowercase, spaces -> underscores). ``None`` if empty."""
-    if not isinstance(text, str):
-        return None
-    slug = text.strip().lower().replace(" ", "_")
-    return slug or None
-
-
 #: Sampling knobs and their bounds, shared by the attribute and mapping binders.
-_HYPERPARAMS: tuple[tuple[str, tuple[float, float]], ...] = (
-    ("temperature", (0.0, 2.0)),
-    ("top_p", (0.0, 1.0)),
-    ("max_tokens", (1, 32000)),
-    ("frequency_penalty", (-2.0, 2.0)),
-    ("presence_penalty", (-2.0, 2.0)),
-)
-
-
-def introspect_hyperparams(source: Any, component: str) -> list[Parameter]:
-    """Introspect temperature/top_p/max_tokens as attributes of ``source``."""
-    candidates = [
-        bind_attr(
-            source,
-            attr,
-            f"{component}.{attr}",
-            ParameterKind.HYPERPARAM,
-            component=component,
-            bounds=bounds,
-        )
-        for attr, bounds in _HYPERPARAMS
-    ]
-    return [p for p in candidates if p is not None]
+_HYPERPARAMS = SAMPLING_KNOBS + PENALTY_KNOBS
 
 
 def introspect_option_hyperparams(obj: Any, component: str) -> list[Parameter]:
@@ -224,7 +198,7 @@ def client_parameters(obj: Any, component: str, clients: set[int]) -> list[Param
     params: list[Parameter] = []
     if client is not None and id(client) not in clients:
         clients.add(id(client))
-        params.extend(introspect_hyperparams(client, component))
+        params.extend(bind_hyperparams(client, component, _HYPERPARAMS))
         for attr in _MODEL_ATTRS:
             model = bind_attr(
                 client, attr, f"{component}.model", ParameterKind.MODEL, component=component
@@ -259,7 +233,7 @@ def agent_parameters(obj: Any, component: str, clients: set[int]) -> list[Parame
         params.extend(client_parameters(obj, component, clients))
         seen = {p.name for p in params}
         for param in (
-            *introspect_hyperparams(obj, component),
+            *bind_hyperparams(obj, component, _HYPERPARAMS),
             *introspect_option_hyperparams(obj, component),
         ):
             if param.name not in seen:

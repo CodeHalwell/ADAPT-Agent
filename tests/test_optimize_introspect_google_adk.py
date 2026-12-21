@@ -128,9 +128,9 @@ def test_instruction_provider_callable_not_emitted_as_prompt():
 
 
 def test_two_nameless_sub_agents_do_not_collide():
-    # Two sub-agents without a usable ``name`` previously both collapsed to the
-    # component "agent", producing duplicate parameter names. The positional
-    # index in the fallback now keeps them distinct.
+    """Two sub-agents without a usable ``name`` previously both collapsed to the
+    component "agent", producing duplicate parameter names. The positional
+    index in the fallback now keeps them distinct."""
     child_a = FakeLlmAgent(name="", instruction="First nameless child.")
     child_b = FakeLlmAgent(name="", instruction="Second nameless child.")
     parent = FakeLlmAgent(
@@ -203,10 +203,7 @@ def test_predicate_rejects_foreign_frameworks():
     assert adk.predicate(CrewishAgent()) is False
 
 
-# -- real ADK objects ----------------------------------------------------------
-#
-# The fakes above pin the attribute shape; these drive the installed framework
-# so a release that moves a field, or deprecates a knob, fails here.
+# -- real ADK objects, so a release that moves a field or deprecates a knob fails here --
 
 
 def real_adk():
