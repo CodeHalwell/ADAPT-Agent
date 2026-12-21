@@ -121,7 +121,9 @@ reader = LlmAgent(
 Attaching per agent *instead of* the plugin leaves every agent you forgot
 ungoverned. The options (`on_block`, `on_tool_violation`, `approvals`,
 `buffer_stream`, `stream_holdback`, `observer`, `tool_policy`) mean the same in
-both factories. `govern_tools=False` omits the two tool callbacks.
+both factories, as do `refusal_text` and `screen_output=False` (skip the model
+response). `govern_tools=False` omits the two tool callbacks; the plugin's own
+`screen_user_message=False` skips the user message.
 
 ---
 
@@ -354,7 +356,9 @@ The adapter's own screening sees only the boundary. Register the plugin on the
 
 Constructor arguments, all keyword-only and optional: `firewall`, `defense`,
 `policy_enforcer`, `observer`, `middleware`, `agent_id`, `block_on_violation`
-(`False` records instead of raising). Adapter policy rules see
+(`False` records instead of raising), and the limits every adapter shares
+(`run_timeout`, `max_scan_seconds` and others; see
+[Framework Adapters](../adapters.md)). Adapter policy rules see
 `state['messages']` and `state['context']`.
 
 ---
@@ -389,8 +393,11 @@ results.
 Pass `observer=AgentObserver()` to the plugin or callbacks for one span per
 screened call -- operations `google_adk.user_message`, `google_adk.model_request`,
 `google_adk.model_response`, `google_adk.tool_call`, `google_adk.tool_result`,
-each attributed to `"<agent_id>/<adk agent name>"` and closed as `error` on a
-block. The adapter records one `google_adk.run` span. The plugin also keeps its
+and in a live run `google_adk.live_response` and `google_adk.live_event` --
+closed as `error` on a block. The plugin attributes each to
+`"<agent_id>/<adk agent name>"` (the user message, which belongs to no agent, to
+`agent_id`); per-agent callbacks use their `agent_id` as given. The adapter
+records one `google_adk.run` span. The plugin also keeps its
 recent tool decisions on `plugin.decisions` (report-only ones included):
 
 ```python
@@ -504,7 +511,7 @@ the winner back onto the live agent.
 ### What gets introspected for a Google ADK agent
 
 `from adapt_agent.optimization.introspection import detect, introspect`
-recognises an ADK agent and lists its tunable
+recognises an ADK agent, or a `Runner` holding one, and lists its tunable
 `Parameter`s. `detect(agent)` returns `"google_adk"`; `introspect(agent)` returns:
 
 | Attribute | `ParameterKind` | Notes |
@@ -513,10 +520,13 @@ recognises an ADK agent and lists its tunable
 | `model` | `MODEL` | a string id, or a model object's `model` / `model_name` |
 | `generate_content_config.temperature` | `HYPERPARAM` | bounds `(0.0, 2.0)` |
 | `generate_content_config.top_p` | `HYPERPARAM` | bounds `(0.0, 1.0)` |
+| `generate_content_config.top_k` | `HYPERPARAM` | bounds `(1, 40)` |
 | `generate_content_config.max_output_tokens` | `HYPERPARAM` | bounds `(1, 32000)` |
 | `tools` | `TOOL` | drop-one ablation candidates when 2+ tools |
 | `sub_agents` | `ROUTING` | walked **recursively**; nested knobs namespaced under the parent (`coordinator.geo_agent.instruction`) |
 
+Workflow agents (`SequentialAgent` and the like) and a `Workflow`'s graph have no
+prompt of their own; the agents inside them are introspected the same way.
 Cycles and shared/diamond sub-agents are handled (an `id()` visited set), and
 duplicate parameter names are de-duplicated.
 
@@ -617,10 +627,11 @@ For real use, swap in `ClaudeJudge(model="claude-opus-5-5")`, `OpenAIJudge(...)`
 or `GeminiJudge(...)`. Set `adversarial=True` to grade like a harsh critic
 (resistant to reward-hacking) and to surface tougher tool/skill suggestions.
 
-> **Provider note.** Anthropic Opus 4.8/4.7 and Fable 5 reject sampling
-> parameters; the providers omit or clamp them automatically. Temperature bounds
-> declared in optimization are clamped to the provider max with a warning rather
-> than crashing.
+> **Provider note.** Current Anthropic models (Opus from 4.7, Sonnet and Haiku
+> from 5, the Fable and Mythos lines) reject sampling parameters; the judge
+> providers leave them out. Elsewhere a temperature above the provider's maximum
+> is clamped with a warning, and so are temperature bounds declared in a training
+> config.
 
 ### The optimizers
 
@@ -654,7 +665,8 @@ tools/skills, on by default when a judge is present).
 > default) so each stage can sweep all of its parameters.
 
 The winning configuration is applied **in place** on the live components, so the
-very next `run` reflects it. `result.recommendations` are *advisory only* - they
+very next `run` reflects it; when the final check rejects the winner, the agent
+is left as it was. `result.recommendations` are *advisory only* - they
 describe tools/skills the judge thinks would help; nothing is auto-installed.
 
 ### The YAML config path
@@ -673,13 +685,14 @@ The schema (see [`google_adk.train.yaml`](https://github.com/CodeHalwell/ADAPT-A
 - **`target.components`** - named `"module:attribute"` references to the live
   agents to introspect (the same objects the entrypoint runs).
 - **`dataset`** - `path` to `.jsonl`/`.json`/`.csv` (+ optional `input_key` /
-  `expected_key` overrides).
+  `expected_key` overrides, and a `val_path` to verify the winner on).
 - **`judge`** - `provider`, `model`, `adversarial`, `scale`, `pass_threshold`,
-  `criteria`, `metric_name`.
+  `criteria`, `metric_name`, and more.
 - **`metrics`** / **`primary_metric`**.
 - **`optimizer`** - `type` (`default` | `coordinate_ascent` | `grid` | `random` |
   `evolutionary` | `bootstrap_few_shot`), `max_evals`, `min_improvement`, `seed`,
-  `suggest_tools`.
+  `suggest_tools`, and the run limits and verdict settings listed in
+  [Optimization & Evaluation](../optimization.md).
 - **`parameters`** - explicit knobs the framework doesn't auto-expose, each bound
   live to a component attribute via `attr` / `attr_path`.
 
@@ -743,8 +756,9 @@ whose `id` is the id of the *confirmation* call (not the original tool call), in
 the same session.
 
 **"`introspect()` returned an empty list / my `instruction` isn't tunable."**
-Introspection recognises an ADK agent by having both `instruction` and
-`sub_agents`, and exposes only *string* instructions. Declare a custom
+Introspection recognises an `LlmAgent` by having both `instruction` and
+`sub_agents` (and a workflow agent, `Workflow` or `Runner` by its class), and
+exposes only *string* instructions. Declare a custom
 `Parameter` otherwise.
 
 ---

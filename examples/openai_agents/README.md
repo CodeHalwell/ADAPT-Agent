@@ -16,9 +16,10 @@ python examples/openai_agents/05_tool_calls_handoffs_streaming.py
 Each script prints what it ran, what passed, what
 was blocked and why (the `SecurityBlockedError` threat labels), and exits 0. The
 optimization examples print an `OptimizationResult` line such as
-`baseline=0.200, best=0.900, ..., significant=False (p=0.0625, n=4)`: the gain is
-applied, but on a handful of rows no outcome can pass the paired significance
-test, so `improved` stays `False` -- use a larger golden set for a real verdict.
+`train_baseline=0.200, train_best=0.900, ..., significant=False (p=0.0625, n=4)`:
+the gain is applied, but on a handful of rows no outcome can pass the paired
+significance test, so `improved` stays `False` -- use a larger golden set for a
+real verdict.
 
 Each script **guards its framework import**: run it without the SDK installed and
 it prints a friendly install hint and exits with status 0. Install the extra with:
@@ -61,7 +62,7 @@ agents, each carrying a `@function_tool`. The whole system is governed as one
 unit, then optimized whole-system **and** per-agent with `make_default_optimizer`
 (few-shot -> prompts -> models/hparams/routing -> tools/skills) including
 drop-one **tool ablation** and judge-driven new-tool **recommendations**. It also
-runs the same optimization via the declarative config path
+runs a smaller, judge-free optimization via the declarative config path
 (`run_training`); the project-style YAML lives in
 [`openai_agents.train.yaml`](./openai_agents.train.yaml).
 
@@ -78,5 +79,5 @@ resumed through the adapter with `execute({"input": state})`,
 Everywhere an offline runner or `ScriptedModel` is used, swapping in the real SDK
 is a one-line change (drop `model=`; the SDK default is `gpt-5.6-luna`): build `Agent(...)` instances and let the adapter drive them through the
 SDK's `Runner` (`Runner.run_sync(agent, prompt)`), or wrap your own runner that
-calls `Runner.run`. See the commented "go live" snippets at the bottom of
-examples 01 and 02.
+calls `Runner.run`. See the commented "going live" snippet at the bottom of
+example 02.

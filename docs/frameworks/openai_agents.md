@@ -12,7 +12,8 @@ has two halves, both framework-agnostic and import-safe:
   observability pipeline. Nothing here imports the OpenAI SDK at import time.
 - **Train (offline).** Turn any agent or multi-agent system into a tunable search
   space, score it against a golden dataset with metrics or an LLM-as-judge, and
-  let an optimizer find and apply a better configuration in place.
+  let an optimizer find a better configuration and apply it in place unless the
+  final check rejects it.
 
 The five runnable examples referenced throughout live in
 [`examples/openai_agents/`](https://github.com/CodeHalwell/ADAPT-Agent/tree/main/examples/openai_agents/).
@@ -131,7 +132,8 @@ already been read. The SDK has a seam for each of those, and
 
 Every factory takes the same controls — `gate=` (a shared `GovernanceGate`) or
 `firewall=`, `defense=`, `policy_enforcer=`, plus `block_on_violation=`,
-`agent_id=`, `tool_policy=` and `observer=`.
+`agent_id=`, `tool_policy=`, `observer=`, `trusted_roles=` and
+`max_scan_seconds=`.
 
 ```python
 from agents import Agent, Runner
@@ -402,8 +404,9 @@ violated, so what each seam hands it matters:
 
 Pass `observer=AgentObserver()` to any factory for one span per governed model
 call (`openai_agents.model_input` / `model_output`), tool call
-(`openai_agents.tool_call`), tool result (`openai_agents.tool_result`) and
-streamed response (`openai_agents.stream_response`). A refused call is recorded
+(`openai_agents.tool_call`), tool result (`openai_agents.tool_result`), judged
+handoff (`openai_agents.handoff`) and streamed response
+(`openai_agents.stream_response`). A refused call is recorded
 with status `"error"`. Mirroring the SDK's own tracing spans into the observer is
 not provided yet.
 
@@ -475,6 +478,9 @@ that step is skipped. What each one does:
 - **`block_on_violation`** — when `True` (default), a firewall/defense hit or a
   blocking policy rule raises `SecurityBlockedError`. When `False`, threats are
   recorded but the run proceeds (**monitor mode**).
+- **`tool_policy`**, **`run_timeout`**, **`max_payload_chars`**,
+  **`max_scan_seconds`**, **`trusted_roles`** — shared by every adapter; see
+  [Framework Adapters](../adapters.md).
 
 ### The 6-step pipeline, as it applies here
 
@@ -491,7 +497,9 @@ that step is skipped. What each one does:
    `Runner.run_sync(agent, prompt)`; the result text is read off `.final_output`.
    For a plain callable it calls `run(prompt)` directly.
 5. **Post-middleware** — the `Middleware` post-stage may transform the result.
-6. **Output screening** — the `Firewall` scans every string in the result.
+6. **Output screening** — the `Firewall` scans every string the run produced: for
+   a `RunResult`, the final output and each generated item, not your instructions
+   or run context.
 
 ### What `execute()` takes and returns
 
@@ -502,8 +510,9 @@ guarded.execute({"messages": [{"role": "user", "content": "Hello!"}]})
 ```
 
 OpenAI Agents is a *prompt-based* framework, so the adapter derives the prompt
-from the latest user message; a bare list of messages or a plain string also
-work. The return value is the (post-middleware, screened) framework result.
+from the latest user message. A plain string also works, and a bare list of
+messages is passed to the SDK whole, as input items. The return value is
+`{"result": <the framework result>}`, after post-middleware and screening.
 
 ### How blocking works
 
@@ -590,9 +599,10 @@ policy.add_rule(
 ```
 
 - `state['messages']` is the message list; `[0]['content']` is the first user
-  message. The mini-language supports `in`, comparisons, boolean ops, subscripts,
-  and literals — but **no unary minus**, so use non-negative indices (`[0]`, not
-  `[-1]`).
+  message (`[-1]` is the last). The mini-language supports `in`, comparisons,
+  boolean ops, subscripts, and literals — but no function calls, attribute access
+  or unary `not` (see
+  [the safe condition language](../policy.md#the-safe-condition-language)).
 - Only `action="block"` blocks (and only raises when `block_on_violation=True`).
   `action="warn"` records a violation you can read with `policy.get_violations()`.
 - An *unevaluable* condition (it reads a key the state does not carry, or names
@@ -660,19 +670,22 @@ defense, observability, middleware, and trust together in monitor mode.
 ### What gets introspected for OpenAI Agents
 
 `introspect(agent)` (from `adapt_agent.optimization.introspection`) duck-types a
-live `Agent` into tunable `Parameter`s, **recursing through `handoffs`** so a
-whole multi-agent topology is covered. Each agent's parameters are namespaced
+live `Agent` into tunable `Parameter`s, **recursing through `handoffs`** and
+agents exposed as tools (`Agent.as_tool`), so a whole multi-agent topology is
+covered. Each agent's parameters are namespaced
 under a slug of its `name`.
 
 | Agent attribute | Parameter kind | Notes |
 |---|---|---|
 | `instructions` (string) | `PROMPT` | skipped when `instructions` is a *callable* |
+| `handoff_description` (string) | `PROMPT` | what a routing agent reads before delegating here |
 | `model` (string or `Model`) | `MODEL` | reads the id off a `Model` object if needed |
 | `model_settings.temperature` | `HYPERPARAM` | bounds `(0.0, 2.0)` |
 | `model_settings.top_p` | `HYPERPARAM` | bounds `(0.0, 1.0)` |
-| `model_settings.max_tokens` | `HYPERPARAM` | |
+| `model_settings.max_tokens` | `HYPERPARAM` | bounds `(1, 32000)` |
 | `tools` (list) | `TOOL` | drop-one ablation candidates when there are ≥2 tools |
 | `handoffs` (list) | `ROUTING` | the topology itself; recursed into |
+| `tool_description` of a `Handoff` wrapper | `PROMPT` | named `<agent>_handoff.tool_description` |
 
 ```python
 from adapt_agent.optimization.introspection import detect, introspect
@@ -699,9 +712,9 @@ from adapt_agent.optimization import OptimizableAgent
 # single agent — the agent is introspected; `runner` drives it
 target = OptimizableAgent.from_agent(agent, runner=my_runner, name="capitals-agent")
 
-# multi-agent — register every agent so each is tuned individually
+# multi-agent — register the triage agent; its handoffs bring in the specialists
 target = OptimizableAgent.from_components(
-    components={"triage": triage, "geography": geo, "demographics": demo},
+    components={"triage": triage},
     runner=run_system,          # closes over the live agents
     name="triage-team",
 )
@@ -763,7 +776,7 @@ print(harness.evaluate(target, data))
 
 ```python
 # Offline, deterministic — runs with no API key (great for docs/tests/CI):
-judge = LLMJudge(lambda prompt: '{"score": 8, "pass": true, "reasoning": "ok"}')
+judge = LLMJudge(lambda prompt, system=None: '{"score": 8, "pass": true, "reasoning": "ok"}')
 
 # Real providers — convenience subclasses of LLMJudge (use them directly, do not
 # wrap them in another LLMJudge). Keys come from the environment.
@@ -795,11 +808,14 @@ result = CoordinateAscentOptimizer(harness, judge=judge, seed=0).optimize(target
 # Full pipeline: few-shot -> prompts -> models/hparams/routing -> tools/skills:
 result = make_default_optimizer(harness, judge=judge, max_evals=40).optimize(target, data)
 
-print(result.baseline, result.best, result.improvement)
+print(result.baseline_score, result.best_score, result.improvement)
 print(result.best_config)              # applied in place to the live agents
 ```
 
-Other strategies live alongside these: `GridSearchOptimizer`,
+When the final check rejects the winner, `best_config` is empty and the agents are
+left as they were (see [Optimization & Evaluation](../optimization.md)).
+
+Other strategies live alongside these: `ComponentOptimizer`, `GridSearchOptimizer`,
 `RandomSearchOptimizer`, `EvolutionaryOptimizer`, `BootstrapFewShotOptimizer`.
 
 ### Tool/skill ablation and recommendations
@@ -835,7 +851,7 @@ explicit `parameters`. Each component/entrypoint is a `"module:attribute"`
 reference to the **same live objects** your entrypoint runs. A temperature bound
 that exceeds the provider's max is clamped with a warning rather than crashing.
 See [`openai_agents.train.yaml`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/openai_agents/openai_agents.train.yaml)
-for a fully-commented schema; example 04 also builds the equivalent config
+for a fully-commented schema; example 04 also builds a smaller, judge-free config
 in-process so it runs offline.
 
 ---
@@ -877,16 +893,17 @@ guarded.execute(payload, hooks=governance_run_hooks(firewall=firewall))
 ### Optimize the whole system vs each agent individually
 
 Because `introspect(triage)` recurses through `handoffs`, the search space spans
-the triage agent's routing **and** every specialist's prompt/model/tools. Register
-all agents as `components` to tune each one individually under its own namespace:
+the triage agent's routing **and** every specialist's prompt/model/tools, each
+under its own namespace. Register only the triage agent: registering a specialist
+as well binds the same live object twice and doubles the search space:
 
 ```python
 target = OptimizableAgent.from_components(
-    components={"triage": triage, "geography": geography, "demographics": demographics},
+    components={"triage": triage},
     runner=run_system, name="triage-team",
 )
 result = make_default_optimizer(harness, judge=judge, max_evals=24).optimize(target, data)
-# best_config keys look like: "triage.geography.instructions", "geography.tools", ...
+# best_config keys look like: "triage.instructions", "triage.geography.tools", ...
 ```
 
 `examples/openai_agents/04_multi_agent_and_training.py` shows the whole flow
@@ -894,8 +911,9 @@ end-to-end, offline.
 
 ### Handoff / sub-agent gotchas
 
-- A `handoffs` entry may be a bare `Agent` *or* a `Handoff` wrapper. Only entries
-  that look like agents (have `instructions`) are recursed into for tuning.
+- A `handoffs` entry may be a bare `Agent` *or* a `Handoff` wrapper. For a wrapper,
+  its `tool_description` is tunable and the agent behind it is reached through a
+  private SDK reference; if that is missing, declare the agent's knobs yourself.
 - Cyclic handoff graphs are safe: introspection tracks visited object ids.
 - `instructions` is only tuned as a `PROMPT` when it is a **plain string**. If you
   pass a *callable* that computes instructions dynamically, it is left untouched —
@@ -930,11 +948,11 @@ The SDK wraps exceptions from a function tool's hooks. The run did abort;
 callable `needs_approval` and asks every time.
 
 **“My policy rule never fires.”** The adapter evaluates rules against the request
-state, so reference `state[...]`, not `message[...]`. And remember: no unary minus
-in the expression language — use `state['messages'][0]['content']`, not `[-1]`.
+state, so reference `state[...]`, not `message[...]`: `state['messages'][0]` is the
+first message, `state['messages'][-1]` the last.
 
-**“The optimizer reports `improvement=+0.000`.”** Either no candidate beat the
-baseline, or the knob you care about is not a real search space. Strings become
+**“The optimizer reports `train_improvement=+0.000`.”** Either no candidate beat the
+baseline, the final check rejected the one that did, or the knob you care about is not a real search space. Strings become
 candidates via the judge's prompt rewrites (needs a `judge=`); tool lists need ≥2
 tools for drop-one ablation (or supply `candidate_tools=`); numeric knobs need
 `bounds`.
@@ -942,14 +960,15 @@ tools for drop-one ablation (or supply `candidate_tools=`); numeric knobs need
 **“A read-only / frozen attribute.”** A setter that fails on a frozen attribute is
 skipped rather than crashing the optimize run.
 
-**“Sampling params get dropped.”** Anthropic Opus 4.8 / 4.7 / Fable 5 reject
-sampling params; providers omit or clamp `temperature`/`top_p` accordingly, with a
-warning, so a config that names them still runs.
+**“Sampling params get dropped.”** Current Anthropic models (Opus from 4.7, Sonnet
+and Haiku from 5, the Fable and Mythos lines) reject sampling params; the judge
+providers leave them out, and clamp a `temperature` above another provider's
+maximum with a warning, so a config that names them still runs.
 
 **“Can I run `execute()` inside a running event loop?”** The adapter drives async
 frameworks synchronously by awaiting coroutines. Inside an already-running loop it
-raises a clear `AdapterError` pointing you at the SDK's native async API
-(`await Runner.run(...)`).
+raises a clear `AdapterError`; use `await guarded.aexecute(...)` there, which runs
+the same pipeline.
 
 ---
 

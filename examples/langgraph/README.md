@@ -39,10 +39,12 @@ python examples/langgraph/05_tool_governance_middleware.py
 
 Each script prints what it ran, what passed, what
 was blocked and why (the `SecurityBlockedError` threat labels), and exits 0. The
-optimization examples print an `OptimizationResult` line such as
-`baseline=0.200, best=0.900, ..., significant=False (p=0.0625, n=4)`: the gain is
-applied, but on a handful of rows no outcome can pass the paired significance
-test, so `improved` stays `False` -- use a larger golden set for a real verdict.
+optimization examples print the improvement; 03 prints the whole
+`OptimizationResult`, with
+`train_baseline=0.200, train_best=0.900, ..., significant=False (p=0.0625, n=4)`:
+the gain is applied, but on a handful of rows no outcome can pass the paired
+significance test, so `improved` stays `False` -- use a larger golden set for a
+real verdict.
 
 See [`langgraph.train.yaml`](langgraph.train.yaml) for the file-based declarative
 training config, and [`docs/frameworks/langgraph.md`](../../docs/frameworks/langgraph.md)
