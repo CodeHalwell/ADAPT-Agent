@@ -233,8 +233,7 @@ class Hooks:
             (``"mcp__github__*"``). ``None`` (the default) means every tool.
     """
 
-    #: The tools this object's tool hooks run for: a glob, a sequence of
-    #: globs, or ``None`` for every tool. A subclass may set it here.
+    #: The tools the tool hooks run for: a glob, globs, or ``None`` for all; a subclass may set it.
     tools: str | Sequence[str] | None = None
 
     def __init__(
@@ -281,8 +280,7 @@ class Hooks:
         return patterns is None or any(fnmatch.fnmatchcase(tool_name, p) for p in patterns)
 
     def _fn(self, label: str) -> Callable[..., Any] | None:
-        # ``getattr`` with a default: a subclass that never called
-        # ``super().__init__()`` has no ``_fns``.
+        # A subclass that never called ``super().__init__()`` has no ``_fns``.
         return getattr(self, "_fns", {}).get(label)
 
     def before_model(self, ctx: HookContext, request: ModelRequest) -> Any:
@@ -452,9 +450,7 @@ async def run_before_model(
                 f"{hook!r}.before_model must return a ModelResponse or None, "
                 f"not {type(answer).__name__}"
             )
-        # Not the provider's answer to this call, so no payload in it is the
-        # provider's own: its text and tool-call blocks are rebuilt from their
-        # fields, which are what the gate checks.
+        # Not the provider's answer, so its blocks are rebuilt from the fields the gate checks.
         return settled(answer, copy.deepcopy(answer), returned=())
     return None
 
@@ -467,8 +463,7 @@ async def run_after_model(
     Each hook is given its own copy of the response so far.
     """
     original = response
-    # The provider's own blocks as they came, copied: its payloads are mutable,
-    # and a hook may have kept a reference to one some other way.
+    # Copied: the payloads are mutable, and a hook may hold a reference to one.
     returned = [copy.deepcopy(block) for block in native(original.content)]
     for hook in hooks:
         answer = await settle(hook.after_model(ctx, copy.deepcopy(response)))

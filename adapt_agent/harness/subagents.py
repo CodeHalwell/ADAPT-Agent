@@ -80,10 +80,7 @@ if TYPE_CHECKING:
     from adapt_agent.harness.agent import Agent
     from adapt_agent.harness.result import RunResult
 
-#: How deep sub-agents may nest: a top-level run is at depth 0, the runs of its
-#: sub-agents at 1, and so on. A sub-agent call from a run at this depth is not
-#: run (the model is told why), which stops a cycle made after the agents were
-#: built.
+#: How deep sub-agents nest (a top-level run is 0); a deeper call is not run, so no cycle loops.
 MAX_DEPTH = 5
 
 #: The arguments of an agent tool: the task, as text.

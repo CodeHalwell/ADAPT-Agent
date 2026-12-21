@@ -33,9 +33,7 @@ RUN_STOP_REASONS = frozenset(
     }
 )
 
-#: The kinds of :attr:`PendingCall.kind`: a call the gate says needs a
-#: person's approval, and a call to a deferred tool, which a person (or a job
-#: elsewhere) answers.
+#: The kinds of :attr:`PendingCall.kind`: waiting for approval, or for a deferred tool's result.
 APPROVAL = "approval"
 DEFERRED = "deferred"
 
@@ -299,9 +297,7 @@ class RunResult:
     pending: tuple[PendingCall, ...] = ()
     checkpoint: Checkpoint | None = dataclasses.field(default=None, repr=False, compare=False)
 
-    #: Lets ``adapt_agent.optimization.extractors`` recognise a run result
-    #: without importing the harness. A plain dataclass would otherwise be read
-    #: as a declared structured output and come back whole.
+    #: Marks a run result for the extractors, which read a plain dataclass as structured output.
     _adapt_harness_result: ClassVar[bool] = True
 
     def __str__(self) -> str:
