@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
-from typing import Any, ClassVar
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from adapt_agent.core.governance import ToolDecision
 from adapt_agent.core.messages import Message, messages_to_dicts
@@ -11,6 +12,9 @@ from adapt_agent.harness.tools import to_jsonable
 from adapt_agent.optimization.extractors import Trajectory
 from adapt_agent.optimization.providers import TokenUsage
 from adapt_agent.security.taint_tracker import TaintLevel
+
+if TYPE_CHECKING:
+    from adapt_agent.harness.resume import Checkpoint
 
 #: Every value :attr:`RunResult.stop_reason` can take.
 RUN_STOP_REASONS = frozenset(
@@ -24,8 +28,15 @@ RUN_STOP_REASONS = frozenset(
         "timeout",
         "budget",
         "invalid_output",
+        "awaiting_approval",
     }
 )
+
+#: The kinds of :attr:`PendingCall.kind`: a call the gate says needs a
+#: person's approval, and a call to a deferred tool, which a person (or a job
+#: elsewhere) answers.
+APPROVAL = "approval"
+DEFERRED = "deferred"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -104,6 +115,47 @@ class Summary:
         return {"turn": self.turn, "text": self.text, "replaced": messages_to_dicts(self.replaced)}
 
 
+@dataclasses.dataclass(frozen=True)
+class PendingCall:
+    """A tool call a paused run is waiting on (see :mod:`adapt_agent.harness.resume`).
+
+    Attributes:
+        id: The call's id: what ``decisions=`` or ``results=`` names it by.
+        name: The tool's name.
+        arguments: The arguments the gate checked (after any ``before_tool``
+            hooks), as JSON data. A call approved on resume is checked again
+            with these, and runs with them.
+        kind: ``"approval"``: the gate says the call needs a person's
+            approval (``Agent(approve=DEFER)``). ``"deferred"``: a call to a
+            tool made with ``deferred=True``, which the gate has passed and a
+            person, or a job elsewhere, answers.
+        reason: For an approval, the gate's reason, as the model would be
+            told it (the tool's name and the threat labels, never the
+            arguments); ``None`` for a deferred call.
+        threats: For an approval, the gate's threat labels.
+    """
+
+    id: str
+    name: str
+    arguments: Mapping[str, Any]
+    kind: str
+    reason: str | None = None
+    threats: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "id": self.id,
+            "name": self.name,
+            "arguments": to_jsonable(dict(self.arguments)),
+            "kind": self.kind,
+        }
+        if self.reason is not None:
+            out["reason"] = self.reason
+        if self.threats:
+            out["threats"] = list(self.threats)
+        return out
+
+
 @dataclasses.dataclass
 class RunResult:
     """The outcome of :meth:`Agent.run <adapt_agent.harness.Agent.run>`.
@@ -136,7 +188,9 @@ class RunResult:
             ``"budget"`` (the agent's :class:`~adapt_agent.harness.budget.Budget`
             was spent) or ``"pause_turn"`` (too many paused turns);
             ``"invalid_output"`` when no typed answer was accepted within the
-            agent's ``output_retries``.
+            agent's ``output_retries``; ``"awaiting_approval"`` when the run
+            paused for the calls in :attr:`pending` (see
+            :mod:`adapt_agent.harness.resume`).
         model: The model that answered (the last turn).
         run_id: A unique id for the run (also the trace id).
         duration_s: Wall-clock seconds.
@@ -157,6 +211,15 @@ class RunResult:
             its history came from.
         taint_sources: The names of the tools whose results tainted it, in
             the order they first did; never any of the content.
+        pending: For a paused run (``stop_reason="awaiting_approval"``), the
+            calls it is waiting on (:class:`PendingCall`), in call order;
+            empty otherwise. :attr:`output` is then ``""`` and :attr:`messages`
+            end at the last turn every call of which was answered.
+        checkpoint: For a paused run, its state, to carry it on with
+            :meth:`Agent.resume <adapt_agent.harness.Agent.resume>` (a
+            :class:`~adapt_agent.harness.resume.Checkpoint`); ``None``
+            otherwise, and in a copy a stream or a run log is given. It is the
+            replay record, so it holds what the gate kept from view.
     """
 
     output: str
@@ -176,6 +239,8 @@ class RunResult:
     fallback_calls: int = 0
     taint_level: TaintLevel = TaintLevel.UNTAINTED
     taint_sources: tuple[str, ...] = ()
+    pending: tuple[PendingCall, ...] = ()
+    checkpoint: Checkpoint | None = dataclasses.field(default=None, repr=False, compare=False)
 
     #: Lets ``adapt_agent.optimization.extractors`` recognise a run result
     #: without importing the harness. A plain dataclass would otherwise be read
@@ -196,8 +261,9 @@ class RunResult:
         return self.taint_level is not TaintLevel.UNTAINTED
 
     def to_record(self) -> dict[str, Any]:
-        """The run as JSON-safe data, for a JSONL log."""
-        return {
+        """The run as JSON-safe data, for a JSONL log. A paused run's record
+        adds ``"pending"``; the checkpoint is never part of it."""
+        record: dict[str, Any] = {
             "run_id": self.run_id,
             "agent": self.agent,
             "model": self.model,
@@ -223,6 +289,17 @@ class RunResult:
             "summaries": [summary.to_dict() for summary in self.summaries],
             "data": to_jsonable(self.data),
         }
+        if self.pending:
+            record["pending"] = [call.to_dict() for call in self.pending]
+        return record
 
 
-__all__ = ["RUN_STOP_REASONS", "GateVerdict", "RunResult", "Summary"]
+__all__ = [
+    "APPROVAL",
+    "DEFERRED",
+    "RUN_STOP_REASONS",
+    "GateVerdict",
+    "PendingCall",
+    "RunResult",
+    "Summary",
+]

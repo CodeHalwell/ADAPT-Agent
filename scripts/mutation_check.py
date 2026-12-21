@@ -221,6 +221,8 @@ _TESTS_HARNESS_TAINT = _tests("harness_taint")
 _TESTS_HARNESS_MEET = _tests(
     "harness_integration", "harness_subagents", "harness_taint", "harness_optimize"
 )
+# Pausing, deferred tools, checkpoints and resuming.
+_TESTS_HARNESS_RESUME = ("tests/test_harness_resume.py",)
 _TESTS_PROVIDER_CONTRACTS = _tests("provider_sdk_contracts", "optimize_providers")
 _TESTS_LANGGRAPH = _binding_tests("langgraph")
 _TESTS_CREWAI = _binding_tests("crewai")
@@ -3118,6 +3120,57 @@ MUTANTS: tuple[Mutant, ...] = (
         "",
         "a run that raises logs the taint it had reached, as a finished run's record does",
         tests=_TESTS_HARNESS_MEET,
+    ),
+    # -------------------------------------------------- pausing and resuming
+    Mutant(
+        "harness-resume-deferred-result-unchecked",
+        _HARNESS_LOOP,
+        "return await self._finish(call, tool, self._given[call.id], span, held)",
+        "return ToolResultBlock(call.id, str(self._given[call.id])), "
+        "self._given[call.id], call, True",
+        "a deferred result given on resume goes through the hooks and the result check",
+        tests=_TESTS_HARNESS_RESUME,
+    ),
+    Mutant(
+        "harness-resume-decision-not-pending-accepted",
+        "adapt_agent/harness/resume.py",
+        "    unknown = [key for key in decisions if key not in approvals]\n",
+        "    unknown: list[Any] = []\n",
+        "a decision for a call the run is not waiting on is refused before anything runs",
+        tests=_TESTS_HARNESS_RESUME,
+    ),
+    Mutant(
+        "harness-checkpoint-call-unanswered",
+        _HARNESS_LOOP,
+        "            message = response.to_message()\n            self.messages.append(message)\n",
+        "            message = response.to_message()\n            self.messages.append(message)\n"
+        "            await self._save()\n",
+        "a checkpoint is written only where every tool call in the history has its answer",
+        tests=_TESTS_HARNESS_RESUME,
+    ),
+    Mutant(
+        "harness-resume-approved-call-unchecked",
+        _HARNESS_LOOP,
+        "checked = await self.gate.acheck_tool_call(",
+        "checked = waiting.decision or await self.gate.acheck_tool_call(",
+        "an approved call is checked by the gate again before it runs on resume",
+        tests=_TESTS_HARNESS_RESUME,
+    ),
+    Mutant(
+        "harness-defer-without-defer-pauses",
+        _HARNESS_LOOP,
+        "self.defer = agent.approve is DEFER and self._can_pause()",
+        "self.defer = self._can_pause()",
+        "without approve=DEFER, an ask with no approver is refused, never paused",
+        tests=_TESTS_HARNESS_RESUME,
+    ),
+    Mutant(
+        "harness-subagent-pauses",
+        _HARNESS_LOOP,
+        "        return self.parent is None\n",
+        "        return True\n",
+        "a sub-agent's run never pauses: its asks are refused and its deferred calls not run",
+        tests=_TESTS_HARNESS_RESUME,
     ),
     Mutant(
         "harness-filestore-link-followed",

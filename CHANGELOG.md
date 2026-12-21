@@ -212,6 +212,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     succeeds. `session.fork(at=...)` copies the conversation up to a number of
     messages, refusing a point between a tool call and its answer, and keeps
     the hidden text marks, the state and the whole conversation's taint.
+  - **Pausing and resuming** (`approve=DEFER`, `@tool(deferred=True)`,
+    `checkpoints=`, `agent.resume()`). Under `DEFER`, a call the gate says
+    needs approval waits for a person instead of being refused, and a
+    deferred tool's call waits for its result once the gate has passed it:
+    the turn's other calls are answered, and the run ends with
+    `stop_reason="awaiting_approval"` and `RunResult.pending`.
+    `agent.resume(paused, decisions=..., results=...)` carries it on as the
+    same run, with its counters, spend, budget and taint; anything but an
+    answer for exactly the waiting calls raises `ValueError` before anything
+    runs. The restored history is screened again, an approved call is
+    checked by the gate again with the arguments it was paused with, and a
+    deferred result goes through the `after_tool` hooks and the result
+    check. With a `Store`, a run keeps a JSON checkpoint at each turn
+    boundary, so a run that fails, or pauses, can be resumed from it in
+    another process by a new agent. Sub-agents never pause.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,

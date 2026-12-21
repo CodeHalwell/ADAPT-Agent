@@ -138,6 +138,7 @@ Options:
 | `timeout=` | Seconds the call may take. A tool that runs over is reported to the model as timed out. |
 | `parallel_safe=True` | The tool only reads, so calls to it that come one after another in a turn may run at the same time (see [Running tools concurrently](#running-tools-concurrently)). |
 | `untrusted=True` | The tool's results are untrusted content, such as a web page or an email: once one reaches the model, the run is tainted, and policy rules can see it (see [Taint tracking](#taint-tracking)). |
+| `deferred=True` | The tool is answered from outside the run, by a person or a job elsewhere: once the gate passes a call to it, the run pauses for its result (see [deferred tools](#deferred-tools)). |
 | `enabled=False` | Puts the tool in the agent's pool: it is not offered until `<name>.tools` switches it on (see [The search space](#the-search-space)). |
 
 **Arguments are validated before anything else.** The model's arguments are
@@ -211,7 +212,9 @@ policy rule with `action="ask"`) goes to `approve`:
 - a function `(decision, call) -> bool`, sync or async, which can look at
   `call.name` and `call.arguments`;
 - `True`, to approve every such call;
-- `None` or `False` (the default), to refuse them.
+- `None` or `False` (the default), to refuse them;
+- `DEFER`, to pause the run until a person decides (see
+  [pausing and resuming](#pausing-and-resuming)).
 
 Only a returned `True` approves. Anything else, including an approver that
 raises, refuses the call. An ask with no approver is refused.
@@ -610,6 +613,7 @@ few-shot text, so the part that stays the same from run to run comes first.
 | `timeout` | `max_seconds` passed. A tool still running is answered as timed out. |
 | `budget` | The run spent its [budget](#budgets). The tool calls in the reply that spent it were answered without running. |
 | `pause_turn` | The provider paused more than `max_pause_turns` times in a row (default 5). Shorter pauses are resumed automatically. |
+| `awaiting_approval` | The run is waiting for a person: a decision on a call (`approve=DEFER`) or a deferred tool's result. `pending` lists the calls; `agent.resume` carries the run on (see [pausing and resuming](#pausing-and-resuming)). |
 | `invalid_output` | The agent has an `output_type`, and no answer was accepted within `output_retries` retries (see [typed output](#typed-output)). |
 | `error` | In a [run log](#run-logs) only: the run raised, so there is no `RunResult`. |
 
@@ -768,6 +772,7 @@ trace.
 | `fallback_calls` | Model calls a [fallback](#retries-and-fallbacks) answered; `0` when the agent's own provider answered every one. |
 | `taint_level`, `taint_sources`, `tainted` | What untrusted content the model has read: the `TaintLevel`, and the names of the tools whose results tainted the run (see [taint tracking](#taint-tracking)). |
 | `run_id`, `duration_s`, `agent` | As named. `run_id` is also the trace id. |
+| `pending`, `checkpoint` | For a [paused run](#pausing-and-resuming): the calls it waits on, and the state to resume it from. Empty and `None` otherwise. |
 
 `result.to_record()` gives the same as JSON-safe data, for logging.
 
@@ -975,7 +980,8 @@ blocks becomes `TextWithheld` and the run carries on (with
 `on_block="raise"`, it raises).
 
 Every tool call gets exactly one `ToolFinished`: refused, failed and withheld
-ones included, and calls a limit or a refusal stopped from running. A call
+ones included, and calls a limit or a refusal stopped from running (a call a
+run [waits on](#pausing-and-resuming) gets none in that stream). A call
 that did not run is shown by its name and id only, since the gate never passed
 its arguments. The call an event carries is a copy, so editing it (to redact a
 log line, say) changes neither what runs nor what is recorded. Errors are
@@ -1212,6 +1218,187 @@ print(len(session.messages), len(retry.messages))  # 4 4
   keeps it in the same store under that key, saved at once. A key the store
   already holds is refused.
 - A session cannot fork while a run is going (`SessionBusyError`).
+
+---
+
+## Pausing and resuming
+
+A run can stop part-way, wait for a person, and carry on later as the same
+run, in this process or in another one. The same mechanism serves a call that
+needs a person's approval, a tool a person answers, and a run that failed
+part-way.
+
+### Waiting for approval
+
+With `approve=DEFER`, a call the gate says needs approval is not run: it
+waits. The turn's other calls are handled as usual, and the run ends with
+`stop_reason="awaiting_approval"`. `agent.resume` carries it on once a person
+has decided.
+
+```python
+from adapt_agent.core import GovernanceGate, ToolPolicy
+from adapt_agent.harness import DEFER, Agent, ScriptedProvider, tool
+from adapt_agent.harness.testing import call_tool, reply, tool_calls
+
+
+@tool
+def refund(order_id: str) -> str:
+    """Refund an order."""
+    return f"refunded {order_id}"
+
+
+agent = Agent(
+    model=ScriptedProvider(
+        [
+            tool_calls(call_tool("refund", {"order_id": "1042"}, id="call_1")),
+            reply("Order 1042 is refunded."),
+        ]
+    ),
+    tools=[refund],
+    gate=GovernanceGate(tool_policy=ToolPolicy(require_approval=["refund"])),
+    approve=DEFER,
+)
+paused = agent.run("Refund order 1042")
+print(paused.stop_reason)  # awaiting_approval
+call = paused.pending[0]
+print(call.name, call.arguments, call.kind)  # refund {'order_id': '1042'} approval
+
+done = agent.resume(paused, decisions={call.id: True})
+print(done.output, done.run_id == paused.run_id)
+```
+
+`paused.pending` holds one `PendingCall` for each call the run waits on, in
+call order: its `id`, `name`, the `arguments` the gate checked, its `kind`
+(`"approval"` or `"deferred"`), and for an approval the gate's `reason` and
+`threats`. A paused result's `output` is empty, and its `messages` end at the
+last finished turn, where every call has its answer; the paused turn is kept
+in `paused.checkpoint`. Without `DEFER` nothing changes: an ask with no
+approver is still refused.
+
+What resuming does:
+
+- `decisions=` must name exactly the calls waiting for approval, each with
+  `True` or `False`, and `results=` exactly the deferred calls. A call left
+  out, an id that names no such call, a decision for a deferred call, or a
+  decision that is not a bool raises `ValueError` before anything runs.
+- The restored history, with the answers the paused turn already has, goes
+  through the gate's input check again, as a session's does, since it came
+  from outside the process.
+- The calls the run waited on are answered first, in call order, before the
+  next model call; the budget and the time limit are checked before each. An
+  approved call goes through the gate's call check again, with the arguments
+  it was paused with and the run's state now: a call the gate now blocks stays
+  blocked, and the person's decision stands in for the approver only where the
+  gate still asks (its verdict has `approved=True`). A denied call is answered
+  as not approved, as a refused call is (`approved=False`).
+- It is the same run: the run id, turns, tool calls, spend and taint carry
+  on, and the result covers all of it. `max_turns`, `max_tool_calls` and the
+  budget cover the whole run; `max_seconds` bounds each stretch on its own, so
+  time spent waiting for a person is not counted, and `duration_s` adds up the
+  stretches.
+- The agent must be the one that ran it: the same name, offering the tools
+  the run waits on (`ValueError` otherwise). Its system prompt, model and
+  instructions are as they are now; the instructions run again, with the
+  `deps=` given to `resume`.
+
+A limit reached in the turn that would pause (the tool-call limit, say)
+answers the calls that would wait as not run, and the run ends at the limit
+instead. So does a call with no id of its own (an empty one, or one another
+waiting call in the turn has), since no decision could name it.
+
+### Deferred tools
+
+A tool marked `deferred=True` is answered from outside the run: by a person,
+or a job elsewhere. Its function is never called. The gate checks each call
+to it as usual; once the call passes (an approval included), it waits with
+`kind="deferred"`, and the run pauses the same way. Resume it with
+`results={call_id: value}`: the value goes through the `after_tool` hooks and
+the gate's result check (a withheld result is answered as withheld), raises
+the run's taint if the tool is untrusted, and is cut to
+`max_tool_result_chars`, as any tool's result is.
+
+```python
+from adapt_agent.harness import Agent, ScriptedProvider, tool
+from adapt_agent.harness.testing import call_tool, reply, tool_calls
+
+
+@tool(deferred=True)
+def ask_manager(question: str) -> str:
+    """Ask the duty manager. They answer later."""
+
+
+agent = Agent(
+    model=ScriptedProvider(
+        [
+            tool_calls(call_tool("ask_manager", {"question": "Waive the fee?"}, id="q1")),
+            reply("The fee is waived."),
+        ]
+    ),
+    tools=[ask_manager],
+)
+paused = agent.run("Can the late fee on order 1042 be waived?")
+done = agent.resume(paused, results={"q1": "Yes, waive it."})
+print(done.output)
+```
+
+Under `approve=DEFER`, a deferred call that needs approval waits twice: first
+for the decision, then, once approved and passed by the gate again, for its
+result. With an approver in the process, it waits once.
+
+### Checkpoints
+
+`Agent(checkpoints=store)` takes any `Store`: an object with `put`, `get`,
+`delete` and `keys` (`MemoryStore` keeps them in this process). Before each
+model call after the first, where every tool call in the history has its
+answer, the run puts its state under `"checkpoints/<run_id>"`, and a paused
+run puts its paused state there too. A run that finishes deletes it. A run
+that raises keeps the last one, with its spend, duration and taint brought up
+to date, so `agent.resume(agent.load_checkpoint(run_id))` carries the run on
+from its last finished turn. The turn the failure cut off is asked of the
+model again; what it spent still counts against the budget. A tool call that
+was running when the process died is in no checkpoint, so it may be asked for,
+and run, again.
+
+The store is called on a worker thread. If a put fails, the run fails with
+it: a run asked to keep checkpoints does not carry on without them. A delete
+that fails is logged as a warning, and the result returned.
+
+A checkpoint is JSON data, with `format` and `version` fields:
+`paused.checkpoint.to_record()` can be kept in any store and resumed in
+another process, by a new `Agent` built the same way (`agent.resume(record,
+...)`, or `load_checkpoint` from its own store). **A checkpoint is trusted
+input**, as a saved session is: it holds the conversation as the model wrote
+it, text the gate withheld included (marked, so no copy a resumed run shows
+holds it). Keep it where only your application can write to it. It never
+holds the run's `deps`.
+
+### Streams, run logs and traces
+
+An agent that can pause (`approve=DEFER`, or a deferred tool) streams only
+with a checkpoint store; `astream` raises `ValueError` otherwise. The paused
+result in `RunFinished` carries `pending` but no checkpoint, since that holds
+what the gate kept from view: `agent.resume(event.result, ...)` finds the
+paused state in the agent's store by the run's id, and returns its result
+without what the gate kept from view, as a stream would. A call that waits
+gets no `ToolFinished` in that stream. A resumed run is not streamed.
+
+Each stretch of a run writes one record to the [run log](#run-logs), under
+the same run id: a paused one has `stop_reason="awaiting_approval"` and a
+`pending` list, and the last covers the whole run. Each stretch has a trace
+of its own: the first's id is the run id, and each resumed stretch's is
+`<run_id>-<n>`, with the run id and `resumed` in its metadata.
+
+A [sub-agent's](#sub-agents) run never pauses. Under `DEFER` (its own or its
+parent's), a call its gate asks about is refused, as with no approver, and a
+call to a deferred tool is answered as not run. A [session](#sessions) keeps
+a paused run's messages up to its last finished turn, and `session.last` is
+the paused result, checkpoint included; carry the run on with
+`agent.resume(session.last, ...)`, which does not move the session on.
+
+Resume a paused state once. Each resume carries the run on from the state it
+is given, so resuming the same `RunResult` or record twice runs its calls
+twice; a paused result a stream yielded is the exception, since its state is
+found in the store, which a resume updates.
 
 ---
 

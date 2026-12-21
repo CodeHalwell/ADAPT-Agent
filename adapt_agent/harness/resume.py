@@ -1,0 +1,737 @@
+"""Carrying a run on: waiting for approval, deferred tools, checkpoints and resume.
+
+A run can stop part-way and carry on later, in this process or in another one,
+as the same run: the same run id, its counters, spend and taint carried on. One
+mechanism serves three uses.
+
+**Waiting for approval** is opt-in, with ``Agent(approve=DEFER)``. A call the
+gate says needs a person's approval is then not run: it waits. The turn's other
+calls are handled as usual, and the run ends with
+``stop_reason="awaiting_approval"`` and :attr:`RunResult.pending
+<adapt_agent.harness.result.RunResult.pending>`. Without ``DEFER``, a gate
+``ask`` with no approver is still refused::
+
+    paused = agent.run("Refund order 1042")
+    paused.pending  # (PendingCall(id=..., name='refund', kind='approval', ...),)
+    done = agent.resume(paused, decisions={paused.pending[0].id: True})
+
+**Deferred tools** (``Tool(deferred=True)``, ``@tool(deferred=True)``) are
+answered by a person, or a job elsewhere. The gate checks the call as usual;
+once it passes, the call waits with ``kind="deferred"``, and the run ends the
+same way. It resumes with ``results={call_id: value}``, and the value goes
+through the ``after_tool`` hooks and the gate's result check like any tool's
+result.
+
+**Checkpoints.** ``Agent(checkpoints=store)`` takes any
+:class:`~adapt_agent.harness.stores.Store`. Before each model call after the
+first, where every tool call in the history has its answer, the run puts its
+state under ``"checkpoints/<run_id>"``. A run that raises keeps it, so
+``agent.resume(agent.load_checkpoint(run_id))`` carries the run on from its
+last finished turn.
+
+What resuming does:
+
+* ``decisions=`` must name exactly the calls waiting for approval, each with
+  ``True`` or ``False``, and ``results=`` exactly the deferred calls. Anything
+  else raises ``ValueError`` before anything runs.
+* The restored history goes through the gate's input check again, as a
+  session's history does on every run, since the state came from outside the
+  process.
+* Each approved call is checked by the gate again, with the arguments it was
+  paused with: a call the gate now blocks stays blocked, and the person's
+  decision stands in for the approver only where the gate still asks. A
+  denied call is answered as not approved, as a refused call is.
+* A deferred call's value is capped by ``max_tool_result_chars`` and raises
+  the run's taint if its tool is untrusted, once the result check has passed
+  it.
+* ``max_turns``, ``max_tool_calls`` and the budget cover the whole run, across
+  every resume. ``max_seconds`` bounds each stretch of it on its own: time
+  spent waiting for a person is not counted.
+
+**A checkpoint is trusted input.** It holds the conversation as the model
+wrote it (the replay record a saved session keeps, text the gate withheld
+included), so keep a store where only your application can write to it. It
+never holds the run's ``deps``.
+"""
+
+from __future__ import annotations
+
+import copy
+import dataclasses
+import math
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any
+
+from adapt_agent.core.governance import ToolDecision
+from adapt_agent.core.messages import Message, ToolResultBlock, ToolUseBlock, block_from_dict
+from adapt_agent.harness._redaction import restore, to_marks
+from adapt_agent.harness.result import APPROVAL, DEFERRED, GateVerdict, PendingCall, Summary
+from adapt_agent.harness.stores import check_key, decode, encode
+from adapt_agent.harness.taint import Carried, from_data, to_data
+from adapt_agent.harness.tools import to_jsonable
+from adapt_agent.optimization.extractors import ToolCall
+from adapt_agent.optimization.providers import TokenUsage
+
+if TYPE_CHECKING:
+    from adapt_agent.harness.agent import Agent
+
+#: The ``format`` field of a checkpoint record.
+CHECKPOINT_FORMAT = "adapt-agent.checkpoint"
+#: The version of the checkpoint record this release writes and reads.
+CHECKPOINT_VERSION = 1
+#: The start of the key a run's checkpoint is kept under in a store.
+CHECKPOINT_PREFIX = "checkpoints/"
+
+#: The stop reason of a run that paused for the calls in ``RunResult.pending``.
+AWAITING_APPROVAL = "awaiting_approval"
+
+
+class _Defer:
+    """The type of :data:`DEFER`."""
+
+    _instance: _Defer | None = None
+
+    def __new__(cls) -> _Defer:
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+        return cls._instance
+
+    def __repr__(self) -> str:
+        return "DEFER"
+
+    def __reduce__(self) -> str:
+        return "DEFER"
+
+
+#: ``Agent(approve=DEFER)``: a call the gate says needs approval waits for a
+#: person's decision, and the run pauses with ``stop_reason="awaiting_approval"``.
+DEFER = _Defer()
+
+
+def checkpoint_key(run_id: str) -> str:
+    """The store key a run's checkpoint is kept under: ``"checkpoints/<run_id>"``."""
+    return check_key(f"{CHECKPOINT_PREFIX}{run_id}")
+
+
+# -- the record ----------------------------------------------------------------------
+
+
+@dataclasses.dataclass
+class Waiting:
+    """A call a run is waiting on. Internal.
+
+    Attributes:
+        call: The call as the gate checked it (the id and name the model
+            gave, the arguments the ``before_tool`` hooks settled on).
+        kind: :data:`~adapt_agent.harness.result.APPROVAL` or
+            :data:`~adapt_agent.harness.result.DEFERRED`.
+        decision: The gate's verdict on the call: the ``ask`` for an approval.
+        place: Its place among the paused turn's tool calls.
+        slot: Its place in the run's trajectory, held for it.
+    """
+
+    call: ToolUseBlock
+    kind: str
+    decision: ToolDecision
+    place: int = -1
+    slot: int = -1
+
+    def pending(self) -> PendingCall:
+        """The call as :attr:`RunResult.pending <adapt_agent.harness.result.RunResult.pending>` shows it."""
+        approval = self.kind == APPROVAL
+        return PendingCall(
+            id=self.call.id,
+            name=self.call.name,
+            arguments=copy.deepcopy(dict(self.call.arguments)),
+            kind=self.kind,
+            reason=self.decision.reason if approval else None,
+            threats=tuple(self.decision.threats) if approval else (),
+        )
+
+
+@dataclasses.dataclass
+class Paused:
+    """The turn a run paused in. Internal.
+
+    Attributes:
+        message: The model's turn, whose calls are being answered.
+        answers: One entry per call in it, in order: the answer given, or
+            ``None`` for a call that is waiting.
+        waiting: The calls waiting, in call order.
+    """
+
+    message: Message
+    answers: list[ToolResultBlock | None]
+    waiting: list[Waiting]
+
+
+@dataclasses.dataclass
+class State:
+    """A run's state, read back from a checkpoint record. Internal: see
+    :func:`read` and :func:`to_record` for what each field holds."""
+
+    run_id: str
+    agent: str
+    requested_model: str
+    model: str
+    provider: str
+    fallback_calls: int
+    messages: list[Message]
+    kept: int
+    calls: list[ToolCall]
+    unran: set[int]
+    decisions: list[GateVerdict]
+    turns: int
+    processed: int
+    pauses: int
+    output_failures: int
+    nudged: bool
+    last_text: str
+    summaries: list[Summary]
+    summary_failed: bool
+    reported: int
+    usage: TokenUsage
+    unpriced: bool
+    unmetered: bool
+    taint: Carried
+    duration_s: float
+    stretch: int
+    paused: Paused | None = None
+
+
+def to_record(state: State) -> dict[str, Any]:
+    """``state`` as a JSON-safe checkpoint record (see :func:`read`).
+
+    The messages are written with their hidden marks, as a saved session's
+    are, so that whatever the gate kept from view stays out of every copy a
+    resumed run shows. Tool results in the trajectory are written as JSON data.
+    """
+    record: dict[str, Any] = {
+        "format": CHECKPOINT_FORMAT,
+        "version": CHECKPOINT_VERSION,
+        "run_id": state.run_id,
+        "agent": state.agent,
+        "requested_model": state.requested_model,
+        "model": state.model,
+        "provider": state.provider,
+        "fallback_calls": state.fallback_calls,
+        "messages": [message.to_dict() for message in state.messages],
+        "hidden": to_marks(state.messages),
+        "kept": state.kept,
+        "trajectory": {
+            "steps": state.turns,
+            "tool_calls": [_call_to_dict(call) for call in state.calls],
+            "unran": sorted(state.unran),
+        },
+        "decisions": [_verdict_to_dict(verdict) for verdict in state.decisions],
+        "tool_calls_processed": state.processed,
+        "pause_turns": state.pauses,
+        "output_failures": state.output_failures,
+        "nudged": state.nudged,
+        "last_text": state.last_text,
+        "summaries": [
+            {
+                "turn": summary.turn,
+                "text": summary.text,
+                "replaced": [message.to_dict() for message in summary.replaced],
+                "hidden": to_marks(summary.replaced),
+            }
+            for summary in state.summaries
+        ],
+        "summary_failed": state.summary_failed,
+        "reported_tokens": state.reported,
+        "spend": {
+            "input_tokens": state.usage.input_tokens,
+            "output_tokens": state.usage.output_tokens,
+            "calls": state.usage.calls,
+            "cost_usd": state.usage.cost_usd,
+            "unpriced": state.unpriced,
+            "unmetered": state.unmetered,
+        },
+        "taint": to_data(state.taint),
+        "duration_s": state.duration_s,
+        "stretch": state.stretch,
+    }
+    paused = state.paused
+    if paused is not None:
+        record["paused"] = {
+            "message": paused.message.to_dict(),
+            "hidden": to_marks([paused.message]),
+            "answers": [None if block is None else block.to_dict() for block in paused.answers],
+            "waiting": [
+                {
+                    "call": {
+                        "id": each.call.id,
+                        "name": each.call.name,
+                        "arguments": to_jsonable(dict(each.call.arguments)),
+                    },
+                    "kind": each.kind,
+                    "decision": _decision_to_dict(each.decision),
+                    "place": each.place,
+                    "slot": each.slot,
+                }
+                for each in paused.waiting
+            ],
+        }
+    return record
+
+
+def with_spend(
+    record: Mapping[str, Any],
+    *,
+    usage: TokenUsage,
+    unpriced: bool,
+    unmetered: bool,
+    fallback_calls: int,
+    duration_s: float,
+    taint: Carried,
+    stretch: int,
+) -> dict[str, Any]:
+    """A copy of checkpoint ``record`` with what the run has spent, its
+    duration and its taint brought up to date, for a run that raised after
+    the record was written: a resume starts again from the record, and its
+    budget counts every call made since. The taint never goes down."""
+    updated = decode(encode(record))
+    updated["spend"] = {
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        "calls": usage.calls,
+        "cost_usd": usage.cost_usd,
+        "unpriced": unpriced,
+        "unmetered": unmetered,
+    }
+    updated["fallback_calls"] = fallback_calls
+    updated["duration_s"] = duration_s
+    updated["taint"] = to_data(taint)
+    updated["stretch"] = stretch
+    return updated
+
+
+def read(record: Mapping[str, Any]) -> State:
+    """Read a checkpoint record :func:`to_record` wrote, into fresh objects.
+
+    Raises:
+        ValueError: ``record`` is not a checkpoint this release reads, or is
+            malformed.
+    """
+    if not isinstance(record, Mapping) or record.get("format") != CHECKPOINT_FORMAT:
+        raise ValueError(f"not a checkpoint: expected format {CHECKPOINT_FORMAT!r}")
+    version = record.get("version")
+    if version != CHECKPOINT_VERSION:
+        raise ValueError(
+            f"checkpoint version {version!r} is not supported; this release reads version "
+            f"{CHECKPOINT_VERSION}"
+        )
+    try:
+        return _read(record)
+    except ValueError:
+        raise
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError(f"the checkpoint is malformed: {type(exc).__name__}: {exc}") from None
+
+
+def _read(record: Mapping[str, Any]) -> State:
+    messages = _messages(record["messages"], record.get("hidden", []))
+    trajectory = _mapping(record["trajectory"], "trajectory")
+    calls = [_call_from_dict(item) for item in _list(trajectory["tool_calls"], "tool calls")]
+    unran = set(_list(trajectory["unran"], "unran"))
+    if not all(type(k) is int and 0 <= k < len(calls) for k in unran):
+        raise ValueError("the checkpoint's unran calls name no call in its trajectory")
+    spend = _mapping(record["spend"], "spend")
+    cost = spend["cost_usd"]
+    if cost is not None and (not _number(cost) or not math.isfinite(cost)):
+        raise ValueError("the checkpoint's spent cost is not a number")
+    usage = TokenUsage(
+        _count(spend["input_tokens"], "input tokens"),
+        _count(spend["output_tokens"], "output tokens"),
+        _count(spend["calls"], "calls"),
+        None if cost is None else float(cost),
+    )
+    duration = record["duration_s"]
+    if not _number(duration) or not math.isfinite(duration) or duration < 0:
+        raise ValueError("the checkpoint's duration is not a number of seconds")
+    state = State(
+        run_id=_text(record["run_id"], "run id", empty=False),
+        agent=_text(record["agent"], "agent", empty=False),
+        requested_model=_text(record["requested_model"], "requested model"),
+        model=_text(record["model"], "model"),
+        provider=_text(record["provider"], "provider"),
+        fallback_calls=_count(record["fallback_calls"], "fallback calls"),
+        messages=messages,
+        kept=_count(record["kept"], "kept"),
+        calls=calls,
+        unran=unran,
+        decisions=[_verdict_from_dict(item) for item in _list(record["decisions"], "decisions")],
+        turns=_count(trajectory["steps"], "steps"),
+        processed=_count(record["tool_calls_processed"], "tool calls processed"),
+        pauses=_count(record["pause_turns"], "pause turns"),
+        output_failures=_count(record["output_failures"], "output failures"),
+        nudged=_flag(record["nudged"], "nudged"),
+        last_text=_text(record["last_text"], "last text"),
+        summaries=[_summary_from_dict(item) for item in _list(record["summaries"], "summaries")],
+        summary_failed=_flag(record["summary_failed"], "summary failed"),
+        reported=_count(record["reported_tokens"], "reported tokens"),
+        usage=usage,
+        unpriced=_flag(spend["unpriced"], "unpriced"),
+        unmetered=_flag(spend["unmetered"], "unmetered"),
+        taint=from_data(record["taint"]),
+        duration_s=float(duration),
+        stretch=_count(record["stretch"], "stretch"),
+    )
+    if state.kept > len(messages):
+        raise ValueError("the checkpoint keeps more example turns than it has messages")
+    if "paused" in record:
+        state.paused = _paused_from_dict(record["paused"], calls)
+    return state
+
+
+def _paused_from_dict(data: Any, calls: Sequence[ToolCall]) -> Paused:
+    data = _mapping(data, "paused turn")
+    message = Message.from_dict(_mapping(data["message"], "paused message"))
+    restore([message], data.get("hidden", []))
+    made = message.tool_calls
+    if message.role != "assistant" or not made:
+        raise ValueError("the checkpoint's paused turn is not a turn of tool calls")
+    answers: list[ToolResultBlock | None] = []
+    for item in _list(data["answers"], "answers"):
+        block = None if item is None else block_from_dict(_mapping(item, "answer"))
+        if block is not None and not isinstance(block, ToolResultBlock):
+            raise ValueError("an answer in the checkpoint's paused turn is not a tool result")
+        answers.append(block)
+    if len(answers) != len(made):
+        raise ValueError("the checkpoint's paused turn does not answer each of its calls once")
+    waiting: list[Waiting] = []
+    for item in _list(data["waiting"], "waiting calls"):
+        item = _mapping(item, "waiting call")
+        call = _mapping(item["call"], "waiting call")
+        arguments = call["arguments"]
+        if not isinstance(arguments, Mapping):
+            raise ValueError("a waiting call's arguments must be a mapping")
+        kind = item["kind"]
+        if kind not in (APPROVAL, DEFERRED):
+            raise ValueError(f"a waiting call's kind must be {APPROVAL!r} or {DEFERRED!r}")
+        place, slot = item["place"], item["slot"]
+        if type(place) is not int or not 0 <= place < len(made):
+            raise ValueError("a waiting call names no call in the checkpoint's paused turn")
+        if type(slot) is not int or not 0 <= slot < len(calls):
+            raise ValueError("a waiting call names no place in the checkpoint's trajectory")
+        ran = ToolUseBlock(
+            _text(call["id"], "call id", empty=False),
+            _text(call["name"], "tool name", empty=False),
+            dict(arguments),
+        )
+        if (ran.id, ran.name) != (made[place].id, made[place].name):
+            raise ValueError("a waiting call is not the call the paused turn holds at its place")
+        waiting.append(Waiting(ran, kind, _decision_from_dict(item["decision"]), place, slot))
+    places = [each.place for each in waiting]
+    ids = [each.call.id for each in waiting]
+    if not waiting or len(set(places)) != len(places) or len(set(ids)) != len(ids):
+        raise ValueError("the checkpoint's waiting calls must be distinct calls with distinct ids")
+    if len({each.slot for each in waiting}) != len(waiting):
+        raise ValueError("the checkpoint's waiting calls must hold distinct places")
+    if any((block is None) != (k in places) for k, block in enumerate(answers)):
+        raise ValueError("the checkpoint's paused turn must answer every call that is not waiting")
+    waiting.sort(key=lambda each: each.place)
+    return Paused(message, answers, waiting)
+
+
+# -- what a checkpoint is, to its user ---------------------------------------------------
+
+
+class Checkpoint:
+    """A run's state, to carry it on from with :meth:`Agent.resume
+    <adapt_agent.harness.Agent.resume>`.
+
+    A paused run's :attr:`RunResult.checkpoint
+    <adapt_agent.harness.result.RunResult.checkpoint>` is one, and so is what
+    :meth:`Agent.load_checkpoint <adapt_agent.harness.Agent.load_checkpoint>`
+    reads from a store. :meth:`to_record` gives the JSON-safe record, to keep
+    in a :class:`~adapt_agent.harness.stores.Store` and resume in another
+    process, with a new :class:`~adapt_agent.harness.Agent` built the same way.
+
+    **It is trusted input** (see the module docs): it holds the conversation as
+    the model wrote it. Its ``repr`` names the run, never its content.
+
+    Args:
+        record: A checkpoint record, as :meth:`to_record` gives it. The
+            checkpoint keeps its own copy.
+
+    Raises:
+        ValueError: ``record`` is not a checkpoint this release reads.
+    """
+
+    __slots__ = ("_record", "_state")
+
+    def __init__(self, record: Mapping[str, Any]):
+        if not isinstance(record, Mapping):
+            raise ValueError(f"a checkpoint record must be a mapping, not {type(record).__name__}")
+        try:
+            copied = decode(encode(record))  # its own copy, and JSON-safe
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"a checkpoint record must be JSON data: {exc}") from None
+        self._state = read(copied)
+        self._record = copied
+
+    def __repr__(self) -> str:
+        return (
+            f"Checkpoint(run_id={self.run_id!r}, agent={self.agent!r}, turns={self.turns}, "
+            f"pending={len(self.pending)})"
+        )
+
+    @property
+    def run_id(self) -> str:
+        """The run's id."""
+        return self._state.run_id
+
+    @property
+    def agent(self) -> str:
+        """The name of the agent that ran it."""
+        return self._state.agent
+
+    @property
+    def turns(self) -> int:
+        """Model calls the run had made."""
+        return self._state.turns
+
+    @property
+    def pending(self) -> tuple[PendingCall, ...]:
+        """The calls the run is waiting on, in call order (empty for a
+        checkpoint written after a turn)."""
+        paused = self._state.paused
+        return () if paused is None else tuple(each.pending() for each in paused.waiting)
+
+    def to_record(self) -> dict[str, Any]:
+        """The checkpoint as JSON-safe data (a fresh copy)."""
+        return decode(encode(self._record))
+
+    def state(self) -> State:
+        """The run's state, read into fresh objects. Internal."""
+        return read(self._record)
+
+
+def check_agent(agent: Agent, state: State) -> None:
+    """Refuse to carry ``state`` on with an agent that did not run it.
+
+    Raises:
+        ValueError: The agent's name is not the one in the checkpoint, or a
+            call the run is waiting on names a tool the agent does not offer
+            (an MCP tool counts as offered if a server of the agent's could
+            offer it), or a deferred call's tool is not deferred.
+    """
+    if state.agent != agent.name:
+        raise ValueError(
+            f"run {state.run_id} was run by agent {state.agent!r}, not {agent.name!r}; resume it "
+            "with the agent that ran it"
+        )
+    if state.paused is None:
+        return
+    tools = {item.name: item for item in agent.run_tools()}
+    servers = [f"mcp__{server.name}__" for server in agent.run_servers()]
+    for each in state.paused.waiting:
+        name = each.call.name
+        tool = tools.get(name)
+        if tool is None and not any(name.startswith(prefix) for prefix in servers):
+            raise ValueError(
+                f"run {state.run_id} is waiting on a call to {name!r}, which agent "
+                f"{agent.name!r} does not offer"
+            )
+        if each.kind == DEFERRED and (tool is None or not tool.deferred):
+            raise ValueError(
+                f"run {state.run_id} is waiting on a result for {name!r}, which is not a "
+                f"deferred tool of agent {agent.name!r}"
+            )
+
+
+def check_answers(
+    state: State, decisions: Mapping[str, Any] | None, results: Mapping[str, Any] | None
+) -> tuple[dict[str, bool], dict[str, Any]]:
+    """The decisions and results for the calls ``state`` is waiting on.
+
+    ``decisions`` must name exactly the calls waiting for approval, each with
+    ``True`` or ``False``, and ``results`` exactly the deferred calls.
+
+    Raises:
+        ValueError: Anything else: a call left out, an id that names no call
+            waiting for that answer, a decision that is not a bool, or any
+            answer for a run that is waiting on nothing.
+    """
+    decisions = {} if decisions is None else decisions
+    results = {} if results is None else results
+    for label, given in (("decisions", decisions), ("results", results)):
+        if not isinstance(given, Mapping):
+            raise ValueError(f"{label} must be a mapping of call ids, not {type(given).__name__}")
+    waiting = [] if state.paused is None else state.paused.waiting
+    if not waiting and (decisions or results):
+        raise ValueError(
+            f"run {state.run_id} is not waiting on any call, so it takes no decisions or results"
+        )
+    approvals = {each.call.id for each in waiting if each.kind == APPROVAL}
+    deferred = {each.call.id for each in waiting if each.kind == DEFERRED}
+    for key in decisions:
+        if key in deferred:
+            raise ValueError(
+                f"call {key!r} is waiting for a result, not a decision; pass it in results="
+            )
+    unknown = [key for key in decisions if key not in approvals]
+    if unknown:
+        raise ValueError(
+            f"decisions name calls that are not waiting for approval: {_names(unknown)}"
+        )
+    for key in results:
+        if key in approvals:
+            raise ValueError(
+                f"call {key!r} is waiting for a decision, not a result; pass it in decisions="
+            )
+    extra = [key for key in results if key not in deferred]
+    if extra:
+        raise ValueError(f"results name calls that are not waiting for a result: {_names(extra)}")
+    missing = sorted(approvals - set(decisions))
+    if missing:
+        raise ValueError(f"decisions must name every call waiting for approval: {_names(missing)}")
+    missing = sorted(deferred - set(results))
+    if missing:
+        raise ValueError(f"results must name every deferred call: {_names(missing)}")
+    for key, value in decisions.items():
+        if type(value) is not bool:
+            raise ValueError(f"the decision for call {key!r} must be True or False, not {value!r}")
+    return dict(decisions), dict(results)
+
+
+def _names(keys: Sequence[Any]) -> str:
+    return ", ".join(repr(key) for key in keys)
+
+
+# -- encoding the parts --------------------------------------------------------------
+
+
+def _decision_to_dict(decision: ToolDecision) -> dict[str, Any]:
+    return {
+        "action": decision.action,
+        "tool_name": decision.tool_name,
+        "threats": list(decision.threats),
+        "report_only": decision.report_only,
+        "agent_id": decision.agent_id,
+    }
+
+
+def _decision_from_dict(data: Any) -> ToolDecision:
+    data = _mapping(data, "gate decision")
+    threats = _list(data["threats"], "threats")
+    if not all(isinstance(threat, str) for threat in threats):
+        raise ValueError("a gate decision's threats must be text")
+    action = data["action"]
+    if action not in ("allow", "block", "ask"):
+        raise ValueError(f"a gate decision's action must be allow, block or ask, not {action!r}")
+    return ToolDecision(
+        action,
+        _text(data["tool_name"], "tool name"),
+        tuple(threats),
+        _flag(data["report_only"], "report only"),
+        _text(data["agent_id"], "agent id"),
+    )
+
+
+def _verdict_to_dict(verdict: GateVerdict) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "phase": verdict.phase,
+        "tool_use_id": verdict.tool_use_id,
+        "decision": _decision_to_dict(verdict.decision),
+    }
+    if verdict.approved is not None:
+        out["approved"] = verdict.approved
+    return out
+
+
+def _verdict_from_dict(data: Any) -> GateVerdict:
+    data = _mapping(data, "gate verdict")
+    approved = data.get("approved")
+    if approved is not None and type(approved) is not bool:
+        raise ValueError("a gate verdict's approval must be True, False or absent")
+    phase = data["phase"]
+    if phase not in ("call", "result"):
+        raise ValueError(f"a gate verdict's phase must be call or result, not {phase!r}")
+    return GateVerdict(
+        phase,
+        _text(data["tool_use_id"], "tool use id"),
+        _decision_from_dict(data["decision"]),
+        approved,
+    )
+
+
+def _call_to_dict(call: ToolCall) -> dict[str, Any]:
+    return {
+        "name": call.name,
+        "arguments": to_jsonable(call.arguments),
+        "result": to_jsonable(call.result),
+        "id": call.id,
+    }
+
+
+def _call_from_dict(data: Any) -> ToolCall:
+    data = _mapping(data, "tool call")
+    arguments = data["arguments"]
+    if not isinstance(arguments, Mapping):
+        raise ValueError("a tool call's arguments must be a mapping")
+    call_id = data["id"]
+    if call_id is not None and not isinstance(call_id, str):
+        raise ValueError("a tool call's id must be text")
+    return ToolCall(_text(data["name"], "tool name"), dict(arguments), data["result"], call_id)
+
+
+def _summary_from_dict(data: Any) -> Summary:
+    data = _mapping(data, "summary")
+    replaced = _messages(data["replaced"], data.get("hidden", []))
+    return Summary(
+        _count(data["turn"], "summary turn"), _text(data["text"], "summary"), tuple(replaced)
+    )
+
+
+def _messages(data: Any, hidden: Any) -> list[Message]:
+    messages = [Message.from_dict(_mapping(item, "message")) for item in _list(data, "messages")]
+    restore(messages, hidden)
+    return messages
+
+
+def _mapping(value: Any, label: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"the checkpoint's {label} must be a mapping")
+    return value
+
+
+def _list(value: Any, label: str) -> list[Any]:
+    if not isinstance(value, list):
+        raise ValueError(f"the checkpoint's {label} must be a list")
+    return value
+
+
+def _text(value: Any, label: str, *, empty: bool = True) -> str:
+    if not isinstance(value, str) or (not empty and not value):
+        raise ValueError(f"the checkpoint's {label} must be text")
+    return value
+
+
+def _count(value: Any, label: str) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"the checkpoint's {label} must be a whole number")
+    return value
+
+
+def _flag(value: Any, label: str) -> bool:
+    if type(value) is not bool:
+        raise ValueError(f"the checkpoint's {label} must be true or false")
+    return value
+
+
+def _number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+__all__ = [
+    "AWAITING_APPROVAL",
+    "CHECKPOINT_FORMAT",
+    "CHECKPOINT_PREFIX",
+    "CHECKPOINT_VERSION",
+    "DEFER",
+    "Checkpoint",
+    "checkpoint_key",
+]
