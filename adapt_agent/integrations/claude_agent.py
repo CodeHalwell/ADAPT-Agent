@@ -359,8 +359,9 @@ def governance_hooks(
             rules (conditions naming ``tool``) run on tool calls. See the module
             docstring for the state keys a rule can rely on.
         tool_policy: Allow / deny / approval lists over tool names. MCP tools are
-            ``mcp__<server>__<tool>``, so ``ToolPolicy(allow=[...], deny=["mcp__*"])``
-            is an MCP allow-list.
+            ``mcp__<server>__<tool>``: ``allow=["Read", "mcp__docs__search"]`` lets
+            through that one MCP tool, and ``deny=["mcp__*"]`` refuses all of them
+            (a deny wins over an allow).
         block_on_violation: ``False`` makes the hooks report-only: nothing is
             refused, every would-be block is recorded on ``observer``.
         agent_id: Labels refusals and spans; a sub-agent's id is appended.

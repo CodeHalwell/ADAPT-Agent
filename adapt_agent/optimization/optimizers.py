@@ -1115,8 +1115,9 @@ class Optimizer:
             judges' providers report.
         max_cost: Stop the search once the run has reported this much cost
             (the ``cost_usd`` some frameworks' results carry, the scoring
-            judge's and the proposers'). No price table is applied to the
-            agent: a run that reports no cost never reaches it.
+            judge's and the proposers'). An agent whose results
+            carry no cost counts towards it only when its model has a price
+            (:func:`~adapt_agent.optimization.pricing.set_model_prices`).
         on_trial: ``callable(trial)`` invoked after every recorded
             :class:`Trial` (errored ones included). For progress bars and
             external logging. An ``Exception`` raised here is logged and the
@@ -1175,29 +1176,6 @@ class Optimizer:
             identical to a serial run.
         candidate_workers: How many copies ``agent_factory`` is asked for
             (default 4).
-
-    **Budgets.** ``max_evals`` counts trials, not spend. The four run budgets
-    above count what is actually spent and are checked **before every row**
-    and before every call a proposer makes to its judge: a pass that would
-    cross a limit is abandoned and discarded, never scored on the rows it
-    happened to reach, and a rewrite that would is not requested. When one runs out the search stops, the
-    final check still runs on the best configuration found (it is what makes
-    the result trustworthy; enough calls for it are held back from the search,
-    and it is the one thing allowed to finish past ``max_seconds``,
-    ``max_tokens`` or ``max_cost``), and the result names the budget in
-    ``budget_exhausted``. A budget too small to measure the baseline raises
-    :class:`~adapt_agent.exceptions.BudgetExhaustedError`.
-
-    **Interruption.** If the run is interrupted -- ``Ctrl-C``, a provider
-    outage, an exception from ``on_trial`` -- the agent is restored to the
-    configuration it arrived with and the exception is re-raised carrying
-    ``partial_result``: an :class:`OptimizationResult` with the history so
-    far and the best configuration found (unverified) in ``rejected_config``.
-    The same object is left on :attr:`partial_result` (``None`` once a run
-    finishes), the place to read it after a cancelled ``aoptimize()``: asyncio
-    may hand the awaiter a different exception than the one that carries it (a
-    ``TimeoutError`` from ``asyncio.wait_for``; a fresh ``CancelledError`` from
-    a cancelled task on Python 3.10).
         allow_small_sample: A comparison over fewer rows than any outcome
             could make significant (five at ``alpha=0.05``) cannot reach a
             verdict. ``True`` (default) decides such comparisons on the point
@@ -1271,6 +1249,29 @@ class Optimizer:
             own budget: a :class:`PipelineOptimizer` stage logs against its
             *own* (budget-clamped) ``max_evals``, and the pipeline itself logs
             against the shared overall budget.
+
+    **Budgets.** ``max_evals`` counts trials, not spend. The four run budgets
+    (``max_agent_calls``, ``max_seconds``, ``max_tokens``, ``max_cost``) count
+    what is actually spent and are checked **before every row**
+    and before every call a proposer makes to its judge: a pass that would
+    cross a limit is abandoned and discarded, never scored on the rows it
+    happened to reach, and a rewrite that would is not requested. When one runs out the search stops, the
+    final check still runs on the best configuration found (it is what makes
+    the result trustworthy; enough calls for it are held back from the search,
+    and it is the one thing allowed to finish past ``max_seconds``,
+    ``max_tokens`` or ``max_cost``), and the result names the budget in
+    ``budget_exhausted``. A budget too small to measure the baseline raises
+    :class:`~adapt_agent.exceptions.BudgetExhaustedError`.
+
+    **Interruption.** If the run is interrupted -- ``Ctrl-C``, a provider
+    outage, an exception from ``on_trial`` -- the agent is restored to the
+    configuration it arrived with and the exception is re-raised carrying
+    ``partial_result``: an :class:`OptimizationResult` with the history so
+    far and the best configuration found (unverified) in ``rejected_config``.
+    The same object is left on :attr:`partial_result` (``None`` once a run
+    finishes), the place to read it after a cancelled ``aoptimize()``: asyncio
+    may hand the awaiter a different exception than the one that carries it
+    (``asyncio.wait_for`` raises ``TimeoutError``).
     """
 
     strategy_name = "optimizer"
@@ -1496,8 +1497,7 @@ class Optimizer:
         and the same object is left on :attr:`partial_result` of this
         optimizer -- read it there, because the exception that reaches *your*
         code is often not this one: ``asyncio.wait_for`` raises
-        ``TimeoutError`` in its place, and on Python 3.10 a cancelled task
-        hands its awaiter a new ``CancelledError``. If the run happened to
+        ``TimeoutError`` in its place. If the run happened to
         finish before it noticed, the configuration it applied is undone as
         well and its result is the partial result
         (``interrupted="CancelledError"``, the configuration in

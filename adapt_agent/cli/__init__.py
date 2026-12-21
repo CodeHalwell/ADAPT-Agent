@@ -245,7 +245,7 @@ def add_optimize_result_arguments(sub: Any) -> None:
     sub.add_argument(
         "--output",
         metavar="PATH",
-        help="Write the full result (scores, significance, best config, every trial) as "
+        help="Write the result (scores, significance, best config, recommendations) as "
         "JSON to PATH.",
     )
     sub.add_argument(

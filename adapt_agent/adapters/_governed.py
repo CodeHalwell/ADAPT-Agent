@@ -1049,7 +1049,7 @@ class _GovernedAgent:
         """Stage 2: evaluate policy against the state extracted from the input.
 
         Policy is evaluated *whatever* the blocking mode: ``check_state`` is what
-        records violations and fires warn/log handlers, so gating the call on
+        records violations and fires warn handlers, so gating the call on
         ``block_on_violation`` would turn the documented report-only rollout
         into silence -- no auditing at all, rather than auditing without
         refusal. Only the refusal itself is conditional.

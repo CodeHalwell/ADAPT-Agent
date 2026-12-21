@@ -763,11 +763,7 @@ class collecting_declared_fallbacks:  # noqa: N801 - it reads as a statement
     ``AttributeError``, so the harness spent a second retry budget and scored
     the row a hard zero instead of excluding it.
 
-    And it is **version dependent**: 3.12 and 3.14 substitute, 3.10 does
-    not -- the assignment is not in that release's ``contextlib``. A hazard
-    on the interpreters most people run and a quiet no-op on the oldest one
-    supported here, which is the worst shape a bug can have. A class
-    ``__exit__`` touches the exception not at all.
+    A class ``__exit__`` does not touch the exception at all.
     """
 
     __slots__ = ("_previous",)

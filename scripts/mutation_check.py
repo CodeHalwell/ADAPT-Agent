@@ -1681,9 +1681,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "approvals_supported=self.approver is not None",
         "approvals_supported=True",
         "an ask with nobody to approve it fails closed",
-        # Two guards fail closed on their own -- ``resolve`` turns the ask into
-        # a block, and ``_approved`` refuses without an approver -- so either
-        # alone is an equivalent mutant. The bug is losing both.
+        # ``resolve`` and ``_approved`` each fail closed on their own: the bug is losing both.
         extra=(
             (
                 "        if approver is None:\n            return False",
@@ -1790,8 +1788,7 @@ MUTANTS: tuple[Mutant, ...] = (
         '            call = await run_before_tool(self.hooks["before_tool"], self._ctx(), call)\n',
         "",
         "the gate checks the arguments a before_tool hook returned, not the model's",
-        # The hook still runs, but after the gate's check: the gate approves
-        # one call and the tool runs another.
+        # The hook still runs, but after the gate's check, so the tool runs an unchecked call.
         extra=(
             (
                 "        return call, tool, kwargs\n",

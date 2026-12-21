@@ -737,7 +737,7 @@ def materialize(skill: Skill, destination: Path) -> None:
 
     Reads through the :mod:`importlib.resources` traversable API one file at a
     time rather than ``as_file()`` on the directory: ``as_file()`` only gained
-    directory support in 3.12, so on 3.10/3.11 a zip-imported package raised
+    directory support in 3.12, so on 3.11 a zip-imported package raised
     ``IsADirectoryError`` and installing was impossible. Walking the known file
     list works identically from a wheel, an editable checkout, and a zip.
     """

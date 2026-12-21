@@ -27,6 +27,7 @@ from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime
 from re import Pattern
+from re import _parser as _sre_parser  # type: ignore[attr-defined, unused-ignore]
 from typing import Any, NamedTuple, cast
 
 from adapt_agent.core.types import AgentMessage, SecurityEvent, latest_of_severity
@@ -161,11 +162,6 @@ def regex_flags(flags: int) -> int | None:
 
 
 # -- the static backtracking check ---------------------------------------------
-
-try:  # Python 3.11+
-    from re import _parser as _sre_parser  # type: ignore[attr-defined, unused-ignore]
-except ImportError:  # pragma: no cover - Python 3.10
-    import sre_parse as _sre_parser  # type: ignore[no-redef, unused-ignore]
 
 #: The sample two char-sets are compared on: Latin-1, Latin Extended and a few others (best-effort).
 _PROBE = tuple(chr(c) for c in range(0x250)) + tuple("\u2028\u3000Ж中٣०")

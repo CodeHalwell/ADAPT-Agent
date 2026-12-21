@@ -20,19 +20,14 @@ import importlib
 import json
 import math
 import re
+import re._constants as _sre_constants  # type: ignore[import-not-found,import-untyped,unused-ignore]
+import re._parser as _sre_parse  # type: ignore[import-not-found,import-untyped,unused-ignore]
 import unicodedata
 from collections.abc import Callable, Sequence
 from typing import Any
 
 from .extractors import dataclass_to_dict, extract_output_text, model_to_dict, parse_json
 from .retry import note_declared_fallback
-
-try:  # Python 3.11+ moved the regex parser; the old name warns there.
-    import re._constants as _sre_constants  # type: ignore[import-not-found,import-untyped,unused-ignore]
-    import re._parser as _sre_parse  # type: ignore[import-not-found,import-untyped,unused-ignore]
-except ImportError:  # pragma: no cover - Python 3.10
-    import sre_constants as _sre_constants  # type: ignore[no-redef,unused-ignore]
-    import sre_parse as _sre_parse  # type: ignore[no-redef,unused-ignore]
 
 #: A bare metric: ``(output, expected)``, or ``(output, expected, example)`` in a :class:`Metric`.
 MetricFn = Callable[..., float]

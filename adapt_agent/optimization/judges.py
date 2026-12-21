@@ -20,11 +20,11 @@ Example::
 
     # Use a different vendor for grading vs. the agent under optimization:
     grader = GeminiJudge(model="gemini-3.8-flash")
+    harness = EvaluationHarness([grader.as_metric()], primary_metric="llm_judge")
 
 Each judge's default model comes from the one table of defaults in
 :mod:`adapt_agent.optimization.providers` (``DEFAULT_MODELS``), so the two
 modules cannot drift apart.
-    harness = EvaluationHarness([grader.as_metric()], primary_metric="llm_judge")
 """
 
 from __future__ import annotations

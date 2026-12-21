@@ -837,7 +837,7 @@ def governance_chat_middleware(
     acts on it (streamed responses through the stream's gates).
 
     Policy rules are *not* evaluated here; they run once per run in the agent
-    layer, so a ``warn``/``log`` rule is not re-fired on every tool step.
+    layer, so a ``warn`` rule is not re-fired on every tool step.
     ``tool_policy`` is accepted for a uniform signature and has no effect on
     this layer (tool calls are the function layer's job).
 
