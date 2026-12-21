@@ -92,6 +92,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import functools
 import hashlib
 import re
 import threading
@@ -134,9 +135,7 @@ _APPROVE_WORDS = frozenset({"y", "yes", "approve", "approved", "ok"})
 _MODULE = "adapt_agent.integrations.crewai"
 
 
-# --------------------------------------------------------------------------- #
-# The abort exception
-# --------------------------------------------------------------------------- #
+# -- the abort exception -----------------------------------------------------
 
 _blocked_cls: type[BaseException] | None = None
 _blocked_lock = threading.Lock()
@@ -178,9 +177,7 @@ def blocked(reason: str, threats: Sequence[str]) -> BaseException:
     return blocked_class()(reason, list(threats))
 
 
-# --------------------------------------------------------------------------- #
-# Per-run state
-# --------------------------------------------------------------------------- #
+# -- per-run state -----------------------------------------------------------
 
 
 @dataclass
@@ -213,8 +210,7 @@ class _Run:
     refusals: dict[int, str] = field(default_factory=dict)
     #: Open observer spans, keyed by the call they belong to.
     spans: dict[tuple[str, int], str] = field(default_factory=dict)
-    #: Messages this run has already screened clean. CrewAI resends the whole
-    #: conversation on every model call; rescanning it is quadratic.
+    #: Messages screened clean in this run: CrewAI resends them all on every model call.
     seen: ScreenedItems = field(default_factory=ScreenedItems)
 
 
@@ -253,9 +249,7 @@ def agent_role(ctx: Any) -> str:
     return role if isinstance(role, str) else ""
 
 
-# --------------------------------------------------------------------------- #
-# The hooks object
-# --------------------------------------------------------------------------- #
+# -- the hooks object --------------------------------------------------------
 
 
 class CrewAIGovernance:
@@ -309,21 +303,23 @@ class CrewAIGovernance:
         }
         self._installed: list[tuple[Any, Callable[[Any], Any]]] = []
         self._points: list[tuple[Any, Callable[[Any], Any]]] | None = None
-        # Every `with` block of this object that is open, in any context: the
-        # fallback for an exit that runs in a different context from its enter.
+        # Every open `with` block of this object, in any context, for an exit elsewhere.
         self._open_blocks: list[contextlib.ExitStack] = []
         self._open_lock = threading.Lock()
 
     # -- lifecycle -----------------------------------------------------------
 
     def _hook_table(self) -> list[tuple[Any, Callable[[Any], Any]]]:
+        """The interception points and their guarded hooks, built once.
+
+        An older CrewAI has a ``crewai.hooks`` module without the interception
+        layer. A bare ``AttributeError`` would say nothing about the cause or the
+        way out, so the error names both.
+        """
         if self._points is None:
             hooks = optional_import("crewai.hooks", "crewai", "CrewAI governance hooks")
             point = getattr(hooks, "InterceptionPoint", None)
             if point is None:
-                # An older CrewAI has a `crewai.hooks` module without the
-                # interception layer. Failing here with a bare AttributeError
-                # would say nothing about the cause or the way out.
                 raise RuntimeError(
                     "governance_hooks() needs CrewAI's interception layer "
                     "(crewai.hooks.InterceptionPoint), which the installed CrewAI does "
@@ -397,10 +393,13 @@ class CrewAIGovernance:
             yield self
 
     def __enter__(self) -> CrewAIGovernance:
-        # The open scopes live in a context variable, not on the instance: one
-        # hooks object is routinely shared by concurrent threads or tasks, and
-        # an instance-level stack would let one block's exit close another's
-        # scope -- leaving the first ungoverned mid-run.
+        """Open :meth:`scope` for this block.
+
+        The open scopes live in a context variable, not on the instance: one
+        hooks object is routinely shared by concurrent threads or tasks, and an
+        instance-level stack would let one block's exit close another's scope --
+        leaving the first ungoverned mid-run.
+        """
         stack = contextlib.ExitStack()
         stack.enter_context(self.scope())
         _OPEN_SCOPES.set((*_OPEN_SCOPES.get(), (self, stack)))
@@ -409,6 +408,16 @@ class CrewAIGovernance:
         return self
 
     def __exit__(self, *exc_info: Any) -> None:
+        """Close this context's innermost block of these hooks.
+
+        A block entered in another context -- an ``ExitStack`` or a fixture torn
+        down in a different task, a block opened on one thread and closed on
+        another -- is not refused: raising here would replace whatever exception
+        the block is exiting with, so the innermost block still open is closed
+        instead. CrewAI's scope is itself bound to the context that opened it
+        and may not be reset from here; it then ends with that context, and a
+        warning says so.
+        """
         entries = list(_OPEN_SCOPES.get())
         for index in range(len(entries) - 1, -1, -1):
             if entries[index][0] is self:
@@ -419,10 +428,6 @@ class CrewAIGovernance:
                         self._open_blocks.remove(stack)
                 stack.close()
                 return
-        # Entered in another context: an `ExitStack` or a fixture torn down in
-        # a different task, a block opened on one thread and closed on another.
-        # Raising here would replace whatever exception the block is exiting
-        # with, so the innermost block still open is closed instead.
         with self._open_lock:
             orphan = self._open_blocks.pop() if self._open_blocks else None
         if orphan is None:
@@ -433,8 +438,6 @@ class CrewAIGovernance:
         try:
             orphan.close()
         except (ValueError, RuntimeError, LookupError):
-            # CrewAI's scope is itself bound to the context that opened it and
-            # cannot be reset from here; it ends with that context.
             warnings.warn(
                 "CrewAI governance hooks were exited in a different context (thread or "
                 "task) from the one that entered them. The scoped hooks stay registered "
@@ -508,6 +511,7 @@ class CrewAIGovernance:
         """
 
         aborted = optional_import("crewai.hooks", "crewai", "CrewAI governance hooks").HookAborted
+        name = getattr(fn, "__name__", "hook")
 
         def guarded(ctx: Any) -> Any:
             if self._skip(ctx):
@@ -517,22 +521,29 @@ class CrewAIGovernance:
             except BaseException as exc:
                 if isinstance(exc, aborted) or not isinstance(exc, Exception):
                     raise
-                self._record(getattr(fn, "__name__", "hook"), "error", type(exc).__name__)
-                if not self.gate.block_on_violation:
-                    return None
-                err = blocked(
-                    f"Governance hook failed closed [{self.gate.agent_id}]: {type(exc).__name__}",
-                    ["governance:error"],
-                )
-                if self.on_tool_violation == "raise" and "tool" in guarded.__name__:
-                    # The tool is refused either way (a hook abort skips it); in raise
-                    # mode the run must also stop, which the post hook or the next
-                    # seam does once it sees this.
-                    current_run().pending = err
-                raise err from exc
+                self._fail_closed(name, exc)
+                return None
 
-        guarded.__name__ = getattr(fn, "__name__", "hook")
+        guarded.__name__ = name
         return guarded
+
+    def _fail_closed(self, hook_name: str, exc: Exception) -> None:
+        """Record an error inside a hook and raise it as a block, unless only reporting.
+
+        A tool hook's block in raise mode is also kept as pending: the tool is
+        refused either way (a hook abort skips it), and the run must also stop,
+        which the post hook or the next seam does once it sees it.
+        """
+        self._record(hook_name, "error", type(exc).__name__)
+        if not self.gate.block_on_violation:
+            return
+        err = blocked(
+            f"Governance hook failed closed [{self.gate.agent_id}]: {type(exc).__name__}",
+            ["governance:error"],
+        )
+        if self.on_tool_violation == "raise" and "tool" in hook_name:
+            current_run().pending = err
+        raise err from exc
 
     # -- run boundaries ------------------------------------------------------
 
@@ -583,21 +594,20 @@ class CrewAIGovernance:
         *,
         history: bool = False,
     ) -> None:
-        try:
-            if history:
-                seen = current_run().seen
-                threats = review_history(self.gate, payload, seen, state=state)
-            else:
-                threats = self.gate.review_input(payload, state=state)
-        except SecurityBlockedError as err:
-            self._record(point, "block", what, err.threats)
-            raise blocked(err.reason, err.threats) from None
-        if threats:
-            self._record(point, "allow", what, threats, report_only=True)
+        if history:
+            seen = current_run().seen
+            review = functools.partial(review_history, self.gate, payload, seen, state=state)
+        else:
+            review = functools.partial(self.gate.review_input, payload, state=state)
+        self._judge(point, what, review)
 
     def _screen_output(self, point: str, payload: Any, what: str) -> None:
+        self._judge(point, what, functools.partial(self.gate.review_output, answer(payload)))
+
+    def _judge(self, point: str, what: str, review: Callable[[], list[str]]) -> None:
+        """Run ``review``, recording its verdict; a block is raised as a hook abort."""
         try:
-            threats = self.gate.review_output(answer(payload))
+            threats = review()
         except SecurityBlockedError as err:
             self._record(point, "block", what, err.threats)
             raise blocked(err.reason, err.threats) from None
@@ -607,12 +617,15 @@ class CrewAIGovernance:
     # -- model calls ---------------------------------------------------------
 
     def _on_pre_model(self, ctx: Any) -> Any:
+        """Screen what the model is about to read, and open the model call's span.
+
+        The model's own earlier answers are not input: they were screened as
+        output when produced, and an input scan over them flags a model that
+        merely quoted a flagged string back.
+        """
         run = current_run()
         self._abort_pending(run)
         messages = getattr(ctx, "messages", None) or []
-        # The model's own earlier answers are not input: they were screened as
-        # output when produced, and an input scan over them flags a model that
-        # merely quoted a flagged string back.
         incoming = [
             m for m in messages if not (isinstance(m, dict) and m.get("role") == "assistant")
         ]
@@ -660,12 +673,10 @@ class CrewAIGovernance:
             return None
 
         run.refusals[key] = decision.reason
+        err = blocked(decision.reason, decision.threats)
         if self.on_tool_violation == "raise":
-            err = blocked(decision.reason, decision.threats)
             run.pending = err
-            raise err
-        # refuse: HookAborted makes CrewAI skip the tool and tell the model.
-        raise blocked(decision.reason, decision.threats)
+        raise err  # a HookAborted: CrewAI skips the tool and tells the model
 
     def _ask(self, decision: ToolDecision, ctx: Any) -> ToolDecision:
         """Resolve an ``"ask"`` to ``"allow"`` or ``"block"``; never leave it open."""
@@ -692,6 +703,12 @@ class CrewAIGovernance:
         return as_block(decision)
 
     def _on_post_tool(self, ctx: Any) -> Any:
+        """Screen a tool's result, or hand the model the reason a refused call gives.
+
+        A call refused before it ran gets CrewAI's own message, which says only
+        "blocked by hook"; the model is handed the gate's reason instead. In raise
+        mode this is also the seam that carries the abort out.
+        """
         run = current_run()
         name = ctx.tool_name
         key = id(ctx.tool_input)
@@ -699,9 +716,6 @@ class CrewAIGovernance:
             self._abort_pending(run)
         refusal = run.refusals.pop(key, None)
         if refusal is not None:
-            # The call was refused before it ran; CrewAI's own message says only
-            # "blocked by hook". Hand the model the gate's reason instead -- and
-            # in raise mode this is the seam that carries the abort out.
             self._span_close(run, "tool", key, "error", refusal)
             return refusal
 
@@ -804,9 +818,7 @@ def install_hooks(**kwargs: Any) -> CrewAIGovernance:
     return governance_hooks(**kwargs).install()
 
 
-# --------------------------------------------------------------------------- #
-# Kickoff callbacks (checkpoint-safe)
-# --------------------------------------------------------------------------- #
+# -- kickoff callbacks (checkpoint-safe) -------------------------------------
 
 _checkpoint_callbacks: dict[str, _CheckpointCallback] = {}
 
@@ -836,8 +848,7 @@ class _CheckpointCallback:
     def __init__(self, gate: GovernanceGate, kind: str) -> None:
         self._resolved = gate
         self._kind = kind
-        # An instance attribute, deliberately: `callable_to_string` reads
-        # `fn.__qualname__`, and only an instance attribute shadows the class's.
+        # An instance attribute, as only that shadows the class's for `callable_to_string`.
         self.__qualname__ = f"checkpoint_{kind}_{slug(gate.agent_id)}"
 
     def __call__(self, value: Any) -> Any:
@@ -947,11 +958,12 @@ def governance_guardrail(gate: GovernanceGate) -> Callable[[Any], tuple[bool, An
 
     A callable guardrail is never written into a CrewAI checkpoint, so it does
     not survive ``Crew.from_checkpoint``; see the module docstring.
+
+    Only the answer is screened: a ``TaskOutput`` also carries the transcript of
+    earlier attempts, and scanning all of it re-flags the rejected draft for ever.
     """
 
     def guardrail(output: Any):
-        # The answer only: a TaskOutput also carries the transcript of earlier
-        # attempts, so scanning all of it re-flags the rejected draft forever.
         threats = gate.scan_output(answer(output))
         if threats:
             return False, (
