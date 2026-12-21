@@ -1643,7 +1643,7 @@ def test_a_note_recalled_in_one_composition_step_taints_the_next() -> None:
     assert result.taint_sources == ("recall",)
 
 
-def test_a_composition_steps_defer_and_deferred_tools_fail_closed() -> None:
+def test_a_composition_step_pauses_as_its_agent_would_and_the_composition_resumes_it() -> None:
     desk, store = Desk(), MemoryStore()
     clerk = _desk_agent(
         desk,
@@ -1653,25 +1653,31 @@ def test_a_composition_steps_defer_and_deferred_tools_fail_closed() -> None:
                 call_tool("refund", {"order_id": "1042"}, id="r"),
                 call_tool("ask_manager", {"question": "Waive the fee?"}, id="q"),
             ),
-            reply("I could not do either."),
+            reply("Refunded; the fee is waived."),
         ],
         name="clerk",
         checkpoints=store,
     )
     asked: list[ToolDecision] = []
-    result = sequence(clerk, approve=lambda decision, call: asked.append(decision) or True).run(
-        "Refund order 1042 for Ada and ask about the fee."
-    )
-    [step] = result.steps
-    # A step cannot pause (yet): it finishes, with nothing pending and no checkpoint.
-    assert (result.stop_reason, step.stop_reason) == ("end_turn", "end_turn")
-    assert step.pending == () and step.checkpoint is None and store.keys() == []
-    # The refund's ask is refused, never sent to the composition's approver.
+    pipeline = sequence(clerk, approve=lambda decision, call: asked.append(decision) or True)
+    paused = pipeline.run("Refund order 1042 for Ada and ask about the fee.")
+    [step] = paused.steps
+    # The clerk defers its own asks, so its step pauses as its own run would:
+    # the composition's approver is never asked, and the clerk's own store
+    # keeps nothing, as the composition's checkpoint holds the step's.
+    assert (paused.stop_reason, step.stop_reason) == ("awaiting_approval",) * 2
+    assert [(call.key, call.kind) for call in paused.pending] == [
+        ("clerk/r", "approval"),
+        ("clerk/q", "deferred"),
+    ]
+    assert step.checkpoint is None and paused.checkpoint is not None and store.keys() == []
     assert desk.ran == ["verify ada"] and asked == []
-    [verdict] = [v for v in step.decisions if v.tool_name == "refund" and v.phase == "call"]
-    assert verdict.decision.needs_approval and verdict.approved is False
-    answers = {block.tool_use_id: block for block in step.messages[-2].tool_results}
-    assert answers["q"].is_error and "composition step's run cannot wait" in answers["q"].content
+    done = pipeline.resume(paused, decisions={"clerk/r": True}, results={"clerk/q": "Waive it."})
+    assert (done.output, done.run_id) == ("Refunded; the fee is waived.", paused.run_id)
+    # The approved refund is checked again (the state still says verified) and runs.
+    assert desk.ran == ["verify ada", "refund 1042"] and asked == []
+    [finished] = done.steps
+    assert _every_call_answered(finished.messages)
 
 
 def test_composition_steps_share_one_run_state_that_starts_empty() -> None:

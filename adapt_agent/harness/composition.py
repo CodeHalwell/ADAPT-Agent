@@ -76,14 +76,26 @@ extractors as a single run's result does.
 live object, so ``OptimizableAgent(composition.run,
 parameters=composition.parameters())`` can apply a config to them.
 
-A step is a harness ``Agent``; a composition is not a step of another
-composition. Compositions are not checkpointed or paused, and keep no run log
-of their own (each agent's own run log still records its runs). A step's run
-cannot pause either, as a sub-agent's cannot (see
-:mod:`adapt_agent.harness.resume`): under ``approve=DEFER`` its asks are
-refused, a call to a deferred tool is answered as not run, and an agent's
+**Pausing.** A step's run can pause as a top-level run would (see
+:mod:`adapt_agent.harness.resume`): an ``ask`` waits for a person when its
+agent has ``approve=DEFER``, or has no approver of its own under a
+composition with ``approve=DEFER``, and a call to a deferred tool waits for its
+result. The composition then pauses with it: its result has
+``stop_reason="awaiting_approval"``, each waiting call in ``pending`` under
+the step's agent name (``"<agent>/<call id>"`` in ``decisions=`` and
+``results=``), and a :class:`~adapt_agent.harness.composition_resume.CompositionCheckpoint`.
+:meth:`Composition.resume` carries the same run on: each paused step through
+the agents' own resume machinery, then the composition from where it was.
+With ``checkpoints=store`` the composition also keeps its checkpoint in the
+store once each step has finished, so a run that fails part-way can be
+carried on from the last finished step (see
+:mod:`adapt_agent.harness.composition_resume`). An agent's own
 ``checkpoints=`` store keeps nothing for a step, since a step alone could not
 carry the composition on.
+
+A step is a harness ``Agent``; a composition is not a step of another
+composition. Compositions are not streamed, and keep no run log of their own
+(each agent's own run log still records its runs).
 """
 
 from __future__ import annotations
@@ -93,6 +105,7 @@ import copy
 import dataclasses
 import inspect
 import json
+import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
@@ -112,15 +125,28 @@ from adapt_agent.harness.agent import (
     _run_to_completion,
 )
 from adapt_agent.harness.budget import Budget, Spend, require_price
+from adapt_agent.harness.composition_resume import (
+    CompositionCheckpoint,
+    CompositionState,
+    PausedStep,
+    Resumed,
+    brought_up_to_date,
+    prepare,
+    to_record,
+)
 from adapt_agent.harness.control import EXIT_LOOP, ControlTool, exit_tool, transfer_tool
-from adapt_agent.harness.loop import _as_text, _Run
+from adapt_agent.harness.loop import _as_text, _Resuming, _Run
 from adapt_agent.harness.result import GateVerdict, RunResult, Summary
+from adapt_agent.harness.resume import AWAITING_APPROVAL, DEFER, _Defer, checkpoint_key
+from adapt_agent.harness.stores import Store
 from adapt_agent.harness.subagents import FINISHED, ParentRun, models_of
-from adapt_agent.harness.taint import CLEAN, Carried, Taint
+from adapt_agent.harness.taint import CLEAN, Carried, Taint, from_data, to_data
 from adapt_agent.harness.tools import render_result
 from adapt_agent.integrations._common import _end_trace_error, gate_view
 from adapt_agent.optimization.extractors import ToolCall, Trajectory
 from adapt_agent.optimization.parameters import Parameter, ParameterKind
+
+logger = logging.getLogger(__name__)
 
 #: The trace operation for one run of a composition.
 OPERATION = "harness.composition"
@@ -161,7 +187,14 @@ class CompositionResult(RunResult):
     * ``fallback_calls``: summed over the steps.
     * ``taint_level``, ``taint_sources``: every source any step read.
     * ``agent``, ``run_id``, ``duration_s``: the composition's name, its run's
-      id (also its trace's) and its wall-clock seconds.
+      id (also its trace's) and its wall-clock seconds (each stretch's, added
+      up, for a run that paused).
+    * ``pending``, ``checkpoint``: for a paused composition
+      (``stop_reason="awaiting_approval"``), the calls its paused steps wait
+      on, each under its step's agent name, and its
+      :class:`~adapt_agent.harness.composition_resume.CompositionCheckpoint`,
+      to carry it on with :meth:`Composition.resume`. A paused step's own
+      result in :attr:`steps` carries no checkpoint: the composition's holds it.
 
     Attributes:
         steps: Each step's own result, in the order the steps ran: a
@@ -169,6 +202,10 @@ class CompositionResult(RunResult):
         kind: ``"sequence"``, ``"parallel"``, ``"loop"`` or ``"handoff"``.
     """
 
+    # A composition's own checkpoint, in place of an agent's.
+    checkpoint: CompositionCheckpoint | None = dataclasses.field(  # type: ignore[assignment]
+        default=None, repr=False, compare=False
+    )
     steps: list[RunResult] = dataclasses.field(default_factory=list)
     kind: str = ""
 
@@ -204,10 +241,18 @@ class Composition:
             function's text with its output check.
         approve: The approver for an ``ask`` in a step whose agent was given
             no approver (``approve=None``): an
-            :data:`~adapt_agent.harness.agent.Approver`, ``True``, or ``None`` /
-            ``False`` to refuse (the default, failing closed).
+            :data:`~adapt_agent.harness.agent.Approver`, ``True``, ``None`` /
+            ``False`` to refuse (the default, failing closed), or
+            :data:`~adapt_agent.harness.resume.DEFER` to pause the composition
+            until a person decides (see :meth:`resume`).
         observer: An :class:`~adapt_agent.observability.AgentObserver`; the
             run gets a trace, with each step's trace under it.
+        checkpoints: A :class:`~adapt_agent.harness.stores.Store` the run
+            keeps its checkpoint in, under ``"checkpoints/<run_id>"``, once
+            each step has finished and when it pauses, so that :meth:`resume`
+            can carry it on (see :mod:`adapt_agent.harness.composition_resume`).
+            ``None`` (the default): none are kept, though a paused result
+            still carries its checkpoint.
     """
 
     #: Lets code outside the harness (the optimisation stack) recognise a
@@ -224,11 +269,14 @@ class Composition:
         budget: Budget | None = None,
         max_seconds: float | None = None,
         gate: GovernanceGate | None = None,
-        approve: bool | Approver | None = None,
+        approve: bool | Approver | _Defer | None = None,
         observer: Any = None,
+        checkpoints: Store | None = None,
     ):
         if not isinstance(name, str) or not name:
             raise ValueError("name must be a non-empty string")
+        if checkpoints is not None and not isinstance(checkpoints, Store):
+            raise TypeError(f"checkpoints must be a Store, not {type(checkpoints).__name__}")
         if budget is not None and not isinstance(budget, Budget):
             raise TypeError(f"budget must be a Budget, not {type(budget).__name__}")
         if max_seconds is not None and (
@@ -239,9 +287,13 @@ class Composition:
             raise ValueError(f"max_seconds must be a positive number, not {max_seconds!r}")
         if gate is not None and not isinstance(gate, GovernanceGate):
             raise TypeError(f"gate must be a GovernanceGate, not {type(gate).__name__}")
-        if approve is not None and not isinstance(approve, bool) and not callable(approve):
+        if (
+            approve is not None
+            and not isinstance(approve, (bool, _Defer))
+            and not callable(approve)
+        ):
             raise TypeError(
-                f"approve must be an approver function, True, False or None, not "
+                f"approve must be an approver function, True, False, None or DEFER, not "
                 f"{type(approve).__name__}"
             )
         members = list(agents)
@@ -268,6 +320,8 @@ class Composition:
         )
         self.approve = approve
         self.observer = observer
+        #: Where each run keeps its checkpoint (see :meth:`resume`), if anywhere.
+        self.checkpoints = checkpoints
         _require_prices(self.budget, members, name)
 
     def __repr__(self) -> str:
@@ -282,10 +336,11 @@ class Composition:
 
     @property
     def approver(self) -> Approver | None:
-        """The approver in force for its steps, or ``None`` when asks are refused."""
+        """The approver in force for its steps, or ``None`` when asks are
+        refused, or wait for a person (``approve=DEFER``)."""
         if self.approve is True:
             return _approve_all
-        if self.approve is None or self.approve is False:
+        if self.approve is None or self.approve is False or isinstance(self.approve, _Defer):
             return None
         return self.approve
 
@@ -319,6 +374,102 @@ class Composition:
 
     async def _compose(self, run: _CompositionRun, input_data: Any) -> _Ending:
         raise NotImplementedError
+
+    # -- pausing and resuming -------------------------------------------------------
+
+    def resume(
+        self,
+        state: CompositionResult | CompositionCheckpoint | Mapping[str, Any],
+        *,
+        decisions: Mapping[str, bool] | None = None,
+        results: Mapping[str, Any] | None = None,
+        deps: Any = None,
+    ) -> CompositionResult:
+        """Carry on a paused or checkpointed run of this composition, and wait
+        for the result.
+
+        The run carries on as the same run: its id, finished steps, shared
+        state, spend and taint go on from where they were, and the result
+        covers all of it. The composition's budget counts what was spent
+        before, and ``max_seconds`` bounds each stretch, as an agent's does.
+        Each paused step is carried on first, as its agent's own
+        :meth:`~adapt_agent.harness.Agent.resume` would carry it on (its
+        ``before_run`` hooks do not run again), then the composition carries
+        on from where it was: a sequence with the next step, a loop with its
+        checks and next round, a handoff with any transfer the step makes, a
+        parallel with its join once every branch has finished. See
+        :mod:`adapt_agent.harness.composition_resume`.
+
+        Args:
+            state: A paused :class:`CompositionResult`
+                (``stop_reason="awaiting_approval"``), a
+                :class:`~adapt_agent.harness.composition_resume.CompositionCheckpoint`,
+                or a checkpoint record (``CompositionCheckpoint.to_record()``,
+                as kept in a store).
+            decisions: ``{key: True | False}`` for every call in
+                :attr:`CompositionResult.pending` of kind ``"approval"``, by
+                its :attr:`~adapt_agent.harness.result.PendingCall.key`
+                (``"<agent>/<call id>"``). An approved call is still checked
+                by the gate again before it runs.
+            results: ``{key: value}`` for every pending call of kind
+                ``"deferred"``: its tool's result.
+            deps: Your own objects for this stretch of the run, as for
+                :meth:`run`. They are never kept in a checkpoint.
+
+        Raises:
+            ValueError: ``state`` is not something this composition can resume
+                (run by another composition, or over other agents; a tool a
+                step waits on is not offered; an unreadable record), or
+                ``decisions`` and ``results`` do not answer exactly the calls
+                it waits on. Nothing has run.
+            SecurityBlockedError: As for :meth:`run`.
+        """
+        return _run_to_completion(
+            lambda: self._carry_on(state, decisions, results, deps, sync_model=True)
+        )
+
+    async def aresume(
+        self,
+        state: CompositionResult | CompositionCheckpoint | Mapping[str, Any],
+        *,
+        decisions: Mapping[str, bool] | None = None,
+        results: Mapping[str, Any] | None = None,
+        deps: Any = None,
+    ) -> CompositionResult:
+        """Async twin of :meth:`resume`, using each provider's async client."""
+        return await self._carry_on(state, decisions, results, deps, sync_model=False)
+
+    def load_checkpoint(self, run_id: str) -> CompositionCheckpoint | None:
+        """The checkpoint :attr:`checkpoints` keeps for run ``run_id``, or
+        ``None`` if there is none (the run finished, or never kept one).
+
+        Raises:
+            ValueError: The composition has no checkpoint store, or the record
+                kept is not a composition checkpoint this release reads.
+        """
+        if self.checkpoints is None:
+            raise ValueError(f"composition {self.name!r} has no checkpoint store (checkpoints=)")
+        record = self.checkpoints.get(checkpoint_key(run_id))
+        return None if record is None else CompositionCheckpoint(record)
+
+    async def _carry_on(
+        self,
+        state: Any,
+        decisions: Mapping[str, Any] | None,
+        results: Mapping[str, Any] | None,
+        deps: Any,
+        *,
+        sync_model: bool,
+    ) -> CompositionResult:
+        _require_prices(self.budget, self.agents, self.name)
+        # Everything is checked here, before anything runs.
+        resumed = prepare(self, state, decisions, results)
+        run = _CompositionRun(self, deps=deps, sync_model=sync_model, resume=resumed)
+        return await run.execute(None)
+
+    def _control_tools(self) -> dict[str, ControlTool]:
+        """The tools the composition offers its steps, by name."""
+        return {}
 
     # -- tuning -------------------------------------------------------------------
 
@@ -367,17 +518,26 @@ class Sequential(Composition):
         return list(self.steps)
 
     async def _compose(self, run: _CompositionRun, input_data: Any) -> _Ending:
-        results: list[RunResult] = []
-        given, taint = input_data, CLEAN
-        for agent in self.steps:
+        # A resumed run carries on from its checkpoint's position: the step it
+        # was at, with the input and taint that step was given.
+        results = list(run.done)
+        at = run.start
+        index, given, taint = (
+            (0, input_data, CLEAN) if at is None else (at["step"], at["given"], at["taint"])
+        )
+        while index < len(self.steps):
             if run.limit() is not None:
                 break
-            _, result = await run.step(agent, given, taint=taint)
+            run.at(_at(given, taint, step=index))
+            _, result = await run.step(self.steps[index], given, taint=taint)
             results.append(result)
             if result.stop_reason not in FINISHED:
                 break
             # The next step reads this answer, which this step's model wrote.
             given, taint = result.output, _carried(result)
+            index += 1
+            if index < len(self.steps):
+                await run.save(results, _at(given, taint, step=index))
         return _Ending(results, results[-1] if results else None)
 
 
@@ -408,17 +568,36 @@ class Parallel(Composition):
         return [*self.branches, *([self.join] if isinstance(self.join, Agent) else [])]
 
     async def _compose(self, run: _CompositionRun, input_data: Any) -> _Ending:
-        if run.limit() is not None:
-            return _Ending([], None)
-        tasks = [
-            # Each branch gets its own copy of the input, so none sees another's changes.
-            asyncio.ensure_future(run.step(agent, copy.deepcopy(input_data), taint=CLEAN))
-            for agent in self.branches
-        ]
-        results = [result for _, result in await _all(tasks)]
-        unfinished = next((r for r in results if r.stop_reason not in FINISHED), None)
-        if unfinished is not None:
-            return _Ending(results, unfinished)
+        if run.start is not None and run.start["phase"] == "join":
+            results = list(run.done)  # every branch had finished
+        else:
+            if run.limit() is not None:
+                return _Ending([], None)
+            run.at({"phase": "branches"})
+            if run.start is None:
+                tasks = [
+                    # Each branch gets its own copy of the input, so none sees another's changes.
+                    asyncio.ensure_future(run.step(agent, copy.deepcopy(input_data), taint=CLEAN))
+                    for agent in self.branches
+                ]
+                results = [result for _, result in await _all(tasks)]
+            else:
+                # Resumed: each paused branch is carried on, in the order given.
+                finished = {result.agent: result for result in run.done}
+                results = []
+                for agent in self.branches:
+                    if agent.name in finished:
+                        results.append(finished[agent.name])
+                    else:
+                        results.append((await run.step(agent, None, taint=CLEAN))[1])
+            unfinished = [r for r in results if r.stop_reason not in FINISHED]
+            if unfinished:
+                # A branch that stopped ends the run; while every branch that has
+                # not finished is paused, the composition pauses with them.
+                stopped = [r for r in unfinished if r.stop_reason != AWAITING_APPROVAL]
+                return _Ending(results, (stopped or unfinished)[0])
+            # Every branch has ended, so none is part-way through a turn.
+            await run.save(results, {"phase": "join"})
         answers = {
             agent.name: result.output for agent, result in zip(self.branches, results, strict=True)
         }
@@ -430,6 +609,7 @@ class Parallel(Composition):
             read = Taint()
             for result in results:
                 read.add(*_carried(result))
+            run.at({"phase": "join"})
             _, joined = await run.step(join, answers, taint=read.carried())
             return _Ending([*results, joined], joined)
         text: Any
@@ -484,12 +664,20 @@ class Loop(Composition):
     def agents(self) -> list[Agent]:
         return [self.agent]
 
+    def _control_tools(self) -> dict[str, ControlTool]:
+        return {self.exit_tool.name: self.exit_tool}
+
     async def _compose(self, run: _CompositionRun, input_data: Any) -> _Ending:
-        results: list[RunResult] = []
-        given, taint = input_data, CLEAN
-        for _ in range(self.max_iterations):
+        results = list(run.done)
+        at = run.start
+        rounds, given, taint = (
+            (0, input_data, CLEAN) if at is None else (at["round"], at["given"], at["taint"])
+        )
+        # A paused round is carried on, even if max_iterations has been tuned below it since.
+        while rounds < self.max_iterations or run.paused:
             if run.limit() is not None:
                 break
+            run.at(_at(given, taint, round=rounds))
             step, result = await run.step(
                 self.agent, given, taint=taint, controls=(self.exit_tool,)
             )
@@ -500,6 +688,9 @@ class Loop(Composition):
                 break
             # The next round reads this answer, which this round's model wrote.
             given, taint = result.output, _carried(result)
+            rounds += 1
+            if rounds < self.max_iterations:
+                await run.save(results, _at(given, taint, round=rounds))
         return _Ending(results, results[-1] if results else None)
 
     def _own_parameters(self) -> list[Parameter]:
@@ -571,6 +762,9 @@ class Handoff(Composition):
     def agents(self) -> list[Agent]:
         return [self.first, *self.targets]
 
+    def _control_tools(self) -> dict[str, ControlTool]:
+        return {tool.name: tool for tool in self.transfers.values()}
+
     def _offered(self, agent: Agent, handoffs: int) -> tuple[ControlTool, ...]:
         """The transfer tools ``agent`` is offered after ``handoffs`` handoffs:
         one per target but itself, while the bound leaves room for one more."""
@@ -579,11 +773,21 @@ class Handoff(Composition):
         return tuple(tool for name, tool in self.transfers.items() if name != agent.name)
 
     async def _compose(self, run: _CompositionRun, input_data: Any) -> _Ending:
-        results: list[RunResult] = []
+        results = list(run.done)
         targets = {target.name: target for target in self.targets}
-        agent, given, taint, handoffs = self.first, input_data, CLEAN, 0
-        transcript = [f"user: {_as_text(input_data)}"]
+        at = run.start
+        if at is None:
+            agent, given, taint, handoffs = self.first, input_data, CLEAN, 0
+            transcript = [f"user: {_as_text(input_data)}"]
+        else:
+            # The agent in charge when the run paused or last kept its checkpoint.
+            agent = {member.name: member for member in self.agents}[at["agent"]]
+            given, taint, handoffs = at["given"], at["taint"], at["handoffs"]
+            transcript = list(at["transcript"])
         while run.limit() is None:
+            run.at(
+                _at(given, taint, agent=agent.name, handoffs=handoffs, transcript=list(transcript))
+            )
             step, result = await run.step(
                 agent, given, taint=taint, controls=self._offered(agent, handoffs)
             )
@@ -604,6 +808,10 @@ class Handoff(Composition):
                 source=agent.name, target=target.name, transcript="\n".join(transcript)
             )
             agent, taint = target, _carried(result)
+            await run.save(
+                results,
+                _at(given, taint, agent=agent.name, handoffs=handoffs, transcript=list(transcript)),
+            )
         return _Ending(results, results[-1] if results else None)
 
     def _own_parameters(self) -> list[Parameter]:
@@ -628,8 +836,9 @@ def sequence(
     budget: Budget | None = None,
     max_seconds: float | None = None,
     gate: GovernanceGate | None = None,
-    approve: bool | Approver | None = None,
+    approve: bool | Approver | _Defer | None = None,
     observer: Any = None,
+    checkpoints: Store | None = None,
 ) -> Sequential:
     """Run ``agents`` in turn, each on the answer of the one before.
 
@@ -647,6 +856,7 @@ def sequence(
         gate=gate,
         approve=approve,
         observer=observer,
+        checkpoints=checkpoints,
     )
 
 
@@ -657,8 +867,9 @@ def parallel(
     budget: Budget | None = None,
     max_seconds: float | None = None,
     gate: GovernanceGate | None = None,
-    approve: bool | Approver | None = None,
+    approve: bool | Approver | _Defer | None = None,
     observer: Any = None,
+    checkpoints: Store | None = None,
 ) -> Parallel:
     """Run ``agents`` at once, each on its own copy of the input, then join
     their answers.
@@ -691,6 +902,7 @@ def parallel(
         gate=gate,
         approve=approve,
         observer=observer,
+        checkpoints=checkpoints,
     )
 
 
@@ -704,8 +916,9 @@ def loop(
     budget: Budget | None = None,
     max_seconds: float | None = None,
     gate: GovernanceGate | None = None,
-    approve: bool | Approver | None = None,
+    approve: bool | Approver | _Defer | None = None,
     observer: Any = None,
+    checkpoints: Store | None = None,
 ) -> Loop:
     """Run ``agent`` round after round, each round on the previous round's answer.
 
@@ -741,6 +954,7 @@ def loop(
         gate=gate,
         approve=approve,
         observer=observer,
+        checkpoints=checkpoints,
     )
 
 
@@ -754,8 +968,9 @@ def handoff(
     budget: Budget | None = None,
     max_seconds: float | None = None,
     gate: GovernanceGate | None = None,
-    approve: bool | Approver | None = None,
+    approve: bool | Approver | _Defer | None = None,
     observer: Any = None,
+    checkpoints: Store | None = None,
 ) -> Handoff:
     """Run ``agent``, which may hand the conversation to one of the agents in ``to``.
 
@@ -794,6 +1009,7 @@ def handoff(
         gate=gate,
         approve=approve,
         observer=observer,
+        checkpoints=checkpoints,
     )
 
 
@@ -818,19 +1034,42 @@ class _CompositionRun:
     sub-agent's run is given one made from its parent's: so the steps add to
     this run's spend, are bounded by its budget and deadline, and inherit its
     gate, approver and observer exactly as a sub-agent inherits its parent's.
+
+    Unlike a sub-agent's, a step's run may pause (``pausable``): a composition
+    is always run at the top, and is given back to its caller to resume. A
+    step that pauses returns its paused result, with its own checkpoint, and
+    keeps it in no store: this run keeps one checkpoint for all its steps (see
+    :mod:`adapt_agent.harness.composition_resume`).
     """
 
-    def __init__(self, composition: Composition, *, deps: Any, sync_model: bool):
+    def __init__(
+        self,
+        composition: Composition,
+        *,
+        deps: Any,
+        sync_model: bool,
+        resume: Resumed | None = None,
+    ):
         self.composition = composition
         #: Given to every step by reference; never recorded.
         self.deps = deps
         self.sync_model = sync_model
-        self.run_id = uuid.uuid4().hex
+        self.run_id = uuid.uuid4().hex if resume is None else resume.state.run_id
+        #: Which stretch of the run this is: 0 for a new run, one more for each resume.
+        self.stretch = 0 if resume is None else resume.state.stretch + 1
+        #: The id of this stretch's trace: the run id, then for a resumed
+        #: stretch the run id and the stretch's number, as for an agent's run.
+        self.trace_id = self.run_id if not self.stretch else f"{self.run_id}-{self.stretch}"
         #: The run's spend: every step's spend is added to it as it is spent.
         self.spend = Spend()
         self.deadline: float | None = None
         self.observer = composition.observer
         self.approver = composition.approver
+        #: Whether an ask in a step whose agent has no approver of its own
+        #: waits for a person, pausing the run (``approve=DEFER``).
+        self.defer = composition.approve is DEFER
+        #: Where the run keeps its checkpoint (``checkpoints=``), if anywhere.
+        self.store = composition.checkpoints
         base = composition._base_gate
         # Relabelled with the composition's name for its own check (a join's text).
         self.gate = (
@@ -842,31 +1081,92 @@ class _CompositionRun:
         self.stopped: str | None = None
         #: The run's state (see RunContext.state), shared by every step, as a
         #: sub-agent shares its parent's: what a step's tools write there, a
-        #: later step's tools and policy rules read. It starts empty and is
-        #: kept nowhere once the run ends.
+        #: later step's tools and policy rules read. It starts empty, is kept
+        #: in the run's checkpoint, and nowhere once the run ends.
         self.state: dict[str, Any] = {}
+        #: A resumed run's finished steps' results, in the order they ran.
+        self.done: list[RunResult] = []
+        #: Where a resumed run carries on from (see each runner's ``_compose``),
+        #: its taint read back; ``None`` for a new run.
+        self.start: dict[str, Any] | None = None
+        #: The paused steps a resumed run carries on first, by agent name:
+        #: what each run resumes from, and whether ``exit_loop`` had passed.
+        self.paused: dict[str, tuple[_Resuming, bool]] = {}
+        #: What a resumed run had read: its taint never goes below it.
+        self.carried: Carried = CLEAN
+        # The position of the step running, or paused (see at).
+        self._position: dict[str, Any] = {}
+        # Every step's run in this stretch, and the runs of the steps that
+        # paused, by agent name.
+        self._runs: list[_Run] = []
+        self._held: dict[str, _Run] = {}
+        # The last checkpoint record put in the store (or carried on from): a
+        # run that raises puts it again, with its spend brought up to date.
+        self._kept_record: dict[str, Any] | None = None
+        # When this stretch started, and the seconds earlier stretches took.
+        self._started = time.monotonic()
+        self._earlier = 0.0
+        if resume is not None:
+            self._restore(resume)
+
+    def _restore(self, resume: Resumed) -> None:
+        """Take up the state a resumed run carries on from: its spend, shared
+        state, finished steps, position, paused steps and taint."""
+        state = resume.state
+        self.spend.usage = state.usage
+        self.spend.unpriced = state.unpriced
+        self.spend.unmetered = state.unmetered
+        self.state = state.state
+        self.done = list(resume.done)
+        start = dict(state.position)
+        if "taint" in start:
+            start["taint"] = from_data(start["taint"])
+        self.start = start
+        self.paused = dict(resume.steps)
+        self.carried = state.taint
+        self._earlier = state.duration_s
+        self._kept_record = resume.record
 
     async def execute(self, input_data: Any) -> CompositionResult:
         composition = self.composition
-        started = time.monotonic()
+        started = self._started = time.monotonic()
         if composition.max_seconds is not None:
+            # Each stretch of a resumed run has its own time limit, as an agent's has.
             self.deadline = started + composition.max_seconds
         observer = self.observer
         if observer is not None:
-            metadata = {
+            metadata: dict[str, Any] = {
                 "composition": composition.kind,
                 "steps": [agent.name for agent in composition.agents],
             }
-            observer.start_trace(self.run_id, composition.name, OPERATION, metadata)
+            if self.stretch:
+                # A resumed stretch has a trace of its own, which names the run.
+                metadata["run_id"] = self.run_id
+                metadata["resumed"] = self.stretch
+            observer.start_trace(self.trace_id, composition.name, OPERATION, metadata)
         try:
             ending = await composition._compose(self, input_data)
+            if self.paused:
+                raise RuntimeError(
+                    f"composition {composition.name!r} did not carry on its paused steps "
+                    f"{sorted(self.paused)!r}"
+                )
+            duration_s = self._elapsed()
+            last = ending.last
+            checkpoint = None
+            if self.stopped is None and last is not None and last.stop_reason == AWAITING_APPROVAL:
+                checkpoint = await self._keep_paused(ending, duration_s)
+            result = self._result(ending, duration_s, checkpoint)
         except BaseException as exc:  # CancelledError derives from BaseException
             if observer is not None:
-                _end_trace_error(observer, self.run_id, exc)
+                _end_trace_error(observer, self.trace_id, exc)
+            await self._keep_on_failure()
             raise
         if observer is not None:
-            observer.end_trace(self.run_id, status="completed")
-        return self._result(ending, time.monotonic() - started)
+            observer.end_trace(self.trace_id, status="completed")
+        if checkpoint is None:
+            await self._forget()  # finished: there is nothing left to carry on
+        return result
 
     def _parent(self) -> ParentRun:
         """This run as each step's run sees it (see :class:`ParentRun`)."""
@@ -881,7 +1181,11 @@ class _CompositionRun:
             approver=self.approver,
             gate=self.composition._base_gate,
             observer=self.observer,
-            span_id=self.run_id if self.observer is not None else None,
+            span_id=self.trace_id if self.observer is not None else None,
+            # A composition is run at the top, so its steps may pause, as a
+            # top-level run may, and an ask waits under approve=DEFER.
+            pausable=True,
+            defer=self.defer,
             state=self.state,
         )
 
@@ -894,7 +1198,14 @@ class _CompositionRun:
         controls: Sequence[ControlTool] = (),
     ) -> tuple[_Run, RunResult]:
         """Run ``agent`` as a step of this run, on ``input_data``, starting
-        with ``taint`` and offered ``controls``; return its run and result."""
+        with ``taint`` and offered ``controls``; return its run and result.
+
+        The step a resumed run paused in is carried on instead, from its own
+        checkpoint, which holds its input and taint (see :meth:`_carried_on`).
+        """
+        held = self.paused.pop(agent.name, None)
+        if held is not None:
+            return await self._run_step(self._carried_on(agent, held, controls), None)
         run = _Run(
             agent,
             self.sync_model,
@@ -903,10 +1214,42 @@ class _CompositionRun:
             taint=taint,
             controls=controls,
         )
-        return run, await run.execute(input_data, ())
+        return await self._run_step(run, input_data)
+
+    def _carried_on(
+        self, agent: Agent, held: tuple[_Resuming, bool], controls: Sequence[ControlTool]
+    ) -> _Run:
+        """The run of a step that paused, carried on as the same run: as
+        :func:`adapt_agent.harness.loop.resume` carries a run on, under this
+        run as before, sharing its state."""
+        resuming, exit_requested = held
+        run = _Run(
+            agent,
+            self.sync_model,
+            deps=self.deps,
+            parent=self._parent(),
+            taint=resuming.state.taint,
+            resume=resuming,
+            controls=controls,
+        )
+        # An exit_loop call that passed before the round paused still ends the loop.
+        run.exit_requested = exit_requested
+        return run
+
+    async def _run_step(self, run: _Run, input_data: Any) -> tuple[_Run, RunResult]:
+        self._runs.append(run)
+        result = await run.execute(input_data, ())
+        if result.stop_reason == AWAITING_APPROVAL:
+            self._held[run.agent.name] = run
+        return run, result
 
     def limit(self) -> str | None:
         """The composition's own limit that stops it before its next step, if any."""
+        if self.paused:
+            # A paused step is carried on first, whatever the limits: its own
+            # run checks them, and answers its waiting calls as not run if one
+            # is reached, so its history stays whole.
+            return None
         if self.stopped is None:
             if self.spend.reached(self.composition.budget) is not None:
                 self.stopped = "budget"
@@ -917,9 +1260,158 @@ class _CompositionRun:
     def note(self, kind: str, description: str, metadata: dict[str, Any]) -> None:
         """Add an event to the composition's trace, if it has one."""
         if self.observer is not None:
-            self.observer.log_event(self.run_id, kind, description, metadata=metadata)
+            self.observer.log_event(self.trace_id, kind, description, metadata=metadata)
 
-    def _result(self, ending: _Ending, duration_s: float) -> CompositionResult:
+    # -- checkpoints ----------------------------------------------------------------
+
+    def at(self, position: dict[str, Any]) -> None:
+        """Note where the run is: the position of the step about to run, or
+        be carried on, which the checkpoint keeps if that step pauses."""
+        self._position = position
+
+    async def save(self, results: list[RunResult], position: dict[str, Any]) -> None:
+        """Put the run's state in its checkpoint store, if it has one: called
+        once a step (or every branch of a parallel) has finished and before
+        the next starts, where no step is part-way through a turn.
+
+        ``results`` are the finished steps', in order; ``position`` is where
+        the run carries on from. The store is called on a worker thread. If it
+        fails, so does the run: a run asked to keep checkpoints does not carry
+        on without them.
+        """
+        if self.store is None:
+            return
+        record = self._snapshot(results, [], position, self._elapsed())
+        await asyncio.to_thread(self.store.put, checkpoint_key(self.run_id), record)
+        self._kept_record = record
+
+    async def _keep_paused(self, ending: _Ending, duration_s: float) -> CompositionCheckpoint:
+        """The paused run's state, as its checkpoint: put in the store, if
+        the composition has one (a failure there fails the run), and returned
+        for :attr:`CompositionResult.checkpoint`. Every step has finished or
+        paused, and a paused step's own checkpoint keeps its paused turn apart."""
+        paused: list[PausedStep] = []
+        for result in ending.results:
+            if result.stop_reason != AWAITING_APPROVAL:
+                continue
+            if result.checkpoint is None:
+                raise RuntimeError(f"step {result.agent!r} paused without its checkpoint")
+            held = self._held[result.agent]
+            paused.append(PausedStep(result.agent, result.checkpoint, held.exit_requested))
+        record = self._snapshot(ending.results, paused, self._position, duration_s)
+        if self.store is not None:
+            await asyncio.to_thread(self.store.put, checkpoint_key(self.run_id), record)
+        self._kept_record = record
+        return CompositionCheckpoint(record)
+
+    async def _keep_on_failure(self) -> None:
+        """Keep the last checkpoint of a run that raised, with its spend,
+        duration and taint brought up to date: a resume starts again from it
+        (its position, finished steps and state, as they were once the last
+        step finished), and its budget counts what was spent since. Never
+        raises: the run's own error is what the caller sees."""
+        if self.store is None or self._kept_record is None:
+            return
+        try:
+            read = Taint()
+            read.add(*from_data(self._kept_record["taint"]))
+            read.add(*self.carried)
+            for run in self._runs:
+                read.add(*run.taint.carried())
+            record = brought_up_to_date(
+                self._kept_record,
+                usage=self.spend.usage,
+                unpriced=self.spend.unpriced,
+                unmetered=self.spend.unmetered,
+                duration_s=self._elapsed(),
+                taint=read.carried(),
+                stretch=self.stretch,
+                # Each paused step resumed in this stretch: what its run spent counts too.
+                steps={
+                    run.agent.name: {
+                        "usage": run.spend.usage,
+                        "unpriced": run.spend.unpriced,
+                        "unmetered": run.spend.unmetered,
+                        "fallback_calls": run.fallback_calls,
+                        "duration_s": run._elapsed(),
+                        "taint": run.taint.carried(),
+                        "stretch": run.stretch,
+                    }
+                    for run in self._runs
+                    if run._resuming is not None
+                },
+            )
+            await asyncio.to_thread(self.store.put, checkpoint_key(self.run_id), record)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as exc:  # noqa: BLE001 - the run's own error is raised
+            logger.warning(
+                "%s: run %s's checkpoint was not brought up to date: %s",
+                self.composition.name,
+                self.run_id,
+                type(exc).__name__,
+            )
+
+    async def _forget(self) -> None:
+        """Delete the checkpoint of a run that has finished, if one was kept.
+        A store that fails here is reported, and the result returned: the run
+        is over either way."""
+        if self.store is None or self._kept_record is None:
+            return
+        try:
+            await asyncio.to_thread(self.store.delete, checkpoint_key(self.run_id))
+        except Exception as exc:  # noqa: BLE001 - the run has finished
+            logger.warning(
+                "%s: run %s's checkpoint was not deleted: %s",
+                self.composition.name,
+                self.run_id,
+                type(exc).__name__,
+            )
+
+    def _snapshot(
+        self,
+        results: list[RunResult],
+        paused: list[PausedStep],
+        position: dict[str, Any],
+        duration_s: float,
+    ) -> dict[str, Any]:
+        """The run's state as a composition checkpoint record, from every
+        step's result so far, finished or ``paused``. Never the deps."""
+        composition = self.composition
+        read = Taint()
+        read.add(*self.carried)
+        for result in results:
+            read.add(*_carried(result))
+        done = [result for result in results if result.stop_reason != AWAITING_APPROVAL]
+        return to_record(
+            CompositionState(
+                run_id=self.run_id,
+                composition=composition.name,
+                kind=composition.kind,
+                agents=[agent.name for agent in composition.agents],
+                position=position,
+                done=done,
+                paused=paused,
+                state=self.state,
+                usage=self.spend.usage,
+                unpriced=self.spend.unpriced,
+                unmetered=self.spend.unmetered,
+                taint=read.carried(),
+                duration_s=duration_s,
+                stretch=self.stretch,
+            )
+        )
+
+    def _elapsed(self) -> float:
+        """Seconds the run has taken: this stretch's and every earlier one's."""
+        return self._earlier + (time.monotonic() - self._started)
+
+    def _result(
+        self,
+        ending: _Ending,
+        duration_s: float,
+        checkpoint: CompositionCheckpoint | None,
+    ) -> CompositionResult:
         last = ending.last
         joined = ending.output is not None
         calls: list[ToolCall] = []
@@ -927,6 +1419,7 @@ class _CompositionRun:
         decisions: list[GateVerdict] = []
         summaries: list[Summary] = []
         read = Taint()
+        read.add(*self.carried)  # what the run had read before it was resumed
         for result in ending.results:
             calls.extend(result.trajectory.tool_calls)
             turns += result.trajectory.steps or 0
@@ -953,7 +1446,10 @@ class _CompositionRun:
             fallback_calls=sum(result.fallback_calls for result in ending.results),
             taint_level=level,
             taint_sources=sources,
-            steps=list(ending.results),
+            pending=() if checkpoint is None else checkpoint.pending,
+            checkpoint=checkpoint,
+            # A paused step's checkpoint is the composition's to carry on.
+            steps=[dataclasses.replace(result, checkpoint=None) for result in ending.results],
             kind=self.composition.kind,
         )
 
@@ -964,6 +1460,13 @@ class _CompositionRun:
 def _carried(result: RunResult) -> Carried:
     """What ``result``'s run read, to start a run that reads its answer from."""
     return result.taint_level, result.taint_sources
+
+
+def _at(given: Any, taint: Carried, **where: Any) -> dict[str, Any]:
+    """A position in a run, as its checkpoint keeps it: ``where`` the run is,
+    the input the step there is given (as text, as its model reads it), and
+    the taint it starts with."""
+    return {**where, "given": _as_text(given), "taint": to_data(taint)}
 
 
 def _require_prices(budget: Budget | None, agents: Iterable[Agent], name: str) -> None:

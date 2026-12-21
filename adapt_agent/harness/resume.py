@@ -53,12 +53,14 @@ What resuming does:
   hooks' and the providers') never sees a paused result, only the final one,
   once.
 
-**Who can pause.** Only a top-level run: a sub-agent's run, or a
-composition's step, cannot be carried on alone, so under ``DEFER`` its asks
-are refused, a call to a deferred tool is answered as not run, and it keeps no
-checkpoints. A session holds a run of its own that pauses, and takes no new
-input until :meth:`Session.resume <adapt_agent.harness.session.Session.resume>`
-carries it on.
+**Who can pause.** A top-level run. A sub-agent's run cannot be carried on
+alone, so under ``DEFER`` its asks are refused, a call to a deferred tool is
+answered as not run, and it keeps no checkpoints. A composition's step pauses
+as a top-level run would, keeping no checkpoint of its own, and the
+composition pauses with it (see
+:mod:`adapt_agent.harness.composition_resume`). A session holds a run of its
+own that pauses, and takes no new input until :meth:`Session.resume
+<adapt_agent.harness.session.Session.resume>` carries it on.
 
 **A checkpoint is trusted input.** It holds the conversation as the model
 wrote it (the replay record a saved session keeps, text the gate withheld

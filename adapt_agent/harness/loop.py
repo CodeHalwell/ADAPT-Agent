@@ -2344,8 +2344,12 @@ class _Run:
         """The limit that stops a call the run waited on from being answered.
 
         The budget and the time limit, as before any call; not the tool-call
-        limit, which counted the call when it was first handled.
+        limit, which counted the call when it was first handled. Once a
+        transfer that waited has been approved, no later call is answered: the
+        conversation is another agent's.
         """
+        if self.handed_to is not None:  # a transfer approved on resume
+            return "handoff"
         reached = "budget" if self._budget_reached() else None
         return reached or ("timeout" if self._expired() else None)
 
@@ -2409,6 +2413,8 @@ class _Run:
             if not did_run or ran.arguments != made[each.place].arguments:
                 hide_call(message, made[each.place])  # the gate never passed what the model wrote
             answers[each.place] = block
+        if limit is None and self.handed_to is not None:
+            limit = "handoff"  # an approved transfer: the run ends here, as it would have
         if limit is not None:
             for each in self._waiting:
                 answers[each.place] = self._close_waiting(message, each, _LIMIT_REASONS[limit])

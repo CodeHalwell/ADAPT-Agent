@@ -678,7 +678,7 @@ few-shot text, so the part that stays the same from run to run comes first.
 | `timeout` | `max_seconds` passed. A tool still running is answered as timed out. |
 | `budget` | The run spent its [budget](#budgets). The tool calls in the reply that spent it were answered without running. |
 | `pause_turn` | The provider paused more than `max_pause_turns` times in a row (default 5). Shorter pauses are resumed automatically. |
-| `awaiting_approval` | The run is waiting for a person: a decision on a call (`approve=DEFER`) or a deferred tool's result. `pending` lists the calls; `agent.resume`, or a session's `resume`, carries the run on (see [pausing and resuming](#pausing-and-resuming)). |
+| `awaiting_approval` | The run is waiting for a person: a decision on a call (`approve=DEFER`) or a deferred tool's result. `pending` lists the calls; `agent.resume`, a session's `resume` or a composition's `resume` carries the run on (see [pausing and resuming](#pausing-and-resuming) and [pausing a composition](#pausing-a-composition)). |
 | `invalid_output` | The agent has an `output_type`, and no answer was accepted within `output_retries` retries (see [typed output](#typed-output)). |
 | `handoff` | A step of a [handoff](#composition) handed the conversation to another agent with a `transfer_to_<agent>` call. Any later calls in that turn were answered without running. |
 | `error` | In a [run log](#run-logs) only: the run raised, so there is no `RunResult`. |
@@ -1454,7 +1454,8 @@ session's must, and never the run's `deps`.
 Only a run started with `run`, `arun` or `astream`, or a session's, keeps
 checkpoints. A [sub-agent's](#sub-agents) run and a
 [composition's](#composition) steps keep none, since they cannot be resumed
-on their own.
+on their own: a composition keeps one checkpoint for all its steps (see
+[Pausing a composition](#pausing-a-composition)).
 
 ### Streams, run logs and traces
 
@@ -1473,10 +1474,11 @@ the same run id: a paused one has `stop_reason="awaiting_approval"` and a
 of its own: the first's id is the run id, and each resumed stretch's is
 `<run_id>-<n>`, with the run id and `resumed` in its metadata.
 
-A [sub-agent's](#sub-agents) run, and each step of a
-[composition](#composition), never pauses. Under `DEFER` (its own or its
-parent's), a call its gate asks about is refused, as with no approver, and a
-call to a deferred tool is answered as not run.
+A [sub-agent's](#sub-agents) run never pauses. Under `DEFER` (its own or
+its parent's), a call its gate asks about is refused, as with no approver,
+and a call to a deferred tool is answered as not run. A step of a
+[composition](#composition) pauses as a run of its own would, and the
+composition with it (see [Pausing a composition](#pausing-a-composition)).
 
 Resume a paused state once. Each resume carries the run on from the state it
 is given, so resuming the same `RunResult` or record twice runs its calls
@@ -2139,8 +2141,10 @@ print([(step.agent, step.stop_reason) for step in result.steps])
 
 Each runner takes `name=` (the composition's own name, which its agents'
 names must differ from, as must each other's) and the options an `Agent`
-takes under the same names: `budget=`, `max_seconds=`, `gate=`, `approve=`
-and `observer=`. A composition has `run`, `arun` and `parameters`.
+takes under the same names: `budget=`, `max_seconds=`, `gate=`, `approve=`,
+`observer=` and `checkpoints=`. A composition has `run`, `arun`,
+`parameters`, and `resume`, `aresume` and `load_checkpoint` (see
+[Pausing a composition](#pausing-a-composition)).
 
 A composition's run is governed and measured as one, on the same footing as a
 [sub-agent's](#sub-agents):
@@ -2152,11 +2156,11 @@ A composition's run is governed and measured as one, on the same footing as a
   input, so its gate's input check screens it.
 - **Approvals.** An `ask` in a step goes to its agent's approver, or to the
   composition's `approve=` when the agent was given none. `approve=False` on
-  an agent keeps it refusing. A step cannot [pause](#pausing-and-resuming),
-  so it fails closed: under an agent's `approve=DEFER` an ask is refused
-  (never passed on to the composition's approver), a call to a deferred tool
-  is answered as not run, and the composition's own `approve=` does not take
-  `DEFER`.
+  an agent keeps it refusing. Under `approve=DEFER`, the agent's own or the
+  composition's for an agent given no approver, the ask waits for a person
+  and the composition [pauses](#pausing-a-composition) with its step; so
+  does a call to a deferred tool. With no approver and no `DEFER`, an ask is
+  refused.
 - **State.** The steps of one composition run share one
   [run state](#session-state) (`RunContext.state`), which starts empty for
   each run of the composition, so what one step's tools establish, a later
@@ -2229,10 +2233,98 @@ print(len(polish.run("a draft").steps))  # 3
 
 Tuning a whole composition in one call, as `agent.optimize()` tunes an agent,
 is not there yet. A composition's steps are agents, not other compositions.
-Compositions are not streamed, checkpointed or paused, and keep no run log of
-their own (each agent's run log records its runs). An agent's `checkpoints=`
-store keeps nothing for a step, since a step alone could not carry the
-composition on.
+Compositions are not streamed, and keep no run log of their own (each agent's
+run log records its runs). An agent's `checkpoints=` store keeps nothing for a
+step, since a step alone could not carry the composition on: the
+composition's own checkpoint holds it.
+
+### Pausing a composition
+
+A step's run pauses as a run of its own would: an `ask` waits for a person
+when its agent has `approve=DEFER`, or has no approver of its own under a
+composition with `approve=DEFER`, and a call to a deferred tool waits for its
+result. The composition then pauses with it. Its result has
+`stop_reason="awaiting_approval"`, `pending` with each waiting call under its
+step's agent name, and a `CompositionCheckpoint` in `checkpoint`.
+`decisions=` and `results=` name a step's call as `"<agent>/<call id>"`, its
+`PendingCall.key` (a `/` or `%` in an id is written `%2F` or `%25`).
+`composition.resume` carries the same run on:
+
+```python
+from adapt_agent.core import GovernanceGate, ToolPolicy
+from adapt_agent.harness import DEFER, Agent, ScriptedProvider, sequence, tool
+from adapt_agent.harness.testing import call_tool, reply, tool_calls
+
+
+@tool
+def refund(order_id: str) -> str:
+    """Refund an order."""
+    return f"refunded {order_id}"
+
+
+clerk = Agent(
+    name="clerk",
+    model=ScriptedProvider(
+        [tool_calls(call_tool("refund", {"order_id": "1"}, id="r")), reply("Refunded order 1.")]
+    ),
+    tools=[refund],
+    gate=GovernanceGate(tool_policy=ToolPolicy(require_approval=["refund"])),
+)
+writer = Agent(name="writer", model=ScriptedProvider([reply("Your refund is on its way.")]))
+desk = sequence(clerk, writer, name="desk", approve=DEFER)
+
+paused = desk.run("Please refund order 1.")
+print(paused.stop_reason, [call.key for call in paused.pending])
+# awaiting_approval ['clerk/r']
+done = desk.resume(paused, decisions={"clerk/r": True})
+print(done.output, done.run_id == paused.run_id)  # Your refund is on its way. True
+```
+
+The resumed run is the same run, with the finished steps, shared state,
+spend and taint it had: the composition's budget counts what was spent before
+the pause, and `max_seconds` bounds each stretch, as an agent's does. Each
+paused step is carried on first, as its agent's own `resume` would carry it
+on (an approved call is checked by the gate again; its `before_run` hooks do
+not run again, and `after_run` sees its result once it finishes). Then the
+composition carries on from where it was:
+
+- a sequence with its next step, on the resumed step's answer;
+- a loop with its checks: `until`, an `exit_loop` that passed (before the
+  pause or since), and `max_iterations`;
+- a handoff with a transfer the resumed step makes. A transfer that waited
+  for approval and is approved ends the step's run there, as one that
+  passed at once does, and the turn's later calls are answered as not run;
+- a parallel with each paused branch, one after another in the order given,
+  then the join. It pauses only when every branch that did not finish
+  paused; a branch that stopped otherwise ends the run, and nothing is
+  carried on.
+
+Everything is checked before anything runs: the composition must be the one
+that ran it (its name, kind and agents, in order), each paused step's agent
+must still offer the tools its run waits on, and `decisions=` and `results=`
+must answer exactly the calls waiting, by key, or `resume` raises
+`ValueError`. A key that names a step that is not waiting, or a call that
+step is not waiting on, is refused. `aresume` is the async twin.
+
+`checkpoints=store` keeps the composition's checkpoint in the store, under
+`"checkpoints/<run_id>"`: once each step has finished and before the next
+starts (a parallel's branches count as one step: every branch has ended
+first), and when the run pauses. A run that finishes deletes it. A run that
+raises keeps the last one, with its spend, duration and taint brought up to
+date, so a composition built the same way can carry it on:
+`composition.resume(composition.load_checkpoint(run_id))`. The step the
+failure cut off runs again from its start, with the shared state as it was
+once the step before it had finished. Without a store, a paused result still
+carries its checkpoint.
+
+A composition's checkpoint is JSON data, with its own `format`
+(`"adapt-agent.composition-checkpoint"`) and `version`: where the run stands,
+each finished step's result, each paused step's own
+[checkpoint](#checkpoints), the shared state, spend, taint and duration.
+`checkpoint.to_record()` can be kept in any store and resumed in another
+process. Like an agent's, **it is trusted input**, holds the run's state,
+which must be what JSON holds, and never holds the `deps`. Resume a paused
+state once, as for an agent.
 
 ---
 
@@ -2644,7 +2736,8 @@ the MCP tools that were loaded.
 A [sub-agent's](#sub-agents) run has its own `invoke_agent` trace, under the
 `execute_tool` span of the call that ran it.
 A [composition's](#composition) run has a `harness.composition` trace, with each
-step's `invoke_agent` trace under it and a `handoff` event for each handoff.
+step's `invoke_agent` trace under it and a `handoff` event for each handoff;
+each resumed stretch has a trace of its own, as an agent's does.
 The [OpenTelemetry bridge](observability.md#opentelemetry-bridge) exports them
 all with the GenAI semantic conventions' attributes (Gemini's calls are
 `generate_content` spans, as the conventions name them).
@@ -2655,10 +2748,9 @@ all with the GenAI semantic conventions' attributes (Gemini's calls are
 
 Planned, and listed in the design's roadmap:
 
-- pausing and checkpoints through sub-agents and compositions: today a
-  sub-agent's run and a composition's steps cannot pause (an ask under
-  `DEFER` is refused, and a deferred tool is answered as not run), and a
-  composition keeps no checkpoints;
+- pausing and checkpoints through sub-agents: today a sub-agent's run
+  cannot pause (an ask under `DEFER` is refused, and a deferred tool is
+  answered as not run);
 - tuning a composition as one optimisation target through `AgentWorkflow`,
   in one call, as `agent.optimize()` tunes an agent;
 - the three-agent example;
