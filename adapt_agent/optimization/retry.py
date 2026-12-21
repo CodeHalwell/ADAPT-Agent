@@ -37,19 +37,19 @@ from typing import Any, Literal, cast
 
 logger = logging.getLogger(__name__)
 
-#: Non-5xx status codes worth retrying: throttling, request timeouts, a
-#: conflict worth a second attempt, and Early Hints replay.
+#: Non-5xx statuses worth retrying: request timeout, conflict, too early, throttling.
 _TRANSIENT_STATUS = frozenset({408, 409, 425, 429})
 
-#: The 5xx codes that are *not* worth retrying. Everything else in the range is,
-#: because 5xx means "the server, not your request, is having a problem" -- but
-#: these two are deterministic properties of the request, so a retry sends the
-#: same thing to the same server and gets the same answer.
-_PERMANENT_5XX = frozenset({501, 505})  # Not Implemented, HTTP Version Not Supported
+#: The 5xx codes a retry cannot fix: Not Implemented and HTTP Version Not Supported.
+_PERMANENT_5XX = frozenset({501, 505})
 
 
 def status_is_transient(status: int) -> bool:
     """Return ``True`` when ``status`` is worth another attempt.
+
+    A 5xx means the server, not the request, is having a problem, except for
+    501 and 505, which are properties of the request: sending it again gets the
+    same answer.
 
     The 5xx family is matched as a *range*, not a hand-listed subset. The list
     it replaces held ``500/502/503/504`` while the docstring above it claimed
@@ -66,10 +66,7 @@ def status_is_transient(status: int) -> bool:
 #: Attributes that may carry an HTTP status, in the order providers use them.
 _STATUS_ATTRS = ("status_code", "status", "http_status", "code")
 
-#: Exception *type name* fragments that mark a transient fault. Matched
-#: case-insensitively against the class name and its bases, so provider-specific
-#: subclasses (``RateLimitError``, ``APITimeoutError``, ``ServiceUnavailable``,
-#: ``ThrottlingException``, ...) are all caught without importing any of them.
+#: Fragments of a class name (``RateLimitError``, ``ThrottlingException``) marking a transient fault.
 _TRANSIENT_TYPE_FRAGMENTS = (
     "ratelimit",
     "toomanyrequests",
@@ -87,9 +84,7 @@ _TRANSIENT_TYPE_FRAGMENTS = (
     "temporarilyunavailable",
 )
 
-#: Message fragments, matched case-insensitively. Bare status numbers are
-#: matched as whole words so a token count or an id containing "429" does not
-#: trip them.
+#: Fragments of an exception's message, matched case-insensitively, marking a transient fault.
 _TRANSIENT_MESSAGE_FRAGMENTS = (
     "rate limit",
     "rate_limit",
@@ -108,18 +103,13 @@ _TRANSIENT_MESSAGE_FRAGMENTS = (
     "timeout",
 )
 
-#: A status number in *status context* -- "Error code: 429", "HTTP 503",
-#: "429 Too Many Requests". A bare number is not enough: "order 500 not found"
-#: and "expected 429 items, got 3" are application errors, not throttling.
-#: The same rule as :func:`status_is_transient`, spelled for a regex: the
-#: non-5xx codes, plus 5xx except the two deterministic ones. Kept in step
-#: with it by a test, because a message saying "Error code: 529" has to
-#: classify the same way as a response object carrying ``status_code=529``.
+#: The rule of :func:`status_is_transient` as a regex; a test keeps the two in step.
 _STATUS_CODES = r"408|409|425|429|5(?!01\b|05\b)\d{2}"
 _STATUS_REASONS = (
     "too many requests|request timeout|conflict|too early|internal server error|"
     "bad gateway|service unavailable|gateway timeout"
 )
+#: A status in status context ("Error code: 429", "HTTP 503"), never a bare number.
 _STATUS_WORD = re.compile(
     rf"\b(?:error|status|statuscode|status_code|code|http|https?error)\b\W{{0,12}}"
     rf"(?:{_STATUS_CODES})\b"
@@ -127,16 +117,7 @@ _STATUS_WORD = re.compile(
     rf"|^\s*(?:{_STATUS_CODES})\s*$"
 )
 
-#: Exception types whose message says nothing about a provider. These are
-#: raised by deterministic logic -- argument validation, a missing key, a failed
-#: assertion -- so a message that happens to contain "timeout" or "429" is
-#: describing the *subject* of the error, not a fault to retry.
-#: ``ValueError("timeout must be positive")`` is the canonical case.
-#:
-#: Matched on the *exact* type, never ``isinstance``: a provider that subclasses
-#: ``ValueError`` for its own errors keeps message matching, and only the bare
-#: builtin is excluded. Type-name and HTTP-status checks still run for these --
-#: this gate is on the message heuristic alone, which is the weakest signal.
+#: Builtin exceptions raised by deterministic logic, whose message describes their subject.
 _DETERMINISTIC_TYPES = frozenset(
     {
         ArithmeticError,
@@ -164,27 +145,40 @@ _DETERMINISTIC_TYPES = frozenset(
 def status_of(exc: BaseException) -> int | None:
     """Return an HTTP status carried by ``exc`` (directly or on a response)."""
     for source in (exc, getattr(exc, "response", None)):
-        if source is None:
+        status = None if source is None else attribute_status(source)
+        if status is not None:
+            return status
+    return botocore_status(getattr(exc, "response", None))
+
+
+def attribute_status(source: Any) -> int | None:
+    """The first of :data:`_STATUS_ATTRS` on ``source`` that holds a status."""
+    for attr in _STATUS_ATTRS:
+        value = getattr(source, attr, None)
+        if isinstance(value, bool):  # bool is an int; never a status
             continue
-        for attr in _STATUS_ATTRS:
-            value = getattr(source, attr, None)
-            if isinstance(value, bool):  # bool is an int; never a status
-                continue
-            if isinstance(value, int):
-                return value
-            if isinstance(value, str) and value.isdigit():
-                return int(value)
-    # botocore's ``ClientError.response`` is a plain dict, with the status
-    # under ``ResponseMetadata``. Without this a Bedrock 503 or 429 that is
-    # not named "Throttling" read as permanent, and a 403 was not seen as an
-    # authentication failure.
-    response = getattr(exc, "response", None)
-    if isinstance(response, Mapping):
-        metadata = response.get("ResponseMetadata")
-        if isinstance(metadata, Mapping):
-            value = metadata.get("HTTPStatusCode")
-            if isinstance(value, int) and not isinstance(value, bool):
-                return value
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str) and value.isdigit():
+            return int(value)
+    return None
+
+
+def botocore_status(response: Any) -> int | None:
+    """The status in a botocore ``ClientError.response``, a plain dict.
+
+    It sits under ``ResponseMetadata``. Without it a Bedrock 503 or 429 not
+    named "Throttling" read as permanent, and a 403 was not seen as an
+    authentication failure.
+    """
+    if not isinstance(response, Mapping):
+        return None
+    metadata = response.get("ResponseMetadata")
+    if not isinstance(metadata, Mapping):
+        return None
+    value = metadata.get("HTTPStatusCode")
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
     return None
 
 
@@ -253,23 +247,36 @@ def is_transient_error(exc: BaseException) -> bool:
     provider SDK.
     """
     chain = exception_chain(exc)
-    for link in chain:
-        # `stop` does not become `try again` by being wrapped, so this vetoes
-        # from anywhere in the chain rather than only from the outermost link.
-        if isinstance(link, (KeyboardInterrupt, SystemExit)):
-            return False
-        if type(link).__name__ == "CancelledError":
-            return False
+    if any(is_stop_signal(link) for link in chain):
+        return False
     return any(link_is_transient(link) for link in chain)
+
+
+def is_stop_signal(exc: BaseException) -> bool:
+    """Whether ``exc`` asks the program to stop: an interrupt, an exit or a cancellation."""
+    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+        return True
+    return type(exc).__name__ == "CancelledError"
 
 
 def link_is_transient(exc: BaseException) -> bool:
     """Whether this one exception, read alone, looks transient.
 
-    The message is only consulted for exceptions that could plausibly be
-    provider-shaped -- see :data:`_DETERMINISTIC_TYPES`. A provider that signals
-    throttling with a bare :class:`ValueError` and nothing else to go on would
-    be missed; pass ``RetryPolicy(is_transient=...)`` for that.
+    The message is the weakest signal, so it is only consulted for exceptions
+    that could plausibly be provider-shaped. A deterministic builtin (see
+    :data:`_DETERMINISTIC_TYPES`) that merely mentions a timeout, such as
+    ``ValueError("timeout must be positive")``, is a defect to score, not a
+    fault to retry: retrying it wastes the budget, then drops the row from the
+    score, hiding the very bug the run should surface. The builtins are matched
+    on the exact type, never ``isinstance``, so a provider's own subclass of
+    ``ValueError`` keeps message matching; the status and type-name checks run
+    for every exception. A provider that signals throttling with a bare
+    :class:`ValueError` and nothing else to go on would be missed; pass
+    ``RetryPolicy(is_transient=...)`` for that.
+
+    A status number in the message counts only in status context ("Error
+    code: 429", "HTTP 503", "429 Too Many Requests"): "order 500 not found" and
+    "expected 429 items, got 3" are application errors, not throttling.
 
     Judged per link rather than over a joined message, which matters in the
     direction that hides bugs: a `RuntimeError("agent invocation failed")`
@@ -284,11 +291,6 @@ def link_is_transient(exc: BaseException) -> bool:
     if any(fragment in name for name in names for fragment in _TRANSIENT_TYPE_FRAGMENTS):
         return True
 
-    # The message is the weakest signal, so it only speaks for exceptions that
-    # could plausibly have come from a provider. A deterministic builtin that
-    # merely mentions a timeout is a defect to score, not a fault to retry --
-    # and retrying it wastes the budget, then drops the row from the score,
-    # hiding the very bug the run should surface.
     if type(exc) in _DETERMINISTIC_TYPES:
         return False
 
@@ -298,8 +300,7 @@ def link_is_transient(exc: BaseException) -> bool:
     return bool(_STATUS_WORD.search(message))
 
 
-#: Longest server-requested wait taken at face value. Anything longer is not a
-#: retry hint but a misreading (or an outage notice), and is ignored.
+#: Longest server-requested wait believed; anything longer is a misreading or an outage notice.
 _MAX_SANE_RETRY_AFTER = 86_400.0
 
 
@@ -321,24 +322,32 @@ def parse_retry_after(value: Any, *, milliseconds: bool = False) -> float | None
     try:
         seconds = float(value)
     except (TypeError, ValueError):
-        if not isinstance(value, str):
-            return None
-        try:
-            when = email.utils.parsedate_to_datetime(value)
-        except (TypeError, ValueError, IndexError):
-            return None
-        if when is None:
-            return None
-        if when.tzinfo is None:
-            when = when.replace(tzinfo=datetime.UTC)
-        # A date already past means "now", not "never".
-        seconds = max(0.0, (when - datetime.datetime.now(datetime.UTC)).total_seconds())
-    else:
-        if milliseconds:
-            seconds /= 1000.0
-    if not math.isfinite(seconds) or seconds < 0.0 or seconds > _MAX_SANE_RETRY_AFTER:
+        return sane_wait(seconds_until(value))
+    return sane_wait(seconds / 1000.0 if milliseconds else seconds)
+
+
+def sane_wait(seconds: float | None) -> float | None:
+    """``seconds``, unless it is missing, not finite, negative or over a day."""
+    if seconds is None or not math.isfinite(seconds):
+        return None
+    if seconds < 0.0 or seconds > _MAX_SANE_RETRY_AFTER:
         return None
     return seconds
+
+
+def seconds_until(value: Any) -> float | None:
+    """Seconds until the HTTP-date ``value``; a date already past means now, not never."""
+    if not isinstance(value, str):
+        return None
+    try:
+        when = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=datetime.UTC)
+    return max(0.0, (when - datetime.datetime.now(datetime.UTC)).total_seconds())
 
 
 def retry_after_seconds(exc: BaseException) -> float | None:
@@ -354,12 +363,12 @@ def retry_after_seconds(exc: BaseException) -> float | None:
     Long waits are *returned*, not capped: deciding whether a wait fits the
     budget is :meth:`RetryPolicy.should_retry`'s job, and capping here made a
     caller retry before the server said it would accept the request.
+
+    The whole chain is read for the reason :func:`is_transient_error` reads
+    it: the wait rides on the provider error, and the wrapper an SDK raises
+    from it carries neither the attribute nor the response. Missing it makes
+    the backoff guess, and retry sooner than the server asked.
     """
-    # The whole chain, for the reason `is_transient_error` reads it: the
-    # server's requested wait rides on the provider error, and the wrapper an
-    # SDK raises from it carries neither the attribute nor the response. Losing
-    # it is quieter than losing the classification -- the backoff falls back to
-    # its own guess and retries sooner than asked -- but it is the same bug.
     for link in exception_chain(exc):
         found = parse_retry_after(getattr(link, "retry_after", None))
         if found is not None:
@@ -531,46 +540,14 @@ class RetryPolicy:
         return delay
 
 
-#: Attribute stamped on an exception whose retries a *lower* layer already
-#: spent. Nested retry loops otherwise multiply: a judge that tries three times
-#: and re-raises, inside a harness that tries three times, is nine provider
-#: calls for one row with the backoff reset twice -- piling on load precisely
-#: while the provider is throttling.
+#: Attribute stamped on an exception whose retries a lower layer already spent.
 _EXHAUSTED_MARKER = "__adapt_retries_exhausted__"
 
 
-#: Exceptions that refused the marker attribute, keyed by identity and held
-#: weakly so marking one cannot keep it alive.
-#:
-#: Two mechanisms because neither alone covers every exception, and between
-#: them they cover all of it. A *builtin* exception takes the attribute but has
-#: no ``__weakref__`` slot; refusing an attribute takes a Python-level
-#: ``__setattr__``, which takes a Python subclass, which gets ``__weakref__``.
-#: So the shapes the attribute misses are exactly the shapes a weak reference
-#: reaches -- a frozen-dataclass or otherwise immutable provider exception is
-#: the realistic case, and it is weak-referenceable by construction.
-#:
-#: **Identity, not equality.** This was a :class:`weakref.WeakSet`, which hashes
-#: what it stores -- so an exception that refuses attributes *and* defines
-#: ``__eq__`` without ``__hash__`` fell through both mechanisms at once. Each
-#: property alone was covered and their intersection was not. Nothing here
-#: needs equality: two distinct exceptions that compare equal are still two
-#: separate retry budgets, so the key is ``id`` and the stored reference is
-#: re-checked with ``is`` -- which also makes an id reused after collection
-#: harmless.
-#:
-#: Silently dropping the marker is not a cosmetic loss: the enclosing harness
-#: then spends its own budget on an error a judge already retried, so one row
-#: makes nine provider calls instead of three, piling on load precisely while
-#: the provider is throttling.
+#: Stands for an attribute an exception does not carry.
 _MISSING = object()
 
-#: Guards *creating* a note's per-thread table, which is the one compound step
-#: in this module: read whether the exception already carries one, and attach
-#: one if not. Without it two threads unwinding the same instance can each
-#: attach a fresh table and one silently discards the other's note. Nothing
-#: else needs it -- a single attribute read, a dict lookup and a dict store are
-#: each atomic, and past creation every thread touches only its own key.
+#: Guards attaching a note's per-thread table (see :meth:`_ExceptionNote._writable_table`).
 _NOTE_LOCK = threading.Lock()
 
 
@@ -582,6 +559,27 @@ class _ExceptionNote:
     right, and a second hand-rolled copy would be a second chance to get one of
     them wrong -- which is the failure this module has already been caught by
     elsewhere.
+
+    **Two mechanisms**, because neither alone covers every exception and
+    together they cover all of them. The table goes on an attribute where the
+    exception takes one; otherwise it is kept in a dictionary keyed by
+    identity, holding the exception weakly so a note cannot keep it alive. A
+    builtin exception takes the attribute but has no ``__weakref__`` slot;
+    refusing an attribute takes a Python-level ``__setattr__``, hence a Python
+    subclass, which has ``__weakref__``. So the shapes the attribute misses (a
+    frozen-dataclass or otherwise immutable provider error is the realistic
+    one) are exactly the shapes a weak reference reaches.
+
+    **Identity, not equality.** This was a :class:`weakref.WeakSet`, which
+    hashes what it stores, so an exception that refuses attributes *and*
+    defines ``__eq__`` without ``__hash__`` fell through both mechanisms at
+    once. Two distinct exceptions that compare equal are still two separate
+    retry budgets, so the key is ``id`` and the stored reference is checked
+    again with ``is``, which also makes an id reused after collection harmless.
+    Dropping a note silently is not a cosmetic loss: the enclosing harness then
+    spends its own budget on an error a judge already retried, and one row
+    makes nine provider calls instead of three while the provider is
+    throttling.
 
     **One value per thread, not per exception.** A note belongs to one
     propagation, and a propagation is one raise caught one or more frames up
@@ -631,10 +629,15 @@ class _ExceptionNote:
     def _writable_table(self, exc: BaseException) -> dict[int, Any] | None:
         """The per-thread table, attaching one if this exception has none.
 
-        Checked once outside the lock and again inside it: attaching is the
-        only compound step here, and the published object is an empty dict that
-        every thread then writes a different key of, so a reader that beat the
-        lock sees a table that is valid either way.
+        Attaching is the one compound step in this module (read whether the
+        exception carries a table, attach one if not), so it holds
+        :data:`_NOTE_LOCK`: without it two threads unwinding the same instance
+        could each attach a fresh table, and one would discard the other's
+        note. Everything else is a single atomic read or store, and past
+        creation each thread touches only its own key. The table is checked
+        once outside the lock and again inside it; the published object is an
+        empty dict that every thread then writes a different key of, so a
+        reader that beat the lock sees a table that is valid either way.
         """
         table = self._table(exc)
         if table is not None:
@@ -652,9 +655,7 @@ class _ExceptionNote:
             key = id(exc)
 
             def forget(_dead: object, key: int = key) -> None:
-                # Deliberately takes no lock: it runs at collection time, from
-                # whatever thread happens to drop the last reference, and a
-                # single `pop` needs none.
+                """Drop a collected exception's entry; no lock, as it runs on whichever thread."""
                 self._by_identity.pop(key, None)
 
             try:
@@ -689,19 +690,17 @@ class _ExceptionNote:
 _EXHAUSTED = _ExceptionNote(_EXHAUSTED_MARKER)
 
 #: The fallback score declared by the metric that actually raised.
-#:
-#: A metric can dispatch to another -- :func:`~adapt_agent.optimization.metrics.checks`
-#: routes each row to the scorer that row declares -- and the fallback belongs
-#: to the failure rather than to whatever is wrapped around it. Reading only
-#: the outermost metric's ``on_error`` meant a judge configured with ``0.7``
-#: scored ``0.7`` when used directly and ``0.0`` through the documented
-#: per-row dispatcher, which puts the contract back where the previous round
-#: found it: true on one path and not the other.
 _DECLARED_FALLBACK = _ExceptionNote("__adapt_declared_fallback__")
 
 
 def mark_retries_exhausted(exc: BaseException) -> BaseException:
-    """Record that ``exc`` already used up a retry budget. Returns ``exc``."""
+    """Record that ``exc`` already used up a retry budget. Returns ``exc``.
+
+    Nested retry loops otherwise multiply: a judge that tries three times and
+    re-raises, inside a harness that tries three times, is nine provider calls
+    for one row with the backoff reset twice, piling on load just when the
+    provider is throttling.
+    """
     _EXHAUSTED.set(exc, True)
     return exc
 
@@ -732,26 +731,22 @@ def consume_retries_exhausted(exc: BaseException) -> bool:
     return bool(_EXHAUSTED.consume(exc, False))
 
 
-#: Whether a consumer for declared fallbacks is on this thread's stack.
-#:
-#: A note is a side channel between two frames -- the metric that raises and
-#: the harness that catches -- so writing one where the second frame does not
-#: exist leaves it on the exception with nothing to take it off. A *direct*
-#: call is exactly that: `Metric(on_error=0.7)("out", "ok")` raising a reusable
-#: exception left `0.7` attached, and a later harness evaluation of a metric
-#: declaring `0.2` consumed the stale note and scored `0.7`. Three earlier
-#: rounds scoped this note's lifetime -- consumed as read, once at the block's
-#: entrance, per thread -- and none of them asked whether it should be written
-#: at all.
-#:
-#: The judge's exhausted mark never had this problem, and the difference is the
-#: fix: it is stamped only under `propagate_transient`, which is set only by
-#: `as_metric()` -- the one path with a harness to read it.
+#: Whether a consumer of declared fallbacks is on this thread's stack.
 _COLLECTING = threading.local()
 
 
 class collecting_declared_fallbacks:  # noqa: N801 - it reads as a statement
     """Record declared fallbacks while this is active, and not otherwise.
+
+    A note is a side channel between two frames, the metric that raises and
+    the harness that catches, so a note written where the second frame does
+    not exist stays on the exception with nothing to take it off. A *direct*
+    call is exactly that: ``Metric(on_error=0.7)("out", "ok")`` raising a
+    reusable exception left ``0.7`` attached, and a later harness evaluation of
+    a metric declaring ``0.2`` consumed the stale note and scored ``0.7``. The
+    judge's exhausted mark never had this problem for the same reason: it is
+    stamped only under ``propagate_transient``, which only ``as_metric()``
+    sets, the one path with a harness to read it.
 
     Nested rather than flat, because a metric may dispatch to another and the
     inner call must not switch collection off on the way out -- so each `with`
@@ -782,9 +777,7 @@ class collecting_declared_fallbacks:  # noqa: N801 - it reads as a statement
         _COLLECTING.active = True
 
     def __exit__(self, *_exc_info: object) -> Literal[False]:
-        # `Literal[False]`, not `bool`: a truthy return suppresses the
-        # metric's exception inside the harness's `while True`, which does
-        # not fail -- it loops forever. mypy makes the same point.
+        """Restore the previous state; never true, which would swallow the error and loop forever."""
         _COLLECTING.active = self._previous
         return False
 
@@ -797,12 +790,20 @@ def collecting_a_declared_fallback() -> bool:
 def note_declared_fallback(exc: BaseException, score: float) -> BaseException:
     """Record the fallback declared by the metric raising ``exc``.
 
+    The fallback belongs to the failure rather than to whatever is wrapped
+    around it, since a metric can dispatch to another
+    (:func:`~adapt_agent.optimization.metrics.checks` routes each row to the
+    scorer that row declares). Reading only the outermost metric's ``on_error``
+    meant a judge configured with ``0.7`` scored ``0.7`` when used directly and
+    ``0.0`` through the per-row dispatcher.
+
     The **innermost** declaration wins, so this never overwrites one already
     carried: the metric nearest the failure is the one whose documented
     fallback answers for it, and an outer wrapper's is only reached when the
     inner declares nothing.
 
-    A no-op unless something is collecting -- see :data:`_COLLECTING`. A note
+    A no-op unless something is collecting (see
+    :class:`collecting_declared_fallbacks`). A note
     with no consumer is not merely useless: it outlives the call that made it
     and answers for the next failure of the same exception object.
     """
