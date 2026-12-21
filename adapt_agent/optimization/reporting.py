@@ -35,8 +35,7 @@ from adapt_agent.optimization.evaluation import EvaluationReport, ExampleResult
 #: Version of the results-document layout written by :func:`results_document`.
 RESULTS_SCHEMA_VERSION = 1
 
-#: Score differences no larger than this are float noise (a mean recomputed
-#: from re-serialised scores), never a regression or an improvement.
+#: Score differences no larger than this are float noise, never a regression or an improvement.
 FLOAT_NOISE = 1e-9
 
 #: Longest rendering of one value (input / expected / output) in an export.
@@ -52,6 +51,15 @@ def truncate(text: str, limit: int) -> str:
     if limit <= 0 or len(text) <= limit:
         return text
     return text[: max(0, limit - 1)] + "…"
+
+
+def save(text: str, path: str | Path | None) -> str:
+    """Write ``text`` and a final newline to ``path`` when one is given; return ``text``."""
+    if path is not None:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text + "\n", encoding="utf-8")
+    return text
 
 
 def jsonable(value: Any, limit: int) -> Any:
@@ -173,11 +181,7 @@ def to_json(
         ensure_ascii=False,
         default=str,
     )
-    if path is not None:
-        target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text + "\n", encoding="utf-8")
-    return text
+    return save(text, path)
 
 
 def load_results(path: str | Path) -> dict[str, Any]:
@@ -203,6 +207,61 @@ def xml_text(value: Any, limit: int) -> str:
     return _XML_ILLEGAL.sub("�", truncate(str(rendered), limit))
 
 
+def row_label(result: ExampleResult) -> str:
+    label = f"row {result.index}"
+    return f"{label} [{result.row_id}]" if result.row_id else label
+
+
+def threshold_for(
+    thresholds: float | Mapping[str, float] | None, metric: str, default: float
+) -> float:
+    if isinstance(thresholds, Mapping):
+        return float(thresholds.get(metric, default))
+    if thresholds is not None:
+        return float(thresholds)
+    return default
+
+
+def case_verdict(
+    result: ExampleResult,
+    metric: str,
+    score: float,
+    thresholds: float | Mapping[str, float] | None,
+    default_threshold: float,
+) -> tuple[str, dict[str, str]] | None:
+    """The ``<skipped>``, ``<error>`` or ``<failure>`` a test case carries, as a tag
+    and its attributes, or ``None`` when the case passed."""
+    if metric in result.transient_metrics:
+        return "skipped", {"message": "dropped as a transient infrastructure fault"}
+    if metric in (getattr(result, "not_applicable", ()) or ()):
+        return "skipped", {"message": "not applicable to this row (no reference)"}
+    if result.error is not None and not result.transient:
+        attrs = {"message": xml_text(result.error, 300), "type": result.error_type or "AgentError"}
+        return "error", attrs
+    cutoff = threshold_for(thresholds, metric, default_threshold)
+    metric_error = result.metric_errors.get(metric)
+    if metric_error is not None:
+        return "failure", {"message": xml_text(f"{metric} errored: {metric_error}", 300)}
+    if score < cutoff:
+        return "failure", {"message": xml_text(f"{metric} = {score:.4f} < {cutoff:.4f}", 300)}
+    return None
+
+
+def case_detail(tag: str, result: ExampleResult, limit: int) -> str:
+    """The body of an ``<error>`` (the input) or a ``<failure>`` (expected, actual, input)."""
+    if tag == "error":
+        return xml_text(result.inputs, limit)
+    return (
+        f"expected: {xml_text(result.expected, limit)}\n"
+        f"actual:   {xml_text(result.output, limit)}\n"
+        f"input:    {xml_text(result.inputs, limit)}"
+    )
+
+
+#: The suite counter each kind of non-passing case is tallied under.
+_CASE_COUNTERS = {"skipped": "skipped", "error": "errors", "failure": "failures"}
+
+
 def to_junit(
     report: EvaluationReport,
     path: str | Path | None = None,
@@ -226,19 +285,11 @@ def to_junit(
     their one-line message; cases are never dropped, so the pass/fail counts
     stay exact.
     """
-
-    def threshold_for(metric: str) -> float:
-        if isinstance(thresholds, Mapping):
-            return float(thresholds.get(metric, report.failure_threshold))
-        if thresholds is not None:
-            return float(thresholds)
-        return report.failure_threshold
-
     suite = ET.Element("testsuite", name=suite_name)
     counts = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
     budget = max_bytes
     for result in report.results:
-        label = f"row {result.index}" + (f" [{result.row_id}]" if result.row_id else "")
+        label = row_label(result)
         for metric, score in sorted(result.scores.items()):
             counts["tests"] += 1
             case = ET.SubElement(
@@ -248,46 +299,15 @@ def to_junit(
                 name=label,
                 time=f"{result.latency:.6f}",
             )
-            detail_allowed = budget > 0
-            if metric in result.transient_metrics:
-                counts["skipped"] += 1
-                ET.SubElement(
-                    case, "skipped", message="dropped as a transient infrastructure fault"
-                )
+            verdict = case_verdict(result, metric, score, thresholds, report.failure_threshold)
+            if verdict is None:
                 continue
-            if metric in (getattr(result, "not_applicable", ()) or ()):
-                counts["skipped"] += 1
-                ET.SubElement(case, "skipped", message="not applicable to this row (no reference)")
-                continue
-            if result.error is not None and not result.transient:
-                counts["errors"] += 1
-                node = ET.SubElement(
-                    case,
-                    "error",
-                    message=xml_text(result.error, 300),
-                    type=result.error_type or "AgentError",
-                )
-                if detail_allowed:
-                    node.text = xml_text(result.inputs, max_field_chars)
-                    budget -= len(node.text or "") + 200
-                continue
-            cutoff = threshold_for(metric)
-            metric_error = result.metric_errors.get(metric)
-            if metric_error is not None or score < cutoff:
-                counts["failures"] += 1
-                message = (
-                    f"{metric} errored: {metric_error}"
-                    if metric_error is not None
-                    else f"{metric} = {score:.4f} < {cutoff:.4f}"
-                )
-                node = ET.SubElement(case, "failure", message=xml_text(message, 300))
-                if detail_allowed:
-                    node.text = (
-                        f"expected: {xml_text(result.expected, max_field_chars)}\n"
-                        f"actual:   {xml_text(result.output, max_field_chars)}\n"
-                        f"input:    {xml_text(result.inputs, max_field_chars)}"
-                    )
-                    budget -= len(node.text) + 200
+            tag, attrs = verdict
+            counts[_CASE_COUNTERS[tag]] += 1
+            node = ET.SubElement(case, tag, attrs)
+            if tag != "skipped" and budget > 0:
+                node.text = case_detail(tag, result, max_field_chars)
+                budget -= len(node.text) + 200
     for key, value in counts.items():
         suite.set(key, str(value))
     if budget <= 0:
@@ -295,12 +315,7 @@ def to_junit(
     root = ET.Element("testsuites")
     root.append(suite)
     text = ET.tostring(root, encoding="unicode")
-    xml = '<?xml version="1.0" encoding="UTF-8"?>\n' + text
-    if path is not None:
-        target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(xml + "\n", encoding="utf-8")
-    return xml
+    return save('<?xml version="1.0" encoding="UTF-8"?>\n' + text, path)
 
 
 # -- comparison ----------------------------------------------------------------
@@ -470,6 +485,12 @@ def compare_summaries(out: RunComparison, cur: Mapping[str, Any], base: Mapping[
 
 
 def compare_records(out: RunComparison, current: Any, baseline: Any) -> None:
+    """Match the two runs' rows by key and record the ones that moved.
+
+    Every row is compared, repeats included: the k-th row with an id against
+    the baseline's k-th (or its last, if the baseline has fewer). Comparing only
+    the first let a repeated id carry a regression unseen.
+    """
     cur_rows, cur_dupes = index_rows(current)
     base_rows, base_dupes = index_rows(baseline)
     out.duplicate_rows = sorted(cur_dupes | base_dupes)
@@ -495,9 +516,6 @@ def compare_records(out: RunComparison, current: Any, baseline: Any) -> None:
         )
     for key in sorted(set(cur_rows) & set(base_rows)):
         base_group = base_rows[key]
-        # Every row is compared, repeats included: the k-th row with an id
-        # against the baseline's k-th (or its last, if the baseline has fewer).
-        # Comparing only the first let a repeated id carry a regression unseen.
         for position, c_row in enumerate(cur_rows[key]):
             b_row = base_group[min(position, len(base_group) - 1)]
             compare_row(out, key, c_row, b_row)
