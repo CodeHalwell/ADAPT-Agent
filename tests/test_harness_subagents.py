@@ -578,6 +578,40 @@ def test_a_retry_is_not_made_once_a_sibling_child_spends_the_shared_budget() -> 
     assert result.usage.total_tokens == 22
 
 
+def test_a_call_whose_hooks_are_still_running_counts_for_a_sibling() -> None:
+    """A sub-agent's call counts against the budget above it as soon as it
+    returns: a sibling cannot call the model while the first child's
+    ``after_model`` hook is still running."""
+    answered = asyncio.Event()
+
+    async def slow(ctx: Any, response: Any) -> None:
+        answered.set()
+        await asyncio.sleep(0.2)  # long enough for the sibling to try
+
+    async def after_the_first(ctx: Any, request: Any) -> None:
+        await answered.wait()
+
+    first, _ = _child([reply("Done.", usage=(20, 2))], name="first", hooks=Hooks(after_model=slow))
+    second, second_model = _child(
+        [reply("never", usage=(20, 2))], name="second", hooks=Hooks(before_model=after_the_first)
+    )
+    model = ScriptedProvider(
+        [
+            tool_calls(
+                call_tool("first", {"input": "go"}, id="a"),
+                call_tool("second", {"input": "go"}, id="b"),
+            ),
+            reply("never"),
+        ]
+    )
+    tools = [dataclasses.replace(child.as_tool(), parallel_safe=True) for child in (first, second)]
+    parent = Agent(model=model, name="boss", tools=tools, budget=Budget(tokens=10))
+    result = parent.run("go")
+    assert second_model.requests == []  # the first child's call had spent the budget
+    assert result.stop_reason == "budget"
+    assert result.usage.total_tokens == 22
+
+
 def test_no_turn_is_answered_from_a_cache_once_a_child_spends_the_budget() -> None:
     """Once a sub-agent's spend reaches the parent's budget, the parent stops:
     a ``before_model`` hook that would answer from a cache is not asked for

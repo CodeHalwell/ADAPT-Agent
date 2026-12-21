@@ -2525,6 +2525,50 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=("tests/test_harness_integration.py",),
     ),
     Mutant(
+        "harness-budget-calls-not-held",
+        _HARNESS_LOOP,
+        "        self.spend.hold(self._made)\n",
+        "",
+        "a budget check counts the calls of a model call still in progress",
+        tests=("tests/test_harness_integration.py", "tests/test_harness_subagents.py"),
+    ),
+    Mutant(
+        "harness-budget-held-calls-ignored",
+        _HARNESS_LOOP,
+        "    _add_made(spent, spend.held())\n",
+        "",
+        "a budget check counts the calls of a model call still in progress",
+        tests=("tests/test_harness_integration.py", "tests/test_harness_subagents.py"),
+    ),
+    Mutant(
+        "harness-budget-held-calls-kept",
+        _HARNESS_LOOP,
+        "        finally:\n            self.spend.release(self._made)\n",
+        "",
+        "a model call's calls stop being held once they are counted, so none counts twice",
+        tests=("tests/test_harness_subagents.py",),
+    ),
+    Mutant(
+        "harness-budget-held-not-propagated",
+        "adapt_agent/harness/budget.py",
+        "            self._held.append(made)\n"
+        "        if self.parent is not None:\n"
+        "            self.parent.hold(made)\n",
+        "            self._held.append(made)\n",
+        "a sub-agent's call counts for a sibling's budget check while its hooks still run",
+        tests=("tests/test_harness_subagents.py",),
+    ),
+    Mutant(
+        "harness-budget-held-release-not-propagated",
+        "adapt_agent/harness/budget.py",
+        "            self._held = [each for each in self._held if each is not made]\n"
+        "        if self.parent is not None:\n"
+        "            self.parent.release(made)\n",
+        "            self._held = [each for each in self._held if each is not made]\n",
+        "a sub-agent's counted calls stop being held above it, so none counts twice there",
+        tests=("tests/test_harness_subagents.py",),
+    ),
+    Mutant(
         "harness-typed-answer-text-unscreened",
         _HARNESS_LOOP,
         "        # tool-call turn's is: screened first.\n        await self._show(message)\n",

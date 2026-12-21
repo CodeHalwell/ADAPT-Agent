@@ -667,8 +667,9 @@ print(result.trajectory.tool_calls[-1].result)  # Tool call 'search' was not run
   spend is checked before every try, retries and fallbacks included: once it
   reaches the budget, no further try is made, and `call_next` raises rather
   than call the model again. A [sub-agent's](#sub-agents) calls count as they
-  are made, however it ends, so a sub-agent running beside another makes no
-  retry once the other has spent the budget above them.
+  are made, however it ends, and before its own hooks have finished with
+  them, so a sub-agent running beside another makes no call, retries
+  included, once the other has spent the budget above them.
   `RunContext.usage` and `RunContext.cost_usd` are the same spend.
 - **How cost is priced.** With `adapt_agent.optimization.pricing` (see
   [latency, tokens and cost](evals.md#latency-tokens-and-cost)), for the model

@@ -746,10 +746,20 @@ class _Run:
     ) -> ModelResponse:
         """One model call, within the run's time limit. Every model call goes
         through here, so none is made once the budget is spent: that raises
-        :class:`_BudgetReached` instead."""
+        :class:`_BudgetReached` instead.
+
+        The provider calls made for it are held on the run's spend, and every
+        spend above it, while it is in progress (see
+        :meth:`~adapt_agent.harness.budget.Spend.hold`): they are added only
+        once it ends, by :meth:`_count`, but a budget check counts them as
+        they return, in this run and in a sub-agent running beside it. The
+        caller counts the response as soon as this returns, with nothing
+        awaited in between, so no check misses them.
+        """
         if self._budget_reached():
             raise _BudgetReached
         self._made = []
+        self.spend.hold(self._made)
         try:
             return await self._by_deadline(self._ask_model(messages, purpose))
         except BaseException:
@@ -757,6 +767,8 @@ class _Run:
             # cut off or stopped at the budget was spent all the same.
             _add_made(self.spend, self._made)
             raise
+        finally:
+            self.spend.release(self._made)
 
     def _count(self, response: ModelResponse) -> None:
         """Add a model call's tokens, and their cost, to the run's spend.
@@ -857,20 +869,15 @@ class _Run:
     def _made_reaches_budget(self) -> bool:
         """Whether what the run has spent, with the calls made so far for the
         model call in progress, has reached its budget, or what a run above it
-        has spent has reached that run's: no further call may be made then."""
-        if self._with_made(self.spend).reached(self.budget) is not None:
+        has spent has reached that run's: no further call may be made then.
+        What a run above has spent includes the calls of model calls still in
+        progress below it, a sibling sub-agent's among them."""
+        if _with_held(self.spend).reached(self.budget) is not None:
             return True
         for above, budget in self.above:  # no run above it may go past its own
-            if self._with_made(above).reached(budget) is not None:
+            if _with_held(above).reached(budget) is not None:
                 return True
         return False
-
-    def _with_made(self, spend: Spend) -> Spend:
-        """A copy of ``spend`` with the calls made so far for the model call in
-        progress added, each priced for the model that answered it."""
-        spent = spend.copy()
-        _add_made(spent, self._made)
-        return spent
 
     def _count_rejected(self, link: _Link, exc: Exception) -> None:
         """Count a try whose answer the provider rejected after reporting the
@@ -1790,6 +1797,16 @@ class _Run:
 
     def _expired(self) -> bool:
         return self.deadline is not None and time.monotonic() >= self.deadline
+
+
+def _with_held(spend: Spend) -> Spend:
+    """A copy of ``spend`` with the calls it holds added (see
+    :meth:`~adapt_agent.harness.budget.Spend.hold`): those of every model call
+    still in progress, this run's and those of the runs below, each priced for
+    the model that answered it."""
+    spent = spend.copy()
+    _add_made(spent, spend.held())
+    return spent
 
 
 def _add_made(spend: Spend, made: Sequence[tuple[str, TokenUsage | None]]) -> None:

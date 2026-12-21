@@ -126,6 +126,9 @@ class Spend:
         #: Whether a model call was made whose provider reported no usage, so
         #: that neither its tokens nor its cost are known.
         self.unmetered = False
+        # The provider calls of model calls still in progress, here and in the
+        # runs below (see :meth:`hold`).
+        self._held: list[list[tuple[str, TokenUsage | None]]] = []
 
     def add(self, usage: TokenUsage, cost: float | None) -> None:
         """Add ``usage`` (one call's, or a child run's total) and what it cost,
@@ -145,6 +148,32 @@ class Spend:
             self.unmetered = True
         if self.parent is not None:
             self.parent.add_unmetered()
+
+    def hold(self, made: list[tuple[str, TokenUsage | None]]) -> None:
+        """Note ``made``, the provider calls of a model call in progress, here
+        and in the :attr:`parent` spend, until :meth:`release`.
+
+        Each call is ``(model, usage)``, appended as it returns. A model call's
+        calls are added only once it ends, after its hooks, but they were spent
+        as they returned: :meth:`held` lets a budget check count them already,
+        so a sub-agent running beside another sees what the other has spent.
+        """
+        with self._lock:
+            self._held.append(made)
+        if self.parent is not None:
+            self.parent.hold(made)
+
+    def release(self, made: list[tuple[str, TokenUsage | None]]) -> None:
+        """Stop holding ``made`` (see :meth:`hold`), here and in the :attr:`parent` spend."""
+        with self._lock:
+            self._held = [each for each in self._held if each is not made]
+        if self.parent is not None:
+            self.parent.release(made)
+
+    def held(self) -> list[tuple[str, TokenUsage | None]]:
+        """Every provider call held here (see :meth:`hold`), not yet added."""
+        with self._lock:
+            return [call for made in self._held for call in made]
 
     def copy(self) -> Spend:
         """A detached copy (no parent), to work out what a call would bring it to."""

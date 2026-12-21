@@ -98,7 +98,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     gains `usage`). The spend is checked before every try, retries and
     fallbacks included, so no retry, fallback or further `call_next` is made
     once the budget is reached, by this run or by a sub-agent running beside
-    it. A reply whose provider
+    it, whose calls count as soon as they return, before its hooks finish. A
+    reply whose provider
     reported no usage stops the run whatever the limits, as what it spent is
     unknown. Cost is priced with
     `adapt_agent.optimization.pricing` for the model that answered, and a
