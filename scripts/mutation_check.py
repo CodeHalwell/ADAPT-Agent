@@ -80,6 +80,8 @@ _OTEL = "adapt_agent/observability/otel.py"
 _PATCHES = "adapt_agent/patches/__init__.py"
 _HARNESS_LOOP = "adapt_agent/harness/loop.py"
 _HARNESS_COMPOSITION = "adapt_agent/harness/composition.py"
+_HARNESS_SOURCES = "adapt_agent/harness/sources.py"
+_HARNESS_DOTFETCH = "adapt_agent/harness/dotfetch.py"
 _PROVIDERS = "adapt_agent/optimization/providers.py"
 _OPTIMIZERS = "adapt_agent/optimization/optimizers.py"
 _GOVERNED = "adapt_agent/adapters/_governed.py"
@@ -207,6 +209,7 @@ def binding_tests(framework: str, *extra: str) -> tuple[str, ...]:
 _TESTS_CLAUDE = binding_tests("claude_agent", "claude_hooks_stubbed")
 _TESTS_HARNESS = tests("harness", "harness_properties")
 _TESTS_HARNESS_MCP = tests("harness_mcp")
+_TESTS_HARNESS_DOTFETCH = tests("harness_dotfetch")
 _TESTS_HARNESS_OPTIMIZE = tests("harness_optimize")
 _TESTS_HARNESS_TAINT = tests("harness_taint")
 # Run-level hooks, context providers and memory.
@@ -2600,8 +2603,8 @@ MUTANTS: tuple[Mutant, ...] = (
     ),
     Mutant(
         "harness-mcp-description-unscreened",
-        "adapt_agent/harness/mcp.py",
-        "threats = await gate.areview_input(shown)",
+        _HARNESS_SOURCES,
+        "threats = await self.gate.areview_input(shown)",
         "threats = await " + _ANO_OP + "shown)",
         "an MCP tool's name, description and schema pass the input check before it is offered",
         tests=_TESTS_HARNESS_MCP,
@@ -2624,9 +2627,9 @@ MUTANTS: tuple[Mutant, ...] = (
     ),
     Mutant(
         "harness-mcp-tool-shadowed",
-        "adapt_agent/harness/mcp.py",
-        "    elif name in names:\n",
-        "    elif False:\n",
+        _HARNESS_SOURCES,
+        "if not why and name in names:",
+        "if False:",
         "an MCP tool never replaces a tool already in the run under the same name",
         tests=_TESTS_HARNESS_MCP,
     ),
@@ -2637,6 +2640,134 @@ MUTANTS: tuple[Mutant, ...] = (
         "client = await server.connect().__aenter__()",
         "an MCP connection closes when the run ends, errors included",
         tests=_TESTS_HARNESS_MCP,
+    ),
+    Mutant(
+        "harness-dotfetch-description-unscreened",
+        _HARNESS_DOTFETCH,
+        "            screened=untrusted,\n",
+        "            screened=False,\n",
+        "a dotfetch tool from elsewhere passes the input check before it is offered",
+        tests=_TESTS_HARNESS_DOTFETCH,
+    ),
+    Mutant(
+        "harness-dotfetch-results-trusted",
+        _HARNESS_DOTFETCH,
+        "            untrusted=untrusted,\n",
+        "            untrusted=False,\n",
+        "a dotfetch tool from elsewhere is marked untrusted, so its results taint the run",
+        tests=_TESTS_HARNESS_DOTFETCH,
+    ),
+    Mutant(
+        "harness-dotfetch-source-uri-ignored",
+        _HARNESS_DOTFETCH,
+        "        and not definition.source_uri\n",
+        "",
+        "a dotfetch definition made by hand is trusted only if nothing says it is from elsewhere",
+        tests=_TESTS_HARNESS_DOTFETCH,
+    ),
+    Mutant(
+        "harness-dotfetch-origin-metadata-ignored",
+        _HARNESS_DOTFETCH,
+        "        and not any(metadata.get(each) for each in _ELSEWHERE)\n",
+        "",
+        "a dotfetch tool that names an MCP server or A2A agent is untrusted, whatever its source",
+        tests=_TESTS_HARNESS_DOTFETCH,
+    ),
+    Mutant(
+        "harness-dotfetch-history-trusted",
+        _HARNESS_DOTFETCH,
+        "return bool(named) and all(own(each) for each in named)",
+        "return True",
+        "a past dotfetch result is trusted only from a function the registry has as the user's",
+        tests=_TESTS_HARNESS_DOTFETCH,
+    ),
+    Mutant(
+        "harness-dotfetch-confirmation-dropped",
+        _HARNESS_DOTFETCH,
+        "needs_approval=bool(self.fetcher.requires_confirmation(definition)),",
+        "needs_approval=False,",
+        "a tool dotfetch would ask a person about needs approval in the harness",
+        tests=_TESTS_HARNESS_DOTFETCH,
+    ),
+    Mutant(
+        "harness-dotfetch-confirmed-unasked",
+        _HARNESS_DOTFETCH,
+        "require_confirmation=False if approved else None,",
+        "require_confirmation=False,",
+        "dotfetch is told a call is confirmed only when it was approved",
+        tests=_TESTS_HARNESS_DOTFETCH,
+    ),
+    Mutant(
+        "harness-approval-covers-every-call",
+        _HARNESS_LOOP,
+        "approved=id(call) in self._approvals)",
+        "approved=bool(self._approvals))",
+        "an approval is for the call it was given for, not for those after it",
+        tests=_TESTS_HARNESS_DOTFETCH,
+    ),
+    Mutant(
+        "harness-dotfetch-error-message-shown",
+        _HARNESS_DOTFETCH,
+        "{result.error_type or status}",
+        "{result.error or status}",
+        "a dotfetch failure reaches the model as its class, never its message",
+        tests=_TESTS_HARNESS_DOTFETCH,
+    ),
+    Mutant(
+        "harness-dotfetch-fallback-message-kept",
+        _HARNESS_DOTFETCH,
+        "without_message(found.selector_fallback_reason)",
+        "found.selector_fallback_reason",
+        "a selector's error is recorded as its class, never its message",
+        tests=_TESTS_HARNESS_DOTFETCH,
+    ),
+    Mutant(
+        "harness-dotfetch-security-block-swallowed",
+        _HARNESS_DOTFETCH,
+        "if result.error_type == SecurityBlockedError.__name__:",
+        "if False:",
+        "a security control that blocks inside a dotfetch tool ends the run",
+        tests=_TESTS_HARNESS_DOTFETCH,
+    ),
+    Mutant(
+        "harness-dotfetch-chosen-again-on-resume",
+        _HARNESS_DOTFETCH,
+        "        if chosen is None:\n            return await self._choose(opening.query)\n",
+        "        if chosen is not opening:\n            return await self._choose(opening.query)\n",
+        "a resumed run is offered the tools it started with, not a new choice",
+        tests=_TESTS_HARNESS_DOTFETCH,
+    ),
+    Mutant(
+        "harness-dotfetch-left-out-recorded-as-offered",
+        _HARNESS_SOURCES,
+        "tuple(each for each in listing.retrieval.offered if each.id in kept)",
+        "listing.retrieval.offered",
+        "a tool the gate blocked is not recorded as offered",
+        tests=_TESTS_HARNESS_DOTFETCH,
+    ),
+    Mutant(
+        "harness-dotfetch-skill-unscreened",
+        _HARNESS_DOTFETCH,
+        '{"name": name, "description": entry.description}, build)',
+        '{"name": name, "description": entry.description}, build, False)',
+        "a dotfetch skill's name and description pass the input check before the prompt has them",
+        tests=_TESTS_HARNESS_DOTFETCH,
+    ),
+    Mutant(
+        "harness-checkpoint-description-verdict-refused",
+        "adapt_agent/harness/resume.py",
+        'if phase not in ("call", "result", "description"):',
+        'if phase not in ("call", "result"):',
+        "a run that left a tool out over its description can pause and be resumed",
+        tests=_TESTS_HARNESS_MCP,
+    ),
+    Mutant(
+        "tools-offered-passes-a-row-that-expects-none",
+        "adapt_agent/optimization/trajectory.py",
+        '            raise MetricNotApplicable("tools_offered: this row expects no tools")\n',
+        "            return 1.0\n",
+        "tools_offered measures nothing on a row that expects no tools",
+        tests=tests("eval_trajectory"),
     ),
     Mutant(
         "harness-runlog-private-record",
@@ -3240,8 +3371,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-taint-history-unknown-tool-trusted",
         _HARNESS_LOOP,
-        "                return not server.untrusted\n        return False\n",
-        "                return not server.untrusted\n        return True\n",
+        "                return source.trusts(name)\n        return False\n",
+        "                return source.trusts(name)\n        return True\n",
         "a history result from a tool the agent does not have counts as untrusted",
         tests=_TESTS_HARNESS_TAINT,
     ),
