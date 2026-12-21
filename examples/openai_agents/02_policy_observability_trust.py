@@ -77,8 +77,8 @@ def build_guard() -> tuple[Any, AgentObserver, PolicyEnforcer, TrustManager]:
     Policy rules use a SAFE expression language (no eval). The adapter
     evaluates rules against the extracted ``AgentState``, so conditions read
     from ``state``: ``state['messages']`` is the message list and
-    ``[0]['content']`` the first user message. The language has no unary minus,
-    so use a non-negative index, not ``[-1]``. The rule only WARNS (records a
+    ``[0]['content']`` the first user message (a negative index such as
+    ``[-1]``, the latest, works too). The rule only WARNS (records a
     violation) rather than blocking, to show monitoring with
     ``block_on_violation=False``. ``TrustManager`` is a side-car: it is not part
     of the adapter pipeline, and you consult and update it yourself around runs
@@ -86,7 +86,7 @@ def build_guard() -> tuple[Any, AgentObserver, PolicyEnforcer, TrustManager]:
     """
     firewall = Firewall(max_content_length=10_000)
 
-    # A warn-only rule over the extracted state (no unary minus: index [0], not [-1]).
+    # A warn-only rule over the extracted state.
     policy = PolicyEnforcer()
     policy.add_rule(
         name="mentions_password",

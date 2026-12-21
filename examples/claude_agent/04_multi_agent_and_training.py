@@ -48,7 +48,7 @@ from adapt_agent.optimization import (
 )
 from adapt_agent.optimization.config import parse_training_config, run_training
 
-_OPUS = "claude-opus-4-8"
+_OPUS = "claude-opus-5-5"
 _HAIKU = "claude-haiku-4-5"
 
 

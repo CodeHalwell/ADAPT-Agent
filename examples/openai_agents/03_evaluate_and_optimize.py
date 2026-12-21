@@ -90,18 +90,19 @@ def extract_fence(prompt: str, label: str) -> str:
     return prompt[start + len(label) + 2 : end].strip()
 
 
-def deterministic_judge_stub(prompt: str) -> str:
+def deterministic_judge_stub(prompt: str, system: str | None = None) -> str:
     """Offline stand-in for a real LLM judge (no network, no key).
 
-    The LLMJudge sends this callable the *user* prompt. We branch on what kind of
-    prompt it is:
+    The LLMJudge sends this callable the *user* prompt, and its rubric as
+    ``system`` (accepted so it is not dropped with a warning). We branch on what
+    kind of prompt it is:
 
     * A *prompt-rewrite* prompt contains ``CURRENT INSTRUCTION:`` -> return an
       improved instruction so the runner answers tersely.
     * A *grading* prompt contains a ``<response>...</response>`` fence -> return a
       JSON score (higher for a single clean word).
 
-    Swap in ``ClaudeJudge(model="claude-opus-4-8")`` (an LLMJudge subclass) for
+    Swap in ``ClaudeJudge(model="claude-opus-5-5")`` (an LLMJudge subclass) for
     the real thing.
     """
     if "CURRENT INSTRUCTION:" in prompt:

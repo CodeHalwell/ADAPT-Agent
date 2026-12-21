@@ -137,8 +137,11 @@ def extract_fence(prompt: str, label: str) -> str:
     return prompt[start + len(label) + 2 : end].strip()
 
 
-def deterministic_judge_stub(prompt: str) -> str:
-    """Offline LLM-judge stub. Branches on the kind of user prompt it receives:
+def deterministic_judge_stub(prompt: str, system: str | None = None) -> str:
+    """Offline LLM-judge stub. Branches on the kind of user prompt it receives.
+
+    It accepts ``system`` so the judge sends its rubric rather than dropping it
+    with a warning; the branches only read ``prompt``:
 
     * ``CURRENT INSTRUCTION:`` -> a prompt-rewrite request; return a terser prompt.
     * ``OBSERVED FAILURES`` + ``COMPONENT:`` -> a tool-suggestion request; return a

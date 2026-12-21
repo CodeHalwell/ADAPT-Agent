@@ -48,7 +48,7 @@ from adapt_agent.optimization import (
 from adapt_agent.optimization.introspection import detect, introspect
 
 # The model ids the optimizer may choose between (current Claude ids).
-_OPUS = "claude-opus-4-8"
+_OPUS = "claude-opus-5-5"
 _HAIKU = "claude-haiku-4-5"
 
 _CAPITALS = {"France": "Paris", "Japan": "Tokyo", "Italy": "Rome", "Egypt": "Cairo"}
@@ -110,7 +110,7 @@ def deterministic_judge_stub(prompt: str, system: str | None = None) -> str:
       the ``<response>...</response>`` fence and score a clean single-word
       capital highly.
 
-    Swap in ``ClaudeJudge(model="claude-opus-4-8")`` for the real thing.
+    Swap in ``ClaudeJudge(model="claude-opus-5-5")`` for the real thing.
     """
     if system and "Rewrite the instruction" in system:
         return "Answer with ONLY the capital city name, nothing else."

@@ -109,17 +109,19 @@ def make_model() -> FunctionModel:
     return FunctionModel(offline_model_fn)
 
 
-def deterministic_judge_stub(prompt: str) -> str:
+def deterministic_judge_stub(prompt: str, system: str | None = None) -> str:
     """Offline stand-in for a real LLM judge (no network).
 
-    The harness drives the judge two ways and we branch on the user-prompt shape:
+    It accepts ``system`` so the judge sends its rubric rather than dropping it
+    with a warning. The harness drives the judge two ways and we branch on the
+    user-prompt shape:
 
     * A *prompt-rewrite* request carries ``CURRENT INSTRUCTION`` and ``FAILURES``;
       we return a sharper instruction (the rewrite the optimizer then tries).
     * A *grading* request wraps the agent's answer in ``<response>...</response>``;
       we score high when that answer is a single clean word (a crisp capital).
 
-    Real usage: ``LLMJudge(ClaudeJudge(model="claude-opus-4-8"))`` or any provider.
+    Real usage: ``LLMJudge(ClaudeJudge(model="claude-opus-5-5"))`` or any provider.
     """
     if "CURRENT INSTRUCTION" in prompt or "FAILURES" in prompt:
         return "Answer with ONLY the capital city name, nothing else."

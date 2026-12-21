@@ -189,10 +189,13 @@ def make_orchestrator(researcher: Agent, writer: Agent):
     return run
 
 
-def deterministic_judge_stub(prompt: str) -> str:
+def deterministic_judge_stub(prompt: str, system: str | None = None) -> str:
     """Offline judge: high score for a single clean word; rewrites vague prompts.
 
-    Real usage: ``LLMJudge(ClaudeJudge(model="claude-opus-4-8"), adversarial=True)``.
+    It accepts ``system`` so the judge sends its rubric rather than dropping it
+    with a warning; the stub only reads ``prompt``.
+
+    Real usage: ``LLMJudge(ClaudeJudge(model="claude-opus-5-5"), adversarial=True)``.
     """
     if "CURRENT TOOLS/SKILLS" in prompt or "COMPONENT:" in prompt:
         # Advisory new-tool suggestions surfaced on result.recommendations.

@@ -11,8 +11,10 @@
 #
 # Unlike the example file (which keeps everything offline), this config names a
 # real `anthropic` judge and a file dataset, so running it needs ANTHROPIC_API_KEY
-# and a `golden.jsonl`. To dry-run offline, swap `judge.provider` to `echo` and
-# drop the judge-driven prompt rewriting (metric-only search still works).
+# and a `golden.jsonl`. To dry-run offline, omit the `judge` block and make a
+# metric (`token_f1`) the `primary_metric`, or register a stub judge with
+# `register_provider` before calling `run_training`. `judge.provider: echo` only
+# repeats the prompt, so a judge built on it reaches no verdict.
 
 target:
   # The entrypoint that drives the whole pipeline: a callable `input -> output`.
@@ -36,8 +38,8 @@ dataset:
   # val_path: holdout.jsonl     # optional held-out validation split
 
 judge:
-  provider: anthropic           # anthropic/claude, openai, gemini, ... (or "echo" offline)
-  model: claude-opus-4-8
+  provider: anthropic           # anthropic/claude, openai, gemini, ... (or a stub you register)
+  model: claude-opus-5-5
   adversarial: true             # grade as a harsh critic AND propose new tools/skills
   scale: 10
   pass_threshold: 0.6

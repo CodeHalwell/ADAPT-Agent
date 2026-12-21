@@ -63,7 +63,7 @@ optimizer:
 # --- Real (online) judge: uncomment and set provider credentials ------------ #
 # judge:
 #   provider: anthropic        # anthropic | openai | gemini | mistral | ...
-#   model: claude-opus-4-8
+#   model: claude-opus-5-5
 #   adversarial: true          # grade as a harsh critic; propose new tools/skills
 #   metric_name: quality
 #   pass_threshold: 0.6

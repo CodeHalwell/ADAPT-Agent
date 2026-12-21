@@ -31,7 +31,7 @@ one-line change::
 
     options = ClaudeAgentOptions(
         system_prompt="You are a concise, helpful assistant.",
-        model="claude-opus-4-8",
+        model="claude-opus-5-5",
         allowed_tools=[],        # no tools for this minimal agent
         max_turns=1,
     )

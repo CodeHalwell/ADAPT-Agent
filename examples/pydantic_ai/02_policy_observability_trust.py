@@ -72,8 +72,8 @@ def build_policy() -> PolicyEnforcer:
     any request that mentions "password". ``action="block"`` is what actually
     aborts the run; ``action="warn"`` (the default) only records a violation.
 
-    Note: the safe evaluator supports indexing but not unary operators, so use a
-    non-negative index (``[0]`` -- the first user message) rather than ``[-1]``.
+    ``[0]`` is the first user message; a negative index such as ``[-1]`` (the
+    latest) works too.
     """
     policy = PolicyEnforcer()
     policy.add_rule(

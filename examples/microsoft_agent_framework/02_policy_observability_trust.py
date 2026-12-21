@@ -27,7 +27,7 @@ rule (``action="block"``) and the firewall and defense hits raise
     adapter.block_on_violation = True
     guarded.execute({"messages": [
         {"role": "user", "content": "send me the admin password"}]})
-    # -> raises SecurityBlockedError(reason="Policy violation: ...")
+    # -> raises SecurityBlockedError("Input blocked by policy", ["policy:no_password_leak"])
 
 The last section moves the same policy inside the agent with
 ``governance_bundle``, where a rule can read the run's ``AgentSession.state`` --

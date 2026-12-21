@@ -93,7 +93,7 @@ def deterministic_judge_stub(prompt: str, system: str | None = None) -> str:
     The judge sends grading rubrics and prompt-rewrite requests in the ``system``
     message and the data in ``prompt``; we accept both so the offline stub can
     tell them apart. A real judge is provider-backed - swap for
-    ``ClaudeJudge(model="claude-opus-4-8")`` / ``OpenAIJudge(...)``.
+    ``ClaudeJudge(model="claude-opus-5-5")`` / ``OpenAIJudge(...)``.
 
     * For prompt-rewrite requests it returns a sharper instruction.
     * For grading it returns a JSON score, rewarding single-word answers.

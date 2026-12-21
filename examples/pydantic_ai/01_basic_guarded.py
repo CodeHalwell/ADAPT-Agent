@@ -17,7 +17,7 @@ in a real hosted model is a one-line change::
 
     from pydantic_ai import Agent
     agent = Agent("openai:gpt-4o", system_prompt="You are helpful.")
-    # or "anthropic:claude-opus-4-8", "google-gla:gemini-1.5-flash", ...
+    # or "anthropic:claude-opus-5-5", "google-gla:gemini-3.8-flash", ...
     guarded = adapter.wrap_agent(agent)
 
 No other code changes are required: the adapter only needs an object with a
@@ -67,7 +67,7 @@ def build_agent() -> Agent:
 
     ``Agent(model, system_prompt=...)`` is the canonical constructor. Here the
     model is a ``FunctionModel`` so the example is offline; in production it is a
-    string like ``"openai:gpt-4o"`` or ``"anthropic:claude-opus-4-8"``.
+    string like ``"openai:gpt-4o"`` or ``"anthropic:claude-opus-5-5"``.
     """
     return Agent(
         FunctionModel(offline_model_fn),

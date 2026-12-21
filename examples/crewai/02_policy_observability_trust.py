@@ -73,13 +73,11 @@ def build_crew() -> Crew:
 def build_policy() -> PolicyEnforcer:
     """A PolicyEnforcer with one block rule.
 
-    Conditions are written in a SAFE expression language evaluated over two
-    variables: ``message`` (the latest user message dict, with ``role`` and
-    ``content``) and ``state`` (the full extracted agent state). No Python
-    ``eval`` is used. The governed adapter evaluates rules with ``check_state``,
-    so this condition references ``state`` (NOT ``message``), and
-    ``state['messages'][0]`` is the first message: the safe evaluator allows
-    indexing but not negative indices.
+    Conditions are written in a SAFE expression language; no Python ``eval``
+    is used. The governed adapter evaluates rules with ``check_state``, so a
+    condition sees only ``state`` (the full extracted agent state), never
+    ``message``. ``state['messages'][0]`` is the first message; a negative
+    index such as ``[-1]`` (the latest) works too.
     """
     policy = PolicyEnforcer()
     policy.add_rule(
