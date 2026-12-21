@@ -3235,8 +3235,7 @@ twice the limit you set.
 
 Pass `observer=AgentObserver(...)` and each run records one trace (its
 `trace_id` is `result.run_id`), one tool span per tool call with the gate's
-verdicts on it, exactly as the framework bindings do, and one model-call span
-per call to the provider:
+verdicts on it, and one model-call span per call to the provider:
 
 ```text
 invoke_agent support

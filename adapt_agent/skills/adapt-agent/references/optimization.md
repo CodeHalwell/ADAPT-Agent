@@ -213,8 +213,8 @@ few-shot block is never scored on the rows it was copied from.
 actually spent, every optimizer (and `make_default_optimizer`) takes
 `max_agent_calls`, `max_seconds`, `max_tokens` and `max_cost`. They are checked
 before every row and every proposer call; when one is reached the search stops,
-the final verdict still
-runs, and `result.budget_exhausted` names the limit. `max_tokens` / `max_cost`
+the final verdict still runs, and `result.budget_exhausted` names the limit.
+`max_tokens` / `max_cost`
 count three spenders, each under its own keys in `result.usage`: the agent
 (`input_tokens`, `output_tokens`, `cost_usd`), the scoring judge (`judge_*`) and
 the proposers' judge calls: critiques, prompt rewrites, tool suggestions
