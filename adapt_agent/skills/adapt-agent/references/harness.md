@@ -8,7 +8,7 @@ release may change it. Prefer a framework binding
 
 The full guide is `docs/harness.md` in the repository
 (https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/harness.md), and
-examples 20 to 30 there run offline.
+examples 20 to 30 and 32 there run offline.
 
 ## Contents
 
@@ -73,7 +73,8 @@ controls.
 `RunResult`: `output`, `data` (typed output), `stop_reason`, `messages`,
 `trajectory.tool_names`, `decisions` (every gate verdict), `usage`, `cost_usd`
 (`None` when no price is registered, never `0.0`), `tainted`, `taint_sources`,
-`pending` and `checkpoint` (a paused run), `planned` (a dry run), `run_id`.
+`pending` and `checkpoint` (a paused run), `planned` (a dry run), `tools_offered`,
+`retrieval` (what a dotfetch source chose), `run_id`.
 
 `stop_reason` is `end_turn` or `stop_sequence` when the model finished. Otherwise
 it is `refusal`, `max_turns`, `max_tool_calls`, `timeout`, `budget`, `pause_turn`,
@@ -161,6 +162,12 @@ up to `output_retries` times. Then the run stops with `invalid_output`.
 - `MCPServer.stdio(command, args, name="files", tools=[...])` or
   `MCPServer.http(url, name=...)` in `tools=`. Needs `adapt-agent[mcp]`. Its tools are
   named `mcp__<server>__<tool>`, so `ToolPolicy` globs apply.
+- `DotFetchTools(fetcher, limit=5)` in `tools=` offers each run the few tools of a
+  `dotfetch.DotFetch` registry that fit its input, as `dotfetch__<namespace>__<tool>`.
+  `DotFetchSkills(fetcher, limit=3)` in `skills=` does the same for skills. Needs
+  `adapt-agent[dotfetch]`. dotfetch's `requires_confirmation` needs approval here, and
+  tools that are not the user's own functions are untrusted. Score the choice with
+  the `tools_offered` metric and tune `<name>.dotfetch.limit`.
 - `context_providers=[Memory(store=store, scope=lambda ctx: ctx.deps.user_id)]`
   keeps notes between runs, one scope for each user.
 

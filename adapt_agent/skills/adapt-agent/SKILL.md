@@ -64,8 +64,8 @@ each carries the full API surface, per-framework notes and gotchas:
   `adapt-agent train` config.
 - [references/harness.md](references/harness.md) — building an agent on
   ADAPT-Agent's own loop: tools, the gate, approvals and pausing, sessions,
-  streaming, typed output, limits, sub-agents and composition, MCP, tuning, and
-  testing with a scripted model.
+  streaming, typed output, limits, sub-agents and composition, MCP, tools chosen
+  for each run by dotfetch, tuning, and testing with a scripted model.
 
 ## Adding guardrails
 
@@ -267,6 +267,7 @@ one fall back to `exact_match`.
 | `token_f1`, `jaccard`, `levenshtein_ratio` | continuous similarity scores |
 | `json_subset` | every key/value of the expected dict appears in the output, recursively and type-strict |
 | `tool_called`, `tool_call_args_match`, `tool_sequence`, `no_forbidden_tools`, `tool_call_budget` | **trajectory**: what tools the agent called, in what order, with what arguments |
+| `tools_offered` | the share of the row's `expected_tools` that a harness run offered the model |
 | `judge` | the LLM judge grades the row |
 
 **These defaults changed** (the old ones scored wrong answers as right): if a

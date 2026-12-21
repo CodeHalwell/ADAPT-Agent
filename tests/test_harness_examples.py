@@ -1,4 +1,4 @@
-"""Examples 24 to 30 show what they say they show.
+"""Examples 24 to 30, and 32, show what they say they show.
 
 ``test_examples_run.py`` runs every numbered example and checks that it exits
 cleanly. These tests check the outcome each harness example exists to
@@ -11,6 +11,7 @@ import sys
 
 import pytest
 
+from tests.dotfetch_support import dotfetch_available
 from tests.mcp_support import mcp_available
 from tests.test_examples_run import REPO_ROOT, example_output
 
@@ -104,6 +105,28 @@ def test_the_lab_assistant_puts_the_pieces_together():
     assert "would call order_chemical {'name': 'acetone', 'litres': 5} (approval)" in out
     assert out.count("  orders placed: []") == 1
     assert "evaluation: {'contains': 1.0, 'tool_called': 1.0}" in out
+
+
+def test_dotfetch_offers_a_few_tools_the_gate_denies_one_and_the_limit_is_tuned():
+    out = example_output("32_harness_dotfetch.py")
+    assert out.isascii()
+    if not dotfetch_available():
+        assert out.startswith("skipped: ")
+        return
+    chosen = section(out, 1)
+    assert "tools in the registry: 60" in chosen
+    first, second = chosen.split("Export every invoice\n")
+    assert first.count(" dotfetch__") == second.count(" dotfetch__") == 4
+    assert "dotfetch__shop__find_order" in first
+    assert "dotfetch__money__export_invoice" in second
+    verdicts = [line.split() for line in section(out, 2).splitlines() if line.startswith("  ")]
+    assert verdicts == [
+        ["call", "dotfetch__shop__find_order", "allow"],
+        ["result", "dotfetch__shop__find_order", "allow"],
+        ["call", "dotfetch__shop__delete_order", "block"],
+    ]
+    assert "kept: {'backoffice.dotfetch.limit': 2}" in out
+    assert "tools_offered: 0.41 -> 0.87" in out
 
 
 @pytest.fixture

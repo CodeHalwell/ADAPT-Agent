@@ -947,8 +947,31 @@ down, every run is answered as if there were no router.
 
 ### M10: dotfetch as a source of tools
 
-*Status: proposed. dotfetch picks the few tools a request needs out of a large
-registry. ADAPT governs, measures and tunes what an agent does with them.*
+*Status: built. dotfetch picks the few tools a request needs out of a large
+registry. ADAPT governs, measures and tunes what an agent does with them.
+`docs/harness.md` describes all of it, except for the other direction
+(`fetcher.framework`), which belongs in dotfetch. Where the build differs from
+this plan or adds to it:*
+
+- *An MCP server and dotfetch are two of one thing, a source
+  (`adapt_agent/harness/sources.py`): it says what it has for a run, and one
+  function names, screens and offers it. `load_skill` is offered the same way
+  for skills found at the start of a run.*
+- *`threshold` is applied by the harness to the score it records, whichever
+  backend gave it. dotfetch has a setting for each, on two scales. It is not
+  applied when the search stands in for the selector.*
+- *The set of tools changes from one run of a session to the next, so the
+  prompt cache holds within a run but not between them.*
+- *"Confirmed" is `RunContext.approved`, which the loop sets for the one call
+  that the agent's `approve` or a decision on resume said yes to. Any tool can
+  read it.*
+- *A checkpoint names what was offered, and a resumed run is offered that. It
+  does not ask dotfetch again.*
+- *A skill in dotfetch does not say whose it is, so every one's name and
+  description are screened, and reading one does not taint the run. Its limit
+  is not tunable yet.*
+- *`tools_offered` reads the names of every tool the run offered
+  (`RunResult.tools_offered`), so it works for any harness agent.*
 
 ```python
 fetcher = DotFetch(selector=SystemOneSelector())

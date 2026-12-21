@@ -15,6 +15,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   have run, asked a person or waited for a result. Tools made with
   `@tool(read_only=True)` run for real; the built-in `load_skill` and `recall`
   are. Hooks, instructions and context providers can read `ctx.dry_run`.
+- **Tools and skills from dotfetch (experimental).** `DotFetchTools(fetcher,
+  limit=5)` in a harness agent's `tools=` offers each run the few tools of a
+  [dotfetch](https://github.com/CodeHalwell/dotfetch) registry that fit its
+  input, and `DotFetchSkills` in `skills=` does the same for skills. The gate
+  checks each call as any other, dotfetch's `requires_confirmation` needs
+  approval here, and a tool that is not one of your own functions is untrusted.
+  `RunResult.retrieval` records what was chosen, a resumed run is offered the
+  same tools, and `<name>.dotfetch.limit` and `<name>.dotfetch.threshold` are
+  tunable. The `dotfetch` extra installs it; example 32 shows it.
+- The `tools_offered` metric: the share of a row's `expected_tools` that a
+  harness run offered the model, whether or not it called them. It does not
+  apply to a row that expects none, or to any other result.
+- `RunResult.tools_offered`, the names of the tools a harness run offered, and
+  `RunContext.approved`, whether a tool's own call was approved.
 - `@tool(needs_approval=True)`: every call to the tool needs a person's
   approval, whichever gate the agent has (experimental, as the harness is).
 - `RunPausedError`, the `error_type` of an evaluation row whose harness run

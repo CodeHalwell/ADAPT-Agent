@@ -112,7 +112,7 @@ Each maps `(output, expected)` to `[0, 1]`.
 | `levenshtein_ratio` | normalised edit-distance similarity | — |
 | `checks` | per-row dispatch (see below) | `default`, `judge`, `aggregate` |
 | `field_match` | one field of a structured output, reported under its own name | `field`, `check`, `name`, `missing` |
-| `tool_called`, `tool_call_args_match`, `tool_sequence`, `no_forbidden_tools`, `tool_call_budget` | **trajectory** checks on the tool calls the agent made (see below) | per metric |
+| `tool_called`, `tool_call_args_match`, `tool_sequence`, `no_forbidden_tools`, `tool_call_budget`, `tools_offered` | **trajectory** checks on the tool calls the agent made, or could have (see below) | per metric |
 
 Import them from `adapt_agent.evaluation` and call the factory:
 `numeric_close(tolerance=0.5, relative=True)`.
@@ -468,10 +468,12 @@ beside `input` / `expected`:
 | `tool_sequence(mode="in_order", check_args=False)` | `"exact"`, `"in_order"`, `"any_order"` or `"no_extra"` over the expected calls |
 | `no_forbidden_tools(forbidden=None)` | no call matched a forbidden name or glob (`"delete_*"`) |
 | `tool_call_budget(max_calls=None, max_steps=None)` | at most `max_calls` tool calls / `max_steps` model turns |
+| `tools_offered(expected_tools=None)` | the fraction of the row's `expected_tools` that a **harness** run offered the model, called or not; names as offered (`"dotfetch__shop__lookup_order"`) |
 
 A row that declares nothing a metric needs is an **error** for that row, never a
 silent pass: apply trajectory metrics per row through `checks` when only some rows
-have expectations.
+have expectations. `tools_offered` instead leaves such a row out of its mean, and
+any result that is not a harness run's.
 
 ```python
 from adapt_agent.evaluation import evaluate_agent, no_forbidden_tools, tool_call_args_match, tool_sequence

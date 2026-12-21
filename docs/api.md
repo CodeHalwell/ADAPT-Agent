@@ -439,6 +439,10 @@ order, with their arguments. See [Running Evals](evals.md#trajectory-tool-call-e
   the factory arguments or the row (`expected_tools`, `forbidden_tools`,
   `max_tool_calls`, `max_steps`); a row declaring none is an error for that row,
   never a silent pass.
+- `tools_offered(expected_tools=None)` scores what the model *could* have
+  called: the share of the expected tools a harness run offered it. It does not
+  apply (`MetricNotApplicable`) to a row that expects no tools, or to a result
+  that is not a harness run's.
 - `extract_trajectory(value) -> Trajectory` — recover the calls from a
   framework-native result; `Trajectory(tool_calls, steps)`,
   `ToolCall(name, arguments, result, id)`.
@@ -814,6 +818,8 @@ this is an index of the names it exports.
 | `Summarize`, `Summary`, `ServerCompaction`, `ClearToolResults` | Keeping a long conversation inside the context window. | [Context management](harness.md#context-management) |
 | `Memory`, `ContextProvider` | Notes that outlast a run, and other text and tools added to one. | [Memory](harness.md#memory-and-context-providers) |
 | `MCPServer`, `MCPServerError` | Tools from an MCP server. | [MCP tools](harness.md#mcp-tools) |
+| `DotFetchTools`, `DotFetchSkills`, `DotFetchError` | The tools and skills of a dotfetch registry that fit each run's input. | [Tools from dotfetch](harness.md#tools-from-dotfetch) |
+| `Retrieval`, `Offered` | What such a source chose for a run (`RunResult.retrieval`). | [Tools from dotfetch](harness.md#tools-from-dotfetch) |
 | `AgentTool` | What `agent.as_tool()` returns: an agent as another agent's tool. | [Sub-agents](harness.md#sub-agents) |
 | `sequence`, `parallel`, `handoff`, `Composition`, `CompositionResult`, `CompositionCheckpoint` | Several agents run as one. `loop` is in `adapt_agent.harness.composition`. | [Composition](harness.md#composition) |
 | `RunLog` | A JSONL record of each run. | [Run logs](harness.md#run-logs) |

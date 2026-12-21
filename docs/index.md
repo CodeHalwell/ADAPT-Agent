@@ -71,6 +71,9 @@ pip install "adapt-agent[regex]"
 # MCP tools for the agent harness
 pip install "adapt-agent[mcp]"
 
+# A few tools per run from a large dotfetch registry, for the agent harness
+pip install "adapt-agent[dotfetch]"
+
 # Agent frameworks -- one per environment
 pip install "adapt-agent[langgraph]"                   # LangGraph
 pip install "adapt-agent[microsoft-agent-framework]"   # Microsoft Agent Framework

@@ -1,8 +1,9 @@
 # ADAPT-Agent Examples
 
 All numbered examples run offline by default with the core package, except that
-example 29 needs the `mcp` extra. Example 16 also has an optional mode that calls
-a local model through Ollama, and example 30 one that calls a provider you name.
+example 29 needs the `mcp` extra and example 32 the `dotfetch` extra. Example 16
+also has an optional mode that calls a local model through Ollama, and example 30
+one that calls a provider you name.
 
 ```bash
 python examples/01_firewall_and_policy.py
@@ -38,6 +39,7 @@ python examples/14_end_to_end_support_desk.py     # everything together
 | Keep long runs inside the context window and a budget, and survive a busy provider (experimental) | [`27`](27_harness_long_runs.py) and [context management](../docs/harness.md#context-management) |
 | Delegate to specialist agents, and load house rules when they are needed (experimental) | [`28`](28_harness_sub_agents_and_skills.py) and [sub-agents](../docs/harness.md#sub-agents) |
 | Use tools from an MCP server without trusting it (experimental) | [`29`](29_harness_mcp_tools.py) and [MCP tools](../docs/harness.md#mcp-tools) |
+| Offer a model a few tools per run out of a large registry, and tune how many (experimental) | [`32`](32_harness_dotfetch.py) and [tools from dotfetch](../docs/harness.md#tools-from-dotfetch) |
 | Compare six workflows on seven SDKs with a local model | [Run the benchmark](live_benchmark/README.md) or [read the Qwen results](live_benchmark/RESULTS.md) |
 | Check whether a saved configuration improves unseen cases | [`16`](16_measure_performance.py) and the [experiment guide](performance/README.md) |
 | Do any of this from a shell, or gate CI on eval scores | [`15`](15_cli_tour.py) |
@@ -79,6 +81,7 @@ python examples/14_end_to_end_support_desk.py     # everything together
 | Summaries, budgets, retries and fallbacks (experimental) | `Summarize`, `Budget`, `RetryPolicy`, `fallbacks=` | 27 |
 | Sub-agents, skills and concurrent tools (experimental) | `as_tool`, `skills=`, `parallel_safe=True` | 28 |
 | MCP tools (experimental) | `MCPServer` | 29 |
+| Tools chosen for each run by dotfetch (experimental) | `DotFetchTools`, `tools_offered` | 32 |
 | A complete harness agent, offline or live (experimental) | all of the above | 30 |
 | Command line | `adapt-agent ...` | 15 |
 
@@ -413,6 +416,14 @@ python examples/30_harness_lab_assistant.py --model anthropic
 ```
 
 This makes real calls, which cost money.
+
+### `32_harness_dotfetch.py`
+
+A dotfetch registry holds sixty back-office tools, and each run is offered the
+few that fit its input. The agent's policy denies every `delete_*` tool with
+one glob, and `agent.optimize` raises `tools_offered`, the share of the
+expected tools a run was offered, by tuning how many that is. Needs
+`pip install "adapt-agent[dotfetch]"`; without it the example says so and stops.
 
 ## Per-framework example ladders
 

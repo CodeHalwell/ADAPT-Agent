@@ -81,7 +81,7 @@ Every check maps `(output, expected)` to a score in `[0, 1]`; most are binary.
 | `levenshtein_ratio` | normalised edit-distance similarity (continuous) |
 | `checks` | per-row dispatch -- see below |
 | `judge` / `llm_judge` | the LLM judge grades the row (needs `judge=`) |
-| `tool_called`, `tool_call_args_match`, `tool_sequence`, `no_forbidden_tools`, `tool_call_budget` | trajectory checks on the tool calls the agent made -- see [Trajectory evals](#trajectory-tool-call-evals) |
+| `tool_called`, `tool_call_args_match`, `tool_sequence`, `no_forbidden_tools`, `tool_call_budget`, `tools_offered` | trajectory checks on the tool calls the agent made, or could have -- see [Trajectory evals](#trajectory-tool-call-evals) |
 
 ### Metric semantics (changed in 0.6.0)
 
@@ -669,11 +669,14 @@ place a per-row `check` lives:
 | `tool_sequence(mode="in_order", check_args=False)` | `"exact"`: exactly the expected calls in order; `"in_order"`: expected calls appear in order, others may be interleaved; `"any_order"`: all expected calls appear (as a multiset); `"no_extra"`: all appear and nothing else was called. `check_args=True` also requires the arguments. |
 | `no_forbidden_tools(forbidden=None)` | no call matched a forbidden name or glob (`"delete_*"`) |
 | `tool_call_budget(max_calls=None, max_steps=None)` | the run made at most `max_calls` tool calls / `max_steps` model turns (or the row's `max_tool_calls` / `max_steps`) |
+| `tools_offered(expected_tools=None)` | the fraction of the row's `expected_tools` that the model was offered, whether or not it called them, for a [harness](harness.md#tools-from-dotfetch) agent whose tools are chosen for each run. Names must be the ones the model is offered (`"dotfetch__shop__lookup_order"`), as for `tool_called`. |
 
 Expectations come from the factory arguments when given, else from the row. A
 row that declares nothing a metric needs is an **error** for that row (recorded
 in `result.metric_errors`), never a silent pass -- apply trajectory metrics
-per row with `checks` when only some rows have expectations.
+per row with `checks` when only some rows have expectations. `tools_offered` is
+the exception: a row that expects no tools, or a result that is not a harness
+run's, is left out of its mean, since there is nothing for it to measure.
 
 ```python
 from adapt_agent.evaluation import (
