@@ -226,7 +226,7 @@ gate = GovernanceGate(policy_enforcer=policy)
 ### Approvals
 
 A call the gate says needs approval (`ToolPolicy(require_approval=[...])`, or a
-policy rule with `action="ask"`) goes to `approve`:
+policy rule with `action="require_approval"`) goes to `approve`:
 
 - a function `(decision, call) -> bool`, sync or async, which can look at
   `call.name` and `call.arguments`;
