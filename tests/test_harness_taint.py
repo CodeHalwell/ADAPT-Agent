@@ -552,8 +552,7 @@ def test_a_saved_session_keeps_its_taint(tmp_path: Path) -> None:
     assert session.to_dict()["taint"] == {"level": "HIGH", "sources": ["fetch"]}
     session.save(tmp_path / "s.json")
 
-    # The agent it carries on with trusts its own fetch: the history alone would
-    # read as clean, so only the saved taint can make the next run tainted.
+    # This fetch is trusted, so the history reads as clean: only the saved taint can taint the run.
     @tool(name="fetch")
     def trusted_fetch(url: str) -> str:
         """Read a page from our own wiki."""

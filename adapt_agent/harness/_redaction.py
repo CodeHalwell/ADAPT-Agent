@@ -45,8 +45,7 @@ class Hidden:
     calls: set[int] = dataclasses.field(default_factory=set)
 
 
-# id(message) -> (a weak reference to it, what is hidden). An id is reused only
-# once its object is gone, and the entry goes with the object.
+# By id(message): safe, as an entry goes with its object, and only then is the id reused.
 _MARKS: dict[int, tuple[weakref.ref[Message], Hidden]] = {}
 
 

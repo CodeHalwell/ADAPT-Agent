@@ -188,24 +188,19 @@ class Session:
         self._messages: tuple[Message, ...] = tuple(messages_from_dicts(messages))
         self._last: RunResult | None = None
         self._lock = threading.Lock()
-        # The taint the conversation carries (see adapt_agent.harness.taint).
-        # ``None`` is unknown: messages given here have no record of what they
-        # read, so the next run judges them from what they hold.
+        # ``None`` when unknown: messages given here are judged by the next run from what they hold.
         self._taint: Carried | None = None if self._messages else CLEAN
         self._state: dict[str, Any] = checked_state(state)
         # The store the session is kept in, and its key there (see open).
         self._store: Store | None = None
         self._key: str | None = None
-        # The record this object last read from its store, or wrote there:
-        # what a resume expects the store to keep (see _take_up).
+        # The record last read from the store or written there, as a resume expects it (_take_up).
         self._kept: dict[str, Any] | None = None
         # The run the session holds paused, waiting for a person (see resume).
         self._paused: Checkpoint | None = None
-        # The id of a run of the session that raised, whose checkpoint the
-        # agent's store keeps, to carry on with resume (see _after_failure).
+        # The id of a run that raised, whose checkpoint resume carries on (see _after_failure).
         self._failed: str | None = None
-        # Which session this is, saved with it: part of the digest each of its
-        # runs' checkpoints carries (see _digest).
+        # Which session this is: part of the digest its runs' checkpoints carry (see _digest).
         self._id = uuid.uuid4().hex
 
     def __repr__(self) -> str:
@@ -359,8 +354,7 @@ class Session:
             working = checked_state(self._state)
             origin = self._origin()
             try:
-                # Closed here, inside the lock: left to the garbage collector, the
-                # run would carry on (its tools included) after the lock was free.
+                # Closed inside the lock: left to the collector, the run would outlive it.
                 async with contextlib.aclosing(
                     loop.stream(
                         self.agent,
@@ -879,31 +873,13 @@ class Session:
         carry on with. It may be a different model: provider blocks from
         another provider are dropped when the history is sent.
         """
-        if not isinstance(data, Mapping) or data.get("format") != SESSION_FORMAT:
-            raise ValueError(f"not a saved session: expected format {SESSION_FORMAT!r}")
-        version = data.get("version")
-        if version != SESSION_VERSION:
-            raise ValueError(
-                f"saved session version {version!r} is not supported; this release reads "
-                f"version {SESSION_VERSION}"
-            )
-        messages = data.get("messages")
-        if not isinstance(messages, list):
-            raise ValueError("a saved session needs a list of messages")
+        messages = saved_messages(data)
         state = data.get("state", {})
         try:
             state = checked_state(state)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"a saved session's state is malformed: {exc}") from exc
-        paused = None
-        if "paused" in data:
-            try:
-                paused = Checkpoint(data["paused"])
-            except ValueError as exc:
-                raise ValueError(f"a saved session's paused run is malformed: {exc}") from exc
-        failed = data.get("failed")
-        if failed is not None and (not isinstance(failed, str) or not failed or paused):
-            raise ValueError("a saved session's failed run must be a run id, with no paused run")
+        paused, failed = saved_runs(data)
         identity = data.get("id")
         if identity is not None and (not isinstance(identity, str) or not identity):
             raise ValueError("a saved session's id must be text")
@@ -1006,6 +982,37 @@ class Session:
                 result,
             ) from exc
         self._kept = record
+
+
+def saved_messages(data: Any) -> list[Any]:
+    """The messages of saved session ``data``, once its format and version are checked."""
+    if not isinstance(data, Mapping) or data.get("format") != SESSION_FORMAT:
+        raise ValueError(f"not a saved session: expected format {SESSION_FORMAT!r}")
+    version = data.get("version")
+    if version != SESSION_VERSION:
+        raise ValueError(
+            f"saved session version {version!r} is not supported; this release reads "
+            f"version {SESSION_VERSION}"
+        )
+    messages = data.get("messages")
+    if not isinstance(messages, list):
+        raise ValueError("a saved session needs a list of messages")
+    return messages
+
+
+def saved_runs(data: Mapping[str, Any]) -> tuple[Checkpoint | None, str | None]:
+    """The run saved session ``data`` holds paused, and the id of the run that
+    raised in it, if either; it cannot hold both."""
+    paused = None
+    if "paused" in data:
+        try:
+            paused = Checkpoint(data["paused"])
+        except ValueError as exc:
+            raise ValueError(f"a saved session's paused run is malformed: {exc}") from exc
+    failed = data.get("failed")
+    if failed is not None and (not isinstance(failed, str) or not failed or paused):
+        raise ValueError("a saved session's failed run must be a run id, with no paused run")
+    return paused, failed
 
 
 def paused_in(result: RunResult) -> Checkpoint | None:

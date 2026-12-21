@@ -88,9 +88,7 @@ class ScriptedProvider(ModelProvider):
     """
 
     name = "scripted"
-    #: It records whatever settings it is sent, so the harness's server-side
-    #: context settings (in Anthropic's format) can be tested against it. It
-    #: does not act on them.
+    #: Takes Anthropic's context settings, to test them against: it records them, never acts.
     context_editing = "anthropic"
 
     def __init__(

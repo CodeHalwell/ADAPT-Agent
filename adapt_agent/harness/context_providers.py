@@ -83,8 +83,7 @@ if TYPE_CHECKING:
 #: What a provider's name may be: it is one segment of a parameter name.
 _NAME = re.compile(r"[A-Za-z0-9_-]+")
 
-#: The first segments of an agent's own parameter names after ``<name>.``, so a
-#: provider of the same name would clash with them.
+#: Names a provider cannot take: the agent's own parameters start ``<name>.`` with these.
 RESERVED = frozenset(
     {
         "agent",
@@ -161,28 +160,34 @@ def as_providers(
     items = (value,) if isinstance(value, ContextProvider) else tuple(value)
     names: set[str] = set()
     for item in items:
-        if not isinstance(item, ContextProvider):
-            raise TypeError(
-                "context_providers must be ContextProvider instances (subclass ContextProvider), "
-                f"not {type(item).__name__}"
-            )
-        name = item.name
-        if not isinstance(name, str) or not _NAME.fullmatch(name):
-            raise ValueError(
-                f"{type(item).__name__} needs a name of letters, digits, '_' and '-' (set name "
-                f"on the class or the instance), not {name!r}"
-            )
-        if name in names:
-            raise ValueError(f"two context providers are named {name!r}")
-        if name in RESERVED or name in reserved:
-            raise ValueError(
-                f"a context provider cannot be named {name!r}: the agent has parameters of its "
-                "own under that name"
-            )
-        if not isinstance(item.untrusted, bool):
-            raise TypeError(f"{item!r}.untrusted must be True or False")
-        names.add(name)
+        check_provider(item, names, reserved)
+        names.add(item.name)
     return items
+
+
+def check_provider(item: Any, taken: Collection[str], reserved: Collection[str]) -> None:
+    """Check one entry of ``Agent(context_providers=...)``, given the names
+    the entries before it took; raises as :func:`as_providers` says."""
+    if not isinstance(item, ContextProvider):
+        raise TypeError(
+            "context_providers must be ContextProvider instances (subclass ContextProvider), "
+            f"not {type(item).__name__}"
+        )
+    name = item.name
+    if not isinstance(name, str) or not _NAME.fullmatch(name):
+        raise ValueError(
+            f"{type(item).__name__} needs a name of letters, digits, '_' and '-' (set name "
+            f"on the class or the instance), not {name!r}"
+        )
+    if name in taken:
+        raise ValueError(f"two context providers are named {name!r}")
+    if name in RESERVED or name in reserved:
+        raise ValueError(
+            f"a context provider cannot be named {name!r}: the agent has parameters of its "
+            "own under that name"
+        )
+    if not isinstance(item.untrusted, bool):
+        raise TypeError(f"{item!r}.untrusted must be True or False")
 
 
 def provider_tools(providers: Iterable[ContextProvider]) -> list[Tool]:

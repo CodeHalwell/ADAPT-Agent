@@ -71,13 +71,10 @@ REJECTED = (
     "corrected answer."
 )
 
-#: The user message that asks once for an answer through the tool, after a
-#: plain-text one.
+#: The user message that asks once, after a plain-text answer, for one through the tool.
 NUDGE = f"Please give your final answer by calling the {FINAL_RESULT} tool, not as plain text."
 
-#: ``validator(data) -> replacement or None``, or ``validator(ctx, data)`` when
-#: its first parameter is annotated :class:`~adapt_agent.harness.RunContext`
-#: (either may be a coroutine function).
+#: ``validator(data)`` or, first parameter a ``RunContext``, ``validator(ctx, data)``; may be async.
 OutputValidator = Callable[..., Any | Awaitable[Any]]
 
 

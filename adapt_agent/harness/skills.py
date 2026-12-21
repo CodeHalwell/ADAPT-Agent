@@ -113,8 +113,7 @@ def skill_tool(skills: Sequence[Skill]) -> Tool:
                 body += f"\n\n[Files in skill {name!r}: {', '.join(others)}]"
             return body
         if path not in skill.files:
-            # Said plainly rather than raised: a tool's error reaches the model
-            # as its type alone, and the model needs the list to try again.
+            # Not raised: a tool's error reaches the model as its type alone, without the list.
             return f"Skill {name!r} has no file {path!r}. Its files are: {', '.join(skill.files)}"
         return skill.read(path)
 
