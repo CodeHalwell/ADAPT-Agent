@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import threading
 import time
 from collections.abc import Iterator
 from typing import Any
@@ -40,6 +41,7 @@ from adapt_agent.observability import AgentObserver
 from adapt_agent.optimization import OptimizableAgent
 from adapt_agent.optimization.pricing import clear_model_prices, set_model_prices
 from adapt_agent.optimization.providers import ProviderResponseError, TokenUsage
+from adapt_agent.optimization.retry import RetryPolicy
 
 # -- shared pieces ----------------------------------------------------------------
 
@@ -534,6 +536,67 @@ def test_a_reply_a_childs_provider_billed_then_rejected_counts_against_the_paren
     assert first.tool_use_id == "a" and first.is_error
     assert second.tool_use_id == "b"
     assert second.is_error and "budget was spent" in second.content
+
+
+class Busy(Exception):
+    """A busy provider's error: transient, and no usage reported."""
+
+    status_code = 529
+
+
+def test_a_retry_is_not_made_once_a_sibling_child_spends_the_shared_budget() -> None:
+    """Two sub-agents run side by side. One spends the parent's budget while
+    the other waits to retry a failed call: the retry is not made."""
+    tried = threading.Event()
+
+    def answer_once_the_other_has_tried(request: RecordedRequest) -> Any:
+        assert tried.wait(timeout=10), "the second child never called its model"
+        return reply("Done.", usage=(20, 2))
+
+    def busy(request: RecordedRequest) -> Any:
+        tried.set()
+        raise Busy("the model is overloaded")
+
+    first, _ = _child([answer_once_the_other_has_tried], name="first")
+    # The backoff is long enough for the first child's answer to be counted.
+    wait = RetryPolicy(attempts=3, initial_backoff=0.5, jitter=0.0, is_transient=lambda exc: True)
+    second, second_model = _child([busy, reply("never")], name="second", retry=wait)
+    model = ScriptedProvider(
+        [
+            tool_calls(
+                call_tool("first", {"input": "go"}, id="a"),
+                call_tool("second", {"input": "go"}, id="b"),
+            ),
+            reply("never"),
+        ]
+    )
+    tools = [dataclasses.replace(child.as_tool(), parallel_safe=True) for child in (first, second)]
+    parent = Agent(model=model, name="boss", tools=tools, budget=Budget(tokens=10))
+    result = parent.run("go")
+    assert len(second_model.requests) == 1  # no retry once the budget was spent
+    assert result.stop_reason == "budget"
+    assert result.usage.total_tokens == 22
+
+
+def test_no_turn_is_answered_from_a_cache_once_a_child_spends_the_budget() -> None:
+    """Once a sub-agent's spend reaches the parent's budget, the parent stops:
+    a ``before_model`` hook that would answer from a cache is not asked for
+    another turn."""
+    asked: list[str] = []
+
+    def cached(ctx: Any, request: Any) -> Any:
+        asked.append(request.purpose)
+        return None if len(asked) == 1 else reply("cached")  # the model answers first
+
+    child, _ = _child([reply("Done.", usage=(20, 2))])
+    parent, model = _parent(
+        [tool_calls(call_tool("helper", {"input": "go"})), reply("never")],
+        child,
+        hooks=Hooks(before_model=cached),
+        budget=Budget(tokens=10),
+    )
+    result = parent.run("go")
+    assert (result.stop_reason, asked, len(model.requests)) == ("budget", ["turn"], 1)
 
 
 def test_the_parents_budget_bounds_the_child() -> None:

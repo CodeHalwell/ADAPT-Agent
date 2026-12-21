@@ -2304,8 +2304,8 @@ MUTANTS: tuple[Mutant, ...] = (
         _HARNESS_LOOP,
         "        if self._budget_reached():\n            raise _BudgetReached\n",
         "",
-        "no model call is made once the run's budget is spent",
-        tests=("tests/test_harness_budget.py",),
+        "no model call is made once the run's budget is spent, nor a turn answered from a cache",
+        tests=("tests/test_harness_budget.py", "tests/test_harness_subagents.py"),
     ),
     Mutant(
         "harness-budget-calls-run",
@@ -2457,7 +2457,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-budget-wrapper-calls-past-budget",
         _HARNESS_LOOP,
-        "        if self._made_reaches_budget():\n            raise _BudgetReached\n",
+        "                if self._made_reaches_budget():\n"
+        "                    raise _BudgetReached from last\n",
         "",
         "an around_model hook's call_next makes no call once the run's budget is spent",
         tests=("tests/test_harness_integration.py",),
@@ -2465,39 +2466,44 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-budget-wrapper-rejected-retried",
         _HARNESS_LOOP,
-        "        if self._made_reaches_budget():\n            raise _BudgetReached\n",
-        "        if self._made and self._made_reaches_budget():\n            raise _BudgetReached\n",
+        "                if self._made_reaches_budget():\n",
+        "                if self._made and self._made_reaches_budget():\n",
         "a hook that catches a rejected reply cannot call again once its usage spends the budget",
+        tests=("tests/test_harness_budget.py",),
+    ),
+    Mutant(
+        "harness-budget-retried-past-budget",
+        _HARNESS_LOOP,
+        "        for index, link in enumerate(self.chain):\n"
+        "            began = time.monotonic()\n"
+        "            attempt = 1\n"
+        "            while True:\n"
+        "                if self._made_reaches_budget():\n"
+        "                    raise _BudgetReached from last\n",
+        "        if self._made_reaches_budget():\n"
+        "            raise _BudgetReached from last\n"
+        "        for index, link in enumerate(self.chain):\n"
+        "            began = time.monotonic()\n"
+        "            attempt = 1\n"
+        "            while True:\n",
+        "no retry is tried once the budget is spent, by a rejected reply or a sibling sub-agent",
+        tests=("tests/test_harness_budget.py", "tests/test_harness_subagents.py"),
+    ),
+    Mutant(
+        "harness-budget-falls-back-past-budget",
+        _HARNESS_LOOP,
+        "                if self._made_reaches_budget():\n",
+        "                if attempt > 1 and self._made_reaches_budget():\n",
+        "no fallback is tried once a rejected reply's usage reaches the budget",
         tests=("tests/test_harness_budget.py",),
     ),
     Mutant(
         "harness-budget-rejected-uncounted",
         _HARNESS_LOOP,
-        "        self.spend.add(usage, usage_cost(link.model, usage))\n"
-        "        return self._made_reaches_budget()\n",
-        "        return self._made_reaches_budget()\n",
+        "            return\n        self.spend.add(usage, usage_cost(link.model, usage))\n",
+        "            return\n",
         "a reply the provider rejected after reporting its usage counts against the run's spend",
         tests=("tests/test_harness_budget.py", "tests/test_harness_subagents.py"),
-    ),
-    Mutant(
-        "harness-budget-rejected-retried",
-        _HARNESS_LOOP,
-        "                        if spent:\n"
-        "                            raise _BudgetReached from exc\n"
-        "                        delay = ",
-        "                        delay = ",
-        "no retry is tried once a rejected reply's usage reaches the budget",
-        tests=("tests/test_harness_budget.py",),
-    ),
-    Mutant(
-        "harness-budget-rejected-falls-back",
-        _HARNESS_LOOP,
-        "                        if spent:\n"
-        "                            raise _BudgetReached from exc\n"
-        "                        failure = exc\n",
-        "                        failure = exc\n",
-        "no fallback is tried once a rejected reply's usage reaches the budget",
-        tests=("tests/test_harness_budget.py",),
     ),
     Mutant(
         "harness-provider-rejected-usage-dropped",

@@ -847,14 +847,11 @@ class _Run:
 
         Its calls count against the budget as they are made: once what the run
         had spent, with what this hook's earlier calls spent, reaches the
-        budget, no further call is made (:class:`_BudgetReached` is raised to
-        the hook instead). The check comes before every call, the first
-        included: a try the provider rejected is counted without being
-        recorded here (:meth:`_count_rejected`), so a hook that catches the
-        rejection and calls again is stopped as well.
+        budget, no further call is made (:meth:`_model_call` raises
+        :class:`_BudgetReached` to the hook instead). A hook that catches a
+        reply the provider rejected, and calls again, is stopped the same way
+        once that reply's usage reaches the budget.
         """
-        if self._made_reaches_budget():
-            raise _BudgetReached
         return await self._model_call(snapshot, purpose)
 
     def _made_reaches_budget(self) -> bool:
@@ -875,21 +872,18 @@ class _Run:
         _add_made(spent, self._made)
         return spent
 
-    def _count_rejected(self, link: _Link, exc: Exception) -> bool:
+    def _count_rejected(self, link: _Link, exc: Exception) -> None:
         """Count a try whose answer the provider rejected after reporting the
         call's usage: it was billed all the same (see
         :attr:`~adapt_agent.optimization.providers.ProviderResponseError.usage`).
         It is added to the run's spend, and every spend above it, at once, as
-        the try is not otherwise recorded.
-
-        Returns whether that leaves the budget reached, so that no retry or
-        fallback is tried for it.
+        the try is not otherwise recorded, so the check before the next try
+        sees it.
         """
         usage = getattr(exc, "usage", None)
         if not isinstance(usage, TokenUsage):
-            return False
+            return
         self.spend.add(usage, usage_cost(link.model, usage))
-        return self._made_reaches_budget()
 
     async def _model_call(self, snapshot: tuple[Message, ...], purpose: str) -> ModelResponse:
         """The call to the model: the agent's provider, retried while the
@@ -899,25 +893,31 @@ class _Run:
         provider; any other is raised at once, since sending the same request
         elsewhere would hide it. Each try is its own chat span.
 
-        A try whose answer the provider rejected after reporting its usage is
-        counted at once (:meth:`_count_rejected`). Once that reaches the
-        budget, no retry or fallback is tried: :class:`_BudgetReached` is
-        raised instead.
+        The budget is checked before every try, retries and fallbacks
+        included: once what the run has spent, with the calls made so far for
+        this model call, reaches its budget, or what a run above it has spent
+        reaches that run's, no further try is made and :class:`_BudgetReached`
+        is raised instead. A sub-agent running beside another sees what the
+        other has spent, even while it waits out a retry's backoff. A try
+        whose answer the provider rejected after reporting its usage is
+        counted at once (:meth:`_count_rejected`), so the check sees it too.
         """
         policy = self.agent.retry or _ONE_TRY
         failure: Exception | None = None
+        last: Exception | None = None
         for index, link in enumerate(self.chain):
             began = time.monotonic()
             attempt = 1
             while True:
+                if self._made_reaches_budget():
+                    raise _BudgetReached from last
                 try:
                     response = await self._attempt(link, snapshot, purpose)
                 except Exception as exc:
-                    spent = self._count_rejected(link, exc)
+                    last = exc
+                    self._count_rejected(link, exc)
                     elapsed = time.monotonic() - began
                     if policy.should_retry(exc, attempt, elapsed=elapsed):
-                        if spent:
-                            raise _BudgetReached from exc
                         delay = policy.delay_for(exc, attempt, elapsed=elapsed)
                         logger.info(
                             "%s: %s failed with %s; retrying in %.2fs",
@@ -930,8 +930,6 @@ class _Run:
                         attempt += 1
                         continue
                     if index + 1 < len(self.chain) and policy.should_retry(exc, 0):
-                        if spent:
-                            raise _BudgetReached from exc
                         failure = exc
                         break  # on to the next provider
                     raise
