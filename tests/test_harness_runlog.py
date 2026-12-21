@@ -242,7 +242,7 @@ def test_a_run_that_raises_writes_an_error_record_without_its_content(log: RunLo
             raise ValueError(f"cannot handle {request.messages[-1].text!r}")
 
     with pytest.raises(ValueError, match="my card number"):
-        _agent([reply("never")], log, hooks=[Quoting()]).run("my card number is 4242")
+        _agent([reply("never")], log, hooks=[Quoting()]).run("my card number is 4242 4242")
 
     first, second, third = _lines(log)
     for record in (first, second, third):
@@ -254,7 +254,9 @@ def test_a_run_that_raises_writes_an_error_record_without_its_content(log: RunLo
     assert second["usage"] == {"input_tokens": 17, "output_tokens": 8, "calls": 2}
     assert "shi" not in json.dumps(second)
     assert third["error"] == "ValueError"  # never the message, which quotes the input
-    assert "4242" not in json.dumps(third)
+    # Text no id can hold: a run id is random hex, so it may contain "4242".
+    assert "card number" not in json.dumps(third)
+    assert "4242 4242" not in json.dumps(third)
 
 
 def test_a_stream_left_early_is_logged_as_an_error(log: RunLog) -> None:
