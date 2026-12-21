@@ -655,16 +655,12 @@ def route(
             right kind of answer, is checked against the step's own run next
             (see :func:`~adapt_agent.harness.resume.check_answers`).
     """
-    decisions = {} if decisions is None else decisions
-    results = {} if results is None else results
-    for label, given in (("decisions", decisions), ("results", results)):
-        if not isinstance(given, Mapping):
-            raise ValueError(f"{label} must be a mapping of call keys, not {type(given).__name__}")
+    answers = labelled_answers(decisions, results)
     waiting = {call.key: (step, call) for step in paused for call in step.pending}
     routed: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
         step.agent: ({}, {}) for step in paused
     }
-    for slot, (label, given) in enumerate((("decisions", decisions), ("results", results))):
+    for slot, (label, given) in enumerate(answers):
         for key, value in given.items():
             found = waiting.get(key) if isinstance(key, str) else None
             if found is None:
@@ -676,6 +672,21 @@ def route(
             inner = pending_key(call.path[1:], call.id)
             routed[step.agent][slot][inner] = value
     return routed
+
+
+def labelled_answers(
+    decisions: Mapping[str, Any] | None, results: Mapping[str, Any] | None
+) -> tuple[tuple[str, Mapping[str, Any]], tuple[str, Mapping[str, Any]]]:
+    """``decisions`` and ``results``, each with its label, ``None`` read as
+    none; anything but a mapping is refused."""
+    answers = (
+        ("decisions", {} if decisions is None else decisions),
+        ("results", {} if results is None else results),
+    )
+    for label, given in answers:
+        if not isinstance(given, Mapping):
+            raise ValueError(f"{label} must be a mapping of call keys, not {type(given).__name__}")
+    return answers
 
 
 def typed(result: RunResult, agent: Agent) -> RunResult:
