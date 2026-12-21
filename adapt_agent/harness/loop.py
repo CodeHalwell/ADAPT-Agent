@@ -312,15 +312,11 @@ _NO_ID = (
     "Tool call {tool!r} was not run: it has no id of its own, so no decision or "
     "result could name it."
 )
-#: The answer to a deferred tool's call in a sub-agent's run, which cannot pause.
+#: The answer to a deferred tool's call in a nested run that cannot pause,
+#: because the run above cannot pause for it (see _Run._can_pause).
 _NOT_DEFERRED = (
     "Tool call {tool!r} was not run: it is a deferred tool, and a sub-agent's run "
     "cannot wait for its result."
-)
-#: The same, in a composition step's run, which cannot pause either (yet).
-_NOT_DEFERRED_IN_STEP = (
-    "Tool call {tool!r} was not run: it is a deferred tool, and a composition step's "
-    "run cannot wait for its result."
 )
 #: The answer to an agent tool's call whose sub-agent's run paused, when the
 #: call has no id of its own to name the sub-agent's waiting calls under.
@@ -2401,10 +2397,12 @@ class _Run:
         :class:`~adapt_agent.harness.subagents.ParentRun` says the run above
         can pause for it (``pausable``).
 
-        Otherwise a sub-agent's run, or a composition step's, never pauses: a
-        call its gate asks about is refused as it would be with no approver,
-        and a call to a deferred tool is answered as not run (see
-        :meth:`_defer`). This is the one place that decides it.
+        A sub-agent's run started by a run that can pause, and a composition
+        step's run, are given ``pausable``. A nested run whose run above
+        cannot pause for it never pauses: a call its gate asks about is
+        refused as it would be with no approver, and a call to a deferred tool
+        is answered as not run (see :meth:`_defer`). This is the one place
+        that decides it.
         """
         return self.parent is None or self.parent.pausable
 
@@ -2606,20 +2604,22 @@ class _Run:
         self, call: ToolUseBlock, decision: ToolDecision, place: int | None
     ) -> _Outcome | Waiting:
         """A call to a deferred tool, which the gate has passed: it waits for
-        its result. A sub-agent's run cannot pause (see :meth:`_can_pause`),
-        so there it is answered as not run."""
+        its result. In a nested run that cannot pause (see :meth:`_can_pause`),
+        it is answered as not run."""
         if not self._can_pause():
-            # A composition step is a run at depth 0 with a parent (the composition).
-            why = _NOT_DEFERRED_IN_STEP if self.depth == 0 else _NOT_DEFERRED
-            return self._error(call, why.format(tool=call.name), ran=False)
+            return self._error(call, _NOT_DEFERRED.format(tool=call.name), ran=False)
         return self._wait(call, DEFERRED, decision, place)
 
     def _waiting_limit(self) -> str | None:
         """The limit that stops a call the run waited on from being answered.
 
         The budget and the time limit, as before any call; not the tool-call
-        limit, which counted the call when it was first handled.
+        limit, which counted the call when it was first handled. Once a
+        transfer that waited has been approved, no later call is answered: the
+        conversation is another agent's.
         """
+        if self.handed_to is not None:  # a transfer approved on resume
+            return "handoff"
         reached = "budget" if self._budget_reached() else None
         return reached or ("timeout" if self._expired() else None)
 
@@ -2701,6 +2701,8 @@ class _Run:
             if not did_run or ran.arguments != made[each.place].arguments:
                 hide_call(message, made[each.place])  # the gate never passed what the model wrote
             answers[each.place] = block
+        if limit is None and self.handed_to is not None:
+            limit = "handoff"  # an approved transfer: the run ends here, as it would have
         if limit is not None:
             for each in self._waiting:
                 answers[each.place] = self._close_waiting(message, each, _LIMIT_REASONS[limit])

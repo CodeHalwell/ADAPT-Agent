@@ -161,10 +161,11 @@ class Agent:
             person decides (see :mod:`adapt_agent.harness.resume`). Run as a
             sub-agent, an agent left at ``None`` asks its parent's approver,
             or waits as under ``DEFER`` when its parent defers and has no
-            approver; as a composition's step, it asks the composition's.
-            ``False`` keeps refusing. A sub-agent's run pauses with its
-            parent's (the parent's call that started it waits); a step's never
-            pauses, so under ``DEFER`` its asks are refused.
+            approver; as a composition's step, it asks the composition's, or
+            waits when the composition defers. ``False`` keeps refusing. A
+            sub-agent's run pauses with its parent's (the parent's call that
+            started it waits), and a step's with its composition (see
+            :mod:`adapt_agent.harness.composition`).
         on_block: ``"continue"`` (the default) tells the model a call was
             refused or a result withheld, and lets it choose another route;
             ``"raise"`` ends the run with
@@ -190,7 +191,8 @@ class Agent:
             it on (see :mod:`adapt_agent.harness.resume`). Only a top-level
             run keeps them: none are kept for a run as a sub-agent (its
             parent's checkpoint holds it when it pauses) or a composition's
-            step. ``None`` (the default): none are kept.
+            step (the composition's own ``checkpoints=`` keeps a step's).
+            ``None`` (the default): none are kept.
         retry: A :class:`~adapt_agent.optimization.retry.RetryPolicy` for model
             calls: an error it calls transient (a rate limit, an overloaded or
             unreachable server) is retried with its backoff. ``None`` (the

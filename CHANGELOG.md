@@ -234,7 +234,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `SessionBusyError` until `session.resume()` (or `aresume()`) carries the
     run on with the session's state as it is now, and moves on when the run
     ends. A streamed session run can pause without a checkpoint store.
-    Composition steps never pause.
   - **Sub-agents pause with their parent.** A sub-agent's call to a deferred
     tool waits, as a top-level run's does, and so does its ask when it would
     go up to an agent with `DEFER`, at any depth: the parent's call to the
@@ -312,9 +311,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     composition's own (`<name>.max_iterations`,
     `<name>.transfer_to_<agent>.description`). The steps of one run share
     one run state, which starts empty, so a later step's policy rules see
-    what an earlier step's tools established. A step cannot pause, so it
-    fails closed: under `DEFER` its asks are refused, a deferred tool's call
-    is answered as not run, and no checkpoint is kept for it.
+    what an earlier step's tools established.
+  - **Pausing a composition.** A composition's step pauses as a run of its
+    own would (an ask under `approve=DEFER`, the agent's own or the
+    composition's, which now takes `DEFER`; a deferred tool), and the
+    composition pauses with it: `stop_reason="awaiting_approval"`, each
+    waiting call in `pending` under its step's name (`"<agent>/<call id>"`),
+    and a `CompositionCheckpoint`, JSON with a format of its own that never
+    holds the deps. `composition.resume()` (or `aresume()`) checks the keys,
+    and that the composition is the one that ran it, before anything runs,
+    carries each paused step on through its agent's resume machinery, then
+    the composition from where it was, as the same run: its spend counts
+    against the budget, its taint never goes down, its steps share their
+    state. With `checkpoints=store` a composition keeps its checkpoint once
+    each step has finished and when it pauses, deletes it once the run
+    finishes, and keeps it when the run raises, so `load_checkpoint(run_id)`
+    and a composition built the same way carry it on from its last finished
+    step. A transfer approved on resume hands the conversation over, as one
+    that passed at once does.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,

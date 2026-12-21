@@ -75,10 +75,12 @@ id (:meth:`PendingCall.within <adapt_agent.harness.result.PendingCall.within>`),
 so ``decisions=`` and ``results=`` name them by :attr:`PendingCall.key
 <adapt_agent.harness.result.PendingCall.key>`. The parent's checkpoint holds the
 sub-agent's paused state, and a sub-agent's run keeps no checkpoints of its
-own, since it cannot be carried on alone. A composition's step cannot pause
-(under ``DEFER`` its asks are refused, and a call to a deferred tool is
-answered as not run). A session holds a run of its own that pauses, and takes
-no new input until :meth:`Session.resume
+own, since it cannot be carried on alone. A composition's step pauses in the
+same way, keeping no checkpoint of its own, and the composition pauses with
+it, re-reporting each waiting call under the step agent's name (see
+:mod:`adapt_agent.harness.composition_resume`); so a call of a sub-agent in a
+step is named ``<step>/<call id>/<the sub-agent's call id>``. A session holds
+a run of its own that pauses, and takes no new input until :meth:`Session.resume
 <adapt_agent.harness.session.Session.resume>` carries it on.
 
 **A checkpoint is trusted input.** It holds the conversation as the model

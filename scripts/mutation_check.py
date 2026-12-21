@@ -229,6 +229,8 @@ _TESTS_HARNESS_MEET = _tests(
 _TESTS_HARNESS_RESUME = ("tests/test_harness_resume.py",)
 # Pausing through sub-agents: nested waiting calls, keys and the parent's checkpoint.
 _TESTS_HARNESS_NESTED_PAUSE = ("tests/test_harness_nested_pause.py",)
+# Pausing a composition, its checkpoint, and carrying it on.
+_TESTS_HARNESS_COMPOSITION_PAUSE = ("tests/test_harness_composition_pause.py",)
 _TESTS_PROVIDER_CONTRACTS = _tests("provider_sdk_contracts", "optimize_providers")
 _TESTS_LANGGRAPH = _binding_tests("langgraph")
 _TESTS_CREWAI = _binding_tests("crewai")
@@ -3028,7 +3030,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-composition-trace-unnested",
         _HARNESS_COMPOSITION,
-        "            span_id=self.run_id if self.observer is not None else None,\n",
+        "            span_id=self.trace_id if self.observer is not None else None,\n",
         "            span_id=None,\n",
         "each step's trace sits under the composition's",
         tests=_TESTS_HARNESS_COMPOSITION,
@@ -3057,6 +3059,104 @@ MUTANTS: tuple[Mutant, ...] = (
         "a handoff's target never reads what the gate kept from view, such as a refused "
         "call's arguments",
         tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    # ----------------------------------------------- pausing and resuming a composition
+    Mutant(
+        "harness-composition-keys-misrouted",
+        "adapt_agent/harness/composition_resume.py",
+        "            routed[step.agent][slot][inner] = value\n",
+        "            routed[paused[0].agent][slot][inner] = value\n",
+        "each decision and result goes to the step whose call its key names",
+        tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
+    ),
+    Mutant(
+        "harness-composition-keys-of-another-step-accepted",
+        "adapt_agent/harness/composition_resume.py",
+        "            found = waiting.get(key) if isinstance(key, str) else None\n",
+        "            found = next((w for k, w in waiting.items()"
+        " if k.rpartition('/')[2] == str(key).rpartition('/')[2]), None)\n",
+        "a key that names a step not waiting on that call is refused before anything runs",
+        tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
+    ),
+    Mutant(
+        "harness-composition-step-asks-wait-undeferred",
+        _HARNESS_COMPOSITION,
+        "            defer=self.defer,\n",
+        "            defer=True,\n",
+        "a step's ask waits for a person only when the composition defers; otherwise it "
+        "is refused",
+        tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
+    ),
+    Mutant(
+        "harness-composition-step-keeps-own-checkpoints",
+        _HARNESS_LOOP,
+        "        self.store = agent.checkpoints if parent is None else None\n",
+        "        self.store = agent.checkpoints\n",
+        "a step's agent's own checkpoint store keeps nothing: the composition's checkpoint "
+        "holds the step's",
+        tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
+    ),
+    Mutant(
+        "harness-composition-resume-spend-forgotten",
+        _HARNESS_COMPOSITION,
+        "        self.spend.usage = state.usage\n",
+        "",
+        "a resumed composition's budget and result count what it spent before the pause",
+        tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
+    ),
+    Mutant(
+        "harness-composition-checkpoint-mid-step",
+        _HARNESS_COMPOSITION,
+        "            record = brought_up_to_date(\n                self._kept_record,\n",
+        "            record = brought_up_to_date(\n"
+        '                {**self._kept_record, "state": self.state},\n',
+        "a composition that raises keeps the checkpoint of its last finished step, never the "
+        "state of a step part-way through a turn",
+        tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
+    ),
+    Mutant(
+        "harness-composition-failure-forgets-step-spend",
+        "adapt_agent/harness/composition_resume.py",
+        '            paused["checkpoint"] = with_spend(paused["checkpoint"], **spent)\n',
+        "            pass\n",
+        "a paused step resumed in a run that then raises keeps what it spent for its "
+        "agent's own budget",
+        tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
+    ),
+    Mutant(
+        "harness-composition-resumed-taint-dropped",
+        _HARNESS_COMPOSITION,
+        "        read.add(*self.carried)  # what the run had read before it was resumed\n",
+        "",
+        "a resumed composition's taint never goes below what it had read before",
+        tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
+    ),
+    Mutant(
+        "harness-composition-exit-forgotten-on-resume",
+        _HARNESS_COMPOSITION,
+        "        run.exit_requested = exit_requested\n",
+        "",
+        "an exit_loop call that passed before a round paused still ends the loop",
+        tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
+    ),
+    Mutant(
+        "harness-composition-resumed-transfer-runs-later-calls",
+        _HARNESS_LOOP,
+        "        if self.handed_to is not None:  # a transfer approved on resume\n"
+        '            return "handoff"\n',
+        "",
+        "once a transfer is approved on resume, the paused turn's later calls are answered "
+        "as not run",
+        tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
+    ),
+    Mutant(
+        "harness-composition-resumed-transfer-ignored",
+        _HARNESS_LOOP,
+        "        if limit is None and self.handed_to is not None:\n"
+        '            limit = "handoff"  # an approved transfer: the run ends here, as it would have\n',
+        "",
+        "a transfer approved on resume ends the step's run and hands the conversation over",
+        tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
     ),
     Mutant(
         "harness-hook-usage-shared",
