@@ -26,6 +26,12 @@ from adapt_agent import (
 
 
 def trust_scores() -> None:
+    """A per-agent score that moves with behaviour, never with what an agent says.
+
+    A self-reported score is ignored, while recorded policy violations count
+    against it. The score is only bookkeeping until something acts on it: put
+    it into the state a policy rule reads, and it becomes a gate.
+    """
     print("== 1. TrustManager: a score that follows behaviour ==")
     trust = TrustManager(initial_trust=0.5)
 
@@ -37,14 +43,12 @@ def trust_scores() -> None:
             f"trusted={trust.is_trusted(agent_id)}"
         )
 
-    # An agent cannot talk its way up: a self-reported score is ignored, while
-    # recorded policy violations count against it.
+    # An agent cannot talk its way up.
     claim = {"messages": [], "context": {}, "trust_score": 1.0, "policy_violations": ["a", "b"]}
     evaluated = trust.evaluate_agent_state("scraper", claim)
     print(f"  scraper claims 1.00; evaluated at {evaluated['score']:.2f} {evaluated['factors']}")
 
-    # The score is only bookkeeping until something acts on it. Put it into the
-    # state a policy rule reads, and it becomes a gate.
+    # The score becomes a gate once a policy rule reads it from the state.
     policy = PolicyEnforcer()
     policy.add_rule(
         "low_trust", "Block low-trust agents", "state['trust_score'] < 0.4", action="block"
@@ -59,14 +63,21 @@ def trust_scores() -> None:
 
 
 def taint_tracking() -> None:
+    """Follow untrusted data through a pipeline and refuse to act on it.
+
+    A fetched page and the user's question are combined into a prompt, which
+    produces a draft, which becomes the arguments of a tool call. The
+    enforcement point is yours to write. The tracker fails closed: data
+    tainted by a source it does not know is treated as CRITICAL, never as
+    clean.
+    """
     print("\n== 2. TaintTracker: where did this value come from? ==")
     taint = TaintTracker()
     taint.register_source("web", "external_api", TaintLevel.HIGH, {"url": "https://example.test"})
     taint.register_source("user", "user_input", TaintLevel.MEDIUM)
     taint.register_source("config", "internal", TaintLevel.UNTAINTED)
 
-    # A fetched page and the user's question are combined into a prompt, which
-    # produces a draft, which becomes the arguments of a tool call.
+    # page + question -> prompt -> draft -> tool_args
     taint.mark_tainted("page", ["web"])
     taint.mark_tainted("question", ["user"])
     taint.mark_tainted("system_prompt", ["config"])
@@ -88,17 +99,15 @@ def taint_tracking() -> None:
     for hop in hops:
         print(f"    {hop}")
 
-    # The enforcement point is yours to write: refuse a side effect on anything
-    # still carrying untrusted input.
     def may_execute(data_id: str) -> bool:
+        """Refuse a side effect on anything still carrying untrusted input."""
         return taint.get_taint_level(data_id) in (TaintLevel.UNTAINTED, TaintLevel.LOW)
 
     print(f"  run the tool call?               {may_execute('tool_args')}")
     taint.sanitize("tool_args")  # after your own validation of the arguments
     print(f"  run it after validating the args? {may_execute('tool_args')}")
 
-    # Fail-closed: data tainted by a source the tracker does not know is
-    # treated as CRITICAL, never as clean.
+    # Fail-closed: an unknown source is treated as CRITICAL, never as clean.
     taint.mark_tainted("mystery", ["no-such-source"])
     print(f"  unknown source -> {taint.get_taint_level('mystery').name}")
 

@@ -29,8 +29,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-# --- Guard the optional framework import ----------------------------------- #
-# Running WITHOUT crewai installed prints a friendly hint and exits cleanly.
+# Guard the optional framework import: without crewai, print a hint and exit cleanly.
 try:
     from crewai import Agent, BaseLLM, Crew, Process, Task
 except ImportError:
@@ -52,8 +51,7 @@ class OfflineLLM(BaseLLM):
     """
 
     def __init__(self) -> None:
-        # ``model`` is required by the parent constructor; the value is unused
-        # because we never make a network call.
+        # The parent requires a model; it goes unused, as nothing calls the network.
         super().__init__(model="offline/echo")
 
     def call(self, messages: Any, *args: Any, **kwargs: Any) -> str:  # noqa: D401
@@ -89,10 +87,12 @@ def build_crew() -> Crew:
 
 
 def build_guarded_agent():
-    """Wrap the crew with a Firewall that blocks prompt-injection patterns."""
+    """Wrap the crew with a Firewall that blocks prompt-injection patterns.
+
+    The firewall scans every string it can reach in the payload, including the
+    ``inputs`` template variables, before the crew is allowed to run.
+    """
     firewall = Firewall(max_content_length=10_000)
-    # The firewall scans every string it can reach in the payload (including the
-    # ``inputs`` template variables) before the crew is allowed to run.
     firewall.add_blocked_pattern(r"ignore (all|previous) instructions", flags=re.IGNORECASE)
 
     adapter = CrewAIAdapter(
@@ -105,11 +105,14 @@ def build_guarded_agent():
 
 
 def main() -> None:
+    """Run a safe input, then a prompt injection, through the guarded crew.
+
+    The adapter forwards every payload key EXCEPT ``messages`` to
+    ``kickoff(inputs=...)`` as CrewAI template variables, so ``question`` fills
+    ``{question}`` in the task description.
+    """
     guarded = build_guarded_agent()
 
-    # The adapter forwards every payload key EXCEPT ``messages`` to
-    # ``kickoff(inputs=...)`` as CrewAI template variables. So ``question`` here
-    # fills ``{question}`` in the task description.
     print("=== Safe input (should succeed) ===")
     safe = {
         "messages": [{"role": "user", "content": "What is the capital of France?"}],

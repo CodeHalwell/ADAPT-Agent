@@ -18,11 +18,11 @@ target:
   # A callable `input -> output` that drives the whole system. For a real OpenAI
   # Agents SDK app this typically wraps `Runner.run_sync(triage, prompt).final_output`.
   entrypoint: "myapp.app:run_system"
-  # The live Agents to introspect for tunable knobs. introspect() recurses through
-  # Register ONLY the triage agent. The OpenAI introspector recurses through its
-  # `handoffs` graph, so each specialist's instructions/model/tools are discovered
-  # (namespaced under triage). Registering a specialist again would bind the same
-  # live object twice -- a duplicated search space.
+  # The live Agents to introspect for tunable knobs. Register ONLY the triage
+  # agent: the OpenAI introspector recurses through its `handoffs` graph, so each
+  # specialist's instructions/model/tools are discovered (namespaced under
+  # triage). Registering a specialist again would bind the same live object
+  # twice -- a duplicated search space.
   components:
     triage: "myapp.agents:triage_agent"
 
@@ -35,7 +35,7 @@ dataset:
 
 judge:
   provider: anthropic           # anthropic/claude, openai, gemini, mistral, ...
-  model: claude-opus-4-8
+  model: claude-opus-5-5
   adversarial: true             # grade as a harsh critic/adversary (reward-hack resistant)
   scale: 10
   pass_threshold: 0.6
@@ -56,7 +56,7 @@ optimizer:
 # The OpenAI Agents SDK already exposes instructions/model/model_settings/tools/
 # handoffs via introspection, so you usually need NO `parameters:` block here.
 # Declaring a knob the introspector ALSO finds (e.g. `triage.model` or
-# `geography.temperature`) collides and raises TrainingConfigError. Declare ONLY
+# `triage.geography.temperature`) collides and raises TrainingConfigError. Declare ONLY
 # knobs the framework does not surface, bound to one of YOUR own objects listed
 # under target.components, e.g.:
 #

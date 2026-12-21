@@ -55,8 +55,7 @@ CONFIG = {
         {
             "name": "long_thread",
             "description": "Flag unusually long conversations for review.",
-            # Under an adapter, anything in the request that is not `messages`
-            # or `trust_score` arrives under state['context'].
+            # An adapter puts request keys other than messages/trust_score under context.
             "condition": "state['context']['turn'] > 20",
             "action": "warn",
             "severity": "low",
@@ -169,6 +168,13 @@ class SupportDesk:
     # -- the entry point ------------------------------------------------------
 
     def handle(self, caller: str, text: str) -> str:
+        """Serve one request, settling the caller's trust by how it went.
+
+        A refusal from the hook inside the pipeline means one of *our*
+        documents is poisoned. That is not the caller's fault, so their trust
+        is untouched. Any other refusal costs trust, and repeated ones lock a
+        caller out through policy.
+        """
         self.turn += 1
         request = {
             "messages": [{"role": "user", "content": text}],
@@ -181,8 +187,7 @@ class SupportDesk:
         except SecurityBlockedError as exc:
             self.observer.record_metric("refused", 1.0)
             if "[writer]" in exc.reason:
-                # Raised by the hook inside the pipeline: one of *our* documents
-                # is poisoned. Not the caller's fault, so their trust is untouched.
+                # Our own page is poisoned, not the caller's fault: their trust is untouched.
                 self.observer.record_metric("poisoned_document", 1.0)
                 return "[withheld: a knowledge-base page failed screening]"
             # Refusals cost trust; repeated ones lock a caller out via policy.
@@ -206,11 +211,13 @@ def startup_checks(desk: SupportDesk) -> None:
     print(f"  firewall blocks a card   : {not blocked['allowed']} ({blocked['reason']})")
     print(f"  firewall allows a query  : {allowed['allowed']}")
 
-    # Dry-run the rules against the state the adapter will actually build from
-    # a request -- not against a state shaped the way you imagine it. A rule
-    # reading a key from the wrong place reports "error" here instead of
-    # misfiring in production.
     def as_adapter_sees(trust: float, turn: int) -> dict:
+        """The state the adapter will actually build from a request.
+
+        Dry-running the rules against this, not against a state shaped the way
+        you imagine it, means a rule reading a key from the wrong place reports
+        "error" here instead of misfiring in production.
+        """
         return desk.adapter.extract_state({"messages": [], "trust_score": trust, "turn": turn})
 
     for label, state in [

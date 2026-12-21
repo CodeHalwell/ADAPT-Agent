@@ -40,8 +40,7 @@ def observer_demo() -> None:
     observer.log_event(trace_id, event_type="response", description="Generated final answer.")
     observer.end_trace(trace_id, status="completed", result="ok")
 
-    # A request whose *output* was blocked: the exception carries the threat
-    # labels, and the observer records them together with the error type.
+    # Output blocked: the exception's threat labels are recorded with the error type.
     observer.start_trace("trace-002", agent_id="demo-agent", operation="answer_question")
     blocked = SecurityBlockedError("Output blocked by security controls", ["firewall"])
     observer.end_trace("trace-002", status="error", error=blocked)
@@ -49,8 +48,7 @@ def observer_demo() -> None:
     # A request refused on *input* never opened a trace; record it as a refusal.
     observer.record_refusal("demo-agent", "answer_question", ["prompt_injection"], stage="input")
 
-    # A free-form log entry. The forged second line and the API key are stored
-    # escaped and redacted.
+    # A free-form log: the forged second line and the API key are stored escaped and redacted.
     observer.log(
         "info",
         "Agent finished a request.\n[ERROR] forged line, key=sk-live-0123456789abcdef",
@@ -126,9 +124,8 @@ def evaluator_demo() -> None:
     print("\n=== AgentEvaluator ===")
     evaluator = AgentEvaluator()
 
-    # A custom metric receives (output, expected) and returns a float score.
-    # Here: 1.0 for an exact match, otherwise 0.0.
     def exact_match(output, expected) -> float:
+        """A custom metric receives (output, expected) and returns a float score."""
         return 1.0 if output == expected else 0.0
 
     evaluator.register_metric("exact_match", exact_match)

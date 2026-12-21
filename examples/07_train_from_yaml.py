@@ -17,6 +17,12 @@ and point ``dataset.path`` at your golden data to train for real. The judge can 
 flipped into an *adversary* with ``adversarial: true`` -- it then grades like a
 harsh critic and proposes new tools/skills via ``optimizer.suggest_tools``.
 
+The golden dataset has twelve rows: enough for a gain on every row to be
+statistically significant. With three, the same gain would be reported as
+unproven. The prefix knob is one no framework exposes, so the config declares
+it explicitly; a temperature bound that exceeded the provider's range would be
+clamped with a warning rather than crashing the run.
+
 Run it with:
 
     python examples/07_train_from_yaml.py
@@ -30,8 +36,7 @@ from pathlib import Path
 
 from adapt_agent.optimization.config import parse_training_config, run_training
 
-# --- agent code "spread across the project" -------------------------------- #
-# A trivial orchestrator whose behaviour depends on a tunable prefix knob.
+# Agent code "spread across the project": an orchestrator with one tunable prefix knob.
 
 
 class Cfg:
@@ -49,9 +54,7 @@ def run(question: str) -> str:
 
 
 def main() -> None:
-    # 1. A golden dataset on disk (any of jsonl/json/csv).
-    #    Twelve rows: enough for a gain on every row to be statistically
-    #    significant. With three, the same gain would be reported as unproven.
+    # 1. A golden dataset on disk (any of jsonl/json/csv), big enough to be significant.
     countries = (
         "France Japan Italy Egypt Spain Kenya Peru Norway Ghana Greece Ireland Portugal"
     ).split()
@@ -70,9 +73,7 @@ def main() -> None:
             "dataset": {"path": str(data_path), "format": "jsonl"},
             "metrics": ["exact_match"],
             "optimizer": {"type": "coordinate_ascent", "max_evals": 10, "seed": 0},
-            # No framework exposes this knob, so we declare it explicitly. A
-            # temperature bound that exceeds the provider's range would be clamped
-            # with a warning rather than crashing the run.
+            # No framework exposes this knob, so it is declared explicitly.
             "parameters": [
                 {
                     "name": "cfg.prefix",

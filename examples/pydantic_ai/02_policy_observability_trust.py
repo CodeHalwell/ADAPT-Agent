@@ -72,8 +72,8 @@ def build_policy() -> PolicyEnforcer:
     any request that mentions "password". ``action="block"`` is what actually
     aborts the run; ``action="warn"`` (the default) only records a violation.
 
-    Note: the safe evaluator supports indexing but not unary operators, so use a
-    non-negative index (``[0]`` -- the first user message) rather than ``[-1]``.
+    ``[0]`` is the first user message; a negative index such as ``[-1]`` (the
+    latest) works too.
     """
     policy = PolicyEnforcer()
     policy.add_rule(
@@ -101,8 +101,11 @@ def build_middleware() -> Middleware:
         return payload
 
     def stamp_output(payload: dict[str, Any]) -> dict[str, Any]:
-        # The adapter wraps a non-dict framework result as {"result": <AgentRunResult>},
-        # so handle both a plain string and a Pydantic AI result object (.output).
+        """Mark the answer as reviewed, whether a plain string or a result's ``.output``.
+
+        The adapter wraps a non-dict framework result as
+        ``{"result": <AgentRunResult>}``, so both shapes can arrive here.
+        """
         result = payload.get("result")
         if isinstance(result, str):
             payload["result"] = result + " [reviewed]"

@@ -2,25 +2,39 @@
 
 This shows the full ADAPT-Agent optimization loop end to end:
 
-1.  A **golden dataset** of inputs and expected outputs.
+1.  A **golden dataset** of inputs and expected outputs, with some rows held
+    back. The optimizer only ever searches the training rows; the held-out rows
+    are what tell you whether the result generalises rather than having
+    memorised the training rows.
 2.  An **OptimizableAgent** that wraps your agent code -- here a tiny
     "orchestrator + two specialists" system whose behaviour depends on a tunable
-    prompt. Real systems plug in a LangGraph graph, a CrewAI ``Crew``, a Pydantic
-    AI ``Agent``, etc.; the optimizer treats them all the same.
+    prompt. In a real project these pieces live in ``src/agents/*.py``, a
+    FastAPI backend and so on; the optimizer only needs a runner that drives the
+    whole system and the live objects whose knobs it may tune. Here the prompt
+    is a ``Parameter`` bound to the live ``SHARED`` dict, so changing it changes
+    what the specialist does. Real systems plug in a LangGraph graph, a CrewAI
+    ``Crew``, a Pydantic AI ``Agent``, etc.; the optimizer treats them all the
+    same.
 3.  **Two LLM judges** -- one scores answers, a different one critiques
     failures and rewrites the prompt -- so the model that writes a candidate is
-    not the one that marks it. Judges are provider-agnostic; here both are
+    not the one that marks it. If a single model does both, it is marking its
+    own homework (it tends to prefer text in its own style) and the reported
+    gain is not independent; pass only ``judge=`` and the run says so in
+    ``result.recommendations``. Judges are provider-agnostic; here both are
     deterministic offline stubs so the example runs with **no API key and no
     network**. Swap in ``LLMJudge("anthropic")`` / ``LLMJudge("openai")`` (two
     different providers) for the real thing.
 4.  A **CoordinateAscentOptimizer** that searches for a better prompt against
     the training rows, and counts the winner as an improvement only if the gain
-    is statistically significant and holds up on **held-out** rows. Forty rows
-    (thirty to search on, ten held out) is enough for a large gain to be
-    confirmed; with a handful it cannot be, and the result says so rather than
-    claiming a win.
-5.  The winning configuration is **saved to a file and loaded back** -- in a
-    real project that file is what you review, commit and apply at start-up.
+    is statistically significant and holds up on **held-out** rows (the
+    validation gate). Forty rows (thirty to search on, ten held out) is enough
+    for a large gain to be confirmed; with a handful it cannot be, and the
+    result says so rather than claiming a win. Read the verdict, not just the
+    scores: "best" is higher whenever anything was tried, but only a
+    significant gain counts as an improvement.
+5.  The winning configuration is **saved to a file and loaded back**.
+    ``best_config`` lives in this process only; in a real project the file is
+    what you review, commit and apply at start-up.
 
 Run it with:
 
@@ -42,10 +56,7 @@ from adapt_agent.optimization import (
     load_tuned_config,
 )
 
-# --- A tiny multi-component agent "spread across the codebase" -------------- #
-# In a real project these live in src/agents/*.py, a FastAPI backend, etc. The
-# optimizer only needs (a) a runner that drives the whole system and (b) the
-# live objects whose knobs it may tune. Here the shared "prompt" is the knob.
+# A tiny multi-component agent "spread across the codebase"; the shared prompt is the knob.
 SHARED = {"capital_prompt": "Answer the question."}
 
 _CAPITALS = {
@@ -124,7 +135,7 @@ def scoring_judge_stub(prompt: str, system: str | None = None) -> str:
 def writing_judge_stub(prompt: str, system: str | None = None) -> str:
     """Offline stand-in for the judge that *critiques and rewrites* prompts.
 
-    A different model from the scoring judge in real use -- see step 3 below.
+    A different model from the scoring judge in real use -- see step 3 above.
     """
     if "CURRENT INSTRUCTION" in prompt:
         return "Answer with ONLY the capital city name, nothing else."
@@ -132,9 +143,7 @@ def writing_judge_stub(prompt: str, system: str | None = None) -> str:
 
 
 def main() -> None:
-    # 1. Golden dataset, with some rows held back. The optimizer only ever
-    #    searches against `train`; `holdout` is what tells you whether the
-    #    result generalises rather than having memorised the training rows.
+    # 1. The golden dataset, with some rows held back.
     data = GoldenDataset.from_list(
         [
             {"input": f"What is the capital of {country}?", "expected": capital}
@@ -144,8 +153,7 @@ def main() -> None:
     train, holdout = data.split(0.75, seed=0)
     print(f"Golden dataset: {len(train)} rows to search on, {len(holdout)} held out")
 
-    # 2. Wrap the agent. The tunable prompt is declared as a Parameter bound to
-    #    the live SHARED dict, so mutating it changes what the specialist does.
+    # 2. Wrap the agent, its prompt a Parameter bound to the live SHARED dict.
     prompt_param = Parameter(
         name="capital.prompt",
         kind=ParameterKind.PROMPT,
@@ -159,11 +167,7 @@ def main() -> None:
     )
     print("Tunable parameters:", [p.name for p in agent.parameters])
 
-    # 3. Two judges, deliberately. One *scores* answers; a different one
-    #    *critiques failures and rewrites the prompt*. If a single model does
-    #    both, it is marking its own homework -- it tends to prefer text in its
-    #    own style -- and the reported gain is not independent. (Pass only
-    #    `judge=` and the run says so in `result.recommendations`.)
+    # 3. Two judges, deliberately: one scores, a different one rewrites the prompt.
     scorer = LLMJudge(scoring_judge_stub)
     writer = LLMJudge(writing_judge_stub)
     harness = EvaluationHarness(
@@ -174,9 +178,7 @@ def main() -> None:
     print("\nBaseline:", harness.evaluate(agent, train))
     print("Baseline answer for France:", orchestrator("What is the capital of France?"))
 
-    # 4. Optimize. The writing judge proposes prompt rewrites from failures;
-    #    the winner counts as an improvement only on a significant gain that
-    #    also shows on the held-out rows (the validation gate).
+    # 4. Optimize, with the held-out rows as the validation gate.
     optimizer = CoordinateAscentOptimizer(
         harness, judge=scorer, proposer_judge=writer, seed=0, verbose=False
     )
@@ -188,8 +190,7 @@ def main() -> None:
         f"Held-out score: {result.validation_baseline_score} -> {result.validation_score}"
         f" (rejected by the gate: {result.validation_rejected})"
     )
-    # Read the verdict, not just the scores: "best" is higher whenever anything
-    # was tried, but only a significant gain counts as an improvement.
+    # Read the verdict, not just the scores.
     if result.improved:
         print(
             f"Verdict: a confirmed improvement (p={result.p_value:.4f} over {result.n_rows} rows)"
@@ -202,8 +203,7 @@ def main() -> None:
     print("Final prompt applied in place:", SHARED["capital_prompt"])
     print("Answer for France now:", orchestrator("What is the capital of France?"))
 
-    # 5. Keep it. `best_config` lives in this process only; the file is what you
-    #    review, commit, and apply when the application starts.
+    # 5. Keep it: save the winner to a file and load it back.
     tuned_path = Path(tempfile.mkdtemp()) / "tuned.yaml"
     result.to_config(tuned_path)
     print(f"\nSaved to {tuned_path.name}:")

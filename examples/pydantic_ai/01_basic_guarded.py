@@ -13,7 +13,15 @@ and screens both the input and the output.
 This example runs **fully offline with no API key**: instead of a hosted model we
 plug in Pydantic AI's ``FunctionModel`` -- a test double that returns a canned
 response from a plain Python callback, so no network call is ever made. Swapping
-in a real model is a one-line change (see the comment at the bottom of ``main``).
+in a real hosted model is a one-line change::
+
+    from pydantic_ai import Agent
+    agent = Agent("openai:gpt-4o", system_prompt="You are helpful.")
+    # or "anthropic:claude-opus-5-5", "google-gla:gemini-3.8-flash", ...
+    guarded = adapter.wrap_agent(agent)
+
+No other code changes are required: the adapter only needs an object with a
+callable ``run_sync`` / ``run`` method. Export the relevant API key first.
 
 Run it with:
 
@@ -59,7 +67,7 @@ def build_agent() -> Agent:
 
     ``Agent(model, system_prompt=...)`` is the canonical constructor. Here the
     model is a ``FunctionModel`` so the example is offline; in production it is a
-    string like ``"openai:gpt-4o"`` or ``"anthropic:claude-opus-4-8"``.
+    string like ``"openai:gpt-4o"`` or ``"anthropic:claude-opus-5-5"``.
     """
     return Agent(
         FunctionModel(offline_model_fn),
@@ -98,8 +106,7 @@ def build_guarded_agent():
 def main() -> None:
     guarded, observer = build_guarded_agent()
 
-    # The payload shape is uniform across all adapters. Prompt-based frameworks
-    # like Pydantic AI derive the prompt from the latest user message.
+    # The payload shape is uniform: Pydantic AI's prompt is the latest user message.
     print("=== Safe input (should succeed) ===")
     safe = {"messages": [{"role": "user", "content": "What is the capital of France?"}]}
     result = guarded.execute(safe)
@@ -118,18 +125,6 @@ def main() -> None:
             f"  trace {trace['trace_id'][:8]} "
             f"operation={trace['operation']} status={trace['status']}"
         )
-
-    # ------------------------------------------------------------------
-    # Using a REAL hosted model instead of the offline FunctionModel:
-    #
-    #     from pydantic_ai import Agent
-    #     agent = Agent("openai:gpt-4o", system_prompt="You are helpful.")
-    #     # or "anthropic:claude-opus-4-8", "google-gla:gemini-1.5-flash", ...
-    #     guarded = adapter.wrap_agent(agent)
-    #
-    # No other code changes are required -- the adapter only needs an object with
-    # a callable `run_sync` / `run` method. Export the relevant API key first.
-    # ------------------------------------------------------------------
 
 
 if __name__ == "__main__":

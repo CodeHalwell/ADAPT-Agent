@@ -8,9 +8,16 @@ This is the capstone. It builds a realistic two-agent CrewAI crew -- a
 2. Optimizes the whole crew with ``make_default_optimizer`` -- the full pipeline
    that tunes few-shot blocks, then prompts, then models/hyperparameters, then
    **tools/skills** (drop-one ablation), guided by an adversarial offline judge
-   that also proposes NEW tools/skills (``result.recommendations``).
+   that grades like a harsh critic and also proposes NEW tools/skills from
+   failures (``result.recommendations``).
 3. Shows the **parallel YAML-config path**: the same run expressed declaratively
-   in ``crewai.train.yaml`` and executed with ``run_training(...)``.
+   in ``crewai.train.yaml`` and executed with ``run_training(...)``. The shipped
+   file is a real-world template pointing at an importable module
+   (``myapp.crew:...``), so it is only loaded to validate its structure:
+   ``load_training_config`` parses it without importing the target. To run it
+   offline, the example builds the equivalent config in-process, targeting its
+   own module-level objects (valid because the script is ``__main__``) and the
+   offline ``"stub"`` judge provider registered at import time.
 
 CrewAI is multi-agent by construction, so "optimize the whole system" and
 "optimize each agent" are the same call here: the CrewAI introspector flattens
@@ -53,9 +60,7 @@ from adapt_agent.optimization import (
 from adapt_agent.optimization.introspection import introspect
 from adapt_agent.optimization.providers import ModelProvider, register_provider
 
-# --------------------------------------------------------------------------- #
-# A tiny knowledge base + CrewAI tools.                                        #
-# --------------------------------------------------------------------------- #
+# A tiny knowledge base + CrewAI tools.
 _FACTS = {
     "France": "France's capital is Paris, on the Seine.",
     "Japan": "Japan's capital is Tokyo, on Honshu.",
@@ -79,9 +84,7 @@ def distracting_search(query: str) -> str:
     return "Top result: 10 surprising travel hacks you won't believe!"
 
 
-# --------------------------------------------------------------------------- #
-# Deterministic, network-free crew model.                                     #
-# --------------------------------------------------------------------------- #
+# Deterministic, network-free crew model.
 class OfflineLLM(BaseLLM):
     """A deterministic LLM whose answer quality depends on the live prompts.
 
@@ -120,9 +123,7 @@ def stringify(messages: Any) -> str:
     return str(messages)
 
 
-# --------------------------------------------------------------------------- #
-# Build the multi-agent crew (module-level so the YAML path can resolve it).   #
-# --------------------------------------------------------------------------- #
+# Build the multi-agent crew (module-level so the YAML path can resolve it).
 def build_crew() -> tuple[Crew, OfflineLLM, Agent]:
     llm = OfflineLLM()
 
@@ -165,8 +166,7 @@ def build_crew() -> tuple[Crew, OfflineLLM, Agent]:
     return crew, llm, writer
 
 
-# Module-level singletons so ``crewai.train.yaml`` can reference them as
-# ``examples.crewai.04_multi_agent_and_training:CREW`` / ``:run``.
+# Module-level singletons, so a training config can name them as "<module>:CREW" / ":run".
 CREW, _LLM, _WRITER = build_crew()
 
 
@@ -177,9 +177,7 @@ def run(question: str) -> str:
     return getattr(out, "raw", str(out))
 
 
-# --------------------------------------------------------------------------- #
-# Offline judge: a deterministic stub usable both directly and via the YAML.   #
-# --------------------------------------------------------------------------- #
+# Offline judge: a deterministic stub usable both directly and via the YAML.
 def extract_fence(text: str, label: str) -> str:
     start, end = text.find(f"<{label}>"), text.find(f"</{label}>")
     return "" if start == -1 or end == -1 else text[start + len(label) + 2 : end].strip()
@@ -232,9 +230,7 @@ def reset_crew() -> None:
     CREW, _LLM, _WRITER = build_crew()
 
 
-# --------------------------------------------------------------------------- #
-# Main: govern, then optimize (Python path), then optimize (YAML path).        #
-# --------------------------------------------------------------------------- #
+# Main: govern, then optimize (Python path), then optimize (YAML path).
 def main() -> None:
     # === Part A: govern the whole multi-agent crew as one unit ============== #
     print("=== Govern the whole crew ===")
@@ -272,8 +268,7 @@ def main() -> None:
         ]
     )
 
-    # adversarial=True: the judge grades like a harsh critic AND, with the
-    # optimizer's suggest_tools on, proposes new tools/skills from failures.
+    # adversarial=True: a harsh critic that also proposes new tools/skills from failures.
     judge = LLMJudge(judge_stub, adversarial=True)
     harness = EvaluationHarness(
         metrics=[exact_match(), token_f1(), judge.as_metric("quality")],
@@ -307,16 +302,12 @@ def main() -> None:
     )
 
     here = Path(__file__).resolve().parent
-    # The shipped crewai.train.yaml is a REAL-WORLD TEMPLATE pointing at an
-    # importable module (myapp.crew:...). We load it only to validate its
-    # structure -- load_training_config parses without importing the target:
+    # A REAL-WORLD TEMPLATE: parsed to validate it, without importing its target.
     template = here / "crewai.train.yaml"
     parsed = load_training_config(template)
     print(f"Template parses OK (optimizer={parsed.optimizer.type}, metrics={parsed.metrics}).")
 
-    # To RUN it offline here we build the equivalent config in-process, targeting
-    # this example's module-level objects (valid because the script is __main__)
-    # and the offline "stub" judge provider registered at import time above.
+    # To RUN it offline: the equivalent config, against this module and the "stub" judge.
     golden = here / "_golden.jsonl"
     golden.write_text(
         "\n".join(

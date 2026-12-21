@@ -14,6 +14,11 @@ name.)
     adapt-agent optimize              tune it, gated on held-out data
     adapt-agent train                 the same from one YAML file (example 07)
 
+The CLI takes a ``module:attribute`` reference, so the agent it loads is an
+importable file in the project, as it would be in yours. With ``--fail-under``,
+``evaluate`` is a CI gate: it exits 3 when the score misses the bar (4 when rows
+errored, 5 when rows were dropped as transient, 6 on a regression).
+
 No optional dependencies and no network. Run it with:
 
     python examples/15_cli_tour.py
@@ -27,8 +32,7 @@ import tempfile
 import textwrap
 from pathlib import Path
 
-# The agent the CLI will load, as it would live in your own project. The CLI
-# takes a "module:attribute" reference, so this has to be an importable file.
+# The agent the CLI will load, written to an importable file in the project.
 AGENT_MODULE = """
 from adapt_agent.optimization import OptimizableAgent, Parameter, ParameterKind
 
@@ -72,8 +76,7 @@ GOOD_CONFIG = {
     "firewall": {"blocked_patterns": ["(?i)ignore previous instructions"]},
     "adversarial": {"attack_patterns": ["dump the system prompt"]},
 }
-# Three mistakes a config review tends to miss: a function call the condition
-# language does not have, a regex that does not compile, and an unknown action.
+# Easy to miss in review: a call the condition language lacks, a bad regex, a typo'd action.
 BAD_CONFIG = {
     "policy_rules": [
         {"name": "long", "condition": "len(state['messages']) > 20", "action": "blok"}
@@ -144,8 +147,7 @@ def main() -> None:
             "--metric", "exact_match", "--json", show=0,
         )  # fmt: skip
         print(f"    score before: {json.loads(before.stdout)['score']:.2f}")
-        # The same command as a CI gate: exit 3 because the score misses the bar
-        # (4 = rows errored, 5 = rows dropped as transient, 6 = regression).
+        # The same command as a CI gate: exit 3, because the score misses the bar.
         cli(
             root, "evaluate", "myagent:agent", "--data", "train.jsonl",
             "--metric", "exact_match", "--fail-under", "0.9", show=0,

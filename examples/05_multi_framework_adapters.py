@@ -17,9 +17,12 @@ frameworks: we hand each adapter a tiny fake whose shape matches the real one.
 2.  ``execute(payload, **run_kwargs)``: run-scoped arguments (a LangGraph
     ``config``, Pydantic AI ``deps``, a session) reach the framework untouched.
 3.  A refusal is reported to the observer even though no run was started.
-4.  The adapter governs the *boundary*. Its ``gate`` carries a ``ToolPolicy`` for
-    the native tool-call bindings (example 12); an option that would do nothing
-    at the boundary is refused rather than accepted.
+4.  The adapter governs the *boundary*: it never sees an individual tool call,
+    because by the time it screens the result every tool has run. Its ``gate``
+    carries a ``ToolPolicy`` and is what a native tool-call binding is built
+    from (``governance_capability(gate=adapter.gate)`` for Pydantic AI, see
+    example 12). An option that would do nothing at the boundary is refused
+    rather than accepted.
 
 Run it with:
 
@@ -182,9 +185,7 @@ def main() -> None:
     print("\n=== 4. The boundary, and the tool calls inside it ===")
     tools = ToolPolicy(deny=["delete_*"], require_approval=["send_email"])
     adapter = PydanticAIAdapter(**controls, tool_policy=tools, agent_id="support")
-    # The adapter never sees an individual tool call: by the time it screens the
-    # result every tool has run. Its gate is what a native binding is built
-    # from (e.g. governance_capability(gate=adapter.gate) for Pydantic AI).
+    # The gate a native binding is built from, asked directly here.
     for tool in ("search", "delete_records", "send_email"):
         decision = adapter.gate.check_tool_call(tool, {})
         print(f"  gate.check_tool_call({tool!r:16}) -> {decision.action}")

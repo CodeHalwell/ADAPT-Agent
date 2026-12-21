@@ -49,6 +49,24 @@ def build_policy() -> PolicyEnforcer:
     return policy
 
 
+def build_state_policy() -> PolicyEnforcer:
+    """Create a separate PolicyEnforcer whose one rule reads agent state.
+
+    ``check_state`` evaluates rules against a ``state`` variable, while message
+    rules see ``message``. This enforcer's rule only references ``state``, so it
+    applies cleanly to agent state.
+    """
+    state_policy = PolicyEnforcer()
+    state_policy.add_rule(
+        name="untrusted_user",
+        description="Flag state where the user is marked untrusted.",
+        condition="state['context']['trusted'] == False",
+        action="warn",
+        severity="medium",
+    )
+    return state_policy
+
+
 def main() -> None:
     firewall = build_firewall()
     policy = build_policy()
@@ -79,17 +97,7 @@ def main() -> None:
     print(f"  secret message violations: {policy.check_message(secret_msg)}")
 
     print("\n=== PolicyEnforcer.check_state ===")
-    # check_state evaluates rules using a `state` variable (message rules use a
-    # `message` variable). We use a dedicated enforcer here whose rule only
-    # references `state`, so it applies cleanly to agent state.
-    state_policy = PolicyEnforcer()
-    state_policy.add_rule(
-        name="untrusted_user",
-        description="Flag state where the user is marked untrusted.",
-        condition="state['context']['trusted'] == False",
-        action="warn",
-        severity="medium",
-    )
+    state_policy = build_state_policy()
     trusted_state = {"messages": [], "context": {"trusted": True}}
     untrusted_state = {"messages": [], "context": {"trusted": False}}
     print(f"  trusted state violations:   {state_policy.check_state(trusted_state)}")

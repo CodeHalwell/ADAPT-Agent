@@ -19,7 +19,16 @@ of raising -- useful for a "monitor / shadow" deployment before you enforce.
 To keep the example fully offline (no OpenAI API key, no network), we drive a
 *plain callable* instead of a live OpenAI ``Agent``. The ``OpenAIAgentsAdapter``
 accepts any callable ``run(prompt) -> result`` exactly as it accepts a real
-``Agent`` -- swapping in ``Agent(...)`` is a one-line change (shown at the bottom).
+``Agent`` -- swapping in ``Agent(...)`` is a one-line change. Going live with a
+real OpenAI Agent (needs ``OPENAI_API_KEY``)::
+
+    from agents import Agent
+    agent = Agent(name="Assistant", instructions="Be concise.")
+    guarded = adapter.wrap_agent(agent)   # adapter drives Runner.run_sync
+    guarded.execute({"messages": [{"role": "user", "content": "hi"}]})
+
+No other changes are needed: the adapter shapes the payload into the prompt and
+reads ``.final_output`` off the SDK's ``RunResult`` for output screening.
 
 Run it with:
 
@@ -30,9 +39,7 @@ from __future__ import annotations
 
 from typing import Any
 
-# The framework import is guarded for parity with the other examples; this rung
-# only *uses* the SDK in the commented-out "go live" snippet, but we keep the
-# friendly skip so every file in the ladder behaves the same way.
+# Guarded for parity with the other rungs; only the docstring's "go live" snippet uses it.
 try:
     import agents  # noqa: F401
 except ImportError:
@@ -65,16 +72,21 @@ def offline_agent(prompt: str) -> str:
 
 
 def build_guard() -> tuple[Any, AgentObserver, PolicyEnforcer, TrustManager]:
-    """Assemble the full guard stack and wrap the offline agent."""
+    """Assemble the full guard stack and wrap the offline agent.
+
+    Policy rules use a SAFE expression language (no eval). The adapter
+    evaluates rules against the extracted ``AgentState``, so conditions read
+    from ``state``: ``state['messages']`` is the message list and
+    ``[0]['content']`` the first user message (a negative index such as
+    ``[-1]``, the latest, works too). The rule only WARNS (records a
+    violation) rather than blocking, to show monitoring with
+    ``block_on_violation=False``. ``TrustManager`` is a side-car: it is not part
+    of the adapter pipeline, and you consult and update it yourself around runs
+    (see ``main``).
+    """
     firewall = Firewall(max_content_length=10_000)
 
-    # Policy rules use a SAFE expression language (no eval). The adapter evaluates
-    # rules against the extracted AgentState, so conditions read from `state`:
-    # `state['messages']` is the message list and `[0]['content']` is the first
-    # user message. (The safe expression language has no unary minus, so use a
-    # non-negative index, not `[-1]`.) This rule only WARNS (records a violation)
-    # rather than blocking, so we see monitoring behaviour with
-    # block_on_violation=False below.
+    # A warn-only rule over the extracted state.
     policy = PolicyEnforcer()
     policy.add_rule(
         name="mentions_password",
@@ -87,8 +99,7 @@ def build_guard() -> tuple[Any, AgentObserver, PolicyEnforcer, TrustManager]:
     defense = AdversarialDefense()
     observer = AgentObserver()
 
-    # A pre-middleware that tags every payload, and a post-middleware that stamps
-    # the result. Middleware functions take a dict and return a dict.
+    # Middleware functions take a dict and return one: tag the payload, stamp the result.
     middleware = Middleware()
     middleware.add_pre_middleware(lambda payload: {**payload, "_screened": True}, name="tag_input")
     middleware.add_post_middleware(
@@ -108,8 +119,7 @@ def build_guard() -> tuple[Any, AgentObserver, PolicyEnforcer, TrustManager]:
 
     guarded = adapter.wrap_agent(offline_agent)
 
-    # TrustManager is a side-car: it is not part of the adapter pipeline, you
-    # consult/update it yourself around runs (see main()).
+    # A side-car outside the adapter pipeline, updated around runs in main().
     trust = TrustManager(initial_trust=0.5)
     return guarded, observer, policy, trust, adapter
 
@@ -141,9 +151,7 @@ def main() -> None:
             }
         ]
     }
-    # In monitor mode the run proceeds; the firewall/defense record the threat on
-    # the CONTROL objects (the observer trace only carries status), and we lower
-    # trust ourselves in response.
+    # The run proceeds; the threat is recorded on the controls, and trust lowered by hand.
     result = guarded.execute(sneaky)
     print("  Result:", result)
     print("  firewall events:", len(adapter.firewall.get_security_events()))
@@ -157,18 +165,6 @@ def main() -> None:
             f"  trace {trace['trace_id'][:8]} "
             f"operation={trace['operation']} status={trace['status']}"
         )
-
-    # ------------------------------------------------------------------ #
-    # Going live with a real OpenAI Agent (needs OPENAI_API_KEY):
-    #
-    #     from agents import Agent
-    #     agent = Agent(name="Assistant", instructions="Be concise.")
-    #     guarded = adapter.wrap_agent(agent)   # adapter drives Runner.run_sync
-    #     guarded.execute({"messages": [{"role": "user", "content": "hi"}]})
-    #
-    # No other changes needed -- the adapter shapes the payload into the prompt
-    # and reads `.final_output` off the SDK's RunResult for output screening.
-    # ------------------------------------------------------------------ #
 
 
 if __name__ == "__main__":

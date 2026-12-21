@@ -25,8 +25,7 @@ from adapt_agent.core import PolicyEnforcer
 from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.security import Firewall
 
-# The enforcer logs a warning every time a rule cannot be evaluated. That is
-# useful in an application; here we show the same facts explicitly.
+# The enforcer warns whenever a rule cannot be evaluated; this example prints those facts itself.
 logging.getLogger("adapt_agent").setLevel(logging.ERROR)
 
 
@@ -69,6 +68,12 @@ def policy_registration() -> PolicyEnforcer:
 
 
 def policy_dry_run(policy: PolicyEnforcer) -> None:
+    """Dry-run the rules against example states.
+
+    In your own tests, assert that each blocking rule reports "violation" for
+    one realistic example and "pass" for another. "error" means the rule could
+    not see what it reads.
+    """
     print("\n== 4. Policy: dry-run rules against example states ==")
     examples = {
         "trusted, paid": {"trust_score": 0.9, "tier": "paid"},
@@ -77,12 +82,15 @@ def policy_dry_run(policy: PolicyEnforcer) -> None:
     }
     for label, state in examples.items():
         print(f"  {label:24} -> {policy.evaluate_rules(state=state)}")
-    # In your own tests: assert each blocking rule reports "violation" for one
-    # realistic example and "pass" for another. "error" means the rule could
-    # not see what it reads.
 
 
 def fail_closed_and_vacuity(policy: PolicyEnforcer) -> None:
+    """Show a rule failing closed, then the rules that have never seen their data.
+
+    ``free_tier`` does not error in step 5: a missing key compares as None, so
+    ``== 'free'`` is quietly False. It is still a rule that has decided nothing
+    on evidence, and the enforcer has been counting.
+    """
     print("\n== 5. Fail-closed: a rule that cannot reach a verdict blocks ==")
     state_without_score = {"messages": [], "context": {}}
     print("  default enforcer :", policy.check_state(state_without_score))
@@ -92,9 +100,6 @@ def fail_closed_and_vacuity(policy: PolicyEnforcer) -> None:
     print("  fail_closed=False:", lenient.check_state(state_without_score), "(silently passes)")
 
     print("\n== 6. vacuous_rules: rules that have never seen their data ==")
-    # `free_tier` did not error above -- a missing key compares as None, so
-    # `== 'free'` is quietly False. It is still a rule that has decided nothing
-    # on evidence, and the enforcer has been counting.
     print("  stats  :", policy.get_rule_stats())
     print("  vacuous:", policy.vacuous_rules())
     policy.check_state({"messages": [], "context": {}, "trust_score": 0.9, "tier": "paid"})
