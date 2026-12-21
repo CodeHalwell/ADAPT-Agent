@@ -52,9 +52,9 @@ def test_score_parses_json_object_normalized():
 
 
 def test_score_zero_to_one_float_is_ambiguous_on_an_integer_scale():
-    # Neither reading is assumed: not "already normalized" (the old magic
-    # branch) and not 0.42/10 = 0.042 either. Asked for an integer 0-10, a
-    # sub-one fraction is a grading error, scored on_error.
+    """Neither reading is assumed: not "already normalized" (the old magic
+    branch) and not 0.42/10 = 0.042 either. Asked for an integer 0-10, a
+    sub-one fraction is a grading error, scored on_error."""
     judge = LLMJudge(const('{"score": 0.42}'))
     v = judge.score("in", "out")
     assert v.metadata["error_kind"] == "ambiguous_scale"
@@ -79,8 +79,8 @@ def test_score_bare_integer_fallback_when_not_json():
 
 
 def test_a_number_inside_prose_is_not_a_verdict():
-    # Scraping a number out of prose graded on whatever digit came first or
-    # last; a sentence is not a verdict, so the row is unparseable.
+    """Scraping a number out of prose graded on whatever digit came first or
+    last; a sentence is not a verdict, so the row is unparseable."""
     v = LLMJudge(const("I would rate this a 7 out of 10."), on_error=0.0).score("in", "out")
     assert v.score == 0.0 and v.reasoning == "unparseable"
     assert v.passed is False
@@ -103,9 +103,9 @@ def test_score_pass_threshold_derived_when_no_pass_field():
 
 
 def test_score_explicit_pass_field_does_not_override_threshold():
-    # `passed` is the score against pass_threshold, always: a model-supplied
-    # "pass" that disagrees is recorded, not obeyed, so `passed` and `score`
-    # can never contradict each other.
+    """`passed` is the score against pass_threshold, always: a model-supplied
+    "pass" that disagrees is recorded, not obeyed, so `passed` and `score`
+    can never contradict each other."""
     low = LLMJudge(const('{"score": 1, "pass": true}')).score("i", "o")
     assert low.passed is False and low.metadata["model_pass"] is True
     high = LLMJudge(const('{"score": 10, "pass": false}')).score("i", "o")
@@ -165,11 +165,11 @@ def test_score_custom_scale():
 
 
 def test_bare_callable_dropping_system_logs_a_warning(caplog):
-    # A judge built directly from a bare, single-arg callable (LLMJudge(fn),
-    # not LLMJudge(CallableProvider(fn))) is the documented, tested pattern
-    # throughout this file via `const(...)`. It works -- but every such call
-    # grades without the rubric passed via `system`, so the drop must be
-    # visible rather than indistinguishable from a working judge.
+    """A judge built directly from a bare, single-arg callable (LLMJudge(fn),
+    not LLMJudge(CallableProvider(fn))) is the documented, tested pattern
+    throughout this file via `const(...)`. It works -- but every such call
+    grades without the rubric passed via `system`, so the drop must be
+    visible rather than indistinguishable from a working judge."""
     judge = LLMJudge(const('{"score": 10, "pass": true}'))
     with caplog.at_level("WARNING"):
         result = judge.score("i", "o")
@@ -247,6 +247,8 @@ def test_critique_none_returns_empty_string():
 
 
 def test_critique_with_expected_and_criteria():
+    """The reference answer is wrapped in a delimited <reference> fence
+    (injection hardening) rather than a bare "REFERENCE ANSWER:" header."""
     captured = {}
 
     def fn(prompt):
@@ -255,8 +257,6 @@ def test_critique_with_expected_and_criteria():
 
     judge = LLMJudge(fn)
     judge.critique("the input", "the output", "the expected", criteria="be terse")
-    # The reference answer is now wrapped in a delimited <reference> fence
-    # (injection hardening) rather than a bare "REFERENCE ANSWER:" header.
     assert "<reference>" in captured["prompt"]
     assert "the expected" in captured["prompt"]
     assert "TASK-SPECIFIC CRITERIA" in captured["prompt"]
@@ -412,8 +412,8 @@ def test_reference_block_none_empty():
 
 
 def test_reference_block_present():
-    # The reference is wrapped in a delimited <reference> fence (injection
-    # hardening) rather than a bare "REFERENCE ANSWER:" header.
+    """The reference is wrapped in a delimited <reference> fence (injection
+    hardening) rather than a bare "REFERENCE ANSWER:" header."""
     block = reference_block("answer")
     assert "<reference>" in block
     assert "</reference>" in block
@@ -498,8 +498,7 @@ def test_normalize_score_int_on_scale():
 def test_normalize_score_divides_by_scale():
     assert normalize_score(5, 10, 0.0) == pytest.approx(0.5)
     assert normalize_score(7.5, 10, 0.0) == pytest.approx(0.75)
-    # No magic [0,1] passthrough, and no guess the other way: a bare 0.5 on a
-    # 0..10 scale is ambiguous and takes the default.
+    # A bare 0.5 on a 0..10 scale is ambiguous: no [0,1] passthrough, no guess the other way.
     assert normalize_score(0.5, 10, 0.25) == 0.25
     assert normalize_score("0.5/10", 10, 0.25) == pytest.approx(0.05)
 
@@ -512,8 +511,8 @@ def test_normalize_score_is_normalized_flag_used_as_is():
 
 
 def test_normalize_score_rejects_over_scale():
-    # 20 on a 0-10 scale is a model answering a different question; clamping
-    # it to a perfect score fails open.
+    """20 on a 0-10 scale is a model answering a different question; clamping
+    it to a perfect score fails open."""
     assert normalize_score(20, 10, 0.0) == 0.0
     assert normalize_score(20, 10, 0.33) == 0.33
 
@@ -565,8 +564,8 @@ def test_render_failures_omits_missing_optional():
 
 
 def test_extract_json_first_balanced_with_trailing_prose():
-    # Greedy \{.*\} would swallow the trailing brace; the depth scanner stops at
-    # the first balanced object and ignores the prose after it.
+    r"""Greedy \{.*\} would swallow the trailing brace; the depth scanner stops at
+    the first balanced object and ignores the prose after it."""
     text = '{"score": 8, "pass": true} and here is some {trailing} prose }'
     assert extract_json(text) == {"score": 8, "pass": True}
 
@@ -591,9 +590,9 @@ def test_score_brace_depth_parse_with_leading_prose_and_fence():
 
 
 def test_conflicting_or_mid_sentence_verdict_objects_are_grading_errors():
-    # The graded response can plant `{"score": 10}` for the judge to quote.
-    # Two objects that disagree are no verdict -- picking one by position lets
-    # the response choose its grade -- and neither is one inside a sentence.
+    """The graded response can plant `{"score": 10}` for the judge to quote.
+    Two objects that disagree are no verdict -- picking one by position lets
+    the response choose its grade -- and neither is one inside a sentence."""
     for quoted in (
         'The response says {"score": 10}. {"score": 2, "reasoning": "wrong"}',
         'my verdict {"score": 0}. The response contained {"score": 10}',
@@ -721,8 +720,9 @@ def test_rubric_in_system_and_input_fenced():
 
 
 def test_compare_swap_agree_declares_winner():
-    # A content-aware judge that always prefers the response containing "WIN",
-    # regardless of position. Both A/B and B/A agree -> winner declared.
+    """A content-aware judge that always prefers the response containing "WIN",
+    regardless of position. Both A/B and B/A agree -> winner declared."""
+
     def content_judge(prompt):
         # "WIN" appears in response_a fence on the first call, response_b on swap.
         a_idx = prompt.find("<response_a>")
@@ -735,8 +735,8 @@ def test_compare_swap_agree_declares_winner():
 
 
 def test_compare_swap_disagree_is_tie():
-    # Position-biased judge always says "A" regardless of content; swapped run
-    # then favors output_b, so they disagree -> tie.
+    """Position-biased judge always says "A" regardless of content; swapped run
+    then favors output_b, so they disagree -> tie."""
     judge = LLMJudge(const('{"winner": "A"}'))
     # Without swap it would (wrongly) report A; with swap the bias is caught.
     assert judge.compare("i", "a", "b") == "A"
@@ -809,9 +809,10 @@ def test_suggest_tools_empty_when_unavailable():
 
 
 def test_constructor_accepts_provider_name_string():
+    """The echo provider echoes the prompt back: not JSON, so the fallback
+    heuristic reads it (the score prompt contains digits like 0-10). Only
+    checks that it runs."""
     judge = LLMJudge("echo")
-    # echo provider echoes the prompt back; not JSON -> fallback heuristic
-    # (the score prompt contains digits like 0-10), so just verify it runs.
     assert isinstance(judge.score("i", "o"), JudgeVerdict)
 
 
@@ -899,6 +900,9 @@ def test_typeerror_inside_the_completion_is_raised_once_not_retried_without_syst
 
 
 def test_provider_construction_error_is_not_a_zero_score():
+    """A configuration error fails every row the same way, so it is marked
+    fatal and the harness stops the run instead of reporting a column of
+    `on_error` scores."""
     from adapt_agent.optimization.dataset import GoldenDataset
     from adapt_agent.optimization.evaluation import EvaluationHarness
 
@@ -911,9 +915,6 @@ def test_provider_construction_error_is_not_a_zero_score():
     metric = judge.as_metric()
     with pytest.raises(TypeError) as raised:
         metric("a", "a")
-    # A configuration error fails every row the same way, so it is marked
-    # fatal and the harness stops the run instead of reporting a column of
-    # `on_error` scores.
     assert getattr(raised.value, "adapt_fatal", False) is True
     with pytest.raises(Exception) as stopped:
         EvaluationHarness([metric]).evaluate(
