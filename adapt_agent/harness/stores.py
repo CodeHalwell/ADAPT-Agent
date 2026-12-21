@@ -18,6 +18,16 @@ Keys are short paths such as ``"sessions/support-1042"``: letters, digits and
 ``. _ - :``, in segments joined by ``/``. A segment cannot be empty, ``.`` or
 ``..``, so a key can never name a place outside the store. See
 :func:`check_key`.
+
+**Replacing a record only if it is unchanged.** The three stores here also
+have ``swap(key, expected, record)``: it replaces what is kept under ``key``
+with ``record`` only if what is kept is still ``expected``, and says whether it
+did. A resume uses it to take up a checkpoint once (see
+:mod:`adapt_agent.harness.resume`). Of two swaps from the same ``expected`` at
+once, at most one succeeds: within one process for a :class:`MemoryStore`, and
+across processes too for a :class:`FileStore` on a local file system and an
+:class:`SQLiteStore` (see :func:`swap`). A store of your own may offer it too;
+without it, :func:`swap` reads, compares and writes, which is not atomic.
 """
 
 from __future__ import annotations
@@ -29,6 +39,7 @@ import os
 import re
 import tempfile
 import threading
+import uuid
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -138,6 +149,37 @@ def json_copy(value: Any, where: str = "value") -> Any:
     raise TypeError(f"{where} is a {kind.__name__}, which JSON cannot hold")
 
 
+def swap(store: Store, key: str, expected: Mapping[str, Any], record: Mapping[str, Any]) -> bool:
+    """Replace the record ``store`` keeps under ``key`` with ``record``, only
+    if what it keeps there is still ``expected``; return whether it did.
+
+    Records are compared as the JSON text :func:`encode` makes of them. A store
+    with a ``swap(key, expected, record)`` method of its own is asked to do it,
+    and it succeeds only if that returns ``True``:
+
+    * :class:`MemoryStore`: under its lock, so of two swaps from the same
+      ``expected`` at once, one succeeds (it keeps records in one process only).
+    * :class:`FileStore`: the record is moved aside with an atomic rename
+      before it is compared and replaced, so of two swaps at once, in one
+      process or several on the same local file system, one succeeds. A
+      reader that looks while the record is aside finds none.
+    * :class:`SQLiteStore`: one ``UPDATE`` that matches the record kept, so of
+      two swaps at once, in one process or several using the same database
+      file, one succeeds.
+
+    Any other store is read, compared and written, which is not atomic: two
+    swaps at the same moment may both succeed.
+    """
+    method = getattr(store, "swap", None)
+    if callable(method):
+        return method(key, expected, record) is True
+    kept = store.get(key)
+    if kept is None or encode(kept) != encode(expected):
+        return False
+    store.put(key, record)
+    return True
+
+
 class MemoryStore:
     """A store in this process's memory, gone when the process ends.
 
@@ -169,6 +211,18 @@ class MemoryStore:
         with self._lock:
             return sorted(key for key in self._records if key.startswith(prefix))
 
+    def swap(self, key: str, expected: Mapping[str, Any], record: Mapping[str, Any]) -> bool:
+        """Replace the record under ``key`` with ``record`` only if it is still
+        ``expected``, under the store's lock; return whether it did (see
+        :func:`swap`)."""
+        want, text = encode(expected), encode(record)
+        key = check_key(key)
+        with self._lock:
+            if self._records.get(key) != want:
+                return False
+            self._records[key] = text
+        return True
+
 
 # -- FileStore ------------------------------------------------------------------------
 
@@ -188,6 +242,45 @@ _SUFFIX = ".json"
 _MAX_NAME = 255
 #: Opening a record never follows a link (where the system can refuse one).
 _NO_FOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _read(path: str) -> str | None:
+    """The text of the file at ``path``, or ``None`` if there is none. A link
+    is never followed (where the system can refuse one)."""
+    try:
+        handle = os.open(path, os.O_RDONLY | _NO_FOLLOW | getattr(os, "O_BINARY", 0))
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    with os.fdopen(handle, encoding="utf-8") as file:
+        return file.read()
+
+
+def _write(path: str, text: str) -> None:
+    """Write ``text`` to ``path`` whole: to a temporary file beside it
+    (readable by its owner only), flushed to disk, then moved into place."""
+    handle, temporary = tempfile.mkstemp(prefix=".", suffix=".tmp", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as file:
+            file.write(text)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
+
+
+def _put_back(aside: str, path: str) -> None:
+    """Put a record a swap moved aside back at ``path``, unless another has
+    been written there since (that one is newer, and stays)."""
+    try:
+        os.link(aside, path)
+    except FileExistsError:
+        return
+    except OSError:  # no hard links here: move it back, if the place is still free
+        if not os.path.lexists(path):
+            os.replace(aside, path)
 
 
 def _is_junction(entry: os.DirEntry[str]) -> bool:
@@ -248,6 +341,8 @@ class FileStore:
     record as it was, and a reader never sees half of one. :meth:`keys` lists
     only the records the store wrote. Safe to use from several threads and
     processes; when two write the same key at once, the last to finish wins.
+    :meth:`swap` replaces a record only if it is unchanged, atomically on a
+    local file system (rename is not atomic on every network file system).
     """
 
     def __init__(self, directory: str | os.PathLike[str]):
@@ -265,32 +360,47 @@ class FileStore:
         parent = os.path.dirname(path)
         self._make_directories(parent)
         self._check(key, path)  # again, now that its directories exist
-        handle, temporary = tempfile.mkstemp(prefix=".", suffix=".tmp", dir=parent)  # mode 0o600
-        try:
-            with os.fdopen(handle, "w", encoding="utf-8") as file:
-                file.write(text)
-                file.flush()
-                os.fsync(file.fileno())
-            os.replace(temporary, path)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(temporary)
-            raise
+        _write(path, text)
 
     def get(self, key: str) -> dict[str, Any] | None:
-        path = self._path(key)
-        try:
-            # No link is followed here either, should one appear after the check.
-            handle = os.open(path, os.O_RDONLY | _NO_FOLLOW | getattr(os, "O_BINARY", 0))
-        except (FileNotFoundError, NotADirectoryError):
-            return None
-        with os.fdopen(handle, encoding="utf-8") as file:
-            return decode(file.read())
+        text = _read(self._path(key))
+        return None if text is None else decode(text)
 
     def delete(self, key: str) -> None:
         path = self._path(key)
         with contextlib.suppress(FileNotFoundError, NotADirectoryError):
             os.unlink(path)
+
+    def swap(self, key: str, expected: Mapping[str, Any], record: Mapping[str, Any]) -> bool:
+        """Replace the record under ``key`` with ``record`` only if it is still
+        ``expected``; return whether it did (see :func:`swap`).
+
+        The record is first moved aside, by an atomic rename to a name no key
+        has, so of two swaps at once only one finds it; that one compares it,
+        writes ``record`` in its place, and removes it. A record that is not
+        ``expected`` is put back, unless another has been written in its place
+        meanwhile.
+        """
+        want, text = encode(expected), encode(record)
+        path = self._path(key)
+        if _read(path) != want:
+            return False  # most refusals end here, the record never moved
+        aside = os.path.join(os.path.dirname(path), f".{uuid.uuid4().hex}.swap")
+        try:
+            os.rename(path, aside)
+        except (FileNotFoundError, NotADirectoryError):
+            return False  # another swap, or a delete, came first
+        swapped = False
+        try:
+            if _read(aside) == want:  # it may have changed since the first read
+                _write(path, text)
+                swapped = True
+        finally:
+            if not swapped:
+                _put_back(aside, path)
+            with contextlib.suppress(OSError):
+                os.unlink(aside)
+        return swapped
 
     def keys(self, prefix: str = "") -> list[str]:
         head = prefix.rpartition("/")[0]
@@ -386,8 +496,11 @@ class SQLiteStore:
 
     Each write is its own transaction, so it is kept whole or not at all. One
     store is safe to use from several threads, and several processes may open
-    the same file (SQLite locks it while a write is made). Call :meth:`close`
-    when done, or use the store as a context manager.
+    the same file (SQLite locks it while a write is made; SQLite's own
+    documentation warns that its locks are unreliable on some network file
+    systems). :meth:`swap` replaces a record only if it is unchanged, in one
+    statement. Call :meth:`close` when done, or use the store as a context
+    manager.
     """
 
     def __init__(self, path: str | os.PathLike[str]):
@@ -452,6 +565,18 @@ class SQLiteStore:
             ).fetchall()
         return sorted(key for (key,) in rows if key.startswith(prefix))
 
+    def swap(self, key: str, expected: Mapping[str, Any], record: Mapping[str, Any]) -> bool:
+        """Replace the record under ``key`` with ``record`` only if it is still
+        ``expected``, in one ``UPDATE`` (atomic across processes that use the
+        same database file); return whether it did (see :func:`swap`)."""
+        want, text = encode(expected), encode(record)
+        key = check_key(key)
+        with self._lock:
+            changed = self._connection.execute(
+                f"UPDATE {TABLE} SET record = ? WHERE key = ? AND record = ?", (text, key, want)
+            ).rowcount
+        return changed == 1
+
 
 def _make_owner_only(path: str) -> None:
     """Make an empty file at ``path``, readable by its owner only, unless there
@@ -473,4 +598,5 @@ __all__ = [
     "decode",
     "encode",
     "json_copy",
+    "swap",
 ]

@@ -53,6 +53,19 @@ What resuming does:
   hooks' and the providers') never sees a paused result, only the final one,
   once.
 
+**Resuming once.** Where the agent keeps checkpoints, a resume takes up the
+checkpoint before any call the run waits on is answered: the store must still
+keep the state given for the run, and the resume replaces it, in one step
+where the store can (see :func:`~adapt_agent.harness.stores.swap`), with the
+same state marked as taken up. A second resume of the same state is refused
+with ``ValueError``, and so is a state the store does not keep (resumed
+already, finished, moved on, or kept elsewhere). What the store keeps after a
+resume that raised (taken up, or a later turn) can be loaded and resumed
+again: that is at least once, since a call that was running when the process
+died is in no checkpoint. There is no lease: nothing stops a run that is still
+going elsewhere. A state resumed with an agent that keeps no checkpoints is
+the caller's to resume once.
+
 **Who can pause.** Only a top-level run: a sub-agent's run, or a
 composition's step, cannot be carried on alone, so under ``DEFER`` its asks
 are refused, a call to a deferred tool is answered as not run, and it keeps no
@@ -82,7 +95,7 @@ from adapt_agent.core.governance import ToolDecision
 from adapt_agent.core.messages import Message, ToolResultBlock, ToolUseBlock, block_from_dict
 from adapt_agent.harness._redaction import restore, to_marks
 from adapt_agent.harness.result import APPROVAL, DEFERRED, GateVerdict, PendingCall, Summary
-from adapt_agent.harness.stores import check_key, decode, encode, json_copy
+from adapt_agent.harness.stores import Store, check_key, decode, encode, json_copy, swap
 from adapt_agent.harness.taint import Carried, from_data, to_data
 from adapt_agent.harness.tools import to_jsonable
 from adapt_agent.optimization.extractors import ToolCall
@@ -215,6 +228,9 @@ class State:
     #: The run's state (RunContext.state), as JSON data.
     state: dict[str, Any] = dataclasses.field(default_factory=dict)
     paused: Paused | None = None
+    #: For a stretch a session started: the session as it stood then (see
+    #: Origin); ``None`` for any other.
+    origin: str | None = None
 
 
 def to_record(state: State) -> dict[str, Any]:
@@ -273,6 +289,8 @@ def to_record(state: State) -> dict[str, Any]:
         # else (a dependency, say) fails rather than keep it.
         "state": json_copy(state.state, "the run's state"),
     }
+    if state.origin is not None:
+        record["origin"] = state.origin
     paused = state.paused
     if paused is not None:
         record["paused"] = {
@@ -399,6 +417,7 @@ def _read(record: Mapping[str, Any]) -> State:
         duration_s=float(duration),
         stretch=_count(record["stretch"], "stretch"),
         state=_run_state(record["state"]),
+        origin=_origin(record.get("origin")),
     )
     if state.kept > len(messages):
         raise ValueError("the checkpoint keeps more example turns than it has messages")
@@ -455,6 +474,87 @@ def _paused_from_dict(data: Any, calls: Sequence[ToolCall]) -> Paused:
         raise ValueError("the checkpoint's paused turn must answer every call that is not waiting")
     waiting.sort(key=lambda each: each.place)
     return Paused(message, answers, waiting)
+
+
+# -- taking a checkpoint up once -----------------------------------------------------------
+
+#: The field of a checkpoint record a resume sets when it takes the record up.
+#: A copy of a paused result that a stream yielded is never resumed from a
+#: record that has it: the state it paused with has been taken up already.
+CLAIMED = "claimed"
+
+
+@dataclasses.dataclass
+class Origin:
+    """Where a stretch of a session's run starts. Internal.
+
+    Attributes:
+        digest: The session as it stood when the stretch started: its
+            identity, conversation, taint and state, hashed (see
+            :mod:`adapt_agent.harness.session`). Every checkpoint the stretch
+            writes carries it, so the session can tell a checkpoint that
+            starts from it, as it stands, from any other.
+        run_id: The run's id, set by the run once it has one, so the session
+            can look for its checkpoint if the run raises.
+    """
+
+    digest: str
+    run_id: str | None = None
+
+
+def origin_of(checkpoint: Checkpoint) -> str | None:
+    """The :attr:`Origin.digest` of the stretch that wrote ``checkpoint``, or
+    ``None`` if a session did not start it."""
+    origin = checkpoint._record.get("origin")
+    return origin if isinstance(origin, str) else None
+
+
+def claimed(
+    record: Mapping[str, Any], *, origin: str | None, state: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """A copy of checkpoint ``record`` as a resume takes it up: written by the
+    stretch the resume starts (one after the record's), marked :data:`CLAIMED`,
+    starting from ``origin`` (left out for a resume no session started), and
+    holding ``state`` when the resumed run works on a state of its own (a
+    session's), else the record's."""
+    taken = decode(encode(record))
+    taken["stretch"] = _count(record["stretch"], "stretch") + 1
+    taken[CLAIMED] = True
+    if origin is None:
+        taken.pop("origin", None)
+    else:
+        taken["origin"] = origin
+    if state is not None:
+        taken["state"] = json_copy(dict(state), "the run's state")
+    return taken
+
+
+def claim(
+    store: Store,
+    record: Mapping[str, Any],
+    *,
+    origin: str | None = None,
+    state: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Take up checkpoint ``record`` for a resume, once: replace the record
+    ``store`` keeps for its run with :func:`claimed`, only if what it keeps is
+    still ``record`` (see :func:`~adapt_agent.harness.stores.swap`). Returns
+    the record put. Called before any call the run waits on is answered.
+
+    Raises:
+        ValueError: The store no longer keeps ``record`` for the run: it has
+            been resumed already, has finished, has moved on, or was never
+            kept there. Nothing has run.
+    """
+    run_id = record["run_id"]
+    taken = claimed(record, origin=origin, state=state)
+    if not swap(store, checkpoint_key(run_id), record, taken):
+        raise ValueError(
+            f"run {run_id} cannot be resumed from this state: the agent's checkpoint store "
+            "no longer keeps it (the run has been resumed already, has finished or has moved "
+            f"on since, or was kept elsewhere); load what it keeps with load_checkpoint({run_id!r})"
+        )
+    return taken
 
 
 # -- what a checkpoint is, to its user ---------------------------------------------------
@@ -753,6 +853,12 @@ def _run_state(value: Any) -> dict[str, Any]:
 
 def _number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _origin(value: Any) -> str | None:
+    if value is not None and (not isinstance(value, str) or not value):
+        raise ValueError("the checkpoint's origin must be text")
+    return value
 
 
 __all__ = [

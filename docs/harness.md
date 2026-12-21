@@ -1095,7 +1095,9 @@ A session moves on only when a run succeeds. If the gate blocks the input or
 the answer, a turn is cut off, or a streamed run is left early, the
 conversation stays as it was. Starting a second run while one is going raises
 `SessionBusyError`, and so does sending new input while a run is paused for a
-person (see [a paused run in a session](#a-paused-run-in-a-session)).
+person (see [a paused run in a session](#a-paused-run-in-a-session)). Where the
+agent keeps checkpoints, a run that raises part-way is held by the session, to
+carry on later (see [a failed run](#a-failed-run-in-a-session)).
 
 A session keeps the full record of each run, streamed or not: `messages`,
 `last` and a saved session hold what the model will read again, including
@@ -1290,7 +1292,9 @@ print(len(session.messages), len(retry.messages))  # 4 4
   already holds is refused.
 - A session cannot fork while a run is going (`SessionBusyError`). A fork of
   a session whose run is paused keeps the conversation up to the pause, not
-  the paused run: the session it came from still holds that.
+  the paused run: the session it came from still holds that. Nor does a fork
+  carry a [failed run](#a-failed-run-in-a-session), and it is a session of its
+  own, so a checkpoint of the first session's runs does not start from it.
 
 ---
 
@@ -1444,7 +1448,9 @@ that fails is logged as a warning, and the result returned.
 A checkpoint is JSON data, with `format` and `version` fields:
 `paused.checkpoint.to_record()` can be kept in any store and resumed in
 another process, by a new `Agent` built the same way (`agent.resume(record,
-...)`, or `load_checkpoint` from its own store). **A checkpoint is trusted
+...)`, or `load_checkpoint` from its own store). An agent with a checkpoint
+store resumes only a state its store still keeps, once (see
+[resuming once](#resuming-once)). **A checkpoint is trusted
 input**, as a saved session is: it holds the conversation as the model wrote
 it, text the gate withheld included (marked, so no copy a resumed run shows
 holds it). Keep it where only your application can write to it. It holds the
@@ -1465,7 +1471,66 @@ result in `RunFinished` carries `pending` but no checkpoint, since that holds
 what the gate kept from view: `agent.resume(event.result, ...)` finds the
 paused state in the agent's store by the run's id, and returns its result
 without what the gate kept from view, as a stream would. A call that waits
-gets no `ToolFinished` in that stream. A resumed run is not streamed.
+gets no `ToolFinished` in that stream.
+
+`agent.astream_resume(state, decisions=..., results=..., deps=...)` carries a
+paused run on as a stream of the same screened events. It takes whatever
+`resume` takes, so a consumer that has only ever seen events can resume the run
+and see it finish:
+
+```python
+import asyncio
+
+from adapt_agent.core import GovernanceGate, ToolPolicy
+from adapt_agent.harness import DEFER, Agent, MemoryStore, RunFinished, ScriptedProvider, tool
+from adapt_agent.harness.testing import call_tool, reply, tool_calls
+
+
+@tool
+def refund(order_id: str) -> str:
+    """Refund an order."""
+    return f"refunded {order_id}"
+
+
+agent = Agent(
+    model=ScriptedProvider(
+        [
+            tool_calls(call_tool("refund", {"order_id": "1042"}, id="call_1")),
+            reply("Order 1042 is refunded."),
+        ]
+    ),
+    tools=[refund],
+    gate=GovernanceGate(tool_policy=ToolPolicy(require_approval=["refund"])),
+    approve=DEFER,
+    checkpoints=MemoryStore(),
+)
+
+
+async def main() -> None:
+    async for event in agent.astream("Refund order 1042"):
+        if isinstance(event, RunFinished):
+            paused = event.result  # awaiting_approval, with no checkpoint
+    async for event in agent.astream_resume(paused, decisions={"call_1": True}):
+        print(type(event).__name__)  # ToolStarted, ToolFinished, TextEvent, RunFinished
+    print(event.result.output)  # Order 1042 is refunded.
+
+
+asyncio.run(main())
+```
+
+- The calls the run waited on come first, as they are answered (an approved
+  call's `ToolStarted`, then each one's `ToolFinished`), then the run's
+  turns, their text screened before it is shown, as in any stream.
+- Everything `resume` checks is checked, and the state taken up in the store,
+  before the first event: a refusal raises from the `async for`, with nothing
+  run.
+- `RunFinished` carries the result without what the gate kept from view,
+  whatever `state` was, a full checkpoint included. A run that pauses again
+  ends there, as a streamed pause does, and is resumed the same way.
+- As with `astream`, an agent that can pause streams only with a checkpoint
+  store, and leaving the loop early cancels the run. Its messages include
+  the turns before the pause: the text between tool calls of a stretch that
+  was neither streamed nor logged was never put to the output screen.
 
 Each stretch of a run writes one record to the [run log](#run-logs), under
 the same run id: a paused one has `stop_reason="awaiting_approval"` and a
@@ -1478,11 +1543,35 @@ A [sub-agent's](#sub-agents) run, and each step of a
 parent's), a call its gate asks about is refused, as with no approver, and a
 call to a deferred tool is answered as not run.
 
-Resume a paused state once. Each resume carries the run on from the state it
-is given, so resuming the same `RunResult` or record twice runs its calls
-twice; a paused result a stream yielded is the exception, since its state is
-found in the store, which a resume updates. A [session](#sessions) resumes
-its paused run once for you.
+### Resuming once
+
+Where the agent keeps checkpoints, a resume takes the paused state up in the
+store before any call the run waits on is answered: the store must still keep
+that state for the run, and the resume replaces it, in one step where the
+store can, with the same state marked as taken up. A second resume of the same
+paused result, record or checkpoint raises `ValueError`, whether the first is
+still going, has finished or has paused again, and so does a state the store
+does not keep (one kept elsewhere, say). Nothing has run when it does.
+
+| Store | Of two resumes of one state at the same moment, only one goes ahead |
+|---|---|
+| `MemoryStore` | Within this process, the only one that sees its records. |
+| `FileStore` | Across threads and processes on one machine: the record is moved aside by an atomic rename before it is compared and replaced. Not on a network file system whose rename is not atomic. |
+| `SQLiteStore` | Across threads and processes using the same database file: one `UPDATE` matches the record kept. Not where SQLite's locks are unreliable, as on some network file systems. |
+| A store of your own | If it has `swap(key, expected, record)`, which replaces the record only if it is still `expected`, in one step, and returns `True` only if it did. Without one, the record is read, compared and written, so two resumes at the same moment may both go ahead. |
+
+There is no lease. A resume that has taken a state up holds nothing while it
+runs, so nothing tells a run still going in a process that has hung from one
+in a process that died. If a resume raises, what the store keeps (the state as
+taken up, with its spend brought up to date, or a later turn) can be loaded
+with `agent.load_checkpoint(run_id)` and resumed. That is at least once: a
+call that was running when the resume failed is in no checkpoint, so it may
+run again.
+
+Without a checkpoint store, resuming a state once is yours to see to: each
+resume carries the run on from the state it is given, so resuming the same
+`RunResult` or record twice runs its calls twice. A
+[session](#a-paused-run-in-a-session) resumes its paused run once for you.
 
 ### A paused run in a session
 
@@ -1534,15 +1623,85 @@ print(done.output, later.pending)  # Order 1042 is refunded. ()
   The resumed run works on a copy of the session's state as it is now (the
   state it paused with, and any change made since), so its policy rules see
   that, and the session moves on when it ends, or holds the run again if it
-  pauses again. A resume that raises leaves the session paused, so resuming
-  it again answers the calls again.
+  pauses again.
+- **A resume that raises** leaves the session as it was before it. Where the
+  agent keeps checkpoints, the resume has taken the run up by then (see
+  [resuming once](#resuming-once)), so the session holds what the store now
+  keeps: still paused if its calls still wait, else as a
+  [failed run](#a-failed-run-in-a-session). Without a store the session stays
+  paused, and resuming it again answers the calls again.
 - **A streamed session run can pause** without a checkpoint store, since the
-  session keeps the full record; `session.resume` carries it on.
+  session keeps the full record; `session.resume` carries it on, and
+  `session.astream_resume(decisions=..., results=...)` carries it on as a
+  stream, as `agent.astream_resume` does. The session keeps the full record of
+  the resumed run, not the copy `RunFinished` carries.
 - `session.last` is the paused result, checkpoint included. Carrying it on
   with `agent.resume(session.last, ...)` instead leaves the session paused.
-- A run of the session that fails part-way can be carried on with
-  `agent.resume(agent.load_checkpoint(run_id))`, outside the session: the
-  session stays as it was before that run.
+
+### A failed run in a session
+
+A run of the session that raises part-way leaves the session as it was before
+that run. Where the agent keeps checkpoints, the session also holds the run,
+by its id, in `session.failed`, and saves it under `failed` when it is in a
+store; so does a streamed run left early, once it has kept a checkpoint.
+`session.resume()`, with no paused run held, carries the run on from its last
+checkpoint, and the session moves on when it ends, as after any run:
+
+```python
+from adapt_agent.harness import Agent, MemoryStore, ScriptedProvider, tool
+from adapt_agent.harness.testing import call_tool, reply, tool_calls
+
+
+@tool
+def lookup(order_id: str) -> str:
+    """The status of an order."""
+    return f"order {order_id} has shipped"
+
+
+def provider_down(request):
+    raise ConnectionError("provider down")
+
+
+agent = Agent(
+    model=ScriptedProvider(
+        [
+            tool_calls(call_tool("lookup", {"order_id": "1042"}, id="call_1")),
+            provider_down,
+            reply("Order 1042 has shipped."),
+        ]
+    ),
+    tools=[lookup],
+    checkpoints=MemoryStore(),
+)
+session = agent.session()
+try:
+    session.run("Where is order 1042?")
+except ConnectionError:
+    print(session.failed is not None, session.messages)  # True []
+done = session.resume()
+print(done.output, session.failed)  # Order 1042 has shipped. None
+```
+
+- **It is at least once.** The turn the failure cut off is asked of the model
+  again, and a tool call that was running when the run failed is in no
+  checkpoint, so it may run again.
+- **A failed run does not hold the session up**: new input is taken as usual,
+  and once a run of the session succeeds, the failed run is forgotten (its
+  checkpoint is left in the agent's store). `reset()` forgets it too. A run
+  whose checkpoint still waits on calls (a resume that raised before it
+  answered them) is held as paused instead, and does hold the session up.
+- **`session.resume(checkpoint)`** carries on a checkpoint you give in place of
+  one the session holds, such as `agent.load_checkpoint(run_id)` for a run
+  whose process died before the session was saved holding it.
+- **A session carries on only a checkpoint that starts from it as it stands.**
+  Each checkpoint of a session's run carries a digest of the session as it
+  was when that stretch started: its id (saved with it, under `id`), its
+  conversation, its taint and its state. A checkpoint whose digest is not the
+  session's now is refused with `ValueError`, with nothing run: another
+  session's, a run no session started, or one from before the session moved
+  on or its state was changed. Holding a run is best effort: if saving the
+  session then fails, the run is logged as a warning and not held, and the
+  run's own error is raised.
 
 ---
 
@@ -2723,9 +2882,5 @@ Planned, and listed in the design's roadmap:
 - tuning a composition as one optimisation target through `AgentWorkflow`,
   in one call, as `agent.optimize()` tunes an agent;
 - the three-agent example;
-- streaming a resumed run, and streaming a composition, with run logs of its
-  own;
-- compositions nested as steps of other compositions;
-- carrying a session's failed run on back into its session (today
-  `agent.resume(agent.load_checkpoint(run_id))` carries it on outside the
-  session).
+- streaming a composition, with run logs of its own;
+- compositions nested as steps of other compositions.

@@ -262,6 +262,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     never push another's out. A record holds the note's text, scope, agent,
     run id, time and place in order, never the deps, and a recalled or
     preloaded note taints the run whichever process wrote it.
+  - **Streamed resumes, resuming once, and a session's failed run.**
+    `agent.astream_resume()` and `session.astream_resume()` carry a paused run
+    on as a stream of the same screened events, ending with a `RunFinished`
+    whose result leaves out what the gate withheld, so a consumer that has
+    only seen events can resume the run and see it finish. Where the agent
+    keeps checkpoints, a resume takes the stored paused state up before any
+    waiting call runs, so a second resume of the same state raises
+    `ValueError`: of two at once, one goes ahead, across processes with a
+    `FileStore` on a local file system or an `SQLiteStore`, within one process
+    with a `MemoryStore`, through the stores' new `swap()`. There is no lease.
+    A session whose run raises, with a checkpoint store, holds the run in
+    `Session.failed` and saves it, and `session.resume()` carries it on, at
+    least once; a checkpoint that does not start from the session as it
+    stands (another session's, or one from before the session moved on) is
+    refused.
   - **Composition** (`sequence`, `parallel`, `handoff`, and `loop` from
     `adapt_agent.harness.composition`): several harness agents run as one.
     A sequence gives each agent the answer of the one before; a parallel runs
