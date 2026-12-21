@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Any, cast
 
-from adapt_agent.core.types import AgentMessage, AgentState, PolicyRule
+from adapt_agent.core.types import AgentMessage, AgentState, PolicyRule, latest_of_severity
 from adapt_agent.exceptions import SecurityBlockedError
 
 logger = logging.getLogger(__name__)
@@ -226,20 +226,6 @@ def bool_meets_number(left: Any, right: Any) -> bool:
 def non_finite(value: Any) -> bool:
     """Whether ``value`` is a float NaN or infinity."""
     return isinstance(value, float) and not math.isfinite(value)
-
-
-def latest_of_severity(
-    violations: list[dict[str, Any]], severity: str, limit: int
-) -> list[dict[str, Any]]:
-    """The latest ``limit`` violations of ``severity``, oldest first, read from the newest back."""
-    results = []
-    for v in reversed(violations):
-        if v["severity"] == severity:
-            results.append(v)
-            if len(results) >= limit:
-                break
-    results.reverse()
-    return results
 
 
 #: Context key noting a failed lookup in one rule's evaluation; not a string, so no condition names it.

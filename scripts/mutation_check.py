@@ -1566,18 +1566,16 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "fw-blocked-snippet-window",
         _FIREWALL,
-        '                    "content_snippet": self._redact_snippet(content)\n'
-        "                },",
-        '                    "content_snippet": self._truncate_escaped(self.sanitize(content), 100)\n'
-        "                },",
+        'metadata={"content_snippet": self._redact_snippet(content)},',
+        'metadata={"content_snippet": self._truncate_escaped(self.sanitize(content), 100)},',
         "a blocked event's snippet is windowed around the match",
         tests=_TESTS_DETECTOR,
     ),
     Mutant(
         "fw-redos-alternation",
         _FIREWALL,
-        "            check_branches(body, ignore_case)\n" "            if inner.first",
-        "            if inner.first",
+        "        check_branches(body, ignore_case)\n" "        if inner.first",
+        "        if inner.first",
         "overlapping alternation under a repeat is rejected",
         tests=_TESTS_DETECTOR,
     ),
