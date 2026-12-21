@@ -227,11 +227,7 @@ class MemoryStore:
 
 # -- FileStore ------------------------------------------------------------------------
 
-#: The characters a key segment keeps as they are in a file name. Every other
-#: character a key may hold (capitals, ``.`` and ``:``) is written as ``~`` and
-#: its two hex digits, so names differ on file systems that ignore case, no
-#: name is hidden or ends in a dot, and none holds a colon (which Windows
-#: reads as a stream).
+#: The characters a key segment keeps as they are in a file name (see :func:`file_name`).
 _PLAIN = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
 _HEX = frozenset("0123456789abcdef")
 #: Names Windows keeps for devices, whatever follows them.
@@ -245,15 +241,11 @@ _MAX_NAME = 255
 _NO_FOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
-#: Whether the system refuses to move, remove or open a file while another
-#: thread or process has it open, as Windows does. A reader holds a record
-#: only briefly, so there a store's file operations try again for a while.
+#: Whether the system refuses to move, remove or open a file another thread or process has open.
 _SHARING_VIOLATIONS = sys.platform == "win32"
-#: How long, in seconds, a file operation tries again (see
-#: :data:`_SHARING_VIOLATIONS`).
+#: How long, in seconds, a file operation tries again (see :func:`patiently`).
 _PATIENCE = 5.0
-#: The file a :class:`FileStore` locks for each write, in its directory. No
-#: record's file has this name, since none starts with a dot.
+#: The file a :class:`FileStore` locks for each write; no record's file name starts with a dot.
 _LOCK = ".lock"
 
 _T = TypeVar("_T")
@@ -262,7 +254,8 @@ _T = TypeVar("_T")
 def patiently(action: Callable[..., _T], *args: Any) -> _T:
     """``action(*args)``; where the system refuses it with ``PermissionError``
     because another thread or process has the file open (Windows), tried
-    again for up to :data:`_PATIENCE` seconds."""
+    again for up to :data:`_PATIENCE` seconds. A reader holds a record only
+    briefly, so one of the tries succeeds."""
     if not _SHARING_VIOLATIONS:
         return action(*args)
     delay = 0.001
@@ -343,7 +336,15 @@ def is_junction(entry: os.DirEntry[str]) -> bool:
 
 
 def file_name(segment: str) -> str:
-    """The file or directory name for one key segment (see :data:`_PLAIN`)."""
+    """The file or directory name for one key segment.
+
+    The characters in :data:`_PLAIN` are kept. Every other character a key may
+    hold (capitals, ``.`` and ``:``) is written as ``~`` and its two hex
+    digits, so names differ on file systems that ignore case, no name is
+    hidden or ends in a dot, and none holds a colon (which Windows reads as a
+    stream). A name Windows keeps for a device has its first character written
+    the same way.
+    """
     name = "".join(c if c in _PLAIN else f"~{ord(c):02x}" for c in segment)
     if name in _DEVICES:
         name = f"~{ord(name[0]):02x}{name[1:]}"
@@ -370,6 +371,27 @@ def key_segment(name: str) -> str | None:
             return None
     segment = "".join(out)
     return segment if segment and file_name(segment) == name else None
+
+
+def entries_not_links(directory: str) -> Iterator[os.DirEntry[str]]:
+    """What ``directory`` holds, but for links (symbolic or junctions); nothing if it has gone."""
+    try:
+        entries = list(os.scandir(directory))
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    for entry in entries:
+        if not (entry.is_symlink() or is_junction(entry)):
+            yield entry
+
+
+def record_key(parts: list[str], name: str) -> str | None:
+    """The key of the record file ``name`` in the directory whose key segments
+    are ``parts``; ``None`` for a file the store never writes."""
+    segment = key_segment(name[: -len(_SUFFIX)])
+    if segment is None:
+        return None
+    key = "/".join([*parts, segment])
+    return key if len(key) <= MAX_KEY_LENGTH else None
 
 
 class FileStore:
@@ -528,23 +550,15 @@ class FileStore:
         """Add to ``found`` the keys of the records under ``directory``, whose
         key segments are ``parts``. Links are not followed, and a name the
         store never writes is passed over."""
-        try:
-            entries = list(os.scandir(directory))
-        except (FileNotFoundError, NotADirectoryError):
-            return
-        for entry in entries:
-            if entry.is_symlink() or is_junction(entry):
-                continue
+        for entry in entries_not_links(directory):
             if entry.is_dir(follow_symlinks=False):
                 segment = key_segment(entry.name)
                 if segment is not None and len("/".join(parts)) < MAX_KEY_LENGTH:
                     self._walk(entry.path, [*parts, segment], found)
             elif entry.is_file(follow_symlinks=False) and entry.name.endswith(_SUFFIX):
-                segment = key_segment(entry.name[: -len(_SUFFIX)])
-                if segment is not None:
-                    key = "/".join([*parts, segment])
-                    if len(key) <= MAX_KEY_LENGTH:
-                        found.append(key)
+                key = record_key(parts, entry.name)
+                if key is not None:
+                    found.append(key)
 
 
 # -- SQLiteStore ----------------------------------------------------------------------
@@ -624,8 +638,7 @@ class SQLiteStore:
             self._connection.execute(f"DELETE FROM {TABLE} WHERE key = ?", (key,))
 
     def keys(self, prefix: str = "") -> list[str]:
-        # Compared as text, never with LIKE or GLOB: "_" and "%" may be in a
-        # prefix, and are not wildcards here.
+        # Compared as text, never with LIKE or GLOB, so "_" and "%" in a prefix are not wildcards.
         with self._lock:
             rows = self._connection.execute(
                 f"SELECT key FROM {TABLE} WHERE key >= ? AND substr(key, 1, ?) = ?",
