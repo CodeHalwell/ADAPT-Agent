@@ -3300,6 +3300,31 @@ MUTANTS: tuple[Mutant, ...] = (
         "a FileStore key cannot reach outside the store's directory through a link inside it",
         tests=("tests/test_harness_stores.py",),
     ),
+    # A resumed run streamed, a state resumed once, and a session's failed run.
+    Mutant(
+        "harness-stream-resume-withheld-text-yielded",
+        _HARNESS_LOOP,
+        "        yield RunFinished(run.public(result))\n",
+        "        yield RunFinished(result)\n",
+        "a streamed resume ends with the result as a stream shows it, never what the gate withheld",
+        tests=("tests/test_harness_resume_more.py",),
+    ),
+    Mutant(
+        "harness-session-resumes-another-sessions-checkpoint",
+        "adapt_agent/harness/session.py",
+        "        if origin_of(checkpoint) != self._digest():\n",
+        "        if origin_of(checkpoint) is None:\n",
+        "a session carries on only a checkpoint that starts from it as it stands",
+        tests=("tests/test_harness_resume_more.py",),
+    ),
+    Mutant(
+        "harness-resume-twice-accepted",
+        "adapt_agent/harness/resume.py",
+        "    if not swap(store, checkpoint_key(run_id), record, taken):\n",
+        "    if not (swap(store, checkpoint_key(run_id), record, taken) or True):\n",
+        "with a checkpoint store, a paused state is resumed once: a second resume is refused",
+        tests=("tests/test_harness_resume_more.py",),
+    ),
     Mutant(
         "harness-session-state-not-in-gate",
         _HARNESS_LOOP,

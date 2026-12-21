@@ -573,6 +573,48 @@ class Agent:
         Raises:
             ValueError: The agent can pause and has no checkpoint store.
         """
+        self._check_streamable()
+        return loop.stream(self, input_data, messages_from_dicts(history), deps=deps)
+
+    def astream_resume(
+        self,
+        state: RunResult | Checkpoint | Mapping[str, Any],
+        *,
+        decisions: Mapping[str, bool] | None = None,
+        results: Mapping[str, Any] | None = None,
+        deps: Any = None,
+    ) -> AsyncGenerator[Event, None]:
+        """Carry on a paused or checkpointed run, as :meth:`aresume` does,
+        yielding its events as :meth:`astream` does::
+
+            async for event in agent.astream_resume(paused, decisions={"call_1": True}):
+                ...
+
+        The calls the run waited on come first, as they are answered (an
+        approved call's :class:`~adapt_agent.harness.events.ToolStarted`, then
+        each one's :class:`~adapt_agent.harness.events.ToolFinished`), then
+        its turns. The last event is a
+        :class:`~adapt_agent.harness.events.RunFinished` carrying the result
+        without what the gate kept from view, whatever ``state`` was; a run
+        that pauses again ends there, as a streamed pause does, and is
+        resumed the same way. Leaving the loop early cancels the run.
+
+        ``state``, ``decisions``, ``results`` and ``deps`` are as for
+        :meth:`resume`. Everything is checked before the first event: a
+        refusal is raised from the loop, before anything has run.
+
+        Raises:
+            ValueError: The agent can pause and has no checkpoint store (as for
+                :meth:`astream`); or, from the loop, as for :meth:`resume`.
+        """
+        self._check_streamable()
+        return loop.stream_resume(self, state, decisions=decisions, results=results, deps=deps)
+
+    def _check_streamable(self) -> None:
+        """Refuse to stream an agent that can pause for a person without a
+        checkpoint store: the paused result a stream yields carries no
+        checkpoint (it holds what the gate kept from view), so a resume finds
+        the paused state in the store."""
         if self.checkpoints is None and (
             self.approve is DEFER or any(item.deferred for item in self.run_tools())
         ):
@@ -581,7 +623,6 @@ class Agent:
                 "tool), so it streams only with a checkpoint store to resume from: pass "
                 "checkpoints="
             )
-        return loop.stream(self, input_data, messages_from_dicts(history), deps=deps)
 
     def resume(
         self,
@@ -596,6 +637,11 @@ class Agent:
         The run carries on as the same run: its id, turns, tool calls, spend
         and taint go on from where they were, and the result covers all of
         it. See :mod:`adapt_agent.harness.resume`.
+
+        With a :attr:`checkpoints` store, a state is resumed once: the resume
+        takes it up in the store before anything runs, so resuming the same
+        state again, or one the store no longer keeps, raises ``ValueError``.
+        Without one, resuming a state once is the caller's to see to.
 
         Args:
             state: A paused :class:`~adapt_agent.harness.result.RunResult`
@@ -617,8 +663,9 @@ class Agent:
         Raises:
             ValueError: ``state`` is not something this agent can resume (run
                 by another agent, a tool it waits on is not offered, an
-                unreadable record), or ``decisions`` and ``results`` do not
-                answer exactly the calls it waits on. Nothing has run.
+                unreadable record, a state its checkpoint store no longer
+                keeps), or ``decisions`` and ``results`` do not answer exactly
+                the calls it waits on. Nothing has run.
             SecurityBlockedError: The gate blocked the restored history, or as
                 for :meth:`run`.
         """

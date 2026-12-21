@@ -104,7 +104,10 @@ again, a deferred call's result through the ``after_tool`` hooks and
 ``gate.check_tool_result``. It sends no new input, so the ``before_run`` hooks
 do not run again; the instructions and the context providers' text are
 fetched, and screened, again, as the system prompt is not kept in a
-checkpoint.
+checkpoint. Where the agent keeps checkpoints, the resume first takes the
+checkpoint up in its store, once, before anything runs (see
+:func:`~adapt_agent.harness.resume.claim`). A streamed resume yields the same
+screened events as a streamed run.
 """
 
 from __future__ import annotations
@@ -183,14 +186,17 @@ from adapt_agent.harness.output import (
 from adapt_agent.harness.result import APPROVAL, DEFERRED, GateVerdict, RunResult, Summary
 from adapt_agent.harness.resume import (
     AWAITING_APPROVAL,
+    CLAIMED,
     DEFER,
     Checkpoint,
+    Origin,
     Paused,
     State,
     Waiting,
     check_agent,
     check_answers,
     checkpoint_key,
+    claim,
     to_record,
     with_spend,
 )
@@ -340,6 +346,7 @@ async def run(
     deps: Any = None,
     taint: Carried | None = None,
     state: dict[str, Any] | None = None,
+    origin: Origin | None = None,
 ) -> RunResult:
     """Run ``agent`` once. ``sync_model`` calls ``respond`` on a worker thread
     instead of ``arespond`` (see :meth:`Agent.run <adapt_agent.harness.Agent.run>`).
@@ -347,10 +354,12 @@ async def run(
     ``taint`` is the taint ``history`` carries, when that is known (a session's);
     ``None`` judges it from what the history holds (see :mod:`~adapt_agent.harness.taint`).
     ``state`` is the run's state, by reference (a session's working copy of its
-    own); ``None`` starts from an empty one."""
-    return await _Run(agent, sync_model, deps=deps, taint=taint, state=state).execute(
-        input_data, history
-    )
+    own); ``None`` starts from an empty one. ``origin``, for a session's run,
+    is the session as it stood (see :class:`~adapt_agent.harness.resume.Origin`):
+    every checkpoint the run writes carries it."""
+    return await _Run(
+        agent, sync_model, deps=deps, taint=taint, state=state, origin=origin
+    ).execute(input_data, history)
 
 
 async def stream(
@@ -362,6 +371,7 @@ async def stream(
     deps: Any = None,
     taint: Carried | None = None,
     state: dict[str, Any] | None = None,
+    origin: Origin | None = None,
 ) -> AsyncGenerator[Event, None]:
     """Run ``agent`` once, yielding events as it goes (see
     :mod:`adapt_agent.harness.events`). Leaving the loop early cancels the run.
@@ -369,11 +379,37 @@ async def stream(
     :class:`RunFinished` carries the result without what the gate kept from
     view (see :meth:`_Run.public`). ``keep``, if given, is called with the full
     result, the replay record, just before it is yielded: a session keeps that.
-    ``taint`` and ``state`` are as for :func:`run`.
+    ``taint``, ``state`` and ``origin`` are as for :func:`run`.
     """
     queue: asyncio.Queue[Any] = asyncio.Queue()
-    run = _Run(agent, sync_model=False, emit=queue.put_nowait, deps=deps, taint=taint, state=state)
-    task = asyncio.ensure_future(run.execute(input_data, history))
+    run = _Run(
+        agent,
+        sync_model=False,
+        emit=queue.put_nowait,
+        deps=deps,
+        taint=taint,
+        state=state,
+        origin=origin,
+    )
+    # Closed here: left to the garbage collector, the run would carry on.
+    async with contextlib.aclosing(
+        _events(run, queue, run.execute(input_data, history), keep)
+    ) as events:
+        async for event in events:
+            yield event
+
+
+async def _events(
+    run: _Run,
+    queue: asyncio.Queue[Any],
+    work: Coroutine[Any, Any, RunResult],
+    keep: Callable[[RunResult], object] | None,
+) -> AsyncGenerator[Event, None]:
+    """Run ``work`` (``run``'s execute, emitting to ``queue``) and yield its
+    events as they come, then :class:`RunFinished` with the result as a stream
+    shows it (see :meth:`_Run.public`). ``keep`` is as for :func:`stream`.
+    Leaving early cancels the run."""
+    task = asyncio.ensure_future(work)
     task.add_done_callback(lambda _: queue.put_nowait(_DONE))
     try:
         while (item := await queue.get()) is not _DONE:
@@ -398,6 +434,7 @@ async def resume(
     sync_model: bool,
     deps: Any = None,
     run_state: dict[str, Any] | None = None,
+    origin: Origin | None = None,
 ) -> RunResult:
     """Carry on the run ``state`` holds: a paused :class:`RunResult`, a
     :class:`~adapt_agent.harness.resume.Checkpoint` or a checkpoint record
@@ -405,30 +442,22 @@ async def resume(
 
     Everything is checked before anything runs: the agent must be the one that
     ran it, and ``decisions`` and ``results`` must answer exactly the calls it
-    is waiting on (``ValueError`` otherwise).
+    is waiting on (``ValueError`` otherwise). Where the agent keeps
+    checkpoints, the resume then takes the state up in its store, once (see
+    :func:`_take_up`).
 
     The run carries on with the state (``RunContext.state``) it was paused or
     checkpointed with, or with ``run_state``, by reference, when given: a
     session's working copy of its own state, which it took on when the run
     paused (see :meth:`Session.resume <adapt_agent.harness.session.Session.resume>`).
+    ``origin`` is as for :func:`run`.
 
     A paused result a stream yielded is resumed from the agent's checkpoint
     store, and its run's result is returned as a stream yields one: without
     what the gate kept from view (see :meth:`_Run.public`).
     """
-    checkpoint = await _checkpoint_of(agent, state)
-    restored = checkpoint.state()
-    check_agent(agent, restored)
-    decided, given = check_answers(restored, decisions, results)
-    resuming = _Resuming(restored, checkpoint.to_record(), decided, given)
-    run = _Run(
-        agent,
-        sync_model,
-        deps=deps,
-        taint=restored.taint,
-        state=restored.state if run_state is None else run_state,
-        resume=resuming,
-    )
+    resuming = await _take_up(agent, state, decisions, results, run_state, origin)
+    run = _resumed(agent, resuming, sync_model, None, deps, run_state, origin)
     result = await run.execute(None, ())
     if isinstance(state, RunResult) and state.checkpoint is None:
         # A stream's copy, without what the gate kept from view: its run goes
@@ -437,12 +466,96 @@ async def resume(
     return result
 
 
+async def stream_resume(
+    agent: Agent,
+    state: Any,
+    *,
+    decisions: Mapping[str, Any] | None,
+    results: Mapping[str, Any] | None,
+    keep: Callable[[RunResult], object] | None = None,
+    deps: Any = None,
+    run_state: dict[str, Any] | None = None,
+    origin: Origin | None = None,
+) -> AsyncGenerator[Event, None]:
+    """Carry on the run ``state`` holds, as :func:`resume` does, yielding its
+    events as :func:`stream` does: the calls it waited on as they are
+    answered, then its turns, then :class:`RunFinished` with the result as a
+    stream shows it, whatever ``state`` was (see :meth:`_Run.public`).
+
+    Everything :func:`resume` checks is checked, and the state taken up,
+    before the first event; a refusal raises from the loop with nothing run.
+    ``keep`` is as for :func:`stream`; the rest as for :func:`resume`.
+    """
+    resuming = await _take_up(agent, state, decisions, results, run_state, origin)
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    run = _resumed(agent, resuming, False, queue.put_nowait, deps, run_state, origin)
+    async with contextlib.aclosing(_events(run, queue, run.execute(None, ()), keep)) as events:
+        async for event in events:
+            yield event
+
+
+async def _take_up(
+    agent: Agent,
+    state: Any,
+    decisions: Mapping[str, Any] | None,
+    results: Mapping[str, Any] | None,
+    run_state: dict[str, Any] | None,
+    origin: Origin | None,
+) -> _Resuming:
+    """What a resume starts from, once everything is checked: the checkpoint
+    ``state`` names, run by this agent, with ``decisions`` and ``results``
+    answering exactly the calls it waits on.
+
+    Where the agent keeps checkpoints, the checkpoint is then taken up in its
+    store before any call is answered (see
+    :func:`~adapt_agent.harness.resume.claim`): the store must still keep it,
+    and keeps it marked as taken up from then on, so the same state is never
+    resumed twice. A state resumed without a store is the caller's to resume
+    once.
+    """
+    checkpoint = await _checkpoint_of(agent, state)
+    restored = checkpoint.state()
+    check_agent(agent, restored)
+    decided, given = check_answers(restored, decisions, results)
+    record = checkpoint.to_record()
+    store = agent.checkpoints
+    if store is not None:
+        digest = None if origin is None else origin.digest
+        record = await asyncio.to_thread(claim, store, record, origin=digest, state=run_state)
+    return _Resuming(restored, record, decided, given)
+
+
+def _resumed(
+    agent: Agent,
+    resuming: _Resuming,
+    sync_model: bool,
+    emit: Callable[[Event], None] | None,
+    deps: Any,
+    run_state: dict[str, Any] | None,
+    origin: Origin | None,
+) -> _Run:
+    """The run that carries on from ``resuming``, with its taint and its state
+    (``run_state`` when given, by reference; else the checkpoint's)."""
+    restored = resuming.state
+    return _Run(
+        agent,
+        sync_model,
+        emit=emit,
+        deps=deps,
+        taint=restored.taint,
+        state=restored.state if run_state is None else run_state,
+        resume=resuming,
+        origin=origin,
+    )
+
+
 async def _checkpoint_of(agent: Agent, state: Any) -> Checkpoint:
     """The checkpoint to resume from, for what was given to resume.
 
     A paused result carries its own. A copy without one (a stream's) is found
     in the agent's checkpoint store by its run id, and must still be the state
-    the run paused with there.
+    the run paused with there: the same turn and the same waiting calls, not
+    yet taken up by a resume.
     """
     if isinstance(state, Checkpoint):
         return state
@@ -468,10 +581,15 @@ async def _checkpoint_of(agent: Agent, state: Any) -> Checkpoint:
             )
         found = Checkpoint(record)
         waiting = [(call.id, call.kind) for call in found.pending]
-        if found.run_id != state.run_id or waiting != [(c.id, c.kind) for c in state.pending]:
+        if (
+            found.run_id != state.run_id
+            or found.turns != state.trajectory.steps
+            or record.get(CLAIMED)
+            or waiting != [(c.id, c.kind) for c in state.pending]
+        ):
             raise ValueError(
                 f"the checkpoint kept for run {state.run_id} is not the state it paused with: "
-                "the run has moved on since"
+                "the run has been resumed, or has moved on, since"
             )
         return found
     if isinstance(state, Mapping):
@@ -505,6 +623,7 @@ class _Run:
         state: dict[str, Any] | None = None,
         resume: _Resuming | None = None,
         controls: Sequence[ControlTool] = (),
+        origin: Origin | None = None,
     ):
         self.agent = agent
         #: The caller's dependencies: held by reference, given to tools, hooks
@@ -565,6 +684,12 @@ class _Run:
         #: The id of this stretch's trace: the run id, then for a resumed
         #: stretch the run id and the stretch's number.
         self.trace_id = self.run_id if not self.stretch else f"{self.run_id}-{self.stretch}"
+        #: For a session's run, the session as it stood when this stretch
+        #: started: each checkpoint carries it (see Origin), and the session
+        #: is told the run's id, to find its checkpoint if the run raises.
+        self.origin = origin
+        if origin is not None:
+            origin.run_id = self.run_id
         #: Whether a call the gate says needs approval waits for a person's
         #: decision, pausing the run: under ``approve=DEFER``, or for a child
         #: left at ``approve=None`` with no approver above it when the run
@@ -2236,6 +2361,7 @@ class _Run:
                 stretch=self.stretch,
                 state=self.state,
                 paused=paused,
+                origin=None if self.origin is None else self.origin.digest,
             )
         )
 
