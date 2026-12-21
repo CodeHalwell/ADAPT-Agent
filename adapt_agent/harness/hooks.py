@@ -55,6 +55,12 @@ error: the caller gets the error, not the result, the trace ends in error and
 a run log records an error. It is not bounded by ``max_seconds``, as the run
 has finished; ``before_run`` is.
 
+A run that pauses for a person (see :mod:`adapt_agent.harness.resume`) has
+not finished, so ``after_run`` is not given its paused result; it is given the
+final result once, when the resume that finishes the run returns it. A resume
+carries on a run that has already started, so ``before_run`` is not called
+again.
+
 Two more wrap a call rather than replace what goes in or comes out:
 
 =============================================  =================================================

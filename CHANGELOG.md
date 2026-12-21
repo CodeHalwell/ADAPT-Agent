@@ -198,24 +198,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     taint and passes its own back once the parent's gate passes its answer,
     so the parent's rules see what its sub-agents read; a call to a
     sub-agent that can read untrusted content ends its group as well.
-  - **Composition** (`sequence`, `parallel`, `handoff`, and `loop` from
-    `adapt_agent.harness.composition`): several harness agents run as one.
-    A sequence gives each agent the answer of the one before; a parallel runs
-    its agents at once and joins their answers with a function or one more
-    agent; a loop runs one agent on its own answer until a rule holds, it
-    calls `exit_loop`, or `max_iterations` rounds have run; a handoff's first
-    agent may pass the conversation on by calling `transfer_to_<agent>`, which
-    ends its run with the new stop reason `handoff`. Each step passes its own
-    agent's gate under its own name, or the composition's when it has none,
-    with asks going to the composition's approver when it has none of its own;
-    the control tools are checked by the gate like any call. Every step's
-    spend counts against the composition's budget and time limit as it is
-    spent, a step that reads another's answer starts with its taint, and each
-    step's trace sits under the composition's. The result, a
-    `CompositionResult`, holds each step's own result and scores like any
-    run's, and `parameters()` lists every step's parameters with the
-    composition's own (`<name>.max_iterations`,
-    `<name>.transfer_to_<agent>.description`).
     `RunResult.taint_level` and `taint_sources`, and the run log's records
     (a failed run's included), report it by tool name only.
   - **Session stores, state and forks.** `FileStore(directory)` (one JSON file
@@ -244,7 +226,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     deferred result goes through the `after_tool` hooks and the result
     check. With a `Store`, a run keeps a JSON checkpoint at each turn
     boundary, so a run that fails, or pauses, can be resumed from it in
-    another process by a new agent. Sub-agents never pause.
+    another process by a new agent. The checkpoint keeps the run's state
+    (`RunContext.state`, JSON only) and its taint, never its deps, and the
+    resume carries on with them. A session holds a run of its own that
+    pauses: it moves on to the pause, keeps the paused run in
+    `Session.pending` and in what it saves, refuses new input with
+    `SessionBusyError` until `session.resume()` (or `aresume()`) carries the
+    run on with the session's state as it is now, and moves on when the run
+    ends. A streamed session run can pause without a checkpoint store.
+    Sub-agents and composition steps never pause.
   - **Run hooks, context providers and memory.** `Hooks` gains `before_run`,
     whose replacement input the gate's input check then screens, and
     `after_run`, given a copy of the result (without withheld text) once the
@@ -257,7 +247,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `recall` tools over a `MemorySystem`, under a required scope that keeps
     users apart: recalled and preloaded notes taint the run, the deps are
     never stored, and `<name>.memory.recall_limit` is tunable. A sub-agent's
-    providers and run hooks run for its own runs.
+    providers and run hooks run for its own runs. A resumed run does not run
+    `before_run` hooks again; its providers' `before_run` and the
+    instructions are called again for each resumed stretch, and screened
+    again; `after_run` never sees a paused result, only the final one, once.
+  - **Composition** (`sequence`, `parallel`, `handoff`, and `loop` from
+    `adapt_agent.harness.composition`): several harness agents run as one.
+    A sequence gives each agent the answer of the one before; a parallel runs
+    its agents at once and joins their answers with a function or one more
+    agent; a loop runs one agent on its own answer until a rule holds, it
+    calls `exit_loop`, or `max_iterations` rounds have run; a handoff's first
+    agent may pass the conversation on by calling `transfer_to_<agent>`, which
+    ends its run with the new stop reason `handoff`. Each step passes its own
+    agent's gate under its own name, or the composition's when it has none,
+    with asks going to the composition's approver when it has none of its own;
+    the control tools are checked by the gate like any call. Every step's
+    spend counts against the composition's budget and time limit as it is
+    spent, a step that reads another's answer starts with its taint, and each
+    step's trace sits under the composition's. The result, a
+    `CompositionResult`, holds each step's own result and scores like any
+    run's, and `parameters()` lists every step's parameters with the
+    composition's own (`<name>.max_iterations`,
+    `<name>.transfer_to_<agent>.description`). The steps of one run share
+    one run state, which starts empty, so a later step's policy rules see
+    what an earlier step's tools established. A step cannot pause, so it
+    fails closed: under `DEFER` its asks are refused, a deferred tool's call
+    is answered as not run, and no checkpoint is kept for it.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,

@@ -300,6 +300,11 @@ _NOT_DEFERRED = (
     "Tool call {tool!r} was not run: it is a deferred tool, and a sub-agent's run "
     "cannot wait for its result."
 )
+#: The same, in a composition step's run, which cannot pause either (yet).
+_NOT_DEFERRED_IN_STEP = (
+    "Tool call {tool!r} was not run: it is a deferred tool, and a composition step's "
+    "run cannot wait for its result."
+)
 #: The answer to a ``final_result`` call whose validators ran out the run's time.
 _UNCHECKED_ANSWER = (
     f"The answer was not accepted: {_LIMIT_REASONS['timeout']} before it was checked."
@@ -392,6 +397,7 @@ async def resume(
     results: Mapping[str, Any] | None,
     sync_model: bool,
     deps: Any = None,
+    run_state: dict[str, Any] | None = None,
 ) -> RunResult:
     """Carry on the run ``state`` holds: a paused :class:`RunResult`, a
     :class:`~adapt_agent.harness.resume.Checkpoint` or a checkpoint record
@@ -400,6 +406,11 @@ async def resume(
     Everything is checked before anything runs: the agent must be the one that
     ran it, and ``decisions`` and ``results`` must answer exactly the calls it
     is waiting on (``ValueError`` otherwise).
+
+    The run carries on with the state (``RunContext.state``) it was paused or
+    checkpointed with, or with ``run_state``, by reference, when given: a
+    session's working copy of its own state, which it took on when the run
+    paused (see :meth:`Session.resume <adapt_agent.harness.session.Session.resume>`).
 
     A paused result a stream yielded is resumed from the agent's checkpoint
     store, and its run's result is returned as a stream yields one: without
@@ -410,7 +421,14 @@ async def resume(
     check_agent(agent, restored)
     decided, given = check_answers(restored, decisions, results)
     resuming = _Resuming(restored, checkpoint.to_record(), decided, given)
-    run = _Run(agent, sync_model, deps=deps, taint=restored.taint, resume=resuming)
+    run = _Run(
+        agent,
+        sync_model,
+        deps=deps,
+        taint=restored.taint,
+        state=restored.state if run_state is None else run_state,
+        resume=resuming,
+    )
     result = await run.execute(None, ())
     if isinstance(state, RunResult) and state.checkpoint is None:
         # A stream's copy, without what the gate kept from view: its run goes
@@ -788,9 +806,9 @@ class _Run:
     ) -> tuple[str, str]:
         agent = self.agent
         if self._resuming is None:
-            ended = await self._begin(input_data, history)
-            if ended is not None:
-                return ended
+            before = await self._begin(input_data, history)
+            if before is not None:
+                return before
         else:
             history = await self._begin_resumed()
         try:
@@ -2114,11 +2132,13 @@ class _Run:
         """Whether this run can pause for a call that waits: only a top-level
         run, since only it is given back to the caller to resume.
 
-        A sub-agent's run never pauses: a call its gate asks about is refused
-        as it would be with no approver, and a call to a deferred tool is
-        answered as not run (see :meth:`_defer`). Carrying a child's pause up
-        through :class:`~adapt_agent.harness.subagents.ParentRun` is left for
-        later; this is the one place that decides it.
+        A sub-agent's run never pauses, and nor does a composition step's
+        (each is given a :class:`~adapt_agent.harness.subagents.ParentRun`):
+        a call its gate asks about is refused as it would be with no
+        approver, and a call to a deferred tool is answered as not run (see
+        :meth:`_defer`). Carrying a child's or a step's pause up through
+        :class:`~adapt_agent.harness.subagents.ParentRun` is left for later;
+        this is the one place that decides it.
         """
         return self.parent is None
 
@@ -2205,6 +2225,7 @@ class _Run:
                 taint=self.taint.carried(),
                 duration_s=self._elapsed() if duration_s is None else duration_s,
                 stretch=self.stretch,
+                state=self.state,
                 paused=paused,
             )
         )
@@ -2305,7 +2326,9 @@ class _Run:
         its result. A sub-agent's run cannot pause (see :meth:`_can_pause`),
         so there it is answered as not run."""
         if not self._can_pause():
-            return self._error(call, _NOT_DEFERRED.format(tool=call.name), ran=False)
+            # A composition step is a run at depth 0 with a parent (the composition).
+            why = _NOT_DEFERRED_IN_STEP if self.depth == 0 else _NOT_DEFERRED
+            return self._error(call, why.format(tool=call.name), ran=False)
         return self._wait(call, DEFERRED, decision, place)
 
     def _waiting_limit(self) -> str | None:

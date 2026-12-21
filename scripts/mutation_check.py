@@ -3351,9 +3351,11 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-session-save-failure-moves-on",
         "adapt_agent/harness/session.py",
-        "            self._put(self._data(tuple(result.messages), carried, state), result)\n",
+        "            self._put(self._data(tuple(result.messages), carried, state, paused), result)\n",
         "            with contextlib.suppress(SessionSaveError):\n"
-        "                self._put(self._data(tuple(result.messages), carried, state), result)\n",
+        "                self._put(\n"
+        "                    self._data(tuple(result.messages), carried, state, paused), result\n"
+        "                )\n",
         "a session in a store moves on only once its store holds the run",
         tests=("tests/test_harness_session_stores.py",),
     ),
@@ -3449,6 +3451,60 @@ MUTANTS: tuple[Mutant, ...] = (
         "",
         "a sub-agent with an untrusted context provider counts as reading untrusted content",
         tests=_TESTS_MEMORY,
+    ),
+    # Where M6 and M7 meet: the run's state through a pause, a session's paused
+    # run, composition steps' shared state, and run hooks on a resumed run.
+    Mutant(
+        "harness-checkpoint-state-dropped",
+        _HARNESS_LOOP,
+        "                stretch=self.stretch,\n                state=self.state,\n",
+        "                stretch=self.stretch,\n",
+        "a checkpoint keeps the run's state, so a resumed run's policy rules read it",
+        tests=_TESTS_HARNESS_MEET,
+    ),
+    Mutant(
+        "harness-resume-state-dropped",
+        _HARNESS_LOOP,
+        "        state=restored.state if run_state is None else run_state,\n",
+        "        state=run_state,\n",
+        "a resumed run carries on with the state its checkpoint kept",
+        tests=_TESTS_HARNESS_MEET,
+    ),
+    Mutant(
+        "harness-session-pause-skipped",
+        "adapt_agent/harness/session.py",
+        "        if self._paused is not None:\n            names = ",
+        "        if False:\n            names = ",
+        "a session takes no new input while a run of it waits for a person",
+        tests=_TESTS_HARNESS_MEET,
+    ),
+    Mutant(
+        "harness-session-resume-state-ignored",
+        "adapt_agent/harness/session.py",
+        "                        sync_model=True,\n"
+        "                        deps=deps,\n"
+        "                        run_state=working,\n",
+        "                        sync_model=True,\n" "                        deps=deps,\n",
+        "a session's resumed run is checked against the session's state as it is now",
+        tests=_TESTS_HARNESS_MEET,
+    ),
+    Mutant(
+        "harness-composition-state-unshared",
+        _HARNESS_COMPOSITION,
+        "            state=self.state,\n        )",
+        "        )",
+        "a composition's steps share one run state, which their policy rules read",
+        tests=_TESTS_HARNESS_MEET,
+    ),
+    Mutant(
+        "harness-after-run-sees-pause",
+        _HARNESS_LOOP,
+        "            if checkpoint is None:\n"
+        "                # Once the output screen has passed the answer, and only for\n",
+        "            if True:\n"
+        "                # Once the output screen has passed the answer, and only for\n",
+        "after_run sees the result a run ends with, once: never a paused run's",
+        tests=_TESTS_HARNESS_MEET,
     ),
     Mutant(
         "hook-langgraph-model-input",

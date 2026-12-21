@@ -11,9 +11,9 @@ so:
   verdicts already recorded, so it can be scored and tuned with the
   [evaluation and optimisation](optimization.md) tools with no adapter.
 
-It is a small loop, not another framework: one agent, your tools (your own
-functions, or an MCP server's), and a model provider, with fallbacks if you
-want them. It is **experimental** in 0.9.0, and its API may change before it is
+It is a small loop, not another framework: one agent (or a few, run as a
+[composition](#composition)), your tools (your own functions, or an MCP
+server's), and a model provider, with fallbacks if you want them. It is **experimental** in 0.9.0, and its API may change before it is
 declared stable. The design, including what is planned next, is in
 [`design/harness.md`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/design/harness.md).
 
@@ -188,8 +188,9 @@ start. See the [security model](security.md) and
 `state`: `agent_id`, `turn`, `messages`, `tool_calls` and `tool_call_count`,
 what untrusted content the run has read: `tainted`, `taint_level` and
 `taint_sources` (see [Taint tracking](#taint-tracking)), and a copy of the
-session's state as `session_state` (see [Session state](#session-state)). A
-rule can use it:
+run's state as `session_state`: the [session's state](#session-state) in a
+session, the state a [checkpoint](#checkpoints) kept for a resumed run, or the
+state a [composition's](#composition) steps share. A rule can use it:
 
 ```python
 from adapt_agent.core import GovernanceGate, PolicyEnforcer
@@ -381,7 +382,9 @@ assert model.requests[0].messages[-1].text == "Hello there."
   `stop_reason="timeout"`, and adds nothing to the conversation.
 - **`after_run` sees every run that returns a result,** whatever its stop
   reason (`max_turns` and `budget` included), and only once the gate has
-  screened the answer. It is given a copy of the result without what the gate
+  screened the answer. A run that [pauses](#pausing-and-resuming) has not
+  ended yet, so `after_run` does not see its paused result: it sees the
+  final result once, when the resume that finishes the run returns it. It is given a copy of the result without what the gate
   kept from view, as [`RunFinished`](#streaming) carries it, and in a stream
   it runs before `RunFinished` is sent. A run that raises, such as one whose
   answer the gate blocked, never reaches it.
@@ -391,6 +394,10 @@ assert model.requests[0].messages[-1].text == "Hello there."
   the caller gets the exception, the trace and the [run log](#run-logs)
   record an error, and a [session](#sessions) keeps its conversation as it
   was. `after_run` does not count against `max_seconds`.
+- **A resumed run does not run `before_run` again:** the run started when it
+  was first given its input, and that input is already in the history it
+  carries on. Each step of a [composition](#composition) is a run of its own,
+  so each step's agent runs its own hooks.
 
 #### Matchers
 
@@ -510,6 +517,12 @@ the run state sees three keys:
   session's taint as it was, along with its conversation. A
   [fork](#forking) starts with the taint of the whole conversation it was cut
   from.
+- **A [paused run](#pausing-and-resuming) carries it.** Its checkpoint keeps
+  the taint and the names of the tools that raised it, and the resume carries
+  on from there.
+- **A [composition](#composition) carries it from step to step,** so a step
+  starts with the taint of every step whose answer it is given, a
+  [recalled](#memory-and-context-providers) note included.
 - **A [sub-agent](#sub-agents) carries it both ways.** It starts with its
   parent's taint, since its task was written by a model that read what the
   parent read. Its own taint, with the names of the tools whose results raised
@@ -598,7 +611,7 @@ print(model.requests[0].system)  # ends "The signed-in user is u1."
 | `turn` | Model calls made so far: `0` for the instructions; for a tool, the call that asked for it. |
 | `usage` | The tokens used so far, as the [budget](#budgets) counts them, [sub-agents'](#sub-agents) included: a copy, so changing it changes nothing. |
 | `cost_usd` | What they cost so far, each call priced for the model that answered it, or `None` when a price is not known. |
-| `state` | The run's state, by reference: in a session's run, a working copy of its [state](#session-state), which the session takes on when the run succeeds; otherwise an empty dict that ends with the run. |
+| `state` | The run's state, by reference: in a session's run, a working copy of its [state](#session-state), which the session takes on when the run succeeds; in a resumed run, the state its [checkpoint](#checkpoints) kept; in a [composition](#composition), the one dict its steps share; otherwise an empty dict that ends with the run. |
 
 - **The model never sees or sets the context.** The parameter is left out of
   the tool's schema and its argument checks, and an argument the model sends
@@ -618,7 +631,8 @@ print(model.requests[0].system)  # ends "The signed-in user is u1."
   deps=...)` and `agent.optimize(rows, deps=...)` give them to every run.
 - **Deps are never recorded.** They stay out of the transcript, the
   `RunResult` and `to_record()`, the events a stream yields, a saved session,
-  the state the gate's policy rules read, the trace, and an evaluation's or a
+  a [checkpoint](#checkpoints) (a resume is given them again), the state the
+  gate's policy rules read, the trace, and an evaluation's or a
   tuning run's reports and files. A tool that puts one in the
   [session state](#session-state) ends the run. What a tool returns
   is another matter: the model is shown it and the run records it, so a tool
@@ -627,8 +641,9 @@ print(model.requests[0].system)  # ends "The signed-in user is u1."
 ### Instructions
 
 `instructions=` takes a function of the `RunContext`, plain or `async`, that
-returns text or `None`. It is called once at the start of each run, after the
-gate has passed the input, and its text is added to the end of the system
+returns text or `None`. It is called once at the start of each run (and of
+each stretch a [resume](#pausing-and-resuming) runs), after the gate has
+passed the input, and its text is added to the end of the system
 prompt for that run: after your `system_prompt`, the skills section and any
 few-shot text, so the part that stays the same from run to run comes first.
 
@@ -663,7 +678,7 @@ few-shot text, so the part that stays the same from run to run comes first.
 | `timeout` | `max_seconds` passed. A tool still running is answered as timed out. |
 | `budget` | The run spent its [budget](#budgets). The tool calls in the reply that spent it were answered without running. |
 | `pause_turn` | The provider paused more than `max_pause_turns` times in a row (default 5). Shorter pauses are resumed automatically. |
-| `awaiting_approval` | The run is waiting for a person: a decision on a call (`approve=DEFER`) or a deferred tool's result. `pending` lists the calls; `agent.resume` carries the run on (see [pausing and resuming](#pausing-and-resuming)). |
+| `awaiting_approval` | The run is waiting for a person: a decision on a call (`approve=DEFER`) or a deferred tool's result. `pending` lists the calls; `agent.resume`, or a session's `resume`, carries the run on (see [pausing and resuming](#pausing-and-resuming)). |
 | `invalid_output` | The agent has an `output_type`, and no answer was accepted within `output_retries` retries (see [typed output](#typed-output)). |
 | `handoff` | A step of a [handoff](#composition) handed the conversation to another agent with a `transfer_to_<agent>` call. Any later calls in that turn were answered without running. |
 | `error` | In a [run log](#run-logs) only: the run raised, so there is no `RunResult`. |
@@ -1079,7 +1094,8 @@ in, and the history only grows.
 A session moves on only when a run succeeds. If the gate blocks the input or
 the answer, a turn is cut off, or a streamed run is left early, the
 conversation stays as it was. Starting a second run while one is going raises
-`SessionBusyError`.
+`SessionBusyError`, and so does sending new input while a run is paused for a
+person (see [a paused run in a session](#a-paused-run-in-a-session)).
 
 A session keeps the full record of each run, streamed or not: `messages`,
 `last` and a saved session hold what the model will read again, including
@@ -1216,7 +1232,8 @@ print(session.state)  # {'tier': 'gold', 'verified': True}
 - **Policy rules read a copy** as `state['session_state']`: every check in a
   session's run is given one, as the state stands then. A key that is not
   there reads as `None`, so write a rule that blocks unless the value is
-  there, as above, and it fails closed. Outside a session it is `{}`.
+  there, as above, and it fails closed. Outside a session it is the run's own
+  state: `{}` for a new run, unless a tool has written to it.
 - **Tools read and write it** as `ctx.state` on their
   [`RunContext`](#dependencies-and-the-run-context). Each run works on a copy,
   held by reference like the deps, which the session takes on when the run
@@ -1225,8 +1242,9 @@ print(session.state)  # {'tier': 'gold', 'verified': True}
   what your own code has established, never a value the model chose, to a key
   a rule relies on. Tools that run concurrently share it, as they share the
   deps. A [sub-agent's](#sub-agents) run uses its parent's state, so the
-  parent's rules hold inside it too. Outside a session, `ctx.state` is an empty
-  dict that ends with the run.
+  parent's rules hold inside it too, and a [composition's](#composition)
+  steps share one. Outside a session, `ctx.state` is an empty dict that ends
+  with the run, or with the run a [resume](#pausing-and-resuming) finishes.
 - **Only what JSON holds**: `None`, booleans, numbers, strings, and lists and
   dicts of them with string keys. The state is checked when a run starts, at
   every check (a value a tool left that JSON cannot hold ends the run with
@@ -1234,7 +1252,9 @@ print(session.state)  # {'tier': 'gold', 'verified': True}
   is saved. So it never holds a dependency; nor should it hold a secret taken
   from one, since it is saved, and policy rules read it.
 - It is not part of a `RunResult`, its record, a run log or the events a
-  stream yields. Change it between runs; `reset()` keeps it.
+  stream yields. A paused run's [checkpoint](#checkpoints) keeps the run's
+  copy, so the run carries on with it when it resumes. Change it between
+  runs; `reset()` keeps it.
 
 ### Forking
 
@@ -1268,7 +1288,9 @@ print(len(session.messages), len(retry.messages))  # 4 4
 - A fork is in no store unless you give a key: `session.fork(key="support-1042-b")`
   keeps it in the same store under that key, saved at once. A key the store
   already holds is refused.
-- A session cannot fork while a run is going (`SessionBusyError`).
+- A session cannot fork while a run is going (`SessionBusyError`). A fork of
+  a session whose run is paused keeps the conversation up to the pause, not
+  the paused run: the session it came from still holds that.
 
 ---
 
@@ -1342,15 +1364,20 @@ What resuming does:
   blocked, and the person's decision stands in for the approver only where the
   gate still asks (its verdict has `approved=True`). A denied call is answered
   as not approved, as a refused call is (`approved=False`).
-- It is the same run: the run id, turns, tool calls, spend and taint carry
-  on, and the result covers all of it. `max_turns`, `max_tool_calls` and the
+- It is the same run: the run id, turns, tool calls, spend, taint and state
+  (`RunContext.state`, which policy rules read as `session_state`) carry on,
+  and the result covers all of it. `max_turns`, `max_tool_calls` and the
   budget cover the whole run; `max_seconds` bounds each stretch on its own, so
   time spent waiting for a person is not counted, and `duration_s` adds up the
   stretches.
 - The agent must be the one that ran it: the same name, offering the tools
   the run waits on (`ValueError` otherwise). Its system prompt, model and
-  instructions are as they are now; the instructions run again, with the
-  `deps=` given to `resume`.
+  instructions are as they are now; the instructions and the
+  [context providers'](#context-providers) `before_run` run again, with the
+  `deps=` given to `resume`, and the gate screens their text again. The
+  [run hooks'](#run-hooks) `before_run` does not: the run has already
+  started. `after_run` (the hooks' and the providers') sees the run once, when
+  it ends, and never a paused result.
 
 A limit reached in the turn that would pause (the tool-call limit, say)
 answers the calls that would wait as not run, and the run ends at the limit
@@ -1420,13 +1447,20 @@ another process, by a new `Agent` built the same way (`agent.resume(record,
 ...)`, or `load_checkpoint` from its own store). **A checkpoint is trusted
 input**, as a saved session is: it holds the conversation as the model wrote
 it, text the gate withheld included (marked, so no copy a resumed run shows
-holds it). Keep it where only your application can write to it. It never
-holds the run's `deps`.
+holds it). Keep it where only your application can write to it. It holds the
+run's state (`RunContext.state`), which must be what JSON holds, as a
+session's must, and never the run's `deps`.
+
+Only a run started with `run`, `arun` or `astream`, or a session's, keeps
+checkpoints. A [sub-agent's](#sub-agents) run and a
+[composition's](#composition) steps keep none, since they cannot be resumed
+on their own.
 
 ### Streams, run logs and traces
 
 An agent that can pause (`approve=DEFER`, or a deferred tool) streams only
-with a checkpoint store; `astream` raises `ValueError` otherwise. The paused
+with a checkpoint store; `agent.astream` raises `ValueError` otherwise (a
+[session's](#a-paused-run-in-a-session) `astream` needs none). The paused
 result in `RunFinished` carries `pending` but no checkpoint, since that holds
 what the gate kept from view: `agent.resume(event.result, ...)` finds the
 paused state in the agent's store by the run's id, and returns its result
@@ -1439,17 +1473,76 @@ the same run id: a paused one has `stop_reason="awaiting_approval"` and a
 of its own: the first's id is the run id, and each resumed stretch's is
 `<run_id>-<n>`, with the run id and `resumed` in its metadata.
 
-A [sub-agent's](#sub-agents) run never pauses. Under `DEFER` (its own or its
+A [sub-agent's](#sub-agents) run, and each step of a
+[composition](#composition), never pauses. Under `DEFER` (its own or its
 parent's), a call its gate asks about is refused, as with no approver, and a
-call to a deferred tool is answered as not run. A [session](#sessions) keeps
-a paused run's messages up to its last finished turn, and `session.last` is
-the paused result, checkpoint included; carry the run on with
-`agent.resume(session.last, ...)`, which does not move the session on.
+call to a deferred tool is answered as not run.
 
 Resume a paused state once. Each resume carries the run on from the state it
 is given, so resuming the same `RunResult` or record twice runs its calls
 twice; a paused result a stream yielded is the exception, since its state is
-found in the store, which a resume updates.
+found in the store, which a resume updates. A [session](#sessions) resumes
+its paused run once for you.
+
+### A paused run in a session
+
+A session's run that pauses moves the session on to where it paused: its
+messages up to the last finished turn, its taint and its state. The session
+holds the paused run, and saves it with the rest when it is in a store, so
+another process can open the session and carry the run on:
+
+```python
+from adapt_agent.core import GovernanceGate, ToolPolicy
+from adapt_agent.harness import DEFER, Agent, MemoryStore, ScriptedProvider, Session, tool
+from adapt_agent.harness.testing import call_tool, reply, tool_calls
+
+
+@tool
+def refund(order_id: str) -> str:
+    """Refund an order."""
+    return f"refunded {order_id}"
+
+
+agent = Agent(
+    model=ScriptedProvider(
+        [
+            tool_calls(call_tool("refund", {"order_id": "1042"}, id="call_1")),
+            reply("Order 1042 is refunded."),
+        ]
+    ),
+    tools=[refund],
+    gate=GovernanceGate(tool_policy=ToolPolicy(require_approval=["refund"])),
+    approve=DEFER,
+)
+store = MemoryStore()
+session = agent.session(store=store, key="support-1042")
+print(session.run("Refund order 1042").stop_reason)  # awaiting_approval
+print([call.name for call in session.pending])  # ['refund']
+
+later = Session.open(store, "support-1042", agent)  # in another process, say
+done = later.resume(decisions={"call_1": True})
+print(done.output, later.pending)  # Order 1042 is refunded. ()
+```
+
+- **Until the run is carried on, the session takes no new input:** `run`,
+  `arun` and `astream` raise `SessionBusyError`, so nothing can skip past the
+  calls a person has yet to decide. Denying every call
+  (`decisions={id: False}`) is how to move on without running them;
+  `reset()` forgets the paused run with the conversation.
+- **`session.resume` and `aresume`** take `decisions=`, `results=` and
+  `deps=`, as `agent.resume` does, and answer exactly `session.pending`.
+  The resumed run works on a copy of the session's state as it is now (the
+  state it paused with, and any change made since), so its policy rules see
+  that, and the session moves on when it ends, or holds the run again if it
+  pauses again. A resume that raises leaves the session paused, so resuming
+  it again answers the calls again.
+- **A streamed session run can pause** without a checkpoint store, since the
+  session keeps the full record; `session.resume` carries it on.
+- `session.last` is the paused result, checkpoint included. Carrying it on
+  with `agent.resume(session.last, ...)` instead leaves the session paused.
+- A run of the session that fails part-way can be carried on with
+  `agent.resume(agent.load_checkpoint(run_id))`, outside the session: the
+  session stays as it was before that run.
 
 ---
 
@@ -1776,7 +1869,12 @@ The two runs are governed and measured as one:
   parent's, so it cannot get round its parent's policy by having none.
 - **Approvals.** A gate `ask` inside the sub-agent goes to its own approver,
   or to its parent's when it was given none. `approve=False` keeps it
-  refusing.
+  refusing. A sub-agent's run cannot [pause](#pausing-and-resuming): under
+  `DEFER` an ask is refused, and a call to a deferred tool is answered as not
+  run.
+- **State.** The sub-agent's run uses its parent's
+  [state](#session-state) (`RunContext.state`), so the parent's policy rules
+  hold inside it, and what its tools write there the parent's checks see.
 - **Spend.** The sub-agent's tokens and cost are added to the parent's as they
   are spent, so they count against the parent's [budget](#budgets) and show
   in the parent's `RunResult` and `RunContext`, whether the sub-agent
@@ -1887,7 +1985,9 @@ on, are [parameters](#the-search-space) of the agent, bounded so that a tuned
 config cannot turn either off, and `OptimizableAgent.apply` and `tuned=` set
 them like any other. The notes live in the `MemorySystem`, in the process's
 memory, for as long as you keep it; when its long-term store is full, it drops
-the least-accessed item, as it always does.
+the least-accessed item, as it always does. They are not kept in a
+[store](#sessions-in-a-store), so they do not outlast the process, and a run
+resumed in another process recalls only what that process's memory holds.
 
 ### Context providers
 
@@ -1900,8 +2000,8 @@ so make it `async` if it does I/O.
 | Method | Called | Gives |
 |---|---|---|
 | `tools()` | once, when the agent is built | tools (or functions) to add to the agent's |
-| `before_run(ctx)` | at the start of each run, with its `RunContext` | text for the end of the system prompt, or `None` |
-| `after_run(ctx, result)` | once the gate has passed the run's answer | `None` |
+| `before_run(ctx)` | at the start of each run, and of each stretch a [resume](#pausing-and-resuming) runs, with its `RunContext` | text for the end of the system prompt, or `None` |
+| `after_run(ctx, result)` | once the gate has passed the run's answer: for a run that pauses, once, when its resume ends it | `None` |
 | `parameters(prefix)` | by `Agent.parameters()` | its tunable settings, each named `prefix` + `.<setting>` |
 
 ```python
@@ -1947,7 +2047,8 @@ print(model.requests[0].system.splitlines()[-1])  # The user is on the pro plan.
   [sub-agent](#sub-agents).
 - **`after_run` is given a copy of the result,** as an
   [`after_run` hook](#run-hooks) is, and runs before the `after_run` hooks. It
-  sees only runs that return a result, and cannot change it.
+  sees only runs that return a result, never a paused one, and cannot change
+  it.
 - **Failures fail closed.** A `tools()` that raises or gives something that is
   not a tool stops the agent being built. A `before_run` or `after_run` that
   raises (or an `after_run` that returns anything but `None`) ends the run
@@ -2051,7 +2152,15 @@ A composition's run is governed and measured as one, on the same footing as a
   input, so its gate's input check screens it.
 - **Approvals.** An `ask` in a step goes to its agent's approver, or to the
   composition's `approve=` when the agent was given none. `approve=False` on
-  an agent keeps it refusing.
+  an agent keeps it refusing. A step cannot [pause](#pausing-and-resuming),
+  so it fails closed: under an agent's `approve=DEFER` an ask is refused
+  (never passed on to the composition's approver), a call to a deferred tool
+  is answered as not run, and the composition's own `approve=` does not take
+  `DEFER`.
+- **State.** The steps of one composition run share one
+  [run state](#session-state) (`RunContext.state`), which starts empty for
+  each run of the composition, so what one step's tools establish, a later
+  step's policy rules see.
 - **Spend and time.** Every step's tokens and cost, its sub-agents' included,
   are added to the composition's as they are spent. The composition's
   `budget=` and `max_seconds=` bound every step as it runs, on top of each
@@ -2121,7 +2230,9 @@ print(len(polish.run("a draft").steps))  # 3
 Tuning a whole composition in one call, as `agent.optimize()` tunes an agent,
 is not there yet. A composition's steps are agents, not other compositions.
 Compositions are not streamed, checkpointed or paused, and keep no run log of
-their own (each agent's run log records its runs).
+their own (each agent's run log records its runs). An agent's `checkpoints=`
+store keeps nothing for a step, since a step alone could not carry the
+composition on.
 
 ---
 
@@ -2542,6 +2653,19 @@ all with the GenAI semantic conventions' attributes (Gemini's calls are
 
 ## Not yet available
 
-Planned, and listed in the design's roadmap: runs that pause for approval and
-resume, with checkpoints and session stores (M6), and governed composition of
-several agents, with run-level hooks and memory (M7).
+Planned, and listed in the design's roadmap:
+
+- pausing and checkpoints through sub-agents and compositions: today a
+  sub-agent's run and a composition's steps cannot pause (an ask under
+  `DEFER` is refused, and a deferred tool is answered as not run), and a
+  composition keeps no checkpoints;
+- tuning a composition as one optimisation target through `AgentWorkflow`,
+  in one call, as `agent.optimize()` tunes an agent;
+- the three-agent example;
+- streaming a resumed run, and streaming a composition, with run logs of its
+  own;
+- compositions nested as steps of other compositions;
+- carrying a session's failed run on back into its session (today
+  `agent.resume(agent.load_checkpoint(run_id))` carries it on outside the
+  session);
+- a `Memory` kept in a store, so its notes outlast the process.

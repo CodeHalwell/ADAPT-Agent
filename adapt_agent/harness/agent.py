@@ -98,10 +98,11 @@ class Agent:
         instructions: A function of the run's
             :class:`~adapt_agent.harness.run_context.RunContext` (plain or
             ``async``) returning text or ``None``, called at the start of each
-            run, once the input has passed the gate. Its text goes through the
-            gate's input check, then is added to the end of the system prompt
-            for that run. It is code, so it is not tuned: :attr:`system_prompt`
-            stays the tunable text.
+            run (and of each stretch a :meth:`resume` runs), once the input
+            has passed the gate. Its text goes through the gate's input check,
+            then is added to the end of the system prompt for that run. It is
+            code, so it is not tuned: :attr:`system_prompt` stays the tunable
+            text.
         few_shot: Example turns placed before the conversation (messages, or
             ``{"role", "content"}`` mappings), or a text block of examples
             appended to the system prompt.
@@ -124,10 +125,11 @@ class Agent:
             objects (see :mod:`adapt_agent.harness.context_providers`), such as
             a :class:`~adapt_agent.harness.memory.Memory`, run in order. Their
             tools join the agent's own as the agent's copies; the text each
-            returns at the start of a run is added to the end of that run's
-            system prompt, after the ``instructions``' text, once the gate's
-            input check has passed it; each is called with a copy of the
-            run's result; and their settings are parameters under
+            returns at the start of a run (and of each resumed stretch) is
+            added to the end of that run's system prompt, after the
+            ``instructions``' text, once the gate's input check has passed it;
+            each is called with a copy of the run's result once the run ends
+            (never with a paused one); and their settings are parameters under
             ``<name>.<provider>.*``. Each needs a name of its own.
         output_type: The type of the answer (see
             :mod:`adapt_agent.harness.output`): a dataclass, ``TypedDict``,
@@ -156,8 +158,9 @@ class Agent:
             ``False`` to refuse them (the default, failing closed), or
             :data:`~adapt_agent.harness.resume.DEFER` to pause the run until a
             person decides (see :mod:`adapt_agent.harness.resume`). Run as a
-            sub-agent, an agent left at ``None`` asks its parent's approver;
-            ``False`` keeps refusing. A sub-agent's run never pauses, so under
+            sub-agent, an agent left at ``None`` asks its parent's approver,
+            and as a composition's step, the composition's; ``False`` keeps
+            refusing. A sub-agent's run, or a step's, never pauses, so under
             ``DEFER`` its asks are refused.
         on_block: ``"continue"`` (the default) tells the model a call was
             refused or a result withheld, and lets it choose another route;
@@ -166,9 +169,10 @@ class Agent:
             block.
         hooks: :class:`~adapt_agent.harness.hooks.Hooks` (one or several, run
             in order): your code before, after and around each model call and
-            tool call, and at the start and end of each run. They run ahead of
-            the gate's checks, so the gate checks what they produce (see
-            :mod:`adapt_agent.harness.hooks`).
+            tool call, and at the start and end of each run (a resumed run
+            does not start again, and ``after_run`` sees only its final
+            result). They run ahead of the gate's checks, so the gate checks
+            what they produce (see :mod:`adapt_agent.harness.hooks`).
         observer: An :class:`~adapt_agent.observability.AgentObserver`; each
             run gets an ``invoke_agent`` trace and each tool call an
             ``execute_tool`` span. Run as a sub-agent, an agent without one
@@ -180,8 +184,9 @@ class Agent:
         checkpoints: A :class:`~adapt_agent.harness.stores.Store` that each
             run keeps its state in, under ``"checkpoints/<run_id>"``, at each
             turn boundary and when it pauses, so that :meth:`resume` can carry
-            it on (see :mod:`adapt_agent.harness.resume`). ``None`` (the
-            default): none are kept.
+            it on (see :mod:`adapt_agent.harness.resume`). Only a top-level
+            run keeps them: none are kept for a run as a sub-agent or a
+            composition's step. ``None`` (the default): none are kept.
         retry: A :class:`~adapt_agent.optimization.retry.RetryPolicy` for model
             calls: an error it calls transient (a rate limit, an overloaded or
             unreachable server) is retried with its backoff. ``None`` (the

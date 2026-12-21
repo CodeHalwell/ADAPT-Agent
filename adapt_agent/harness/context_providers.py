@@ -12,11 +12,15 @@ overriding one method of :class:`ContextProvider`:
 * ``before_run(ctx)``: text for this run's system prompt, given the run's
   :class:`~adapt_agent.harness.run_context.RunContext`. It is added the way
   the agent's ``instructions`` text is: once the gate's input check has passed
-  it, at the end of the system prompt, after the instructions' text.
+  it, at the end of the system prompt, after the instructions' text. A run
+  that paused and is resumed calls it again for each resumed stretch, as it
+  does the instructions, since the system prompt is built afresh.
 * ``after_run(ctx, result)``: called with a copy of the run's
   :class:`~adapt_agent.harness.result.RunResult` once the gate's output check
   has passed the answer, without what the gate kept from view (as a stream's
-  :class:`~adapt_agent.harness.events.RunFinished` carries it).
+  :class:`~adapt_agent.harness.events.RunFinished` carries it). A run that
+  pauses has not ended: its paused result is not passed on, and the final
+  result is, once, when the resume that finishes the run returns it.
 * ``parameters(prefix)``: the provider's tunable settings, which
   :meth:`Agent.parameters <adapt_agent.harness.Agent.parameters>` lists under
   ``<name>.<provider>.*``.

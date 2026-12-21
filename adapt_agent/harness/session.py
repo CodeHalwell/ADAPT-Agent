@@ -61,6 +61,18 @@ session takes on when the run succeeds.
 
 :meth:`Session.fork` starts a new session from the conversation so far, or
 from an earlier point in it.
+
+**A paused run** (see :mod:`adapt_agent.harness.resume`): when a run pauses
+for a person (``stop_reason="awaiting_approval"``), the session moves on to
+where it paused -- its messages up to the last finished turn, its taint and
+its state -- and holds the paused run, in :attr:`Session.pending` and, for a
+session in a store or a saved one, in what is saved. Until the run is carried
+on with :meth:`Session.resume`, the session takes no new input: a run raises
+:class:`SessionBusyError`, so nothing can skip past the calls a person has yet
+to decide. The resumed stretch works on a copy of :attr:`Session.state`, as
+every run of the session does, and the session moves on as it ends (or pauses
+again). Denying every call (``decisions={id: False}``) is how to move on
+without running them.
 """
 
 from __future__ import annotations
@@ -78,7 +90,8 @@ from adapt_agent.core.messages import Message, ToolUseBlock, messages_from_dicts
 from adapt_agent.harness import loop
 from adapt_agent.harness._redaction import restore, to_marks
 from adapt_agent.harness.events import Event
-from adapt_agent.harness.result import RunResult
+from adapt_agent.harness.result import PendingCall, RunResult
+from adapt_agent.harness.resume import AWAITING_APPROVAL, Checkpoint
 from adapt_agent.harness.stores import Store, check_key, json_copy
 from adapt_agent.harness.taint import CLEAN, Carried, from_data, to_data
 
@@ -95,7 +108,8 @@ _STATE = "session.state"
 
 
 class SessionBusyError(RuntimeError):
-    """A run was started while the session's previous run was still going."""
+    """A run was started while the session's previous run was still going:
+    running, or paused for a person (see :meth:`Session.resume`)."""
 
 
 class SessionSaveError(RuntimeError):
@@ -144,6 +158,8 @@ class Session:
         # The store the session is kept in, and its key there (see open).
         self._store: Store | None = None
         self._key: str | None = None
+        # The run the session holds paused, waiting for a person (see resume).
+        self._paused: Checkpoint | None = None
 
     def __repr__(self) -> str:
         where = "" if self._key is None else f", key={self._key!r}"
@@ -158,6 +174,12 @@ class Session:
     def last(self) -> RunResult | None:
         """The most recent successful run's result, or ``None``."""
         return self._last
+
+    @property
+    def pending(self) -> tuple[PendingCall, ...]:
+        """The calls the session's paused run waits on, in call order; empty
+        when no run is paused. Answer them with :meth:`resume`."""
+        return () if self._paused is None else self._paused.pending
 
     @property
     def state(self) -> dict[str, Any]:
@@ -190,7 +212,8 @@ class Session:
     def reset(self) -> None:
         """Forget the conversation and start a new one.
 
-        The state is kept; clear it with ``session.state.clear()``. A session
+        A paused run is forgotten with it, its calls never answered. The
+        state is kept; clear it with ``session.state.clear()``. A session
         in a store saves the new conversation; if that fails, it stays as it
         was and :class:`SessionSaveError` is raised.
         """
@@ -200,6 +223,7 @@ class Session:
             self._messages = ()
             self._last = None
             self._taint = CLEAN
+            self._paused = None
 
     # -- running ----------------------------------------------------------------
 
@@ -209,6 +233,8 @@ class Session:
         session never keeps or saves them.
 
         Raises:
+            SessionBusyError: Another run of the session is going, or one is
+                paused (see :meth:`resume`).
             SessionSaveError: The session is in a store, and saving it after
                 the run failed; the session has not moved on.
         """
@@ -216,6 +242,7 @@ class Session:
         from adapt_agent.harness.agent import _run_to_completion
 
         with self._busy():
+            self._not_paused()
             working = _checked_state(self._state)
             return self._keep(
                 _run_to_completion(
@@ -235,6 +262,7 @@ class Session:
     async def arun(self, input_data: Any, *, deps: Any = None) -> RunResult:
         """Async twin of :meth:`run`."""
         with self._busy():
+            self._not_paused()
             working = _checked_state(self._state)
             return self._keep(
                 await loop.run(
@@ -257,8 +285,10 @@ class Session:
         Closing the stream early cancels the run, and the session is free
         again only once the run has stopped. A session in a store is saved
         before ``RunFinished`` is yielded; if that fails,
-        :class:`SessionSaveError` is raised from the loop instead."""
+        :class:`SessionSaveError` is raised from the loop instead. A run
+        that pauses is held as :meth:`run` holds one, with its full record."""
         with self._busy():
+            self._not_paused()
             working = _checked_state(self._state)
             # Closed here, inside the lock: left to the garbage collector, the
             # run would carry on (its tools included) after the lock was free.
@@ -276,6 +306,91 @@ class Session:
                 async for event in events:
                     yield event
 
+    def resume(
+        self,
+        *,
+        decisions: Mapping[str, bool] | None = None,
+        results: Mapping[str, Any] | None = None,
+        deps: Any = None,
+    ) -> RunResult:
+        """Carry on the session's paused run, and wait for the result; see
+        :meth:`Agent.resume <adapt_agent.harness.Agent.resume>`.
+
+        ``decisions`` and ``results`` must answer exactly :attr:`pending`. The
+        run carries on with a copy of :attr:`state`, as every run of the
+        session does: the state the run paused with, and any change made to it
+        since. The session moves on when the resumed run ends, as it does after
+        any run, or holds the run again if it pauses again. If the resume
+        raises, the session is left as it was, still paused: resuming it again
+        answers its calls again.
+
+        Raises:
+            ValueError: No run of the session is paused, or ``decisions`` and
+                ``results`` do not answer exactly the calls it waits on.
+                Nothing has run.
+            SessionBusyError: Another run of the session is going.
+            SessionSaveError: As for :meth:`run`.
+        """
+        # Imported here: the agent module imports this one.
+        from adapt_agent.harness.agent import _run_to_completion
+
+        with self._busy():
+            paused = self._held()
+            working = _checked_state(self._state)
+            return self._keep(
+                _run_to_completion(
+                    lambda: loop.resume(
+                        self.agent,
+                        paused,
+                        decisions=decisions,
+                        results=results,
+                        sync_model=True,
+                        deps=deps,
+                        run_state=working,
+                    )
+                ),
+                working,
+            )
+
+    async def aresume(
+        self,
+        *,
+        decisions: Mapping[str, bool] | None = None,
+        results: Mapping[str, Any] | None = None,
+        deps: Any = None,
+    ) -> RunResult:
+        """Async twin of :meth:`resume`."""
+        with self._busy():
+            paused = self._held()
+            working = _checked_state(self._state)
+            return self._keep(
+                await loop.resume(
+                    self.agent,
+                    paused,
+                    decisions=decisions,
+                    results=results,
+                    sync_model=False,
+                    deps=deps,
+                    run_state=working,
+                ),
+                working,
+            )
+
+    def _not_paused(self) -> None:
+        """Refuse new input while a run is paused: its calls come first."""
+        if self._paused is not None:
+            names = ", ".join(repr(call.name) for call in self._paused.pending)
+            raise SessionBusyError(
+                f"this session's last run is paused, waiting on call(s) to {names}; carry it "
+                "on with session.resume(decisions=..., results=...) before sending more"
+            )
+
+    def _held(self) -> Checkpoint:
+        """The paused run to resume; ``ValueError`` if there is none."""
+        if self._paused is None:
+            raise ValueError("this session has no paused run to resume")
+        return self._paused
+
     def _busy(self) -> _Held:
         if not self._lock.acquire(blocking=False):
             raise SessionBusyError(
@@ -285,21 +400,24 @@ class Session:
         return _Held(self._lock)
 
     def _keep(self, result: RunResult, working: dict[str, Any]) -> RunResult:
-        """Move the session on to the end of a successful run.
+        """Move the session on to the end of a successful run, or to where a
+        paused run stopped, holding it to resume.
 
         ``working`` is the run's copy of the state, as its tools left it. It
         is checked first, then a session in a store is saved; only then does
         the session take on the run, so it never holds what the store does not.
         """
         state = _checked_state(working)  # a tool may have left a value JSON cannot hold
+        paused = _paused_in(result)
         if self._store is not None:
             carried = (result.taint_level, tuple(result.taint_sources))
-            self._put(self._data(tuple(result.messages), carried, state), result)
+            self._put(self._data(tuple(result.messages), carried, state, paused), result)
         self._messages = tuple(result.messages)
         self._last = result
         self._taint = (result.taint_level, tuple(result.taint_sources))
         self._state.clear()
         self._state.update(state)
+        self._paused = paused
         return result
 
     # -- forking ------------------------------------------------------------------
@@ -368,18 +486,25 @@ class Session:
         to go on leaving out once the session is loaded again. ``taint`` is
         the conversation's taint level and its sources, by tool name; it is
         left out while that is unknown (see the module docs). ``state`` is
-        the session's state, left out while it is empty.
+        the session's state, left out while it is empty. ``paused`` is the
+        checkpoint record of a run the session holds paused (see
+        :meth:`resume`), left out when there is none.
 
         Raises:
             TypeError: The state holds a value JSON cannot (``ValueError``
                 for a number that is not finite).
         """
-        return self._data(self._messages, self._taint, _checked_state(self._state))
+        return self._data(self._messages, self._taint, _checked_state(self._state), self._paused)
 
     def _data(
-        self, messages: Sequence[Message], taint: Carried | None, state: dict[str, Any]
+        self,
+        messages: Sequence[Message],
+        taint: Carried | None,
+        state: dict[str, Any],
+        paused: Checkpoint | None = None,
     ) -> dict[str, Any]:
-        """:meth:`to_dict` for these messages, taint and (checked) state."""
+        """:meth:`to_dict` for these messages, taint, (checked) state and
+        paused run."""
         data: dict[str, Any] = {
             "format": SESSION_FORMAT,
             "version": SESSION_VERSION,
@@ -394,6 +519,8 @@ class Session:
             data["taint"] = to_data(taint)
         if state:
             data["state"] = state
+        if paused is not None:
+            data["paused"] = paused.to_record()
         return data
 
     @classmethod
@@ -420,11 +547,18 @@ class Session:
             state = _checked_state(state)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"a saved session's state is malformed: {exc}") from exc
+        paused = None
+        if "paused" in data:
+            try:
+                paused = Checkpoint(data["paused"])
+            except ValueError as exc:
+                raise ValueError(f"a saved session's paused run is malformed: {exc}") from exc
         restored = [Message.from_dict(item) for item in messages]
         restore(restored, data.get("hidden", []))
         session = cls(agent, messages=restored, state=state)
         if "taint" in data:
             session._taint = from_data(data["taint"])
+        session._paused = paused
         return session
 
     def save(self, path: str | os.PathLike[str] | None = None) -> None:
@@ -512,6 +646,16 @@ class Session:
                 f"moved on: {type(exc).__name__}: {exc}",
                 result,
             ) from exc
+
+
+def _paused_in(result: RunResult) -> Checkpoint | None:
+    """The paused run ``result`` holds, for the session to hold; ``None`` for
+    a run that ended."""
+    if result.stop_reason != AWAITING_APPROVAL:
+        return None
+    if result.checkpoint is None:  # never so for the full record a session keeps
+        raise ValueError("a paused run's result without its checkpoint cannot be held")
+    return result.checkpoint
 
 
 def _checked_state(state: Mapping[str, Any] | None) -> dict[str, Any]:

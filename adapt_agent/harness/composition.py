@@ -45,6 +45,11 @@ sub-agent's run (see :mod:`adapt_agent.harness.subagents`):
   step's ``invoke_agent`` trace sits under it. A step whose agent has no
   observer of its own uses the composition's.
 * **Deps** go to every step, by reference, and are never recorded.
+* **State.** The steps share one run state (:attr:`RunContext.state
+  <adapt_agent.harness.run_context.RunContext.state>`), as a sub-agent shares
+  its parent's: a later step's tools, and its policy rules (as
+  ``state["session_state"]``), see what an earlier step's tools wrote there.
+  It starts empty and is not kept once the run ends.
 
 **Steering is done with tool calls.** A handoff's ``transfer_to_<agent>`` and a
 loop's ``exit_loop`` are tools the composition offers its steps (see
@@ -73,7 +78,12 @@ parameters=composition.parameters())`` can apply a config to them.
 
 A step is a harness ``Agent``; a composition is not a step of another
 composition. Compositions are not checkpointed or paused, and keep no run log
-of their own (each agent's own run log still records its runs).
+of their own (each agent's own run log still records its runs). A step's run
+cannot pause either, as a sub-agent's cannot (see
+:mod:`adapt_agent.harness.resume`): under ``approve=DEFER`` its asks are
+refused, a call to a deferred tool is answered as not run, and an agent's
+``checkpoints=`` store keeps nothing for a step, since a step alone could not
+carry the composition on.
 """
 
 from __future__ import annotations
@@ -830,6 +840,11 @@ class _CompositionRun:
         )
         #: The composition's own limit that stopped it between steps, if any.
         self.stopped: str | None = None
+        #: The run's state (see RunContext.state), shared by every step, as a
+        #: sub-agent shares its parent's: what a step's tools write there, a
+        #: later step's tools and policy rules read. It starts empty and is
+        #: kept nowhere once the run ends.
+        self.state: dict[str, Any] = {}
 
     async def execute(self, input_data: Any) -> CompositionResult:
         composition = self.composition
@@ -867,6 +882,7 @@ class _CompositionRun:
             gate=self.composition._base_gate,
             observer=self.observer,
             span_id=self.run_id if self.observer is not None else None,
+            state=self.state,
         )
 
     async def step(

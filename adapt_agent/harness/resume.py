@@ -47,10 +47,26 @@ What resuming does:
 * ``max_turns``, ``max_tool_calls`` and the budget cover the whole run, across
   every resume. ``max_seconds`` bounds each stretch of it on its own: time
   spent waiting for a person is not counted.
+* The run has already started, so its ``before_run`` hooks are not called
+  again; the instructions and the context providers' ``before_run`` are, for
+  each stretch, and the gate screens their text again. ``after_run`` (the
+  hooks' and the providers') never sees a paused result, only the final one,
+  once.
+
+**Who can pause.** Only a top-level run: a sub-agent's run, or a
+composition's step, cannot be carried on alone, so under ``DEFER`` its asks
+are refused, a call to a deferred tool is answered as not run, and it keeps no
+checkpoints. A session holds a run of its own that pauses, and takes no new
+input until :meth:`Session.resume <adapt_agent.harness.session.Session.resume>`
+carries it on.
 
 **A checkpoint is trusted input.** It holds the conversation as the model
 wrote it (the replay record a saved session keeps, text the gate withheld
 included), so keep a store where only your application can write to it. It
+holds the run's state (:attr:`RunContext.state
+<adapt_agent.harness.run_context.RunContext.state>`, a session's working copy
+of :attr:`Session.state <adapt_agent.harness.session.Session.state>`), which
+JSON can hold, so a resumed run's tools and policy rules carry on with it. It
 never holds the run's ``deps``.
 """
 
@@ -66,7 +82,7 @@ from adapt_agent.core.governance import ToolDecision
 from adapt_agent.core.messages import Message, ToolResultBlock, ToolUseBlock, block_from_dict
 from adapt_agent.harness._redaction import restore, to_marks
 from adapt_agent.harness.result import APPROVAL, DEFERRED, GateVerdict, PendingCall, Summary
-from adapt_agent.harness.stores import check_key, decode, encode
+from adapt_agent.harness.stores import check_key, decode, encode, json_copy
 from adapt_agent.harness.taint import Carried, from_data, to_data
 from adapt_agent.harness.tools import to_jsonable
 from adapt_agent.optimization.extractors import ToolCall
@@ -196,6 +212,8 @@ class State:
     taint: Carried
     duration_s: float
     stretch: int
+    #: The run's state (RunContext.state), as JSON data.
+    state: dict[str, Any] = dataclasses.field(default_factory=dict)
     paused: Paused | None = None
 
 
@@ -251,6 +269,9 @@ def to_record(state: State) -> dict[str, Any]:
         "taint": to_data(state.taint),
         "duration_s": state.duration_s,
         "stretch": state.stretch,
+        # Checked to hold only what JSON can: a run whose state holds anything
+        # else (a dependency, say) fails rather than keep it.
+        "state": json_copy(state.state, "the run's state"),
     }
     paused = state.paused
     if paused is not None:
@@ -377,6 +398,7 @@ def _read(record: Mapping[str, Any]) -> State:
         taint=from_data(record["taint"]),
         duration_s=float(duration),
         stretch=_count(record["stretch"], "stretch"),
+        state=_run_state(record["state"]),
     )
     if state.kept > len(messages):
         raise ValueError("the checkpoint keeps more example turns than it has messages")
@@ -720,6 +742,13 @@ def _flag(value: Any, label: str) -> bool:
     if type(value) is not bool:
         raise ValueError(f"the checkpoint's {label} must be true or false")
     return value
+
+
+def _run_state(value: Any) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError("the checkpoint's state must be a mapping")
+    state: dict[str, Any] = json_copy(dict(value), "the checkpoint's state")
+    return state
 
 
 def _number(value: Any) -> bool:
