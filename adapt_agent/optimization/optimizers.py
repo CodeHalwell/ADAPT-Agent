@@ -2095,7 +2095,8 @@ class Optimizer:
         with row_guard(guard):
             report = self.harness.evaluate(target, dataset)
         if guard.rows == 0:
-            budget.account(report)
+            with budget.lock:  # candidates measured in parallel share one budget
+                budget.account(report)
         return report
 
     # -- parallel candidates -----------------------------------------------------------
@@ -2136,69 +2137,21 @@ class Optimizer:
         draw) with evaluation caching on; anything that cannot be prepared
         here is simply measured in the ordinary way afterwards.
         """
-        if (
-            getattr(self, "agent_factory", None) is None
-            or self._fresh_measurements()
-            or getattr(self, "_eval_cache", None) is None
-            or not getattr(self, "cache_evaluations", False)
-        ):
+        if not self._can_prefetch():
             return
-        room = self.max_evals - len(state.history)
-        jobs: list[tuple[dict[str, Any], dict[str, Any]]] = []
-        seen: set[str] = set()
-        # The live agent is left exactly as it was found. Proposers read the
-        # agent's current values, so a prefetch that moved them would send a
-        # search down a different path than the serial one it must reproduce.
+        # Proposers read the live agent's values, so it is left exactly as it was found.
         entry = target.snapshot()
         try:
-            for config in configs:
-                if len(jobs) >= room:
-                    break
-                try:
-                    target.restore(self._current_baseline)
-                    if config:
-                        target.apply(config)
-                except (ParameterWriteError, ConfigApplyError):
-                    continue  # recorded as a failed candidate when its turn comes
-                key = self._cache_key(target, dataset)
-                if key is None or key in seen or self._cached_report(target, dataset) is not None:
-                    continue
-                seen.add(key)
-                jobs.append((config, target.snapshot()))
+            jobs = self._prefetch_jobs(
+                target, configs, dataset, self.max_evals - len(state.history)
+            )
         finally:
             target.restore(entry)
         if len(jobs) < 2:
             return
         workers = self._worker_agents(target)
-        before = entry
-        idle: queue.SimpleQueue[OptimizableAgent] = queue.SimpleQueue()
-        for worker in workers:
-            idle.put(worker)
-        budget = getattr(self, "_budget", None)
-
-        def measure(live_state: dict[str, Any]) -> EvaluationReport | None:
-            worker = idle.get()
-            try:
-                worker.restore(live_state)
-                if budget is None:
-                    return self.harness.evaluate(worker, dataset)
-                guard = _PassGuard(budget)
-                with row_guard(guard):
-                    report = self.harness.evaluate(worker, dataset)
-                if guard.rows == 0:
-                    with budget.lock:
-                        budget.account(report)
-                return report
-            except _BudgetStop:
-                return None
-            except (ParameterWriteError, ConfigApplyError):
-                return None
-            finally:
-                idle.put(worker)
-
-        with ThreadPoolExecutor(max_workers=len(workers)) as pool:
-            reports = list(pool.map(measure, [live for _, live in jobs]))
-        if any(not same(before[name], value) for name, value in target.snapshot().items()):
+        reports = self._measure_on(workers, [live for _, live in jobs], dataset)
+        if any(not same(entry[name], value) for name, value in target.snapshot().items()):
             raise ValueError(
                 "agent_factory returned an agent that shares state with the one being "
                 "optimized: writing a candidate to a copy changed the original. Each call "
@@ -2206,14 +2159,68 @@ class Optimizer:
             )
         try:
             for (config, _), report in zip(jobs, reports, strict=True):
-                if report is None:
-                    continue
-                target.restore(self._current_baseline)
-                if config:
-                    target.apply(config)
-                self._store_report(target, dataset, report)
+                if report is not None:
+                    apply_over(target, self._current_baseline, config)
+                    self._store_report(target, dataset, report)
         finally:
             target.restore(entry)
+
+    def _can_prefetch(self) -> bool:
+        """Whether candidates may be measured ahead: copies, cached, deterministic."""
+        return not (
+            getattr(self, "agent_factory", None) is None
+            or self._fresh_measurements()
+            or getattr(self, "_eval_cache", None) is None
+            or not getattr(self, "cache_evaluations", False)
+        )
+
+    def _prefetch_jobs(
+        self,
+        target: OptimizableAgent,
+        configs: Sequence[dict[str, Any]],
+        dataset: GoldenDataset,
+        room: int,
+    ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        """The candidates worth measuring ahead, each with the agent state it writes."""
+        jobs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        seen: set[str] = set()
+        for config in configs:
+            if len(jobs) >= room:
+                break
+            try:
+                apply_over(target, self._current_baseline, config)
+            except (ParameterWriteError, ConfigApplyError):
+                continue  # recorded as a failed candidate when its turn comes
+            key = self._cache_key(target, dataset)
+            if key is None or key in seen or self._cached_report(target, dataset) is not None:
+                continue
+            seen.add(key)
+            jobs.append((config, target.snapshot()))
+        return jobs
+
+    def _measure_on(
+        self,
+        workers: list[OptimizableAgent],
+        states: list[dict[str, Any]],
+        dataset: GoldenDataset,
+    ) -> list[EvaluationReport | None]:
+        """One pass per agent state, each on whichever worker is free (``None``: not run)."""
+        idle: queue.SimpleQueue[OptimizableAgent] = queue.SimpleQueue()
+        for worker in workers:
+            idle.put(worker)
+
+        def run_on_idle_worker(live_state: dict[str, Any]) -> EvaluationReport | None:
+            worker = idle.get()
+            try:
+                worker.restore(live_state)
+                return self._evaluate_pass(worker, dataset)
+            except (_BudgetStop, ParameterWriteError, ConfigApplyError):
+                return None
+            finally:
+                idle.put(worker)
+
+        with ThreadPoolExecutor(max_workers=len(workers)) as pool:
+            return list(pool.map(run_on_idle_worker, states))
 
     # -- constraints -----------------------------------------------------------------
 
@@ -4029,8 +4036,7 @@ class _SearchState:
     best_report: EvaluationReport | None
     baseline_snapshot: dict[str, Any]
     history: list[Trial]
-    #: Per-row scores of the current best (averaged over repeats when there
-    #: were any); ``None`` when unknown, and then derived from ``best_report``.
+    #: Per-row scores of the best (averaged over repeats); ``None``: taken from ``best_report``.
     best_rows: list[float | None] | None = None
 
 
@@ -4131,31 +4137,58 @@ class GridSearchOptimizer(Optimizer):
         first_pass = True
         while any(pending.values()):
             for position, name in enumerate(order):
-                queue = pending[name]
+                untried = pending[name]
                 remaining = self.max_evals - len(state.history)
                 if remaining <= 0 or self._out_of_budget(state):
                     return
-                if not queue:
+                if not untried:
                     continue
-                if first_pass:
-                    knobs_left = sum(1 for n in order[position:] if pending[n])
-                    chosen = spread(len(queue), max(1, remaining // knobs_left))
-                else:
-                    chosen = list(range(len(queue)))
-                self._prefetch(
-                    target,
-                    state,
-                    [{**state.best_config, name: queue[index]} for index in chosen],
-                    dataset,
-                )
-                for index in chosen:
-                    if self._out_of_budget(state):
-                        return
-                    config = dict(state.best_config)
-                    config[name] = queue[index]
-                    self._trial(target, state, config, dataset)
-                pending[name] = [v for i, v in enumerate(queue) if i not in set(chosen)]
+                chosen = self._picks(pending, order, position, remaining, first_pass=first_pass)
+                if not self._sweep_knob(target, dataset, state, name, [untried[i] for i in chosen]):
+                    return
+                picked = set(chosen)
+                pending[name] = [v for i, v in enumerate(untried) if i not in picked]
             first_pass = False
+
+    @staticmethod
+    def _picks(
+        pending: dict[str, list[Any]],
+        order: list[str],
+        position: int,
+        remaining: int,
+        *,
+        first_pass: bool,
+    ) -> list[int]:
+        """Which untried values of ``order[position]`` to try now, by index.
+
+        The first pass gives every knob still pending a fair share of
+        ``remaining``, spread evenly across its values; later passes take all.
+        """
+        untried = pending[order[position]]
+        if not first_pass:
+            return list(range(len(untried)))
+        knobs_left = sum(1 for n in order[position:] if pending[n])
+        return spread(len(untried), max(1, remaining // knobs_left))
+
+    def _sweep_knob(
+        self,
+        target: OptimizableAgent,
+        dataset: GoldenDataset,
+        state: _SearchState,
+        name: str,
+        values: list[Any],
+    ) -> bool:
+        """Try each of ``values`` for ``name`` on the best so far; ``False`` once out of budget."""
+        self._prefetch(
+            target, state, [{**state.best_config, name: value} for value in values], dataset
+        )
+        for value in values:
+            if self._out_of_budget(state):
+                return False
+            config = dict(state.best_config)
+            config[name] = value
+            self._trial(target, state, config, dataset)
+        return True
 
 
 class RandomSearchOptimizer(Optimizer):
@@ -4173,13 +4206,16 @@ class RandomSearchOptimizer(Optimizer):
     def _search(
         self, target: OptimizableAgent, dataset: GoldenDataset, state: _SearchState
     ) -> None:
+        """Try seeded random configurations, each distinct one once.
+
+        Every draw comes from the seeded RNG and none depends on a score, so
+        they are all made up front: the sequence is the one a draw-then-
+        evaluate loop produces, and with ``agent_factory`` the distinct ones
+        can be measured side by side before being read back in order.
+        """
         bind_baseline(self, state.baseline_snapshot)
         if not target.search_space.optimizable():
             return
-        # Every draw comes from the seeded RNG and none depends on a score,
-        # so they are all made up front: the sequence is the one a draw-then-
-        # evaluate loop produces, and with ``agent_factory`` the distinct ones
-        # can be measured side by side before being read back in order.
         seen: set[str] = set()
         draws: list[dict[str, Any]] = []
         for _ in range(self.max_evals):
@@ -4267,8 +4303,7 @@ class CoordinateAscentOptimizer(Optimizer):
         supporting = proposers_for(param, self.proposers)
         if not supporting:
             return []
-        # Build candidates from every supporting proposer, using the
-        # current best report so failure-driven proposers see live errors.
+        # The current best report lets failure-driven proposers see live errors.
         ctx = self._proposal_context(
             target, param, dataset, state.best_report, self.candidates_per_param
         )
@@ -4397,36 +4432,58 @@ class EvolutionaryOptimizer(Optimizer):
         params = target.search_space.optimizable()
         if not params:
             return
-        # The baseline joins the population with the score it already has:
-        # re-recording it would spend a budgeted evaluation to learn nothing.
+        # The baseline joins with the score it has: re-measuring it would learn nothing.
         seen: set[str] = {config_key({})}
         population: list[dict[str, Any]] = []
         for _ in range(self.population - 1):
             population.append(target.search_space.sample_config(self._rng))
-
-        scored: list[tuple[dict[str, Any], float]] = [({}, state.best_score)]
-        scored.extend(self._score_population(target, dataset, state, population, seen=seen))
-        scored.sort(key=lambda cs: cs[1], reverse=True)
+        scored = self._next_generation(
+            target, dataset, state, [({}, state.best_score)], population, seen
+        )
         for _ in range(self.generations):
             if self._out_of_budget(state):
                 break
             survivors = scored[: max(1, self.population // 2)]
-            offspring: list[dict[str, Any]] = []
-            for parent, _ in survivors:
-                for _ in range(self.mutations_per_parent):
-                    # A mutation may call a model: checked like a trial is.
-                    if self._out_of_budget(state):
-                        break
-                    child = self._mutate(target, dataset, state, parent)
-                    if child is not None:
-                        offspring.append(child)
+            offspring = self._breed(target, dataset, state, survivors)
             if not offspring:
                 break
-            # Survivors keep their scores; only children not yet measured in
-            # this run spend budget.
-            scored = list(survivors)
-            scored.extend(self._score_population(target, dataset, state, offspring, seen=seen))
-            scored.sort(key=lambda cs: cs[1], reverse=True)
+            scored = self._next_generation(target, dataset, state, survivors, offspring, seen)
+
+    def _breed(
+        self,
+        target: OptimizableAgent,
+        dataset: GoldenDataset,
+        state: _SearchState,
+        survivors: list[tuple[dict[str, Any], float]],
+    ) -> list[dict[str, Any]]:
+        """Mutated children of each survivor, while the budget lasts."""
+        offspring: list[dict[str, Any]] = []
+        for parent, _ in survivors:
+            for _ in range(self.mutations_per_parent):
+                if self._out_of_budget(state):  # a mutation may call a model
+                    break
+                child = self._mutate(target, dataset, state, parent)
+                if child is not None:
+                    offspring.append(child)
+        return offspring
+
+    def _next_generation(
+        self,
+        target: OptimizableAgent,
+        dataset: GoldenDataset,
+        state: _SearchState,
+        kept: list[tuple[dict[str, Any], float]],
+        newcomers: list[dict[str, Any]],
+        seen: set[str],
+    ) -> list[tuple[dict[str, Any], float]]:
+        """``kept`` with the scores they have, plus the measured ``newcomers``, best first.
+
+        Only configurations not yet measured in this run spend budget.
+        """
+        scored = list(kept)
+        scored.extend(self._score_population(target, dataset, state, newcomers, seen=seen))
+        scored.sort(key=lambda cs: cs[1], reverse=True)
+        return scored
 
     def _mutate(
         self,
@@ -4468,12 +4525,15 @@ class EvolutionaryOptimizer(Optimizer):
 
         ``seen`` is shared across generations by :meth:`_search`, so a child
         identical to an earlier configuration is skipped rather than paid for.
+        An incomplete trial is left out: ``_record`` only guards the global
+        best, and survivors and parents are chosen from *this* list, so an
+        incomplete candidate in it would breed from a score measured over an
+        easier subset -- throttling would steer the search even while being
+        barred from winning it.
         """
         scored: list[tuple[dict[str, Any], float]] = []
         seen = set() if seen is None else seen
-        # The members of one generation do not depend on each other's scores,
-        # so with ``agent_factory`` they are measured side by side first; the
-        # loop below then reads each one back in its usual order.
+        # Members of a generation are independent, so they can be measured side by side first.
         self._prefetch(target, state, [c for c in population if config_key(c) not in seen], dataset)
         for config in population:
             if self._out_of_budget(state):
@@ -4484,11 +4544,6 @@ class EvolutionaryOptimizer(Optimizer):
             seen.add(key)
             _, rank = self._trial(target, state, config, dataset)
             if not state.history[-1].complete:
-                # `_record` only guards the global best. Survivors and parents
-                # are chosen from *this* list, so an incomplete candidate left
-                # in it would breed from a score measured over an easier subset
-                # -- throttling would steer the search even while being barred
-                # from winning it.
                 continue
             scored.append((config, rank))
         scored.sort(key=lambda cs: cs[1], reverse=True)
@@ -5210,53 +5265,72 @@ def measure(report: EvaluationReport, name: str) -> float | None:
     if name == "latency":
         return float(report.avg_latency)
     if name == "latency_p95":
-        latencies = sorted(r.latency for r in report.results if r.latency is not None)
-        if not latencies:
-            return None
-        return float(latencies[min(len(latencies) - 1, math.ceil(0.95 * len(latencies)) - 1)])
+        return p95_latency(report)
     usage = report.usage or {}
-
-    def cost(prefix: str) -> float | None:
-        key = f"{prefix}cost_usd"
-        return float(usage[key]) if key in usage else None
-
-    def tokens(prefix: str) -> float | None:
-        if f"{prefix}input_tokens" in usage or f"{prefix}output_tokens" in usage:
-            return float(
-                usage.get(f"{prefix}input_tokens", 0.0) + usage.get(f"{prefix}output_tokens", 0.0)
-            )
-        key = f"{prefix}total_tokens"
-        return float(usage[key]) if key in usage else None
-
-    def both(of: Callable[[str], float | None]) -> float | None:
-        parts = [value for value in (of(""), of("judge_")) if value is not None]
-        return sum(parts) if parts else None
-
-    # ``cost`` / ``tokens`` are the agent's own: what the configuration will
-    # cost where it is deployed, with no judge beside it. ``judge_*`` is what
-    # grading it cost, ``total_*`` the two together (whichever were reported).
-    if name == "cost":
-        return cost("")
-    if name == "tokens":
-        return tokens("")
-    if name == "judge_cost":
-        return cost("judge_")
-    if name == "judge_tokens":
-        return tokens("judge_")
-    if name == "total_cost":
-        return both(cost)
-    if name == "total_tokens":
-        # Also a usage key some agents report (their own total). That figure is
-        # the agent's part when present, so a run with no judge usage reads
-        # exactly what it always did.
-        own = float(usage["total_tokens"]) if "total_tokens" in usage else tokens("")
-        parts = [value for value in (own, tokens("judge_")) if value is not None]
-        return sum(parts) if parts else None
+    if name in _SPEND_MEASURES:
+        return spend(usage, name)
     if name in report.aggregate:
         return float(report.aggregate[name])
     if name in usage:
         return float(usage[name])
     return None
+
+
+def p95_latency(report: EvaluationReport) -> float | None:
+    latencies = sorted(r.latency for r in report.results if r.latency is not None)
+    if not latencies:
+        return None
+    return float(latencies[min(len(latencies) - 1, math.ceil(0.95 * len(latencies)) - 1)])
+
+
+_SPEND_MEASURES = frozenset(
+    {"cost", "tokens", "judge_cost", "judge_tokens", "total_cost", "total_tokens"}
+)
+
+
+def spend(usage: dict[str, Any], name: str) -> float | None:
+    """One of the spend measures in ``usage`` (``None``: not reported).
+
+    ``cost`` / ``tokens`` are the agent's own: what the configuration will
+    cost where it is deployed, with no judge beside it. ``judge_*`` is what
+    grading it cost, ``total_*`` the two together (whichever were reported).
+    ``total_tokens`` is also a usage key some agents report (their own total).
+    That figure is the agent's part when present, so a run with no judge usage
+    reads exactly what it always did.
+    """
+    if name == "cost":
+        return usage_cost(usage)
+    if name == "tokens":
+        return usage_tokens(usage)
+    if name == "judge_cost":
+        return usage_cost(usage, "judge_")
+    if name == "judge_tokens":
+        return usage_tokens(usage, "judge_")
+    if name == "total_cost":
+        return reported_sum(usage_cost(usage), usage_cost(usage, "judge_"))
+    own = float(usage["total_tokens"]) if "total_tokens" in usage else usage_tokens(usage)
+    return reported_sum(own, usage_tokens(usage, "judge_"))
+
+
+def usage_cost(usage: dict[str, Any], prefix: str = "") -> float | None:
+    key = f"{prefix}cost_usd"
+    return float(usage[key]) if key in usage else None
+
+
+def usage_tokens(usage: dict[str, Any], prefix: str = "") -> float | None:
+    """Input plus output tokens when either is reported, else the reported total."""
+    if f"{prefix}input_tokens" in usage or f"{prefix}output_tokens" in usage:
+        return float(
+            usage.get(f"{prefix}input_tokens", 0.0) + usage.get(f"{prefix}output_tokens", 0.0)
+        )
+    key = f"{prefix}total_tokens"
+    return float(usage[key]) if key in usage else None
+
+
+def reported_sum(*values: float | None) -> float | None:
+    """The sum of the values that were reported (``None`` when none were)."""
+    parts = [value for value in values if value is not None]
+    return sum(parts) if parts else None
 
 
 def config_key(config: dict[str, Any]) -> str:
