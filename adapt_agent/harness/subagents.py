@@ -28,6 +28,13 @@ The two runs are governed and measured as one:
   its parent's policy by having none). A gate ``ask`` inside the child goes to
   the child's approver, or to its parent's when the child was given none
   (``approve=False`` keeps the child refusing).
+- **Pausing.** A child's call to a deferred tool waits, as a top-level run's
+  does, and so does its ask when it would go up to an agent with
+  ``approve=DEFER``: the parent's call to the agent tool waits, and the
+  parent pauses with the child, holding its paused run in the parent's
+  checkpoint and re-reporting its calls under the call's id (see
+  :mod:`~adapt_agent.harness.resume`). Resuming the parent carries the child
+  on as the same run, its answer then checked as any child's is.
 - **Spend.** The child's tokens and cost are added to the parent's spend as
   they are spent, so they count against the parent's budget, show in the
   parent's :class:`~adapt_agent.harness.result.RunResult` and in its
@@ -147,10 +154,16 @@ class AgentTool(Tool):
 class ParentRun:
     """What a sub-agent's run takes from the run whose tool it is. Internal.
 
+    A :mod:`composition <adapt_agent.harness.composition>` gives each of its
+    steps one too, so that a step shares the composition's spend, budget,
+    deadline, approver, gate, observer and trace exactly as a sub-agent shares
+    its parent's. Its depth is ``-1``: a step is a top-level run as far as
+    nesting goes, and its own sub-agents may nest :data:`MAX_DEPTH` deep.
+
     Attributes:
-        agent: The parent agent's name.
+        agent: The parent agent's name (a composition's name, for a step).
         run_id: The parent run's id.
-        depth: The parent run's depth (0 for a top-level run).
+        depth: The parent run's depth (0 for a top-level run, -1 for a composition).
         spend: The parent run's spend, which the child's adds to as it goes.
         limits: Every budget above the child, each with the spend it is
             checked against: the parent's own, then those above it.
@@ -161,8 +174,25 @@ class ParentRun:
         gate: The gate the parent run uses, before it was relabelled with the
             parent's name.
         observer: The parent run's observer, or ``None``.
-        span_id: The id of the parent's ``execute_tool`` span for the call,
-            or ``None`` without an observer.
+        span_id: The id of the parent's ``execute_tool`` span for the call
+            (for a step, the composition's trace), or ``None`` without an
+            observer.
+        state: The parent run's state, by reference: the child's checks and
+            tools use the same one (see
+            :attr:`RunContext.state <adapt_agent.harness.run_context.RunContext.state>`).
+        pausable: Whether the run above can pause for the child's waiting
+            calls: the child's run may then pause (a call to a deferred tool
+            waits), and the run above pauses with it, re-reporting each
+            waiting call under its own part of the path (see
+            :meth:`PendingCall.within
+            <adapt_agent.harness.result.PendingCall.within>`). ``False`` (the
+            default): the child's run cannot pause, so an ask with no approver
+            is refused and a call to a deferred tool is answered as not run.
+        defer: Whether the run above waits for a person's decision on an ask
+            (``approve=DEFER`` above). With ``pausable``, a child left at
+            ``approve=None`` with no approver above it then waits on an ask
+            too, as under ``approve=DEFER``; without it, the child's ask with
+            no approver is refused, as anywhere without ``DEFER``.
     """
 
     agent: str
@@ -175,6 +205,9 @@ class ParentRun:
     gate: GovernanceGate
     observer: Any
     span_id: str | None
+    state: dict[str, Any] = dataclasses.field(default_factory=dict)
+    pausable: bool = False
+    defer: bool = False
 
 
 def _outside_a_run(input: str) -> str:
@@ -280,8 +313,24 @@ def models_below(tools: Iterable[Tool], *, candidates: bool = False) -> list[str
     With ``candidates``, each one's ``model_candidates`` too, which tuning its
     ``<name>.model`` may switch it to. A cost budget above them needs a price
     for each."""
+    return _models(below(tools), candidates=candidates)
+
+
+def models_of(agents: Iterable[Agent], *, candidates: bool = False) -> list[str]:
+    """As :func:`models_below`, for ``agents`` themselves and every sub-agent
+    below them: the models a budget above all of them (a composition's) needs
+    a price for."""
+    every: dict[int, Agent] = {}
+    for agent in agents:
+        every.setdefault(id(agent), agent)
+        for each in below(agent.toolbox.values()):
+            every.setdefault(id(each), each)
+    return _models(every.values(), candidates=candidates)
+
+
+def _models(agents: Iterable[Agent], *, candidates: bool) -> list[str]:
     models: dict[str, None] = {}
-    for agent in below(tools):
+    for agent in agents:
         asked = agent.request_settings().get("model") or agent.model_id or agent.provider.model
         models[asked] = None
         for fallback in agent.fallbacks:
@@ -295,13 +344,15 @@ def models_below(tools: Iterable[Tool], *, candidates: bool = False) -> list[str
 def reads_untrusted(agent: Agent) -> bool:
     """Whether a run of ``agent`` can read untrusted content of its own: whether
     it, or an agent below it, has a tool marked ``untrusted`` (its pool
-    included) or an MCP server whose tools are. Such an agent's answer can
-    carry what it read, so it taints the run that reads it (see
-    :mod:`adapt_agent.harness.taint`)."""
+    included), an MCP server whose tools are, or a context provider whose text
+    is. Such an agent's answer can carry what it read, so it taints the run
+    that reads it (see :mod:`adapt_agent.harness.taint`)."""
     for each in (agent, *below(agent.toolbox.values())):
         if any(item.untrusted for item in each.toolbox.values()):
             return True
         if any(server.untrusted for server in each.mcp_servers):
+            return True
+        if any(provider.untrusted for provider in each.context_providers):
             return True
     return False
 

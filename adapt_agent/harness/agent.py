@@ -25,19 +25,23 @@ from adapt_agent.harness import loop
 from adapt_agent.harness.budget import Budget, require_price
 from adapt_agent.harness.context import ContextPolicy, as_policies, summarizer
 from adapt_agent.harness.context import request_settings as context_settings
+from adapt_agent.harness.context_providers import ContextProvider, as_providers, provider_tools
 from adapt_agent.harness.events import Event
 from adapt_agent.harness.hooks import Hooks, as_hooks
 from adapt_agent.harness.mcp import MCPServer, usable_name
 from adapt_agent.harness.mcp import tool_name as mcp_tool_name
 from adapt_agent.harness.output import FINAL_RESULT, OutputValidator, as_validators, output_schema
 from adapt_agent.harness.result import RunResult
+from adapt_agent.harness.resume import DEFER, Checkpoint, _Defer, checkpoint_key
 from adapt_agent.harness.run_context import RunContext
 from adapt_agent.harness.runlog import RunLog
 from adapt_agent.harness.session import Session
 from adapt_agent.harness.skills import LOAD_SKILL, SkillSource, as_skills, skill_tool, skills_prompt
+from adapt_agent.harness.stores import Store
 from adapt_agent.harness.subagents import (
     AgentTool,
     agent_tool,
+    below,
     check_tree,
     models_below,
     sub_agents,
@@ -95,10 +99,11 @@ class Agent:
         instructions: A function of the run's
             :class:`~adapt_agent.harness.run_context.RunContext` (plain or
             ``async``) returning text or ``None``, called at the start of each
-            run, once the input has passed the gate. Its text goes through the
-            gate's input check, then is added to the end of the system prompt
-            for that run. It is code, so it is not tuned: :attr:`system_prompt`
-            stays the tunable text.
+            run (and of each stretch a :meth:`resume` runs), once the input
+            has passed the gate. Its text goes through the gate's input check,
+            then is added to the end of the system prompt for that run. It is
+            code, so it is not tuned: :attr:`system_prompt` stays the tunable
+            text.
         few_shot: Example turns placed before the conversation (messages, or
             ``{"role", "content"}`` mappings), or a text block of examples
             appended to the system prompt.
@@ -117,6 +122,16 @@ class Agent:
             :class:`~adapt_agent.skills.Skill` objects, or paths to a skill's
             directory or a directory of skills. Their descriptions go into the
             system prompt and the agent gets a ``load_skill`` tool.
+        context_providers: :class:`~adapt_agent.harness.context_providers.ContextProvider`
+            objects (see :mod:`adapt_agent.harness.context_providers`), such as
+            a :class:`~adapt_agent.harness.memory.Memory`, run in order. Their
+            tools join the agent's own as the agent's copies; the text each
+            returns at the start of a run (and of each resumed stretch) is
+            added to the end of that run's system prompt, after the
+            ``instructions``' text, once the gate's input check has passed it;
+            each is called with a copy of the run's result once the run ends
+            (never with a paused one); and their settings are parameters under
+            ``<name>.<provider>.*``. Each needs a name of its own.
         output_type: The type of the answer (see
             :mod:`adapt_agent.harness.output`): a dataclass, ``TypedDict``,
             ``Enum``, plain type or Pydantic model. The model answers through
@@ -140,10 +155,17 @@ class Agent:
             and allows everything. Run as a sub-agent, an agent without one
             uses its parent's gate.
         approve: What happens to a call the gate says needs approval: an
-            :data:`Approver`, ``True`` to approve every such call, or ``None`` /
-            ``False`` to refuse them (the default, failing closed). Run as a
-            sub-agent, an agent left at ``None`` asks its parent's approver;
-            ``False`` keeps refusing.
+            :data:`Approver`, ``True`` to approve every such call, ``None`` /
+            ``False`` to refuse them (the default, failing closed), or
+            :data:`~adapt_agent.harness.resume.DEFER` to pause the run until a
+            person decides (see :mod:`adapt_agent.harness.resume`). Run as a
+            sub-agent, an agent left at ``None`` asks its parent's approver,
+            or waits as under ``DEFER`` when its parent defers and has no
+            approver; as a composition's step, it asks the composition's, or
+            waits when the composition defers. ``False`` keeps refusing. A
+            sub-agent's run pauses with its parent's (the parent's call that
+            started it waits), and a step's with its composition (see
+            :mod:`adapt_agent.harness.composition`).
         on_block: ``"continue"`` (the default) tells the model a call was
             refused or a result withheld, and lets it choose another route;
             ``"raise"`` ends the run with
@@ -151,7 +173,9 @@ class Agent:
             block.
         hooks: :class:`~adapt_agent.harness.hooks.Hooks` (one or several, run
             in order): your code before, after and around each model call and
-            tool call. They run ahead of the gate's checks, so the gate checks
+            tool call, and at the start and end of each run (a resumed run
+            does not start again, and ``after_run`` sees only its final
+            result). They run ahead of the gate's checks, so the gate checks
             what they produce (see :mod:`adapt_agent.harness.hooks`).
         observer: An :class:`~adapt_agent.observability.AgentObserver`; each
             run gets an ``invoke_agent`` trace and each tool call an
@@ -161,6 +185,14 @@ class Agent:
             appends its public record to (``None``, the default: no log, as
             records hold user content). A logged run's text is screened as a
             streamed run's is (see :mod:`adapt_agent.harness.runlog`).
+        checkpoints: A :class:`~adapt_agent.harness.stores.Store` that each
+            run keeps its state in, under ``"checkpoints/<run_id>"``, at each
+            turn boundary and when it pauses, so that :meth:`resume` can carry
+            it on (see :mod:`adapt_agent.harness.resume`). Only a top-level
+            run keeps them: none are kept for a run as a sub-agent (its
+            parent's checkpoint holds it when it pauses) or a composition's
+            step (the composition's own ``checkpoints=`` keeps a step's).
+            ``None`` (the default): none are kept.
         retry: A :class:`~adapt_agent.optimization.retry.RetryPolicy` for model
             calls: an error it calls transient (a rate limit, an overloaded or
             unreachable server) is retried with its backoff. ``None`` (the
@@ -238,15 +270,17 @@ class Agent:
         few_shot: str | Iterable[Message | Mapping[str, Any]] = (),
         tools: Iterable[Tool | MCPServer | Callable[..., Any]] = (),
         skills: Iterable[SkillSource] = (),
+        context_providers: Iterable[ContextProvider] = (),
         output_type: Any = None,
         output_validators: Iterable[OutputValidator] = (),
         output_retries: int = 1,
         gate: GovernanceGate | None = None,
-        approve: bool | Approver | None = None,
+        approve: bool | Approver | _Defer | None = None,
         on_block: Literal["continue", "raise"] = "continue",
         hooks: Hooks | Iterable[Hooks] | None = None,
         observer: Any = None,
         run_log: RunLog | None = None,
+        checkpoints: Store | None = None,
         retry: RetryPolicy | None = None,
         fallbacks: Iterable[ModelProvider | str] = (),
         settings: Mapping[str, Any] | None = None,
@@ -278,6 +312,8 @@ class Agent:
             )
         if run_log is not None and not isinstance(run_log, RunLog):
             raise TypeError(f"run_log must be a RunLog, not {type(run_log).__name__}")
+        if checkpoints is not None and not isinstance(checkpoints, Store):
+            raise TypeError(f"checkpoints must be a Store, not {type(checkpoints).__name__}")
         _positive_int("max_turns", max_turns)
         _positive_int("max_pause_turns", max_pause_turns, allow_zero=True)
         if max_tool_calls is not None:
@@ -298,6 +334,11 @@ class Agent:
             output_schema(output_type)  # refuse a type with no schema now, not at the first run
         if budget is not None and not isinstance(budget, Budget):
             raise TypeError(f"budget must be a Budget, not {type(budget).__name__}")
+        # A provider's parameters are <name>.<provider>.*, so its name must not
+        # be one the agent's own parameters start with.
+        providers = as_providers(
+            context_providers, reserved={spec.name for spec in provider.tunable_settings()}
+        )
 
         #: The provider each run calls: :attr:`home_provider` unless
         #: ``<name>.model`` has switched to another of the ``model_candidates``.
@@ -329,6 +370,14 @@ class Agent:
             if copied.name in toolbox:
                 raise ValueError(f"two tools are named {copied.name!r}")
             toolbox[copied.name] = copied
+        for item in provider_tools(providers):  # the agent's own copies, like its own tools
+            copied = item.copy()
+            if copied.name in toolbox:
+                raise ValueError(f"two tools are named {copied.name!r}")
+            toolbox[copied.name] = copied
+        #: The context providers, in order (see
+        #: :mod:`adapt_agent.harness.context_providers`).
+        self.context_providers: tuple[ContextProvider, ...] = providers
         #: Every tool the agent was given, its pool included; :attr:`tools` is
         #: the subset each run offers.
         self.toolbox: dict[str, Tool] = toolbox
@@ -378,6 +427,8 @@ class Agent:
         self.observer = observer
         #: Where each run's record goes (:class:`RunLog`), or ``None``.
         self.run_log = run_log
+        #: Where runs keep their checkpoints (a :class:`Store`), or ``None``.
+        self.checkpoints = checkpoints
         self.hooks: tuple[Hooks, ...] = as_hooks(hooks)
         #: How model calls are retried (``None``: they are not).
         self.retry = retry
@@ -518,13 +569,176 @@ class Agent:
         kept from view (a session keeps the full record). Leaving the loop early
         cancels the run. Errors are raised from the loop, as :meth:`arun`
         raises them. ``history`` and ``deps`` are as for :meth:`run`.
+
+        A run that can pause (``approve=DEFER``, or a deferred tool, in the
+        agent or in a sub-agent below it) streams only with a
+        :attr:`checkpoints` store: the paused result a stream yields carries
+        no checkpoint, which holds what the gate kept from view, so
+        :meth:`resume` finds the paused state in the store by the run's id. A
+        call that waits gets no ``ToolFinished`` in that stream.
+
+        Raises:
+            ValueError: The agent can pause and has no checkpoint store.
         """
+        self._check_streamable()
         return loop.stream(self, input_data, messages_from_dicts(history), deps=deps)
 
-    def session(self, *, messages: Iterable[Message | Mapping[str, Any]] = ()) -> Session:
+    def astream_resume(
+        self,
+        state: RunResult | Checkpoint | Mapping[str, Any],
+        *,
+        decisions: Mapping[str, bool] | None = None,
+        results: Mapping[str, Any] | None = None,
+        deps: Any = None,
+    ) -> AsyncGenerator[Event, None]:
+        """Carry on a paused or checkpointed run, as :meth:`aresume` does,
+        yielding its events as :meth:`astream` does::
+
+            async for event in agent.astream_resume(paused, decisions={"call_1": True}):
+                ...
+
+        The calls the run waited on come first, as they are answered (an
+        approved call's :class:`~adapt_agent.harness.events.ToolStarted`, then
+        each one's :class:`~adapt_agent.harness.events.ToolFinished`), then
+        its turns. The last event is a
+        :class:`~adapt_agent.harness.events.RunFinished` carrying the result
+        without what the gate kept from view, whatever ``state`` was; a run
+        that pauses again ends there, as a streamed pause does, and is
+        resumed the same way. Leaving the loop early cancels the run.
+
+        ``state``, ``decisions``, ``results`` and ``deps`` are as for
+        :meth:`resume`. Everything is checked before the first event: a
+        refusal is raised from the loop, before anything has run.
+
+        Raises:
+            ValueError: The agent can pause and has no checkpoint store (as for
+                :meth:`astream`); or, from the loop, as for :meth:`resume`.
+        """
+        self._check_streamable()
+        return loop.stream_resume(self, state, decisions=decisions, results=results, deps=deps)
+
+    def _check_streamable(self) -> None:
+        """Refuse to stream an agent that can pause for a person without a
+        checkpoint store: the paused result a stream yields carries no
+        checkpoint (it holds what the gate kept from view), so a resume finds
+        the paused state in the store."""
+        if self.checkpoints is None and self._can_pause():
+            raise ValueError(
+                f"agent {self.name!r} can pause for a person (approve=DEFER or a deferred "
+                "tool, its own or a sub-agent's), so it streams only with a checkpoint store "
+                "to resume from: pass checkpoints="
+            )
+
+    def resume(
+        self,
+        state: RunResult | Checkpoint | Mapping[str, Any],
+        *,
+        decisions: Mapping[str, bool] | None = None,
+        results: Mapping[str, Any] | None = None,
+        deps: Any = None,
+    ) -> RunResult:
+        """Carry on a paused or checkpointed run, and wait for the result.
+
+        The run carries on as the same run: its id, turns, tool calls, spend
+        and taint go on from where they were, and the result covers all of
+        it. See :mod:`adapt_agent.harness.resume`.
+
+        With a :attr:`checkpoints` store, a state is resumed once: the resume
+        takes it up in the store before anything runs, so resuming the same
+        state again, or one the store no longer keeps, raises ``ValueError``.
+        Without one, resuming a state once is the caller's to see to.
+
+        Args:
+            state: A paused :class:`~adapt_agent.harness.result.RunResult`
+                (``stop_reason="awaiting_approval"``), a
+                :class:`~adapt_agent.harness.resume.Checkpoint`, or a
+                checkpoint record (``Checkpoint.to_record()``, as kept in a
+                store). A paused result a stream yielded is found in
+                :attr:`checkpoints` by its run id.
+            decisions: ``{call_id: True | False}`` for every call in
+                :attr:`RunResult.pending <adapt_agent.harness.result.RunResult.pending>`
+                of kind ``"approval"``: a person's decision. An approved call
+                is still checked by the gate again before it runs.
+            results: ``{call_id: value}`` for every pending call of kind
+                ``"deferred"``: its tool's result, which goes through the
+                ``after_tool`` hooks and the gate's result check.
+            deps: Your own objects for this stretch of the run, as for
+                :meth:`run`. They are never kept in a checkpoint.
+
+        Raises:
+            ValueError: ``state`` is not something this agent can resume (run
+                by another agent, a tool it waits on is not offered, an
+                unreadable record, a state its checkpoint store no longer
+                keeps), or ``decisions`` and ``results`` do not answer exactly
+                the calls it waits on. Nothing has run.
+            SecurityBlockedError: The gate blocked the restored history, or as
+                for :meth:`run`.
+        """
+        return _run_to_completion(
+            lambda: loop.resume(
+                self, state, decisions=decisions, results=results, sync_model=True, deps=deps
+            )
+        )
+
+    async def aresume(
+        self,
+        state: RunResult | Checkpoint | Mapping[str, Any],
+        *,
+        decisions: Mapping[str, bool] | None = None,
+        results: Mapping[str, Any] | None = None,
+        deps: Any = None,
+    ) -> RunResult:
+        """Async twin of :meth:`resume`, using the provider's async client."""
+        return await loop.resume(
+            self, state, decisions=decisions, results=results, sync_model=False, deps=deps
+        )
+
+    def load_checkpoint(self, run_id: str) -> Checkpoint | None:
+        """The checkpoint :attr:`checkpoints` keeps for run ``run_id``, or
+        ``None`` if there is none (the run finished, or never kept one).
+
+        Raises:
+            ValueError: The agent has no checkpoint store, or the record kept
+                is not a checkpoint this release reads.
+        """
+        if self.checkpoints is None:
+            raise ValueError(f"agent {self.name!r} has no checkpoint store (checkpoints=)")
+        record = self.checkpoints.get(checkpoint_key(run_id))
+        return None if record is None else Checkpoint(record)
+
+    def session(
+        self,
+        *,
+        messages: Iterable[Message | Mapping[str, Any]] = (),
+        state: Mapping[str, Any] | None = None,
+        store: Store | None = None,
+        key: str | None = None,
+    ) -> Session:
         """A :class:`~adapt_agent.harness.session.Session`: a conversation
-        with this agent that carries on from run to run."""
-        return Session(self, messages=messages)
+        with this agent that carries on from run to run.
+
+        Args:
+            messages: The conversation so far, for a new session.
+            state: The session's state to start with (see
+                :attr:`Session.state <adapt_agent.harness.session.Session.state>`).
+            store: Keep the session in this store, under ``key``: the session
+                the store holds there is opened (a new one if it holds none),
+                and it is saved after each successful run. Same as
+                :meth:`Session.open <adapt_agent.harness.session.Session.open>`.
+                A session in a store starts from what the store holds, so
+                ``messages`` and ``state`` cannot be given with it.
+            key: The session's key in ``store``.
+        """
+        if store is None and key is None:
+            return Session(self, messages=messages, state=state)
+        if store is None or key is None:
+            raise TypeError("a session in a store needs both store= and key=")
+        if list(messages) or state is not None:
+            raise TypeError(
+                "a session in a store starts from what the store holds: open it, then "
+                "change its state"
+            )
+        return Session.open(store, key, self)
 
     def as_tool(self, name: str | None = None, description: str | None = None) -> AgentTool:
         """This agent as a tool another agent can use: a sub-agent.
@@ -555,13 +769,22 @@ class Agent:
 
     # -- what the loop reads ----------------------------------------------------
 
+    def _can_pause(self) -> bool:
+        """Whether a top-level run of this agent can pause for a person: it,
+        or a sub-agent below it at any depth, has ``approve=DEFER`` or a
+        deferred tool (a sub-agent's run pauses with its parent's)."""
+        return any(
+            each.approve is DEFER or any(item.deferred for item in each.run_tools())
+            for each in (self, *below(self.run_tools()))
+        )
+
     @property
     def approver(self) -> Approver | None:
         """The approver in force, or ``None`` when asks are refused."""
         if self.approve is True:
             return _approve_all
-        if self.approve is None or self.approve is False:
-            return None
+        if self.approve is None or self.approve is False or isinstance(self.approve, _Defer):
+            return None  # under DEFER, a call that needs approval waits instead
         return self.approve
 
     def run_tools(self) -> list[Tool]:
@@ -592,7 +815,8 @@ class Agent:
     def system_text(self) -> str | None:
         """The system prompt sent: :attr:`system_prompt`, the skills section,
         and a text block of examples. A run adds the text :attr:`instructions`
-        returns for it after all of these."""
+        returns for it after all of these, then the text of each of the
+        :attr:`context_providers`."""
         parts = [self.system_prompt] if self.system_prompt else []
         if self.skills:
             parts.append(skills_prompt(self.skills))
@@ -787,6 +1011,10 @@ class Agent:
           :class:`~adapt_agent.harness.context.Summarize` policy is set;
         * ``<name>.context.max_tool_result_chars``, from a quarter of the
           limit to twice it, when ``max_tool_result_chars`` is set;
+        * ``<name>.<provider>.*`` for each of the ``context_providers``: the
+          settings its :meth:`~adapt_agent.harness.context_providers.ContextProvider.parameters`
+          declares, bound to the provider's own fields (its tools'
+          descriptions are among the tools' above);
         * ``<name>.agent.<child>.*`` for each sub-agent (see :meth:`as_tool`):
           the child's own parameters, bound to the child's fields, so one
           search tunes both.
@@ -878,6 +1106,8 @@ class Agent:
                     f"{name}.context.max_tool_result_chars", self.max_tool_result_chars
                 )
             )
+        for context_provider in self.context_providers:
+            params.extend(context_provider.parameters(f"{name}.{context_provider.name}"))
         for child in sub_agents(self.toolbox.values()):
             params.extend(_child_parameters(child, f"{name}.agent.{child.name}"))
         for param in params:

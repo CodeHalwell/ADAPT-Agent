@@ -5,11 +5,14 @@ One run, in order::
     start an invoke_agent trace
     the history's taint: a session's (or a sub-agent's parent's), carried; else
                                                 judged from what it holds
+    before_run hooks                            may replace the input
     gate.review_input(history + input)          blocked -> SecurityBlockedError; nothing runs
     messages = few_shot + history + [user(input)]
     the agent's instructions(run context)       their text: gate.review_input; blocked ->
                                                 SecurityBlockedError; passed -> added to the
                                                 end of this run's system prompt
+    each context provider's before_run(context) the same, in order; an untrusted
+                                                provider's text, passed -> the run is tainted
     (MCP servers: connect, list each server's tools once, and
      gate.review_input(each tool's name, description and schema); blocked -> left out;
      passed -> offered, with the agent's own description for it if it has one)
@@ -36,10 +39,19 @@ One run, in order::
          tries again, up to output_retries times)
         (budget spent -> answer every call as not run; stop)
         run each tool call (below); append one user message holding every result, in order
+        (a call waits, for approval under approve=DEFER or for a deferred tool's
+         result -> the turn's other calls are answered; the run pauses, its
+         state kept apart from the history, with stop_reason "awaiting_approval")
+        (checkpoints=: before each model call after the first, put the run's
+         state in the store; every call in the history has its answer there)
     (MCP connections close, however the turns ended)
     gate.review_output(final text)               blocked -> SecurityBlockedError
                                                  (a typed answer was screened already)
     (streamed: emit the final text only now)
+    each context provider's after_run, then      given copies of the public result; one
+    the after_run hooks                          that raises ends the run with its error
+                                                 (not for a paused run: once, when a
+                                                 resume finishes it)
     (logged: append the public record, or an error record if the run raised)
 
 and for each tool call, inside an ``execute_tool`` span::
@@ -48,7 +60,14 @@ and for each tool call, inside an ``execute_tool`` span::
     before_tool hooks                               may replace the arguments
     arguments that fail the schema                  -> error result; not run
     gate.check_tool_call                            ask -> the approver, or block
+                                                    (approve=DEFER: the call waits)
+    a deferred tool                                 -> the call waits for its result
     blocked                                         -> error result carrying decision.reason
+    a composition's control tool                    (transfer_to_<agent>, exit_loop: see
+                                                    adapt_agent.harness.control) handled
+                                                    here, never run; a transfer ends the
+                                                    run, its turn's later calls answered
+                                                    as not run
     around_tool hooks, wrapping:                    may time, retry, cache or cut it short
         run the tool with its timeout               (a RunContext parameter gets the run's
                                                     context); exception -> error result
@@ -56,7 +75,11 @@ and for each tool call, inside an ``execute_tool`` span::
                                                     starting from this run's taint and
                                                     spending against this run's budget; its
                                                     output is the value; not finished ->
-                                                    error result)
+                                                    error result; paused -> the call
+                                                    waits, the child's paused run
+                                                    held with it, and on resume the
+                                                    child carries on and its output
+                                                    goes on from here)
     after_tool hooks                                may replace the value
     gate.check_tool_result                          blocked -> "[withheld by ADAPT-Agent: ...]"
     an untrusted tool's result, passed              -> the run is tainted (before any
@@ -76,6 +99,19 @@ sees what will run and what the model will see. The around-hooks' ``call_next``
 takes no arguments, so a wrapper cannot change what is sent or what runs. A
 :class:`~adapt_agent.exceptions.SecurityBlockedError` raised inside a tool is
 never turned into a tool result; it ends the run.
+
+A resumed run (see :mod:`~adapt_agent.harness.resume`) takes up the state it
+was paused or checkpointed with, screens the restored history with
+``gate.review_input``, and answers the calls it was waiting on, in call order,
+before its next model call: an approved call through ``gate.check_tool_call``
+again, a deferred call's result through the ``after_tool`` hooks and
+``gate.check_tool_result``. It sends no new input, so the ``before_run`` hooks
+do not run again; the instructions and the context providers' text are
+fetched, and screened, again, as the system prompt is not kept in a
+checkpoint. Where the agent keeps checkpoints, the resume first takes the
+checkpoint up in its store, once, before anything runs (see
+:func:`~adapt_agent.harness.resume.claim`). A streamed resume yields the same
+screened events as a streamed run.
 """
 
 from __future__ import annotations
@@ -88,7 +124,7 @@ import inspect
 import logging
 import time
 import uuid
-from collections.abc import AsyncGenerator, Callable, Coroutine, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from adapt_agent.core.governance import ALLOW, ASK, BLOCK, GovernanceGate, ToolDecision
@@ -112,6 +148,8 @@ from adapt_agent.harness.context import (
     summary_request,
     summary_text,
 )
+from adapt_agent.harness.context_providers import overrides
+from adapt_agent.harness.control import EXIT_ACCEPTED, TRANSFERRED, ControlTool
 from adapt_agent.harness.events import (
     Event,
     RunFinished,
@@ -128,10 +166,12 @@ from adapt_agent.harness.hooks import (
     for_tool,
     hooks_at,
     run_after_model,
+    run_after_run,
     run_after_tool,
     run_around_model,
     run_around_tool,
     run_before_model,
+    run_before_run,
     run_before_tool,
 )
 from adapt_agent.harness.mcp import PREFIX as MCP_PREFIX
@@ -147,9 +187,27 @@ from adapt_agent.harness.output import (
     output_schema,
     run_validators,
 )
-from adapt_agent.harness.result import GateVerdict, RunResult, Summary
+from adapt_agent.harness.result import APPROVAL, DEFERRED, GateVerdict, RunResult, Summary
+from adapt_agent.harness.resume import (
+    AWAITING_APPROVAL,
+    CLAIMED,
+    DEFER,
+    NESTED,
+    Checkpoint,
+    Origin,
+    Paused,
+    State,
+    Waiting,
+    check_agent,
+    check_answers,
+    checkpoint_key,
+    claim,
+    to_record,
+    with_spend,
+)
 from adapt_agent.harness.run_context import RunContext
 from adapt_agent.harness.runlog import error_record
+from adapt_agent.harness.stores import json_copy
 from adapt_agent.harness.subagents import (
     MAX_DEPTH,
     AgentTool,
@@ -191,6 +249,12 @@ class _DeadlineReached(Exception):
 
 class _BudgetReached(Exception):
     """The run's budget was spent before a model call (see ``_Run._call_model``)."""
+
+
+class _SubAgentPaused(Exception):
+    """A sub-agent's run paused: its call waits in this run (see
+    ``_Run._sub_answer``). The paused run is kept by the call, so the call
+    waits whatever an ``around_tool`` hook makes of this."""
 
 
 class _WrapperFailed(Exception):
@@ -236,12 +300,30 @@ _LIMIT_REASONS = {
     "max_tool_calls": "the run's tool-call limit was reached",
     "timeout": "the run's time limit was reached",
     "budget": "the run's budget was spent",
+    "handoff": "the conversation was handed to another agent",
 }
 
 #: Why a call made beside a typed answer (in the same turn) is not run.
 _BESIDE_THE_ANSWER = f"it was made in the same turn as the answer given through {FINAL_RESULT}"
 #: The answer to a further ``final_result`` call in the same turn as the first.
 _UNUSED_ANSWER = f"Only the first {FINAL_RESULT} call in a turn is read; this one was not."
+#: The answer to a call that would wait, but has no id of its own to be answered by.
+_NO_ID = (
+    "Tool call {tool!r} was not run: it has no id of its own, so no decision or "
+    "result could name it."
+)
+#: The answer to a deferred tool's call in a nested run that cannot pause,
+#: because the run above cannot pause for it (see _Run._can_pause).
+_NOT_DEFERRED = (
+    "Tool call {tool!r} was not run: it is a deferred tool, and a sub-agent's run "
+    "cannot wait for its result."
+)
+#: The answer to an agent tool's call whose sub-agent's run paused, when the
+#: call has no id of its own to name the sub-agent's waiting calls under.
+_NO_ID_BELOW = (
+    "Tool {tool!r} (a sub-agent) stopped before finishing: its call has no id of its own, "
+    "so no decision or result could name the calls it waits on."
+)
 #: The answer to a ``final_result`` call whose validators ran out the run's time.
 _UNCHECKED_ANSWER = (
     f"The answer was not accepted: {_LIMIT_REASONS['timeout']} before it was checked."
@@ -276,13 +358,21 @@ async def run(
     sync_model: bool,
     deps: Any = None,
     taint: Carried | None = None,
+    state: dict[str, Any] | None = None,
+    origin: Origin | None = None,
 ) -> RunResult:
     """Run ``agent`` once. ``sync_model`` calls ``respond`` on a worker thread
     instead of ``arespond`` (see :meth:`Agent.run <adapt_agent.harness.Agent.run>`).
     ``deps`` are the caller's dependencies (see :mod:`~adapt_agent.harness.run_context`).
     ``taint`` is the taint ``history`` carries, when that is known (a session's);
-    ``None`` judges it from what the history holds (see :mod:`~adapt_agent.harness.taint`)."""
-    return await _Run(agent, sync_model, deps=deps, taint=taint).execute(input_data, history)
+    ``None`` judges it from what the history holds (see :mod:`~adapt_agent.harness.taint`).
+    ``state`` is the run's state, by reference (a session's working copy of its
+    own); ``None`` starts from an empty one. ``origin``, for a session's run,
+    is the session as it stood (see :class:`~adapt_agent.harness.resume.Origin`):
+    every checkpoint the run writes carries it."""
+    return await _Run(
+        agent, sync_model, deps=deps, taint=taint, state=state, origin=origin
+    ).execute(input_data, history)
 
 
 async def stream(
@@ -293,6 +383,8 @@ async def stream(
     keep: Callable[[RunResult], object] | None = None,
     deps: Any = None,
     taint: Carried | None = None,
+    state: dict[str, Any] | None = None,
+    origin: Origin | None = None,
 ) -> AsyncGenerator[Event, None]:
     """Run ``agent`` once, yielding events as it goes (see
     :mod:`adapt_agent.harness.events`). Leaving the loop early cancels the run.
@@ -300,11 +392,37 @@ async def stream(
     :class:`RunFinished` carries the result without what the gate kept from
     view (see :meth:`_Run.public`). ``keep``, if given, is called with the full
     result, the replay record, just before it is yielded: a session keeps that.
-    ``taint`` is as for :func:`run`.
+    ``taint``, ``state`` and ``origin`` are as for :func:`run`.
     """
     queue: asyncio.Queue[Any] = asyncio.Queue()
-    run = _Run(agent, sync_model=False, emit=queue.put_nowait, deps=deps, taint=taint)
-    task = asyncio.ensure_future(run.execute(input_data, history))
+    run = _Run(
+        agent,
+        sync_model=False,
+        emit=queue.put_nowait,
+        deps=deps,
+        taint=taint,
+        state=state,
+        origin=origin,
+    )
+    # Closed here: left to the garbage collector, the run would carry on.
+    async with contextlib.aclosing(
+        _events(run, queue, run.execute(input_data, history), keep)
+    ) as events:
+        async for event in events:
+            yield event
+
+
+async def _events(
+    run: _Run,
+    queue: asyncio.Queue[Any],
+    work: Coroutine[Any, Any, RunResult],
+    keep: Callable[[RunResult], object] | None,
+) -> AsyncGenerator[Event, None]:
+    """Run ``work`` (``run``'s execute, emitting to ``queue``) and yield its
+    events as they come, then :class:`RunFinished` with the result as a stream
+    shows it (see :meth:`_Run.public`). ``keep`` is as for :func:`stream`.
+    Leaving early cancels the run."""
+    task = asyncio.ensure_future(work)
     task.add_done_callback(lambda _: queue.put_nowait(_DONE))
     try:
         while (item := await queue.get()) is not _DONE:
@@ -320,6 +438,215 @@ async def stream(
                 await task
 
 
+async def resume(
+    agent: Agent,
+    state: Any,
+    *,
+    decisions: Mapping[str, Any] | None,
+    results: Mapping[str, Any] | None,
+    sync_model: bool,
+    deps: Any = None,
+    run_state: dict[str, Any] | None = None,
+    origin: Origin | None = None,
+    parent: ParentRun | None = None,
+) -> RunResult:
+    """Carry on the run ``state`` holds: a paused :class:`RunResult`, a
+    :class:`~adapt_agent.harness.resume.Checkpoint` or a checkpoint record
+    (see :mod:`adapt_agent.harness.resume`).
+
+    ``parent`` is given to carry on a nested run (a sub-agent's) under the run
+    above it, as it was started: what it takes from that run (see
+    :class:`~adapt_agent.harness.subagents.ParentRun`), now. A nested run's
+    state is held in the checkpoint of the run above, which was taken up
+    when that run was resumed, so it is not taken up again.
+
+    Everything is checked before anything runs: the agent must be the one that
+    ran it, and ``decisions`` and ``results`` must answer exactly the calls it
+    is waiting on (``ValueError`` otherwise). Where the agent keeps
+    checkpoints, the resume then takes the state up in its store, once (see
+    :func:`_take_up`).
+
+    The run carries on with the state (``RunContext.state``) it was paused or
+    checkpointed with, or with ``run_state``, by reference, when given: a
+    session's working copy of its own state, which it took on when the run
+    paused (see :meth:`Session.resume <adapt_agent.harness.session.Session.resume>`).
+    ``origin`` is as for :func:`run`.
+
+    A paused result a stream yielded is resumed from the agent's checkpoint
+    store, and its run's result is returned as a stream yields one: without
+    what the gate kept from view (see :meth:`_Run.public`).
+    """
+    resuming = await _take_up(agent, state, decisions, results, run_state, origin, parent)
+    run = _resumed(agent, resuming, sync_model, None, deps, run_state, origin, parent)
+    result = await run.execute(None, ())
+    if isinstance(state, RunResult) and state.checkpoint is None:
+        # A stream's copy, without what the gate kept from view: its run goes
+        # on as the stream would have shown it.
+        return run.public(result)
+    return result
+
+
+async def stream_resume(
+    agent: Agent,
+    state: Any,
+    *,
+    decisions: Mapping[str, Any] | None,
+    results: Mapping[str, Any] | None,
+    keep: Callable[[RunResult], object] | None = None,
+    deps: Any = None,
+    run_state: dict[str, Any] | None = None,
+    origin: Origin | None = None,
+) -> AsyncGenerator[Event, None]:
+    """Carry on the run ``state`` holds, as :func:`resume` does, yielding its
+    events as :func:`stream` does: the calls it waited on as they are
+    answered, then its turns, then :class:`RunFinished` with the result as a
+    stream shows it, whatever ``state`` was (see :meth:`_Run.public`).
+
+    Everything :func:`resume` checks is checked, and the state taken up,
+    before the first event; a refusal raises from the loop with nothing run.
+    ``keep`` is as for :func:`stream`; the rest as for :func:`resume`.
+    """
+    resuming = await _take_up(agent, state, decisions, results, run_state, origin)
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    run = _resumed(agent, resuming, False, queue.put_nowait, deps, run_state, origin)
+    async with contextlib.aclosing(_events(run, queue, run.execute(None, ()), keep)) as events:
+        async for event in events:
+            yield event
+
+
+async def _take_up(
+    agent: Agent,
+    state: Any,
+    decisions: Mapping[str, Any] | None,
+    results: Mapping[str, Any] | None,
+    run_state: dict[str, Any] | None,
+    origin: Origin | None,
+    parent: ParentRun | None = None,
+) -> _Resuming:
+    """What a resume starts from, once everything is checked: the checkpoint
+    ``state`` names, run by this agent, with ``decisions`` and ``results``
+    answering exactly the calls it waits on.
+
+    Where the agent keeps checkpoints, the checkpoint is then taken up in its
+    store before any call is answered (see
+    :func:`~adapt_agent.harness.resume.claim`): the store must still keep it,
+    and keeps it marked as taken up from then on, so the same state is never
+    resumed twice. A state resumed without a store is the caller's to resume
+    once. A nested run (``parent`` given) is never taken up: it keeps no
+    checkpoints, and the run above, whose checkpoint holds its state, was
+    taken up when it was resumed.
+    """
+    checkpoint = await _checkpoint_of(agent, state)
+    restored = checkpoint.state()
+    check_agent(agent, restored)
+    decided, given, below = check_answers(restored, decisions, results)
+    record = checkpoint.to_record()
+    store = agent.checkpoints if parent is None else None
+    if store is not None:
+        digest = None if origin is None else origin.digest
+        record = await asyncio.to_thread(claim, store, record, origin=digest, state=run_state)
+    return _Resuming(restored, record, decided, given, below)
+
+
+def _resumed(
+    agent: Agent,
+    resuming: _Resuming,
+    sync_model: bool,
+    emit: Callable[[Event], None] | None,
+    deps: Any,
+    run_state: dict[str, Any] | None,
+    origin: Origin | None,
+    parent: ParentRun | None = None,
+) -> _Run:
+    """The run that carries on from ``resuming``, with its taint and its state
+    (``run_state`` when given, by reference; else the checkpoint's), under
+    ``parent`` for a nested run."""
+    restored = resuming.state
+    return _Run(
+        agent,
+        sync_model,
+        emit=emit,
+        deps=deps,
+        parent=parent,
+        taint=restored.taint,
+        state=restored.state if run_state is None else run_state,
+        resume=resuming,
+        origin=origin,
+    )
+
+
+async def _checkpoint_of(agent: Agent, state: Any) -> Checkpoint:
+    """The checkpoint to resume from, for what was given to resume.
+
+    A paused result carries its own. A copy without one (a stream's) is found
+    in the agent's checkpoint store by its run id, and must still be the state
+    the run paused with there: the same turn and the same waiting calls, not
+    yet taken up by a resume.
+    """
+    if isinstance(state, Checkpoint):
+        return state
+    if isinstance(state, RunResult):
+        if state.checkpoint is not None:
+            if not isinstance(state.checkpoint, Checkpoint):
+                raise ValueError(
+                    f"run {state.run_id} is a composition's; resume it with the composition, "
+                    "not an agent"
+                )
+            return state.checkpoint
+        if state.stop_reason != AWAITING_APPROVAL:
+            raise ValueError(
+                f"run {state.run_id} ended with stop_reason={state.stop_reason!r}; only a "
+                "paused run, or a checkpoint, can be resumed"
+            )
+        store = agent.checkpoints
+        if store is None:
+            raise ValueError(
+                f"this copy of paused run {state.run_id} carries no checkpoint (a stream's copy "
+                f"leaves it out), and agent {agent.name!r} has no checkpoint store to find it in"
+            )
+        record = await asyncio.to_thread(store.get, checkpoint_key(state.run_id))
+        if record is None:
+            raise ValueError(
+                f"no checkpoint is kept for run {state.run_id}: it has finished, or has been "
+                "resumed already"
+            )
+        found = Checkpoint(record)
+        waiting = [(call.key, call.kind) for call in found.pending]
+        if (
+            found.run_id != state.run_id
+            or found.turns != state.trajectory.steps
+            or record.get(CLAIMED)
+            or waiting != [(c.key, c.kind) for c in state.pending]
+        ):
+            raise ValueError(
+                f"the checkpoint kept for run {state.run_id} is not the state it paused with: "
+                "the run has been resumed, or has moved on, since"
+            )
+        return found
+    if isinstance(state, Mapping):
+        return Checkpoint(state)
+    raise TypeError(
+        "resume takes a paused RunResult, a Checkpoint or a checkpoint record, not "
+        f"{type(state).__name__}"
+    )
+
+
+@dataclasses.dataclass
+class _Resuming:
+    """What a resumed run starts from: the state read back, the record it was
+    read from, and the decisions and results given, by call id; and for each
+    call that holds a sub-agent's paused run, by its id, the decisions and
+    results for that run's calls, by key."""
+
+    state: State
+    record: dict[str, Any]
+    decided: dict[str, bool]
+    given: dict[str, Any]
+    below: dict[str, tuple[dict[str, bool], dict[str, Any]]] = dataclasses.field(
+        default_factory=dict
+    )
+
+
 class _Run:
     def __init__(
         self,
@@ -329,11 +656,22 @@ class _Run:
         deps: Any = None,
         parent: ParentRun | None = None,
         taint: Carried | None = None,
+        state: dict[str, Any] | None = None,
+        resume: _Resuming | None = None,
+        controls: Sequence[ControlTool] = (),
+        origin: Origin | None = None,
     ):
         self.agent = agent
         #: The caller's dependencies: held by reference, given to tools, hooks
         #: and the instructions, and never recorded.
         self.deps = deps
+        if state is None:
+            state = {} if parent is None else parent.state
+        #: The run's state (see RunContext.state): a session's working copy of
+        #: its state, or for a sub-agent's run, its parent's; else an empty
+        #: one. Held by reference, as the deps are, and never recorded; every
+        #: check's state holds a copy of it (see _state).
+        self.state = state
         self.provider = agent.provider
         self.sync_model = sync_model
         #: Where events go when the run is streamed; ``None`` otherwise.
@@ -374,19 +712,67 @@ class _Run:
         self.approver = agent.approver
         if self.approver is None and parent is not None and agent.approve is None:
             self.approver = parent.approver
-        self.run_id = uuid.uuid4().hex
+        # The state a resumed run carries on from (see _restore); None for a new run.
+        self._resuming = resume
+        self.run_id = uuid.uuid4().hex if resume is None else resume.state.run_id
+        #: Which stretch of the run this is: 0 for a new run, one more for each resume.
+        self.stretch = 0 if resume is None else resume.state.stretch + 1
+        #: The id of this stretch's trace: the run id, then for a resumed
+        #: stretch the run id and the stretch's number.
+        self.trace_id = self.run_id if not self.stretch else f"{self.run_id}-{self.stretch}"
+        #: For a session's run, the session as it stood when this stretch
+        #: started: each checkpoint carries it (see Origin), and the session
+        #: is told the run's id, to find its checkpoint if the run raises.
+        self.origin = origin
+        if origin is not None:
+            origin.run_id = self.run_id
+        #: Whether a call the gate says needs approval waits for a person's
+        #: decision, pausing the run: under ``approve=DEFER``, or for a child
+        #: left at ``approve=None`` with no approver above it when the run
+        #: above defers and can pause for it. Only a run that can pause waits
+        #: (see _can_pause).
+        self.defer = self._can_pause() and (
+            agent.approve is DEFER
+            or (
+                parent is not None
+                and parent.defer
+                and agent.approve is None
+                and self.approver is None
+            )
+        )
+        #: Where the run keeps its checkpoints (``checkpoints=``): only a
+        #: top-level run keeps any, since only it can be resumed; a child that
+        #: pauses is kept in its parent's checkpoint.
+        self.store = agent.checkpoints if parent is None else None
         offered = agent.run_tools()
         # Only what is offered: a call to any other name (a pooled tool not
         # switched on, say) is answered as a call to an unknown tool.
         self.tools: dict[str, Tool] = {t.name: t for t in offered}
-        self.specs = tuple(t.spec() for t in offered)
+        # The tools a composition offers its step (see adapt_agent.harness.control):
+        # checked by the gate like any call, then handled here, never run.
+        for control in controls:
+            if control.name in self.tools:
+                raise ValueError(
+                    f"agent {agent.name!r} has a tool named {control.name!r}, the name of a "
+                    "tool its composition offers it"
+                )
+            self.tools[control.name] = control
+        self.specs = tuple(t.spec() for t in [*offered, *controls])
+        #: The agent a transfer that passed the gate handed the conversation
+        #: to; the run then ends with ``stop_reason="handoff"``.
+        self.handed_to: str | None = None
+        #: Whether an ``exit_loop`` call passed the gate: the loop the run is
+        #: a round of runs no further round.
+        self.exit_requested = False
         # The MCP servers this run connects to, and the descriptions it offers
         # in place of theirs, fixed when it starts.
         self.servers = agent.run_servers()
         self.mcp_descriptions = dict(agent.mcp_descriptions)
         # The tools the run may offer, as known before any server is reached.
-        self.declared_tools = agent.run_tool_names()
+        self.declared_tools = [*agent.run_tool_names(), *(c.name for c in controls)]
         self.system = agent.system_text()
+        #: The context providers, fixed when the run starts.
+        self.context_providers = agent.context_providers
         self.settings = agent.request_settings()
         self.messages: list[Message] = []
         self.calls: list[ToolCall] = []
@@ -479,11 +865,37 @@ class _Run:
         # The run's output went through the output check in the loop: a typed
         # answer is screened before it is read, so it is not screened twice.
         self._output_screened = False
+        # The last text the model wrote, and the paused turns resumed so far.
+        self._last_text = ""
+        self._pauses = 0
+        # This turn's calls that wait (see _wait), and their ids.
+        self._waiting: list[Waiting] = []
+        self._waiting_ids: set[str] = set()
+        # The turn the run paused in, or, resumed, is answering first.
+        self._paused: Paused | None = None
+        # On resume, the decisions and results given, by call id; and for a
+        # call that holds a sub-agent's paused run, those for its calls.
+        self._decided: dict[str, bool] = {}
+        self._given: dict[str, Any] = {}
+        self._answers_below: dict[str, tuple[dict[str, bool], dict[str, Any]]] = {}
+        # The paused run of each sub-agent call whose run paused, by the call
+        # (its id), until the call is held as waiting (see _sub_answer and _ran).
+        self._paused_below: dict[int, Checkpoint] = {}
+        # The last checkpoint record put in the store (or carried on from): a
+        # run that raises puts it again, with its spend brought up to date.
+        self._kept_record: dict[str, Any] | None = None
+        # When this stretch started, and the seconds earlier stretches took.
+        self._started = time.monotonic()
+        self._earlier = 0.0
+        # The run's time when it paused: its result and checkpoint both say so.
+        self._paused_after = 0.0
+        if resume is not None:
+            self._restore(resume)
 
     # -- the run ------------------------------------------------------------------
 
     async def execute(self, input_data: Any, history: Sequence[Message]) -> RunResult:
-        started = time.monotonic()
+        started = self._started = time.monotonic()
         if self.agent.max_seconds is not None:
             self.deadline = started + self.agent.max_seconds
         parent = self.parent
@@ -497,47 +909,69 @@ class _Run:
             metadata: dict[str, Any] = {"model": self.model, "tools": list(self.declared_tools)}
             if self.servers:
                 metadata["mcp_servers"] = [server.name for server in self.servers]
+            if self.stretch:
+                # A resumed stretch has a trace of its own, which names the run.
+                metadata["run_id"] = self.run_id
+                metadata["resumed"] = self.stretch
             # A sub-agent's trace sits under its parent's execute_tool span.
             nested = (
                 {} if parent is None or parent.span_id is None else {"parent_id": parent.span_id}
             )
-            observer.start_trace(self.run_id, self.agent.name, OPERATION, metadata, **nested)
+            observer.start_trace(self.trace_id, self.agent.name, OPERATION, metadata, **nested)
+        checkpoint: Checkpoint | None = None
         try:
             async with mcp_connections(self.agent.name) as connections:
                 # The MCP connections the run opens close as its turns end, however they end.
                 output, stop = await self._turns(input_data, history, connections)
+            if stop == AWAITING_APPROVAL:
+                # Paused: its state is kept apart from the history, which ends
+                # at its last finished turn. There is no answer yet to screen.
+                checkpoint = await self._keep_paused()
+                self._output_screened = True
             if not self._output_screened:
                 await self.gate.areview_output(output)
             if self.emit is not None and output and stop in _ENDS_ON_ITS_TEXT:
                 # Only now: the final answer is emitted after the output screen.
                 self.emit(TextEvent(self.turns, output, final=True))
+            taint_level, taint_sources = self.taint.carried()
+            result = RunResult(
+                output=output,
+                messages=list(self.messages if checkpoint is None else self.messages[:-1]),
+                trajectory=Trajectory(list(self.calls), self.turns),
+                decisions=list(self.decisions),
+                usage=self.spend.usage,
+                cost_usd=self.spend.cost,
+                stop_reason=stop,
+                model=self.model,
+                run_id=self.run_id,
+                duration_s=self._elapsed() if checkpoint is None else self._paused_after,
+                agent=self.agent.name,
+                summaries=list(self.summaries),
+                data=self.data,
+                provider=self.answered_by,
+                fallback_calls=self.fallback_calls,
+                taint_level=taint_level,
+                taint_sources=taint_sources,
+                pending=() if checkpoint is None else checkpoint.pending,
+                checkpoint=checkpoint,
+            )
+            if checkpoint is None:
+                # Once the output screen has passed the answer, and only for
+                # the result the run ends with: a paused run has not finished,
+                # so after_run sees a run that pauses once, when a resume
+                # finishes it. One that raises ends the run with its error, as
+                # any hook that raises does.
+                await self._after_run(result)
         except BaseException as exc:  # CancelledError derives from BaseException
             if observer is not None:
-                _end_trace_error(observer, self.run_id, exc)
+                _end_trace_error(observer, self.trace_id, exc)
+            await self._keep_on_failure()
             self._log_failure(exc, time.monotonic() - started)
             raise
         if observer is not None:
-            observer.end_trace(self.run_id, status="completed")
-        taint_level, taint_sources = self.taint.carried()
-        result = RunResult(
-            output=output,
-            messages=list(self.messages),
-            trajectory=Trajectory(list(self.calls), self.turns),
-            decisions=list(self.decisions),
-            usage=self.spend.usage,
-            cost_usd=self.spend.cost,
-            stop_reason=stop,
-            model=self.model,
-            run_id=self.run_id,
-            duration_s=time.monotonic() - started,
-            agent=self.agent.name,
-            summaries=list(self.summaries),
-            data=self.data,
-            provider=self.answered_by,
-            fallback_calls=self.fallback_calls,
-            taint_level=taint_level,
-            taint_sources=taint_sources,
-        )
+            observer.end_trace(self.trace_id, status="completed")
+        if checkpoint is None:
+            await self._forget()  # finished: there is nothing left to carry on
         self._log(lambda: self.public(result).to_record())
         return result
 
@@ -548,47 +982,44 @@ class _Run:
         connections: contextlib.AsyncExitStack,
     ) -> tuple[str, str]:
         agent = self.agent
-        user = Message.user(_as_text(input_data))
-        # Before any check, so that each one's state has what the history read.
-        self._carry(history)
-        await self.gate.areview_input(
-            _screened_input(history, input_data), state=self._state(0, history)
-        )
-        examples = agent.example_messages()
-        if history:
-            # A session's history already starts with the examples, if it has them.
-            self._kept = len(examples) if list(history[: len(examples)]) == examples else 0
-            examples = []
+        if self._resuming is None:
+            before = await self._begin(input_data, history)
+            if before is not None:
+                return before
         else:
-            self._kept = len(examples)
-        # Set before the instructions and the MCP tools, so a run the time
-        # limit cuts short while they load still returns its conversation (a
-        # session keeps it).
-        self.messages = [*examples, *history, user]
+            history = await self._begin_resumed()
         try:
             await self._by_deadline(self._instruct(history))
+            if self.context_providers:
+                await self._by_deadline(self._provide(history))
             if self.servers:
                 await self._by_deadline(self._open_mcp(connections))
         except _DeadlineReached:
-            return "", "timeout"
-        last_text = ""
-        pauses = 0
+            self._close_paused(_LIMIT_REASONS["timeout"])
+            return self._last_text, "timeout"
+        if self._paused is not None:
+            # Resumed in the turn it paused in: answer its calls first.
+            ended = await self._answer_paused()
+            if ended is not None:
+                return ("" if ended == AWAITING_APPROVAL else self._last_text), ended
         while True:
             if self.turns >= agent.max_turns:
-                return last_text, "max_turns"
+                return self._last_text, "max_turns"
             if self._expired():
-                return last_text, "timeout"
+                return self._last_text, "timeout"
+            # A turn boundary: every tool call in the history has its answer.
+            await self._save()
             try:
                 if self.summarize is not None:
                     await self._maybe_summarize()
                 response = await self._call_model()
             except _DeadlineReached:
-                return last_text, "timeout"
+                return self._last_text, "timeout"
             except _BudgetReached:
-                return last_text, "budget"
+                return self._last_text, "budget"
             except _TIMEOUTS:
                 if self._expired():
-                    return last_text, "timeout"
+                    return self._last_text, "timeout"
                 raise
             self.turns += 1
             self._count(response)
@@ -602,7 +1033,7 @@ class _Run:
             self.messages.append(message)
             calls = message.tool_calls
             if response.text:
-                last_text = response.text
+                self._last_text = response.text
             reason = response.stop_reason
             if reason in TRUNCATED_STOP_REASONS:
                 raise TruncatedResponseError(
@@ -622,16 +1053,16 @@ class _Run:
                 try:
                     answered = await self._final_result(message)
                 except _DeadlineReached:
-                    return last_text, "timeout"
+                    return self._last_text, "timeout"
                 if answered is not None:
                     return answered
                 continue  # the answer was rejected; the model tries again
             if not calls:
                 if reason == "pause_turn":
                     await self._show(message)
-                    pauses += 1
-                    if pauses > agent.max_pause_turns:
-                        return last_text, "pause_turn"
+                    self._pauses += 1
+                    if self._pauses > agent.max_pause_turns:
+                        return self._last_text, "pause_turn"
                     continue  # send the history back unchanged; the model resumes
                 if self.typed is not None:
                     answered = await self._plain_answer(message)
@@ -643,9 +1074,73 @@ class _Run:
             # Once the budget is spent no call runs, and each is answered so
             # the history stays valid (see _limit_reached).
             results, limit = await self._run_calls(message)
-            self.messages.append(Message("user", tuple(results)))
+            if self._waiting:
+                # A call waits for a person: the turn stays open, kept apart
+                # from the history, until a resume answers it.
+                self._paused = Paused(message, results, list(self._waiting))
+                return "", AWAITING_APPROVAL
+            self.messages.append(Message("user", _answered(results)))
             if limit is not None:
-                return last_text, limit
+                return self._last_text, limit
+
+    async def _begin(self, input_data: Any, history: Sequence[Message]) -> tuple[str, str] | None:
+        """Start a new run: run the before_run hooks, screen the history and
+        the input, and set up its conversation. Returns how the run ended if
+        it ended before it began (a before_run hook ran out its time), else
+        ``None``.
+
+        A resumed run does not come here: it sends no new input, so the
+        before_run hooks, which may replace the input, run once, when the
+        run starts (see :meth:`_begin_resumed`)."""
+        agent = self.agent
+        # Before any check, so that each one's state has what the history read
+        # (and before anything can end the run, so its result never carries
+        # less taint than its history).
+        self._carry(history)
+        if self.hooks["before_run"]:
+            # Before the input check, so the gate screens the input that is sent.
+            try:
+                input_data = await self._by_deadline(
+                    run_before_run(
+                        self.hooks["before_run"], self._run_hook_ctx(history), input_data
+                    )
+                )
+            except _DeadlineReached:
+                # Nothing new has passed the gate, so nothing is added.
+                self.messages = list(history)
+                return "", "timeout"
+        await self.gate.areview_input(
+            _screened_input(history, input_data), state=self._state(0, history)
+        )
+        user = Message.user(_as_text(input_data))
+        examples = agent.example_messages()
+        if history:
+            # A session's history already starts with the examples, if it has them.
+            self._kept = len(examples) if list(history[: len(examples)]) == examples else 0
+            examples = []
+        else:
+            self._kept = len(examples)
+        # Set before the instructions and the MCP tools, so a run the time
+        # limit cuts short while they load still returns its conversation (a
+        # session keeps it).
+        self.messages = [*examples, *history, user]
+        return None
+
+    async def _begin_resumed(self) -> tuple[Message, ...]:
+        """Start a resumed run, whose state :meth:`_restore` took up, and
+        return its history.
+
+        The state came from outside the process, so its history, with the
+        answers its paused turn already has, is screened by the gate's input
+        check again, as a session's is on every run. Its taint is carried, not
+        judged (see :meth:`_carry`).
+        """
+        self._carry(())
+        await self.gate.areview_input(
+            [_screened(message) for message in self._restored()],
+            state=self._state(self.turns, self.messages),
+        )
+        return tuple(self.messages)
 
     def _carry(self, history: Sequence[Message]) -> None:
         """Start the run's taint from what ``history`` has already shown the model.
@@ -708,6 +1203,63 @@ class _Run:
         await self.gate.areview_input(text, state=self._state(0, history))
         self.system = f"{self.system}\n\n{text}" if self.system else text
 
+    async def _provide(self, history: Sequence[Message]) -> None:
+        """Add each context provider's text for this run to the end of the
+        system prompt, in order, after the instructions' text.
+
+        As with the instructions, the gate's input check screens each text
+        first, and a block raises whatever ``on_block`` says. The text of a
+        provider marked ``untrusted`` then taints the run, before the first
+        model call and before any tool call is checked: the model reads it from
+        the start (see :mod:`~adapt_agent.harness.context_providers`).
+        """
+        for provider in self.context_providers:
+            if not overrides(provider, "before_run"):
+                continue
+            provided = provider.before_run(self._run_context())
+            if inspect.isawaitable(provided):
+                provided = await provided
+            if provided is None:
+                continue
+            if not isinstance(provided, str):
+                raise TypeError(
+                    f"{self.agent.name!r}: context provider {provider.name!r} must return text "
+                    f"or None from before_run, not {type(provided).__name__}"
+                )
+            if not provided.strip():
+                continue
+            await self.gate.areview_input(provided, state=self._state(0, history))
+            if provider.untrusted:
+                self.taint.read(provider.name)
+            self.system = f"{self.system}\n\n{provided}" if self.system else provided
+
+    async def _after_run(self, result: RunResult) -> None:
+        """Hand the run's result to each context provider's ``after_run``, in
+        order, then to the ``after_run`` hooks.
+
+        Each is given its own copy of the public result: what a stream's
+        :class:`~adapt_agent.harness.events.RunFinished` carries, without what
+        the gate kept from view (see :meth:`public`). Each must return
+        ``None``, as the result has been screened and cannot be replaced.
+        """
+        providers = [p for p in self.context_providers if overrides(p, "after_run")]
+        hooks = self.hooks["after_run"]
+        if not providers and not hooks:
+            return
+        shown = self.public(result)
+        for provider in providers:
+            answer: Any = provider.after_run(self._run_context(), copy.deepcopy(shown))
+            if inspect.isawaitable(answer):
+                answer = await answer
+            if answer is not None:
+                raise TypeError(
+                    f"{self.agent.name!r}: context provider {provider.name!r} must return None "
+                    f"from after_run, not {type(answer).__name__}: the gate has screened the "
+                    "result, so it cannot be replaced"
+                )
+        if hooks:
+            await run_after_run(hooks, self._run_hook_ctx(shown.messages), shown)
+
     async def _open_mcp(self, connections: contextlib.AsyncExitStack) -> None:
         """Load the agent's MCP tools (see :mod:`adapt_agent.harness.mcp`).
 
@@ -735,7 +1287,7 @@ class _Run:
         if self.observer is not None:
             names = [item.name for item in tools]
             self.observer.log_event(
-                self.run_id,
+                self.trace_id,
                 "mcp_tools",
                 f"{len(names)} MCP tool(s) loaded",
                 metadata={"tools": names},
@@ -962,7 +1514,7 @@ class _Run:
             link.model,
             provider=_GENAI_PROVIDERS.get(name),
             operation="generate_content" if name == "gemini" else "chat",
-            parent_id=self.run_id,
+            parent_id=self.trace_id,
             purpose=purpose,
         ) as span:
             response = await self._provider_call(link, snapshot)
@@ -991,7 +1543,7 @@ class _Run:
         )
         if self.observer is not None:
             self.observer.log_event(
-                self.run_id,
+                self.trace_id,
                 "model_fallback",
                 f"{link.provider.name} ({link.model}) answered after {after} failed with {error}",
                 metadata={
@@ -1147,16 +1699,23 @@ class _Run:
 
     # -- tool calls -----------------------------------------------------------------
 
-    async def _run_calls(self, message: Message) -> tuple[list[ToolResultBlock], str | None]:
+    async def _run_calls(self, message: Message) -> tuple[list[ToolResultBlock | None], str | None]:
         """Answer every call in ``message``, in order. Returns the results and
         the limit hit, if any.
 
         Consecutive calls to ``parallel_safe`` tools run together (see
         :meth:`_run_group`); every other call runs on its own, in order.
+
+        A call that waits (see :meth:`_wait`) has ``None`` for its result, and
+        joins :attr:`_waiting`, holding its place in the trajectory; the turn's
+        other calls are answered as usual, groups included. If a limit stops
+        the turn, the run ends there, so the calls that wait are answered as
+        not run for it instead.
         """
         calls = message.tool_calls
-        results: list[ToolResultBlock] = []
+        results: list[ToolResultBlock | None] = []
         limit: str | None = None
+        self._waiting, self._waiting_ids = [], set()
         index = 0
         while index < len(calls):
             if limit is None:
@@ -1175,6 +1734,14 @@ class _Run:
                         self._unrun(message, call, "it did not finish within the run's time limit")
                     )
                     continue
+                if isinstance(outcome, Waiting):
+                    # Its answer, and its place in the trajectory, are held for it.
+                    outcome.place, outcome.slot = len(results), len(self.calls)
+                    held = outcome.call
+                    self.calls.append(ToolCall(held.name, dict(held.arguments), None, held.id))
+                    self._waiting.append(outcome)
+                    results.append(None)
+                    continue
                 block, value, ran, did_run = outcome
                 if not did_run:
                     self._unran.add(len(self.calls))
@@ -1182,6 +1749,13 @@ class _Run:
                 if not did_run or ran.arguments != call.arguments:
                     hide_call(message, call)  # the gate never passed what the model wrote
                 results.append(block)
+        if limit is None and self.handed_to is not None:
+            limit = "handoff"  # the transfer was the turn's last call: the run ends here
+        if limit is not None and self._waiting:
+            # The run ends at the limit, so nothing will answer the calls that wait.
+            for each in self._waiting:
+                results[each.place] = self._close_waiting(message, each, _LIMIT_REASONS[limit])
+            self._waiting = []
         return results, limit
 
     def _limit_reached(self) -> str | None:
@@ -1189,8 +1763,11 @@ class _Run:
 
         Checked before each group of calls, the first included. The budget is
         checked every time, as a group can spend: a sub-agent's calls count
-        against this run's budget.
+        against this run's budget. Once a transfer has passed the gate, no
+        further call runs: the conversation is another agent's.
         """
+        if self.handed_to is not None:
+            return "handoff"
         if self._budget_reached():
             return "budget"
         limit = self.agent.max_tool_calls
@@ -1227,7 +1804,7 @@ class _Run:
         tool = self.tools.get(call.name)
         return tool is not None and tool.parallel_safe
 
-    async def _run_group(self, group: Sequence[ToolUseBlock]) -> list[_Outcome | None]:
+    async def _run_group(self, group: Sequence[ToolUseBlock]) -> list[_Outcome | Waiting | None]:
         """Run the calls; ``None`` for one the run's deadline cut off.
 
         Several calls run concurrently, but their checks do not: each call's
@@ -1272,8 +1849,12 @@ class _Run:
         self._places.clear()
         return [task.result() for task in tasks]
 
-    async def _bounded(self, handled: Coroutine[Any, Any, _Outcome]) -> _Outcome | None:
-        """``handled`` within the run's deadline; ``None`` if the deadline cut it off."""
+    async def _bounded(
+        self, handled: Coroutine[Any, Any, _Outcome | Waiting]
+    ) -> _Outcome | Waiting | None:
+        """``handled`` within the run's deadline; ``None`` if the deadline cut it off.
+
+        A call that waits is not answered yet, so it gets no ``ToolFinished``."""
         try:
             outcome = await self._by_deadline(handled)
         except _DeadlineReached:
@@ -1282,7 +1863,7 @@ class _Run:
             if not self._expired():
                 raise
             return None
-        if self.emit is not None:
+        if self.emit is not None and not isinstance(outcome, Waiting):
             block, _, ran, did_run = outcome
             shown = copy.deepcopy(ran) if did_run else _name_only(ran)  # not the live call
             self.emit(ToolFinished(self.turns, shown, block))
@@ -1293,7 +1874,7 @@ class _Run:
         call: ToolUseBlock,
         order: tuple[asyncio.Event | None, asyncio.Event] | None = None,
         place: int | None = None,
-    ) -> _Outcome:
+    ) -> _Outcome | Waiting:
         """One tool call through every check. Returns the result block, the
         value recorded in the trajectory (the tool's return value after the
         ``after_tool`` hooks, or the error the model was shown) and the call as
@@ -1305,7 +1886,7 @@ class _Run:
         """
         if self.observer is not None:
             spans: Any = self.observer.tool_span(
-                self.agent.name, call.name, parent_id=self.run_id, tool_call_id=call.id
+                self.agent.name, call.name, parent_id=self.trace_id, tool_call_id=call.id
             )
         else:
             spans = contextlib.nullcontext(_NoSpan())
@@ -1326,11 +1907,11 @@ class _Run:
                     raise
                 finally:
                     mine.set()
-                ran = decided[2] if isinstance(decided[0], ToolResultBlock) else decided[0]
+                ran = _checked(decided)
                 pending = ToolCall(ran.name, dict(ran.arguments), None, ran.id)
                 self._pending.append(pending)
-            if isinstance(decided[0], ToolResultBlock):
-                return decided  # not run: unknown, invalid or refused
+            if isinstance(decided, Waiting) or isinstance(decided[0], ToolResultBlock):
+                return decided  # not run: unknown, invalid, refused or waiting
             call, tool, kwargs = decided
             try:
                 return await self._run(call, tool, kwargs, span, pending, place)
@@ -1347,7 +1928,7 @@ class _Run:
         span: Any,
         pending: ToolCall | None,
         place: int | None = None,
-    ) -> _Outcome:
+    ) -> _Outcome | Waiting:
         """Run a call that passed its checks: the tool, the ``after_tool`` hooks
         and the result check.
 
@@ -1355,40 +1936,97 @@ class _Run:
         alongside others. If another call in the group has already failed, it
         does not start: its checks can finish after that failure, before the
         group is cancelled.
+
+        An agent tool's call whose sub-agent's run paused waits (see :meth:`_ran`).
         """
         if pending is not None and self._batch_failed:
             raise asyncio.CancelledError
         if self.emit is not None:
             self.emit(ToolStarted(self.turns, copy.deepcopy(call)))  # not the live call
+        if isinstance(tool, ControlTool):
+            return self._control(call, tool)
+        return await self._ran(
+            call, tool, self._invoke(call, tool, kwargs, span), span, pending, place
+        )
+
+    async def _ran(
+        self,
+        call: ToolUseBlock,
+        tool: Tool,
+        running: Coroutine[Any, Any, Any],
+        span: Any,
+        current: ToolCall | None,
+        place: int | None = None,
+    ) -> _Outcome | Waiting:
+        """The outcome of a call's tool, ``running``: its value through
+        :meth:`_finish`, or its failure as an error result.
+
+        For an agent tool, ``running`` is its sub-agent's run, or on resume
+        that run carried on (see :meth:`_sub_resume`). If that run paused, the
+        call waits for it (see :meth:`_hold`), whatever an ``around_tool``
+        hook made of the pause: the sub-agent's waiting calls come first, and
+        what it has read reaches this run only with its answer.
+        """
+        outcome: _Outcome | None = None
+        value: Any = None
         try:
-            value = await self._invoke(call, tool, kwargs, span)
+            value = await running
         except SecurityBlockedError:
             raise
         except _WrapperFailed as failed:
             raise failed.error  # noqa: B904 - the wrapper's own error, as it raised it
+        except _SubAgentPaused:
+            pass  # the call waits: see below
         except SubAgentStopped as stopped:  # the harness's own words, none of the child's
-            return self._error(call, str(stopped), ran=True)
+            outcome = self._error(call, str(stopped), ran=True)
         except _TIMEOUTS as exc:
             if tool.timeout is None:
-                return self._error(
+                outcome = self._error(
                     call, f"Tool {call.name!r} failed: {error_summary(exc)}", ran=True
                 )
-            return self._error(
-                call, f"Tool {call.name!r} timed out after {tool.timeout:g}s.", ran=True
-            )
+            else:
+                outcome = self._error(
+                    call, f"Tool {call.name!r} timed out after {tool.timeout:g}s.", ran=True
+                )
         except Exception as exc:  # noqa: BLE001 - reported to the model, which can recover
-            return self._error(call, f"Tool {call.name!r} failed: {error_summary(exc)}", ran=True)
+            outcome = self._error(
+                call, f"Tool {call.name!r} failed: {error_summary(exc)}", ran=True
+            )
         finally:
             # What the sub-agent runs of this call read, if it is an agent tool:
             # it taints this run only if the result check below passes the answer.
             read_below = self._read_below.pop(id(call), None)
+            paused_below = self._paused_below.pop(id(call), None)
+        if paused_below is not None:
+            return self._hold(call, paused_below)
+        if outcome is not None:
+            return outcome
+        return await self._finish(call, tool, value, span, current, place, read_below)
 
+    async def _finish(
+        self,
+        call: ToolUseBlock,
+        tool: Tool,
+        value: Any,
+        span: Any,
+        current: ToolCall | None,
+        place: int | None = None,
+        read_below: Taint | None = None,
+    ) -> _Outcome:
+        """A call's value on its way to the model: the ``after_tool`` hooks,
+        the result check, the taint it raises once passed, and the cap.
+
+        The value of a tool that ran, or a deferred call's result given on
+        resume. ``current`` is the call's own entry among the calls handled,
+        left out of the state the check is given; ``read_below`` is what the
+        sub-agent runs of an agent tool's call read.
+        """
         if self.hooks["after_tool"]:
             # Before the result check, so the gate screens what the model sees.
             value = await run_after_tool(self.hooks["after_tool"], self._ctx(), call, value)
         text, screened = render_result(value)
         verdict = await self.gate.acheck_tool_result(
-            call.name, screened, state=self._state(self.turns, self.messages, pending)
+            call.name, screened, state=self._state(self.turns, self.messages, current)
         )
         self._record(GateVerdict("result", call.id, verdict), place)
         span.record(verdict, "result")
@@ -1470,7 +2108,8 @@ class _Run:
         answer. A child that did not finish raises
         :class:`~adapt_agent.harness.subagents.SubAgentStopped`, answered as an
         error result, and so does one whose gate blocked it, unless this run
-        raises on a block; any other error is the tool's failure.
+        raises on a block; any other error is the tool's failure. A child that
+        paused makes the call wait (see :meth:`_sub_answer`).
         """
         if self.depth >= MAX_DEPTH:
             raise SubAgentStopped(
@@ -1484,7 +2123,61 @@ class _Run:
             taint=self.taint.carried(),  # its task was written by a model that read this
         )
         try:
-            result = await child.execute(kwargs["input"], ())
+            result = await self._unblocked(call, child.execute(kwargs["input"], ()))
+        finally:
+            self._absorb(child, call)
+        return self._sub_answer(call, result)
+
+    async def _sub_resume(self, waiting: Waiting, tool: AgentTool, span: Any) -> str:
+        """Carry on the sub-agent's paused run that ``waiting`` holds, with
+        the decisions and results given for its calls, and return its final
+        output, as :meth:`_sub_run` returns a child's.
+
+        It carries on as the same child run, under this run as it is now: its
+        spend adds to this run's, and this run's remaining budget, the budgets
+        above it, its time (or sooner the agent tool's ``timeout``), approver,
+        gate, observer and state bound and serve it, as they serve a child
+        started now (see :meth:`_as_parent`). Its own gate checks its approved
+        calls again. What it has read is kept for :meth:`_ran`, as a child's
+        is; if it pauses again, so does the call.
+        """
+        call = waiting.call
+        assert waiting.below is not None
+        decided, given = self._answers_below.get(call.id, ({}, {}))
+        above = self._as_parent(span, tool.timeout)
+        running = resume(
+            tool.agent,
+            waiting.below,
+            decisions=decided,
+            results=given,
+            sync_model=self.sync_model,
+            deps=self.deps,
+            run_state=self.state,
+            parent=above,
+        )
+        result = await self._unblocked(call, running)
+        self._read_below.setdefault(id(call), Taint()).add(result.taint_level, result.taint_sources)
+        return self._sub_answer(call, result)
+
+    def _sub_answer(self, call: ToolUseBlock, result: RunResult) -> str:
+        """A child's final output, as the tool's value.
+
+        A child that paused is kept by ``call``, which waits for it (see
+        :meth:`_ran`); one that did not finish raises
+        :class:`~adapt_agent.harness.subagents.SubAgentStopped`.
+        """
+        if result.stop_reason == AWAITING_APPROVAL and result.checkpoint is not None:
+            self._paused_below[id(call)] = result.checkpoint
+            raise _SubAgentPaused
+        return sub_answer(call.name, result)
+
+    async def _unblocked(self, call: ToolUseBlock, running: Awaitable[RunResult]) -> RunResult:
+        """Await a sub-agent's run, started or carried on. If its gate
+        blocked it, this run raises the block when it raises on a block, and
+        otherwise the call is answered with an error result naming the
+        threats."""
+        try:
+            return await running
         except SecurityBlockedError as exc:
             if self.agent.on_block == "raise":
                 raise
@@ -1492,9 +2185,6 @@ class _Run:
             raise SubAgentStopped(
                 f"Tool {call.name!r} (a sub-agent) was stopped by its gate: {found}."
             ) from None
-        finally:
-            self._absorb(child, call)
-        return sub_answer(call.name, result)
 
     def _as_parent(self, span: Any, timeout: float | None = None) -> ParentRun:
         """This run as a sub-agent's run sees it, for the call ``span`` times.
@@ -1519,6 +2209,10 @@ class _Run:
             gate=self.base_gate,
             observer=self.observer,
             span_id=getattr(span, "span_id", None),
+            state=self.state,
+            # The child pauses where this run would, and this run with it.
+            pausable=self._can_pause(),
+            defer=self.defer,
         )
 
     def _absorb(self, child: _Run, call: ToolUseBlock) -> None:
@@ -1534,6 +2228,24 @@ class _Run:
         """
         self._read_below.setdefault(id(call), Taint()).add(*child.taint.carried())
 
+    def _control(self, call: ToolUseBlock, tool: ControlTool) -> _Outcome:
+        """A call to a tool a composition offers (see
+        :mod:`~adapt_agent.harness.control`), once the gate has passed it.
+
+        It is not run: a transfer notes the agent the conversation goes to,
+        which ends the run once the turn's calls are answered (see
+        :meth:`_limit_reached`); ``exit_loop`` notes that the loop ends after
+        this round, and the run carries on. The answer is the harness's own
+        text, so no ``after_tool`` hook or result check sees it.
+        """
+        if tool.target is None:
+            self.exit_requested = True
+            text = EXIT_ACCEPTED
+        else:
+            self.handed_to = tool.target
+            text = TRANSFERRED.format(agent=tool.target)
+        return ToolResultBlock(call.id, text), text, call, True
+
     def _record(self, verdict: GateVerdict, place: int | None) -> None:
         """Add ``verdict`` to the run's decisions, with its call's place in a group."""
         self.decisions.append(verdict)
@@ -1542,10 +2254,13 @@ class _Run:
 
     async def _decide(
         self, call: ToolUseBlock, span: Any, place: int | None = None
-    ) -> _Outcome | tuple[ToolUseBlock, Tool, dict[str, Any]]:
+    ) -> _Outcome | Waiting | tuple[ToolUseBlock, Tool, dict[str, Any]]:
         """Everything before a tool runs: the hooks, validation, the gate and
-        approval. Returns ``(call, tool, kwargs)`` to run, or the outcome of a
-        call that will not run."""
+        approval. Returns ``(call, tool, kwargs)`` to run, the outcome of a
+        call that will not run, or a :class:`Waiting` call: one the gate says
+        needs approval under ``approve=DEFER`` (no verdict is recorded yet: the
+        person's decision makes it), or a call to a deferred tool once it has
+        passed."""
         tool = self.tools.get(call.name)
         if tool is None:
             known = ", ".join(sorted(self.tools)) or "none"
@@ -1571,10 +2286,12 @@ class _Run:
             state=self._state(self.turns, self.messages),
         )
         span.record(decision, "call")
-        action = decision.resolve(approvals_supported=self.approver is not None)
+        action = decision.resolve(approvals_supported=self.approver is not None or self.defer)
         refusal = decision.reason
         approved: bool | None = None
         if decision.needs_approval:
+            if action == ASK and self.defer:
+                return self._wait(call, APPROVAL, decision, place)
             approved = action == ASK and await self._approved(decision, call)
             action = ALLOW if approved else BLOCK
             if not approved:
@@ -1585,6 +2302,8 @@ class _Run:
             if self.agent.on_block == "raise":
                 raise SecurityBlockedError(refusal, list(decision.threats))
             return self._error(call, refusal, ran=False)
+        if tool.deferred:
+            return self._defer(call, decision, place)
         return call, tool, kwargs
 
     async def _approved(self, decision: ToolDecision, call: ToolUseBlock) -> bool:
@@ -1616,11 +2335,20 @@ class _Run:
     def _error(self, call: ToolUseBlock, text: str, *, ran: bool) -> _Outcome:
         return ToolResultBlock(call.id, text, is_error=True), text, call, ran
 
-    def _unrun(self, message: Message, call: ToolUseBlock, why: str) -> ToolResultBlock:
-        """Answer ``call``, one of ``message``'s, without running it."""
+    def _unrun(
+        self, message: Message, call: ToolUseBlock, why: str, *, slot: int | None = None
+    ) -> ToolResultBlock:
+        """Answer ``call``, one of ``message``'s, without running it: a new
+        entry in the trajectory, or for a call that waited, the entry at
+        ``slot`` held for it."""
         text = f"Tool call {call.name!r} was not run: {why}."
-        self._unran.add(len(self.calls))
-        self.calls.append(ToolCall(call.name, dict(call.arguments), text, call.id))
+        entry = ToolCall(call.name, dict(call.arguments), text, call.id)
+        if slot is None:
+            self._unran.add(len(self.calls))
+            self.calls.append(entry)
+        else:
+            self._unran.add(slot)
+            self.calls[slot] = entry
         hide_call(message, call)
         block = ToolResultBlock(call.id, text, is_error=True)
         if self.emit is not None:
@@ -1666,6 +2394,428 @@ class _Run:
             return text
         return f"{text[:limit]}\n[truncated: {limit} of {len(text)} characters shown]"
 
+    # -- pausing, checkpoints and resuming ------------------------------------------
+
+    def _can_pause(self) -> bool:
+        """Whether this run can pause for a call that waits: a top-level run,
+        which is given back to the caller to resume, or a run whose
+        :class:`~adapt_agent.harness.subagents.ParentRun` says the run above
+        can pause for it (``pausable``).
+
+        A sub-agent's run started by a run that can pause, and a composition
+        step's run, are given ``pausable``. A nested run whose run above
+        cannot pause for it never pauses: a call its gate asks about is
+        refused as it would be with no approver, and a call to a deferred tool
+        is answered as not run (see :meth:`_defer`). This is the one place
+        that decides it.
+        """
+        return self.parent is None or self.parent.pausable
+
+    def _restore(self, resuming: _Resuming) -> None:
+        """Take up the state a resumed run carries on from: its history,
+        trajectory, verdicts, counters and spend. The taint comes in through
+        ``taint=`` and :meth:`_carry`, as a session's does. A paused turn is
+        put back at the end of the history, to be answered first."""
+        state = resuming.state
+        self.messages = list(state.messages)
+        self._kept = state.kept
+        self.calls = list(state.calls)
+        self._unran = set(state.unran)
+        self.decisions = list(state.decisions)
+        self.turns = state.turns
+        self.processed = state.processed
+        self._pauses = state.pauses
+        self._output_failures = state.output_failures
+        self._nudged = state.nudged
+        self._last_text = state.last_text
+        self.summaries = list(state.summaries)
+        self._summary_failed = state.summary_failed
+        self._reported = state.reported
+        self.spend.usage = state.usage
+        self.spend.unpriced = state.unpriced
+        self.spend.unmetered = state.unmetered
+        self.model = state.model
+        self.answered_by = state.provider
+        self.fallback_calls = state.fallback_calls
+        self._earlier = state.duration_s
+        self._paused = state.paused
+        if state.paused is not None:
+            self.messages.append(state.paused.message)
+        self._decided = resuming.decided
+        self._given = resuming.given
+        self._answers_below = resuming.below
+        self._kept_record = resuming.record
+
+    def _restored(self) -> list[Message]:
+        """The history a resumed run starts from, as the gate's input check
+        screens it: with the answers its paused turn already has."""
+        paused = self._paused
+        if paused is None:
+            return list(self.messages)
+        given = tuple(block for block in paused.answers if block is not None)
+        return [*self.messages, *((Message("user", given),) if given else ())]
+
+    def _elapsed(self) -> float:
+        """Seconds the run has taken: this stretch's and every earlier one's."""
+        return self._earlier + (time.monotonic() - self._started)
+
+    def _snapshot(
+        self, paused: Paused | None = None, duration_s: float | None = None
+    ) -> dict[str, Any]:
+        """The run's state as a checkpoint record (see
+        :func:`~adapt_agent.harness.resume.to_record`). A paused turn is kept
+        apart from the history, which ends at the last finished turn.
+        ``duration_s`` defaults to the run's time so far."""
+        spend = self.spend
+        return to_record(
+            State(
+                run_id=self.run_id,
+                agent=self.agent.name,
+                requested_model=self.requested_model,
+                model=self.model,
+                provider=self.answered_by,
+                fallback_calls=self.fallback_calls,
+                messages=list(self.messages if paused is None else self.messages[:-1]),
+                kept=self._kept,
+                calls=list(self.calls),
+                unran=set(self._unran),
+                decisions=list(self.decisions),
+                turns=self.turns,
+                processed=self.processed,
+                pauses=self._pauses,
+                output_failures=self._output_failures,
+                nudged=self._nudged,
+                last_text=self._last_text,
+                summaries=list(self.summaries),
+                summary_failed=self._summary_failed,
+                reported=self._reported,
+                usage=spend.usage,
+                unpriced=spend.unpriced,
+                unmetered=spend.unmetered,
+                taint=self.taint.carried(),
+                duration_s=self._elapsed() if duration_s is None else duration_s,
+                stretch=self.stretch,
+                state=self.state,
+                paused=paused,
+                origin=None if self.origin is None else self.origin.digest,
+            )
+        )
+
+    async def _save(self) -> None:
+        """Put the run's state in its checkpoint store, if it has one: called
+        only at a turn boundary, where every tool call in the history has its
+        answer, before the model call that starts the next turn.
+
+        The store is called on a worker thread. If it fails, so does the run: a
+        run asked to keep checkpoints does not carry on without them.
+        """
+        if self.store is None or not self.turns:
+            return
+        record = self._snapshot()
+        await asyncio.to_thread(self.store.put, checkpoint_key(self.run_id), record)
+        self._kept_record = record
+
+    async def _keep_paused(self) -> Checkpoint:
+        """The paused run's state, as a checkpoint: put in the checkpoint
+        store, if the agent has one (a failure there fails the run), and
+        returned for :attr:`RunResult.checkpoint`."""
+        self._paused_after = self._elapsed()
+        record = self._snapshot(self._paused, self._paused_after)
+        if self.store is not None:
+            await asyncio.to_thread(self.store.put, checkpoint_key(self.run_id), record)
+        self._kept_record = record
+        return Checkpoint(record)
+
+    async def _keep_on_failure(self) -> None:
+        """Keep the last checkpoint of a run that raised, with its spend,
+        duration and taint brought up to date: a resume starts again from it,
+        and its budget counts what was spent since. Never raises: the run's
+        own error is what the caller sees."""
+        if self.store is None or self._kept_record is None:
+            return
+        try:
+            record = with_spend(
+                self._kept_record,
+                usage=self.spend.usage,
+                unpriced=self.spend.unpriced,
+                unmetered=self.spend.unmetered,
+                fallback_calls=self.fallback_calls,
+                duration_s=self._elapsed(),
+                taint=self.taint.carried(),
+                stretch=self.stretch,
+            )
+            await asyncio.to_thread(self.store.put, checkpoint_key(self.run_id), record)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as exc:  # noqa: BLE001 - the run's own error is raised
+            logger.warning(
+                "%s: run %s's checkpoint was not brought up to date: %s",
+                self.agent.name,
+                self.run_id,
+                type(exc).__name__,
+            )
+
+    async def _forget(self) -> None:
+        """Delete the checkpoint of a run that has finished, if one was kept.
+        A store that fails here is reported, and the result returned: the run
+        is over either way."""
+        if self.store is None or self._kept_record is None:
+            return
+        try:
+            await asyncio.to_thread(self.store.delete, checkpoint_key(self.run_id))
+        except Exception as exc:  # noqa: BLE001 - the run has finished
+            logger.warning(
+                "%s: run %s's checkpoint was not deleted: %s",
+                self.agent.name,
+                self.run_id,
+                type(exc).__name__,
+            )
+
+    def _wait(
+        self, call: ToolUseBlock, kind: str, decision: ToolDecision, place: int | None
+    ) -> _Outcome | Waiting:
+        """``call`` waits: for a person's decision (``kind`` approval) or a
+        deferred tool's result. Its answer, and its verdict for an approval,
+        come on resume.
+
+        Resuming names each call by its id, so a call with none of its own
+        (empty, or one a call already waiting in the turn has) cannot wait: it
+        is answered as not run, and an approval's ask is recorded as not
+        approved.
+        """
+        if not call.id or call.id in self._waiting_ids:
+            if kind == APPROVAL:
+                self._record(GateVerdict("call", call.id, decision, False), place)
+            return self._error(call, _NO_ID.format(tool=call.name), ran=False)
+        self._waiting_ids.add(call.id)
+        return Waiting(copy.deepcopy(call), kind, decision)
+
+    def _hold(self, call: ToolUseBlock, below: Checkpoint) -> _Outcome | Waiting:
+        """``call``, an agent tool's, waits for its sub-agent's paused run,
+        ``below``: this run pauses with it, and reports each of that run's
+        waiting calls under ``call``'s id (see :meth:`Waiting.reported
+        <adapt_agent.harness.resume.Waiting.reported>`).
+
+        As for :meth:`_wait`, a call with no id of its own cannot be named in
+        a key, so it cannot wait: the sub-agent's run is not carried on, and
+        the call is answered as a sub-agent that stopped.
+        """
+        if not call.id or call.id in self._waiting_ids:
+            return self._error(call, _NO_ID_BELOW.format(tool=call.name), ran=True)
+        self._waiting_ids.add(call.id)
+        return Waiting(copy.deepcopy(call), NESTED, None, below=below)
+
+    def _defer(
+        self, call: ToolUseBlock, decision: ToolDecision, place: int | None
+    ) -> _Outcome | Waiting:
+        """A call to a deferred tool, which the gate has passed: it waits for
+        its result. In a nested run that cannot pause (see :meth:`_can_pause`),
+        it is answered as not run."""
+        if not self._can_pause():
+            return self._error(call, _NOT_DEFERRED.format(tool=call.name), ran=False)
+        return self._wait(call, DEFERRED, decision, place)
+
+    def _waiting_limit(self) -> str | None:
+        """The limit that stops a call the run waited on from being answered.
+
+        The budget and the time limit, as before any call; not the tool-call
+        limit, which counted the call when it was first handled. Once a
+        transfer that waited has been approved, no later call is answered: the
+        conversation is another agent's.
+        """
+        if self.handed_to is not None:  # a transfer approved on resume
+            return "handoff"
+        reached = "budget" if self._budget_reached() else None
+        return reached or ("timeout" if self._expired() else None)
+
+    def _close_waiting(
+        self, message: Message, waiting: Waiting, why: str, *, decided: bool = False
+    ) -> ToolResultBlock:
+        """Answer a call that waited as not run, in its held place: the run
+        ends before it could be answered. An approval's ask is recorded as not
+        approved, unless its verdict is recorded already (``decided``: the
+        time limit cut it off after the gate's check on resume). A sub-agent's
+        call, which ran, is answered as a sub-agent that stopped: its paused
+        run is not carried on."""
+        if waiting.kind == APPROVAL and not decided:
+            assert waiting.decision is not None
+            self._record(GateVerdict("call", waiting.call.id, waiting.decision, False), None)
+        if waiting.below is not None:
+            return self._stop_below(message, waiting, why)
+        return self._unrun(message, message.tool_calls[waiting.place], why, slot=waiting.slot)
+
+    def _stop_below(self, message: Message, waiting: Waiting, why: str) -> ToolResultBlock:
+        """Answer a sub-agent's call that waited, in its held place, as a
+        sub-agent that stopped before finishing, in the harness's own words."""
+        call = waiting.call  # as the gate passed it, and as it ran
+        text = f"Tool {call.name!r} (a sub-agent) stopped before finishing: {why}."
+        self.calls[waiting.slot] = ToolCall(call.name, dict(call.arguments), text, call.id)
+        made = message.tool_calls[waiting.place]
+        if made.arguments != call.arguments:
+            hide_call(message, made)  # the gate never passed what the model wrote
+        block = ToolResultBlock(call.id, text, is_error=True)
+        if self.emit is not None:
+            self.emit(ToolFinished(self.turns, copy.deepcopy(call), block))
+        return block
+
+    def _close_paused(self, why: str) -> None:
+        """End a resumed run before it could answer its paused turn: each call
+        it waited on is answered as not run, so the history stays valid."""
+        paused = self._paused
+        if paused is None:
+            return
+        self._paused = None
+        answers = list(paused.answers)
+        for each in paused.waiting:
+            answers[each.place] = self._close_waiting(paused.message, each, why)
+        self.messages.append(Message("user", _answered(answers)))
+
+    async def _answer_paused(self) -> str | None:
+        """Answer the calls a resumed run waited on, in call order, and close
+        their turn with every answer in it.
+
+        Each is answered by :meth:`_answer_waiting`, within the run's time
+        limit and once the budget has been checked. Returns the stop reason if
+        the run ends here: a limit, or a pause again (a deferred call that was
+        waiting for approval, now approved, waits for its result).
+        """
+        paused = self._paused
+        assert paused is not None
+        message = paused.message
+        made = message.tool_calls
+        answers = list(paused.answers)
+        self._waiting, self._waiting_ids = [], set()
+        limit: str | None = None
+        for each in paused.waiting:
+            if limit is None:
+                limit = self._waiting_limit()
+            if limit is not None:
+                answers[each.place] = self._close_waiting(message, each, _LIMIT_REASONS[limit])
+                continue
+            recorded = len(self.decisions)
+            outcome = await self._bounded(self._answer_waiting(each))
+            if outcome is None:
+                limit = "timeout"
+                # A call the gate checked again before the time ran out has its
+                # one verdict; it is answered as a call cut off by the limit is.
+                decided = any(
+                    verdict.phase == "call" and verdict.tool_use_id == each.call.id
+                    for verdict in self.decisions[recorded:]
+                )
+                answers[each.place] = self._close_waiting(
+                    message, each, "it did not finish within the run's time limit", decided=decided
+                )
+                continue
+            if isinstance(outcome, Waiting):
+                outcome.place, outcome.slot = each.place, each.slot
+                self._waiting.append(outcome)
+                continue
+            block, value, ran, did_run = outcome
+            if not did_run:
+                self._unran.add(each.slot)
+            self.calls[each.slot] = ToolCall(ran.name, dict(ran.arguments), value, ran.id)
+            if not did_run or ran.arguments != made[each.place].arguments:
+                hide_call(message, made[each.place])  # the gate never passed what the model wrote
+            answers[each.place] = block
+        if limit is None and self.handed_to is not None:
+            limit = "handoff"  # an approved transfer: the run ends here, as it would have
+        if limit is not None:
+            for each in self._waiting:
+                answers[each.place] = self._close_waiting(message, each, _LIMIT_REASONS[limit])
+            self._waiting = []
+        if self._waiting:
+            self._paused = Paused(message, answers, list(self._waiting))
+            return AWAITING_APPROVAL
+        self._paused = None
+        self.messages.append(Message("user", _answered(answers)))
+        return limit
+
+    async def _answer_waiting(self, waiting: Waiting) -> _Outcome | Waiting:
+        """Answer one call the run waited on, inside its own ``execute_tool``
+        span: a deferred call with the result given, through the
+        ``after_tool`` hooks and the result check (see :meth:`_finish`); an
+        approval with the person's decision (see :meth:`_recheck`); a
+        sub-agent's call by carrying its paused run on (see
+        :meth:`_sub_resume`), whose answer then goes through :meth:`_ran` as a
+        child's does when it first runs. The ``around_tool`` hooks wrapped
+        that run when it started; they do not wrap it again."""
+        call = waiting.call
+        if self.observer is not None:
+            spans: Any = self.observer.tool_span(
+                self.agent.name, call.name, parent_id=self.trace_id, tool_call_id=call.id
+            )
+        else:
+            spans = contextlib.nullcontext(_NoSpan())
+        with spans as span:
+            tool = self.tools.get(call.name)
+            if tool is None:  # an MCP tool its server no longer offers
+                if waiting.kind == APPROVAL:
+                    assert waiting.decision is not None
+                    self._record(GateVerdict("call", call.id, waiting.decision, False), None)
+                known = ", ".join(sorted(self.tools)) or "none"
+                return self._error(
+                    call, f"Unknown tool {call.name!r}. Available tools: {known}.", ran=False
+                )
+            # Its held entry in the trajectory: not a call handled before it.
+            held = self.calls[waiting.slot]
+            if waiting.kind == DEFERRED:
+                return await self._finish(call, tool, self._given[call.id], span, held)
+            if waiting.kind == NESTED:
+                assert isinstance(tool, AgentTool)  # check_agent made sure
+                return await self._ran(
+                    call, tool, self._sub_resume(waiting, tool, span), span, held
+                )
+            return await self._recheck(waiting, tool, span, held)
+
+    async def _recheck(
+        self, waiting: Waiting, tool: Tool, span: Any, held: ToolCall
+    ) -> _Outcome | Waiting:
+        """A call that waited for approval, with the person's decision.
+
+        Denied, it is answered as not approved, as a refused call is, and the
+        gate's ask is recorded with ``approved=False``. Approved, it goes
+        through the gate's call check again, with the arguments it was paused
+        with and the run's state now: a call the gate now blocks stays
+        blocked, and the decision stands in for the approver only where the
+        gate still asks (``approved=True``). Then it runs as any call does; a
+        deferred tool's call waits for its result instead.
+        """
+        call = waiting.call
+        if not self._decided[call.id]:
+            asked = waiting.decision
+            assert asked is not None
+            self._record(GateVerdict("call", call.id, asked, False), None)
+            found = ", ".join(asked.threats) or "approval required"
+            refusal = f"Tool call {call.name!r} was not approved: {found}."
+            if self.agent.on_block == "raise":
+                raise SecurityBlockedError(refusal, list(asked.threats))
+            return self._error(call, refusal, ran=False)
+        kwargs, problems = tool.prepare(call.arguments)
+        if kwargs is None:
+            return self._error(
+                call,
+                f"Invalid arguments for {call.name!r}; the call was not run. "
+                + "; ".join(problems),
+                ran=False,
+            )
+        checked = await self.gate.acheck_tool_call(
+            call.name, dict(call.arguments), state=self._state(self.turns, self.messages, held)
+        )
+        span.record(checked, "call")
+        action = checked.resolve(approvals_supported=True)
+        approved: bool | None = None
+        if checked.needs_approval:
+            # The gate still asks: the person's decision is the approval.
+            approved, action = True, ALLOW
+        self._record(GateVerdict("call", call.id, checked, approved), None)
+        if action == BLOCK:
+            if self.agent.on_block == "raise":
+                raise SecurityBlockedError(checked.reason, list(checked.threats))
+            return self._error(call, checked.reason, ran=False)
+        if tool.deferred:
+            return self._defer(call, checked, None)
+        return await self._run(call, tool, kwargs, span, held)
+
     # -- the run log ----------------------------------------------------------------
 
     def _log(self, record: Callable[[], dict[str, Any]]) -> None:
@@ -1691,7 +2841,9 @@ class _Run:
             )
 
     def _log_failure(self, exc: BaseException, duration_s: float) -> None:
-        """Record a run that raised: who, when and what, but nothing it said."""
+        """Record a run that raised: who, when and what, but nothing it said.
+        ``duration_s`` is this stretch's; a resumed run's earlier stretches
+        are added, as its result's duration adds them."""
         level, sources = self.taint.carried()
         self._log(
             lambda: error_record(
@@ -1699,7 +2851,7 @@ class _Run:
                 agent=self.agent.name,
                 model=self.model,
                 error=exc,
-                duration_s=duration_s,
+                duration_s=self._earlier + duration_s,
                 usage=self.usage,
                 taint_level=level.name,
                 taint_sources=sources,
@@ -1714,15 +2866,21 @@ class _Run:
         The text of a turn the output screen withheld, and the arguments of the
         calls the gate never passed as the model wrote them, are left out of
         the messages, the summaries and the trajectory (see
-        :mod:`~adapt_agent.harness._redaction`). ``result`` itself, the replay
-        record, keeps them, and is returned as it is if nothing is left out.
+        :mod:`~adapt_agent.harness._redaction`), and so is a paused run's
+        checkpoint, which holds them. ``result`` itself, the replay record,
+        keeps them, and is returned as it is if nothing is left out.
         """
         messages = public_messages(result.messages)
         summaries = [_public_summary(summary) for summary in result.summaries]
         changed_summaries = any(
             a is not b for a, b in zip(summaries, result.summaries, strict=True)
         )
-        if messages is None and not changed_summaries and not self._unran:
+        if (
+            messages is None
+            and not changed_summaries
+            and not self._unran
+            and result.checkpoint is None
+        ):
             return result
         calls = [
             ToolCall(c.name, {}, c.result, c.id) if place in self._unran else c
@@ -1733,6 +2891,7 @@ class _Run:
             messages=result.messages if messages is None else messages,
             trajectory=Trajectory(calls, result.trajectory.steps),
             summaries=summaries,
+            checkpoint=None,
         )
 
     # -- helpers ------------------------------------------------------------------
@@ -1754,9 +2913,16 @@ class _Run:
         # The deps are the exception: the caller's own objects, by reference.
         return dataclasses.replace(context, deps=self.deps)
 
+    def _run_hook_ctx(self, messages: Sequence[Message]) -> HookContext:
+        """A run hook's context, showing ``messages`` (a copy) as the
+        conversation: the history for ``before_run``, the public result's
+        messages for ``after_run``."""
+        return dataclasses.replace(self._ctx(), messages=copy.deepcopy(tuple(messages)))
+
     def _run_context(self) -> RunContext[Any]:
-        """Where the run is, for a tool or the instructions: the deps by
-        reference, and a copy of the usage, so changing it changes nothing."""
+        """Where the run is, for a tool or the instructions: the deps and the
+        run's state by reference, and a copy of the usage, so changing it
+        changes nothing."""
         return RunContext(
             deps=self.deps,
             run_id=self.run_id,
@@ -1764,6 +2930,7 @@ class _Run:
             turn=self.turns,
             usage=copy.copy(self.usage),
             cost_usd=self.spend.cost,
+            state=self.state,
         )
 
     def _state(
@@ -1781,8 +2948,19 @@ class _Run:
 
         ``tainted``, ``taint_level`` and ``taint_sources`` say what untrusted
         content the run has read so far (see :mod:`~adapt_agent.harness.taint`).
+
+        ``session_state`` is a copy of the run's state as it stands: a
+        session's (see :attr:`Session.state
+        <adapt_agent.harness.session.Session.state>`), with what the run's
+        tools have written to it so far, or an empty dict outside a session.
+        Copying it checks it holds only what JSON can, so no object (a
+        dependency, say) reaches a check: a ``TypeError`` ends the run.
         """
         handled = [*self.calls, *(c for c in self._pending if c is not current)]
+        if current is not None and self._paused is not None:
+            # A call a resumed run waited on is checked without its own entry,
+            # held for it in the trajectory, as it was checked the first time.
+            handled = [c for c in handled if c is not current]
         return {
             "agent_id": self.agent.name,
             "turn": turn,
@@ -1790,6 +2968,7 @@ class _Run:
             "tool_calls": [{"name": c.name, "arguments": c.arguments} for c in handled],
             "tool_call_count": len(handled),
             **self.taint.state(),
+            "session_state": json_copy(self.state, "the run's state"),
         }
 
     def _remaining(self) -> float | None:
@@ -1799,6 +2978,23 @@ class _Run:
 
     def _expired(self) -> bool:
         return self.deadline is not None and time.monotonic() >= self.deadline
+
+
+def _answered(results: Sequence[ToolResultBlock | None]) -> tuple[ToolResultBlock, ...]:
+    """Every call's answer, in call order. A call left without one would make
+    the history invalid, so that is an error in the harness itself."""
+    answered = tuple(block for block in results if block is not None)
+    if len(answered) != len(results):
+        raise RuntimeError("a tool call was left without an answer")
+    return answered
+
+
+def _checked(decided: Any) -> ToolUseBlock:
+    """The call as :meth:`_Run._decide` left it, whatever came of it."""
+    if isinstance(decided, Waiting):
+        return decided.call
+    call: ToolUseBlock = decided[2] if isinstance(decided[0], ToolResultBlock) else decided[0]
+    return call
 
 
 def _with_held(spend: Spend) -> Spend:

@@ -62,6 +62,16 @@ class AgentWorkflow:
     named step in ``stages`` and the ``final_component`` (None for a callable
     join). Repeated components also produce an ordered list of ``steps`` with
     each invocation's ``component`` and ``output``.
+
+    A harness agent or composition (``sequence``, ``parallel``, ``loop``,
+    ``handoff``) is recognised by its class marker and tuned as one component.
+    Its parameters gain the component's key as a prefix unless they already
+    start with it, so a composition registered under its own name keeps its
+    own ``<name>.max_iterations`` and its steps' names become
+    ``<name>.<agent>.system_prompt``. A step whose harness run paused for a
+    person raises
+    :class:`~adapt_agent.optimization.evaluation.RunPausedError`, so its row
+    fails rather than scoring the empty text of an unfinished run.
     """
 
     def __init__(

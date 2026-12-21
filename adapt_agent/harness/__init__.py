@@ -35,7 +35,16 @@ same loop offline, from a script of model turns.
 from adapt_agent.core.messages import Message, ModelResponse, ToolSpec
 from adapt_agent.harness.agent import Agent, Approver
 from adapt_agent.harness.budget import Budget
+from adapt_agent.harness.composition import (
+    Composition,
+    CompositionResult,
+    handoff,
+    parallel,
+    sequence,
+)
+from adapt_agent.harness.composition_resume import CompositionCheckpoint
 from adapt_agent.harness.context import ClearToolResults, ServerCompaction, Summarize
+from adapt_agent.harness.context_providers import ContextProvider
 from adapt_agent.harness.events import (
     Event,
     RunFinished,
@@ -48,41 +57,57 @@ from adapt_agent.harness.events import (
 from adapt_agent.harness.hooks import HookContext, Hooks, ModelRequest
 from adapt_agent.harness.loop import WITHHELD
 from adapt_agent.harness.mcp import MCPServer, MCPServerError
+from adapt_agent.harness.memory import Memory
 from adapt_agent.harness.output import RetryOutput
-from adapt_agent.harness.result import GateVerdict, RunResult, Summary
+from adapt_agent.harness.result import GateVerdict, PendingCall, RunResult, Summary
+from adapt_agent.harness.resume import DEFER, Checkpoint
 from adapt_agent.harness.run_context import RunContext
 from adapt_agent.harness.runlog import RunLog
-from adapt_agent.harness.session import Session, SessionBusyError
+from adapt_agent.harness.session import Session, SessionBusyError, SessionSaveError
+from adapt_agent.harness.stores import FileStore, MemoryStore, SQLiteStore, Store
 from adapt_agent.harness.subagents import AgentTool
 from adapt_agent.harness.testing import ScriptedProvider
 from adapt_agent.harness.tools import Tool, ToolDefinitionError, tool
 from adapt_agent.harness.tuning import TuningReport
 
 __all__ = [
+    "DEFER",
     "WITHHELD",
     "Agent",
     "AgentTool",
     "Approver",
     "Budget",
+    "Checkpoint",
     "ClearToolResults",
+    "Composition",
+    "CompositionCheckpoint",
+    "CompositionResult",
+    "ContextProvider",
     "Event",
+    "FileStore",
     "GateVerdict",
     "HookContext",
     "Hooks",
     "MCPServer",
     "MCPServerError",
+    "Memory",
+    "MemoryStore",
     "Message",
     "ModelRequest",
     "ModelResponse",
+    "PendingCall",
     "RetryOutput",
     "RunContext",
     "RunFinished",
     "RunLog",
     "RunResult",
+    "SQLiteStore",
     "ScriptedProvider",
     "ServerCompaction",
     "Session",
     "SessionBusyError",
+    "SessionSaveError",
+    "Store",
     "Summarize",
     "Summarized",
     "Summary",
@@ -94,5 +119,8 @@ __all__ = [
     "ToolSpec",
     "ToolStarted",
     "TuningReport",
+    "handoff",
+    "parallel",
+    "sequence",
     "tool",
 ]

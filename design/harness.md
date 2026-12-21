@@ -1,11 +1,13 @@
 # Design: `adapt_agent.harness`, a governed and measurable agent loop
 
-**Status:** M1 to M5 built; M6 onwards for discussion · **Date:** 18 December 2026, roadmap added 20 December 2026 · **Target:** 0.9.0, marked experimental
+**Status:** M1 to M7 built; "Later" for discussion · **Date:** 18 December 2026, roadmap added 20 December 2026, M6 and M7 built 21 December 2026 · **Target:** 0.9.0, marked experimental
 
-M1 to M5 are built, and `docs/harness.md` documents them. Everything from M6
-on is a proposal, not documentation, and names may change. It lives outside
-`docs/` on purpose: the docs tests resolve every `adapt_agent` import in a
-snippet, and the later modules are not written.
+M1 to M7 are built, and `docs/harness.md` documents them. Each milestone's
+status note says where the build differs from its plan. What is listed under
+"Later" is a proposal, not documentation, and names may change. This document
+lives outside `docs/` on purpose: it keeps each plan as it was made, with
+names the build changed in places, and the docs tests resolve every
+`adapt_agent` import in a snippet.
 
 ## Summary
 
@@ -444,10 +446,10 @@ that can't keep all three waits, or is left out (see "Not taken" below).
 | MCP tools | All four | Matches: stdio and HTTP, descriptions screened as they load | Built (M5) |
 | Sub-agents as tools | ADK (`AgentTool`), Claude Agent SDK (`AgentDefinition`) | Matches: `agent.as_tool()`, with spend, limits, approvals and taint rolled up to the parent | Built (M5) |
 | Hook matchers | Claude Agent SDK (`HookMatcher`) | Matches: tool-name globs on a `Hooks` object | Built (M5) |
-| Pause for approval, resume later | ADK tool confirmation, MAF `request_info`, Pydantic AI deferred tools | In-process approver only | M6 |
-| Checkpoints, session stores, forking | MAF checkpoints, ADK session services, Claude Agent SDK `fork_session` | JSON save and load | M6 |
-| Sequential, parallel, loop and handoff composition | ADK workflow agents, MAF orchestrations | For tuning only (`AgentWorkflow`) | M7 |
-| Memory and context providers | ADK memory service, MAF context providers | Missing | M7 |
+| Pause for approval, resume later | ADK tool confirmation, MAF `request_info`, Pydantic AI deferred tools | Matches: `approve=DEFER` and deferred tools, through sub-agents and composition steps, with approved calls checked again on resume | Built (M6) |
+| Checkpoints, session stores, forking | MAF checkpoints, ADK session services, Claude Agent SDK `fork_session` | Matches: checkpoints in file, SQLite or in-memory stores, resumed once; sessions in a store, with state and `fork` | Built (M6) |
+| Sequential, parallel, loop and handoff composition | ADK workflow agents, MAF orchestrations | Matches: one gate record, trace, budget and state, handoffs and loop exits the gate checks, pausing, and tuning in one call | Built (M7) |
+| Memory and context providers | ADK memory service, MAF context providers | Matches: `ContextProvider`, and `Memory` in a `MemorySystem` or a store, its recalls tainting the run | Built (M7) |
 
 The row that matters most is the one none of them has. Each of the four can
 evaluate a run. None of them turns runs into tuned settings that come back at
@@ -469,7 +471,7 @@ Much of this exists elsewhere in ADAPT and only needs wiring in:
 | Mistral, Cohere, Bedrock and Hugging Face providers | No `respond()`, so they can't drive an Agent | M4 (built): each has `respond()`, so any of them can drive an Agent or be a model candidate |
 | `TaintTracker` | `Tool.untrusted` is reserved | M5 (built): one per run, its taint in the policy rules' `state` |
 | `TrustManager` | Not in the run state | Left out of M5: a run's taint describes what that run read, not how far an agent can be trusted from one run to the next |
-| `MemorySystem` | Not used by the harness | M7: the first context provider |
+| `MemorySystem` | Not used by the harness | M7 (built): one of the two places `Memory`, the first context provider, keeps its notes; the other is a store |
 | `core/middleware.py` | A separate pipeline | Not adopted: M3's around-hooks are the one way to wrap a call |
 
 ### What "built-in optimisation" means
@@ -494,7 +496,7 @@ What each milestone adds to the search space:
 | M4 | `<name>.model` across providers (`"anthropic:…"`, `"gemini:…"`); `<name>.tools` drawn from a pool, so a tool can be added as well as dropped; `<name>.context.*` (the `Summarize` trigger and `max_tool_result_chars`) |
 | M5 | `<name>.agent.<child>.*`, a sub-agent's own parameters under its parent's name; MCP tools in `<name>.tools`, with descriptions tuned like any other tool's |
 | M6 | None: state, not behaviour |
-| M7 | Parameters named by step (`<step>.system_prompt`) through `AgentWorkflow`; `max_iterations` for loops; handoff descriptions |
+| M7 | Parameters named by step (`<step>.system_prompt`), through `composition.optimize()` or `AgentWorkflow`; `<name>.max_iterations` and `<name>.exit_loop.description` for loops; `<name>.transfer_to_<agent>.description` for handoffs; `<name>.memory.recall_limit` and `<name>.memory.preload` for memory |
 
 ## Milestones
 
@@ -743,6 +745,41 @@ spend that isn't counted.
 *Confirmation from ADK, `request_info` and checkpoints from MAF, deferred tools
 from Pydantic AI, and forking from the Claude Agent SDK.*
 
+*Status: built. `docs/harness.md` describes all of it. Where the build differs
+from the plan below: `decisions=` and `results=` name each waiting call by its
+`PendingCall.key`, not its id: the id for a call of the run itself, with the
+parent's call id in front for a call a sub-agent waits on
+(`task_1/call_1`), and the step agent's name in front in a composition. A
+resume puts the restored history through the gate's input check again, and
+checks an approved call again with the run's state as it is now: the
+decision stands in for the approver only where the gate still asks. Turns,
+tool calls and the budget cover the whole run, while `max_seconds` bounds
+each stretch, so time spent waiting for a person is not counted. A
+checkpoint is put before each model call after the first and when the run
+pauses, is deleted when the run finishes, and is kept, brought up to date,
+when the run raises; the store is any object with `put`, `get`, `delete`
+and `keys` (`MemoryStore`, `FileStore` or `SQLiteStore`), and a put that
+fails fails the run. A checkpoint is JSON data with a `format` and a
+`version`, trusted input like a saved session, and never holds the deps. Not
+in the plan: an agent with a checkpoint store resumes a state only once,
+taking it up in the store through the stores' `swap()` before any waiting
+call is answered, so a second resume raises `ValueError` with nothing run;
+there is no lease, so a resume is at least once. A sub-agent pauses with its
+parent (the plan's "deferral through nested runs"): the parent's checkpoint
+holds the sub-agent's paused run under a waiting call of kind `"nested"`,
+the checkpoint's `version` stays 1, and the sub-agent's own store keeps
+nothing. A session holds its paused run, refusing new input with
+`SessionBusyError` until `session.resume`, and holds a run that raised
+part-way in `session.failed`, which `session.resume()` carries on; it
+carries on only a checkpoint whose digest matches the session as it stands.
+An agent that can pause streams only with a checkpoint store, and
+`astream_resume`, on agents and sessions, carries a paused run on as a
+stream. In evaluation and tuning, a paused run is a failed row: it raises
+`RunPausedError`, scores 0 and is never retried. The planned mutant for a
+resume that skips the result check is
+`harness-resume-deferred-result-unchecked`, one of a mutant for each new
+seam.*
+
 - **Waiting for approval.** This is opt-in with `approve=DEFER`. Without it, a
   gate `ask` with no approver is still refused.
   - The run ends with `stop_reason="awaiting_approval"` and `result.pending`.
@@ -769,6 +806,35 @@ check.
 
 *Workflow agents from ADK and orchestrations from MAF. Memory from ADK's memory
 service and MAF's context providers.*
+
+*Status: built. `docs/harness.md` describes all of it, except for "Not yet
+available" there: compositions are not streamed, keep no run log of their
+own, and do not nest, since a step is always an agent. Where the build
+differs from the plan below: `loop` lives in
+`adapt_agent.harness.composition`, not the package root, because
+`adapt_agent.harness.loop` is the module that runs an agent. Each runner
+takes an `Agent`'s options under the same names (`budget=`, `max_seconds=`,
+`gate=`, `approve=`, `observer=`, `checkpoints=` and `tuned=`), and a step
+whose agent was given no gate or approver uses the composition's. The steps
+of one run also share one run state, and a step that reads another's answer
+starts with that step's taint. A handoff's target is given the conversation
+so far as one text input, valid for any provider; `max_handoffs` (1 by
+default) lets a target hand on, never back to the first agent, and the
+three-agent example uses 2, so the agent whose transfer the policy denies
+hands the case to another desk. Not in the plan: a composition pauses with
+its step, on an `ask` under `approve=DEFER` (the agent's own, or the
+composition's for an agent given none) and on a deferred tool, keeping one
+`CompositionCheckpoint` for all its steps, put once each step has finished
+and when it pauses, and resumed once with `checkpoints=` as an agent's is.
+Tuning as a whole goes through `composition.optimize()`, with `tuned=` on
+each runner to load what it wrote, as well as through `AgentWorkflow`, which
+recognises a composition by its class marker with no harness import in the
+optimisation package; the search's runs are kept out of every step agent's
+run log and checkpoint store. `MemorySystem` is one of two places `Memory`
+keeps its notes; the other is any store, with one record per note and a
+capacity per scope, so one user's notes never push out another's. A scope is
+required, and `preload=n` puts the newest notes in the system prompt,
+screened and tainting the run.*
 
 - **Runners.** `sequence(a, b)`, `parallel(a, b, join=...)`,
   `loop(a, until=..., max_iterations=...)` and `handoff(a, to=[b, c])`, over

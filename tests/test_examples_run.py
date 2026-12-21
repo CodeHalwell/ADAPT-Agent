@@ -77,6 +77,74 @@ def test_the_harness_example_governs_every_crossing_and_tunes():
     assert "tuned agent: Order 1045 is lost." in out
 
 
+def test_the_composition_example_shows_one_trace_one_budget_and_a_denied_handoff():
+    """M7's "done when": three agents, one trace, one budget, a handoff a policy denies."""
+    out = _out("22_harness_composition.py")
+    assert "answer: I've refunded £45 on order 1045." in out
+    assert "steps: [('triage', 'handoff'), ('orders', 'handoff'), ('refunds', 'end_turn')]" in out
+    # The denied handoff is refused by triage's own gate, shows in the verdicts
+    # and the trajectory, and triage carries on to another desk.
+    denied = "triage   call   transfer_to_refunds  block  ['tool:denied:transfer_to_refunds']"
+    assert denied in out
+    assert "triage   call   transfer_to_orders   allow" in out
+    assert "orders   call   transfer_to_refunds  allow" in out
+    assert (
+        "trajectory: ['transfer_to_refunds', 'transfer_to_orders', 'lookup_order', "
+        "'transfer_to_refunds', 'refund']"
+    ) in out
+    assert "triage was told: Tool call 'transfer_to_refunds' refused by ADAPT-Agent [triage]" in out
+    # One trace: the composition's, with each agent's run under it, in order.
+    trace = out.split("== 3. One trace ==\n")[1].split("\n\n")[0].splitlines()
+    assert trace[0] == "harness.composition desk (completed)"
+    assert [line for line in trace if "invoke_agent" in line] == [
+        "|-- invoke_agent triage (completed)",
+        "|-- invoke_agent orders (completed)",
+        "`-- invoke_agent refunds (completed)",
+    ]
+    assert "|   |-- execute_tool transfer_to_refunds  block" in trace
+    assert [line for line in trace if "handoff" in line] == [
+        "|-- handoff: triage handed the conversation to orders",
+        "|-- handoff: orders handed the conversation to refunds",
+    ]
+    # One budget, which every step's spend counts against.
+    assert "spent 2,899 of 5,000 tokens in 6 model calls" in out
+    assert "with a budget of 1,000 tokens: stopped by 'budget'" in out
+    assert "steps run: [('triage', 'handoff'), ('orders', 'budget')]" in out
+
+
+def test_the_pause_resume_example_carries_a_run_on_in_a_new_agent_and_a_session():
+    out = _out("23_harness_pause_resume.py")
+    assert "stopped: awaiting_approval after 2 model calls" in out
+    assert "waiting: ask_1    deferred ask_warehouse" in out
+    assert "waiting: refund_1 approval refund" in out
+    assert "kept in the database: ['checkpoints/<run id>']" in out
+    # A new Agent object loads the checkpoint and answers exactly the waiting calls.
+    assert "loaded: 2 model calls so far, waiting on ['ask_1', 'refund_1']" in out
+    assert (
+        "wrong answers -> ValueError: decisions name calls that are not waiting for approval: "
+        "'refund_2'"
+    ) in out
+    assert "the same run: True, 3 model calls in all" in out
+    assert "call   refund        allow (approved: True)" in out
+    assert "result ask_warehouse allow" in out
+    assert (
+        "the model was sent: ['Yes, the courier lost it.', 'Refunded £45.00 on order 1045.']" in out
+    )
+    assert "kept in the database once it finished: []" in out
+    # A checkpoint is taken up once: the same state, resumed again, is refused.
+    assert (
+        "the same checkpoint again -> ValueError: run <run id> cannot be resumed from this "
+        "state: the checkpoint store no longer keeps it"
+    ) in out
+    # A session in the store holds its paused run and refuses new input until it is resumed.
+    session = out.split("== 3. A session holds its paused run ==")[1]
+    assert "the session waits on: ['refund_9']" in session
+    assert "new input while it waits -> SessionBusyError" in session
+    assert "answer: Order 1046 is refunded." in session
+    assert "waiting now: (), messages: 4" in session
+    assert "kept in the database: ['sessions/alice']" in session
+
+
 def _cli(*args: str, cwd: Path) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(REPO_ROOT), env.get("PYTHONPATH")]))

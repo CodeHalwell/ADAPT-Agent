@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
-from typing import Any, ClassVar
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from adapt_agent.core.governance import ToolDecision
 from adapt_agent.core.messages import Message, messages_to_dicts
@@ -11,6 +12,9 @@ from adapt_agent.harness.tools import to_jsonable
 from adapt_agent.optimization.extractors import Trajectory
 from adapt_agent.optimization.providers import TokenUsage
 from adapt_agent.security.taint_tracker import TaintLevel
+
+if TYPE_CHECKING:
+    from adapt_agent.harness.resume import Checkpoint
 
 #: Every value :attr:`RunResult.stop_reason` can take.
 RUN_STOP_REASONS = frozenset(
@@ -24,8 +28,16 @@ RUN_STOP_REASONS = frozenset(
         "timeout",
         "budget",
         "invalid_output",
+        "awaiting_approval",
+        "handoff",
     }
 )
+
+#: The kinds of :attr:`PendingCall.kind`: a call the gate says needs a
+#: person's approval, and a call to a deferred tool, which a person (or a job
+#: elsewhere) answers.
+APPROVAL = "approval"
+DEFERRED = "deferred"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -104,6 +116,100 @@ class Summary:
         return {"turn": self.turn, "text": self.text, "replaced": messages_to_dicts(self.replaced)}
 
 
+@dataclasses.dataclass(frozen=True)
+class PendingCall:
+    """A tool call a paused run is waiting on (see :mod:`adapt_agent.harness.resume`).
+
+    Attributes:
+        id: The call's own id, as the model wrote it. ``decisions=`` and
+            ``results=`` name the call by :attr:`key`, which for a call of the
+            paused run itself is this id (escaped, see :func:`pending_key`).
+        name: The tool's name.
+        arguments: The arguments the gate checked (after any ``before_tool``
+            hooks), as JSON data. A call approved on resume is checked again
+            with these, and runs with them.
+        kind: ``"approval"``: the gate says the call needs a person's
+            approval (``Agent(approve=DEFER)``). ``"deferred"``: a call to a
+            tool made with ``deferred=True``, which the gate has passed and a
+            person, or a job elsewhere, answers.
+        reason: For an approval, the gate's reason, as the model would be
+            told it (the tool's name and the threat labels, never the
+            arguments); ``None`` for a deferred call.
+        threats: For an approval, the gate's threat labels.
+        path: Where the call waits, outermost first. Empty for a call of the
+            paused run itself. A run that holds another run re-reports that
+            run's waiting calls with one part added at the front: a parent
+            adds the id of the call that started the sub-agent, and a
+            composition adds the name of the step's agent.
+    """
+
+    id: str
+    name: str
+    arguments: Mapping[str, Any]
+    kind: str
+    reason: str | None = None
+    threats: tuple[str, ...] = ()
+    path: tuple[str, ...] = ()
+
+    @property
+    def key(self) -> str:
+        """What ``decisions=`` or ``results=`` names the call by: see :func:`pending_key`."""
+        return pending_key(self.path, self.id)
+
+    def within(self, part: str) -> PendingCall:
+        """The same call, re-reported by the run that holds the paused one."""
+        return dataclasses.replace(self, path=(part, *self.path))
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "id": self.id,
+            "name": self.name,
+            "arguments": to_jsonable(dict(self.arguments)),
+            "kind": self.kind,
+        }
+        if self.reason is not None:
+            out["reason"] = self.reason
+        if self.threats:
+            out["threats"] = list(self.threats)
+        if self.path:
+            out["path"] = list(self.path)
+        return out
+
+
+def pending_key(path: Sequence[str], call_id: str) -> str:
+    """The key that names a waiting call in ``decisions=`` and ``results=``.
+
+    The parts (``path``, then the call's own id) are joined with ``/``, each
+    with ``%`` written as ``%25`` and ``/`` as ``%2F`` first, so two different
+    calls never share a key. A call of the paused run itself, whose id holds
+    neither character, is named by its id alone.
+    """
+    return "/".join(_escaped(part) for part in (*path, call_id))
+
+
+def split_key(key: str) -> tuple[str, ...]:
+    """The parts of a key :func:`pending_key` made, unescaped.
+
+    Raises:
+        ValueError: ``key`` is not a string, has an empty part, or is not
+            one :func:`pending_key` could have made.
+    """
+    if not isinstance(key, str) or not key:
+        raise ValueError(f"a pending call's key must be a non-empty string, got {key!r}")
+    parts = tuple(_unescaped(part) for part in key.split("/"))
+    if not all(parts) or pending_key(parts[:-1], parts[-1]) != key:
+        raise ValueError(f"{key!r} is not a pending call's key")
+    return parts
+
+
+def _escaped(part: str) -> str:
+    return part.replace("%", "%25").replace("/", "%2F")
+
+
+def _unescaped(part: str) -> str:
+    return part.replace("%2F", "/").replace("%25", "%")
+
+
 @dataclasses.dataclass
 class RunResult:
     """The outcome of :meth:`Agent.run <adapt_agent.harness.Agent.run>`.
@@ -136,7 +242,11 @@ class RunResult:
             ``"budget"`` (the agent's :class:`~adapt_agent.harness.budget.Budget`
             was spent) or ``"pause_turn"`` (too many paused turns);
             ``"invalid_output"`` when no typed answer was accepted within the
-            agent's ``output_retries``.
+            agent's ``output_retries``; ``"awaiting_approval"`` when the run
+            paused for the calls in :attr:`pending` (see
+            :mod:`adapt_agent.harness.resume`); ``"handoff"`` for a step of a
+            :func:`~adapt_agent.harness.composition.handoff` that handed the
+            conversation to another agent.
         model: The model that answered (the last turn).
         run_id: A unique id for the run (also the trace id).
         duration_s: Wall-clock seconds.
@@ -155,8 +265,18 @@ class RunResult:
             (see :mod:`~adapt_agent.harness.taint`): ``UNTAINTED`` unless the
             model has read a result from an untrusted tool, in this run or one
             its history came from.
-        taint_sources: The names of the tools whose results tainted it, in
-            the order they first did; never any of the content.
+        taint_sources: The names of the tools whose results tainted it (and
+            of any untrusted context provider whose text did), in the order
+            they first did; never any of the content.
+        pending: For a paused run (``stop_reason="awaiting_approval"``), the
+            calls it is waiting on (:class:`PendingCall`), in call order;
+            empty otherwise. :attr:`output` is then ``""`` and :attr:`messages`
+            end at the last turn every call of which was answered.
+        checkpoint: For a paused run, its state, to carry it on with
+            :meth:`Agent.resume <adapt_agent.harness.Agent.resume>` (a
+            :class:`~adapt_agent.harness.resume.Checkpoint`); ``None``
+            otherwise, and in a copy a stream or a run log is given. It is the
+            replay record, so it holds what the gate kept from view.
     """
 
     output: str
@@ -176,6 +296,8 @@ class RunResult:
     fallback_calls: int = 0
     taint_level: TaintLevel = TaintLevel.UNTAINTED
     taint_sources: tuple[str, ...] = ()
+    pending: tuple[PendingCall, ...] = ()
+    checkpoint: Checkpoint | None = dataclasses.field(default=None, repr=False, compare=False)
 
     #: Lets ``adapt_agent.optimization.extractors`` recognise a run result
     #: without importing the harness. A plain dataclass would otherwise be read
@@ -196,8 +318,9 @@ class RunResult:
         return self.taint_level is not TaintLevel.UNTAINTED
 
     def to_record(self) -> dict[str, Any]:
-        """The run as JSON-safe data, for a JSONL log."""
-        return {
+        """The run as JSON-safe data, for a JSONL log. A paused run's record
+        adds ``"pending"``; the checkpoint is never part of it."""
+        record: dict[str, Any] = {
             "run_id": self.run_id,
             "agent": self.agent,
             "model": self.model,
@@ -223,6 +346,19 @@ class RunResult:
             "summaries": [summary.to_dict() for summary in self.summaries],
             "data": to_jsonable(self.data),
         }
+        if self.pending:
+            record["pending"] = [call.to_dict() for call in self.pending]
+        return record
 
 
-__all__ = ["RUN_STOP_REASONS", "GateVerdict", "RunResult", "Summary"]
+__all__ = [
+    "APPROVAL",
+    "DEFERRED",
+    "RUN_STOP_REASONS",
+    "GateVerdict",
+    "PendingCall",
+    "RunResult",
+    "Summary",
+    "pending_key",
+    "split_key",
+]

@@ -79,6 +79,7 @@ _OBSERVER = "adapt_agent/observability/__init__.py"
 _OTEL = "adapt_agent/observability/otel.py"
 _PATCHES = "adapt_agent/patches/__init__.py"
 _HARNESS_LOOP = "adapt_agent/harness/loop.py"
+_HARNESS_COMPOSITION = "adapt_agent/harness/composition.py"
 _PROVIDERS = "adapt_agent/optimization/providers.py"
 _OPTIMIZERS = "adapt_agent/optimization/optimizers.py"
 _GOVERNED = "adapt_agent/adapters/_governed.py"
@@ -217,10 +218,21 @@ _TESTS_HARNESS = _tests("harness", "harness_properties")
 _TESTS_HARNESS_MCP = _tests("harness_mcp")
 _TESTS_HARNESS_OPTIMIZE = _tests("harness_optimize")
 _TESTS_HARNESS_TAINT = _tests("harness_taint")
+# Run-level hooks, context providers and memory.
+_TESTS_HARNESS_MEMORY = _tests("harness_memory")
+_TESTS_HARNESS_COMPOSITION = _tests("harness_composition")
+# A composition as one optimisation target, and paused runs in evaluation.
+_TESTS_HARNESS_COMPOSITION_TUNING = _tests("harness_composition_tuning")
 # Where the harness features meet: sub-agents with taint, spend and tuning.
 _TESTS_HARNESS_MEET = _tests(
     "harness_integration", "harness_subagents", "harness_taint", "harness_optimize"
 )
+# Pausing, deferred tools, checkpoints and resuming.
+_TESTS_HARNESS_RESUME = ("tests/test_harness_resume.py",)
+# Pausing through sub-agents: nested waiting calls, keys and the parent's checkpoint.
+_TESTS_HARNESS_NESTED_PAUSE = ("tests/test_harness_nested_pause.py",)
+# Pausing a composition, its checkpoint, and carrying it on.
+_TESTS_HARNESS_COMPOSITION_PAUSE = ("tests/test_harness_composition_pause.py",)
 _TESTS_PROVIDER_CONTRACTS = _tests("provider_sdk_contracts", "optimize_providers")
 _TESTS_LANGGRAPH = _binding_tests("langgraph")
 _TESTS_CREWAI = _binding_tests("crewai")
@@ -2934,6 +2946,220 @@ MUTANTS: tuple[Mutant, ...] = (
         "a sub-agent's trace sits under its parent's execute_tool span",
         tests=("tests/test_harness_subagents.py",),
     ),
+    # -------------------------------------------------------- composition runners
+    Mutant(
+        "harness-composition-control-ungated",
+        _HARNESS_LOOP,
+        "        decision = await self.gate.acheck_tool_call(\n",
+        "        if isinstance(tool, ControlTool):\n"
+        "            return call, tool, kwargs\n"
+        "        decision = await self.gate.acheck_tool_call(\n",
+        "a transfer_to_<agent> or exit_loop call passes the gate's tool-call check like any call",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-composition-spend-uncounted",
+        _HARNESS_COMPOSITION,
+        "            spend=self.spend,\n",
+        "            spend=Spend(),\n",
+        "every step's spend counts in the composition's spend, budget and result",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-composition-unbounded",
+        _HARNESS_COMPOSITION,
+        "            limits=((self.spend, budget),) if budget is not None else (),\n",
+        "            limits=(),\n",
+        "the composition's budget bounds each step as it runs, not only between steps",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-composition-deadline-ignored",
+        _HARNESS_COMPOSITION,
+        "            deadline=self.deadline,\n",
+        "            deadline=None,\n",
+        "the composition's time limit bounds each step as it runs",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-composition-gate-not-inherited",
+        _HARNESS_COMPOSITION,
+        "            gate=self.composition._base_gate,\n",
+        "            gate=GovernanceGate(),\n",
+        "a step whose agent was given no gate runs under the composition's",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-composition-approver-not-inherited",
+        _HARNESS_COMPOSITION,
+        "            approver=self.approver,\n",
+        "            approver=None,\n",
+        "an ask in a step whose agent has no approver goes to the composition's",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-composition-taint-not-carried",
+        _HARNESS_COMPOSITION,
+        "            taint=taint,\n            controls=controls,\n",
+        "            taint=None,\n            controls=controls,\n",
+        "a step that reads another step's answer starts with that step's taint",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-composition-taint-unreported",
+        _HARNESS_COMPOSITION,
+        "            summaries.extend(result.summaries)\n            read.add(*_carried(result))\n",
+        "            summaries.extend(result.summaries)\n",
+        "a composition's result reports every source any step read",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-composition-join-unscreened",
+        _HARNESS_COMPOSITION,
+        "        await run.gate.areview_output(text)\n",
+        "",
+        "a parallel join function's text passes the composition gate's output check",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-composition-join-taint-dropped",
+        _HARNESS_COMPOSITION,
+        "await run.step(join, answers, taint=read.carried())",
+        "await run.step(join, answers, taint=CLEAN)",
+        "a join agent starts with the taint of every branch it reads",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-composition-trace-unnested",
+        _HARNESS_COMPOSITION,
+        "            span_id=self.trace_id if self.observer is not None else None,\n",
+        "            span_id=None,\n",
+        "each step's trace sits under the composition's",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-handoff-later-calls-run",
+        _HARNESS_LOOP,
+        '        if self.handed_to is not None:\n            return "handoff"\n',
+        "",
+        "once a transfer passes the gate, the turn's later calls are answered as not run",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-handoff-taint-dropped",
+        _HARNESS_COMPOSITION,
+        "            agent, taint = target, _carried(result)\n",
+        "            agent, taint = target, CLEAN\n",
+        "a handoff's target starts with the taint of the agent that handed it on",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-handoff-withheld-text-shown",
+        _HARNESS_COMPOSITION,
+        "        shown = public(message)\n",
+        "        shown = message\n",
+        "a handoff's target never reads what the gate kept from view, such as a refused "
+        "call's arguments",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    # ----------------------------------------------- pausing and resuming a composition
+    Mutant(
+        "harness-composition-keys-misrouted",
+        "adapt_agent/harness/composition_resume.py",
+        "            routed[step.agent][slot][inner] = value\n",
+        "            routed[paused[0].agent][slot][inner] = value\n",
+        "each decision and result goes to the step whose call its key names",
+        tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
+    ),
+    Mutant(
+        "harness-composition-keys-of-another-step-accepted",
+        "adapt_agent/harness/composition_resume.py",
+        "            found = waiting.get(key) if isinstance(key, str) else None\n",
+        "            found = next((w for k, w in waiting.items()"
+        " if k.rpartition('/')[2] == str(key).rpartition('/')[2]), None)\n",
+        "a key that names a step not waiting on that call is refused before anything runs",
+        tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
+    ),
+    Mutant(
+        "harness-composition-step-asks-wait-undeferred",
+        _HARNESS_COMPOSITION,
+        "            defer=self.defer,\n",
+        "            defer=True,\n",
+        "a step's ask waits for a person only when the composition defers; otherwise it "
+        "is refused",
+        tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
+    ),
+    Mutant(
+        "harness-composition-step-keeps-own-checkpoints",
+        _HARNESS_LOOP,
+        "        self.store = agent.checkpoints if parent is None else None\n",
+        "        self.store = agent.checkpoints\n",
+        "a step's agent's own checkpoint store keeps nothing: the composition's checkpoint "
+        "holds the step's",
+        tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
+    ),
+    Mutant(
+        "harness-composition-resume-spend-forgotten",
+        _HARNESS_COMPOSITION,
+        "        self.spend.usage = state.usage\n",
+        "",
+        "a resumed composition's budget and result count what it spent before the pause",
+        tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
+    ),
+    Mutant(
+        "harness-composition-checkpoint-mid-step",
+        _HARNESS_COMPOSITION,
+        "            record = brought_up_to_date(\n                self._kept_record,\n",
+        "            record = brought_up_to_date(\n"
+        '                {**self._kept_record, "state": self.state},\n',
+        "a composition that raises keeps the checkpoint of its last finished step, never the "
+        "state of a step part-way through a turn",
+        tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
+    ),
+    Mutant(
+        "harness-composition-failure-forgets-step-spend",
+        "adapt_agent/harness/composition_resume.py",
+        '            paused["checkpoint"] = with_spend(paused["checkpoint"], **spent)\n',
+        "            pass\n",
+        "a paused step resumed in a run that then raises keeps what it spent for its "
+        "agent's own budget",
+        tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
+    ),
+    Mutant(
+        "harness-composition-resumed-taint-dropped",
+        _HARNESS_COMPOSITION,
+        "        read.add(*self.carried)  # what the run had read before it was resumed\n",
+        "",
+        "a resumed composition's taint never goes below what it had read before",
+        tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
+    ),
+    Mutant(
+        "harness-composition-exit-forgotten-on-resume",
+        _HARNESS_COMPOSITION,
+        "        run.exit_requested = exit_requested\n",
+        "",
+        "an exit_loop call that passed before a round paused still ends the loop",
+        tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
+    ),
+    Mutant(
+        "harness-composition-resumed-transfer-runs-later-calls",
+        _HARNESS_LOOP,
+        "        if self.handed_to is not None:  # a transfer approved on resume\n"
+        '            return "handoff"\n',
+        "",
+        "once a transfer is approved on resume, the paused turn's later calls are answered "
+        "as not run",
+        tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
+    ),
+    Mutant(
+        "harness-composition-resumed-transfer-ignored",
+        _HARNESS_LOOP,
+        "        if limit is None and self.handed_to is not None:\n"
+        '            limit = "handoff"  # an approved transfer: the run ends here, as it would have\n',
+        "",
+        "a transfer approved on resume ends the step's run and hands the conversation over",
+        tests=_TESTS_HARNESS_COMPOSITION_PAUSE,
+    ),
     Mutant(
         "harness-hook-usage-shared",
         _HARNESS_LOOP,
@@ -3111,12 +3337,622 @@ MUTANTS: tuple[Mutant, ...] = (
         "a search under max_cost needs a price for every model a sub-agent can answer with",
         tests=_TESTS_HARNESS_MEET,
     ),
+    # ------------------------------ a composition as one optimisation target
+    Mutant(
+        "harness-composition-tuned-lenient",
+        "adapt_agent/harness/tuning.py",
+        "        target.components = {agent.name: agent}\n",
+        "        target.components = {agent.name: agent}\n"
+        "        target.apply = lambda config, strict=True, _apply=target.apply: _apply(\n"
+        "            config, strict=False\n"
+        "        )\n",
+        "a composition's tuned config with a name the composition does not have is refused",
+        tests=_TESTS_HARNESS_COMPOSITION_TUNING,
+    ),
+    Mutant(
+        "harness-composition-tuned-unpriced",
+        _HARNESS_COMPOSITION,
+        "            _require_prices(self.budget, self.agents, self.name)\n"
+        "            for agent in self.agents:",
+        "            for agent in ():",
+        "a composition under a cost budget is not built when a tuned config moves a step to an "
+        "unpriced model",
+        tests=_TESTS_HARNESS_COMPOSITION_TUNING,
+    ),
+    Mutant(
+        "harness-composition-tuned-kept-on-refusal",
+        _HARNESS_COMPOSITION,
+        "        except ValueError:\n            tuning_target(self).restore(before)\n",
+        "        except ValueError:\n",
+        "a tuned config refused for an unpriced model is taken back off the step agents",
+        tests=_TESTS_HARNESS_COMPOSITION_TUNING,
+    ),
+    Mutant(
+        "harness-composition-search-logged",
+        "adapt_agent/harness/tuning.py",
+        "                stack.enter_context(_search_runs_unlogged(step))\n",
+        "                pass\n",
+        "a composition's search keeps every step's runs out of that agent's run log",
+        tests=_TESTS_HARNESS_COMPOSITION_TUNING,
+    ),
+    Mutant(
+        "harness-composition-worker-logged",
+        "adapt_agent/harness/tuning.py",
+        "    for agent in copy.agents:\n        agent.run_log = None\n",
+        "    for agent in copy.agents:\n",
+        "the steps of a composition agent_factory built log none of a search's runs",
+        tests=_TESTS_HARNESS_COMPOSITION_TUNING,
+    ),
+    Mutant(
+        "harness-optimize-search-checkpointed",
+        "adapt_agent/harness/tuning.py",
+        "    agent.checkpoints = None\n    agent.run_log = None\n",
+        "    agent.run_log = None\n",
+        "a search's paused runs are not left in the agent's checkpoint store for a resumer",
+        tests=_TESTS_HARNESS_COMPOSITION_TUNING,
+    ),
+    Mutant(
+        "harness-optimize-worker-checkpointed",
+        "adapt_agent/harness/tuning.py",
+        "        copy.checkpoints = None\n",
+        "",
+        "an agent_factory copy keeps none of a search's paused runs in its checkpoint store",
+        tests=_TESTS_HARNESS_COMPOSITION_TUNING,
+    ),
+    Mutant(
+        "harness-evaluate-paused-scored",
+        "adapt_agent/optimization/evaluation.py",
+        '    if getattr(output, "stop_reason", None) != "awaiting_approval" and not pending:\n'
+        "        return output\n",
+        "    return output\n",
+        "a run that paused for a person is a failed row, never scored as a finished one",
+        tests=_TESTS_HARNESS_COMPOSITION_TUNING,
+    ),
+    Mutant(
+        "harness-evaluate-paused-excused",
+        "adapt_agent/optimization/evaluation.py",
+        "        if isinstance(exc, (RowTimeoutError, RunPausedError)):\n",
+        "        if isinstance(exc, RowTimeoutError):\n",
+        "a paused run is never retried, or excused as a provider fault",
+        tests=_TESTS_HARNESS_COMPOSITION_TUNING,
+    ),
+    Mutant(
+        "harness-workflow-paused-flattened",
+        "adapt_agent/optimization/runners.py",
+        "        output = require_finished(_materialize(runner(input_data)))\n",
+        "        output = _materialize(runner(input_data))\n",
+        "a workflow step whose run paused fails its row, not flattened to empty text",
+        tests=_TESTS_HARNESS_COMPOSITION_TUNING,
+    ),
     Mutant(
         "harness-runlog-error-taint-dropped",
         "adapt_agent/harness/loop.py",
         "                taint_level=level.name,\n",
         "",
         "a run that raises logs the taint it had reached, as a finished run's record does",
+        tests=_TESTS_HARNESS_MEET,
+    ),
+    # -------------------------------------------------- pausing and resuming
+    Mutant(
+        "harness-resume-deferred-result-unchecked",
+        _HARNESS_LOOP,
+        "return await self._finish(call, tool, self._given[call.id], span, held)",
+        "return ToolResultBlock(call.id, str(self._given[call.id])), "
+        "self._given[call.id], call, True",
+        "a deferred result given on resume goes through the hooks and the result check",
+        tests=_TESTS_HARNESS_RESUME,
+    ),
+    Mutant(
+        "harness-resume-decision-not-pending-accepted",
+        "adapt_agent/harness/resume.py",
+        "    unknown = [key for key in decisions if key not in approvals]\n",
+        "    unknown: list[Any] = []\n",
+        "a decision for a call the run is not waiting on is refused before anything runs",
+        tests=_TESTS_HARNESS_RESUME,
+    ),
+    Mutant(
+        "harness-checkpoint-call-unanswered",
+        _HARNESS_LOOP,
+        "            message = response.to_message()\n            self.messages.append(message)\n",
+        "            message = response.to_message()\n            self.messages.append(message)\n"
+        "            await self._save()\n",
+        "a checkpoint is written only where every tool call in the history has its answer",
+        tests=_TESTS_HARNESS_RESUME,
+    ),
+    Mutant(
+        "harness-resume-approved-call-unchecked",
+        _HARNESS_LOOP,
+        "checked = await self.gate.acheck_tool_call(",
+        "checked = waiting.decision or await self.gate.acheck_tool_call(",
+        "an approved call is checked by the gate again before it runs on resume",
+        tests=_TESTS_HARNESS_RESUME,
+    ),
+    Mutant(
+        "harness-defer-without-defer-pauses",
+        _HARNESS_LOOP,
+        "            agent.approve is DEFER\n            or (\n",
+        "            True\n            or (\n",
+        "without approve=DEFER, an ask with no approver is refused, never paused",
+        tests=_TESTS_HARNESS_RESUME,
+    ),
+    Mutant(
+        "harness-subagent-pauses",
+        _HARNESS_LOOP,
+        "        return self.parent is None or self.parent.pausable\n",
+        "        return True\n",
+        "a nested run pauses only where the run above can pause for it: otherwise its asks "
+        "are refused and its deferred calls not run",
+        tests=(*_TESTS_HARNESS_RESUME, *_TESTS_HARNESS_NESTED_PAUSE),
+    ),
+    Mutant(
+        "harness-nested-ask-waits-without-defer",
+        _HARNESS_LOOP,
+        "            defer=self.defer,\n",
+        "            defer=True,\n",
+        "a sub-agent's ask waits for a person only when a run above it defers; else it is refused",
+        tests=(*_TESTS_HARNESS_RESUME, *_TESTS_HARNESS_NESTED_PAUSE),
+    ),
+    Mutant(
+        "harness-nested-key-path-ignored",
+        "adapt_agent/harness/resume.py",
+        "    waiting = {call.key: call.kind for call in reported(state)}\n",
+        "    waiting = {call.id: call.kind for call in reported(state)}\n",
+        "a decision or result names a nested call by its whole path: a key under another "
+        "sub-agent's call, or with a wrong path, is refused before anything runs",
+        tests=_TESTS_HARNESS_NESTED_PAUSE,
+    ),
+    Mutant(
+        "harness-nested-resume-answer-unchecked",
+        _HARNESS_LOOP,
+        "                return await self._ran(\n"
+        "                    call, tool, self._sub_resume(waiting, tool, span), span, held\n"
+        "                )\n",
+        "                answer = await self._sub_resume(waiting, tool, span)\n"
+        "                return ToolResultBlock(call.id, answer), answer, call, True\n",
+        "a resumed sub-agent's answer passes the parent's after_tool hooks and result check",
+        tests=_TESTS_HARNESS_NESTED_PAUSE,
+    ),
+    Mutant(
+        "harness-nested-resume-spend-uncounted",
+        _HARNESS_LOOP,
+        "            parent=above,\n",
+        "            parent=dataclasses.replace(above, spend=Spend(), limits=()),\n",
+        "a resumed sub-agent's spend counts in its parent's spend and against its budget",
+        tests=_TESTS_HARNESS_NESTED_PAUSE,
+    ),
+    Mutant(
+        "harness-nested-resume-agent-unchecked",
+        "adapt_agent/harness/resume.py",
+        "            check_agent(tool.agent, each.below.state())\n",
+        "            pass\n",
+        "a nested paused run is carried on only by agents that could, checked before anything "
+        "runs",
+        tests=_TESTS_HARNESS_NESTED_PAUSE,
+    ),
+    Mutant(
+        "harness-nested-child-keeps-checkpoints",
+        _HARNESS_LOOP,
+        "        self.store = agent.checkpoints if parent is None else None\n",
+        "        self.store = agent.checkpoints\n",
+        "a sub-agent's run keeps no checkpoints: its parent's checkpoint holds it when it pauses",
+        tests=_TESTS_HARNESS_NESTED_PAUSE,
+    ),
+    Mutant(
+        "harness-filestore-link-followed",
+        "adapt_agent/harness/stores.py",
+        "        if resolved != path or os.path.commonpath([self._root, resolved]) != self._root:\n",
+        "        if False:\n",
+        "a FileStore key cannot reach outside the store's directory through a link inside it",
+        tests=("tests/test_harness_stores.py",),
+    ),
+    # A resumed run streamed, a state resumed once, and a session's failed run.
+    Mutant(
+        "harness-stream-resume-withheld-text-yielded",
+        _HARNESS_LOOP,
+        "        yield RunFinished(run.public(result))\n",
+        "        yield RunFinished(result)\n",
+        "a streamed resume ends with the result as a stream shows it, never what the gate withheld",
+        tests=("tests/test_harness_resume_more.py",),
+    ),
+    Mutant(
+        "harness-session-resumes-another-sessions-checkpoint",
+        "adapt_agent/harness/session.py",
+        "        if origin_of(checkpoint) != self._digest():\n",
+        "        if origin_of(checkpoint) is None:\n",
+        "a session carries on only a checkpoint that starts from it as it stands",
+        tests=("tests/test_harness_resume_more.py",),
+    ),
+    Mutant(
+        "harness-resume-twice-accepted",
+        "adapt_agent/harness/resume.py",
+        "    if not swap(store, checkpoint_key(run_id), record, taken):\n",
+        "    if not (swap(store, checkpoint_key(run_id), record, taken) or True):\n",
+        "with a checkpoint store, a paused state is resumed once: a second resume is refused",
+        tests=("tests/test_harness_resume_more.py",),
+    ),
+    Mutant(
+        "harness-session-resume-twice-accepted",
+        "adapt_agent/harness/session.py",
+        "        if not swap(self._store, self._key, kept, taken):\n",
+        "        if not (swap(self._store, self._key, kept, taken) or True):\n",
+        "a session in a store resumes its paused run once, even when the agent keeps no "
+        "checkpoints: a session opened from a record the store has moved on from is refused",
+        tests=("tests/test_harness_resume_more.py",),
+    ),
+    Mutant(
+        "harness-session-taken-up-run-resumed",
+        "adapt_agent/harness/session.py",
+        "        if record.get(CLAIMED) or kept is None:\n",
+        "        if kept is None:\n",
+        "a session opened while its paused run is taken up by a resume does not resume it",
+        tests=("tests/test_harness_resume_more.py",),
+    ),
+    Mutant(
+        "harness-session-resume-not-put-back",
+        "adapt_agent/harness/session.py",
+        "            if swap(self._store, self._key, self._kept, kept):\n",
+        "            if False:\n",
+        "a stored session's resume that raises puts its record back, so it stays paused",
+        tests=("tests/test_harness_resume_more.py",),
+    ),
+    Mutant(
+        "harness-session-save-failure-holds-resumed-run",
+        "adapt_agent/harness/session.py",
+        "            self._paused = None\n            self._failed = None\n            raise\n",
+        "            raise\n",
+        "a session whose save fails after a resume lets go of the run it carried on",
+        tests=("tests/test_harness_resume_more.py",),
+    ),
+    Mutant(
+        "harness-resumed-timeout-verdict-twice",
+        _HARNESS_LOOP,
+        "        if waiting.kind == APPROVAL and not decided:\n",
+        "        if waiting.kind == APPROVAL:\n",
+        "a resumed call the time limit cuts off after the gate's check keeps its one verdict",
+        tests=("tests/test_harness_resume_more.py",),
+    ),
+    Mutant(
+        "harness-filestore-swap-unlocked",
+        "adapt_agent/harness/stores.py",
+        "        with self._writing():\n            if _read(path) != want:\n"
+        "                return False\n            _write(path, text)\n",
+        "        if _read(path) != want:\n            return False\n        _write(path, text)\n",
+        "a put or delete while a file swap compares the record waits for it",
+        tests=("tests/test_harness_resume_more.py",),
+    ),
+    Mutant(
+        "harness-filestore-put-unlocked",
+        "adapt_agent/harness/stores.py",
+        "        with self._writing():\n            _write(path, text)\n",
+        "        _write(path, text)\n",
+        "a put while a file swap compares the record waits for it",
+        tests=("tests/test_harness_resume_more.py",),
+    ),
+    Mutant(
+        "harness-filestore-delete-unlocked",
+        "adapt_agent/harness/stores.py",
+        "        with self._writing(), contextlib.suppress(FileNotFoundError, NotADirectoryError):\n",
+        "        with contextlib.suppress(FileNotFoundError, NotADirectoryError):\n",
+        "a delete while a file swap compares the record waits for it",
+        tests=("tests/test_harness_resume_more.py",),
+    ),
+    Mutant(
+        "harness-filestore-lock-not-taken",
+        "adapt_agent/harness/stores.py",
+        "        fcntl.flock(handle, fcntl.LOCK_EX)\n",
+        "        pass\n",
+        "a FileStore's writes hold the system's lock, so of two swaps at once one succeeds",
+        tests=("tests/test_harness_resume_more.py",),
+    ),
+    Mutant(
+        "harness-filestore-replace-impatient",
+        "adapt_agent/harness/stores.py",
+        "        _patiently(os.replace, temporary, path)\n",
+        "        os.replace(temporary, path)\n",
+        "where an open file cannot be moved (Windows), a write tries again",
+        tests=("tests/test_harness_stores.py",),
+    ),
+    Mutant(
+        "harness-filestore-open-impatient",
+        "adapt_agent/harness/stores.py",
+        "_patiently(os.open, path, os.O_RDONLY",
+        "os.open(path, os.O_RDONLY",
+        "where an open file cannot be opened again for a moment (Windows), a read tries again",
+        tests=("tests/test_harness_stores.py",),
+    ),
+    Mutant(
+        "harness-filestore-unlink-impatient",
+        "adapt_agent/harness/stores.py",
+        "            _patiently(os.unlink, path)\n",
+        "            os.unlink(path)\n",
+        "where an open file cannot be removed (Windows), a delete tries again",
+        tests=("tests/test_harness_stores.py",),
+    ),
+    Mutant(
+        "harness-filestore-patient-everywhere",
+        "adapt_agent/harness/stores.py",
+        "    if not _SHARING_VIOLATIONS:\n        return action(*args)\n",
+        "",
+        "only where open files cannot be moved is a refused file operation tried again",
+        tests=("tests/test_harness_stores.py",),
+    ),
+    Mutant(
+        "harness-composition-join-unbounded",
+        _HARNESS_COMPOSITION,
+        "                text = await run.within(text)\n",
+        "                text = await text\n",
+        "the composition's time limit cuts short an async join",
+        tests=("tests/test_harness_composition.py",),
+    ),
+    Mutant(
+        "harness-composition-until-unbounded",
+        _HARNESS_COMPOSITION,
+        "                held = await run.within(_holds(self.until, result.output))\n",
+        "                held = await _holds(self.until, result.output)\n",
+        "the composition's time limit cuts short an async until",
+        tests=("tests/test_harness_composition.py",),
+    ),
+    Mutant(
+        "harness-composition-join-after-time",
+        _HARNESS_COMPOSITION,
+        "            if run.limit() is not None:\n                return _Ending(results, results[-1])\n"
+        "            text = join(dict(answers))\n",
+        "            text = join(dict(answers))\n",
+        "no join function is called once the composition's time is up",
+        tests=("tests/test_harness_composition.py",),
+    ),
+    Mutant(
+        "harness-composition-late-not-timeout",
+        _HARNESS_COMPOSITION,
+        '        if not done:\n            self.stopped = "timeout"\n',
+        "        if not done:\n",
+        "a join or until cut short by the time limit stops the composition with timeout",
+        tests=("tests/test_harness_composition.py",),
+    ),
+    Mutant(
+        "harness-session-state-not-in-gate",
+        _HARNESS_LOOP,
+        '            "session_state": json_copy(self.state, "the run\'s state"),\n',
+        "",
+        "the gate's checks in a session's run see its state, so a policy rule can read it",
+        tests=("tests/test_harness_session_stores.py",),
+    ),
+    Mutant(
+        "harness-session-state-shared-with-gate",
+        _HARNESS_LOOP,
+        'json_copy(self.state, "the run\'s state")',
+        "self.state",
+        "the gate's checks get a copy of the run's state, holding only what JSON can (never deps)",
+        tests=("tests/test_harness_session_stores.py",),
+    ),
+    Mutant(
+        "harness-subagent-state-unshared",
+        _HARNESS_LOOP,
+        '            span_id=getattr(span, "span_id", None),\n            state=self.state,\n',
+        '            span_id=getattr(span, "span_id", None),\n',
+        "a sub-agent's checks and tools see its parent's state, so the parent's rules hold there",
+        tests=("tests/test_harness_session_stores.py",),
+    ),
+    Mutant(
+        "harness-fork-cuts-call-from-answer",
+        "adapt_agent/harness/session.py",
+        "            if unanswered:\n",
+        "            if False:\n",
+        "a fork is refused at a point that would leave a tool call without its answer",
+        tests=("tests/test_harness_session_stores.py",),
+    ),
+    Mutant(
+        "harness-fork-forgets-hidden",
+        "adapt_agent/harness/session.py",
+        "            restore(copies, to_marks(kept))  # the marks are on the originals, by identity\n",
+        "",
+        "a fork's stream goes on leaving out what the gate withheld from the conversation",
+        tests=("tests/test_harness_session_stores.py",),
+    ),
+    Mutant(
+        "harness-fork-taint-dropped",
+        "adapt_agent/harness/session.py",
+        "            fork._taint = self._taint  # never lower than the conversation it was cut from\n",
+        "",
+        "a fork starts with the taint of the conversation it was cut from",
+        tests=("tests/test_harness_session_stores.py",),
+    ),
+    Mutant(
+        "harness-session-save-failure-moves-on",
+        "adapt_agent/harness/session.py",
+        "            self._put(self._data(tuple(result.messages), carried, state, paused), result)\n",
+        "            with contextlib.suppress(SessionSaveError):\n"
+        "                self._put(\n"
+        "                    self._data(tuple(result.messages), carried, state, paused), result\n"
+        "                )\n",
+        "a session in a store moves on only once its store holds the run",
+        tests=("tests/test_harness_session_stores.py",),
+    ),
+    Mutant(
+        "harness-before-run-unscreened",
+        _HARNESS_LOOP,
+        '        if self.hooks["before_run"]:\n'
+        "            # Before the input check, so the gate screens the input that is sent.\n"
+        "            try:\n"
+        "                input_data = await self._by_deadline(\n"
+        "                    run_before_run(\n"
+        '                        self.hooks["before_run"], self._run_hook_ctx(history), input_data\n'
+        "                    )\n"
+        "                )\n"
+        "            except _DeadlineReached:\n"
+        "                # Nothing new has passed the gate, so nothing is added.\n"
+        "                self.messages = list(history)\n"
+        '                return "", "timeout"\n'
+        "        await self.gate.areview_input(\n"
+        "            _screened_input(history, input_data), state=self._state(0, history)\n"
+        "        )\n",
+        "        await self.gate.areview_input(\n"
+        "            _screened_input(history, input_data), state=self._state(0, history)\n"
+        "        )\n"
+        '        if self.hooks["before_run"]:\n'
+        "            input_data = await run_before_run(\n"
+        '                self.hooks["before_run"], self._run_hook_ctx(history), input_data\n'
+        "            )\n",
+        "the gate's input check screens the input a before_run hook returned",
+        tests=_TESTS_HARNESS_MEMORY,
+    ),
+    Mutant(
+        "harness-before-run-input-shared",
+        "adapt_agent/harness/hooks.py",
+        "answer = await _result(hook.before_run(ctx, copy.deepcopy(input_data)))",
+        "answer = await _result(hook.before_run(ctx, input_data))",
+        "a before_run hook is given a copy of the input",
+        tests=_TESTS_HARNESS_MEMORY,
+    ),
+    Mutant(
+        "harness-after-run-result-shared",
+        "adapt_agent/harness/hooks.py",
+        "answer = await _result(hook.after_run(ctx, copy.deepcopy(result)))",
+        "answer = await _result(hook.after_run(ctx, result))",
+        "an after_run hook is given a copy of the result, so it cannot change it",
+        tests=_TESTS_HARNESS_MEMORY,
+    ),
+    Mutant(
+        "harness-after-run-sees-withheld",
+        _HARNESS_LOOP,
+        "        shown = self.public(result)\n        for provider in providers:",
+        "        shown = result\n        for provider in providers:",
+        "after_run is given the public result, never what the gate kept from view",
+        tests=_TESTS_HARNESS_MEMORY,
+    ),
+    Mutant(
+        "harness-provider-text-unscreened",
+        _HARNESS_LOOP,
+        "await self.gate.areview_input(provided, state=self._state(0, history))",
+        "await " + _ANO_OP + "provided, state=self._state(0, history))",
+        "a context provider's text passes the gate's input check before the model sees it",
+        tests=_TESTS_HARNESS_MEMORY,
+    ),
+    Mutant(
+        "harness-provider-text-untainted",
+        _HARNESS_LOOP,
+        "            if provider.untrusted:\n                self.taint.read(provider.name)\n",
+        "",
+        "an untrusted provider's text, preloaded notes included, taints the run from its start",
+        tests=_TESTS_HARNESS_MEMORY,
+    ),
+    Mutant(
+        "harness-memory-recall-trusted",
+        "adapt_agent/harness/memory.py",
+        "            untrusted=True,\n",
+        "            untrusted=False,\n",
+        "a recalled note taints the run once the gate's result check passes it, a note "
+        "recalled from a store included, whichever process wrote it",
+        tests=(*_TESTS_HARNESS_MEMORY, "tests/test_harness_memory_store.py"),
+    ),
+    Mutant(
+        "harness-memory-scope-ignored",
+        "adapt_agent/harness/memory.py",
+        'if metadata.get("scope") != scope or not isinstance(item.get("value"), str):',
+        'if not isinstance(item.get("value"), str):',
+        "a memory recalls and preloads only the notes of the run's own scope",
+        tests=_TESTS_HARNESS_MEMORY,
+    ),
+    Mutant(
+        "harness-subagent-provider-untrusted-ignored",
+        "adapt_agent/harness/subagents.py",
+        "        if any(provider.untrusted for provider in each.context_providers):\n"
+        "            return True\n",
+        "",
+        "a sub-agent with an untrusted context provider counts as reading untrusted content",
+        tests=_TESTS_HARNESS_MEMORY,
+    ),
+    # A memory kept in a store.
+    Mutant(
+        "harness-memory-store-scope-crossed",
+        "adapt_agent/harness/memory.py",
+        "for key in store.keys(scope_prefix(scope)):",
+        "for key in store.keys(STORE_PREFIX):",
+        "a memory in a store reads, recalls and drops only the notes of the run's own scope",
+        extra=(('if _is_note(record) and record["scope"] == scope:', "if _is_note(record):"),),
+        tests=("tests/test_harness_memory_store.py",),
+    ),
+    Mutant(
+        "harness-memory-preload-trusted",
+        "adapt_agent/harness/memory.py",
+        "    untrusted = True\n",
+        "    untrusted = False\n",
+        "notes a memory preloads, from a store or a MemorySystem, taint the run from its start",
+        tests=("tests/test_harness_memory_store.py",),
+    ),
+    # Where the second wave of M6 and M7 meets: a nested pause resumed through
+    # its parent once, and a composition kept in a store resumed once.
+    Mutant(
+        "harness-nested-resume-taken-up-below",
+        _HARNESS_LOOP,
+        "    store = agent.checkpoints if parent is None else None\n",
+        "    store = agent.checkpoints\n",
+        "a sub-agent's paused run is carried on with its parent's, which was taken up once; "
+        "the sub-agent's own checkpoint store, which keeps nothing of it, is not asked",
+        tests=("tests/test_harness_integration.py",),
+    ),
+    Mutant(
+        "harness-composition-resume-twice-accepted",
+        _HARNESS_COMPOSITION,
+        "            resumed.record = await asyncio.to_thread("
+        "claim, self.checkpoints, resumed.record)\n",
+        "            resumed.record = dict(resumed.record)\n",
+        "a composition kept in a store is resumed from a paused state once: a second resume "
+        "is refused before anything runs",
+        tests=("tests/test_harness_integration.py", *_TESTS_HARNESS_COMPOSITION_PAUSE),
+    ),
+    # Where M6 and M7 meet: the run's state through a pause, a session's paused
+    # run, composition steps' shared state, and run hooks on a resumed run.
+    Mutant(
+        "harness-checkpoint-state-dropped",
+        _HARNESS_LOOP,
+        "                stretch=self.stretch,\n                state=self.state,\n",
+        "                stretch=self.stretch,\n",
+        "a checkpoint keeps the run's state, so a resumed run's policy rules read it",
+        tests=_TESTS_HARNESS_MEET,
+    ),
+    Mutant(
+        "harness-resume-state-dropped",
+        _HARNESS_LOOP,
+        "        state=restored.state if run_state is None else run_state,\n",
+        "        state=run_state,\n",
+        "a resumed run carries on with the state its checkpoint kept",
+        tests=_TESTS_HARNESS_MEET,
+    ),
+    Mutant(
+        "harness-session-pause-skipped",
+        "adapt_agent/harness/session.py",
+        "        if self._paused is not None:\n            names = ",
+        "        if False:\n            names = ",
+        "a session takes no new input while a run of it waits for a person",
+        tests=_TESTS_HARNESS_MEET,
+    ),
+    Mutant(
+        "harness-session-resume-state-ignored",
+        "adapt_agent/harness/session.py",
+        "                        sync_model=True,\n"
+        "                        deps=deps,\n"
+        "                        run_state=working,\n",
+        "                        sync_model=True,\n" "                        deps=deps,\n",
+        "a session's resumed run is checked against the session's state as it is now",
+        tests=_TESTS_HARNESS_MEET,
+    ),
+    Mutant(
+        "harness-composition-state-unshared",
+        _HARNESS_COMPOSITION,
+        "            state=self.state,\n        )",
+        "        )",
+        "a composition's steps share one run state, which their policy rules read",
+        tests=_TESTS_HARNESS_MEET,
+    ),
+    Mutant(
+        "harness-after-run-sees-pause",
+        _HARNESS_LOOP,
+        "            if checkpoint is None:\n"
+        "                # Once the output screen has passed the answer, and only for\n",
+        "            if True:\n"
+        "                # Once the output screen has passed the answer, and only for\n",
+        "after_run sees the result a run ends with, once: never a paused run's",
         tests=_TESTS_HARNESS_MEET,
     ),
     Mutant(

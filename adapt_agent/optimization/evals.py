@@ -150,10 +150,17 @@ def evaluate_agent(
             ``"text"`` (the new turn only, for an agent with its own memory),
             or a callable ``(history, turn_input) -> payload``.
         deps: For an ADAPT-Agent harness agent
-            (:class:`adapt_agent.harness.Agent`): your own objects, given to
-            every run as ``agent.run(input, deps=deps)``. They are passed by
-            reference and never recorded. Any other agent raises
+            (:class:`adapt_agent.harness.Agent`) or composition
+            (:class:`adapt_agent.harness.Composition`): your own objects,
+            given to every run as ``agent.run(input, deps=deps)``. They are
+            passed by reference and never recorded. Any other agent raises
             ``TypeError``; give it its dependencies in your own runner.
+
+    A harness run that paused for a person (``stop_reason="awaiting_approval"``)
+    is never resumed and never scored as a finished one: its row fails with
+    :class:`~adapt_agent.optimization.evaluation.RunPausedError`, scores 0 on
+    every metric and is never retried (see
+    :func:`~adapt_agent.optimization.evaluation.require_finished`).
 
     Returns:
         The :class:`~adapt_agent.optimization.evaluation.EvaluationReport`.
@@ -187,13 +194,18 @@ def evaluate_agent(
 
 
 def _with_deps(agent: Any, deps: Any) -> Callable[..., Any]:
-    """A harness agent's ``run`` with ``deps`` given to every call."""
-    # The harness marks its Agent class, so it is recognised without importing it.
-    if not getattr(type(agent), "_adapt_harness_agent", False):
+    """A harness agent's (or composition's) ``run`` with ``deps`` given to every call."""
+    # The harness marks its Agent and Composition classes, so they are
+    # recognised without importing it.
+    kind = type(agent)
+    if not (
+        getattr(kind, "_adapt_harness_agent", False)
+        or getattr(kind, "_adapt_harness_composition", False)
+    ):
         raise TypeError(
             "deps= is given to the runs of an ADAPT-Agent harness agent "
-            f"(adapt_agent.harness.Agent), not a {type(agent).__name__}; give this agent its "
-            "dependencies in a runner of your own"
+            f"(adapt_agent.harness.Agent) or composition, not a {type(agent).__name__}; give "
+            "this agent its dependencies in a runner of your own"
         )
     return partial(agent.run, deps=deps)
 

@@ -1,4 +1,4 @@
-"""User hooks: your code at six points in the loop, always ahead of the gate.
+"""User hooks: your code at eight points in the run, always ahead of the gate.
 
 Subclass :class:`Hooks` and override the methods you need, or pass plain
 functions to its constructor::
@@ -28,6 +28,38 @@ Hook                      Runs                                        A replacem
 ``after_tool``            when a tool returns, before the gate        the value the model is shown
                           checks its result
 ========================  ==========================================  ================================
+
+Two run once per run, around everything above:
+
+========================  ==========================================  ================================
+Hook                      Runs                                        A replacement is
+========================  ==========================================  ================================
+``before_run``            at the start of a run, before the gate's    the input to run with
+                          input check
+``after_run``             once the run has its result, after the      none: it only looks
+                          gate's output check
+========================  ==========================================  ================================
+
+``before_run(ctx, input)`` is given a copy of the run's input (``ctx.messages``
+is a copy of the history it carries on from), and what it returns is the input
+the run uses: the gate's input check screens that, so a hook cannot get text
+past it. ``after_run(ctx, result)`` is given a copy of the
+:class:`~adapt_agent.harness.result.RunResult` as a stream's
+:class:`~adapt_agent.harness.events.RunFinished` carries it, without what the
+gate kept from view, once the output check has passed the answer. It sees
+every run that returns a result, whatever its stop reason; a run that raises
+(a blocked input or answer, a truncated turn, a hook's error, cancellation)
+has no result, so it is not called. It must return ``None``: the result has
+been screened, so it cannot be replaced. If it raises, the run ends with its
+error: the caller gets the error, not the result, the trace ends in error and
+a run log records an error. It is not bounded by ``max_seconds``, as the run
+has finished; ``before_run`` is.
+
+A run that pauses for a person (see :mod:`adapt_agent.harness.resume`) has
+not finished, so ``after_run`` is not given its paused result; it is given the
+final result once, when the resume that finishes the run returns it. A resume
+carries on a run that has already started, so ``before_run`` is not called
+again.
 
 Two more wrap a call rather than replace what goes in or comes out:
 
@@ -63,8 +95,8 @@ run even if a wrapper catches it.
 **Matchers.** ``Hooks(tools="mcp__github__*")``, or a sequence of such globs,
 runs that object's ``before_tool``, ``after_tool`` and ``around_tool`` only for
 tools whose names match (case-sensitive, as :mod:`fnmatch` matches them). A
-subclass can set ``tools`` as a class attribute instead. The model hooks run
-for every call either way.
+subclass can set ``tools`` as a class attribute instead. The model and run
+hooks run for every call and every run either way.
 
 **Hooks run before the gate's checks, never instead of them.** The gate checks
 the arguments ``before_tool`` returned, because those are what will run, and
@@ -176,7 +208,7 @@ class ModelRequest:
 
 
 class Hooks:
-    """Override any of the six methods, or pass them as functions.
+    """Override any of the eight methods, or pass them as functions.
 
     Args:
         before_model: ``before_model(ctx, request) -> ModelResponse | None``.
@@ -192,6 +224,10 @@ class Hooks:
             tool; ``call_next()`` runs it and returns its value, which is what
             the wrapper usually returns. Whatever it returns, ``None``
             included, is the value.
+        before_run: ``before_run(ctx, input) -> Any``: the input to run with
+            instead (``None`` keeps it), before the gate's input check.
+        after_run: ``after_run(ctx, result) -> None``: called with a copy of
+            the run's result once the gate's output check has passed it.
         tools: A glob, or a sequence of globs, naming the tools this object's
             ``before_tool``, ``after_tool`` and ``around_tool`` run for
             (``"mcp__github__*"``). ``None`` (the default) means every tool.
@@ -210,6 +246,8 @@ class Hooks:
         after_tool: Callable[..., Any] | None = None,
         around_model: Callable[..., Any] | None = None,
         around_tool: Callable[..., Any] | None = None,
+        before_run: Callable[..., Any] | None = None,
+        after_run: Callable[..., Any] | None = None,
         tools: str | Sequence[str] | None = None,
     ):
         given = {
@@ -219,6 +257,8 @@ class Hooks:
             "after_tool": after_tool,
             "around_model": around_model,
             "around_tool": around_tool,
+            "before_run": before_run,
+            "after_run": after_run,
         }
         for label, fn in given.items():
             if fn is not None and not callable(fn):
@@ -282,15 +322,29 @@ class Hooks:
         fn = self._fn("around_tool")
         return call_next() if fn is None else fn(ctx, call, call_next)
 
+    def before_run(self, ctx: HookContext, input: Any) -> Any:
+        """Called at the start of a run, before the gate's input check. Return
+        the input to run with instead."""
+        fn = self._fn("before_run")
+        return None if fn is None else fn(ctx, input)
 
-#: Where hooks run, in the order of a turn.
+    def after_run(self, ctx: HookContext, result: Any) -> Any:
+        """Called with a copy of the run's result once the gate's output check
+        has passed it. Return ``None``."""
+        fn = self._fn("after_run")
+        return None if fn is None else fn(ctx, result)
+
+
+#: Where hooks run, in the order of a run.
 POINTS = (
+    "before_run",
     "before_model",
     "around_model",
     "after_model",
     "before_tool",
     "around_tool",
     "after_tool",
+    "after_run",
 )
 
 
@@ -351,6 +405,35 @@ def as_hooks(value: Hooks | Iterable[Hooks] | None) -> tuple[Hooks, ...]:
 
 async def _result(value: Any) -> Any:
     return await value if inspect.isawaitable(value) else value
+
+
+async def run_before_run(hooks: tuple[Hooks, ...], ctx: HookContext, input_data: Any) -> Any:
+    """The input the ``before_run`` hooks settle on.
+
+    Each hook is given its own copy of the input so far, and what it returns
+    is copied too, so neither the caller's object nor one a hook keeps can
+    change the run.
+    """
+    for hook in hooks:
+        answer = await _result(hook.before_run(ctx, copy.deepcopy(input_data)))
+        if answer is not None:
+            input_data = copy.deepcopy(answer)
+    return input_data
+
+
+async def run_after_run(hooks: tuple[Hooks, ...], ctx: HookContext, result: Any) -> None:
+    """Call each ``after_run`` hook with its own copy of ``result``.
+
+    A hook must return ``None``: the result has been screened, so it cannot be
+    replaced.
+    """
+    for hook in hooks:
+        answer = await _result(hook.after_run(ctx, copy.deepcopy(result)))
+        if answer is not None:
+            raise TypeError(
+                f"{hook!r}.after_run must return None, not {type(answer).__name__}: the gate "
+                "has screened the result, so a hook cannot replace it"
+            )
 
 
 async def run_before_model(
