@@ -26,12 +26,9 @@ def load():
     return module
 
 
-#: Journal entries with no mutant, each with the reason. Adding to this set is
-#: a reviewed decision; an entry missing from both it and the mutant list fails.
+#: Journal entries with no mutant, each with its reason; adding one is a reviewed decision.
 _NO_MUTANT = {
-    # The fix bounded the *cost* of escaping (truncate before replace). Undoing
-    # it changes run time on huge inputs, not any output a test can assert on.
-    # Its observable half -- the length bound -- is ``fw-truncate-overflow``.
+    # Only the cost of escaping changed; the observable length bound is fw-truncate-overflow.
     "2024-05-26 - [DoS and Logging Corruption via Naive Escaping]",
 }
 
@@ -52,7 +49,14 @@ def test_every_history_reference_names_a_real_journal_entry():
 
 
 def test_every_journal_entry_has_a_mutant_or_a_stated_reason():
-    """A vulnerability fixed without a way to detect its return is half fixed."""
+    """A vulnerability fixed without a way to detect its return is half fixed.
+
+    An entry missing from both ``_NO_MUTANT`` and the mutant list fails. The
+    naive-escaping fix is exempt because it bounded the *cost* of escaping
+    (truncate before replace): undoing it changes run time on huge inputs, not
+    any output a test can assert on. Its observable half -- the length bound --
+    is ``fw-truncate-overflow``.
+    """
     covered = {h for m in load().MUTANTS for h in m.reopens}
     headings = journal_headings()
     assert headings - covered - _NO_MUTANT == set()

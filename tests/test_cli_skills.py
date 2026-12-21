@@ -202,8 +202,7 @@ def test_check_exits_non_zero_when_the_skill_is_not_installed(tmp_path, monkeypa
     assert main(["skills", "--check"]) == 1
     out = capsys.readouterr().out
     assert "not installed" in out
-    # No `--force` on a first install: telling someone to force a command that
-    # has nothing to replace reads as though it were dangerous.
+    # No --force on a first install: forcing with nothing to replace reads as dangerous.
     assert "--force" not in out
 
 

@@ -82,8 +82,7 @@ def test_the_composition_example_shows_one_trace_one_budget_and_a_denied_handoff
     out = example_output("22_harness_composition.py")
     assert "answer: I've refunded £45 on order 1045." in out
     assert "steps: [('triage', 'handoff'), ('orders', 'handoff'), ('refunds', 'end_turn')]" in out
-    # The denied handoff is refused by triage's own gate, shows in the verdicts
-    # and the trajectory, and triage carries on to another desk.
+    # Triage's own gate refuses the handoff (seen in verdicts and trajectory) and triage moves on.
     denied = "triage   call   transfer_to_refunds  block  ['tool:denied:transfer_to_refunds']"
     assert denied in out
     assert "triage   call   transfer_to_orders   allow" in out
@@ -159,12 +158,14 @@ def cli(*args: str, cwd: Path) -> subprocess.CompletedProcess:
 
 
 def test_the_example_training_config_runs_as_it_stands(tmp_path):
-    """`train.example.yaml` used to name a module and a dataset that did not exist."""
+    """`train.example.yaml` used to name a module and a dataset that did not exist.
+
+    It also runs from another directory: the dataset and the target module are
+    found beside the config, not only in the working directory.
+    """
     examples = REPO_ROOT / "examples"
     check = cli("train", "train.example.yaml", "--check", cwd=examples)
     assert check.returncode == 0, check.stdout + check.stderr
-    # From another directory too: the dataset and the target module are found
-    # beside the config, not only in the working directory.
     elsewhere = cli("train", str(examples / "train.example.yaml"), "--json", cwd=tmp_path)
     assert elsewhere.returncode == 0, elsewhere.stdout + elsewhere.stderr
     assert json.loads(elsewhere.stdout)["improved"] is True
@@ -318,8 +319,11 @@ def test_the_native_hooks_example_shows_what_a_wrapper_misses():
 
 
 def test_the_native_hooks_example_shows_each_tool_verdict():
-    # The parts of example 12 that run with no framework installed; a binding
-    # that builds SDK objects prints a skip line instead, so it is not pinned.
+    """The parts of example 12 that run with no framework installed.
+
+    A binding that builds SDK objects prints a skip line instead, so it is not
+    pinned.
+    """
     out = example_output("12_native_framework_hooks.py")
     # The gate's own tool API: allow, block, ask, and an ask that fails closed.
     assert "search                : allow []" in out

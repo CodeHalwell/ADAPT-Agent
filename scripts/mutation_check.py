@@ -84,23 +84,17 @@ _PROVIDERS = "adapt_agent/optimization/providers.py"
 _OPTIMIZERS = "adapt_agent/optimization/optimizers.py"
 _GOVERNED = "adapt_agent/adapters/_governed.py"
 
-#: Stands in for a gate call that has been "forgotten": accepts anything,
-#: finds no threats, raises nothing.
+#: Stands in for a forgotten gate call: accepts anything, finds no threats, raises nothing.
 _NO_OP = "(lambda *a, **k: [])("
 
-#: Stands in for a forgotten ``check_tool_call`` / ``check_tool_result``: it
-#: returns a real "allow" decision, so the binding carries on as if the gate
-#: had approved -- exactly what a hook that stopped asking would do.
+#: Stands in for a forgotten tool check with a real "allow", as a hook that stopped asking would.
 _ALLOW_TOOL = (
     "(lambda name, *a, **k: __import__('adapt_agent.core.governance', fromlist=['_'])"
     ".ToolDecision('allow', name))("
 )
 
 
-#: The awaited twins of :data:`_NO_OP` and :data:`_ALLOW_TOOL`, for code that
-#: awaits the gate (``areview_input``, ``acheck_tool_call``, ...). The sync
-#: stand-ins would make the ``await`` itself fail, a crash any test notices,
-#: not the silent skip the mutant is meant to model.
+#: Awaitable twins of the two above: a sync stand-in would crash the ``await``, not skip the check.
 _ANO_OP = "(lambda *a, **k: __import__('asyncio').sleep(0))("
 _AALLOW_TOOL = (
     "(lambda name, *a, **k: __import__('asyncio').sleep(0, "
@@ -112,9 +106,7 @@ def tests(*names: str) -> tuple[str, ...]:
     return tuple(f"tests/test_{name}.py" for name in names)
 
 
-# Test selections (:attr:`Mutant.tests`). Each covers every file that exercises
-# the code its mutants touch, not only the one test known to kill them: a
-# selection is a budget, not a hint about which assertion matters.
+# Test selections for :attr:`Mutant.tests`: a budget, not a hint at which assertion matters.
 _TESTS_TOOLS = tests(
     "tool_governance", "policy", "policy_hardening", "governance_properties", "mutant_kills"
 )
@@ -146,11 +138,7 @@ _TESTS_POLICY = tests(
     "core",
     "fix_security_gate",
 )
-# pytest runs files in the order given and stops at the first failure. The two
-# files holding wall-clock "is linear in its length" tests go last: under a
-# loaded runner those fail spuriously, and when one is the *first* failure the
-# confirmation step spends its attempts deselecting timing flakes (one per
-# parametrization) instead of reaching the deterministic test that kills.
+# Wall-clock linearity tests go last, so their flakes cannot use up the confirmation attempts.
 _TESTS_DETECTOR = tests(
     "adversarial_extra",
     "firewall_extra",
@@ -201,7 +189,10 @@ def binding_tests(framework: str, *extra: str) -> tuple[str, ...]:
     ``test_real_<framework>`` is left out on purpose. CI's mutation job
     installs no framework, so there it would only skip; anywhere it does run,
     it could credit a kill CI will never see. A binding guarantee observable
-    only through the real SDK therefore has no mutant here.
+    only through the real SDK therefore has no mutant here: the LangGraph
+    callback handler's tool-call check, the Pydantic AI capability's approval
+    check and tool block/withhold, and the CrewAI hooks' tool-call check and
+    refusal.
     """
     return tests(
         f"integrations_{framework}",
@@ -279,8 +270,7 @@ def hook_mutants() -> tuple[Mutant, ...]:
             f"hook-{name}-{direction}",
             f"adapt_agent/integrations/{module}.py",
             call,
-            # A call site is replaced by a call; a function handed to
-            # ``asyncio.to_thread(fn, ...)`` by the function alone.
+            # A call site gets a call; a function passed to asyncio.to_thread gets a function.
             _NO_OP[:-1] + "," if call.endswith(",") else _NO_OP,
             f"the {name} hook screens its {direction}",
             tests=_BINDING_TESTS[module],
@@ -310,7 +300,8 @@ class Mutant:
             reproducibly -- it can only turn a kill elsewhere into a reported
             survivor, so a list that is too short shows up as a failing run,
             never as a false pass. It exists to keep the full check inside CI's
-            time budget.
+            time budget, and covers every file that exercises the code the
+            mutant touches, not only the test known to kill it.
     """
 
     id: str
@@ -1626,14 +1617,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "text is withheld when the redactor raises",
         tests=_TESTS_OBSERVER,
     ),
-    # ---------------------------------------------------- framework bindings
-    # Every guarantee below is pinned by a test that runs without the framework.
-    # Some binding seams exist only inside a class built on the real SDK and
-    # are therefore pinned by ``tests/test_real_<framework>.py`` alone, which
-    # skips in CI's mutation job; they have no mutant here, because it would
-    # survive there: the LangGraph callback handler's tool-call check, the
-    # Pydantic AI capability's approval check and tool block/withhold, and the
-    # CrewAI hooks' tool-call check and refusal.
+    # ------------------------- framework bindings, each pinned without the SDK (see binding_tests)
     Mutant(
         "hook-claude-agent-tool-call",
         "adapt_agent/integrations/claude_agent.py",
@@ -3880,8 +3864,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "notes a memory preloads, from a store or a MemorySystem, taint the run from its start",
         tests=("tests/test_harness_memory_store.py",),
     ),
-    # Where the second wave of M6 and M7 meets: a nested pause resumed through
-    # its parent once, and a composition kept in a store resumed once.
+    # Where M6 and M7's second wave meets: a nested pause and a stored composition resume once.
     Mutant(
         "harness-nested-resume-taken-up-below",
         _HARNESS_LOOP,
@@ -3901,8 +3884,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "is refused before anything runs",
         tests=("tests/test_harness_integration.py", *_TESTS_HARNESS_COMPOSITION_PAUSE),
     ),
-    # Where M6 and M7 meet: the run's state through a pause, a session's paused
-    # run, composition steps' shared state, and run hooks on a resumed run.
+    # Where M6 and M7 meet: state through a pause, paused sessions, shared steps, resumed hooks.
     Mutant(
         "harness-checkpoint-state-dropped",
         _HARNESS_LOOP,
@@ -4405,22 +4387,38 @@ def stale_mutants(root: Path = REPO_ROOT) -> list[str]:
         if mutant.path not in sources:
             path = root / mutant.path
             sources[mutant.path] = path.read_text(encoding="utf-8") if path.is_file() else ""
-        for old, new in mutant.edits:
-            if old == new:
-                problems.append(f"{mutant.id}: old and new are identical")
-            count = sources[mutant.path].count(old)
-            if count != 1:
-                problems.append(
-                    f"{mutant.id}: expected its anchor exactly once in {mutant.path}, "
-                    f"found {count}: {old.strip().splitlines()[0][:60]!r}"
-                )
-        # A renamed test file would make pytest exit with a usage error, which
-        # must never be mistaken for a kill; and the self-test kills everything.
-        for test in mutant.tests:
-            if test == _SELF_TEST:
-                problems.append(f"{mutant.id}: {_SELF_TEST} cannot judge a mutant")
-            elif not (root / test).is_file():
-                problems.append(f"{mutant.id}: test file {test} does not exist")
+        problems.extend(anchor_problems(mutant, sources[mutant.path]))
+        problems.extend(selection_problems(mutant, root))
+    return problems
+
+
+def anchor_problems(mutant: Mutant, source: str) -> list[str]:
+    """The mutant's edits that change nothing, or whose ``old`` is not in ``source`` once."""
+    problems: list[str] = []
+    for old, new in mutant.edits:
+        if old == new:
+            problems.append(f"{mutant.id}: old and new are identical")
+        count = source.count(old)
+        if count != 1:
+            problems.append(
+                f"{mutant.id}: expected its anchor exactly once in {mutant.path}, "
+                f"found {count}: {old.strip().splitlines()[0][:60]!r}"
+            )
+    return problems
+
+
+def selection_problems(mutant: Mutant, root: Path) -> list[str]:
+    """The mutant's test files that could not judge it.
+
+    A renamed test file would make pytest exit with a usage error, which must
+    never be mistaken for a kill; and the self-test kills everything.
+    """
+    problems: list[str] = []
+    for test in mutant.tests:
+        if test == _SELF_TEST:
+            problems.append(f"{mutant.id}: {_SELF_TEST} cannot judge a mutant")
+        elif not (root / test).is_file():
+            problems.append(f"{mutant.id}: test file {test} does not exist")
     return problems
 
 
@@ -4446,10 +4444,28 @@ _IGNORED = shutil.ignore_patterns(
 #: Starts the detail of a run whose test selection was itself broken.
 _SELECTION_ERROR = "test selection error"
 
-#: pytest's exit code for "no tests collected". (A missing test file -- exit
-#: code 4 -- is caught earlier, by :func:`stale_mutants`; exit code 4 also
-#: covers a conftest that fails to import, which a mutant can cause.)
+#: pytest's exit code for "no tests collected" (see :func:`run_suite` on why not 4 as well).
 _PYTEST_NO_TESTS = 5
+
+
+def suite_env(workdir: Path) -> dict[str, str]:
+    """The environment a suite run in ``workdir`` gets.
+
+    The scratch copy must win over any installed (or editable) ``adapt_agent``,
+    and no bytecode may be cached: a mutant the same size as the original,
+    written within the same second, would otherwise run the *stale* ``.pyc``
+    and be reported as a survivor. ``CI`` selects the derandomized Hypothesis
+    profile (``tests/conftest.py``), since whether a mutant is caught must not
+    depend on which examples happened to be drawn. ``COLUMNS`` is wide enough
+    that pytest prints a failing test's full id, which a confirmation run needs
+    verbatim.
+    """
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(workdir)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["CI"] = "1"
+    env["COLUMNS"] = "1000"
+    return env
 
 
 def run_suite(
@@ -4469,20 +4485,15 @@ def run_suite(
     A run that collected nothing, or could not start, has not "failed" in any
     sense that says something about the code: its detail starts with
     :data:`_SELECTION_ERROR` so the caller reports it instead of crediting it.
+    pytest's exit code 4 is not treated so: a missing test file is caught
+    earlier, by :func:`stale_mutants`, and 4 also covers a conftest that fails
+    to import, which a mutant can cause.
+
+    :data:`_SELF_TEST` is always left out. It asserts every mutant's anchor is
+    still in the code, and inside a mutated copy the anchor is gone by
+    construction, so it would "kill" every mutant, including ones no real test
+    notices, and this whole check would pass while proving nothing.
     """
-    env = dict(os.environ)
-    # The scratch copy must win over any installed (or editable) adapt_agent,
-    # and no bytecode may be cached: a mutant the same size as the original,
-    # written within the same second, would otherwise run the *stale* .pyc and
-    # be reported as a survivor.
-    env["PYTHONPATH"] = str(workdir)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    # Selects the derandomized Hypothesis profile (tests/conftest.py): whether a
-    # mutant is caught must not depend on which examples happened to be drawn.
-    env["CI"] = "1"
-    # Wide enough that pytest prints a failing test's full id, which a
-    # confirmation run needs verbatim.
-    env["COLUMNS"] = "1000"
     cmd = [
         sys.executable,
         "-m",
@@ -4492,10 +4503,6 @@ def run_suite(
         "--no-cov",
         "-p",
         "no:cacheprovider",
-        # That file asserts every mutant's anchor is still present in the code.
-        # Inside a mutated copy the anchor is, by construction, gone -- so it
-        # would "kill" every mutant, including ones no real test notices, and
-        # this whole check would pass while proving nothing.
         f"--ignore={_SELF_TEST}",
         *(f"--deselect={test_id}" for test_id in deselect),
     ]
@@ -4505,7 +4512,12 @@ def run_suite(
         cmd.extend(tests)
     try:
         proc = subprocess.run(
-            cmd, cwd=workdir, env=env, capture_output=True, text=True, timeout=timeout
+            cmd,
+            cwd=workdir,
+            env=suite_env(workdir),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
         )
     except subprocess.TimeoutExpired:
         # A mutant that makes the suite hang has certainly been noticed.
@@ -4594,7 +4606,7 @@ def check(mutant: Mutant, workdirs: queue.Queue[Path], timeout: float) -> Outcom
         workdirs.put(workdir)
 
 
-def main(argv: list[str] | None = None) -> int:
+def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--list", action="store_true", help="list mutants and exit")
     parser.add_argument("--only", metavar="PREFIX", help="run only ids starting with PREFIX")
@@ -4604,13 +4616,65 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--timeout", type=float, default=600.0, help="seconds allowed per suite run"
     )
-    args = parser.parse_args(argv)
+    return parser.parse_args(argv)
 
+
+def print_mutants(mutants: list[Mutant]) -> None:
+    for m in mutants:
+        origin = f"  [{m.history}]" if m.history else ""
+        print(f"{m.id:34} {m.why}{origin}")
+
+
+def run_mutants(mutants: list[Mutant], jobs: int, timeout: float) -> list[Outcome] | None:
+    """Check each mutant in one of ``jobs`` scratch copies of the repository.
+
+    The unmutated suite runs first, and ``None`` is returned when it fails:
+    every mutant would then be "killed" for reasons that have nothing to do
+    with it.
+    """
+    with tempfile.TemporaryDirectory(prefix="adapt-mutation-") as tmp:
+        workdirs: queue.Queue[Path] = queue.Queue()
+        for index in range(jobs):
+            workdir = Path(tmp) / f"w{index}"
+            shutil.copytree(REPO_ROOT, workdir, ignore=_IGNORED)
+            workdirs.put(workdir)
+
+        baseline = workdirs.get()
+        passed, detail = run_suite(baseline, timeout)
+        workdirs.put(baseline)
+        if not passed:
+            print(f"Baseline suite does not pass, so no result would mean anything: {detail}")
+            return None
+
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            return list(pool.map(lambda m: check(m, workdirs, timeout), mutants))
+
+
+def report_outcomes(outcomes: list[Outcome], started: float) -> int:
+    """Print each mutant's verdict and a summary; non-zero unless every one was killed."""
+    for outcome in outcomes:
+        print(f"{outcome.status:9} {outcome.mutant.id:34} {outcome.detail[:110]}")
+    bad = [o for o in outcomes if o.status != KILLED]
+    historical = sum(1 for o in outcomes if o.mutant.history)
+    print(
+        f"\n{len(outcomes) - len(bad)}/{len(outcomes)} mutants killed "
+        f"({historical} re-open a historical vulnerability) "
+        f"in {time.perf_counter() - started:.0f}s"
+    )
+    if not bad:
+        return 0
+    print("\nNot caught by any test:")
+    for outcome in bad:
+        origin = f" (re-opens: {outcome.mutant.history})" if outcome.mutant.history else ""
+        print(f"  {outcome.mutant.id}: {outcome.mutant.why}{origin}")
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_arguments(argv)
     selected = [m for m in MUTANTS if not args.only or m.id.startswith(args.only)]
     if args.list:
-        for m in selected:
-            origin = f"  [{m.history}]" if m.history else ""
-            print(f"{m.id:34} {m.why}{origin}")
+        print_mutants(selected)
         return 0
     if not selected:
         print(f"No mutant id starts with {args.only!r}", file=sys.stderr)
@@ -4625,41 +4689,10 @@ def main(argv: list[str] | None = None) -> int:
 
     jobs = max(1, min(args.jobs, len(selected)))
     started = time.perf_counter()
-    with tempfile.TemporaryDirectory(prefix="adapt-mutation-") as tmp:
-        workdirs: queue.Queue[Path] = queue.Queue()
-        for index in range(jobs):
-            workdir = Path(tmp) / f"w{index}"
-            shutil.copytree(REPO_ROOT, workdir, ignore=_IGNORED)
-            workdirs.put(workdir)
-
-        # Non-vacuity: if the unmutated suite fails, every mutant would be
-        # "killed" for reasons that have nothing to do with it.
-        baseline = workdirs.get()
-        passed, detail = run_suite(baseline, args.timeout)
-        workdirs.put(baseline)
-        if not passed:
-            print(f"Baseline suite does not pass, so no result would mean anything: {detail}")
-            return 1
-
-        with ThreadPoolExecutor(max_workers=jobs) as pool:
-            outcomes = list(pool.map(lambda m: check(m, workdirs, args.timeout), selected))
-
-    for outcome in outcomes:
-        print(f"{outcome.status:9} {outcome.mutant.id:34} {outcome.detail[:110]}")
-    bad = [o for o in outcomes if o.status != KILLED]
-    historical = sum(1 for o in outcomes if o.mutant.history)
-    print(
-        f"\n{len(outcomes) - len(bad)}/{len(outcomes)} mutants killed "
-        f"({historical} re-open a historical vulnerability) "
-        f"in {time.perf_counter() - started:.0f}s"
-    )
-    if bad:
-        print("\nNot caught by any test:")
-        for outcome in bad:
-            origin = f" (re-opens: {outcome.mutant.history})" if outcome.mutant.history else ""
-            print(f"  {outcome.mutant.id}: {outcome.mutant.why}{origin}")
+    outcomes = run_mutants(selected, jobs, args.timeout)
+    if outcomes is None:
         return 1
-    return 0
+    return report_outcomes(outcomes, started)
 
 
 if __name__ == "__main__":

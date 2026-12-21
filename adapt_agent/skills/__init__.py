@@ -55,26 +55,16 @@ from adapt_agent.exceptions import SkillError
 #: The entrypoint file every skill directory must contain.
 SKILL_FILE = "SKILL.md"
 
-#: Written into an installed skill directory to record where it came from.
-#: Dotted so it sorts out of the way and no agent scanning for ``SKILL.md``
-#: mistakes it for content. Absent from an install made before this existed,
-#: and from a hand-copied directory -- both of which read as "unknown" rather
-#: than as up to date, because an install that cannot say what it is is
-#: exactly the case this file exists to stop being invisible.
+#: Records where an installed skill came from; dotted, so no agent takes it for content.
 MANIFEST_FILE = ".adapt-skill.json"
 
-#: Where each install target places skill directories, relative to its root.
-#: ``project`` is resolved against the working directory (or an explicit root),
-#: ``user`` against the user's home directory. Both are the directories Claude
-#: Code discovers skills from; other tools that read ``SKILL.md`` folders can be
-#: targeted with an explicit destination instead.
+#: Each install target's skills directory, relative to its root: where Claude Code looks.
 INSTALL_TARGETS: dict[str, tuple[str, ...]] = {
     "project": (".claude", "skills"),
     "user": (".claude", "skills"),
 }
 
-#: Conservative portability limits. The Agent Skills format tolerates more, but
-#: staying inside these keeps a skill valid everywhere it might be published.
+#: Conservative portability limits: within them a skill is valid wherever it is published.
 MAX_NAME_LENGTH = 64
 MAX_DESCRIPTION_LENGTH = 1024
 
@@ -162,8 +152,7 @@ class Skill:
                 f"Skill {self.name!r} has no file {relative!r}. Available: {list(self.files)}"
             )
         if self.root is not None:
-            # Checked again now: the file, or a folder above it, may have been
-            # swapped for a symlink since the skill was loaded.
+            # Checked again: the file or a folder above it may have become a symlink since loading.
             target = inside(Path(self.root) / self.name, relative)
             if target is None:
                 raise SkillError(
@@ -341,13 +330,15 @@ def get_skill(name: str) -> Skill:
 
 
 def load_skill(directory: Traversable) -> Skill:
-    """Build a :class:`Skill` from a packaged skill directory."""
+    """Build a :class:`Skill` from a packaged skill directory.
+
+    The directory name is authoritative: it is what agents use as the skill's
+    identity, and what :attr:`Skill.source` resolves against. Trusting the
+    frontmatter would let a mismatched ``name:`` point reads and installs at a
+    package directory that does not exist.
+    """
     text = (directory / SKILL_FILE).read_text(encoding="utf-8")
     frontmatter = parse_frontmatter(text)
-    # The directory name is authoritative: it is what agents use as the skill's
-    # identity, and what :attr:`Skill.source` resolves against. Trusting the
-    # frontmatter here would let a mismatched `name:` point reads and installs
-    # at a package directory that does not exist.
     declared_name = str(frontmatter.pop("name", "") or "")
     description = str(frontmatter.pop("description", "") or "")
     return Skill(
@@ -540,6 +531,13 @@ def install_skill(
     The skill lands in ``<destination>/<skill-name>/``, the layout agents
     discover (its ``SKILL.md`` plus any supporting files).
 
+    The copy is staged in a sibling directory and then swapped into place: a
+    failed copy never leaves the user without the skill they already had, and
+    staging on the same filesystem makes the swap a rename. Setting up the
+    destination and the staging directory is guarded too, so a read-only
+    filesystem or a full disk raises :class:`SkillError`, never a raw
+    ``OSError``.
+
     Args:
         skill: A skill name or a :class:`Skill` from :func:`available_skills`.
         destination: The skills directory to install into. Defaults to
@@ -568,13 +566,6 @@ def install_skill(
     if replaced and not force:
         raise SkillError(f"{target_dir} already exists. Pass --force (force=True) to replace it.")
 
-    # Stage the copy in a sibling directory, then swap it into place. Two
-    # reasons: a failed copy must never leave the user without the skill they
-    # already had, and staging on the same filesystem makes the swap a rename.
-    #
-    # Destination and staging setup are inside the try as well: a read-only
-    # filesystem or a full disk fails here, and this function's contract is to
-    # raise SkillError rather than leak a raw OSError at callers.
     staging: Path | None = None
     try:
         skills_dir.mkdir(parents=True, exist_ok=True)
@@ -584,8 +575,7 @@ def install_skill(
         materialize(resolved, staged)
         version = write_manifest(resolved, staged)
         if replaced:
-            # Move the old install aside rather than deleting it, so a failure
-            # during the swap can put it back.
+            # Moved aside, not deleted, so a failed swap can put it back.
             target_dir.rename(previous)
         try:
             staged.rename(target_dir)
@@ -598,8 +588,7 @@ def install_skill(
             f"Could not install skill {resolved.name!r} to {target_dir}: {exc}"
         ) from exc
     finally:
-        # Removes the staged copy on failure, and the superseded install on
-        # success -- both live under ``staging``.
+        # Removes the staged copy on failure and the superseded install on success.
         if staging is not None:
             shutil.rmtree(staging, ignore_errors=True)
 
@@ -728,8 +717,7 @@ def skill_status(
             try:
                 actual = digest(path.joinpath(*relative.split("/")).read_bytes())
             except OSError:
-                # Unreadable or gone since install -- a difference from what was
-                # written, which is what `modified` means.
+                # Unreadable or gone since install: it differs from what was written.
                 modified.append(relative)
                 continue
             if actual != expected:
