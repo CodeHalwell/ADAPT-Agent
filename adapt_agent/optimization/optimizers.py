@@ -89,6 +89,7 @@ from adapt_agent.optimization.proposers import (
     ProposalContext,
     Proposer,
     default_proposers,
+    failure_record,
     proposers_for,
 )
 from adapt_agent.optimization.significance import (
@@ -1509,9 +1510,7 @@ class Optimizer:
         cancel = threading.Event()
 
         def work() -> tuple[OptimizationResult | None, BaseException | None]:
-            # ``to_thread`` runs this in a copy of the caller's context, so the
-            # flag is visible to this run and to no other.
-            _CANCEL.set(cancel)
+            _CANCEL.set(cancel)  # ``to_thread`` copies the caller's context: only this run sees it
             try:
                 return self.optimize(target, dataset, val_dataset=val_dataset), None
             except BaseException as exc:  # noqa: BLE001 -- re-raised on the caller's side
@@ -1527,17 +1526,28 @@ class Optimizer:
                 cancel.set()
                 if running.cancelled():
                     raise  # the loop is shutting down; the thread stops at its next row
-                # Wait for the thread: it is still writing to the agent, and
-                # the caller must not get control back before it is restored.
+                # The thread is still writing to the agent: wait until it is restored.
                 cancelled = cancelled or exc
         if cancelled is None:
             if failure is not None:
                 raise failure
             assert result is not None
             return result
+        self._attach_partial(target, cancelled, result, failure)
+        if failure is not None and not isinstance(failure, asyncio.CancelledError):
+            raise cancelled from failure
+        raise cancelled
+
+    def _attach_partial(
+        self,
+        target: OptimizableAgent,
+        cancelled: asyncio.CancelledError,
+        result: OptimizationResult | None,
+        failure: BaseException | None,
+    ) -> None:
+        """Leave a cancelled run's partial result on ``cancelled`` and on this optimizer."""
         partial = getattr(failure, "partial_result", None)
-        if result is not None:
-            # The run finished before it reached a row boundary to stop at.
+        if result is not None:  # the run finished before it reached a row boundary
             partial = self._undo_after_cancel(target, result)
         if isinstance(partial, OptimizationResult):
             self.partial_result = partial
@@ -1545,9 +1555,6 @@ class Optimizer:
             cancelled.partial_result = partial  # type: ignore[attr-defined]
         except Exception:
             pass
-        if failure is not None and not isinstance(failure, asyncio.CancelledError):
-            raise cancelled from failure
-        raise cancelled
 
     def _undo_after_cancel(
         self, target: OptimizableAgent, result: OptimizationResult
@@ -2990,20 +2997,8 @@ class Optimizer:
         if overlap:
             self._holdout_note = overlap
         if holdout is not None and (not state.best_config or (self.validation_gate and overlap)):
-            rejected = bool(state.best_config)
-            if rejected:
-                target.restore(baseline_snapshot)
-            baseline = self._evaluate_validation(target, holdout)
-            return _ValidationGate(
-                score=baseline.score,
-                complete=baseline.is_complete,
-                baseline_score=baseline.score,
-                rejected=rejected,
-                discarded=rejected,
-                rejected_config=dict(state.best_config),
-                reason="overlapping training and held-out inputs" if rejected else "",
-                basis=basis,
-                mde=min_detectable_effect(baseline.n_scored, self.alpha),
+            return self._baseline_on_holdout(
+                target, holdout, baseline_snapshot, state.best_config, basis
             )
         if not state.best_config:
             return _ValidationGate(basis="")
@@ -3013,12 +3008,40 @@ class Optimizer:
             )
         gate = self._training_verdict(target, train, baseline_snapshot, baseline_rows, state)
         if holdout is not None:
-            # The gate is off: the held-out score is reported, not acted on.
-            # Measured on whatever the training verdict left applied.
+            # Gate off: the held-out score of what the training verdict applied is only reported.
             tuned = self._evaluate_validation(target, holdout)
             gate.score = tuned.score
             gate.complete = tuned.is_complete
         return gate
+
+    def _baseline_on_holdout(
+        self,
+        target: OptimizableAgent,
+        holdout: GoldenDataset,
+        baseline_snapshot: dict[str, Any],
+        best_config: dict[str, Any],
+        basis: str,
+    ) -> _ValidationGate:
+        """The untuned agent's held-out score, when there is no winner the gate could verify.
+
+        Either the search found nothing, or the gate is on and the training
+        and held-out inputs overlap, which rejects the winner unchecked.
+        """
+        rejected = bool(best_config)
+        if rejected:
+            target.restore(baseline_snapshot)
+        baseline = self._evaluate_validation(target, holdout)
+        return _ValidationGate(
+            score=baseline.score,
+            complete=baseline.is_complete,
+            baseline_score=baseline.score,
+            rejected=rejected,
+            discarded=rejected,
+            rejected_config=dict(best_config),
+            reason="overlapping training and held-out inputs" if rejected else "",
+            basis=basis,
+            mde=min_detectable_effect(baseline.n_scored, self.alpha),
+        )
 
     def _held_out_verdict(
         self,
@@ -3065,9 +3088,7 @@ class Optimizer:
         if not self._passes(comparison):
             # Leave the baseline applied: the agent is exactly as it was given.
             evidence = comparison.describe()
-            # Two different outcomes used to share one message. "No gain" is
-            # evidence against the configuration. A positive gain the rows are
-            # too few to confirm is not: it is the check running out of power.
+            # "No gain" is evidence against it; an unconfirmed positive gain is a lack of power.
             inconclusive = comparison.delta > self.min_improvement
             head = (
                 f"Validation gate: the tuned configuration scored {tuned_score:.4f} on the "
@@ -3145,7 +3166,10 @@ class Optimizer:
         distribution of the *best* candidate's gain across everything the
         search compared (:func:`selection_adjusted_p_value`), which holds the
         chance of crowning a no-effect winner at ``alpha`` without throwing
-        away the power a plain division of the level would.
+        away the power a plain division of the level would. Only a
+        deterministic target is adjusted: its rows are the very numbers the
+        winner was selected on, while fresh measurements are drawn after the
+        selection and carry no selection bias.
         """
         exclude = self._excluded_rows(compose(baseline_snapshot, state.best_config))
         n_comparisons = self._n_comparisons(state.history, baseline_snapshot)
@@ -3189,9 +3213,6 @@ class Optimizer:
             and not fresh
             and getattr(self, "correct_multiple_comparisons", True)
         ):
-            # A deterministic target's rows are the very numbers the winner was
-            # selected on. (With fresh measurements the two passes above were
-            # drawn after the selection, so they carry no selection bias.)
             comparison, alpha_used, correction = self._selection_adjusted(
                 comparison, incumbent, challenger, exclude, n_comparisons
             )
@@ -3555,16 +3576,17 @@ class Optimizer:
         sharing one harness instance -- how :func:`make_default_optimizer`
         builds pipelines -- still share hits. Returns ``None`` (no caching)
         when the state cannot be rendered.
+
+        The dataset is keyed by identity, so it is kept alive for as long as
+        the cache is: a freed subset's id is handed to the next one built
+        (fold parts, halving rungs), and its reports would then answer for
+        rows they were never measured on.
         """
         try:
             state = target.snapshot()
             rendered = ",".join(f"{name}={state[name]!r}" for name in sorted(state))
         except Exception:
             return None
-        # The dataset is keyed by identity, so it must stay alive for as long
-        # as the cache does: a freed subset's id is handed to the next one
-        # built (fold parts, halving rungs), and its reports would then answer
-        # for rows they were never measured on.
         pins = getattr(self, "_cache_pins", None)
         if pins is None:
             pins = self._cache_pins = {}
@@ -3588,26 +3610,37 @@ class Optimizer:
             return None
         report = cache.get(key)
         if report is None:
-            # A previous, interrupted run of the same optimisation may already
-            # have measured this exact state against these exact rows.
-            checkpoint = getattr(self, "_checkpoint", None)
-            if checkpoint is not None:
-                persistent = self._persistent_key(target, dataset)
-                report = checkpoint.lookup(persistent)
-                if report is not None and not checkpoint.verified:
-                    # Trust, but check once: the file's fingerprint cannot see
-                    # a change to the agent's own code. The first evaluation
-                    # this run would read back is measured afresh instead and
-                    # compared with the stored one in `_store_report`.
-                    checkpoint.pending = (persistent, report)
-                    return None
-                if report is not None:
-                    cache[key] = report
-                    logger.info(
-                        "[%s] resumed one evaluation from %s", self.strategy_name, checkpoint.path
-                    )
+            report = self._resume_report(target, dataset, cache, key)
         if report is not None and self.verbose:
             logger.info("[%s] evaluation cache hit", self.strategy_name)
+        return report
+
+    def _resume_report(
+        self,
+        target: OptimizableAgent,
+        dataset: GoldenDataset,
+        cache: dict[str, EvaluationReport],
+        key: str,
+    ) -> EvaluationReport | None:
+        """The checkpoint's report for this state and rows, from an interrupted earlier run.
+
+        Trust, but check once: the file's fingerprint cannot see a change to
+        the agent's own code. The first evaluation this run would read back is
+        measured afresh instead and compared with the stored one in
+        :meth:`_store_report`.
+        """
+        checkpoint: _Checkpoint | None = getattr(self, "_checkpoint", None)
+        if checkpoint is None:
+            return None
+        persistent = self._persistent_key(target, dataset)
+        report = checkpoint.lookup(persistent)
+        if report is None:
+            return None
+        if not checkpoint.verified:
+            checkpoint.pending = (persistent, report)
+            return None
+        cache[key] = report
+        logger.info("[%s] resumed one evaluation from %s", self.strategy_name, checkpoint.path)
         return report
 
     def _persistent_key(self, target: OptimizableAgent, dataset: GoldenDataset) -> str | None:
@@ -3964,15 +3997,13 @@ class Optimizer:
             return []
         budget = getattr(self, "_budget", None)
         if budget is not None and budget.reason and not budget.reason.startswith("max_agent_calls"):
-            # Advisory, and it spends judge tokens: not worth going further
-            # past a time, token or cost limit that has already been reached.
+            # Advisory and it spends judge tokens, so not worth it past a time, token or cost limit.
             return [
                 "Tool suggestions were skipped: the run had already reached "
                 f"{budget.reason.split(' (')[0]}."
             ]
         # Counted towards the run's usage like any other judge call.
         suggest = self._meter_judge(self.judge, enforce=False).suggest_tools
-
         params = [
             p
             for p in target.search_space.optimizable()
@@ -3980,21 +4011,25 @@ class Optimizer:
         ]
         if not params:
             return []
-
         failures = self._failure_records(state)
         out: list[str] = []
         for param in params:
-            component = param.component or param.name
-            current = param.read()
-            current_tools = list(current) if isinstance(current, (list, tuple)) else []
-            try:
-                items = suggest(component, failures, current_tools)
-            except Exception as exc:  # a flaky judge must not abort the run
-                logger.warning("suggest_tools failed for %s: %s", component, exc)
-                continue
-            for item in items or []:
-                out.append(self._format_tool_suggestion(component, item))
+            out.extend(self._tool_suggestions(param, suggest, failures))
         return out
+
+    def _tool_suggestions(
+        self, param: Parameter, suggest: Callable[..., Any], failures: list[dict[str, Any]]
+    ) -> list[str]:
+        """The judge's suggestions for one TOOL/SKILL parameter (none if the judge fails)."""
+        component = param.component or param.name
+        current = param.read()
+        current_tools = list(current) if isinstance(current, (list, tuple)) else []
+        try:
+            items = suggest(component, failures, current_tools)
+        except Exception as exc:  # a flaky judge must not abort the run
+            logger.warning("suggest_tools failed for %s: %s", component, exc)
+            return []
+        return [self._format_tool_suggestion(component, item) for item in items or []]
 
     @staticmethod
     def _failure_records(state: _SearchState) -> list[dict[str, Any]]:
@@ -4002,16 +4037,7 @@ class Optimizer:
         report = state.best_report
         if report is None:
             return []
-        records: list[dict[str, Any]] = []
-        for r in report.failures():
-            records.append(
-                {
-                    "input": r.inputs,
-                    "output": r.output if r.error is None else f"<error: {r.error}>",
-                    "expected": r.expected,
-                }
-            )
-        return records
+        return [failure_record(r) for r in report.failures()]
 
     @staticmethod
     def _format_tool_suggestion(component: str, item: Any) -> str:
@@ -5239,25 +5265,26 @@ def parse_constraints(constraints: Any) -> dict[str, tuple[str, float, bool]]:
         return {}
     if not isinstance(constraints, dict):
         raise ValueError("constraints must be a mapping of measure name to (op, limit)")
-    parsed: dict[str, tuple[str, float, bool]] = {}
-    for name, spec in constraints.items():
-        if not isinstance(spec, (tuple, list)) or len(spec) not in (2, 3):
-            raise ValueError(
-                f"constraint {name!r} must be (op, limit) or (op, limit, 'absolute'), "
-                f"got {spec!r}"
-            )
-        op, limit = spec[0], spec[1]
-        mode = spec[2] if len(spec) == 3 else "relative"
-        if op not in ("<=", ">="):
-            raise ValueError(f"constraint {name!r}: op must be '<=' or '>=', got {op!r}")
-        if isinstance(limit, bool) or not isinstance(limit, (int, float)) or limit != limit:
-            raise ValueError(f"constraint {name!r}: limit must be a number, got {limit!r}")
-        if mode not in ("relative", "absolute"):
-            raise ValueError(
-                f"constraint {name!r}: mode must be 'relative' or 'absolute', got {mode!r}"
-            )
-        parsed[str(name)] = (op, float(limit), mode == "relative")
-    return parsed
+    return {str(name): parse_constraint(name, spec) for name, spec in constraints.items()}
+
+
+def parse_constraint(name: Any, spec: Any) -> tuple[str, float, bool]:
+    """One constraint's ``(op, limit[, mode])`` as ``(op, limit, relative)``."""
+    if not isinstance(spec, (tuple, list)) or len(spec) not in (2, 3):
+        raise ValueError(
+            f"constraint {name!r} must be (op, limit) or (op, limit, 'absolute'), got {spec!r}"
+        )
+    op, limit = spec[0], spec[1]
+    mode = spec[2] if len(spec) == 3 else "relative"
+    if op not in ("<=", ">="):
+        raise ValueError(f"constraint {name!r}: op must be '<=' or '>=', got {op!r}")
+    if isinstance(limit, bool) or not isinstance(limit, (int, float)) or limit != limit:
+        raise ValueError(f"constraint {name!r}: limit must be a number, got {limit!r}")
+    if mode not in ("relative", "absolute"):
+        raise ValueError(
+            f"constraint {name!r}: mode must be 'relative' or 'absolute', got {mode!r}"
+        )
+    return (op, float(limit), mode == "relative")
 
 
 def measure(report: EvaluationReport, name: str) -> float | None:
@@ -5486,34 +5513,13 @@ def load_tuned_config(path: str | Path, *, agent: Any = None) -> TunedConfig:
         ValueError: If the file does not contain a mapping, or was written by
             a newer layout (``schema_version``) than this release understands.
     """
-    source = Path(path)
-    text = source.read_text(encoding="utf-8")
-    if source.suffix.lower() == ".json":
-        loaded = json.loads(text)
-    else:
-        import yaml
-
-        loaded = yaml.safe_load(text)
+    loaded = read_tuned_file(Path(path))
     if not isinstance(loaded, dict):
         raise ValueError(f"{path} does not contain a mapping of components to parameters")
     provenance = loaded.get(_PROVENANCE_KEY)
     provenance = dict(provenance) if isinstance(provenance, dict) else {}
-    version = provenance.get("schema_version")
-    if isinstance(version, int) and not isinstance(version, bool):
-        if version > CONFIG_SCHEMA_VERSION:
-            raise ValueError(
-                f"{path} was written with config schema_version={version}, but this release "
-                f"of adapt-agent reads up to {CONFIG_SCHEMA_VERSION}. Upgrade adapt-agent."
-            )
-    flat = TunedConfig(provenance=provenance)
-    for component, values in loaded.items():
-        if component == _PROVENANCE_KEY:
-            continue  # metadata about the run, not a tunable component
-        if isinstance(values, dict):
-            for knob, value in values.items():
-                flat[f"{component}.{knob}"] = value
-        else:
-            flat[component] = values
+    check_schema_version(path, provenance.get("schema_version"))
+    flat = TunedConfig(flat_entries(loaded), provenance=provenance)
     if agent is not None:
         drifted = flat.check_baseline(agent)
         if drifted:
@@ -5525,6 +5531,40 @@ def load_tuned_config(path: str | Path, *, agent: Any = None) -> TunedConfig:
                 UserWarning,
                 stacklevel=2,
             )
+    return flat
+
+
+def read_tuned_file(source: Path) -> Any:
+    """Parse ``source``: with the JSON parser for ``.json``, with YAML otherwise."""
+    text = source.read_text(encoding="utf-8")
+    if source.suffix.lower() == ".json":
+        return json.loads(text)
+    import yaml
+
+    return yaml.safe_load(text)
+
+
+def check_schema_version(path: str | Path, version: Any) -> None:
+    """Refuse a file written by a newer layout than this release understands."""
+    if isinstance(version, int) and not isinstance(version, bool):
+        if version > CONFIG_SCHEMA_VERSION:
+            raise ValueError(
+                f"{path} was written with config schema_version={version}, but this release "
+                f"of adapt-agent reads up to {CONFIG_SCHEMA_VERSION}. Upgrade adapt-agent."
+            )
+
+
+def flat_entries(loaded: dict[str, Any]) -> dict[str, Any]:
+    """``{component: {knob: value}}`` as ``"<component>.<knob>"`` keys; scalars kept as they are."""
+    flat: dict[str, Any] = {}
+    for component, values in loaded.items():
+        if component == _PROVENANCE_KEY:
+            continue  # metadata about the run, not a tunable component
+        if isinstance(values, dict):
+            for knob, value in values.items():
+                flat[f"{component}.{knob}"] = value
+        else:
+            flat[component] = values
     return flat
 
 
