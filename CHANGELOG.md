@@ -227,6 +227,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     check. With a `Store`, a run keeps a JSON checkpoint at each turn
     boundary, so a run that fails, or pauses, can be resumed from it in
     another process by a new agent. Sub-agents never pause.
+  - **Run hooks, context providers and memory.** `Hooks` gains `before_run`,
+    whose replacement input the gate's input check then screens, and
+    `after_run`, given a copy of the result (without withheld text) once the
+    gate has passed the answer; it cannot replace the result, and one that
+    raises ends the run with its error. `Agent(context_providers=[...])` takes
+    `ContextProvider` objects that add tools (the agent's own copies, checked
+    like any other), text for each run's system prompt (screened like the
+    instructions' text, and tainting the run when the provider is marked
+    untrusted) and tunable settings. `Memory` gives an agent `remember` and
+    `recall` tools over a `MemorySystem`, under a required scope that keeps
+    users apart: recalled and preloaded notes taint the run, the deps are
+    never stored, and `<name>.memory.recall_limit` is tunable. A sub-agent's
+    providers and run hooks run for its own runs.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,

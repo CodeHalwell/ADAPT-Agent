@@ -5,11 +5,14 @@ One run, in order::
     start an invoke_agent trace
     the history's taint: a session's (or a sub-agent's parent's), carried; else
                                                 judged from what it holds
+    before_run hooks                            may replace the input
     gate.review_input(history + input)          blocked -> SecurityBlockedError; nothing runs
     messages = few_shot + history + [user(input)]
     the agent's instructions(run context)       their text: gate.review_input; blocked ->
                                                 SecurityBlockedError; passed -> added to the
                                                 end of this run's system prompt
+    each context provider's before_run(context) the same, in order; an untrusted
+                                                provider's text, passed -> the run is tainted
     (MCP servers: connect, list each server's tools once, and
      gate.review_input(each tool's name, description and schema); blocked -> left out;
      passed -> offered, with the agent's own description for it if it has one)
@@ -45,6 +48,10 @@ One run, in order::
     gate.review_output(final text)               blocked -> SecurityBlockedError
                                                  (a typed answer was screened already)
     (streamed: emit the final text only now)
+    each context provider's after_run, then      given copies of the public result; one
+    the after_run hooks                          that raises ends the run with its error
+                                                 (not for a paused run: once, when a
+                                                 resume finishes it)
     (logged: append the public record, or an error record if the run raised)
 
 and for each tool call, inside an ``execute_tool`` span::
@@ -89,7 +96,10 @@ was paused or checkpointed with, screens the restored history with
 ``gate.review_input``, and answers the calls it was waiting on, in call order,
 before its next model call: an approved call through ``gate.check_tool_call``
 again, a deferred call's result through the ``after_tool`` hooks and
-``gate.check_tool_result``.
+``gate.check_tool_result``. It sends no new input, so the ``before_run`` hooks
+do not run again; the instructions and the context providers' text are
+fetched, and screened, again, as the system prompt is not kept in a
+checkpoint.
 """
 
 from __future__ import annotations
@@ -126,6 +136,7 @@ from adapt_agent.harness.context import (
     summary_request,
     summary_text,
 )
+from adapt_agent.harness.context_providers import overrides
 from adapt_agent.harness.events import (
     Event,
     RunFinished,
@@ -142,10 +153,12 @@ from adapt_agent.harness.hooks import (
     for_tool,
     hooks_at,
     run_after_model,
+    run_after_run,
     run_after_tool,
     run_around_model,
     run_around_tool,
     run_before_model,
+    run_before_run,
     run_before_tool,
 )
 from adapt_agent.harness.mcp import PREFIX as MCP_PREFIX
@@ -545,6 +558,8 @@ class _Run:
         # The tools the run may offer, as known before any server is reached.
         self.declared_tools = agent.run_tool_names()
         self.system = agent.system_text()
+        #: The context providers, fixed when the run starts.
+        self.context_providers = agent.context_providers
         self.settings = agent.request_settings()
         self.messages: list[Message] = []
         self.calls: list[ToolCall] = []
@@ -700,6 +715,35 @@ class _Run:
             if self.emit is not None and output and stop in _ENDS_ON_ITS_TEXT:
                 # Only now: the final answer is emitted after the output screen.
                 self.emit(TextEvent(self.turns, output, final=True))
+            taint_level, taint_sources = self.taint.carried()
+            result = RunResult(
+                output=output,
+                messages=list(self.messages if checkpoint is None else self.messages[:-1]),
+                trajectory=Trajectory(list(self.calls), self.turns),
+                decisions=list(self.decisions),
+                usage=self.spend.usage,
+                cost_usd=self.spend.cost,
+                stop_reason=stop,
+                model=self.model,
+                run_id=self.run_id,
+                duration_s=self._elapsed() if checkpoint is None else self._paused_after,
+                agent=self.agent.name,
+                summaries=list(self.summaries),
+                data=self.data,
+                provider=self.answered_by,
+                fallback_calls=self.fallback_calls,
+                taint_level=taint_level,
+                taint_sources=taint_sources,
+                pending=() if checkpoint is None else checkpoint.pending,
+                checkpoint=checkpoint,
+            )
+            if checkpoint is None:
+                # Once the output screen has passed the answer, and only for
+                # the result the run ends with: a paused run has not finished,
+                # so after_run sees a run that pauses once, when a resume
+                # finishes it. One that raises ends the run with its error, as
+                # any hook that raises does.
+                await self._after_run(result)
         except BaseException as exc:  # CancelledError derives from BaseException
             if observer is not None:
                 _end_trace_error(observer, self.trace_id, exc)
@@ -708,28 +752,6 @@ class _Run:
             raise
         if observer is not None:
             observer.end_trace(self.trace_id, status="completed")
-        taint_level, taint_sources = self.taint.carried()
-        result = RunResult(
-            output=output,
-            messages=list(self.messages if checkpoint is None else self.messages[:-1]),
-            trajectory=Trajectory(list(self.calls), self.turns),
-            decisions=list(self.decisions),
-            usage=self.spend.usage,
-            cost_usd=self.spend.cost,
-            stop_reason=stop,
-            model=self.model,
-            run_id=self.run_id,
-            duration_s=self._elapsed() if checkpoint is None else self._paused_after,
-            agent=self.agent.name,
-            summaries=list(self.summaries),
-            data=self.data,
-            provider=self.answered_by,
-            fallback_calls=self.fallback_calls,
-            taint_level=taint_level,
-            taint_sources=taint_sources,
-            pending=() if checkpoint is None else checkpoint.pending,
-            checkpoint=checkpoint,
-        )
         if checkpoint is None:
             await self._forget()  # finished: there is nothing left to carry on
         self._log(lambda: self.public(result).to_record())
@@ -743,11 +765,15 @@ class _Run:
     ) -> tuple[str, str]:
         agent = self.agent
         if self._resuming is None:
-            await self._begin(input_data, history)
+            ended = await self._begin(input_data, history)
+            if ended is not None:
+                return ended
         else:
             history = await self._begin_resumed()
         try:
             await self._by_deadline(self._instruct(history))
+            if self.context_providers:
+                await self._by_deadline(self._provide(history))
             if self.servers:
                 await self._by_deadline(self._open_mcp(connections))
         except _DeadlineReached:
@@ -839,16 +865,36 @@ class _Run:
             if limit is not None:
                 return self._last_text, limit
 
-    async def _begin(self, input_data: Any, history: Sequence[Message]) -> None:
-        """Start a new run: screen the history and the input, and set up its
-        conversation."""
+    async def _begin(self, input_data: Any, history: Sequence[Message]) -> tuple[str, str] | None:
+        """Start a new run: run the before_run hooks, screen the history and
+        the input, and set up its conversation. Returns how the run ended if
+        it ended before it began (a before_run hook ran out its time), else
+        ``None``.
+
+        A resumed run does not come here: it sends no new input, so the
+        before_run hooks, which may replace the input, run once, when the
+        run starts (see :meth:`_begin_resumed`)."""
         agent = self.agent
-        user = Message.user(_as_text(input_data))
-        # Before any check, so that each one's state has what the history read.
+        # Before any check, so that each one's state has what the history read
+        # (and before anything can end the run, so its result never carries
+        # less taint than its history).
         self._carry(history)
+        if self.hooks["before_run"]:
+            # Before the input check, so the gate screens the input that is sent.
+            try:
+                input_data = await self._by_deadline(
+                    run_before_run(
+                        self.hooks["before_run"], self._run_hook_ctx(history), input_data
+                    )
+                )
+            except _DeadlineReached:
+                # Nothing new has passed the gate, so nothing is added.
+                self.messages = list(history)
+                return "", "timeout"
         await self.gate.areview_input(
             _screened_input(history, input_data), state=self._state(0, history)
         )
+        user = Message.user(_as_text(input_data))
         examples = agent.example_messages()
         if history:
             # A session's history already starts with the examples, if it has them.
@@ -860,6 +906,7 @@ class _Run:
         # limit cuts short while they load still returns its conversation (a
         # session keeps it).
         self.messages = [*examples, *history, user]
+        return None
 
     async def _begin_resumed(self) -> tuple[Message, ...]:
         """Start a resumed run, whose state :meth:`_restore` took up, and
@@ -937,6 +984,63 @@ class _Run:
             return
         await self.gate.areview_input(text, state=self._state(0, history))
         self.system = f"{self.system}\n\n{text}" if self.system else text
+
+    async def _provide(self, history: Sequence[Message]) -> None:
+        """Add each context provider's text for this run to the end of the
+        system prompt, in order, after the instructions' text.
+
+        As with the instructions, the gate's input check screens each text
+        first, and a block raises whatever ``on_block`` says. The text of a
+        provider marked ``untrusted`` then taints the run, before the first
+        model call and before any tool call is checked: the model reads it from
+        the start (see :mod:`~adapt_agent.harness.context_providers`).
+        """
+        for provider in self.context_providers:
+            if not overrides(provider, "before_run"):
+                continue
+            provided = provider.before_run(self._run_context())
+            if inspect.isawaitable(provided):
+                provided = await provided
+            if provided is None:
+                continue
+            if not isinstance(provided, str):
+                raise TypeError(
+                    f"{self.agent.name!r}: context provider {provider.name!r} must return text "
+                    f"or None from before_run, not {type(provided).__name__}"
+                )
+            if not provided.strip():
+                continue
+            await self.gate.areview_input(provided, state=self._state(0, history))
+            if provider.untrusted:
+                self.taint.read(provider.name)
+            self.system = f"{self.system}\n\n{provided}" if self.system else provided
+
+    async def _after_run(self, result: RunResult) -> None:
+        """Hand the run's result to each context provider's ``after_run``, in
+        order, then to the ``after_run`` hooks.
+
+        Each is given its own copy of the public result: what a stream's
+        :class:`~adapt_agent.harness.events.RunFinished` carries, without what
+        the gate kept from view (see :meth:`public`). Each must return
+        ``None``, as the result has been screened and cannot be replaced.
+        """
+        providers = [p for p in self.context_providers if overrides(p, "after_run")]
+        hooks = self.hooks["after_run"]
+        if not providers and not hooks:
+            return
+        shown = self.public(result)
+        for provider in providers:
+            answer: Any = provider.after_run(self._run_context(), copy.deepcopy(shown))
+            if inspect.isawaitable(answer):
+                answer = await answer
+            if answer is not None:
+                raise TypeError(
+                    f"{self.agent.name!r}: context provider {provider.name!r} must return None "
+                    f"from after_run, not {type(answer).__name__}: the gate has screened the "
+                    "result, so it cannot be replaced"
+                )
+        if hooks:
+            await run_after_run(hooks, self._run_hook_ctx(shown.messages), shown)
 
     async def _open_mcp(self, connections: contextlib.AsyncExitStack) -> None:
         """Load the agent's MCP tools (see :mod:`adapt_agent.harness.mcp`).
@@ -2407,6 +2511,12 @@ class _Run:
         )
         # The deps are the exception: the caller's own objects, by reference.
         return dataclasses.replace(context, deps=self.deps)
+
+    def _run_hook_ctx(self, messages: Sequence[Message]) -> HookContext:
+        """A run hook's context, showing ``messages`` (a copy) as the
+        conversation: the history for ``before_run``, the public result's
+        messages for ``after_run``."""
+        return dataclasses.replace(self._ctx(), messages=copy.deepcopy(tuple(messages)))
 
     def _run_context(self) -> RunContext[Any]:
         """Where the run is, for a tool or the instructions: the deps and the

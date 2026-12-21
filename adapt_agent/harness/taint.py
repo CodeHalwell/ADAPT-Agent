@@ -27,8 +27,10 @@ Every check that is given the run state sees three keys:
   then ``"HIGH"`` (:data:`UNTRUSTED`) once an untrusted result is read.
   ``"CRITICAL"`` appears only when the tracker could not keep its records and
   failed closed;
-* ``taint_sources``: the names of the tools whose results tainted the run, in
-  the order they first did. Two labels that no tool can have stand for
+* ``taint_sources``: the names of the tools whose results tainted the run
+  (and of any untrusted context provider whose text did, see
+  :mod:`~adapt_agent.harness.context_providers`), in the order they first
+  did. Two labels that no tool can have stand for
   untrusted content whose tool cannot be told: :data:`UNKNOWN` and
   :data:`SUMMARY` (see below).
 
@@ -135,7 +137,8 @@ class Taint:
     def read(self, source: str, level: TaintLevel = UNTRUSTED) -> None:
         """Record that the conversation now holds content from ``source``.
 
-        ``source`` is a tool's name, or :data:`UNKNOWN` or :data:`SUMMARY`. A
+        ``source`` is a tool's name, an untrusted context provider's, or
+        :data:`UNKNOWN` or :data:`SUMMARY`. A
         level lower than ``source`` already had leaves it where it was:
         taint only goes up. ``UNTAINTED`` records nothing.
         """

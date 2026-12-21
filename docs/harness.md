@@ -166,7 +166,7 @@ The gate runs at five fixed points:
 
 | Checkpoint | Gate call | When it blocks |
 |---|---|---|
-| The input (with any history), then the [instructions](#instructions)' text and each [MCP tool](#mcp-tools)'s description | `review_input` | `SecurityBlockedError`; no model call is made (a blocked MCP tool is left out instead) |
+| The input (with any history), then the [instructions](#instructions)' and [context providers](#memory-and-context-providers)' text, and each [MCP tool](#mcp-tools)'s description | `review_input` | `SecurityBlockedError`; no model call is made (a blocked MCP tool is left out instead) |
 | Each tool call | `check_tool_call` | The call is refused; the model is told why |
 | An approval | `ToolDecision.resolve` and `approve` | The call is refused |
 | Each tool result | `check_tool_result` | The result is withheld; the model sees a placeholder |
@@ -221,10 +221,11 @@ raises, refuses the call. An ask with no approver is refused.
 
 ### Hooks
 
-Hooks put your own code at six points in the loop. Subclass `Hooks` and
+Hooks put your own code at eight points in a run. Subclass `Hooks` and
 override what you need, or pass functions to `Hooks(...)`. Each method may be
 plain or `async`. The four below return `None` to leave things as they are, or
-a replacement; the two [around-hooks](#around-hooks) wrap a call instead.
+a replacement; the two [around-hooks](#around-hooks) wrap a call instead, and
+the two [run hooks](#run-hooks) run at the start and end of a run.
 
 | Hook | Runs | A replacement is |
 |---|---|---|
@@ -342,13 +343,62 @@ model as the tool's failure, as without a wrapper; any other exception from a
 wrapper ends the run. A `SecurityBlockedError` from the tool ends the run even
 if the wrapper catches it.
 
+#### Run hooks
+
+`before_run(ctx, input)` and `after_run(ctx, result)` run once per run, at its
+start and its end.
+
+| Hook | Runs | Returns |
+|---|---|---|
+| `before_run` | at the start of the run, before the gate's input check | the input to run with, or `None` to keep it |
+| `after_run` | once the gate has passed the run's answer, before the run returns | `None` |
+
+```python
+from adapt_agent.harness import Agent, Hooks, ScriptedProvider
+from adapt_agent.harness.testing import reply
+
+
+class Tidy(Hooks):
+    def before_run(self, ctx, input):
+        return " ".join(input.split())
+
+    def after_run(self, ctx, result):
+        print(ctx.agent, result.stop_reason, result.usage.calls)  # greeter end_turn 1
+
+
+model = ScriptedProvider([reply("Hello.")])
+agent = Agent(name="greeter", model=model, hooks=[Tidy()])
+agent.run("  Hello   there. ")
+assert model.requests[0].messages[-1].text == "Hello there."
+```
+
+- **The gate screens the input `before_run` returned,** since that is what the
+  model reads, so a hook can rewrite the input or add to it, but cannot get
+  anything past the gate. Several hooks run in the order given, each given
+  what the one before returned. `ctx.messages` is the history the run
+  continues (empty for a new conversation). The hooks count against
+  `max_seconds`: a run whose time runs out in them stops with
+  `stop_reason="timeout"`, and adds nothing to the conversation.
+- **`after_run` sees every run that returns a result,** whatever its stop
+  reason (`max_turns` and `budget` included), and only once the gate has
+  screened the answer. It is given a copy of the result without what the gate
+  kept from view, as [`RunFinished`](#streaming) carries it, and in a stream
+  it runs before `RunFinished` is sent. A run that raises, such as one whose
+  answer the gate blocked, never reaches it.
+- **`after_run` cannot change the result:** the gate has screened it, so a
+  hook that returns anything but `None` raises `TypeError`. Like any hook that
+  raises, that ends the run with the error, even though the run had an answer:
+  the caller gets the exception, the trace and the [run log](#run-logs)
+  record an error, and a [session](#sessions) keeps its conversation as it
+  was. `after_run` does not count against `max_seconds`.
+
 #### Matchers
 
 `Hooks(tools="mcp__github__*", ...)`, or a list of such globs, runs that
 object's `before_tool`, `around_tool` and `after_tool` only for the tools whose
 names match. Matching is case-sensitive, with the glob rules of `fnmatch`, as in
 `ToolPolicy`. A subclass can set `tools` as a class attribute instead. The
-model hooks run for every model call either way.
+model and run hooks run for every model call and every run either way.
 
 ```python
 class GitHubAudit(Hooks):
@@ -442,7 +492,7 @@ the run state sees three keys:
 |---|---|
 | `tainted` | Whether the run has read untrusted content. |
 | `taint_level` | The `TaintLevel` name: `"UNTAINTED"`, then `"HIGH"` once an untrusted result is read. `"CRITICAL"` appears only if the tracker ran out of room and failed closed. |
-| `taint_sources` | The names of the tools whose results tainted the run, in the order they first did. |
+| `taint_sources` | The names of the tools whose results tainted the run (and of any untrusted [context provider](#context-providers) whose text did), in the order they first did. |
 
 - **Only a result the gate passed taints.** A withheld result never reached
   the model, so it raises nothing; nor does a call that did not run, or a tool
@@ -1762,6 +1812,154 @@ sub-agents of one agent with the same name. A cycle made later, by changing an
 agent's tools after it was built, is stopped at run time: sub-agents nest at
 most five deep (`adapt_agent.harness.subagents.MAX_DEPTH`), and a call past
 that is answered as not run.
+
+## Memory and context providers
+
+`Memory` gives an agent notes it keeps from one run to the next. It wraps an
+`adapt_agent.core.memory.MemorySystem` and gives the agent two tools:
+`remember(text)` saves a note, and `recall(query)` returns the newest notes
+that contain the query (the newest notes of all, for an empty query), at most
+`recall_limit` of them (5 by default).
+
+```python
+from dataclasses import dataclass
+
+from adapt_agent.core.memory import MemorySystem
+from adapt_agent.harness import Agent, Memory, ScriptedProvider
+from adapt_agent.harness.testing import reply, tool_calls
+
+
+@dataclass
+class User:
+    user_id: str
+
+
+notes = MemorySystem()
+model = ScriptedProvider(
+    [
+        tool_calls(("remember", {"text": "Prefers delivery on Saturdays."})),
+        reply("Noted."),
+        tool_calls(("recall", {"query": "delivery"})),
+        reply("You prefer Saturday deliveries."),
+    ]
+)
+agent = Agent(
+    model=model,
+    context_providers=[Memory(notes, scope=lambda ctx: ctx.deps.user_id)],
+)
+agent.run("Please deliver on Saturdays from now on.", deps=User("u1"))
+result = agent.run("When do I like my deliveries?", deps=User("u1"))
+
+print(result.trajectory.tool_calls[0].result)  # ['Prefers delivery on Saturdays.']
+print(result.taint_sources)  # ('recall',)
+```
+
+- **They are tools like any other.** The gate checks each call before it runs
+  and screens each result, so a `ToolPolicy` can deny `remember`, or have a
+  person approve it, and a defence that finds an injection in a note blocks
+  the call before anything is saved. Their descriptions are tunable, as
+  `<name>.tool.remember.description` and `<name>.tool.recall.description`.
+- **Recalled notes are untrusted.** A note may hold what an earlier run's model
+  wrote after reading something hostile, so `recall` is marked `untrusted`:
+  once the gate's result check passes what it returns, the run is
+  [tainted](#taint-tracking), and a policy rule can be stricter from then on.
+  A recall the gate withholds taints nothing.
+- **A scope keeps users apart.** Every note is saved under a scope, and a run
+  only recalls the notes of its own. `scope=` is fixed text (one memory for
+  every run, as for a script with one user) or a function of the
+  [run context](#dependencies-and-the-run-context) that returns the scope's
+  name, typically a user id from the deps. It has no default, so a memory is
+  never shared between users by accident. A function that returns `None`
+  turns memory off for that run: `remember` saves nothing and `recall` finds
+  nothing.
+- **Only the note is saved:** its text as the gate passed the call, its scope,
+  the agent's name and the run's id. Never the deps, and nothing else of the
+  conversation. Saving the same text twice in one scope keeps it once.
+- **`preload=n`** puts the newest `n` notes of the run's scope at the end of
+  the system prompt at the start of each run, under a heading that says they
+  are notes, not instructions. The gate's input check screens them first, as
+  it does the [instructions](#instructions)' text, and they taint the run from
+  its start, under the provider's name (`"memory"` unless you pass `name=`).
+
+`<name>.memory.recall_limit`, and `<name>.memory.preload` when preloading is
+on, are [parameters](#the-search-space) of the agent, bounded so that a tuned
+config cannot turn either off, and `OptimizableAgent.apply` and `tuned=` set
+them like any other. The notes live in the `MemorySystem`, in the process's
+memory, for as long as you keep it; when its long-term store is full, it drops
+the least-accessed item, as it always does.
+
+### Context providers
+
+`Memory` is a context provider: an object, given in `context_providers=[...]`,
+that adds to an agent's tools, its system prompt for each run, or its
+parameters. Subclass `ContextProvider` and override what you need. Each method
+may be plain or `async`; a plain one runs on the event loop, as a hook does,
+so make it `async` if it does I/O.
+
+| Method | Called | Gives |
+|---|---|---|
+| `tools()` | once, when the agent is built | tools (or functions) to add to the agent's |
+| `before_run(ctx)` | at the start of each run, with its `RunContext` | text for the end of the system prompt, or `None` |
+| `after_run(ctx, result)` | once the gate has passed the run's answer | `None` |
+| `parameters(prefix)` | by `Agent.parameters()` | its tunable settings, each named `prefix` + `.<setting>` |
+
+```python
+from dataclasses import dataclass
+
+from adapt_agent.harness import Agent, ContextProvider, ScriptedProvider
+from adapt_agent.harness.testing import reply
+
+
+@dataclass
+class Account:
+    plan: str
+
+
+class Plan(ContextProvider):
+    name = "plan"
+
+    def before_run(self, ctx):
+        return f"The user is on the {ctx.deps.plan} plan."
+
+
+model = ScriptedProvider([reply("The pro plan includes priority support.")])
+agent = Agent(
+    model=model,
+    system_prompt="Answer questions about billing.",
+    context_providers=[Plan()],
+)
+agent.run("What does my plan include?", deps=Account("pro"))
+print(model.requests[0].system.splitlines()[-1])  # The user is on the pro plan.
+```
+
+- **Its tools are the agent's own.** Each is copied into the agent when it is
+  built, so the gate checks and screens them as it does the agent's other
+  tools, and a name the agent already has is refused.
+- **Its text is screened, as the instructions' is.** The gate's input check
+  passes each provider's text before the model sees it, and it is added after
+  the [instructions](#instructions)' text, in the order the providers were
+  given. A blocked text raises `SecurityBlockedError` whatever `on_block`
+  says, as a blocked instruction does. A provider whose text may hold what
+  nobody vouched for sets `untrusted = True`: its text then taints the run
+  from its start, under the provider's name, and an agent with such a
+  provider counts as reading untrusted content when it runs as a
+  [sub-agent](#sub-agents).
+- **`after_run` is given a copy of the result,** as an
+  [`after_run` hook](#run-hooks) is, and runs before the `after_run` hooks. It
+  sees only runs that return a result, and cannot change it.
+- **Failures fail closed.** A `tools()` that raises or gives something that is
+  not a tool stops the agent being built. A `before_run` or `after_run` that
+  raises (or an `after_run` that returns anything but `None`) ends the run
+  with the error. `before_run` counts against `max_seconds`.
+- **Names.** A provider's `name` is part of its parameters' names
+  (`<agent>.<provider>.<setting>`), so it must be letters, digits, `_` and
+  `-`, different from the agent's other providers', and not one the agent
+  uses for its own parameters, such as `tool` or `model`.
+- **A provider is shared, not copied.** Two agents given the same provider
+  share it, so tuning its setting through one tunes it for both. A
+  sub-agent's providers and run hooks run for the sub-agent's own runs, and
+  its providers' parameters appear among its parent's as
+  `<name>.agent.<child>.<provider>.*`.
 
 ---
 
