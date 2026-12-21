@@ -709,8 +709,7 @@ def check_mistral_round_trip(respond: Any, seen: list[dict[str, Any]]) -> None:
     second = respond(messages, tools=[_LOOKUP], system="be brief")
     assert (second.stop_reason, second.text) == ("end_turn", "Shipped.")
     assistant, result = seen[1]["messages"][2:]
-    # Through the SDK's own serialisation: the reasoning chunk, signature and
-    # all, and the arguments exactly as the model wrote them.
+    # Via the SDK's serialisation: the reasoning chunk, signature and all; the arguments as written.
     assert assistant["content"] == [_MISTRAL_THINKING, {"type": "text", "text": "Let me look."}]
     assert assistant["tool_calls"][0]["id"] == "abcDEF123"
     assert assistant["tool_calls"][0]["function"] == {"name": "lookup", "arguments": _ARGS}
@@ -872,8 +871,7 @@ def test_cohere_respond_round_trips_a_tool_call_through_the_real_sdk() -> None:
     ]
     client = real_cohere(replies, seen)
     provider = CohereProvider(client=client)
-    # The SDK wraps ``chat`` on the client in a function that takes anything,
-    # so the request is bound to the method the class declares.
+    # The SDK's ``chat`` wrapper takes anything, so the request is bound to the declared method.
     declared = type(client).chat
     kwargs, _ = provider._respond_request(
         declared, [Message.user("q")], [_LOOKUP], "s", {"top_p": 0.5, "brand_new": 1}

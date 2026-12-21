@@ -58,23 +58,27 @@ _PRICES: dict[str, ModelPrice] = {}
 _LOCK = threading.Lock()
 
 
-def coerce_price(model: str, raw: Any) -> ModelPrice:
+def price_pair(model: str, raw: Any) -> tuple[Any, Any]:
+    """The ``(input, output)`` values of any accepted price form, not yet checked."""
     if isinstance(raw, ModelPrice):
-        pair: tuple[Any, Any] = (raw.input_per_mtok, raw.output_per_mtok)
-    elif isinstance(raw, Mapping):
+        return raw.input_per_mtok, raw.output_per_mtok
+    if isinstance(raw, Mapping):
         unknown = sorted(set(raw) - {"input", "output"})
         if unknown or "input" not in raw or "output" not in raw:
             raise ValueError(
                 f"price for {model!r} must be {{'input': ..., 'output': ...}} in USD per "
                 f"million tokens, got {dict(raw)!r}"
             )
-        pair = (raw["input"], raw["output"])
-    elif isinstance(raw, (tuple, list)) and len(raw) == 2:
-        pair = (raw[0], raw[1])
-    else:
-        raise ValueError(
-            f"price for {model!r} must be (input, output) in USD per million tokens, got {raw!r}"
-        )
+        return raw["input"], raw["output"]
+    if isinstance(raw, (tuple, list)) and len(raw) == 2:
+        return raw[0], raw[1]
+    raise ValueError(
+        f"price for {model!r} must be (input, output) in USD per million tokens, got {raw!r}"
+    )
+
+
+def coerce_price(model: str, raw: Any) -> ModelPrice:
+    pair = price_pair(model, raw)
     for value in pair:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"price for {model!r} must be numbers, got {raw!r}")

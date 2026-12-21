@@ -670,8 +670,7 @@ def test_bedrock_respond_validates_against_the_service_model(
     }
     question = {"role": "user", "content": [{"text": "Where is order 7?"}]}
     with Stubber(client) as stub:
-        # The stubber checks both the request and the reply against botocore's
-        # Converse model, so a renamed field or a wrong block shape fails here.
+        # The stubber checks the request and the reply against botocore's Converse model.
         stub.add_response(
             "converse",
             converse_reply(copy.deepcopy(BEDROCK_TOOL_TURN), "tool_use"),

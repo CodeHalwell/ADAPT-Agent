@@ -568,8 +568,7 @@ def test_bedrock_request_and_response_validate_against_the_service_model(
         "usage": {"inputTokens": 9, "outputTokens": 2, "totalTokens": 11},
         "metrics": {"latencyMs": 1},
     }
-    # The stubber validates the request and the response against botocore's
-    # Converse model, so a renamed parameter or field fails here.
+    # The stubber checks the request and the response against botocore's Converse model.
     with Stubber(client) as stub:
         stub.add_response("converse", response, expected)
         assert provider.complete("hi", system="rubric") == "ok"
@@ -793,10 +792,6 @@ def test_gateway_provider_does_not_hand_the_openai_key_to_the_real_sdk(
 
 
 # -- tool calling: respond() / arespond() ---------------------------------------------
-#
-# The harness drives these. Two turns each: the model asks for a tool, then
-# answers once it has the result. The second request is the one that matters:
-# it must carry the first turn back exactly as the SDK expects it.
 
 _LOOKUP = ToolSpec(
     "lookup",
@@ -814,7 +809,13 @@ _LOOKUP = ToolSpec(
 def turns(
     sdk: Any, replies: list[dict[str, Any]], seen: list[dict[str, Any]], *, async_: bool
 ) -> Any:
-    """A mock transport answering each request with the next reply."""
+    """A mock transport answering each request with the next reply.
+
+    The tool-calling tests, which the harness drives, take two turns each: the
+    model asks for a tool, then answers once it has the result. The second
+    request is the one that matters: it must carry the first turn back exactly
+    as the SDK expects it.
+    """
     http = http_module(sdk)
     queue = list(replies)
 
@@ -873,8 +874,7 @@ def check_anthropic(first: Any, second: Any, seen: list[dict[str, Any]], model: 
     ]
     assert "tool_choice" not in request  # current models reject a forced choice
     assert "temperature" not in request and "top_p" not in request
-    # The assistant turn goes back verbatim -- the thinking block and its
-    # signature included -- and the result answers the call by id.
+    # The turn goes back verbatim, thinking and signature included; the result answers by id.
     assistant, result = seen[1]["messages"][1:]
     assert assistant == {"role": "assistant", "content": _ANTHROPIC_TOOL_TURN}
     assert result == {
@@ -962,8 +962,7 @@ def test_anthropic_respond_stop_reasons(
         http_client=turns(sdk, [anthropic_reply(content, stop)], [], async_=False),
     )
     response = AnthropicProvider("claude-opus-5-5", client=client).respond([Message.user("q")])
-    # respond() reports a stop; the harness decides what it means. It never raises
-    # for a truncated or refused turn the way complete() does.
+    # respond() only reports a truncated or refused stop, where complete() raises.
     assert response.stop_reason == expected
 
 
@@ -982,8 +981,7 @@ _COMPACTION_SETTINGS: dict[str, Any] = {
     "context_management": {"edits": [{"type": "compact_20260112"}]},
 }
 
-#: A turn the API compacted before answering: a ``compaction`` block first,
-#: and the compaction's own tokens reported apart from the top-level usage.
+#: A compacted turn: a ``compaction`` block first, its tokens apart from the top-level usage.
 _COMPACTED_REPLY = {
     **anthropic_reply(
         [
@@ -1334,9 +1332,6 @@ def test_a_provider_without_tool_calling_says_so() -> None:
 
 
 # -- Gemini: respond() through the real google-genai client ---------------------------
-#
-# The real client on a mock transport, so the SDK's own converters build the
-# wire request and parse the reply: a thought signature has to survive both.
 
 
 def genai_http() -> Any:
@@ -1351,6 +1346,11 @@ def genai_http() -> Any:
 def gemini_client(
     replies: list[dict[str, Any]], seen: list[dict[str, Any]], *, async_: bool
 ) -> Any:
+    """The real google-genai client on a mock transport answering with ``replies``.
+
+    The SDK's own converters build the wire request and parse the reply, so a
+    thought signature has to survive both.
+    """
     genai = pytest.importorskip("google.genai")
     http = genai_http()
     queue = list(replies)
@@ -1423,8 +1423,7 @@ def check_gemini(first: Any, second: Any, seen: list[dict[str, Any]]) -> None:
     thinking = config["thinkingConfig"]
     assert thinking.get("thinkingLevel", thinking.get("thinking_level")) == "LOW"
     assert "temperature" not in config  # Gemini 3 keeps its own default
-    # The model's parts go back exactly as they came, signature included, and
-    # the result answers the call by id and name.
+    # The model's parts go back as they came, signature included; the result answers by id and name.
     user, model, result = seen[1]["contents"]
     assert user == {"role": "user", "parts": [{"text": "where is 1042?"}]}
     assert model == {"role": "model", "parts": _GEMINI_TOOL_TURN}
@@ -1504,8 +1503,7 @@ def test_a_gemini_turn_that_went_wrong_raises(finish: str) -> None:
     genai = pytest.importorskip("google.genai")
     reply = gemini_reply([{"text": "partial"}], finish)
     provider = GeminiProvider(client=gemini_client([reply], [], async_=False))
-    # A reason newer than the installed SDK (MISSING_THOUGHT_SIGNATURE before
-    # google-genai knew it): the SDK warns and passes it on, and it still raises.
+    # A reason the installed SDK does not know yet: the SDK warns and passes it on; it still raises.
     newer = finish not in genai.types.FinishReason.__members__
     warns = (
         pytest.warns(UserWarning, match="not a valid FinishReason")
@@ -1658,8 +1656,7 @@ def check_responses(first: Any, second: Any, seen: list[dict[str, Any]]) -> None
         }
     ]
     assert "tool_choice" not in request
-    # Every output item goes back verbatim -- the reasoning with its encrypted
-    # content, the message with its phase -- and the result answers by call id.
+    # Every output item goes back verbatim, encrypted reasoning included; the result answers by id.
     assert seen[1]["input"] == [
         {"role": "user", "content": "where is 1042?"},
         *_RESPONSES_TOOL_TURN,

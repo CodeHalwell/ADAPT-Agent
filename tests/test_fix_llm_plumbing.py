@@ -212,8 +212,7 @@ def test_only_a_schema_rejection_downgrades_structured_output():
 
     assert is_structured_output_rejection(_BadRequest("output_config.format is not supported"))
     assert is_structured_output_rejection(_BadRequest("unknown parameter: response_format"))
-    # An oversize prompt is also a 400; it must not switch the rest of the run
-    # to free-text parsing.
+    # An oversize prompt is a 400 too; it must not switch the run to free-text parsing.
     assert not is_structured_output_rejection(_BadRequest("prompt is too long: 250000 tokens"))
     assert not is_structured_output_rejection(ValueError("response_format"))
 
@@ -349,8 +348,10 @@ def test_only_regex_checks_may_carry_a_row_pattern():
 
 @pytest.mark.parametrize("metric", [exact_match(), contains(), token_f1(), levenshtein_ratio()])
 def test_reference_metrics_refuse_an_unlabelled_row(metric):
-    # An unlabelled row used to score 0.0 (or 1.0 against an empty output),
-    # which reads as a result rather than as a hole in the dataset.
+    """An unlabelled row used to score 0.0 (or 1.0 against an empty output).
+
+    That reads as a result rather than as a hole in the dataset.
+    """
     with pytest.raises(ValueError, match="expected"):
         metric("anything", None)
 

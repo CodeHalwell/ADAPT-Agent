@@ -85,8 +85,7 @@ def parameter(**overrides):
     ],
 )
 def test_static_config_mistakes_are_caught_by_parsing_alone(overrides, message):
-    # ``--check`` only parses. Each of these used to surface when the run was
-    # built -- after the judge client existed, or part-way through a search.
+    # ``--check`` only parses; each of these used to surface only once the run was built.
     with pytest.raises(TrainingConfigError, match=re.escape(message)):
         parse_training_config(make_config(**overrides))
 
@@ -327,8 +326,7 @@ def test_admitted_nested_patterns_finish_quickly_on_adversarial_input():
 
 
 def test_the_input_limit_only_applies_to_patterns_with_an_open_quantifier(monkeypatch):
-    # Force the stdlib path: with the optional ``regex`` package the search is
-    # bounded by time instead.
+    # Force the stdlib path: the optional ``regex`` package bounds the search by time instead.
     real_import = metrics_module.importlib.import_module
 
     def no_regex(name, *args, **kwargs):
@@ -390,8 +388,7 @@ def test_openrouter_has_no_default_model_and_gemini_default_is_current():
     ],
 )
 def test_gateway_providers_never_fall_back_to_the_openai_key(provider_cls, env_var, monkeypatch):
-    # The openai SDK reads OPENAI_API_KEY when given api_key=None, which would
-    # send the OpenAI key to another company's endpoint.
+    # With api_key=None the openai SDK would send OPENAI_API_KEY to another company's endpoint.
     monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-secret")
     monkeypatch.delenv(env_var, raising=False)
     provider = provider_cls("some/model")
@@ -613,8 +610,7 @@ def test_an_anthropic_client_with_no_credentials_is_refused() -> None:
     )
     with pytest.raises(ValueError, match="ANTHROPIC_API_KEY"):
         require_anthropic_credentials(bare)
-    # Any one credential source is enough, a gateway may need none, and a
-    # client that does not look like the SDK's is left alone.
+    # Any one credential is enough, a gateway may need none, and a non-SDK client is left alone.
     require_anthropic_credentials(SimpleNamespace(api_key="k", auth_token=None))
     require_anthropic_credentials(SimpleNamespace(api_key=None, auth_token="t"))
     require_anthropic_credentials(
@@ -716,8 +712,7 @@ def test_reports_show_a_not_applicable_metric_as_skipped_not_failed() -> None:
     assert [case.get("name") for case in skipped] == ["row 1 [unlabelled]"]
     assert "not applicable" in skipped[0].find("skipped").get("message")
 
-    # A row that gains a label is a new measurement, not an improvement on the
-    # placeholder; one that loses it is not a regression.
+    # A row that gains a label is a new measurement, and one that loses it is no regression.
     labelled = evaluate_agent(
         lambda text: text,
         [rows[0], {"id": "unlabelled", "input": "b", "expected": "b"}],

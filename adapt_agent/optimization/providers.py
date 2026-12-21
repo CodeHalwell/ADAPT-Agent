@@ -26,6 +26,17 @@ Token usage is recorded without changing the ``-> str`` contract:
 it (Anthropic, OpenAI and OpenAI-compatible, Gemini, Bedrock, Mistral, Cohere,
 Hugging Face).
 
+The default model identifiers live in one place in this module, and ``judges.py``
+imports them, so a refresh is one edit. Change one only on evidence of the
+vendor's *current* ID, never from memory. Good evidence, in order: the vendor's
+own model list (Anthropic ``client.models.list()``, the OpenAI ``ChatModel``
+literal in ``openai/types/shared/chat_model.py``), then a default the vendor's
+own SDK ships (``agents.models.default_models.get_default_model()`` in the
+OpenAI Agents SDK, ``google.adk.agents.llm_agent.LlmAgent.DEFAULT_MODEL`` in
+Google ADK). Then run ``tests/test_provider_sdk_contracts.py`` with the SDKs
+installed. A value marked "unverified" was carried forward without such
+evidence and may be stale.
+
 Examples::
 
     from adapt_agent.optimization.providers import get_provider, CallableProvider
@@ -77,57 +88,31 @@ from adapt_agent.optimization.pricing import usage_cost
 
 logger = logging.getLogger(__name__)
 
-# -- default model identifiers -------------------------------------------------
-#
-# The single place every default model ID lives; ``judges.py`` imports these
-# rather than repeating them, so a refresh is one edit.
-#
-# How to refresh: only change a value on evidence of the vendor's *current* ID,
-# never from memory. Good evidence, in order: the vendor's own model list
-# (Anthropic ``client.models.list()``, the OpenAI ``ChatModel`` literal in
-# ``openai/types/shared/chat_model.py``), then a default the vendor's own SDK
-# ships (``agents.models.default_models.get_default_model()`` in the OpenAI
-# Agents SDK, ``google.adk.agents.llm_agent.LlmAgent.DEFAULT_MODEL`` in Google
-# ADK). Then run ``tests/test_provider_sdk_contracts.py`` with the SDKs installed.
-# Values marked "unverified" were carried forward because no such evidence was
-# available when this table was last refreshed; they may be stale.
+# -- default model identifiers (how to refresh them: see the module docstring) --
 
 #: Anthropic: Claude Opus 5.5, the current Opus.
 ANTHROPIC_DEFAULT_MODEL = "claude-opus-5-5"
-#: OpenAI: the OpenAI Agents SDK's own default model; listed in the openai
-#: SDK's ``ChatModel`` type (openai 3.66).
+#: OpenAI: the OpenAI Agents SDK's default, listed in the openai SDK's ``ChatModel`` (3.66).
 OPENAI_DEFAULT_MODEL = "gpt-5.6-luna"
-#: Azure OpenAI takes a *deployment* name the operator chose, so there is no
-#: default: pass ``model=`` or set ``AZURE_OPENAI_DEPLOYMENT``.
+#: No default: pass the Azure *deployment* name as ``model=`` or set AZURE_OPENAI_DEPLOYMENT.
 AZURE_OPENAI_DEFAULT_DEPLOYMENT: str | None = None
-#: Google: the current Flash model. ``gemini-3.5-flash`` (the previous default
-#: here) is deprecated and silently re-routed to another model by the API, so
-#: a run "on 3.5" was no longer a run on 3.5.
+#: Google: the current Flash; the API silently re-routes the deprecated ``gemini-3.5-flash``.
 GEMINI_DEFAULT_MODEL = "gemini-3.8-flash"
 #: Mistral: the rolling alias the mistralai SDK's own examples use (3.11).
 MISTRAL_DEFAULT_MODEL = "mistral-large-latest"
 #: Cohere: Command A, the model the cohere SDK's own v2 chat reference uses.
 COHERE_DEFAULT_MODEL = "command-a-03-2025"
-#: No default. Groq's catalogue turns over quickly and the id that used to be
-#: the default here (``llama-3.3-70b-versatile``) has been reported retired;
-#: a guessed id fails every call with a 404. Pass ``model=``.
+#: No default: Groq's catalogue turns over quickly, and a stale id fails every call with a 404.
 GROQ_DEFAULT_MODEL: str | None = None
-#: No default. Together retired the previous default
-#: (``meta-llama/Llama-3.3-70B-Instruct-Turbo``) from serverless. Pass ``model=``.
+#: No default: Together retired the previous one from serverless. Pass ``model=``.
 TOGETHER_DEFAULT_MODEL: str | None = None
-#: No default: OpenRouter is a gateway to other vendors' models, so there is
-#: no model that is "OpenRouter's". Pass ``model=`` (``vendor/model``).
+#: No default: OpenRouter serves other vendors' models. Pass ``model=`` (``vendor/model``).
 OPENROUTER_DEFAULT_MODEL: str | None = None
 #: No default: an Ollama server serves whatever was pulled onto it. Pass ``model=``.
 OLLAMA_DEFAULT_MODEL: str | None = None
-#: Bedrock (``bedrock-runtime`` Converse): Claude Opus 5.5 through the global
-#: cross-region inference profile, as listed in Anthropic's Bedrock model
-#: table. Current models are not invocable by bare model id (on-demand
-#: throughput is refused), so the id carries a profile prefix; use
-#: ``us.``/``eu.``/... instead of ``global.`` to pin a geography.
+#: Bedrock: Claude Opus 5.5 through the global cross-region profile (see :class:`BedrockProvider`).
 BEDROCK_DEFAULT_MODEL = "global.anthropic.claude-opus-5-5"
-#: No default: which Hub models are served depends on the inference provider
-#: behind the account, so no single id is safe to assume. Pass ``model=``.
+#: No default: which Hub models are served depends on the account's inference provider.
 HUGGINGFACE_DEFAULT_MODEL: str | None = None
 
 #: The default model of every provider that has one, keyed by provider name.
@@ -140,8 +125,7 @@ DEFAULT_MODELS: dict[str, str] = {
     "bedrock": BEDROCK_DEFAULT_MODEL,
 }
 
-#: Providers with no default model: constructing one without ``model=`` raises
-#: ``ValueError`` rather than sending a guessed id that fails on every call.
+#: Providers with no default model; one built without ``model=`` raises ``ValueError``.
 MODEL_REQUIRED_PROVIDERS: frozenset[str] = frozenset(
     {"azure_openai", "groq", "together", "openrouter", "ollama", "huggingface"}
 )
@@ -158,16 +142,7 @@ def require_model(provider: str, model: str | None, hint: str) -> str:
     )
 
 
-#: Substrings identifying Anthropic models that reject user-set sampling
-#: parameters (``temperature`` / ``top_p`` / ``top_k``) with a 400 error.
-#:
-#: This is the *secondary* guard. The primary one is the installed SDK itself:
-#: a sampling parameter is only sent when the SDK's ``messages.create`` accepts
-#: it (see :func:`accepts_keyword`), and current SDKs accept none of them. The
-#: list only matters for an older SDK that still takes ``temperature`` while
-#: the model behind it refuses it. It covers Opus 4.7 and later, the whole
-#: Fable / Mythos line, and the 5-series Sonnet and Haiku (which reject any
-#: non-default value).
+#: Substrings of the Anthropic models that reject user-set sampling parameters with a 400.
 _NO_SAMPLING_MODEL_MARKERS: tuple[str, ...] = (
     "opus-4-7",
     "opus-4-8",
@@ -182,7 +157,15 @@ _NO_SAMPLING_MODEL_MARKERS: tuple[str, ...] = (
 def model_rejects_sampling(model: str | None) -> bool:
     """Return ``True`` if ``model`` rejects user-set sampling parameters.
 
-    Matched case-insensitively against :data:`_NO_SAMPLING_MODEL_MARKERS`.
+    Matched case-insensitively against :data:`_NO_SAMPLING_MODEL_MARKERS`,
+    which covers Opus 4.7 and later, the whole Fable / Mythos line, and the
+    5-series Sonnet and Haiku (which reject any non-default value).
+
+    This is the *secondary* guard. The primary one is the installed SDK itself:
+    a sampling parameter (``temperature`` / ``top_p`` / ``top_k``) is only sent
+    when the SDK's ``messages.create`` accepts it (see :func:`accepts_keyword`),
+    and current SDKs accept none of them. The list only matters for an older
+    SDK that still takes ``temperature`` while the model behind it refuses it.
     """
     if not model:
         return False
@@ -412,15 +395,16 @@ class TokenUsage:
     """Token counts for one call (``last_usage``) or a running total (``usage``).
 
     ``output_tokens`` includes reasoning / thinking tokens where the vendor
-    bills them as output.
+    bills them as output. ``cost_usd`` is what the tokens cost, in USD, when a
+    price is registered for the model
+    (:func:`adapt_agent.optimization.pricing.set_model_prices`), and ``None``
+    otherwise: an unknown cost is not a cost of zero.
     """
 
     input_tokens: int = 0
     output_tokens: int = 0
     calls: int = 0
-    #: What the tokens cost, in USD, when a price is registered for the model
-    #: (:func:`adapt_agent.optimization.pricing.set_model_prices`); ``None``
-    #: otherwise -- an unknown cost is not a cost of zero.
+    #: Cost in USD, or ``None`` when no price is registered for the model.
     cost_usd: float | None = None
 
     @property
@@ -611,6 +595,11 @@ class ModelProvider(ABC):
         tokens_per_minute: The same for tokens (input + output).
         rate_limiter: A :class:`RateLimiter` to use instead -- share one
             between providers that draw on the same account limit.
+
+    :attr:`context_editing` names, by wire format (``"anthropic"``), the
+    server-side context management (compaction, context editing) that
+    :meth:`respond` can ask for. The agent harness reads it before sending its
+    own ``context_management`` settings.
     """
 
     name: str = "provider"
@@ -622,17 +611,13 @@ class ModelProvider(ABC):
             if callable(fn) and not getattr(fn, "_adapt_rate_limited", False):
                 setattr(cls, method, rate_limited(fn))
 
-    #: Highest sampling temperature this provider's API accepts. Requested
-    #: temperatures are clamped into ``[0, max_temperature]`` before the call.
+    #: Highest temperature the API accepts; a requested one is clamped into ``[0, this]``.
     max_temperature: float = 2.0
 
     #: Output-token budget when the caller sets none.
     default_max_tokens: int = 1024
 
-    #: The server-side context management (compaction, context editing) this
-    #: provider's API can be asked for in :meth:`respond`, named by wire
-    #: format (``"anthropic"``), or ``None`` when it has none. The agent
-    #: harness reads it before sending its own ``context_management`` settings.
+    #: Wire format of the server-side context management :meth:`respond` takes, or ``None``.
     context_editing: str | None = None
 
     def __init__(
@@ -667,19 +652,16 @@ class ModelProvider(ABC):
         self.max_tokens = self.default_max_tokens if max_tokens is None else max_tokens
         self.system = system
         self.timeout = None if timeout is None else float(timeout)
-        #: Per-thread usage accumulator, so a caller can attribute tokens to
-        #: its own call under concurrency (``last_usage`` is shared).
+        #: Usage per thread, so a caller can tell its own call's tokens (``last_usage`` is shared).
         self._thread_local = threading.local()
         #: Usage of the most recent completed call, or ``None``.
         self.last_usage: TokenUsage | None = None
         #: Running total across every call on this instance.
         self.usage = TokenUsage()
         self._usage_lock = threading.Lock()
-        #: Set once the API rejected a sampling parameter for this model, so
-        #: later calls stop sending it instead of paying a failed request each.
+        #: Set once the API rejects a sampling parameter, so later calls stop sending it.
         self._sampling_rejected = False
-        #: Set once the API rejected this instance's output-token parameter
-        #: name; the alternative it accepted is used from then on.
+        #: The output-token parameter name the API accepted after rejecting the other one.
         self._token_key_override: str | None = None
 
     @abstractmethod
@@ -940,6 +922,49 @@ class ModelProvider(ABC):
             self.rate_limiter.record_tokens(current.total_tokens)
         return current
 
+    def _record_reported(
+        self, usage: Any, names: tuple[str, str], *, model: str | None = None
+    ) -> TokenUsage | None:
+        """Record the input and output counts ``usage`` carries under ``names``.
+
+        ``None``, and nothing recorded, when the response reported no usage.
+        """
+        if usage is None:
+            return None
+        return self._record_usage(
+            getattr(usage, names[0], 0), getattr(usage, names[1], 0), model=model
+        )
+
+    def _first_choice(self, response: Any, usage: TokenUsage | None) -> Any:
+        """A chat completion's first choice; one with no choices raises, carrying ``usage``."""
+        choices = getattr(response, "choices", None) or []
+        if not choices:
+            raise self._response_error(ProviderResponseError, "returned no choices", usage=usage)
+        return choices[0]
+
+    def _split_settings(
+        self, settings: Mapping[str, Any]
+    ) -> tuple[dict[str, Any], str, int, dict[str, Any]]:
+        """:meth:`respond` settings as ``(rest, model, max_tokens, sampling)``.
+
+        The model and the token limit fall back to this provider's own;
+        ``sampling`` holds the ``temperature`` and ``top_p`` given, and ``rest``
+        every other setting.
+        """
+        rest = dict(settings)
+        model = rest.pop("model", None) or self.model
+        max_tokens = rest.pop("max_tokens", None)
+        sampling: dict[str, Any] = {
+            key: rest.pop(key) for key in ("temperature", "top_p") if key in rest
+        }
+        return rest, model, self.max_tokens if max_tokens is None else max_tokens, sampling
+
+    def _temperature_settings(self, high: float) -> list[SettingSpec]:
+        """``temperature`` from 0 to ``high``, unless the model rejects sampling parameters."""
+        if self._sampling_rejected or model_rejects_sampling(self.model):
+            return []
+        return [SettingSpec("temperature", bounds=(0.0, high))]
+
     def _reset_thread_usage(self) -> None:
         """Forget the calling thread's accumulated usage (see :meth:`_thread_usage`)."""
         self._thread_local.usage = None
@@ -1124,11 +1149,8 @@ class EchoProvider(ModelProvider):
         self.template = template
 
     def complete(self, prompt: str, **overrides: Any) -> str:
-        # Only substitute when the placeholder is present, so templates that
-        # contain literal braces (e.g. JSON) pass through untouched.
-        if "{prompt}" in self.template:
-            return self.template.replace("{prompt}", prompt)
-        return self.template
+        """The template with ``{prompt}`` replaced; other braces, as in JSON, are left alone."""
+        return self.template.replace("{prompt}", prompt)
 
 
 class AnthropicProvider(ModelProvider):
@@ -1151,8 +1173,7 @@ class AnthropicProvider(ModelProvider):
     name = "anthropic"
     max_temperature = 1.0
     context_editing = "anthropic"
-    #: Current models always think, and thinking counts against
-    #: ``max_tokens``; a small budget truncates the answer.
+    #: Current models always think, and thinking counts against ``max_tokens``.
     default_max_tokens = 16000
 
     def __init__(
@@ -1184,12 +1205,7 @@ class AnthropicProvider(ModelProvider):
                 raise ImportError(
                     "AnthropicProvider requires the 'anthropic' package: " "pip install anthropic"
                 ) from exc
-            kwargs: dict[str, Any] = {"api_key": self._api_key}
-            if self._sdk_max_retries is not None:
-                kwargs["max_retries"] = self._sdk_max_retries
-            if self.timeout is not None:
-                kwargs["timeout"] = self.timeout
-            client = anthropic.Anthropic(**kwargs)
+            client = anthropic.Anthropic(**self._client_kwargs())
             require_anthropic_credentials(client)
             self._client = client
         return self._client
@@ -1204,41 +1220,41 @@ class AnthropicProvider(ModelProvider):
         if self._async_client is None and not self._client_injected:
             import anthropic  # lazy
 
-            kwargs: dict[str, Any] = {"api_key": self._api_key}
-            if self._sdk_max_retries is not None:
-                kwargs["max_retries"] = self._sdk_max_retries
-            if self.timeout is not None:
-                kwargs["timeout"] = self.timeout
-            async_client = anthropic.AsyncAnthropic(**kwargs)
+            async_client = anthropic.AsyncAnthropic(**self._client_kwargs())
             require_anthropic_credentials(async_client)
             self._async_client = async_client
         return self._async_client
+
+    def _client_kwargs(self) -> dict[str, Any]:
+        """The keywords both SDK clients are built with."""
+        kwargs: dict[str, Any] = {"api_key": self._api_key}
+        if self._sdk_max_retries is not None:
+            kwargs["max_retries"] = self._sdk_max_retries
+        if self.timeout is not None:
+            kwargs["timeout"] = self.timeout
+        return kwargs
 
     async def acomplete(self, prompt: str, **overrides: Any) -> str:
         client = self._get_async_client()
         if client is None:
             return await super().acomplete(prompt, **overrides)
         acreate = client.messages.create
-        cfg = self._resolved(overrides)
-        kwargs: dict[str, Any] = {
-            "model": self.model,
-            "max_tokens": cfg["max_tokens"],
-            "messages": [{"role": "user", "content": prompt}],
-            **self._sampling(overrides, acreate),
-        }
-        if cfg["system"]:
-            kwargs["system"] = cfg["system"]
+        kwargs = self._prompt_kwargs(acreate, prompt, overrides)
         try:
             message = await self._acall_remembering(acreate, kwargs)
         except ValueError as exc:
-            if "streaming is required" not in str(exc).lower():
+            if not streaming_required(exc):
                 raise
             return await super().acomplete(prompt, **overrides)  # the sync path streams
         return self._finish(message)
 
     def _request(self, prompt: str, overrides: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
-        cfg = self._resolved(overrides)
         create = self._get_client().messages.create
+        return create, self._prompt_kwargs(create, prompt, overrides)
+
+    def _prompt_kwargs(self, create: Any, prompt: str, overrides: dict[str, Any]) -> dict[str, Any]:
+        """The ``messages.create`` keywords that send ``prompt`` as one user turn."""
+        cfg = self._resolved(overrides)
         kwargs: dict[str, Any] = {
             "model": self.model,
             "max_tokens": cfg["max_tokens"],
@@ -1247,7 +1263,7 @@ class AnthropicProvider(ModelProvider):
         }
         if cfg["system"]:
             kwargs["system"] = cfg["system"]
-        return create, kwargs
+        return kwargs
 
     def complete(self, prompt: str, **overrides: Any) -> str:
         create, kwargs = self._request(prompt, overrides)
@@ -1275,7 +1291,7 @@ class AnthropicProvider(ModelProvider):
         try:
             return self._call_remembering(create, kwargs)
         except ValueError as exc:
-            if "streaming is required" not in str(exc).lower():
+            if not streaming_required(exc):
                 raise
             stream = getattr(
                 api if api is not None else self._get_client().messages, "stream", None
@@ -1291,11 +1307,7 @@ class AnthropicProvider(ModelProvider):
 
     def _finish(self, message: Any) -> str:
         """Check the stop reason, record usage, and return the text."""
-        usage = getattr(message, "usage", None)
-        if usage is not None:
-            self._record_usage(
-                getattr(usage, "input_tokens", 0), getattr(usage, "output_tokens", 0)
-            )
+        self._record_reported(getattr(message, "usage", None), _IO_TOKENS)
         stop = getattr(message, "stop_reason", None)
         text = join_text_blocks(getattr(message, "content", message))
         if stop == "refusal":
@@ -1365,7 +1377,7 @@ class AnthropicProvider(ModelProvider):
         try:
             message = await self._acall_remembering(acreate, kwargs)
         except ValueError as exc:
-            if "streaming is required" not in str(exc).lower():
+            if not streaming_required(exc):
                 raise
             # The sync path streams; run it on a worker thread.
             return await super().arespond(messages, tools=tools, system=system, **settings)
@@ -1388,17 +1400,12 @@ class AnthropicProvider(ModelProvider):
         system: str | None,
         settings: Mapping[str, Any],
     ) -> tuple[dict[str, Any], str]:
-        rest = dict(settings)
-        model = rest.pop("model", None) or self.model
-        max_tokens = rest.pop("max_tokens", None)
+        rest, model, max_tokens, sampling = self._split_settings(settings)
         effort = rest.pop("effort", None)
         betas = beta_names(rest.pop("betas", None))
-        sampling: dict[str, Any] = {
-            key: rest.pop(key) for key in ("temperature", "top_p") if key in rest
-        }
         kwargs: dict[str, Any] = {
             "model": model,
-            "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
+            "max_tokens": max_tokens,
             "messages": anthropic_messages(messages),
             **self._sampling(sampling, create, model=model),
         }
@@ -1408,20 +1415,13 @@ class AnthropicProvider(ModelProvider):
         if tools:
             kwargs["tools"] = [anthropic_tool(spec) for spec in tools]
         if effort is not None:
-            config = rest.pop("output_config", None)
-            rest["output_config"] = {
-                **(dict(config) if isinstance(config, Mapping) else {}),
-                "effort": effort,
-            }
+            rest["output_config"] = {**as_dict(rest.pop("output_config", None)), "effort": effort}
         if betas and accepts_keyword(create, "betas"):
             kwargs["betas"] = betas
         elif betas:
             # A client without the beta API: the same request, flagged by header.
-            headers = rest.pop("extra_headers", None)
-            rest["extra_headers"] = {
-                **(dict(headers) if isinstance(headers, Mapping) else {}),
-                "anthropic-beta": ",".join(betas),
-            }
+            headers = as_dict(rest.pop("extra_headers", None))
+            rest["extra_headers"] = {**headers, "anthropic-beta": ",".join(betas)}
         pass_through(create, rest, kwargs)
         return kwargs, model
 
@@ -1431,43 +1431,23 @@ class AnthropicProvider(ModelProvider):
         recorded = None
         if usage is not None:
             recorded = self._record_usage(*anthropic_tokens(usage), model=model)
-        blocks: list[Any] = []
-        for item in getattr(message, "content", None) or ():
-            payload = block_json(item)
-            kind = payload.get("type")
-            if kind == "text" and isinstance(payload.get("text"), str):
-                blocks.append(TextBlock(payload["text"], raw=payload))
-            elif kind == "tool_use":
-                blocks.append(
-                    ToolUseBlock(
-                        id=str(payload.get("id", "")),
-                        name=str(payload.get("name", "")),
-                        arguments=parse_arguments(payload.get("input")),
-                        raw=payload,
-                    )
-                )
-            else:
-                blocks.append(RawBlock("anthropic", payload))
+        content = getattr(message, "content", None) or ()
+        blocks = [anthropic_reply_block(block_json(item)) for item in content]
         stop = getattr(message, "stop_reason", None)
-        if stop is None:
-            reason = "tool_use" if any(isinstance(b, ToolUseBlock) for b in blocks) else "end_turn"
-        else:
-            known = _ANTHROPIC_STOP_REASONS.get(stop) if isinstance(stop, str) else None
-            if known is None:
-                raise self._response_error(
-                    ProviderResponseError,
-                    f"stopped for a reason this version does not know (stop_reason={stop!r})",
-                    stop_reason=stop,
-                    partial_text=join_text_blocks(getattr(message, "content", [])),
-                    usage=recorded,
-                )
-            reason = known
-        answered = getattr(message, "model", None)
+        reason = natural_stop(blocks) if stop is None else known_stop(_ANTHROPIC_STOP_REASONS, stop)
+        if reason is None:
+            raise self._response_error(
+                ProviderResponseError,
+                f"stopped for a reason this version does not know (stop_reason={stop!r})",
+                stop_reason=stop,
+                partial_text=join_text_blocks(getattr(message, "content", [])),
+                usage=recorded,
+            )
         return ModelResponse(
             tuple(blocks),
             reason,
             usage=recorded,
-            model=answered if isinstance(answered, str) and answered else model,
+            model=answered_model(getattr(message, "model", None), model),
             provider="anthropic",
         )
 
@@ -1501,8 +1481,7 @@ class OpenAIProvider(ModelProvider):
     default_max_tokens = 16000
     #: Env var consulted for the API key (overridden by OpenAI-compatible subclasses).
     api_key_env = "OPENAI_API_KEY"
-    #: Default base URL (``None`` -> the SDK default). Subclasses point this at
-    #: OpenAI-compatible gateways (Groq, Together, Ollama, OpenRouter, ...).
+    #: Base URL, or ``None`` for the SDK's; each OpenAI-compatible gateway sets its own.
     default_base_url: str | None = None
     #: Preferred name for the output-token limit.
     token_limit_param = "max_completion_tokens"
@@ -1532,7 +1511,8 @@ class OpenAIProvider(ModelProvider):
             else configure_sdk_timeout(configure_sdk_retries(client, sdk_max_retries), self.timeout)
         )
 
-    def _client_kwargs(self) -> dict[str, Any]:
+    def _sdk_options(self) -> dict[str, Any]:
+        """The SDK's own retry count and timeout, where set."""
         kwargs: dict[str, Any] = {}
         if self._sdk_max_retries is not None:
             kwargs["max_retries"] = self._sdk_max_retries
@@ -1540,11 +1520,20 @@ class OpenAIProvider(ModelProvider):
             kwargs["timeout"] = self.timeout
         return kwargs
 
+    def _client_kwargs(self) -> dict[str, Any]:
+        """The keywords both SDK clients are built with."""
+        kwargs: dict[str, Any] = {"api_key": self._api_key, **self._sdk_options()}
+        if self._base_url:
+            kwargs["base_url"] = self._base_url
+        return kwargs
+
     def _require_api_key(self) -> None:
+        """Refuse to go on without this provider's own key.
+
+        Given ``api_key=None`` the openai SDK falls back to ``OPENAI_API_KEY``,
+        which would send the user's OpenAI key to another company's endpoint.
+        """
         if not self._api_key and self.api_key_env != "OPENAI_API_KEY":
-            # Given api_key=None the openai SDK falls back to OPENAI_API_KEY --
-            # which would send the user's OpenAI key to another company's
-            # endpoint. Refuse instead.
             raise ValueError(
                 f"The {self.name!r} provider needs an API key: set {self.api_key_env} "
                 "or pass api_key=. (OPENAI_API_KEY is not used for this provider.)"
@@ -1559,10 +1548,7 @@ class OpenAIProvider(ModelProvider):
                 raise ImportError(
                     "OpenAIProvider requires the 'openai' package: pip install openai"
                 ) from exc
-            kwargs: dict[str, Any] = {"api_key": self._api_key, **self._client_kwargs()}
-            if self._base_url:
-                kwargs["base_url"] = self._base_url
-            self._client = openai.OpenAI(**kwargs)
+            self._client = openai.OpenAI(**self._client_kwargs())
         return self._client
 
     def _get_async_client(self) -> Any:
@@ -1575,30 +1561,15 @@ class OpenAIProvider(ModelProvider):
         self._require_api_key()
         import openai  # lazy
 
-        kwargs: dict[str, Any] = {"api_key": self._api_key, **self._client_kwargs()}
-        if self._base_url:
-            kwargs["base_url"] = self._base_url
-        return openai.AsyncOpenAI(**kwargs)
+        return openai.AsyncOpenAI(**self._client_kwargs())
 
     async def acomplete(self, prompt: str, **overrides: Any) -> str:
         client = self._get_async_client()
         if client is None:
             return await super().acomplete(prompt, **overrides)
         acreate = client.chat.completions.create
-        cfg = self._resolved(overrides)
-        messages = []
-        if cfg["system"]:
-            messages.append({"role": "system", "content": cfg["system"]})
-        messages.append({"role": "user", "content": prompt})
-        kwargs: dict[str, Any] = {
-            "model": self.model,
-            "messages": messages,
-            self._token_key(acreate): cfg["max_tokens"],
-            **self._sampling(overrides, acreate),
-        }
-        response = await self._acall_remembering(
-            acreate, kwargs, token_keys=("max_completion_tokens", "max_tokens")
-        )
+        kwargs = self._prompt_kwargs(acreate, prompt, overrides)
+        response = await self._acall_remembering(acreate, kwargs, token_keys=_TOKEN_KEYS)
         return self._finish(response)
 
     def _token_key(self, create: Any) -> str:
@@ -1611,25 +1582,21 @@ class OpenAIProvider(ModelProvider):
         return "max_tokens"
 
     def _request(self, prompt: str, overrides: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
-        cfg = self._resolved(overrides)
         create = self._get_client().chat.completions.create
-        messages = []
-        if cfg["system"]:
-            messages.append({"role": "system", "content": cfg["system"]})
-        messages.append({"role": "user", "content": prompt})
-        kwargs: dict[str, Any] = {
+        return create, self._prompt_kwargs(create, prompt, overrides)
+
+    def _prompt_kwargs(self, create: Any, prompt: str, overrides: dict[str, Any]) -> dict[str, Any]:
+        """The ``chat.completions.create`` keywords that send ``prompt`` as one user turn."""
+        cfg = self._resolved(overrides)
+        return {
             "model": self.model,
-            "messages": messages,
+            "messages": prompt_messages(prompt, cfg["system"]),
             self._token_key(create): cfg["max_tokens"],
             **self._sampling(overrides, create),
         }
-        return create, kwargs
 
     def _send(self, create: Any, kwargs: dict[str, Any]) -> str:
-        response = self._call_remembering(
-            create, kwargs, token_keys=("max_completion_tokens", "max_tokens")
-        )
-        return self._finish(response)
+        return self._finish(self._call_remembering(create, kwargs, token_keys=_TOKEN_KEYS))
 
     def complete(self, prompt: str, **overrides: Any) -> str:
         create, kwargs = self._request(prompt, overrides)
@@ -1649,11 +1616,7 @@ class OpenAIProvider(ModelProvider):
 
     def _finish(self, response: Any) -> str:
         """Check the finish reason, record usage, and return the text."""
-        usage = getattr(response, "usage", None)
-        if usage is not None:
-            self._record_usage(
-                getattr(usage, "prompt_tokens", 0), getattr(usage, "completion_tokens", 0)
-            )
+        self._record_reported(getattr(response, "usage", None), _CHAT_TOKENS)
         choice = response.choices[0]
         finish = getattr(choice, "finish_reason", None)
         message = choice.message
@@ -1682,8 +1645,7 @@ class OpenAIProvider(ModelProvider):
                 partial_text=content if isinstance(content, str) else "",
             )
         if content is None or (isinstance(content, str) and not content.strip()):
-            # Blank is empty too: "" graded by a judge is a non-answer scored
-            # as an answer.
+            # Blank is empty too: a judge would score "" as an answer.
             raise self._response_error(
                 EmptyResponseError, f"returned no text (finish_reason={finish})", stop_reason=finish
             )
@@ -1707,9 +1669,7 @@ class OpenAIProvider(ModelProvider):
         """
         create = self._get_client().chat.completions.create
         kwargs, model = self._respond_request(create, messages, tools, system, settings)
-        response = self._call_remembering(
-            create, kwargs, token_keys=("max_completion_tokens", "max_tokens")
-        )
+        response = self._call_remembering(create, kwargs, token_keys=_TOKEN_KEYS)
         return self._parse_response(response, model)
 
     async def arespond(
@@ -1725,16 +1685,12 @@ class OpenAIProvider(ModelProvider):
             return await super().arespond(messages, tools=tools, system=system, **settings)
         acreate = client.chat.completions.create
         kwargs, model = self._respond_request(acreate, messages, tools, system, settings)
-        response = await self._acall_remembering(
-            acreate, kwargs, token_keys=("max_completion_tokens", "max_tokens")
-        )
+        response = await self._acall_remembering(acreate, kwargs, token_keys=_TOKEN_KEYS)
         return self._parse_response(response, model)
 
     def tunable_settings(self) -> list[SettingSpec]:
         """``temperature``, unless the model rejects sampling parameters."""
-        if self._sampling_rejected or model_rejects_sampling(self.model):
-            return []
-        return [SettingSpec("temperature", bounds=(0.0, min(1.0, self.max_temperature)))]
+        return self._temperature_settings(min(1.0, self.max_temperature))
 
     def _respond_request(
         self,
@@ -1744,16 +1700,11 @@ class OpenAIProvider(ModelProvider):
         system: str | None,
         settings: Mapping[str, Any],
     ) -> tuple[dict[str, Any], str]:
-        rest = dict(settings)
-        model = rest.pop("model", None) or self.model
-        max_tokens = rest.pop("max_tokens", None)
-        sampling: dict[str, Any] = {
-            key: rest.pop(key) for key in ("temperature", "top_p") if key in rest
-        }
+        rest, model, max_tokens, sampling = self._split_settings(settings)
         kwargs: dict[str, Any] = {
             "model": model,
             "messages": openai_messages(messages, self.system if system is None else system),
-            self._token_key(create): self.max_tokens if max_tokens is None else max_tokens,
+            self._token_key(create): max_tokens,
             **self._sampling(sampling, create, model=model),
         }
         if tools:
@@ -1763,65 +1714,32 @@ class OpenAIProvider(ModelProvider):
 
     def _parse_response(self, response: Any, model: str) -> ModelResponse:
         """A Chat Completions response as a :class:`ModelResponse`, its usage recorded."""
-        usage = getattr(response, "usage", None)
-        recorded = None
-        if usage is not None:
-            recorded = self._record_usage(
-                getattr(usage, "prompt_tokens", 0),
-                getattr(usage, "completion_tokens", 0),
-                model=model,
-            )
-        choices = getattr(response, "choices", None) or []
-        if not choices:
-            raise self._response_error(ProviderResponseError, "returned no choices", usage=recorded)
-        choice = choices[0]
+        recorded = self._record_reported(
+            getattr(response, "usage", None), _CHAT_TOKENS, model=model
+        )
+        choice = self._first_choice(response, recorded)
         finish = getattr(choice, "finish_reason", None)
         message = getattr(choice, "message", None)
         content = getattr(message, "content", None)
         refusal = getattr(message, "refusal", None)
-        blocks: list[Any] = []
-        if isinstance(content, str) and content:
-            blocks.append(TextBlock(content))
-        elif isinstance(refusal, str) and refusal:
-            blocks.append(TextBlock(refusal))
-        for call in getattr(message, "tool_calls", None) or ():
-            function = getattr(call, "function", None) or getattr(call, "custom", None)
-            raw = getattr(function, "arguments", None)
-            if raw is None:
-                raw = getattr(function, "input", None)
-            blocks.append(
-                ToolUseBlock(
-                    id=str(getattr(call, "id", "")),
-                    name=str(getattr(function, "name", "")),
-                    arguments=parse_arguments(raw),
-                    raw=raw if isinstance(raw, str) else None,
-                )
-            )
-        has_calls = any(isinstance(block, ToolUseBlock) for block in blocks)
+        blocks = openai_reply_blocks(message)
         if isinstance(refusal, str) and refusal:
-            reason = "refusal"
-        elif has_calls and finish in (None, "stop"):
-            # Some OpenAI-compatible gateways report "stop" with tool calls.
-            reason = "tool_use"
-        elif finish is None:
-            reason = "end_turn"
+            reason: str | None = "refusal"
         else:
-            known = _OPENAI_FINISH_REASONS.get(finish) if isinstance(finish, str) else None
-            if known is None:
-                raise self._response_error(
-                    ProviderResponseError,
-                    f"stopped for a reason this version does not know (finish_reason={finish!r})",
-                    stop_reason=finish,
-                    partial_text=content if isinstance(content, str) else "",
-                    usage=recorded,
-                )
-            reason = known
-        answered = getattr(response, "model", None)
+            reason = chat_stop(_OPENAI_FINISH_REASONS, finish, blocks, normal="stop")
+        if reason is None:
+            raise self._response_error(
+                ProviderResponseError,
+                f"stopped for a reason this version does not know (finish_reason={finish!r})",
+                stop_reason=finish,
+                partial_text=content if isinstance(content, str) else "",
+                usage=recorded,
+            )
         return ModelResponse(
             tuple(blocks),
             reason,
             usage=recorded,
-            model=answered if isinstance(answered, str) and answered else model,
+            model=answered_model(getattr(response, "model", None), model),
             provider="openai",
         )
 
@@ -1861,33 +1779,30 @@ class AzureOpenAIProvider(OpenAIProvider):
         self._azure_endpoint = azure_endpoint or os.environ.get("AZURE_OPENAI_ENDPOINT")
         self._api_version = api_version or os.environ.get("OPENAI_API_VERSION")
 
+    def _client_kwargs(self) -> dict[str, Any]:
+        """The keywords both SDK clients are built with."""
+        kwargs: dict[str, Any] = {
+            "api_key": self._api_key,
+            "api_version": self._api_version,
+            **self._sdk_options(),
+        }
+        if self._azure_endpoint:
+            kwargs["azure_endpoint"] = self._azure_endpoint
+        return kwargs
+
     def _get_client(self) -> Any:
         if self._client is None:
             try:
                 import openai  # lazy
             except ImportError as exc:  # pragma: no cover
                 raise ImportError("AzureOpenAIProvider requires 'openai'") from exc
-            kwargs: dict[str, Any] = {
-                "api_key": self._api_key,
-                "api_version": self._api_version,
-                **self._client_kwargs(),
-            }
-            if self._azure_endpoint:
-                kwargs["azure_endpoint"] = self._azure_endpoint
-            self._client = openai.AzureOpenAI(**kwargs)
+            self._client = openai.AzureOpenAI(**self._client_kwargs())
         return self._client
 
     def _build_async_client(self) -> Any:
         import openai  # lazy
 
-        kwargs: dict[str, Any] = {
-            "api_key": self._api_key,
-            "api_version": self._api_version,
-            **self._client_kwargs(),
-        }
-        if self._azure_endpoint:
-            kwargs["azure_endpoint"] = self._azure_endpoint
-        return openai.AsyncAzureOpenAI(**kwargs)
+        return openai.AsyncAzureOpenAI(**self._client_kwargs())
 
 
 class _OpenAICompatibleProvider(OpenAIProvider):
@@ -2109,17 +2024,12 @@ class OpenAIResponsesProvider(OpenAIProvider):
         system: str | None,
         settings: Mapping[str, Any],
     ) -> tuple[dict[str, Any], str]:
-        rest = dict(settings)
-        model = rest.pop("model", None) or self.model
-        max_tokens = rest.pop("max_tokens", None)
+        rest, model, max_tokens, sampling = self._split_settings(settings)
         effort = rest.pop("effort", None)
-        sampling: dict[str, Any] = {
-            key: rest.pop(key) for key in ("temperature", "top_p") if key in rest
-        }
         kwargs: dict[str, Any] = {
             "model": model,
             "input": responses_input(messages),
-            "max_output_tokens": self.max_tokens if max_tokens is None else max_tokens,
+            "max_output_tokens": max_tokens,
             "store": bool(rest.pop("store", False)),
             **self._sampling(sampling, create, model=model),
         }
@@ -2129,11 +2039,7 @@ class OpenAIResponsesProvider(OpenAIProvider):
         if tools:
             kwargs["tools"] = [responses_tool(spec) for spec in tools]
         if effort is not None:
-            reasoning = rest.pop("reasoning", None)
-            rest["reasoning"] = {
-                **(dict(reasoning) if isinstance(reasoning, Mapping) else {}),
-                "effort": effort,
-            }
+            rest["reasoning"] = {**as_dict(rest.pop("reasoning", None)), "effort": effort}
         include = list(rest.pop("include", None) or ())
         if (
             not kwargs["store"]
@@ -2147,77 +2053,49 @@ class OpenAIResponsesProvider(OpenAIProvider):
         return kwargs, model
 
     def _parse_response(self, response: Any, model: str) -> ModelResponse:
-        """A Responses API response as a :class:`ModelResponse`, its usage recorded."""
-        usage = getattr(response, "usage", None)
-        recorded = None
-        if usage is not None:
-            # output_tokens already includes the reasoning tokens.
-            recorded = self._record_usage(
-                getattr(usage, "input_tokens", 0), getattr(usage, "output_tokens", 0), model=model
-            )
-        blocks: list[Any] = []
-        refused = False
-        for item in getattr(response, "output", None) or ():
-            payload = openai_item_json(item)
-            kind = payload.get("type")
-            if kind == "message":
-                parts = payload.get("content") or []
-                texts = [p.get("text", "") for p in parts if p.get("type") == "output_text"]
-                refusals = [p.get("refusal", "") for p in parts if p.get("type") == "refusal"]
-                refused = refused or bool(refusals)
-                blocks.append(TextBlock("".join(texts) or "".join(refusals), raw=payload))
-            elif kind == "function_call":
-                raw = payload.get("arguments")
-                blocks.append(
-                    ToolUseBlock(
-                        id=str(payload.get("call_id", "")),
-                        name=str(payload.get("name", "")),
-                        arguments=parse_arguments(raw),
-                        raw=payload,
-                    )
-                )
-            else:
-                # Reasoning and anything newer: kept, sent back, never shown.
-                blocks.append(RawBlock("openai_responses", payload))
-        text = "".join(b.text for b in blocks if isinstance(b, TextBlock))
+        """A Responses API response as a :class:`ModelResponse`, its usage recorded.
+
+        Its ``output_tokens`` already include the reasoning tokens.
+        """
+        recorded = self._record_reported(getattr(response, "usage", None), _IO_TOKENS, model=model)
+        items = [openai_item_json(item) for item in getattr(response, "output", None) or ()]
+        blocks = [responses_reply_block(item) for item in items]
+        refused = any(responses_refused(item) for item in items)
+        return ModelResponse(
+            tuple(blocks),
+            self._stop_reason(response, blocks, refused, recorded),
+            usage=recorded,
+            model=answered_model(getattr(response, "model", None), model),
+            provider="openai_responses",
+        )
+
+    def _stop_reason(
+        self, response: Any, blocks: list[Any], refused: bool, usage: TokenUsage | None
+    ) -> str:
+        """The response's stop reason, normalised; a failed or unknown status raises."""
         status = getattr(response, "status", None)
-        details = getattr(response, "incomplete_details", None)
-        cut = getattr(details, "reason", None)
+        cut = getattr(getattr(response, "incomplete_details", None), "reason", None)
         if status in (None, "completed"):
-            if refused:
-                reason = "refusal"
-            elif any(isinstance(block, ToolUseBlock) for block in blocks):
-                reason = "tool_use"
-            else:
-                reason = "end_turn"
-        elif status == "incomplete" and cut in _RESPONSES_INCOMPLETE:
-            reason = _RESPONSES_INCOMPLETE[cut]
-        elif status == "failed":
+            return "refusal" if refused else natural_stop(blocks)
+        if status == "incomplete" and cut in _RESPONSES_INCOMPLETE:
+            return _RESPONSES_INCOMPLETE[cut]
+        if status == "failed":
             error = getattr(response, "error", None)
             detail = getattr(error, "message", None) or getattr(error, "code", None) or "no detail"
             raise self._response_error(
                 ProviderResponseError,
                 f"failed ({detail})",
                 stop_reason=status,
-                partial_text=text,
-                usage=recorded,
+                partial_text=text_of(blocks),
+                usage=usage,
             )
-        else:
-            label = f"{status}, {cut}" if cut else str(status)
-            raise self._response_error(
-                ProviderResponseError,
-                f"returned a response this version does not handle (status={label})",
-                stop_reason=status,
-                partial_text=text,
-                usage=recorded,
-            )
-        answered = getattr(response, "model", None)
-        return ModelResponse(
-            tuple(blocks),
-            reason,
-            usage=recorded,
-            model=answered if isinstance(answered, str) and answered else model,
-            provider="openai_responses",
+        label = f"{status}, {cut}" if cut else str(status)
+        raise self._response_error(
+            ProviderResponseError,
+            f"returned a response this version does not handle (status={label})",
+            stop_reason=status,
+            partial_text=text_of(blocks),
+            usage=usage,
         )
 
 
@@ -2290,8 +2168,7 @@ class GeminiProvider(ModelProvider):
     """
 
     name = "gemini"
-    #: Thinking counts toward ``max_output_tokens``; Google's guidance for an
-    #: existing app with a lower limit is to raise it to 32,768.
+    #: Thinking counts toward ``max_output_tokens``; Google advises raising a lower limit to this.
     default_max_tokens = 32768
 
     def __init__(
@@ -2338,10 +2215,7 @@ class GeminiProvider(ModelProvider):
         config: dict[str, Any] = {"max_output_tokens": cfg["max_tokens"]}
         if cfg["system"]:
             config["system_instruction"] = cfg["system"]
-        if "temperature" in sampling:
-            config["temperature"] = sampling["temperature"]
-        if "top_p" in sampling:
-            config["top_p"] = sampling["top_p"]
+        config.update(sampling)
         return config
 
     def complete(self, prompt: str, **overrides: Any) -> str:
@@ -2458,10 +2332,7 @@ class GeminiProvider(ModelProvider):
                 partial_text=text,
             )
         if finish is not None and finish != "STOP":
-            # Allow-list, not block-list: Gemini keeps adding finish reasons
-            # (MALFORMED_FUNCTION_CALL, UNEXPECTED_TOOL_CALL, MALFORMED_RESPONSE,
-            # OTHER, ...) and each new one used to pass as a normal answer,
-            # partial text and all.
+            # Allow-list, not block-list: Gemini keeps adding finish reasons, none an answer.
             raise self._response_error(
                 ProviderResponseError,
                 f"did not finish normally (finish_reason={finish})",
@@ -2555,16 +2426,10 @@ class GeminiProvider(ModelProvider):
                 "GeminiProvider has tool calling only through the 'google-genai' package; "
                 "the legacy 'google-generativeai' package is installed"
             )
-        rest = dict(settings)
-        model = rest.pop("model", None) or self.model
-        max_tokens = rest.pop("max_tokens", None)
+        rest, model, max_tokens, sampling = self._split_settings(settings)
         thinking_level = rest.pop("thinking_level", None)
-        given = rest.pop("config", None)
-        sampling: dict[str, Any] = {
-            key: rest.pop(key) for key in ("temperature", "top_p") if key in rest
-        }
-        config: dict[str, Any] = dict(given) if isinstance(given, Mapping) else {}
-        config["max_output_tokens"] = self.max_tokens if max_tokens is None else max_tokens
+        config = as_dict(rest.pop("config", None))
+        config["max_output_tokens"] = max_tokens
         config.update(self._sampling(sampling, model=model))
         system = self.system if system is None else system
         if system:
@@ -2572,11 +2437,8 @@ class GeminiProvider(ModelProvider):
         if tools:
             config["tools"] = [{"function_declarations": [gemini_tool(spec) for spec in tools]}]
         if thinking_level is not None:
-            thinking = config.get("thinking_config")
-            config["thinking_config"] = {
-                **(dict(thinking) if isinstance(thinking, Mapping) else {}),
-                "thinking_level": thinking_level,
-            }
+            thinking = as_dict(config.get("thinking_config"))
+            config["thinking_config"] = {**thinking, "thinking_level": thinking_level}
         known = gemini_config_fields()
         unknown = sorted(key for key in rest if known is not None and key not in known)
         if unknown:
@@ -2592,16 +2454,8 @@ class GeminiProvider(ModelProvider):
         usage = getattr(response, "usage_metadata", None)
         recorded = None
         if usage is not None:
-            # Tool results sent back count as input; thinking counts as output.
-            recorded = self._record_usage(
-                token_count(getattr(usage, "prompt_token_count", 0))
-                + token_count(getattr(usage, "tool_use_prompt_token_count", 0)),
-                token_count(getattr(usage, "candidates_token_count", 0))
-                + token_count(getattr(usage, "thoughts_token_count", 0)),
-                model=model,
-            )
-        answered = getattr(response, "model_version", None)
-        answered = answered if isinstance(answered, str) and answered else model
+            recorded = self._record_usage(*gemini_tokens(usage), model=model)
+        answered = answered_model(getattr(response, "model_version", None), model)
         feedback = getattr(response, "prompt_feedback", None)
         blocked = enum_name(getattr(feedback, "block_reason", None))
         if blocked and blocked != "BLOCKED_REASON_UNSPECIFIED":
@@ -2613,45 +2467,28 @@ class GeminiProvider(ModelProvider):
                 ProviderResponseError, "returned no candidates", usage=recorded
             )
         candidate = candidates[0]
-        content = getattr(candidate, "content", None)
-        blocks: list[Any] = []
-        for part in getattr(content, "parts", None) or ():
-            payload = gemini_part_json(part)
-            call = payload.get("function_call")
-            if isinstance(call, Mapping):
-                call_id = call.get("id")
-                blocks.append(
-                    ToolUseBlock(
-                        # Not every backend numbers its calls; the harness needs an id.
-                        id=str(call_id) if call_id else f"gemini_call_{uuid.uuid4().hex[:16]}",
-                        name=str(call.get("name", "")),
-                        arguments=parse_arguments(call.get("args")),
-                        raw=payload,
-                    )
-                )
-            elif isinstance(payload.get("text"), str) and not payload.get("thought"):
-                blocks.append(TextBlock(payload["text"], raw=payload))
-            else:
-                # Thoughts, bare signatures, code execution: kept, never shown.
-                blocks.append(RawBlock("gemini", payload))
+        parts = getattr(getattr(candidate, "content", None), "parts", None) or ()
+        blocks = [gemini_reply_block(gemini_part_json(part)) for part in parts]
         finish = enum_name(getattr(candidate, "finish_reason", None))
-        has_calls = any(isinstance(block, ToolUseBlock) for block in blocks)
-        if finish in (None, "STOP", "FINISH_REASON_UNSPECIFIED"):
-            reason = "tool_use" if has_calls else "end_turn"
-        elif finish == "MAX_TOKENS":
-            reason = "max_tokens"
-        elif finish in _GEMINI_BLOCKED:
-            reason = "refusal"
-        else:
-            raise self._response_error(
-                ProviderResponseError,
-                f"did not finish normally (finish_reason={finish})",
-                stop_reason=finish,
-                partial_text="".join(b.text for b in blocks if isinstance(b, TextBlock)),
-                usage=recorded,
-            )
+        reason = self._stop_reason(finish, blocks, recorded)
         return ModelResponse(
             tuple(blocks), reason, usage=recorded, model=answered, provider="gemini"
+        )
+
+    def _stop_reason(self, finish: str | None, blocks: list[Any], usage: TokenUsage | None) -> str:
+        """A candidate's finish reason, normalised; one that means the call went wrong raises."""
+        if finish in (None, "STOP", "FINISH_REASON_UNSPECIFIED"):
+            return natural_stop(blocks)
+        if finish == "MAX_TOKENS":
+            return "max_tokens"
+        if finish in _GEMINI_BLOCKED:
+            return "refusal"
+        raise self._response_error(
+            ProviderResponseError,
+            f"did not finish normally (finish_reason={finish})",
+            stop_reason=finish,
+            partial_text=text_of(blocks),
+            usage=usage,
         )
 
 
@@ -2682,13 +2519,11 @@ class MistralProvider(ModelProvider):
     def _get_client(self) -> Any:
         if self._client is None:
             if not self._api_key:
-                # The SDK builds a client without a key and fails on the first
-                # request; say so before a run starts.
+                # The SDK would build a client without a key and fail on the first request.
                 raise ValueError(
                     "The 'mistral' provider needs an API key: set MISTRAL_API_KEY or pass api_key=."
                 )
-            # mistralai 2.x moved the client to ``mistralai.client``; 1.x has
-            # it at the top level.
+            # mistralai 2.x moved the client to ``mistralai.client``; 1.x has it at the top.
             try:
                 module = importlib.import_module("mistralai.client")
                 mistral_cls = module.Mistral
@@ -2709,22 +2544,14 @@ class MistralProvider(ModelProvider):
         cfg = self._resolved(overrides)
         sampling = self._sampling(overrides)
         client = self._get_client()
-        messages = []
-        if cfg["system"]:
-            messages.append({"role": "system", "content": cfg["system"]})
-        messages.append({"role": "user", "content": prompt})
         kwargs: dict[str, Any] = {
             "model": self.model,
-            "messages": messages,
+            "messages": prompt_messages(prompt, cfg["system"]),
             "max_tokens": cfg["max_tokens"],
             **sampling,
         }
         response = self._call_remembering(client.chat.complete, kwargs)
-        usage = getattr(response, "usage", None)
-        if usage is not None:
-            self._record_usage(
-                getattr(usage, "prompt_tokens", 0), getattr(usage, "completion_tokens", 0)
-            )
+        self._record_reported(getattr(response, "usage", None), _CHAT_TOKENS)
         choice = response.choices[0]
         content = getattr(choice.message, "content", None)
         # A reasoning model returns a list of chunks; only the text ones are the answer.
@@ -2791,9 +2618,7 @@ class MistralProvider(ModelProvider):
         Not ``effort``: which Mistral models take ``reasoning_effort`` is not
         something this module knows, and a guess would fail every call.
         """
-        if self._sampling_rejected or model_rejects_sampling(self.model):
-            return []
-        return [SettingSpec("temperature", bounds=(0.0, min(1.0, self.max_temperature)))]
+        return self._temperature_settings(min(1.0, self.max_temperature))
 
     def _respond_request(
         self,
@@ -2803,17 +2628,12 @@ class MistralProvider(ModelProvider):
         system: str | None,
         settings: Mapping[str, Any],
     ) -> tuple[dict[str, Any], str]:
-        rest = dict(settings)
-        model = rest.pop("model", None) or self.model
-        max_tokens = rest.pop("max_tokens", None)
+        rest, model, max_tokens, sampling = self._split_settings(settings)
         effort = rest.pop("effort", None)
-        sampling: dict[str, Any] = {
-            key: rest.pop(key) for key in ("temperature", "top_p") if key in rest
-        }
         kwargs: dict[str, Any] = {
             "model": model,
             "messages": mistral_messages(messages, self.system if system is None else system),
-            "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
+            "max_tokens": max_tokens,
             **self._sampling(sampling, create, model=model),
         }
         if tools:
@@ -2832,69 +2652,27 @@ class MistralProvider(ModelProvider):
 
     def _parse_response(self, response: Any, model: str) -> ModelResponse:
         """A chat completion as a :class:`ModelResponse`, its usage recorded."""
-        usage = getattr(response, "usage", None)
-        recorded = None
-        if usage is not None:
-            recorded = self._record_usage(
-                getattr(usage, "prompt_tokens", 0),
-                getattr(usage, "completion_tokens", 0),
-                model=model,
-            )
-        choices = getattr(response, "choices", None) or []
-        if not choices:
-            raise self._response_error(ProviderResponseError, "returned no choices", usage=recorded)
-        choice = choices[0]
+        recorded = self._record_reported(
+            getattr(response, "usage", None), _CHAT_TOKENS, model=model
+        )
+        choice = self._first_choice(response, recorded)
         finish = getattr(choice, "finish_reason", None)
-        message = getattr(choice, "message", None)
-        content = getattr(message, "content", None)
-        blocks: list[Any] = []
-        if isinstance(content, str):
-            if content:
-                blocks.append(TextBlock(content))
-        else:
-            for chunk in content or ():
-                payload = mistral_chunk_json(chunk)
-                if payload.get("type") == "text" and isinstance(payload.get("text"), str):
-                    blocks.append(TextBlock(payload["text"], raw=payload))
-                else:
-                    # Reasoning and anything newer: kept, sent back, never shown.
-                    blocks.append(RawBlock("mistral", payload))
-        for call in getattr(message, "tool_calls", None) or ():
-            function = getattr(call, "function", None)
-            raw = getattr(function, "arguments", None)
-            call_id = getattr(call, "id", None)
-            blocks.append(
-                ToolUseBlock(
-                    # A call always has an id here; one Mistral would accept.
-                    id=call_id if isinstance(call_id, str) and call_id else uuid.uuid4().hex[:9],
-                    name=str(getattr(function, "name", "")),
-                    arguments=parse_arguments(raw),
-                    raw=raw if isinstance(raw, str) else None,
-                )
+        blocks = mistral_reply_blocks(getattr(choice, "message", None))
+        reason = chat_stop(_MISTRAL_FINISH_REASONS, finish, blocks, normal="stop")
+        if reason is None:
+            # ``error`` among them: the generation itself went wrong.
+            raise self._response_error(
+                ProviderResponseError,
+                f"did not finish normally (finish_reason={finish!r})",
+                stop_reason=finish,
+                partial_text=text_of(blocks),
+                usage=recorded,
             )
-        has_calls = any(isinstance(block, ToolUseBlock) for block in blocks)
-        if has_calls and finish in (None, "stop"):
-            reason = "tool_use"
-        elif finish is None:
-            reason = "end_turn"
-        else:
-            known = _MISTRAL_FINISH_REASONS.get(finish) if isinstance(finish, str) else None
-            if known is None:
-                # ``error`` among them: the generation itself went wrong.
-                raise self._response_error(
-                    ProviderResponseError,
-                    f"did not finish normally (finish_reason={finish!r})",
-                    stop_reason=finish,
-                    partial_text="".join(b.text for b in blocks if isinstance(b, TextBlock)),
-                    usage=recorded,
-                )
-            reason = known
-        answered = getattr(response, "model", None)
         return ModelResponse(
             tuple(blocks),
             reason,
             usage=recorded,
-            model=answered if isinstance(answered, str) and answered else model,
+            model=answered_model(getattr(response, "model", None), model),
             provider="mistral",
         )
 
@@ -2967,26 +2745,19 @@ class CohereProvider(ModelProvider):
         cfg = self._resolved(overrides)
         sampling = self._sampling(overrides)
         client = self._get_client()
-        messages = []
-        if cfg["system"]:
-            messages.append({"role": "system", "content": cfg["system"]})
-        messages.append({"role": "user", "content": prompt})
         kwargs: dict[str, Any] = {
             "model": self.model,
-            "messages": messages,
+            "messages": prompt_messages(prompt, cfg["system"]),
             "max_tokens": cfg["max_tokens"],
             **sampling,
         }
         response = self._call_remembering(client.chat, kwargs)
         tokens = getattr(getattr(response, "usage", None), "tokens", None)
-        if tokens is not None:
-            self._record_usage(
-                getattr(tokens, "input_tokens", 0), getattr(tokens, "output_tokens", 0)
-            )
-        finish = getattr(response, "finish_reason", None)
+        self._record_reported(tokens, _IO_TOKENS)
+        finish = cohere_finish(response)
         return self._checked_text(
             join_text_blocks(getattr(response.message, "content", "") or ""),
-            finish if isinstance(finish, str) else enum_name(finish),
+            finish,
             truncated=("max_tokens",),
             failed=("error", "timeout"),
         )
@@ -3037,9 +2808,7 @@ class CohereProvider(ModelProvider):
 
     def tunable_settings(self) -> list[SettingSpec]:
         """``temperature``, unless the API has rejected sampling parameters."""
-        if self._sampling_rejected or model_rejects_sampling(self.model):
-            return []
-        return [SettingSpec("temperature", bounds=(0.0, self.max_temperature))]
+        return self._temperature_settings(self.max_temperature)
 
     def _respond_request(
         self,
@@ -3050,19 +2819,14 @@ class CohereProvider(ModelProvider):
         settings: Mapping[str, Any],
     ) -> tuple[dict[str, Any], str]:
         """The keywords for ``chat`` (read only for its signature), and the model."""
-        rest = dict(settings)
-        model = rest.pop("model", None) or self.model
-        max_tokens = rest.pop("max_tokens", None)
-        sampling: dict[str, Any] = {
-            key: rest.pop(key) for key in ("temperature", "top_p") if key in rest
-        }
+        rest, model, max_tokens, sampling = self._split_settings(settings)
         chosen = self._sampling(sampling, model=model)
         if "top_p" in chosen:
             chosen["p"] = chosen.pop("top_p")
         kwargs: dict[str, Any] = {
             "model": model,
             "messages": cohere_messages(messages, self.system if system is None else system),
-            "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
+            "max_tokens": max_tokens,
             **chosen,
         }
         if tools:
@@ -3075,80 +2839,35 @@ class CohereProvider(ModelProvider):
     def _parse_response(self, response: Any, model: str) -> ModelResponse:
         """A v2 chat response as a :class:`ModelResponse`, its usage recorded."""
         tokens = getattr(getattr(response, "usage", None), "tokens", None)
-        recorded = None
-        if tokens is not None:
-            recorded = self._record_usage(
-                getattr(tokens, "input_tokens", 0), getattr(tokens, "output_tokens", 0), model=model
-            )
-        message = getattr(response, "message", None)
-        blocks: list[Any] = []
-        for item in getattr(message, "content", None) or ():
-            payload = block_json(item)
-            if payload.get("type") == "text" and isinstance(payload.get("text"), str):
-                blocks.append(TextBlock(payload["text"], raw=payload))
-            else:
-                # Reasoning and anything newer: kept, sent back, never shown.
-                blocks.append(RawBlock("cohere", payload))
-        plan = getattr(message, "tool_plan", None)
-        if isinstance(plan, str) and plan:
-            blocks.append(RawBlock("cohere", {"tool_plan": plan}))
-        for call in getattr(message, "tool_calls", None) or ():
-            function = getattr(call, "function", None)
-            raw = getattr(function, "arguments", None)
-            call_id = getattr(call, "id", None)
-            blocks.append(
-                ToolUseBlock(
-                    id=(
-                        call_id
-                        if isinstance(call_id, str) and call_id
-                        else f"cohere_call_{uuid.uuid4().hex[:16]}"
-                    ),
-                    name=str(getattr(function, "name", None) or ""),
-                    arguments=parse_arguments(raw),
-                    raw=raw if isinstance(raw, str) else None,
-                )
-            )
-        citations = getattr(message, "citations", None)
-        if citations:
-            blocks.append(RawBlock("cohere", {"citations": [block_json(c) for c in citations]}))
-        finish = getattr(response, "finish_reason", None)
-        finish = finish if isinstance(finish, str) else enum_name(finish)
+        recorded = self._record_reported(tokens, _IO_TOKENS, model=model)
+        blocks = cohere_reply_blocks(getattr(response, "message", None))
+        finish = cohere_finish(response)
         key = finish.upper() if isinstance(finish, str) else None
-        has_calls = any(isinstance(block, ToolUseBlock) for block in blocks)
-        if has_calls and key in (None, "COMPLETE"):
-            reason = "tool_use"
-        elif key is None:
-            reason = "end_turn"
-        else:
-            known = _COHERE_FINISH_REASONS.get(key)
-            if known is None:
-                # ``ERROR`` and ``TIMEOUT`` among them: the generation went wrong.
-                raise self._response_error(
-                    ProviderResponseError,
-                    f"did not finish normally (finish_reason={finish!r})",
-                    stop_reason=finish,
-                    partial_text="".join(b.text for b in blocks if isinstance(b, TextBlock)),
-                    usage=recorded,
-                )
-            reason = known
+        reason = chat_stop(_COHERE_FINISH_REASONS, key, blocks, normal="COMPLETE")
+        if reason is None:
+            # ``ERROR`` and ``TIMEOUT`` among them: the generation went wrong.
+            raise self._response_error(
+                ProviderResponseError,
+                f"did not finish normally (finish_reason={finish!r})",
+                stop_reason=finish,
+                partial_text=text_of(blocks),
+                usage=recorded,
+            )
         return ModelResponse(tuple(blocks), reason, usage=recorded, model=model, provider="cohere")
 
 
 # -- Mistral and Cohere wire formats -----------------------------------------------
 
-#: Mistral finish reasons, normalised. ``error`` is left out on purpose: it
-#: raises. ``content_filter`` is not in the current SDK's list, but
-#: :meth:`MistralProvider.complete` has always treated it as a refusal.
+#: Mistral finish reasons, normalised; ``error`` is left out, as it raises.
 _MISTRAL_FINISH_REASONS: dict[str, str] = {
     "stop": "end_turn",
     "tool_calls": "tool_use",
     "length": "max_tokens",
     "model_length": "context_window_exceeded",
-    "content_filter": "refusal",
+    "content_filter": "refusal",  # not in the current SDK's list; always a refusal here
 }
 
-#: Cohere v2 finish reasons, normalised. ``ERROR`` and ``TIMEOUT`` are left
-#: out on purpose: they raise.
+#: Cohere v2 finish reasons, normalised; ``ERROR`` and ``TIMEOUT`` are left out, as they raise.
 _COHERE_FINISH_REASONS: dict[str, str] = {
     "COMPLETE": "end_turn",
     "TOOL_CALL": "tool_use",
@@ -3156,8 +2875,7 @@ _COHERE_FINISH_REASONS: dict[str, str] = {
     "MAX_TOKENS": "max_tokens",
 }
 
-#: A tool-call id as Mistral writes it. Its API has been known to refuse ids
-#: of any other form (other client libraries rewrite them the same way).
+#: A tool-call id as Mistral writes it; its API has been known to refuse any other form.
 _MISTRAL_CALL_ID = re.compile(r"[A-Za-z0-9]{9}")
 
 _BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
@@ -3219,61 +2937,46 @@ def mistral_messages(messages: Sequence[Message], system: str | None) -> list[di
     """
     ids = mistral_call_ids(messages)
     names = {call.id: call.name for message in messages for call in message.tool_calls}
-    out: list[dict[str, Any]] = []
-    if system:
-        out.append({"role": "system", "content": system})
+    out = system_messages(system)
     for message in messages:
-        mistral_turn = message.provider == "mistral"
         if message.role == "assistant":
-            chunks: list[dict[str, Any]] = []
-            for block in message.content:
-                if isinstance(block, TextBlock):
-                    if mistral_turn and isinstance(block.raw, Mapping):
-                        chunks.append(dict(block.raw))
-                    elif block.text:
-                        chunks.append({"type": "text", "text": block.text})
-                elif isinstance(block, RawBlock) and block.provider == "mistral":
-                    if isinstance(block.payload, Mapping):
-                        chunks.append(dict(block.payload))
-            calls = [
-                {
-                    "id": ids[call.id],
-                    "type": "function",
-                    "function": {
-                        "name": call.name,
-                        "arguments": (
-                            call.raw
-                            if mistral_turn and isinstance(call.raw, str)
-                            else json.dumps(dict(call.arguments), ensure_ascii=False)
-                        ),
-                    },
-                }
-                for call in message.tool_calls
-            ]
-            content: Any = chunks
-            if all(chunk.get("type") == "text" for chunk in chunks):
-                content = "".join(str(chunk.get("text", "")) for chunk in chunks)
-            item: dict[str, Any] = {
-                "role": "assistant",
-                "content": content or (None if calls else ""),
-            }
-            if calls:
-                item["tool_calls"] = calls
-            out.append(item)
+            out.append(mistral_assistant(message, ids))
             continue
-        for result in message.tool_results:
-            answer: dict[str, Any] = {
-                "role": "tool",
-                "tool_call_id": ids[result.tool_use_id],
-                "content": result.content,
-            }
-            if result.tool_use_id in names:
-                answer["name"] = names[result.tool_use_id]
-            out.append(answer)
-        text = message.text
-        if text:
-            out.append({"role": "user", "content": text})
+        results = [mistral_tool_result(result, ids, names) for result in message.tool_results]
+        out.extend(user_messages(results, message))
     return out
+
+
+def mistral_assistant(message: Message, ids: Mapping[str, str]) -> dict[str, Any]:
+    """An assistant turn for Mistral: its content as text, or as chunks when it has reasoning."""
+    mistral_turn = message.provider == "mistral"
+    chunks: list[dict[str, Any]] = []
+    for block in message.content:
+        if isinstance(block, TextBlock):
+            part = text_part(block, mistral_turn)
+            if part is not None:
+                chunks.append(part)
+        elif isinstance(block, RawBlock) and block.provider == "mistral":
+            if isinstance(block.payload, Mapping):
+                chunks.append(dict(block.payload))
+    content: Any = chunks
+    if all(chunk.get("type") == "text" for chunk in chunks):
+        content = "".join(str(chunk.get("text", "")) for chunk in chunks)
+    return assistant_message(content, chat_tool_calls(message, mistral_turn, ids))
+
+
+def mistral_tool_result(
+    result: ToolResultBlock, ids: Mapping[str, str], names: Mapping[str, str]
+) -> dict[str, Any]:
+    """A tool result as a Mistral ``role: "tool"`` message, naming its call where known."""
+    answer: dict[str, Any] = {
+        "role": "tool",
+        "tool_call_id": ids[result.tool_use_id],
+        "content": result.content,
+    }
+    if result.tool_use_id in names:
+        answer["name"] = names[result.tool_use_id]
+    return answer
 
 
 def cohere_tool(spec: ToolSpec) -> dict[str, Any]:
@@ -3298,68 +3001,62 @@ def cohere_messages(messages: Sequence[Message], system: str | None) -> list[dic
     text. Each tool result becomes a ``role: "tool"`` message holding one text
     block, ahead of any user text in the same turn.
     """
-    out: list[dict[str, Any]] = []
-    if system:
-        out.append({"role": "system", "content": system})
+    out = system_messages(system)
     for message in messages:
-        cohere_turn = message.provider == "cohere"
         if message.role == "assistant":
-            item: dict[str, Any] = {"role": "assistant"}
-            content: list[dict[str, Any]] = []
-            for block in message.content:
-                if isinstance(block, TextBlock):
-                    if cohere_turn and isinstance(block.raw, Mapping):
-                        content.append(dict(block.raw))
-                    elif block.text:
-                        content.append({"type": "text", "text": block.text})
-                elif isinstance(block, RawBlock) and block.provider == "cohere":
-                    payload = dict(block.payload) if isinstance(block.payload, Mapping) else {}
-                    if "type" in payload:
-                        content.append(payload)
-                    elif "tool_plan" in payload:
-                        item["tool_plan"] = payload["tool_plan"]
-                    elif "citations" in payload:
-                        item["citations"] = payload["citations"]
-            calls = [
-                {
-                    "id": call.id,
-                    "type": "function",
-                    "function": {
-                        "name": call.name,
-                        "arguments": (
-                            call.raw
-                            if cohere_turn and isinstance(call.raw, str)
-                            else json.dumps(dict(call.arguments), ensure_ascii=False)
-                        ),
-                    },
-                }
-                for call in message.tool_calls
-            ]
-            if calls and not cohere_turn and "tool_plan" not in item:
-                plan = "".join(c["text"] for c in content if c.get("type") == "text")
-                content = [c for c in content if c.get("type") != "text"]
-                if plan:
-                    item["tool_plan"] = plan
-            if content:
-                item["content"] = content
-            elif not calls and "tool_plan" not in item:
-                item["content"] = ""
-            if calls:
-                item["tool_calls"] = calls
-            out.append(item)
+            out.append(cohere_assistant(message))
             continue
-        for result in message.tool_results:
-            out.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": result.tool_use_id,
-                    "content": [{"type": "text", "text": result.content}],
-                }
-            )
-        text = message.text
-        if text:
-            out.append({"role": "user", "content": text})
+        results = [cohere_tool_result(result) for result in message.tool_results]
+        out.extend(user_messages(results, message))
     return out
+
+
+def cohere_assistant(message: Message) -> dict[str, Any]:
+    """An assistant turn for Cohere; another provider's text before its calls is the plan."""
+    cohere_turn = message.provider == "cohere"
+    item: dict[str, Any] = {"role": "assistant"}
+    content = cohere_content(message, cohere_turn, item)
+    calls = chat_tool_calls(message, cohere_turn)
+    if calls and not cohere_turn and "tool_plan" not in item:
+        plan = "".join(c["text"] for c in content if c.get("type") == "text")
+        content = [c for c in content if c.get("type") != "text"]
+        if plan:
+            item["tool_plan"] = plan
+    if content:
+        item["content"] = content
+    elif not calls and "tool_plan" not in item:
+        item["content"] = ""
+    if calls:
+        item["tool_calls"] = calls
+    return item
+
+
+def cohere_content(message: Message, cohere_turn: bool, item: dict[str, Any]) -> list[Any]:
+    """A turn's content blocks for Cohere; a kept ``tool_plan`` or ``citations`` go on ``item``."""
+    content: list[Any] = []
+    for block in message.content:
+        if isinstance(block, TextBlock):
+            part = text_part(block, cohere_turn)
+            if part is not None:
+                content.append(part)
+        elif isinstance(block, RawBlock) and block.provider == "cohere":
+            payload = as_dict(block.payload)
+            if "type" in payload:
+                content.append(payload)
+            elif "tool_plan" in payload:
+                item["tool_plan"] = payload["tool_plan"]
+            elif "citations" in payload:
+                item["citations"] = payload["citations"]
+    return content
+
+
+def cohere_tool_result(result: ToolResultBlock) -> dict[str, Any]:
+    """A tool result as a Cohere ``role: "tool"`` message holding one text block."""
+    return {
+        "role": "tool",
+        "tool_call_id": result.tool_use_id,
+        "content": [{"type": "text", "text": result.content}],
+    }
 
 
 def cohere_chat_signature(client: Any) -> Any:
@@ -3393,13 +3090,10 @@ def cohere_pass_through(chat: Any, settings: Mapping[str, Any], kwargs: dict[str
     given = settings.get("request_options")
     if not isinstance(given, Mapping) and not extra:
         return
-    options: dict[str, Any] = dict(given) if isinstance(given, Mapping) else {}
+    options = as_dict(given)
     if extra:
-        body = options.get("additional_body_parameters")
-        options["additional_body_parameters"] = {
-            **(dict(body) if isinstance(body, Mapping) else {}),
-            **extra,
-        }
+        body = as_dict(options.get("additional_body_parameters"))
+        options["additional_body_parameters"] = {**body, **extra}
     kwargs["request_options"] = options
 
 
@@ -3417,6 +3111,12 @@ class BedrockProvider(ModelProvider):
 
     :meth:`respond` sends tools in ``toolConfig``. boto3 has no async client,
     so :meth:`arespond` runs :meth:`respond` on a worker thread.
+
+    The default model is Claude Opus 5.5 through the global cross-region
+    inference profile, as Anthropic's Bedrock model table lists it. Current
+    models cannot be invoked by bare model id (on-demand throughput is
+    refused), so the id carries a profile prefix; use ``us.``, ``eu.`` and so
+    on in place of ``global.`` to pin a geography.
 
     Args:
         sdk_max_retries: Retries botocore itself makes (default ``0``, so its
@@ -3455,8 +3155,7 @@ class BedrockProvider(ModelProvider):
                 options["read_timeout"] = self.timeout
                 options["connect_timeout"] = min(self.timeout, 60.0)
             if self._sdk_max_retries is not None:
-                # `total_max_attempts` counts the first request, unlike the
-                # legacy-mode `max_attempts`.
+                # Unlike legacy mode's `max_attempts`, this counts the first request.
                 options["retries"] = {
                     "total_max_attempts": self._sdk_max_retries + 1,
                     "mode": "standard",
@@ -3466,9 +3165,7 @@ class BedrockProvider(ModelProvider):
                 config_cls = importlib.import_module("botocore.config").Config
                 client_kwargs["config"] = config_cls(**options)
             if not os.environ.get("AWS_BEARER_TOKEN_BEDROCK"):
-                # boto3 builds a client without credentials and fails on the
-                # first request; resolve them now (environment, profile, SSO,
-                # container or instance role) so a run stops before it starts.
+                # boto3 would build a client without credentials and fail on the first request.
                 if boto3.Session().get_credentials() is None:
                     raise ValueError(
                         "The 'bedrock' provider found no AWS credentials: set "
@@ -3482,15 +3179,10 @@ class BedrockProvider(ModelProvider):
         cfg = self._resolved(overrides)
         sampling = self._sampling(overrides)
         client = self._get_client()
-        inference_config: dict[str, Any] = {"maxTokens": cfg["max_tokens"]}
-        if "temperature" in sampling:
-            inference_config["temperature"] = sampling["temperature"]
-        if "top_p" in sampling:
-            inference_config["topP"] = sampling["top_p"]
         kwargs: dict[str, Any] = {
             "modelId": self.model,
             "messages": [{"role": "user", "content": [{"text": prompt}]}],
-            "inferenceConfig": inference_config,
+            "inferenceConfig": {"maxTokens": cfg["max_tokens"], **bedrock_sampling(sampling)},
         }
         if cfg["system"]:
             kwargs["system"] = [{"text": cfg["system"]}]
@@ -3584,9 +3276,7 @@ class BedrockProvider(ModelProvider):
         levels = bedrock_effort_levels(self.model)
         if levels:
             return [SettingSpec("effort", candidates=levels)]
-        if self._sampling_rejected or model_rejects_sampling(self.model):
-            return []
-        return [SettingSpec("temperature", bounds=(0.0, self.max_temperature))]
+        return self._temperature_settings(self.max_temperature)
 
     def _respond_request(
         self,
@@ -3596,28 +3286,18 @@ class BedrockProvider(ModelProvider):
         system: str | None,
         settings: Mapping[str, Any],
     ) -> tuple[dict[str, Any], str]:
-        rest = dict(settings)
-        own = sorted(key for key in rest if key in _BEDROCK_OWN_FIELDS)
+        own = sorted(key for key in settings if key in _BEDROCK_OWN_FIELDS)
         if own:
             raise ValueError(
                 f"BedrockProvider.respond builds {', '.join(own)} itself; pass the model as "
                 "model= and the tools as tools="
             )
-        model = rest.pop("model", None) or self.model
-        max_tokens = rest.pop("max_tokens", None)
+        rest, model, max_tokens, sampling = self._split_settings(settings)
         effort = rest.pop("effort", None)
-        sampling: dict[str, Any] = {
-            key: rest.pop(key) for key in ("temperature", "top_p") if key in rest
-        }
-        given = rest.pop("inferenceConfig", None)
-        inference: dict[str, Any] = dict(given) if isinstance(given, Mapping) else {}
-        if max_tokens is not None or "maxTokens" not in inference:
-            inference["maxTokens"] = self.max_tokens if max_tokens is None else max_tokens
-        chosen = self._sampling(sampling, model=model)
-        if "temperature" in chosen:
-            inference["temperature"] = chosen["temperature"]
-        if "top_p" in chosen:
-            inference["topP"] = chosen["top_p"]
+        inference = as_dict(rest.pop("inferenceConfig", None))
+        if settings.get("max_tokens") is not None or "maxTokens" not in inference:
+            inference["maxTokens"] = max_tokens
+        inference.update(bedrock_sampling(self._sampling(sampling, model=model)))
         kwargs: dict[str, Any] = {
             "modelId": model,
             "messages": bedrock_messages(messages, model),
@@ -3629,11 +3309,7 @@ class BedrockProvider(ModelProvider):
         if tools:
             kwargs["toolConfig"] = {"tools": [bedrock_tool(spec) for spec in tools]}
         if effort is not None:
-            config = rest.pop("outputConfig", None)
-            rest["outputConfig"] = {
-                **(dict(config) if isinstance(config, Mapping) else {}),
-                "effort": effort,
-            }
+            rest["outputConfig"] = {**as_dict(rest.pop("outputConfig", None)), "effort": effort}
         known = bedrock_request_fields(client)
         unknown = sorted(key for key in rest if known is not None and key not in known)
         if unknown:
@@ -3655,48 +3331,25 @@ class BedrockProvider(ModelProvider):
             recorded = self._record_usage(
                 usage.get("inputTokens", 0), usage.get("outputTokens", 0), model=model
             )
-        output = response.get("output")
-        message = output.get("message") if isinstance(output, Mapping) else None
-        content = message.get("content") if isinstance(message, Mapping) else None
-        blocks: list[Any] = []
-        for item in content or ():
-            if not isinstance(item, Mapping):
-                continue
-            payload = bedrock_json(item)
-            use = payload.get("toolUse")
-            if isinstance(payload.get("text"), str):
-                blocks.append(TextBlock(payload["text"], raw=payload))
-            elif isinstance(use, Mapping) and use.get("type") is None:
-                blocks.append(
-                    ToolUseBlock(
-                        id=str(use.get("toolUseId", "")),
-                        name=str(use.get("name", "")),
-                        arguments=parse_arguments(use.get("input")),
-                        raw=payload,
-                    )
-                )
-            else:
-                # Reasoning, server-tool calls and their results: kept, never shown.
-                blocks.append(RawBlock("bedrock", payload))
+        content = converse_content(response)
+        blocks = [
+            bedrock_reply_block(bedrock_json(item)) for item in content if isinstance(item, Mapping)
+        ]
         stop = response.get("stopReason")
-        if stop is None:
-            reason = "tool_use" if any(isinstance(b, ToolUseBlock) for b in blocks) else "end_turn"
-        else:
-            known = _BEDROCK_STOP_REASONS.get(stop) if isinstance(stop, str) else None
-            if known is None:
-                detail = (
-                    "did not produce a usable turn"
-                    if stop in ("malformed_model_output", "malformed_tool_use")
-                    else "stopped for a reason this version does not know"
-                )
-                raise self._response_error(
-                    ProviderResponseError,
-                    f"{detail} (stopReason={stop!r})",
-                    stop_reason=stop,
-                    partial_text="".join(b.text for b in blocks if isinstance(b, TextBlock)),
-                    usage=recorded,
-                )
-            reason = known
+        reason = natural_stop(blocks) if stop is None else known_stop(_BEDROCK_STOP_REASONS, stop)
+        if reason is None:
+            detail = (
+                "did not produce a usable turn"
+                if stop in ("malformed_model_output", "malformed_tool_use")
+                else "stopped for a reason this version does not know"
+            )
+            raise self._response_error(
+                ProviderResponseError,
+                f"{detail} (stopReason={stop!r})",
+                stop_reason=stop,
+                partial_text=text_of(blocks),
+                usage=recorded,
+            )
         return ModelResponse(tuple(blocks), reason, usage=recorded, model=model, provider="bedrock")
 
 
@@ -3742,8 +3395,7 @@ class HuggingFaceProvider(ModelProvider):
         self._async_client = async_client
 
     def _client_kwargs(self) -> dict[str, Any]:
-        # No ``model``: a client bound to one sends it in place of the model a
-        # request names.
+        """The client keywords; no ``model``, which would replace the model a request names."""
         kwargs: dict[str, Any] = {"token": self._api_key}
         if self.timeout is not None:
             kwargs["timeout"] = self.timeout
@@ -3772,19 +3424,12 @@ class HuggingFaceProvider(ModelProvider):
         cfg = self._resolved(overrides)
         client = self._get_client()
         sampling = self._sampling(overrides, client.chat_completion)
-        messages = []
-        if cfg["system"]:
-            messages.append({"role": "system", "content": cfg["system"]})
-        messages.append({"role": "user", "content": prompt})
+        messages = prompt_messages(prompt, cfg["system"])
         kwargs: dict[str, Any] = {"model": self.model, "max_tokens": cfg["max_tokens"], **sampling}
         response = self._call_remembering(
             lambda **kw: client.chat_completion(messages, **kw), kwargs
         )
-        usage = getattr(response, "usage", None)
-        if usage is not None:
-            self._record_usage(
-                getattr(usage, "prompt_tokens", 0), getattr(usage, "completion_tokens", 0)
-            )
+        self._record_reported(getattr(response, "usage", None), _CHAT_TOKENS)
         choice = response.choices[0]
         return self._checked_text(
             getattr(choice.message, "content", None),
@@ -3838,9 +3483,7 @@ class HuggingFaceProvider(ModelProvider):
 
     def tunable_settings(self) -> list[SettingSpec]:
         """``temperature``, unless the model rejects sampling parameters."""
-        if self._sampling_rejected or model_rejects_sampling(self.model):
-            return []
-        return [SettingSpec("temperature", bounds=(0.0, min(1.0, self.max_temperature)))]
+        return self._temperature_settings(min(1.0, self.max_temperature))
 
     def _respond_request(
         self,
@@ -3850,17 +3493,12 @@ class HuggingFaceProvider(ModelProvider):
         system: str | None,
         settings: Mapping[str, Any],
     ) -> tuple[dict[str, Any], str]:
-        rest = dict(settings)
-        model = rest.pop("model", None) or self.model
-        max_tokens = rest.pop("max_tokens", None)
-        sampling: dict[str, Any] = {
-            key: rest.pop(key) for key in ("temperature", "top_p") if key in rest
-        }
+        rest, model, max_tokens, sampling = self._split_settings(settings)
         system = self.system if system is None else system
         kwargs: dict[str, Any] = {
             "messages": openai_messages(messages, system, wire="huggingface"),
             "model": model,
-            "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
+            "max_tokens": max_tokens,
             **self._sampling(sampling, create, model=model),
         }
         if tools:
@@ -3871,46 +3509,19 @@ class HuggingFaceProvider(ModelProvider):
 
     def _parse_response(self, response: Any, model: str) -> ModelResponse:
         """A chat completion response as a :class:`ModelResponse`, its usage recorded."""
-        usage = getattr(response, "usage", None)
-        recorded = None
-        if usage is not None:
-            recorded = self._record_usage(
-                getattr(usage, "prompt_tokens", 0),
-                getattr(usage, "completion_tokens", 0),
-                model=model,
-            )
-        choices = getattr(response, "choices", None) or []
-        if not choices:
-            raise self._response_error(ProviderResponseError, "returned no choices", usage=recorded)
-        choice = choices[0]
+        recorded = self._record_reported(
+            getattr(response, "usage", None), _CHAT_TOKENS, model=model
+        )
+        choice = self._first_choice(response, recorded)
         finish = getattr(choice, "finish_reason", None)
         message = getattr(choice, "message", None)
         content = getattr(message, "content", None)
-        blocks: list[Any] = []
-        if isinstance(content, str) and content:
-            blocks.append(TextBlock(content))
-        seen: set[str] = set()
-        for call in getattr(message, "tool_calls", None) or ():
-            function = getattr(call, "function", None)
-            raw = getattr(function, "arguments", None)
-            call_id = getattr(call, "id", None)
-            if not isinstance(call_id, str) or not call_id or call_id in seen:
-                call_id = f"hf_call_{uuid.uuid4().hex[:16]}"
-            seen.add(call_id)
-            blocks.append(
-                ToolUseBlock(
-                    id=call_id,
-                    name=str(getattr(function, "name", "") or ""),
-                    # Some servers send the arguments as an object, not JSON text.
-                    arguments=parse_arguments(raw),
-                    raw=raw if isinstance(raw, str) else None,
-                )
-            )
-        has_calls = any(isinstance(block, ToolUseBlock) for block in blocks)
-        known = _HUGGINGFACE_FINISH_REASONS.get(finish) if isinstance(finish, str) else None
+        blocks = huggingface_reply_blocks(message)
         if finish is None:
-            reason = "tool_use" if has_calls else "end_turn"
-        elif known is None:
+            reason: str | None = natural_stop(blocks)
+        else:
+            reason = known_stop(_HUGGINGFACE_FINISH_REASONS, finish)
+        if reason is None:
             raise self._response_error(
                 ProviderResponseError,
                 f"stopped for a reason this version does not know (finish_reason={finish!r})",
@@ -3918,17 +3529,14 @@ class HuggingFaceProvider(ModelProvider):
                 partial_text=content if isinstance(content, str) else "",
                 usage=recorded,
             )
-        elif has_calls and known == "end_turn":
+        if reason == "end_turn" and has_tool_use(blocks):
             # Text Generation Inference reports "eos_token" (or "stop") with tool calls.
             reason = "tool_use"
-        else:
-            reason = known
-        answered = getattr(response, "model", None)
         return ModelResponse(
             tuple(blocks),
             reason,
             usage=recorded,
-            model=answered if isinstance(answered, str) and answered else model,
+            model=answered_model(getattr(response, "model", None), model),
             provider="huggingface",
         )
 
@@ -4003,23 +3611,284 @@ def join_text_blocks(content: Any) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, dict):
-                kind = block.get("type")
-                text = block.get("text")
-            else:
-                kind = getattr(block, "type", None)
-                text = getattr(block, "text", None)
-            if kind is not None and kind != "text":
-                continue
-            if isinstance(text, str):
-                parts.append(text)
-        return "".join(parts)
+        return "".join(answer_text(block) for block in content)
     return str(content)
 
 
+def answer_text(block: Any) -> str:
+    """A block's text if it is part of the answer (see :func:`join_text_blocks`), else ``""``."""
+    if isinstance(block, dict):
+        kind, text = block.get("type"), block.get("text")
+    else:
+        kind, text = getattr(block, "type", None), getattr(block, "text", None)
+    if kind is not None and kind != "text":
+        return ""
+    return text if isinstance(text, str) else ""
+
+
+# -- reading a reply ---------------------------------------------------------------
+
+
+def has_tool_use(blocks: Sequence[Any]) -> bool:
+    """Whether the model called a tool in these blocks."""
+    return any(isinstance(block, ToolUseBlock) for block in blocks)
+
+
+def natural_stop(blocks: Sequence[Any]) -> str:
+    """The stop reason of a turn that ended by itself: ``tool_use`` if it called a tool."""
+    return "tool_use" if has_tool_use(blocks) else "end_turn"
+
+
+def known_stop(table: Mapping[str, str], stop: Any) -> str | None:
+    """``stop`` normalised by ``table``; ``None`` for a reason it does not know."""
+    return table.get(stop) if isinstance(stop, str) else None
+
+
+def chat_stop(
+    table: Mapping[str, str], finish: Any, blocks: Sequence[Any], normal: str
+) -> str | None:
+    """A chat turn's finish reason, normalised by ``table``; ``None`` when it is unknown.
+
+    A turn that called a tool and gave no reason, or the ``normal`` one, is a
+    ``tool_use``: some OpenAI-compatible gateways report ``stop`` with tool calls.
+    """
+    if finish is None:
+        return natural_stop(blocks)
+    if finish == normal and has_tool_use(blocks):
+        return "tool_use"
+    return known_stop(table, finish)
+
+
+def text_of(blocks: Sequence[Any]) -> str:
+    """The text blocks among ``blocks``, joined."""
+    return "".join(block.text for block in blocks if isinstance(block, TextBlock))
+
+
+def answered_model(answered: Any, model: str) -> str:
+    """The model a response says answered, or ``model`` when it names none."""
+    return answered if isinstance(answered, str) and answered else model
+
+
+def function_call_block(call_id: str, name: str, raw: Any) -> ToolUseBlock:
+    """A Chat Completions style call; its arguments are kept to send back only as JSON text."""
+    return ToolUseBlock(
+        id=call_id,
+        name=name,
+        arguments=parse_arguments(raw),
+        raw=raw if isinstance(raw, str) else None,
+    )
+
+
+def text_or_raw(payload: dict[str, Any], provider: str) -> TextBlock | RawBlock:
+    """A ``text`` content block as text; reasoning and anything newer kept, never shown."""
+    if payload.get("type") == "text" and isinstance(payload.get("text"), str):
+        return TextBlock(payload["text"], raw=payload)
+    return RawBlock(provider, payload)
+
+
+def anthropic_reply_block(payload: dict[str, Any]) -> Any:
+    """A Messages API content block, as the JSON the API sent for it."""
+    if payload.get("type") == "tool_use":
+        return ToolUseBlock(
+            id=str(payload.get("id", "")),
+            name=str(payload.get("name", "")),
+            arguments=parse_arguments(payload.get("input")),
+            raw=payload,
+        )
+    return text_or_raw(payload, "anthropic")
+
+
+def openai_reply_blocks(message: Any) -> list[Any]:
+    """A Chat Completions message as blocks: its text, or else its refusal, then its calls."""
+    content = getattr(message, "content", None)
+    refusal = getattr(message, "refusal", None)
+    blocks: list[Any] = []
+    if isinstance(content, str) and content:
+        blocks.append(TextBlock(content))
+    elif isinstance(refusal, str) and refusal:
+        blocks.append(TextBlock(refusal))
+    blocks.extend(openai_tool_use(call) for call in getattr(message, "tool_calls", None) or ())
+    return blocks
+
+
+def openai_tool_use(call: Any) -> ToolUseBlock:
+    """A Chat Completions tool call; a custom tool's call carries ``input``, not ``arguments``."""
+    function = getattr(call, "function", None) or getattr(call, "custom", None)
+    raw = getattr(function, "arguments", None)
+    if raw is None:
+        raw = getattr(function, "input", None)
+    return function_call_block(
+        str(getattr(call, "id", "")), str(getattr(function, "name", "")), raw
+    )
+
+
+def responses_reply_block(payload: dict[str, Any]) -> Any:
+    """A Responses API output item; reasoning and anything newer kept, sent back, never shown."""
+    kind = payload.get("type")
+    if kind == "message":
+        parts = payload.get("content") or []
+        texts = [p.get("text", "") for p in parts if p.get("type") == "output_text"]
+        refusals = [p.get("refusal", "") for p in parts if p.get("type") == "refusal"]
+        return TextBlock("".join(texts) or "".join(refusals), raw=payload)
+    if kind == "function_call":
+        return ToolUseBlock(
+            id=str(payload.get("call_id", "")),
+            name=str(payload.get("name", "")),
+            arguments=parse_arguments(payload.get("arguments")),
+            raw=payload,
+        )
+    return RawBlock("openai_responses", payload)
+
+
+def responses_refused(payload: dict[str, Any]) -> bool:
+    """Whether a Responses API output item is a message holding a refusal."""
+    if payload.get("type") != "message":
+        return False
+    return any(part.get("type") == "refusal" for part in payload.get("content") or [])
+
+
+def gemini_tokens(usage: Any) -> tuple[int, int]:
+    """``(input, output)`` tokens of a ``generate_content`` call.
+
+    Tool results sent back count as input, and thinking as output.
+    """
+    prompt = token_count(getattr(usage, "prompt_token_count", 0))
+    tool_use = token_count(getattr(usage, "tool_use_prompt_token_count", 0))
+    candidates = token_count(getattr(usage, "candidates_token_count", 0))
+    thoughts = token_count(getattr(usage, "thoughts_token_count", 0))
+    return prompt + tool_use, candidates + thoughts
+
+
+def gemini_reply_block(payload: dict[str, Any]) -> Any:
+    """A Gemini part; thoughts, bare signatures and code execution kept, never shown.
+
+    Not every backend numbers its calls, and the harness needs an id, so a
+    call without one is given one.
+    """
+    call = payload.get("function_call")
+    if isinstance(call, Mapping):
+        call_id = call.get("id")
+        return ToolUseBlock(
+            id=str(call_id) if call_id else f"gemini_call_{uuid.uuid4().hex[:16]}",
+            name=str(call.get("name", "")),
+            arguments=parse_arguments(call.get("args")),
+            raw=payload,
+        )
+    if isinstance(payload.get("text"), str) and not payload.get("thought"):
+        return TextBlock(payload["text"], raw=payload)
+    return RawBlock("gemini", payload)
+
+
+def mistral_reply_blocks(message: Any) -> list[Any]:
+    """A Mistral chat message as blocks: its text or chunks, then its tool calls."""
+    content = getattr(message, "content", None)
+    blocks: list[Any] = []
+    if isinstance(content, str):
+        if content:
+            blocks.append(TextBlock(content))
+    else:
+        blocks.extend(text_or_raw(mistral_chunk_json(chunk), "mistral") for chunk in content or ())
+    blocks.extend(mistral_tool_use(call) for call in getattr(message, "tool_calls", None) or ())
+    return blocks
+
+
+def mistral_tool_use(call: Any) -> ToolUseBlock:
+    """A Mistral tool call, given an id of the form Mistral accepts when it came without one."""
+    function = getattr(call, "function", None)
+    raw = getattr(function, "arguments", None)
+    call_id = getattr(call, "id", None)
+    return function_call_block(
+        call_id if isinstance(call_id, str) and call_id else uuid.uuid4().hex[:9],
+        str(getattr(function, "name", "")),
+        raw,
+    )
+
+
+def cohere_reply_blocks(message: Any) -> list[Any]:
+    """A Cohere v2 message as blocks: content, then ``tool_plan``, tool calls and citations."""
+    blocks: list[Any] = [
+        text_or_raw(block_json(item), "cohere") for item in getattr(message, "content", None) or ()
+    ]
+    plan = getattr(message, "tool_plan", None)
+    if isinstance(plan, str) and plan:
+        blocks.append(RawBlock("cohere", {"tool_plan": plan}))
+    blocks.extend(cohere_tool_use(call) for call in getattr(message, "tool_calls", None) or ())
+    citations = getattr(message, "citations", None)
+    if citations:
+        blocks.append(RawBlock("cohere", {"citations": [block_json(c) for c in citations]}))
+    return blocks
+
+
+def cohere_tool_use(call: Any) -> ToolUseBlock:
+    """A Cohere tool call, given an id when it came without one."""
+    function = getattr(call, "function", None)
+    raw = getattr(function, "arguments", None)
+    call_id = getattr(call, "id", None)
+    return function_call_block(
+        call_id if isinstance(call_id, str) and call_id else f"cohere_call_{uuid.uuid4().hex[:16]}",
+        str(getattr(function, "name", None) or ""),
+        raw,
+    )
+
+
+def cohere_finish(response: Any) -> str | None:
+    """A Cohere response's finish reason as text (the SDK may give an enum)."""
+    finish = getattr(response, "finish_reason", None)
+    return finish if isinstance(finish, str) else enum_name(finish)
+
+
+def huggingface_reply_blocks(message: Any) -> list[Any]:
+    """A chat completion message as blocks, each tool call under an id of its own.
+
+    A call with no id, or the id of an earlier call in the same turn, is given
+    a fresh one. Some servers send the arguments as an object, not JSON text.
+    """
+    content = getattr(message, "content", None)
+    blocks: list[Any] = [TextBlock(content)] if isinstance(content, str) and content else []
+    seen: set[str] = set()
+    for call in getattr(message, "tool_calls", None) or ():
+        function = getattr(call, "function", None)
+        raw = getattr(function, "arguments", None)
+        call_id = getattr(call, "id", None)
+        if not isinstance(call_id, str) or not call_id or call_id in seen:
+            call_id = f"hf_call_{uuid.uuid4().hex[:16]}"
+        seen.add(call_id)
+        blocks.append(function_call_block(call_id, str(getattr(function, "name", "") or ""), raw))
+    return blocks
+
+
+def converse_content(response: Mapping[str, Any]) -> Sequence[Any]:
+    """The content blocks of a Converse response's output message, if it has any."""
+    output = response.get("output")
+    message = output.get("message") if isinstance(output, Mapping) else None
+    content = message.get("content") if isinstance(message, Mapping) else None
+    return content or ()
+
+
+def bedrock_reply_block(payload: dict[str, Any]) -> Any:
+    """A Converse content block; reasoning and server-tool blocks kept, never shown."""
+    use = payload.get("toolUse")
+    if isinstance(payload.get("text"), str):
+        return TextBlock(payload["text"], raw=payload)
+    if isinstance(use, Mapping) and use.get("type") is None:
+        return ToolUseBlock(
+            id=str(use.get("toolUseId", "")),
+            name=str(use.get("name", "")),
+            arguments=parse_arguments(use.get("input")),
+            raw=payload,
+        )
+    return RawBlock("bedrock", payload)
+
+
 # -- tool-calling wire formats ----------------------------------------------------
+
+#: Where a Chat Completions style usage keeps its input and output counts.
+_CHAT_TOKENS = ("prompt_tokens", "completion_tokens")
+
+#: Where the Messages and Responses APIs, and Cohere, keep them.
+_IO_TOKENS = ("input_tokens", "output_tokens")
+#: The names an OpenAI-style output-token limit goes by, either of which may be rejected.
+_TOKEN_KEYS = ("max_completion_tokens", "max_tokens")
 
 #: Anthropic stop reasons, normalised (see ``adapt_agent.core.messages.StopReason``).
 _ANTHROPIC_STOP_REASONS: dict[str, str] = {
@@ -4030,14 +3899,10 @@ _ANTHROPIC_STOP_REASONS: dict[str, str] = {
     "model_context_window_exceeded": "context_window_exceeded",
     "refusal": "refusal",
     "stop_sequence": "stop_sequence",
-    # Server-side compaction with ``pause_after_compaction``: the turn stopped
-    # after the compaction block, and continues when the history (that block
-    # included) is sent back -- what ``pause_turn`` means.
-    "compaction": "pause_turn",
+    "compaction": "pause_turn",  # paused after compacting; resumed when the history is sent
 }
 
-#: Chat Completions finish reasons, normalised. ``eos`` and ``end_turn`` are
-#: what some OpenAI-compatible gateways report for a normal stop.
+#: Chat Completions finish reasons, normalised; some gateways report ``eos`` or ``end_turn``.
 _OPENAI_FINISH_REASONS: dict[str, str] = {
     "stop": "end_turn",
     "eos": "end_turn",
@@ -4104,6 +3969,11 @@ def anthropic_messages_api(client: Any, settings: Mapping[str, Any]) -> Any:
         if api is not None:
             return api
     return client.messages
+
+
+def streaming_required(exc: Exception) -> bool:
+    """Whether the anthropic SDK refused a request as too long to send without streaming."""
+    return "streaming is required" in str(exc).lower()
 
 
 def beta_names(value: Any) -> list[str]:
@@ -4181,65 +4051,68 @@ def gemini_contents(messages: Sequence[Message]) -> list[dict[str, Any]]:
     ``function_response`` part carrying its call's name, and its ``id`` when
     the call had one.
     """
-    calls: dict[str, tuple[str, str | None]] = {}
-    for message in messages:
-        for call in message.tool_calls:
-            wire = call.raw.get("function_call") if isinstance(call.raw, Mapping) else None
-            wire_id = (
-                wire.get("id")
-                if message.provider == "gemini" and isinstance(wire, Mapping)
-                else call.id
-            )
-            calls[call.id] = (call.name, wire_id if isinstance(wire_id, str) and wire_id else None)
+    calls = {
+        call.id: (call.name, gemini_wire_id(call, message.provider == "gemini"))
+        for message in messages
+        for call in message.tool_calls
+    }
     out: list[dict[str, Any]] = []
     for message in messages:
-        native = message.provider == "gemini"
-        parts: list[dict[str, Any]] = []
-        for block in message.content:
-            if (
-                isinstance(block, (TextBlock, ToolUseBlock))
-                and native
-                and isinstance(block.raw, Mapping)
-            ):
-                parts.append(dict(block.raw))
-            elif isinstance(block, TextBlock):
-                if block.text:
-                    parts.append({"text": block.text})
-            elif isinstance(block, ToolUseBlock):
-                parts.append(
-                    {
-                        "function_call": {
-                            "id": block.id,
-                            "name": block.name,
-                            "args": dict(block.arguments),
-                        }
-                    }
-                )
-            elif isinstance(block, ToolResultBlock):
-                if block.tool_use_id not in calls:
-                    raise ValueError(
-                        f"a tool result answers call {block.tool_use_id!r}, which is not "
-                        "in the conversation"
-                    )
-                name, wire_id = calls[block.tool_use_id]
-                answer: dict[str, Any] = {
-                    "name": name,
-                    "response": {("error" if block.is_error else "output"): block.content},
-                }
-                if wire_id is not None:
-                    answer["id"] = wire_id
-                parts.append({"function_response": answer})
-            elif isinstance(block, RawBlock) and block.provider == "gemini":
-                parts.append(dict(block.payload) if isinstance(block.payload, Mapping) else {})
-        parts = [part for part in parts if part]
+        parts = [part for part in gemini_parts(message, calls) if part]
         if parts:
             out.append({"role": "model" if message.role == "assistant" else "user", "parts": parts})
     return out
 
 
-#: Converse ``stopReason`` values, normalised. ``malformed_model_output`` and
-#: ``malformed_tool_use`` are left out on purpose: they mean the call went
-#: wrong, and :meth:`BedrockProvider.respond` raises for them.
+def gemini_wire_id(call: ToolUseBlock, gemini_turn: bool) -> str | None:
+    """The id Gemini knows a call by: the one it wrote, in its own turn, else the call's own."""
+    wire = call.raw.get("function_call") if isinstance(call.raw, Mapping) else None
+    wire_id = wire.get("id") if gemini_turn and isinstance(wire, Mapping) else call.id
+    return wire_id if isinstance(wire_id, str) and wire_id else None
+
+
+def gemini_parts(
+    message: Message, calls: Mapping[str, tuple[str, str | None]]
+) -> list[dict[str, Any]]:
+    """A message's blocks as google-genai parts, empty ones included."""
+    native = message.provider == "gemini"
+    parts: list[dict[str, Any]] = []
+    for block in message.content:
+        raw = native_raw(block, native)
+        if raw is not None:
+            parts.append(dict(raw))
+        elif isinstance(block, TextBlock) and block.text:
+            parts.append({"text": block.text})
+        elif isinstance(block, ToolUseBlock):
+            call = {"id": block.id, "name": block.name, "args": dict(block.arguments)}
+            parts.append({"function_call": call})
+        elif isinstance(block, ToolResultBlock):
+            parts.append({"function_response": gemini_function_response(block, calls)})
+        elif isinstance(block, RawBlock) and block.provider == "gemini":
+            parts.append(as_dict(block.payload))
+    return parts
+
+
+def gemini_function_response(
+    result: ToolResultBlock, calls: Mapping[str, tuple[str, str | None]]
+) -> dict[str, Any]:
+    """A tool result as a ``function_response``, under its call's name and wire id."""
+    if result.tool_use_id not in calls:
+        raise ValueError(
+            f"a tool result answers call {result.tool_use_id!r}, which is not "
+            "in the conversation"
+        )
+    name, wire_id = calls[result.tool_use_id]
+    answer: dict[str, Any] = {
+        "name": name,
+        "response": {("error" if result.is_error else "output"): result.content},
+    }
+    if wire_id is not None:
+        answer["id"] = wire_id
+    return answer
+
+
+#: Converse ``stopReason`` values, normalised; the ``malformed_*`` ones are left out, as they raise.
 _BEDROCK_STOP_REASONS: dict[str, str] = {
     "end_turn": "end_turn",
     "tool_use": "tool_use",
@@ -4253,19 +4126,23 @@ _BEDROCK_STOP_REASONS: dict[str, str] = {
 #: Sampling keys inside a Converse ``inferenceConfig``.
 _BEDROCK_SAMPLING_KEYS: tuple[str, ...] = ("temperature", "topP")
 
-#: Converse request fields :meth:`BedrockProvider.respond` builds from its own
-#: arguments (``messages`` and ``system`` cannot be settings at all).
+
+def bedrock_sampling(sampling: Mapping[str, Any]) -> dict[str, Any]:
+    """``temperature`` and ``top_p`` under the names a Converse ``inferenceConfig`` uses."""
+    names = {"temperature": "temperature", "top_p": "topP"}
+    return {names[key]: value for key, value in sampling.items() if key in names}
+
+
+#: Converse fields :meth:`BedrockProvider.respond` builds from its own arguments.
 _BEDROCK_OWN_FIELDS: frozenset[str] = frozenset({"modelId", "toolConfig"})
 
 #: Keys whose value in a Converse content block is binary (a blob).
 _BEDROCK_BLOB_KEYS: frozenset[str] = frozenset({"bytes", "redactedContent"})
 
-#: Keys whose value in a Converse content block is a JSON document written by
-#: the model or a tool: carried as it is, never read for blobs.
+#: Converse keys holding a JSON document from the model or a tool, never read for blobs.
 _BEDROCK_DOCUMENT_KEYS: frozenset[str] = frozenset({"input", "json"})
 
-#: Chat completion finish reasons, normalised: the OpenAI ones, plus what Text
-#: Generation Inference reports (``eos_token``, ``stop_sequence``).
+#: Chat completion finish reasons, normalised: OpenAI's and Text Generation Inference's.
 _HUGGINGFACE_FINISH_REASONS: dict[str, str] = {
     "stop": "end_turn",
     "eos": "end_turn",
@@ -4372,45 +4249,42 @@ def bedrock_messages(messages: Sequence[Message], model: str | None) -> list[dic
     with_status = bedrock_result_status(model)
     out: list[dict[str, Any]] = []
     for message in messages:
-        native = message.provider == "bedrock"
-        content: list[Any] = []
-        for block in message.content:
-            if (
-                isinstance(block, (TextBlock, ToolUseBlock))
-                and native
-                and isinstance(block.raw, Mapping)
-            ):
-                content.append(bedrock_wire(block.raw))
-            elif isinstance(block, TextBlock):
-                if block.text:
-                    content.append({"text": block.text})
-            elif isinstance(block, ToolUseBlock):
-                content.append(
-                    {
-                        "toolUse": {
-                            "toolUseId": block.id,
-                            "name": block.name,
-                            "input": dict(block.arguments),
-                        }
-                    }
-                )
-            elif isinstance(block, ToolResultBlock):
-                result: dict[str, Any] = {
-                    "toolUseId": block.tool_use_id,
-                    "content": [{"text": block.content}],
-                }
-                if block.is_error and with_status:
-                    result["status"] = "error"
-                content.append({"toolResult": result})
-            elif isinstance(block, RawBlock) and block.provider == "bedrock":
-                if isinstance(block.payload, Mapping):
-                    content.append(bedrock_wire(block.payload))
+        content = bedrock_content(message, with_status)
         if not content:
             continue
         if out and out[-1]["role"] == message.role:
             out[-1]["content"].extend(content)
         else:
             out.append({"role": message.role, "content": content})
+    return out
+
+
+def bedrock_content(message: Message, with_status: bool) -> list[Any]:
+    """A message's blocks as Converse content blocks."""
+    native = message.provider == "bedrock"
+    content: list[Any] = []
+    for block in message.content:
+        raw = native_raw(block, native)
+        if raw is not None:
+            content.append(bedrock_wire(raw))
+        elif isinstance(block, TextBlock) and block.text:
+            content.append({"text": block.text})
+        elif isinstance(block, ToolUseBlock):
+            use = {"toolUseId": block.id, "name": block.name, "input": dict(block.arguments)}
+            content.append({"toolUse": use})
+        elif isinstance(block, ToolResultBlock):
+            content.append({"toolResult": bedrock_tool_result(block, with_status)})
+        elif isinstance(block, RawBlock) and block.provider == "bedrock":
+            if isinstance(block.payload, Mapping):
+                content.append(bedrock_wire(block.payload))
+    return content
+
+
+def bedrock_tool_result(result: ToolResultBlock, with_status: bool) -> dict[str, Any]:
+    """A tool result for Converse, marked ``status: "error"`` where the model takes it."""
+    out: dict[str, Any] = {"toolUseId": result.tool_use_id, "content": [{"text": result.content}]}
+    if result.is_error and with_status:
+        out["status"] = "error"
     return out
 
 
@@ -4423,39 +4297,47 @@ def anthropic_messages(messages: Sequence[Message]) -> list[dict[str, Any]]:
     """
     out: list[dict[str, Any]] = []
     for message in messages:
-        native = message.provider == "anthropic"
-        content: list[Any] = []
-        for block in message.content:
-            if isinstance(block, TextBlock):
-                if native and isinstance(block.raw, Mapping):
-                    content.append(dict(block.raw))
-                elif block.text:
-                    content.append({"type": "text", "text": block.text})
-            elif isinstance(block, ToolUseBlock):
-                if native and isinstance(block.raw, Mapping):
-                    content.append(dict(block.raw))
-                else:
-                    content.append(
-                        {
-                            "type": "tool_use",
-                            "id": block.id,
-                            "name": block.name,
-                            "input": dict(block.arguments),
-                        }
-                    )
-            elif isinstance(block, ToolResultBlock):
-                result: dict[str, Any] = {
-                    "type": "tool_result",
-                    "tool_use_id": block.tool_use_id,
-                    "content": block.content,
-                }
-                if block.is_error:
-                    result["is_error"] = True
-                content.append(result)
-            elif isinstance(block, RawBlock) and block.provider == "anthropic":
-                content.append(block.payload)
+        content = anthropic_content(message)
         if content:
             out.append({"role": message.role, "content": content})
+    return out
+
+
+def anthropic_content(message: Message) -> list[Any]:
+    """A message's blocks in the Anthropic wire format."""
+    native = message.provider == "anthropic"
+    content: list[Any] = []
+    for block in message.content:
+        raw = native_raw(block, native)
+        if raw is not None:
+            content.append(dict(raw))
+        elif isinstance(block, TextBlock) and block.text:
+            content.append({"type": "text", "text": block.text})
+        elif isinstance(block, ToolUseBlock):
+            content.append(
+                {
+                    "type": "tool_use",
+                    "id": block.id,
+                    "name": block.name,
+                    "input": dict(block.arguments),
+                }
+            )
+        elif isinstance(block, ToolResultBlock):
+            content.append(anthropic_tool_result(block))
+        elif isinstance(block, RawBlock) and block.provider == "anthropic":
+            content.append(block.payload)
+    return content
+
+
+def anthropic_tool_result(result: ToolResultBlock) -> dict[str, Any]:
+    """A tool result as an Anthropic ``tool_result`` block, flagged when it is an error."""
+    out: dict[str, Any] = {
+        "type": "tool_result",
+        "tool_use_id": result.tool_use_id,
+        "content": result.content,
+    }
+    if result.is_error:
+        out["is_error"] = True
     return out
 
 
@@ -4480,41 +4362,89 @@ def openai_messages(
     tool result its own ``role: "tool"`` message, ahead of any user text in the
     same turn.
     """
-    out: list[dict[str, Any]] = []
-    if system:
-        out.append({"role": "system", "content": system})
+    out = system_messages(system)
     for message in messages:
-        native = message.provider == wire
         if message.role == "assistant":
-            calls = [
-                {
-                    "id": call.id,
-                    "type": "function",
-                    "function": {
-                        "name": call.name,
-                        "arguments": (
-                            call.raw
-                            if native and isinstance(call.raw, str)
-                            else json.dumps(dict(call.arguments), ensure_ascii=False)
-                        ),
-                    },
-                }
-                for call in message.tool_calls
-            ]
-            text = message.text
-            item: dict[str, Any] = {"role": "assistant", "content": text or (None if calls else "")}
-            if calls:
-                item["tool_calls"] = calls
-            out.append(item)
+            calls = chat_tool_calls(message, message.provider == wire)
+            out.append(assistant_message(message.text, calls))
             continue
-        for result in message.tool_results:
-            out.append(
-                {"role": "tool", "tool_call_id": result.tool_use_id, "content": result.content}
-            )
-        text = message.text
-        if text:
-            out.append({"role": "user", "content": text})
+        results = [
+            {"role": "tool", "tool_call_id": result.tool_use_id, "content": result.content}
+            for result in message.tool_results
+        ]
+        out.extend(user_messages(results, message))
     return out
+
+
+def system_messages(system: str | None) -> list[dict[str, Any]]:
+    """A chat conversation's opening: the system prompt, when there is one."""
+    return [{"role": "system", "content": system}] if system else []
+
+
+def prompt_messages(prompt: str, system: str | None) -> list[dict[str, Any]]:
+    """A single prompt as chat messages, after the system prompt when there is one."""
+    return [*system_messages(system), {"role": "user", "content": prompt}]
+
+
+def user_messages(results: list[dict[str, Any]], message: Message) -> list[dict[str, Any]]:
+    """A user turn as chat messages: its tool ``results`` first, then its text, if any."""
+    text = message.text
+    if text:
+        return [*results, {"role": "user", "content": text}]
+    return results
+
+
+def assistant_message(content: Any, calls: list[dict[str, Any]]) -> dict[str, Any]:
+    """An assistant turn in the Chat Completions shape; empty content beside calls is ``None``."""
+    item: dict[str, Any] = {"role": "assistant", "content": content or (None if calls else "")}
+    if calls:
+        item["tool_calls"] = calls
+    return item
+
+
+def chat_tool_calls(
+    message: Message, native: bool, ids: Mapping[str, str] | None = None
+) -> list[dict[str, Any]]:
+    """A turn's tool calls in the Chat Completions shape.
+
+    In the provider's own turn (``native``) the arguments go back exactly as
+    the model sent them; otherwise they are written from the parsed ones.
+    ``ids`` maps a call's id to the one the provider is sent.
+    """
+    return [
+        {
+            "id": call.id if ids is None else ids[call.id],
+            "type": "function",
+            "function": {"name": call.name, "arguments": call_arguments(call, native)},
+        }
+        for call in message.tool_calls
+    ]
+
+
+def call_arguments(call: ToolUseBlock, native: bool) -> str:
+    """A call's arguments as JSON text: as sent, in the provider's own turn, else re-encoded."""
+    if native and isinstance(call.raw, str):
+        return call.raw
+    return json.dumps(dict(call.arguments), ensure_ascii=False)
+
+
+def native_raw(block: Any, native: bool) -> Mapping[str, Any] | None:
+    """A text or tool-use block's ``raw`` wire form, in the provider's own turn only."""
+    if isinstance(block, (TextBlock, ToolUseBlock)) and native and isinstance(block.raw, Mapping):
+        return block.raw
+    return None
+
+
+def text_part(block: TextBlock, native: bool) -> dict[str, Any] | None:
+    """A text block as a ``{"type": "text"}`` part, verbatim in the provider's own turn.
+
+    ``None`` for a blank block another provider wrote.
+    """
+    if native and isinstance(block.raw, Mapping):
+        return dict(block.raw)
+    if block.text:
+        return {"type": "text", "text": block.text}
+    return None
 
 
 def openai_tool(spec: ToolSpec) -> dict[str, Any]:
@@ -4553,9 +4483,12 @@ def openai_item_json(item: Any) -> dict[str, Any]:
 
 
 def responses_tool(spec: ToolSpec) -> dict[str, Any]:
-    # ``strict`` is a required field of a Responses function tool, so it is
-    # always sent as the spec says: a schema with optional parameters is not
-    # held to strict mode unless the tool asked for it.
+    """A tool spec as a Responses API function tool.
+
+    ``strict`` is a required field there, so it is always sent as the spec
+    says: a schema with optional parameters is not held to strict mode unless
+    the tool asked for it.
+    """
     return {
         "type": "function",
         "name": spec.name,
@@ -4576,42 +4509,43 @@ def responses_input(messages: Sequence[Message]) -> list[dict[str, Any]]:
     """
     out: list[dict[str, Any]] = []
     for message in messages:
-        native = message.provider == "openai_responses"
         if message.role == "assistant":
-            for block in message.content:
-                if (
-                    isinstance(block, (TextBlock, ToolUseBlock))
-                    and native
-                    and isinstance(block.raw, Mapping)
-                ):
-                    out.append(dict(block.raw))
-                elif isinstance(block, TextBlock):
-                    if block.text:
-                        out.append({"role": "assistant", "content": block.text})
-                elif isinstance(block, ToolUseBlock):
-                    out.append(
-                        {
-                            "type": "function_call",
-                            "call_id": block.id,
-                            "name": block.name,
-                            "arguments": json.dumps(dict(block.arguments), ensure_ascii=False),
-                        }
-                    )
-                elif isinstance(block, RawBlock) and block.provider == "openai_responses":
-                    out.append(dict(block.payload) if isinstance(block.payload, Mapping) else {})
+            out.extend(responses_items(message))
             continue
-        for result in message.tool_results:
+        results = [
+            {
+                "type": "function_call_output",
+                "call_id": result.tool_use_id,
+                "output": result.content,
+            }
+            for result in message.tool_results
+        ]
+        out.extend(user_messages(results, message))
+    return [item for item in out if item]
+
+
+def responses_items(message: Message) -> list[dict[str, Any]]:
+    """An assistant turn as Responses API ``input`` items, empty ones included."""
+    native = message.provider == "openai_responses"
+    out: list[dict[str, Any]] = []
+    for block in message.content:
+        raw = native_raw(block, native)
+        if raw is not None:
+            out.append(dict(raw))
+        elif isinstance(block, TextBlock) and block.text:
+            out.append({"role": "assistant", "content": block.text})
+        elif isinstance(block, ToolUseBlock):
             out.append(
                 {
-                    "type": "function_call_output",
-                    "call_id": result.tool_use_id,
-                    "output": result.content,
+                    "type": "function_call",
+                    "call_id": block.id,
+                    "name": block.name,
+                    "arguments": json.dumps(dict(block.arguments), ensure_ascii=False),
                 }
             )
-        text = message.text
-        if text:
-            out.append({"role": "user", "content": text})
-    return [item for item in out if item]
+        elif isinstance(block, RawBlock) and block.provider == "openai_responses":
+            out.append(as_dict(block.payload))
+    return out
 
 
 def pass_through(create: Any, settings: Mapping[str, Any], kwargs: dict[str, Any]) -> None:
@@ -4623,13 +4557,20 @@ def pass_through(create: Any, settings: Mapping[str, Any], kwargs: dict[str, Any
     """
     extra: dict[str, Any] = {}
     for key, value in settings.items():
-        if key != "extra_body" and accepts_keyword(create, key):
+        if key == "extra_body":
+            continue
+        if accepts_keyword(create, key):
             kwargs[key] = value
-        elif key != "extra_body":
+        else:
             extra[key] = value
     given = settings.get("extra_body")
     if isinstance(given, Mapping) or extra:
-        kwargs["extra_body"] = {**(dict(given) if isinstance(given, Mapping) else {}), **extra}
+        kwargs["extra_body"] = {**as_dict(given), **extra}
+
+
+def as_dict(value: Any) -> dict[str, Any]:
+    """A copy of ``value`` if it is a mapping, else an empty dict."""
+    return dict(value) if isinstance(value, Mapping) else {}
 
 
 __all__ = [
