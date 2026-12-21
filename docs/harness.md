@@ -3233,7 +3233,7 @@ all with the GenAI semantic conventions' attributes (Gemini's calls are
 
 ## Not yet available
 
-Planned, and listed in the design's roadmap:
+Not built yet, as the design's roadmap notes under M7:
 
 - streaming a composition, with run logs of its own;
 - compositions nested as steps of other compositions.
