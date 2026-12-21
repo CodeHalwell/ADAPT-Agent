@@ -6,8 +6,8 @@ around a real Microsoft Agent Framework ``Agent`` (``ChatAgent`` before 1.0):
 * :class:`PolicyEnforcer` -- a SAFE expression language (no ``eval``) that
   evaluates rules. Inside the adapter pipeline the rule sees a normalized
   ``state`` dict: ``state["messages"]`` (the message list) and
-  ``state["context"]`` (everything else). So a rule reads the latest user text
-  as ``state['messages'][0]['content']``. Only rules with ``action="block"``
+  ``state["context"]`` (everything else). So a rule reads the first message's
+  text as ``state['messages'][0]['content']``. Only rules with ``action="block"``
   actually block; ``warn``/``modify`` are recorded.
 * :class:`AdversarialDefense` -- heuristic detection of prompt-injection and
   jailbreak attempts on the input.
