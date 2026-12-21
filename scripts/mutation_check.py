@@ -1678,6 +1678,22 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_HARNESS,
     ),
     Mutant(
+        "harness-tool-approval-ignored",
+        _HARNESS_LOOP,
+        "        if tool.needs_approval and decision.allowed:\n",
+        "        if False:\n",
+        "a tool made with needs_approval asks a person, whatever the gate says",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "harness-tool-approval-loosens-the-gate",
+        _HARNESS_LOOP,
+        "        if tool.needs_approval and decision.allowed:\n",
+        "        if tool.needs_approval:\n",
+        "a tool's needs_approval never turns the gate's refusal into an ask",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
         "harness-ask-without-approver",
         _HARNESS_LOOP,
         "approvals_supported=self.approver is not None",
@@ -2952,10 +2968,10 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-composition-control-ungated",
         _HARNESS_LOOP,
-        "        decision = await self.gate.acheck_tool_call(\n",
+        "        decision = await self._verdict(",
         "        if isinstance(tool, ControlTool):\n"
         "            return call, tool, kwargs\n"
-        "        decision = await self.gate.acheck_tool_call(\n",
+        "        decision = await self._verdict(",
         "a transfer_to_<agent> or exit_loop call passes the gate's tool-call check like any call",
         tests=_TESTS_HARNESS_COMPOSITION,
     ),
@@ -3463,8 +3479,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-resume-approved-call-unchecked",
         _HARNESS_LOOP,
-        "checked = await self.gate.acheck_tool_call(",
-        "checked = waiting.decision or await self.gate.acheck_tool_call(",
+        "checked = await self._verdict(",
+        "checked = waiting.decision or await self._verdict(",
         "an approved call is checked by the gate again before it runs on resume",
         tests=_TESTS_HARNESS_RESUME,
     ),

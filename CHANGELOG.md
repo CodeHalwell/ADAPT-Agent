@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   have run, asked a person or waited for a result. Tools made with
   `@tool(read_only=True)` run for real; the built-in `load_skill` and `recall`
   are. Hooks, instructions and context providers can read `ctx.dry_run`.
+- `@tool(needs_approval=True)`: every call to the tool needs a person's
+  approval, whichever gate the agent has (experimental, as the harness is).
 - `RunPausedError`, the `error_type` of an evaluation row whose harness run
   paused for a person, is exported from `adapt_agent.optimization`.
 - `OpenAIResponsesJudge`, a judge on OpenAI's Responses API.

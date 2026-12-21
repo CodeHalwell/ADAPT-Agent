@@ -1019,3 +1019,22 @@ def test_a_paused_run_is_resumed_by_a_new_agent_in_another_process(tmp_path: Pat
     )
     assert [c["name"] for c in record["trajectory"]["tool_calls"]] == ["lookup", "refund"]
     assert record["trajectory"]["steps"] == 2 and record["usage"]["calls"] == 2
+
+
+def test_a_tool_that_needs_approval_pauses_and_runs_once_approved() -> None:
+    sent: list[str] = []
+
+    @tool(needs_approval=True)
+    def send(text: str) -> str:
+        """Send a message."""
+        sent.append(text)
+        return "sent"
+
+    model = ScriptedProvider(
+        [tool_calls(call_tool("send", {"text": "hi"}, id="a")), reply("Sent.")]
+    )
+    agent = Agent(model=model, tools=[send], approve=DEFER)
+    paused = agent.run("Say hi")
+    assert [(p.key, p.kind) for p in paused.pending] == [("a", "approval")] and sent == []
+    result = agent.resume(paused.checkpoint, decisions={"a": True})
+    assert result.output == "Sent." and sent == ["hi"]

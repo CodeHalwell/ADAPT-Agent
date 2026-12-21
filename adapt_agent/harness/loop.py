@@ -2481,13 +2481,8 @@ class _Run:
     ) -> _Decided:
         """The gate's check of a call that is ready to run, and the
         approver's say where the gate asks for one (see :meth:`_decide`)."""
-        decision = await self.gate.acheck_tool_call(
-            # This call is not pending yet, so every pending call counts.
-            call.name,
-            dict(call.arguments),
-            state=self._state(self.turns, self.messages),
-        )
-        span.record(decision, "call")
+        # This call is not pending yet, so every pending call counts.
+        decision = await self._verdict(call, tool, self._state(self.turns, self.messages), span)
         if decision.needs_approval:
             answer = await self._ask(call, tool, decision, place)
             if answer is not None:
@@ -2501,6 +2496,20 @@ class _Run:
         if tool.deferred:
             return self._defer(call, decision, place)
         return call, tool, kwargs
+
+    async def _verdict(
+        self, call: ToolUseBlock, tool: Tool, state: dict[str, Any], span: Any
+    ) -> ToolDecision:
+        """The gate's verdict on a call, tightened by the tool's own: a call
+        the gate allows still needs approval when the tool says every call to
+        it does. That holds under a report-only gate, as it is not the gate's
+        rule."""
+        decision = await self.gate.acheck_tool_call(call.name, dict(call.arguments), state=state)
+        if tool.needs_approval and decision.allowed:
+            threats = (*decision.threats, f"tool:approval:{call.name}")
+            decision = dataclasses.replace(decision, action=ASK, threats=threats, report_only=False)
+        span.record(decision, "call")
+        return decision
 
     async def _ask(
         self, call: ToolUseBlock, tool: Tool, decision: ToolDecision, place: int | None
@@ -3025,10 +3034,8 @@ class _Run:
         kwargs, problems = tool.prepare(call.arguments)
         if kwargs is None:
             return self._invalid(call, problems)
-        checked = await self.gate.acheck_tool_call(
-            call.name, dict(call.arguments), state=self._state(self.turns, self.messages, held)
-        )
-        span.record(checked, "call")
+        state = self._state(self.turns, self.messages, held)
+        checked = await self._verdict(call, tool, state, span)
         action = checked.resolve(approvals_supported=True)
         approved: bool | None = None
         if checked.needs_approval:

@@ -159,6 +159,7 @@ Options:
 | `timeout=` | Seconds the call may take. A tool that runs over is reported to the model as timed out. |
 | `parallel_safe=True` | The tool only reads, so calls to it that come one after another in a turn may run at the same time (see [Running tools concurrently](#running-tools-concurrently)). |
 | `untrusted=True` | The tool's results are untrusted content, such as a web page or an email: once one reaches the model, the run is tainted, and policy rules can see it (see [Taint tracking](#taint-tracking)). |
+| `needs_approval=True` | Every call to the tool needs [approval](#approvals), as if the gate's `ToolPolicy(require_approval=[...])` named it. It can only tighten the gate. |
 | `read_only=True` | The tool changes nothing, so a [dry run](#dry-runs) runs it for real. |
 | `deferred=True` | The tool is answered from outside the run, by a person or a job elsewhere: once the gate passes a call to it, the run pauses for its result (see [deferred tools](#deferred-tools)). |
 | `enabled=False` | Puts the tool in the agent's pool: it is not offered until `<name>.tools` switches it on (see [The search space](#the-search-space)). |
@@ -230,7 +231,8 @@ gate = GovernanceGate(policy_enforcer=policy)
 ### Approvals
 
 A call the gate says needs approval (`ToolPolicy(require_approval=[...])`, or a
-policy rule with `action="require_approval"`) goes to `approve`:
+policy rule with `action="require_approval"`), or to a tool made with
+`needs_approval=True`, goes to `approve`:
 
 - a function `(decision, call) -> bool`, sync or async, which can look at
   `call.name` and `call.arguments`;

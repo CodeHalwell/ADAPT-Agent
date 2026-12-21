@@ -138,6 +138,9 @@ class Tool:
             result, which the gate's result check screens like any other (see
             :mod:`adapt_agent.harness.resume`). ``fn``'s signature still gives
             the schema.
+        needs_approval: Every call to the tool needs a person's approval, as
+            if the gate's ``ToolPolicy(require_approval=)`` named it. It can
+            only tighten the gate: a call the gate refuses is still refused.
         read_only: The tool changes nothing, so a dry run
             (``agent.run(..., dry_run=True)``) runs it for real. Any other
             tool is not run in one.
@@ -156,6 +159,7 @@ class Tool:
     untrusted: bool = False
     enabled: bool = True
     deferred: bool = False
+    needs_approval: bool = False
     read_only: bool = False
     validation_schema: dict[str, Any] | None = dataclasses.field(default=None, repr=False)
 
@@ -190,7 +194,7 @@ class Tool:
             or not self.timeout > 0
         ):
             raise ToolDefinitionError(f"timeout must be a positive number, not {self.timeout!r}")
-        for flag in ("enabled", "deferred", "read_only"):
+        for flag in ("enabled", "deferred", "needs_approval", "read_only"):
             if not isinstance(getattr(self, flag), bool):
                 raise ToolDefinitionError(
                     f"{flag} must be True or False, not {getattr(self, flag)!r}"
@@ -300,6 +304,7 @@ def tool(
     untrusted: bool = False,
     enabled: bool = True,
     deferred: bool = False,
+    needs_approval: bool = False,
     read_only: bool = False,
 ) -> Callable[[_F], Tool]: ...
 
@@ -316,6 +321,7 @@ def tool(
     untrusted: bool = False,
     enabled: bool = True,
     deferred: bool = False,
+    needs_approval: bool = False,
     read_only: bool = False,
 ) -> Tool | Callable[[Callable[..., Any]], Tool]:
     """Turn a function into a :class:`Tool`, as ``@tool`` or ``@tool(...)``.
@@ -333,6 +339,8 @@ def tool(
             for an agent's tool pool.
         deferred: See :class:`Tool`. ``@tool(deferred=True)`` declares a tool
             a person, or a job elsewhere, answers.
+        needs_approval: See :class:`Tool`. ``@tool(needs_approval=True)``
+            declares a tool a person signs off, whatever the gate says.
         read_only: See :class:`Tool`. ``@tool(read_only=True)`` declares a tool
             a dry run may run.
 
@@ -365,6 +373,7 @@ def tool(
             untrusted=untrusted,
             enabled=enabled,
             deferred=deferred,
+            needs_approval=needs_approval,
             read_only=read_only,
         )
 

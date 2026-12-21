@@ -86,7 +86,7 @@ and carries on.
 
 - The schema comes from the type hints, the description from the docstring. A tool
   with no description is refused.
-- `@tool(timeout=, strict=True, parallel_safe=True, read_only=True, untrusted=True, deferred=True)`.
+- `@tool(timeout=, strict=True, parallel_safe=True, read_only=True, untrusted=True, needs_approval=True, deferred=True)`.
   Mark a tool `parallel_safe` or `read_only` only if it just reads, and
   `untrusted` if it returns what somebody else wrote (web pages, email). Policy
   rules can then read `state['tainted']`.

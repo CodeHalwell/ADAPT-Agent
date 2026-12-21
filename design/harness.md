@@ -862,7 +862,9 @@ and a handoff that a policy denies.
 *Status: built. The dry run is after the Claude Agent SDK's plan mode. A call
 that would need approval is listed without asking anyone, sub-agents' calls are
 listed with their path, and a dry run is neither logged nor checkpointed.
-Sessions and compositions have no dry run of their own.*
+Sessions and compositions have no dry run of their own. Built with it, for M9
+and M10 to share: `@tool(needs_approval=True)`, which asks a person whatever the
+gate says and never loosens it.*
 
 - **`agent.run(input, dry_run=True)`.** The model runs and the gate checks each
   call, but no tool does. Each call that passes is answered with a note that
