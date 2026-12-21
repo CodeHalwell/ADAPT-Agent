@@ -88,10 +88,13 @@ def test_bundled_skill_validates():
 
 
 def test_bundled_skill_frontmatter_fields():
+    """Only fields in the portable Agent Skills set are allowed.
+
+    That keeps the skill valid wherever it is published (Claude Code, claude.ai
+    upload, Skills API).
+    """
     skill = get_skill(SKILL_NAME)
     frontmatter = parse_frontmatter(skill.read())
-    # Only fields in the portable Agent Skills set, so the skill stays valid
-    # wherever it is published (Claude Code, claude.ai upload, Skills API).
     portable = {"name", "description", "license", "compatibility", "metadata", "allowed-tools"}
     assert set(frontmatter) <= portable, f"non-portable frontmatter: {set(frontmatter) - portable}"
     assert frontmatter["name"] == SKILL_NAME  # must match the directory name
@@ -233,15 +236,18 @@ def test_default_destination_unknown_target_raises():
 
 
 def test_install_copies_every_file(tmp_path):
+    """Every skill file is installed, plus the install manifest and nothing else.
+
+    Stated as an exact set rather than "the files are present", so a stray
+    artefact is still caught -- which is how the manifest itself first showed up
+    here.
+    """
     result = install_skill(SKILL_NAME, tmp_path)
     assert result.path == tmp_path / SKILL_NAME
     assert not result.replaced
     on_disk = sorted(
         p.relative_to(result.path).as_posix() for p in result.path.rglob("*") if p.is_file()
     )
-    # Every skill file, plus the install manifest and nothing else. Stated as
-    # an exact set rather than "the files are present", so a stray artefact is
-    # still caught -- which is how the manifest itself first showed up here.
     assert on_disk == sorted([*result.skill.files, MANIFEST_FILE])
     assert (result.path / SKILL_FILE).read_text(encoding="utf-8").startswith("---")
 
@@ -362,11 +368,6 @@ def test_skills_module_imports_no_heavy_dependencies():
 
 
 # -- the skill's code examples must call APIs that exist -------------------------
-#
-# The skill exists so an agent can copy working code out of it. A recipe naming
-# a method that does not exist is therefore a shipped bug, and one that no
-# ordinary unit test would notice. This walks every ``obj.method(`` in the
-# skill's Python blocks and checks it against the real class.
 
 #: Example variable name -> the first-party class it stands for.
 _EXAMPLE_OBJECTS = {
@@ -392,9 +393,7 @@ _EXAMPLE_OBJECTS = {
     "team": "adapt_agent.optimization:AgentWorkflow",
 }
 
-#: Names that legitimately are not first-party objects (user code, stdlib,
-#: placeholders). Listed explicitly so a new example variable forces a decision
-#: rather than silently escaping the check.
+#: Example names that are not first-party objects (user code, stdlib, placeholders).
 _NON_FIRST_PARTY = {
     "cfg",  # a user config dict
     "data",  # a GoldenDataset the user built
@@ -477,6 +476,12 @@ def public_names(cls):
 
 
 def test_skill_examples_only_use_attributes_that_exist():
+    """Every ``obj.method(`` in the skill's Python blocks must exist on the real class.
+
+    The skill exists so an agent can copy working code out of it. A recipe naming
+    a method that does not exist is therefore a shipped bug, and one that no
+    ordinary unit test would notice.
+    """
     missing = []
     for obj, attributes in documented_attributes().items():
         if obj in _NON_FIRST_PARTY:
@@ -591,33 +596,40 @@ def test_materialize_refuses_unsafe_relative_paths(tmp_path):
 
 
 # -- documented configs and constructor arguments must be real --------------------
-#
-# The attribute audit above catches `obj.does_not_exist`. These catch the other
-# way a recipe rots: the attribute exists but the *arguments* or *schema* are
-# wrong, so an agent copying the snippet gets an exception anyway.
 
 
 def code_blocks(text: str, language: str) -> list[str]:
     return re.findall(rf"```{language}\n(.*?)```", text, re.DOTALL)
 
 
-def test_documented_training_configs_parse():
-    """Every training-config YAML in the skill must satisfy the real schema."""
+def documented_training_configs():
+    """Yield ``(source, raw)`` for every training-config YAML block in the skill."""
     import yaml
 
-    from adapt_agent.optimization.config import parse_training_config
-
     skill = get_skill(SKILL_NAME)
-    checked = 0
     for source in skill.files:
         if not source.endswith(".md"):
             continue
         for block in code_blocks(skill.read(source), "yaml"):
             raw = yaml.safe_load(block)
-            if not isinstance(raw, dict) or "target" not in raw:
-                continue  # not a training config
-            parse_training_config(raw)  # raises TrainingConfigError if wrong
-            checked += 1
+            if isinstance(raw, dict) and "target" in raw:
+                yield source, raw
+
+
+def test_documented_training_configs_parse():
+    """Every training-config YAML in the skill must satisfy the real schema.
+
+    The attribute audit above catches `obj.does_not_exist`. This test and the ones
+    after it catch the other way a recipe rots: the attribute exists but the
+    *arguments* or *schema* are wrong, so an agent copying the snippet gets an
+    exception anyway.
+    """
+    from adapt_agent.optimization.config import parse_training_config
+
+    checked = 0
+    for _, raw in documented_training_configs():
+        parse_training_config(raw)  # raises TrainingConfigError if wrong
+        checked += 1
     assert checked, "expected at least one training-config example in the skill"
 
 
@@ -661,6 +673,9 @@ def test_documented_policy_conditions_are_evaluable(caplog):
     An unevaluable condition (a function call, a negative index, an unknown
     variable) is logged and — with the default `fail_closed=False` — treated as
     *no violation*, so a rule that looks installed silently guards nothing.
+
+    The enforcer logs this at WARNING, and LogRecord.message only exists once a
+    record has been formatted, so getMessage() is the reliable read.
     """
     import logging
 
@@ -684,8 +699,6 @@ def test_documented_policy_conditions_are_evaluable(caplog):
         policy.add_rule(
             name="probe", description="d", condition=cond, action="block", severity="high"
         )
-        # The enforcer logs this at WARNING, and LogRecord.message only exists
-        # once a record has been formatted -- getMessage() is the reliable read.
         with caplog.at_level(logging.WARNING):
             caplog.clear()
             # Evaluate in the scope the condition actually names.
@@ -751,8 +764,7 @@ def test_documented_guarded_agent_recipe_runs_as_written():
     with contextlib.redirect_stdout(printed):
         exec(blocks[0], namespace)  # noqa: S102 - executing our own documentation
 
-    # The snippet prints only from its `except SecurityBlockedError` branch, so
-    # output here means the documented benign request was refused.
+    # The snippet prints only when it blocks, so any output means it refused the benign request.
     assert (
         not printed.getvalue().strip()
     ), f"the documented recipe blocks its own benign example: {printed.getvalue().strip()}"
@@ -826,27 +838,18 @@ def test_documented_training_config_parameters_reference_declared_components():
     parse_training_config() accepts a dangling reference; it only fails later,
     at build time, so `adapt-agent train` breaks on a config that "validates".
     """
-    import yaml
-
     from adapt_agent.optimization.config import parse_training_config
 
-    skill = get_skill(SKILL_NAME)
-    for source in skill.files:
-        if not source.endswith(".md"):
-            continue
-        for block in code_blocks(skill.read(source), "yaml"):
-            raw = yaml.safe_load(block)
-            if not isinstance(raw, dict) or "target" not in raw:
-                continue
-            config = parse_training_config(raw)
-            declared = set(config.target.components)
-            for parameter in config.parameters:
-                if parameter.component:
-                    assert parameter.component in declared, (
-                        f"{source}: parameter {parameter.name!r} binds to component "
-                        f"{parameter.component!r}, which is not declared under "
-                        f"target.components ({sorted(declared)})"
-                    )
+    for source, raw in documented_training_configs():
+        config = parse_training_config(raw)
+        declared = set(config.target.components)
+        for parameter in config.parameters:
+            if parameter.component:
+                assert parameter.component in declared, (
+                    f"{source}: parameter {parameter.name!r} binds to component "
+                    f"{parameter.component!r}, which is not declared under "
+                    f"target.components ({sorted(declared)})"
+                )
 
 
 def test_documented_integration_factories_all_exist():
@@ -902,6 +905,38 @@ def test_documented_field_metrics_recipe_runs_as_written():
     }
 
 
+def docstrings(source: Path):
+    """Yield every module, class and function docstring in ``source``."""
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            doc = ast.get_docstring(node)
+            if doc:
+                yield doc
+
+
+def prescribed_extractors() -> set[str]:
+    """Every ``output_extractor=`` value the docs, the skill or a docstring prescribes.
+
+    Docstrings too. The first version of this guard read only the two markdown
+    files, and the very next review round found the same unsupported string
+    still sitting in `checks()`'s own docstring -- the guard was right and its
+    *scope* was wrong. Source is parsed rather than grepped so that ordinary
+    code (`output_extractor=extractor`) is not mistaken for advice.
+    """
+    pattern = r"output_extractor=([A-Za-z_\"'][\w\"']*)"
+    prescribed: set[str] = set()
+
+    for path in (Path("docs"), Path("adapt_agent/skills")):
+        for markdown in path.rglob("*.md"):
+            prescribed.update(re.findall(pattern, markdown.read_text(encoding="utf-8")))
+
+    for source in Path("adapt_agent").rglob("*.py"):
+        for doc in docstrings(source):
+            prescribed.update(re.findall(pattern, doc))
+    return prescribed
+
+
 def test_documented_output_extractor_values_are_usable():
     """Every `output_extractor=` the docs prescribe must actually be accepted.
 
@@ -912,26 +947,7 @@ def test_documented_output_extractor_values_are_usable():
     """
     import adapt_agent.evaluation as api
 
-    pattern = r"output_extractor=([A-Za-z_\"'][\w\"']*)"
-    prescribed: set[str] = set()
-
-    for path in (Path("docs"), Path("adapt_agent/skills")):
-        for markdown in path.rglob("*.md"):
-            prescribed.update(re.findall(pattern, markdown.read_text(encoding="utf-8")))
-
-    # Docstrings too. The first version of this guard read only the two markdown
-    # files, and the very next review round found the same unsupported string
-    # still sitting in `checks()`'s own docstring -- the guard was right and its
-    # *scope* was wrong. Source is parsed rather than grepped so that ordinary
-    # code (`output_extractor=extractor`) is not mistaken for advice.
-    for source in Path("adapt_agent").rglob("*.py"):
-        tree = ast.parse(source.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-                doc = ast.get_docstring(node)
-                if doc:
-                    prescribed.update(re.findall(pattern, doc))
-
+    prescribed = prescribed_extractors()
     assert prescribed, "nothing prescribes an extractor any more -- has this guard drifted?"
 
     for value in sorted(prescribed):
@@ -949,8 +965,7 @@ def test_documented_output_extractor_values_are_usable():
                 f"exported from adapt_agent.evaluation"
             )
 
-    # And the escape hatch does what it is prescribed for: a structural row
-    # scores through a mixed metric list.
+    # And the escape hatch works: a structural row scores through a mixed metric list.
     class Agent:
         def run(self, _):
             return {"answer": "Paris", "confidence": 1}
@@ -1004,8 +1019,7 @@ def test_an_install_records_the_version_that_made_it(tmp_path) -> None:
     record = installed_skill(result.path)
     assert record is not None
     assert record.version == __version__
-    # Derived from what was written, never a second hand-kept list: the file
-    # set here has to be exactly the skill's own files.
+    # Derived from what was written: the digests cover exactly the skill's own files.
     assert set(record.digests) == set(result.skill.files)
 
 

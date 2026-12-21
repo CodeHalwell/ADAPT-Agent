@@ -118,9 +118,7 @@ def test_optimize_json_output(agent_env, capsys):
     )
     assert code == 0
     payload = json.loads(capsys.readouterr().out)
-    # The better prompt is found and applied, but three rows cannot support a
-    # claim of improvement: 3/3 rows gaining has p = 0.125 under the paired
-    # test, so the run reports the gain without calling it one.
+    # The better prompt is applied, but 3/3 rows gaining has p = 0.125: a gain, not an improvement.
     assert payload["best_score"] == 1.0
     assert payload["improved"] is False
     assert payload["significant"] is False
@@ -248,8 +246,7 @@ def orchestrate(q):
         encoding="utf-8",
     )
     monkeypatch.syspath_prepend(str(tmp_path))
-    # target is the runner; component supplies an object (no introspectable params
-    # here, so optimization is a no-op but the wiring must succeed).
+    # The target is the runner; the component has no knobs, but the wiring must work.
     code = main(
         [
             "evaluate",

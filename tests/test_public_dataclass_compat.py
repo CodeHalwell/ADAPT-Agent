@@ -24,9 +24,7 @@ import pytest
 from adapt_agent.optimization.evaluation import EvaluationReport, ExampleResult
 from adapt_agent.optimization.optimizers import OptimizationResult, Trial
 
-#: The field order each public dataclass had at the 0.3.0 release. A new field
-#: may be *appended* freely; anything that changes this prefix is a silent
-#: breaking change for positional callers.
+#: The field order each public dataclass had at the 0.3.0 release.
 ESTABLISHED_PREFIXES = {
     EvaluationReport: [
         "aggregate",
@@ -63,6 +61,11 @@ ESTABLISHED_PREFIXES = {
     ("cls", "prefix"), ESTABLISHED_PREFIXES.items(), ids=lambda v: getattr(v, "__name__", "")
 )
 def test_new_fields_are_appended_not_inserted(cls: type, prefix: list[str]) -> None:
+    """A new field may be *appended* freely.
+
+    Anything that changes the established prefix is a silent breaking change for
+    positional callers.
+    """
     current = [f.name for f in dataclasses.fields(cls)]
     assert current[: len(prefix)] == prefix, (
         f"{cls.__name__} changed its established positional signature; append new "

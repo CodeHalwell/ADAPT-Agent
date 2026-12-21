@@ -343,11 +343,9 @@ def test_validate_still_treats_a_guardrail_config_as_one(tmp_path, capsys):
 
 
 def test_train_writes_output_and_honours_the_gate(env, capsys):
+    """A bare runner has nothing to tune: exit 7 under the gate, or 1, never a quiet success."""
     module, data, tmp_path = env
     config = write_config(tmp_path, module, data)
-    # A bare runner has nothing to tune, so the run either reports no
-    # improvement (exit 7 under the gate) or is refused outright (exit 1):
-    # never a quiet success.
     code = main(["train", config, "--fail-if-not-improved", "--output", "train-result.json"])
     assert code in (cli.EXIT_NOT_IMPROVED, cli.EXIT_COULD_NOT_RUN)
 
@@ -1429,8 +1427,7 @@ def test_the_constraint_help_lists_the_judge_and_total_measures(capsys):
 def test_the_judge_and_total_measures_reach_the_optimizer(env, monkeypatch, capsys):
     module, data, _ = env
     built = capture_optimizer(monkeypatch)
-    # The toy agent reports no usage, so the run itself is refused once the
-    # baseline shows there is nothing to bound; the flags must have parsed.
+    # The toy agent reports no usage, so the run is refused, but only after the flags parsed.
     main(
         optimize(
             module,

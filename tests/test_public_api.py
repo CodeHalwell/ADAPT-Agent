@@ -74,12 +74,10 @@ def exports(module_name: str) -> dict[str, Any]:
     for name in sorted(names):
         value = getattr(module, name)
         if typing.get_origin(value) is not None:
-            # A typing alias (``Callable[..., str]``): a class on some Python
-            # versions and a plain callable on others, so record it as a value.
+            # A typing alias is a class on some Python versions and a callable on others.
             out[name] = {"kind": "value"}
         elif inspect.isclass(value) and issubclass(value, enum.Enum):
-            # An enum's constructor signature is the interpreter's, and its
-            # spelling changes between Python versions.
+            # An enum's constructor signature is the interpreter's, spelt differently by version.
             out[name] = {"kind": "class", "parameters": None}
         elif inspect.isclass(value):
             out[name] = {"kind": "class", "parameters": parameters(value)}
@@ -137,30 +135,30 @@ def describe_changes(recorded: dict[str, Any], current: dict[str, Any]) -> list[
     """Human-readable differences, breaking ones first."""
     old, new = flatten(recorded), flatten(current)
     removed = [f"REMOVED  {key}" for key in sorted(set(old) - set(new))]
-    changed = []
-    for key in sorted(set(old) & set(new)):
-        if old[key] == new[key]:
-            continue
-        if isinstance(old[key], list) and isinstance(new[key], list):
-            gone = [item for item in old[key] if item not in new[key]]
-            came = [item for item in new[key] if item not in old[key]]
-            label = "CHANGED " if gone else "EXTENDED"
-            detail = ", ".join(
-                part
-                for part in (
-                    f"removed {gone}" if gone else "",
-                    f"added {came}" if came else "",
-                    "reordered" if not gone and not came else "",
-                )
-                if part
-            )
-            changed.append(f"{label} {key}: {detail}")
-        else:
-            changed.append(f"CHANGED  {key}: {old[key]!r} -> {new[key]!r}")
+    changed = [
+        describe_change(key, old[key], new[key])
+        for key in sorted(set(old) & set(new))
+        if old[key] != new[key]
+    ]
     added = [f"ADDED    {key}" for key in sorted(set(new) - set(old))]
     breaking = removed + [line for line in changed if line.startswith("CHANGED")]
     additive = [line for line in changed if line.startswith("EXTENDED")] + added
     return breaking + additive
+
+
+def describe_change(key: str, before: Any, after: Any) -> str:
+    """One fact that changed: a list that only gained items is an extension, the rest changes."""
+    if not (isinstance(before, list) and isinstance(after, list)):
+        return f"CHANGED  {key}: {before!r} -> {after!r}"
+    gone = [item for item in before if item not in after]
+    came = [item for item in after if item not in before]
+    label = "CHANGED " if gone else "EXTENDED"
+    parts = (
+        f"removed {gone}" if gone else "",
+        f"added {came}" if came else "",
+        "reordered" if not gone and not came else "",
+    )
+    return f"{label} {key}: {', '.join(part for part in parts if part)}"
 
 
 def test_the_public_surface_matches_the_recorded_one() -> None:

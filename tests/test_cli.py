@@ -38,9 +38,9 @@ def valid_config():
     }
 
 
-# ---------------------------------------------------------------------------
-# main() top-level behaviour
-# ---------------------------------------------------------------------------
+# -- main() top-level behaviour ------------------------------------------------
+
+
 def test_main_no_args_prints_help(capsys):
     assert main([]) == 0
     out = capsys.readouterr().out
@@ -68,9 +68,9 @@ def test_version_output(capsys):
     assert __version__ in out
 
 
-# ---------------------------------------------------------------------------
-# validate_config: valid configuration
-# ---------------------------------------------------------------------------
+# -- validate_config: valid configuration --------------------------------------
+
+
 def test_validate_config_valid_returns_empty():
     assert validate_config(valid_config()) == []
 
@@ -80,9 +80,9 @@ def test_validate_config_empty_dict_is_valid():
     assert validate_config({}) == []
 
 
-# ---------------------------------------------------------------------------
-# validate_config: error cases
-# ---------------------------------------------------------------------------
+# -- validate_config: error cases ----------------------------------------------
+
+
 def test_validate_config_missing_rule_name():
     config = valid_config()
     del config["policy_rules"][0]["name"]
@@ -175,9 +175,9 @@ def test_validate_config_non_string_attack_patterns():
     assert any("attack_patterns must contain only strings" in e for e in errors)
 
 
-# ---------------------------------------------------------------------------
-# load_config
-# ---------------------------------------------------------------------------
+# -- load_config ---------------------------------------------------------------
+
+
 def test_load_config_missing_file_raises(tmp_path):
     with pytest.raises(FileNotFoundError):
         load_config(str(tmp_path / "does_not_exist.json"))
@@ -202,9 +202,9 @@ def test_load_config_valid_returns_dict(tmp_path):
     assert "policy_rules" in config
 
 
-# ---------------------------------------------------------------------------
-# main validate command
-# ---------------------------------------------------------------------------
+# -- main validate command -----------------------------------------------------
+
+
 def test_main_validate_valid_file_returns_zero(tmp_path, capsys):
     path = write_json(tmp_path, "valid.json", valid_config())
     assert main(["validate", path]) == 0
@@ -255,9 +255,9 @@ def test_main_validate_missing_file_json(tmp_path, capsys):
     assert payload["errors"]
 
 
-# ---------------------------------------------------------------------------
-# main monitor command
-# ---------------------------------------------------------------------------
+# -- main monitor command ------------------------------------------------------
+
+
 def test_main_monitor_returns_zero_and_prints_status(capsys):
     assert main(["monitor", "--agent-id", "a1"]) == 0
     out = capsys.readouterr().out

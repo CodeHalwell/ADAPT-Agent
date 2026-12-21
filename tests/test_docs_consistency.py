@@ -20,8 +20,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 
-#: Every markdown page a user reads: the docs site, the README, and the
-#: per-framework example READMEs (plus the examples index).
+#: Every markdown page a user reads: the docs site, the READMEs and the examples' READMEs.
 DOC_FILES: list[Path] = sorted(
     [
         *(ROOT / "docs").rglob("*.md"),
@@ -33,9 +32,7 @@ DOC_FILES: list[Path] = sorted(
     ]
 )
 
-#: Known failures in files another change is rewriting, keyed by
-#: ``(check, relative path)``. Each is ``xfail(strict=False)`` so the suite
-#: stays green until that rewrite lands -- then delete the entry.
+#: Known failures by ``(check, path)``, xfailed until their rewrite lands; then delete the entry.
 KNOWN_FAILURES: dict[tuple[str, str], str] = {}
 
 _FENCE = re.compile(r"^([ \t]*)(`{3,})[ \t]*([\w+-]*)[^\n]*\n(.*?)^\1\2[ \t]*$", re.M | re.S)
@@ -104,6 +101,18 @@ def resolve(module: str, name: str | None) -> str | None:
     return None
 
 
+def imported_names(node: ast.AST) -> list[tuple[str, str | None]]:
+    """``(module, name)`` for each ``adapt_agent`` name an import brings in; ``None``: the module."""
+    if isinstance(node, ast.ImportFrom):
+        module = node.module or ""
+        if not module.startswith("adapt_agent"):
+            return []
+        return [(module, alias.name) for alias in node.names]
+    if isinstance(node, ast.Import):
+        return [(alias.name, None) for alias in node.names if alias.name.startswith("adapt_agent")]
+    return []
+
+
 @pytest.mark.parametrize("path", params("imports"))
 def test_adapt_agent_imports_in_snippets_resolve(path: Path) -> None:
     missing = []
@@ -113,17 +122,10 @@ def test_adapt_agent_imports_in_snippets_resolve(path: Path) -> None:
         except SyntaxError:
             continue  # reported by test_python_snippets_compile
         for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("adapt_agent"):
-                for alias in node.names:
-                    found = resolve(node.module or "", alias.name)
-                    if found:
-                        missing.append(f"line {line}: {found}")
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name.startswith("adapt_agent"):
-                        found = resolve(alias.name, None)
-                        if found:
-                            missing.append(f"line {line}: {found}")
+            for module, name in imported_names(node):
+                found = resolve(module, name)
+                if found:
+                    missing.append(f"line {line}: {found}")
     assert not missing, f"{rel(path)}: snippets import names that do not exist: {missing}"
 
 
@@ -173,9 +175,7 @@ def test_install_extras_exist(path: Path) -> None:
     assert not unknown, f"{rel(path)} names extras pyproject.toml does not define: {unknown}"
 
 
-#: Names and ids that are retired upstream or here, shown as if current. Kept
-#: short and precise: each pattern matches only the retired *usage*, not a
-#: sentence that explains the rename.
+#: Names and ids retired upstream or here; each matches the retired *usage*, not a rename note.
 RETIRED: dict[str, str] = {
     r"\bChatAgent\(": "MAF's ChatAgent is agent_framework.Agent since 1.0",
     r"\b(?:chat_)?client\.create_agent\((?!\.\.\.\))": "MAF clients expose as_agent()",
@@ -207,22 +207,14 @@ def test_every_doc_page_is_in_the_mkdocs_nav_once() -> None:
 
 
 # -- the pages people copy from are executed, not just parsed ------------------
-#
-# Compiling a snippet proves it is Python. It does not prove the names resolve at
-# run time, that the arguments are accepted, or that the output the prose
-# promises is what comes out. For the three pages a new user copies from, the
-# Python blocks are run in order as one script (later blocks build on earlier
-# ones, as they do for a reader), and every `adapt ...` command line is parsed
-# by the real CLI parser.
 
 EXECUTED_PAGES = ("README.md", "docs/quickstart.md", "docs/production.md")
 CLI_CHECKED_PAGES = (*EXECUTED_PAGES, "docs/index.md", "docs/cli.md")
 
 
-# A block that cannot run offline (it needs a model key and the reader's own
-# agent) is marked with this comment on the line before its fence.  It is not
-# executed; its imports are, and it is counted, so the marker cannot spread.
+#: Marks, on the line before its fence, a block that needs a model key: only its imports run.
 _LIVE_MARKER = "<!-- docs-test: needs-live-model -->"
+#: How many blocks each page may mark so, which keeps the marker from spreading.
 LIVE_ONLY_BLOCKS = {"README.md": 1, "docs/quickstart.md": 0, "docs/production.md": 0}
 
 
@@ -246,6 +238,12 @@ def imports_only(body: str) -> str:
 
 @pytest.mark.parametrize("page", EXECUTED_PAGES)
 def test_the_python_on_this_page_runs(page: str, tmp_path: Path) -> None:
+    """The page's Python blocks run in order as one script, as a reader would run them.
+
+    Compiling a snippet proves it is Python. It does not prove the names
+    resolve at run time, that the arguments are accepted, or that the output
+    the prose promises is what comes out.
+    """
     import os
     import subprocess
 
