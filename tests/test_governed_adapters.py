@@ -38,9 +38,7 @@ def payload(text):
     return {"messages": [{"role": "user", "content": text}]}
 
 
-# --------------------------------------------------------------------------- #
-# Fakes mimicking each framework's run surface
-# --------------------------------------------------------------------------- #
+# -- Fakes mimicking each framework's run surface ----------------------------
 class PydanticResult:
     """Mimics pydantic_ai AgentRunResult (text on .output)."""
 
@@ -143,9 +141,7 @@ def make_adk_run(*texts, is_async=False):
     return run
 
 
-# --------------------------------------------------------------------------- #
-# Pydantic AI (sync, direct method, .output)
-# --------------------------------------------------------------------------- #
+# -- Pydantic AI (sync, direct method, .output) ------------------------------
 def test_pydantic_ai_runs_and_extracts_prompt():
     agent = FakePydanticAgent("the answer")
     adapter = PydanticAIAdapter()
@@ -169,9 +165,7 @@ def test_pydantic_ai_default_agent_id():
     assert PydanticAIAdapter().agent_id == "pydantic-ai-agent"
 
 
-# --------------------------------------------------------------------------- #
-# Microsoft Agent Framework (async coroutine, .text)
-# --------------------------------------------------------------------------- #
+# -- Microsoft Agent Framework (async coroutine, .text) ----------------------
 def test_microsoft_agent_framework_awaits_coroutine():
     agent = FakeMAFAgent("hello from MAF")
     observer = AgentObserver()
@@ -194,9 +188,7 @@ def test_microsoft_agent_framework_blocks_input():
     assert "prompt_injection" in exc.value.threats
 
 
-# --------------------------------------------------------------------------- #
-# CrewAI (sync, inputs= kwarg, .raw)
-# --------------------------------------------------------------------------- #
+# -- CrewAI (sync, inputs= kwarg, .raw) --------------------------------------
 def test_crewai_forwards_context_as_inputs():
     crew = FakeCrew("crew answer")
     adapter = CrewAIAdapter()
@@ -222,9 +214,7 @@ def test_crewai_accepts_kwarg_detection_for_var_keyword():
     assert adapter._accepts_kwarg(lambda x: None, "inputs") is False
 
 
-# --------------------------------------------------------------------------- #
-# OpenAI Agents SDK (Runner-driven; callable path + missing-dep path)
-# --------------------------------------------------------------------------- #
+# -- OpenAI Agents SDK (Runner-driven; callable path + missing-dep path) -----
 class OpenAIResult:
     def __init__(self, final_output):
         self.final_output = final_output
@@ -275,9 +265,7 @@ def test_openai_agents_non_callable_uses_sdk_runner_and_reports_missing_dep():
     assert exc.value.extra == "openai-agents"
 
 
-# --------------------------------------------------------------------------- #
-# Claude Agent SDK (async generator, prompt= kwarg, TextBlock content)
-# --------------------------------------------------------------------------- #
+# -- Claude Agent SDK (async generator, prompt= kwarg, TextBlock content) ----
 def test_claude_agent_drains_async_generator():
     query = make_claude_query("part one", "part two")
     adapter = ClaudeAgentSDKAdapter()
@@ -297,9 +285,7 @@ def test_claude_agent_output_screening_scans_blocks():
         wrapped.execute(payload("hello"))
 
 
-# --------------------------------------------------------------------------- #
-# Google ADK (callable returning sync/async event generators)
-# --------------------------------------------------------------------------- #
+# -- Google ADK (callable returning sync/async event generators) -------------
 def test_google_adk_sync_generator_drained():
     run = make_adk_run("event text", is_async=False)
     adapter = GoogleADKAdapter()
@@ -323,9 +309,7 @@ def test_google_adk_rejects_non_callable():
         adapter.wrap_agent(object())
 
 
-# --------------------------------------------------------------------------- #
-# Shared pipeline behaviours
-# --------------------------------------------------------------------------- #
+# -- Shared pipeline behaviours ----------------------------------------------
 def test_block_on_violation_false_allows_bad_output():
     agent = FakePydanticAgent("this is malicious")
     adapter = PydanticAIAdapter(firewall=firewall(), block_on_violation=False)
@@ -355,9 +339,7 @@ def test_inject_middleware_rejects_non_middleware():
         adapter.inject_middleware(FakePydanticAgent("x"), object())
 
 
-# --------------------------------------------------------------------------- #
-# Helpers
-# --------------------------------------------------------------------------- #
+# -- Helpers -----------------------------------------------------------------
 def test_extract_prompt_variants():
     assert _extract_prompt("raw string") == "raw string"
     assert _extract_prompt(payload("hello")) == "hello"
@@ -385,15 +367,18 @@ def test_extract_prompt_role_is_case_insensitive():
 
 
 def test_extract_texts_ignores_primitives_and_raising_attrs():
+    """Primitives must not crash or be probed; a raising property is swallowed.
+
+    Keys are scanned deliberately (a tool response's keys are attacker-shaped
+    data too), so the assertion is that no *value* text appears -- not that
+    nothing does.
+    """
+
     class Raises:
         @property
         def content(self):
             raise RuntimeError("boom")
 
-    # Primitives must not crash or be probed; a raising property is swallowed.
-    # Keys are scanned deliberately (a tool response's keys are attacker-shaped
-    # data too), so the assertion is that no *value* text appears -- not that
-    # nothing does.
     assert _extract_texts({"a": 1, "b": None, "c": True, "d": 3.5}) == ["a", "b", "c", "d"]
     assert _extract_texts({"obj": Raises()}) == ["obj"]
 
@@ -704,8 +689,7 @@ def test_a_mapping_input_is_evaluated_by_policy() -> None:
     agent = LangGraphAdapter(policy_enforcer=policy).wrap_agent(lambda p: {"messages": []})
     with pytest.raises(SecurityBlockedError):
         agent.execute(types.MappingProxyType({"messages": [], "trust_score": 0.1}))
-    # ...and judged on its contents: a state-less evaluation would fail the
-    # rule closed and refuse this one too.
+    # ...and judged on its contents: a state-less evaluation would refuse this one too.
     assert agent.execute(types.MappingProxyType({"messages": [], "trust_score": 0.9})) == {
         "messages": []
     }

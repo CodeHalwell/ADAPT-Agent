@@ -118,10 +118,7 @@ def test_list_patches_metadata_applied_flag_and_framework_filter():
     assert manager.list_patches(framework="nonexistent") == []
 
 
-# --- PEP 440 ordering -------------------------------------------------------
-#
-# The version a patch is checked against is whatever the installed framework
-# reports, and frameworks ship pre-releases, post-releases and (rarely) epochs.
+# --- PEP 440 ordering: frameworks ship pre-releases, post-releases and epochs ---
 
 
 def applies(requirement: str, version: str) -> bool:

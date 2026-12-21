@@ -327,8 +327,7 @@ def test_sync_tools_that_run_sub_agents_cannot_starve_the_worker_pool():
         loop.set_default_executor(pool)
         return list(await asyncio.gather(asyncio.to_thread(tool), asyncio.to_thread(tool)))
 
-    # With one shared loop the two tools held both workers while their inner
-    # runs waited for a worker: a deadlock no timeout was configured to break.
+    # One shared loop deadlocked here: the tools held both workers their inner runs needed.
     thread, box = in_thread(governed(outer).execute, payload("x"))
     thread.join(10)
     assert not thread.is_alive(), "the nested runs deadlocked"
@@ -420,8 +419,7 @@ def test_closing_a_loop_is_bounded_even_if_an_async_generator_never_finishes_clo
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork is POSIX only")
 def test_a_forked_child_gets_its_own_loop_and_leaves_the_parents_working():
     async def run(prompt: Any) -> str:
-        # A worker thread's result reaches the loop through its wake-up pipe:
-        # the part a careless close in the child would break for the parent.
+        # The result comes back through the loop's wake-up pipe, which the child must not close.
         return await asyncio.to_thread(lambda: f"pid:{os.getpid()}")
 
     agent = governed(run)
@@ -795,8 +793,7 @@ def test_maf_chat_layer_scans_each_message_once_within_a_session_only():
     assert "three" in firewall.inputs[first:]
     assert "one" not in firewall.inputs[first:] and "two" not in firewall.inputs[first:]
 
-    # Another conversation starts from nothing, and so does a call that
-    # belongs to no identifiable run at all.
+    # Another conversation starts from nothing, and so does a call with no identifiable run.
     for other in (Session(), None, None):
         before = len(firewall.inputs)
         chat(history, other)
@@ -928,12 +925,15 @@ def test_crewai_hooks_nest_and_refuse_an_unmatched_exit(crewai_hooks):
 
 
 def test_crewai_hooks_exited_in_another_context_do_not_mask_the_blocks_error(crewai_hooks):
+    """Hooks entered in one context and exited in another warn rather than raise.
+
+    That is what a fixture or an ExitStack torn down by a different task does.
+    It used to raise RuntimeError over whatever exception the block was already
+    unwinding with.
+    """
     from adapt_agent.integrations import crewai as binding
 
     hooks = binding.governance_hooks(firewall=Firewall())
-    # Entered in one context, exited in another: a fixture or an ExitStack torn
-    # down by a different task. It used to raise RuntimeError over whatever
-    # exception the block was already unwinding with.
     contextvars.copy_context().run(hooks.__enter__)
     with pytest.warns(RuntimeWarning, match="different context"):
         hooks.__exit__(None, None, None)
