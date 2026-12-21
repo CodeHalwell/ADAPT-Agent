@@ -23,12 +23,7 @@ from typing import Any
 
 #: Keys recognised as the *input* field when loading from records/files.
 _INPUT_KEYS = ("inputs", "input", "question", "prompt", "query", "request")
-#: Keys recognised as the *expected output* field when loading from records.
-#:
-#: ``"output"`` is deliberately **not** here: it is the conventional name for an
-#: agent's *produced* output, so auto-mapping it to ``expected`` would silently
-#: treat a model's own answer as ground truth. Pass ``expected_key="output"``
-#: explicitly if a particular file really stores the gold answer under that name.
+#: Keys recognised as the *expected output* field; never ``"output"`` (see Example.from_record).
 _EXPECTED_KEYS = ("expected", "expected_output", "answer", "label", "target", "gold")
 
 
@@ -53,6 +48,17 @@ def group_rows(examples: Any, group_by: str | Any) -> list[list[Example]]:
     groups: dict[str, list[Example]] = {}
     for example in examples:
         groups.setdefault(stable(key(example)), []).append(example)
+    return list(groups.values())
+
+
+def group_indices(
+    examples: list[Example], order: list[int], group_by: str | Any
+) -> list[list[int]]:
+    """The indices in ``order`` grouped by their rows' ``group_by`` key, first-met group first."""
+    key = group_by if callable(group_by) else metadata_key(group_by)
+    groups: dict[str, list[int]] = {}
+    for index in order:
+        groups.setdefault(stable(key(examples[index])), []).append(index)
     return list(groups.values())
 
 
@@ -87,6 +93,12 @@ class Example:
         names in :data:`_INPUT_KEYS` / :data:`_EXPECTED_KEYS`. Any remaining keys
         become metadata, so extra columns survive the round-trip.
 
+        ``"output"`` is deliberately not an expected key: it is the usual name
+        for an agent's *produced* output, so auto-mapping it to ``expected``
+        would silently treat a model's own answer as ground truth. Pass
+        ``expected_key="output"`` if a file really stores the gold answer
+        under that name.
+
         Args:
             record: The source mapping.
             input_key: Explicit column name for the input field. When given it
@@ -109,8 +121,7 @@ class Example:
         metadata: dict[str, Any] = dict(meta) if isinstance(meta, dict) else {}
         metadata.update(record)
         if "turns" in metadata:
-            # Validated at load, not at run: a malformed conversation should
-            # fail before the first agent call is paid for.
+            # Validated at load, so a malformed conversation fails before any agent call is paid for.
             metadata["turns"] = normalise_turns(metadata["turns"])
         return cls(inputs=inputs, expected=expected, metadata=metadata)
 
@@ -329,43 +340,11 @@ class GoldenDataset:
             raise ValueError("split() takes stratify_by or group_by, not both")
         source = self.shuffled(seed) if shuffle else self
         if group_by is not None:
-            cut = int(round(len(source) * train))
-            training: list[Example] = []
-            holdout: list[Example] = []
-            for members in group_rows(source, group_by):
-                side = training if len(training) + len(members) <= cut else holdout
-                side.extend(members)
-            return GoldenDataset(training), GoldenDataset(holdout)
+            return split_whole_groups(source, train, group_by)
         if stratify_by is None:
             cut = int(round(len(source) * train))
             return source[:cut], source[cut:]  # type: ignore[return-value]
-        key = stratify_by if callable(stratify_by) else metadata_key(stratify_by)
-        groups: dict[str, list[Example]] = {}
-        for example in source:
-            groups.setdefault(stable(key(example)), []).append(example)
-        # Largest-remainder apportionment: the hold-out has the same size a
-        # plain split would give it, and each group's share of it is as close
-        # to proportional as whole rows allow. Rounding each group on its own
-        # does neither -- a hundred categories of two rows at train=0.75 all
-        # round to "keep both", and the hold-out comes out empty.
-        total_held = len(source) - int(round(len(source) * train))
-        ideal = {name: len(members) * (1.0 - train) for name, members in groups.items()}
-        take = {name: min(len(groups[name]), int(share + 1e-9)) for name, share in ideal.items()}
-        spare = total_held - sum(take.values())
-        by_remainder = sorted(groups, key=lambda name: ideal[name] - take[name], reverse=True)
-        for name in by_remainder:  # stable: ties go to the group met first in the shuffle
-            if spare <= 0:
-                break
-            if take[name] < len(groups[name]):
-                take[name] += 1
-                spare -= 1
-        kept: list[Example] = []
-        held: list[Example] = []
-        for name, members in groups.items():
-            cut = len(members) - take[name]
-            kept.extend(members[:cut])
-            held.extend(members[cut:])
-        return GoldenDataset(kept), GoldenDataset(held)
+        return split_stratified(source, train, stratify_by)
 
     def folds(
         self,
@@ -383,15 +362,12 @@ class GoldenDataset:
         dealt across the folds in turn so every fold sees every group. With
         ``group_by`` rows sharing a key always land in the same fold.
         """
-        return [
-            (
-                GoldenDataset(
-                    self._examples[i] for i in range(len(self._examples)) if i not in set(test)
-                ),
-                GoldenDataset(self._examples[i] for i in test),
-            )
-            for test in self.fold_indices(k, seed=seed, stratify_by=stratify_by, group_by=group_by)
-        ]
+        splits: list[tuple[GoldenDataset, GoldenDataset]] = []
+        for test in self.fold_indices(k, seed=seed, stratify_by=stratify_by, group_by=group_by):
+            tested = set(test)
+            rest = GoldenDataset(e for i, e in enumerate(self._examples) if i not in tested)
+            splits.append((rest, GoldenDataset(self._examples[i] for i in test)))
+        return splits
 
     def fold_indices(
         self,
@@ -416,26 +392,21 @@ class GoldenDataset:
         order = list(range(n))
         random.Random(seed).shuffle(order)
         if stratify_by is not None:
-            key = stratify_by if callable(stratify_by) else metadata_key(stratify_by)
-            groups: dict[str, list[int]] = {}
-            for index in order:
-                groups.setdefault(stable(key(self._examples[index])), []).append(index)
-            order = [index for members in groups.values() for index in members]
+            groups = group_indices(self._examples, order, stratify_by)
+            order = [index for members in groups for index in members]
         folds: list[list[int]] = [[] for _ in range(k)]
         if group_by is None:
             for position, index in enumerate(order):
                 folds[position % k].append(index)
             return [sorted(fold) for fold in folds]
-        key = group_by if callable(group_by) else metadata_key(group_by)
-        together: dict[str, list[int]] = {}
-        for index in order:
-            together.setdefault(stable(key(self._examples[index])), []).append(index)
+        together = group_indices(self._examples, order, group_by)
         if len(together) < k:
             raise ValueError(
                 f"cannot cut {n} row(s) into {k} folds without splitting a group: "
                 f"there are only {len(together)} distinct group(s)"
             )
-        for members in together.values():
+        for members in together:
+
             min(folds, key=len).extend(members)
         return [sorted(fold) for fold in folds]
 
@@ -491,6 +462,57 @@ class GoldenDataset:
                 record["metadata"] = dict(ex.metadata)
             records.append(record)
         return records
+
+
+def split_whole_groups(
+    source: GoldenDataset, train: float, group_by: str | Any
+) -> tuple[GoldenDataset, GoldenDataset]:
+    """Split ``source`` without separating a group: whole groups fill the training side in turn."""
+    cut = int(round(len(source) * train))
+    training: list[Example] = []
+    holdout: list[Example] = []
+    for members in group_rows(source, group_by):
+        side = training if len(training) + len(members) <= cut else holdout
+        side.extend(members)
+    return GoldenDataset(training), GoldenDataset(holdout)
+
+
+def split_stratified(
+    source: GoldenDataset, train: float, stratify_by: str | Any
+) -> tuple[GoldenDataset, GoldenDataset]:
+    """Split ``source`` so each ``stratify_by`` group keeps its share on both sides."""
+    groups = group_rows(source, stratify_by)
+    total_held = len(source) - int(round(len(source) * train))
+    take = held_out_counts([len(members) for members in groups], train, total_held)
+    kept: list[Example] = []
+    held: list[Example] = []
+    for members, count in zip(groups, take, strict=True):
+        cut = len(members) - count
+        kept.extend(members[:cut])
+        held.extend(members[cut:])
+    return GoldenDataset(kept), GoldenDataset(held)
+
+
+def held_out_counts(sizes: list[int], train: float, total_held: int) -> list[int]:
+    """How many rows of each group go to the hold-out, by largest-remainder apportionment.
+
+    The hold-out has ``total_held`` rows, the size a plain split would give
+    it, and each group's share of it is as close to proportional as whole
+    rows allow. Rounding each group on its own does neither: a hundred
+    categories of two rows at ``train=0.75`` all round to "keep both", and the
+    hold-out comes out empty. Ties go to the group met first in the shuffle.
+    """
+    ideal = [size * (1.0 - train) for size in sizes]
+    take = [min(size, int(share + 1e-9)) for size, share in zip(sizes, ideal, strict=True)]
+    spare = total_held - sum(take)
+    by_remainder = sorted(range(len(sizes)), key=lambda i: ideal[i] - take[i], reverse=True)
+    for i in by_remainder:
+        if spare <= 0:
+            break
+        if take[i] < sizes[i]:
+            take[i] += 1
+            spare -= 1
+    return take
 
 
 __all__ = ["Example", "GoldenDataset"]
