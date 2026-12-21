@@ -133,6 +133,13 @@ class _GateView(GovernanceGate):
         view._view_tap = None
         return view
 
+    def _view_merged(self, agent_id: str | None, observer: Any) -> tuple[str | None, Any]:
+        """The label and sink a view of this view gets: these, unless given new ones."""
+        return (
+            agent_id if agent_id is not None else self._view_agent_id,
+            observer if observer is not None else self._view_observer,
+        )
+
     @property
     def agent_id(self) -> str:
         own = self._view_agent_id
@@ -171,8 +178,7 @@ def gate_view(
     the sink it already has unless given new ones.
     """
     if isinstance(gate, _GateView):
-        agent_id = agent_id if agent_id is not None else gate._view_agent_id
-        observer = observer if observer is not None else gate._view_observer
+        agent_id, observer = gate._view_merged(agent_id, observer)
         if agent_id == gate._view_agent_id and observer is gate._view_observer:
             return gate
     wants_tap = (
