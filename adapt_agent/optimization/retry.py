@@ -66,7 +66,7 @@ def status_is_transient(status: int) -> bool:
 #: Attributes that may carry an HTTP status, in the order providers use them.
 _STATUS_ATTRS = ("status_code", "status", "http_status", "code")
 
-#: Fragments of a class name (``RateLimitError``, ``ThrottlingException``) marking a transient fault.
+#: Fragments of a class name (``RateLimitError``, ``Throttling``) marking a transient fault.
 _TRANSIENT_TYPE_FRAGMENTS = (
     "ratelimit",
     "toomanyrequests",
@@ -777,7 +777,7 @@ class collecting_declared_fallbacks:  # noqa: N801 - it reads as a statement
         _COLLECTING.active = True
 
     def __exit__(self, *_exc_info: object) -> Literal[False]:
-        """Restore the previous state; never true, which would swallow the error and loop forever."""
+        """Restore the previous state. Never true: that would swallow the error and loop forever."""
         _COLLECTING.active = self._previous
         return False
 
