@@ -189,8 +189,7 @@ def test_token_f1_identical():
 
 
 def test_token_f1_partial_overlap():
-    # pred = a b c (3), gold = b c d (3), overlap = 2
-    # precision = 2/3, recall = 2/3, f1 = 2/3
+    """pred = a b c (3), gold = b c d (3), overlap = 2: precision 2/3, recall 2/3, f1 2/3."""
     assert token_f1()("a b c", "b c d") == approx(2 / 3)
 
 
@@ -199,9 +198,10 @@ def test_token_f1_no_overlap():
 
 
 def test_token_f1_repeated_tokens_capped_by_gold_counts():
-    # pred has "cat cat", gold has single "cat"; overlap counts only 1.
-    # pred = cat cat (2), gold = cat (1), overlap = 1
-    # precision = 1/2, recall = 1/1, f1 = 2*0.5*1/(1.5) = 2/3
+    """pred = cat cat (2), gold = cat (1): the overlap counts only 1.
+
+    precision = 1/2, recall = 1/1, f1 = 2*0.5*1/(1.5) = 2/3
+    """
     assert token_f1()("cat cat", "cat") == approx(2 / 3)
 
 
@@ -366,8 +366,7 @@ def test_levenshtein_helper_empty_args():
 # -- registry / get_metric ----------------------------------------------------
 
 
-#: Built-ins that genuinely require an argument, so `get_metric(name)` alone
-#: cannot construct them. They are reachable via a mapping check spec instead.
+#: Built-ins that need an argument, so `get_metric(name)` alone cannot build them; a spec can.
 PARAMETERISED_BUILTINS = {"field_match"}
 
 

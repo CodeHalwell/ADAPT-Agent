@@ -186,11 +186,7 @@ def calibrate_judge(
         ValueError: A row has no ``output`` or no human judgement, or there
             are no rows.
     """
-    if threshold is None:
-        threshold = float(getattr(judge, "pass_threshold", 0.6))
-    if isinstance(threshold, bool) or not 0.0 <= float(threshold) <= 1.0:
-        raise ValueError(f"threshold must be in [0, 1], got {threshold!r}")
-    report = JudgeCalibration(threshold=float(threshold))
+    report = JudgeCalibration(threshold=pass_mark(judge, threshold))
     judge_scores: list[float] = []
     human_scores: list[float] = []
     seen = 0
@@ -212,53 +208,81 @@ def calibrate_judge(
             report.n_errors += 1
             continue
         score = float(verdict.score)
-        judge_pass = score >= report.threshold
-        report.n += 1
-        if judge_pass and human_pass:
-            report.true_positive += 1
-        elif judge_pass and not human_pass:
-            report.false_positive += 1
-        elif not judge_pass and human_pass:
-            report.false_negative += 1
-        else:
-            report.true_negative += 1
-        if judge_pass != human_pass:
-            report.disagreements.append(
-                {
-                    "index": index,
-                    "input": row.get("input"),
-                    "output": row["output"],
-                    "human": "pass" if human_pass else "fail",
-                    "judge": "pass" if judge_pass else "fail",
-                    "judge_score": score,
-                    "judge_reasoning": getattr(verdict, "reasoning", ""),
-                }
-            )
+        record_verdict(report, row, index, verdict, score, human_pass)
         if human_score is not None:
             judge_scores.append(score)
             human_scores.append(human_score)
     if seen == 0:
         raise ValueError("calibrate_judge needs at least one labelled row")
     if report.n:
-        agree = report.true_positive + report.true_negative
-        report.accuracy = agree / report.n
-        judge_yes = (report.true_positive + report.false_positive) / report.n
-        human_yes = (report.true_positive + report.false_negative) / report.n
-        by_chance = judge_yes * human_yes + (1 - judge_yes) * (1 - human_yes)
-        if by_chance < 1.0:
-            report.cohen_kappa = (report.accuracy - by_chance) / (1.0 - by_chance)
-        # else: both sides gave one answer to every row -- agreement beyond
-        # chance is undefined, and reporting 1.0 would flatter the judge.
-        judged_pass = report.true_positive + report.false_positive
-        human_passes = report.true_positive + report.false_negative
-        report.precision = report.true_positive / judged_pass if judged_pass else None
-        report.recall = report.true_positive / human_passes if human_passes else None
+        add_agreement_rates(report)
     if judge_scores:
         report.correlation = pearson(judge_scores, human_scores)
         report.mean_abs_error = sum(
             abs(j - h) for j, h in zip(judge_scores, human_scores, strict=True)
         ) / len(judge_scores)
     return report
+
+
+def pass_mark(judge: Any, threshold: float | None) -> float:
+    """``threshold``, or else the judge's ``pass_threshold``, checked to be in [0, 1]."""
+    if threshold is None:
+        threshold = float(getattr(judge, "pass_threshold", 0.6))
+    if isinstance(threshold, bool) or not 0.0 <= float(threshold) <= 1.0:
+        raise ValueError(f"threshold must be in [0, 1], got {threshold!r}")
+    return float(threshold)
+
+
+def record_verdict(
+    report: JudgeCalibration,
+    row: Mapping[str, Any],
+    index: int,
+    verdict: Any,
+    score: float,
+    human_pass: bool,
+) -> None:
+    """Count one graded row in ``report``, and keep it for reading if judge and human disagree."""
+    judge_pass = score >= report.threshold
+    report.n += 1
+    if judge_pass and human_pass:
+        report.true_positive += 1
+    elif judge_pass and not human_pass:
+        report.false_positive += 1
+    elif not judge_pass and human_pass:
+        report.false_negative += 1
+    else:
+        report.true_negative += 1
+    if judge_pass != human_pass:
+        report.disagreements.append(
+            {
+                "index": index,
+                "input": row.get("input"),
+                "output": row["output"],
+                "human": "pass" if human_pass else "fail",
+                "judge": "pass" if judge_pass else "fail",
+                "judge_score": score,
+                "judge_reasoning": getattr(verdict, "reasoning", ""),
+            }
+        )
+
+
+def add_agreement_rates(report: JudgeCalibration) -> None:
+    """Set accuracy, Cohen's kappa, precision and recall from the confusion counts.
+
+    Kappa stays ``None`` when each side gave one answer to every row: agreement
+    beyond chance is then undefined, and reporting 1.0 would flatter the judge.
+    """
+    agree = report.true_positive + report.true_negative
+    report.accuracy = agree / report.n
+    judge_yes = (report.true_positive + report.false_positive) / report.n
+    human_yes = (report.true_positive + report.false_negative) / report.n
+    by_chance = judge_yes * human_yes + (1 - judge_yes) * (1 - human_yes)
+    if by_chance < 1.0:
+        report.cohen_kappa = (report.accuracy - by_chance) / (1.0 - by_chance)
+    judged_pass = report.true_positive + report.false_positive
+    human_passes = report.true_positive + report.false_negative
+    report.precision = report.true_positive / judged_pass if judged_pass else None
+    report.recall = report.true_positive / human_passes if human_passes else None
 
 
 def load_labelled_rows(path: str | Path) -> list[dict[str, Any]]:

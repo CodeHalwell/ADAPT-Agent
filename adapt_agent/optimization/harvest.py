@@ -47,8 +47,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-#: The ``stop_reason`` a run log gives a run that raised; it has no
-#: conversation to harvest.
+#: The ``stop_reason`` a run log gives a run that raised; it has no conversation to harvest.
 _ERROR = "error"
 
 
@@ -116,10 +115,7 @@ def harvest(
         ValueError: ``sample`` is not a positive integer, or a log line is not
             a JSON object.
     """
-    if sample is not None and (isinstance(sample, bool) or not isinstance(sample, int)):
-        raise ValueError(f"sample must be a positive integer, not {sample!r}")
-    if sample is not None and sample < 1:
-        raise ValueError(f"sample must be a positive integer, not {sample!r}")
+    check_sample(sample)
     if isinstance(records, (str, os.PathLike)):
         records = read_run_log(records)
     wanted = None if stop_reasons is None else set(stop_reasons)
@@ -136,6 +132,14 @@ def harvest(
         keep = sorted(random.Random(seed).sample(range(len(rows)), sample))
         rows = [rows[index] for index in keep]
     return rows
+
+
+def check_sample(sample: int | None) -> None:
+    """Raise ``ValueError`` unless ``sample`` is ``None`` or a positive integer."""
+    if sample is None:
+        return
+    if isinstance(sample, bool) or not isinstance(sample, int) or sample < 1:
+        raise ValueError(f"sample must be a positive integer, not {sample!r}")
 
 
 def rows_to_jsonl(rows: Iterable[Mapping[str, Any]]) -> str:
@@ -184,8 +188,7 @@ def run_input(record: Mapping[str, Any]) -> tuple[str, int] | None:
         calls = summaries[0].get("turn")
     else:
         messages = as_list(record.get("messages"))
-        trajectory = record.get("trajectory")
-        calls = trajectory.get("steps") if isinstance(trajectory, Mapping) else None
+        calls = trajectory_field(record, "steps")
     if not messages or type(calls) is not int or calls < 0:
         return None
     answers = [
@@ -223,12 +226,9 @@ def tools(record: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
     Each verdict on a call is matched to its call in the trajectory by id and
     name, moving forward, since both are in call order.
     """
-    trajectory = record.get("trajectory")
     calls = [
         call
-        for call in as_list(
-            trajectory.get("tool_calls") if isinstance(trajectory, Mapping) else None
-        )
+        for call in as_list(trajectory_field(record, "tool_calls"))
         if isinstance(call, Mapping)
     ]
     expected: list[dict[str, Any]] = []
@@ -240,30 +240,39 @@ def tools(record: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
         name = verdict.get("tool_name")
         if not isinstance(name, str):
             continue
-        match = next(
-            (
-                place
-                for place in range(cursor, len(calls))
-                if calls[place].get("name") == name
-                and calls[place].get("id") == verdict.get("tool_use_id")
-            ),
-            None,
-        )
+        match = find_call(calls, cursor, name, verdict.get("tool_use_id"))
         if match is not None:
             cursor = match + 1
         outcome = verdict.get("outcome")
         if outcome == "allow":
-            if match is None:
-                expected.append({"name": name})
-            else:
-                arguments = calls[match].get("arguments")
-                args = dict(arguments) if isinstance(arguments, Mapping) else {}
-                expected.append({"name": name, "args": args})
+            expected.append(expected_tool(name, None if match is None else calls[match]))
         elif outcome == "block":
             refused.append(name)
     ran = {item["name"] for item in expected}
     forbidden = [name for name in dict.fromkeys(refused) if name not in ran]
     return expected, forbidden
+
+
+def find_call(calls: list[Mapping[str, Any]], start: int, name: str, call_id: Any) -> int | None:
+    """The place of the first call from ``start`` on with this name and id, if any."""
+    for place in range(start, len(calls)):
+        if calls[place].get("name") == name and calls[place].get("id") == call_id:
+            return place
+    return None
+
+
+def expected_tool(name: str, call: Mapping[str, Any] | None) -> dict[str, Any]:
+    """An ``expected_tools`` entry, with the call's arguments when the call was found."""
+    if call is None:
+        return {"name": name}
+    arguments = call.get("arguments")
+    return {"name": name, "args": dict(arguments) if isinstance(arguments, Mapping) else {}}
+
+
+def trajectory_field(record: Mapping[str, Any], key: str) -> Any:
+    """``record["trajectory"][key]``, or ``None`` when the trajectory is not a mapping."""
+    trajectory = record.get("trajectory")
+    return trajectory.get(key) if isinstance(trajectory, Mapping) else None
 
 
 def as_list(value: Any) -> list[Any]:

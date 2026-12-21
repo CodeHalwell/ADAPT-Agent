@@ -67,8 +67,7 @@ def test_payload_handles_a_dataclass_output():
     class Triage:
         lane: str
 
-    # A dataclass declares its fields, so it *is* the structured payload: it is
-    # converted, not peeled by one of them.
+    # A dataclass declares its fields, so it *is* the payload: converted, not peeled.
     assert extract_output_payload(Triage(lane="NOS")) == {"lane": "NOS"}
 
 
