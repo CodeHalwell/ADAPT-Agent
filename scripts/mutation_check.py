@@ -2783,7 +2783,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-tuned-unpriced-model",
         "adapt_agent/harness/agent.py",
-        '            require_price(self.budget, self.settings.get("model") or self.model_id, '
+        '        require_price(self.budget, self.settings.get("model") or self.model_id, '
         "agent=self.name)\n",
         "",
         "an agent with a cost budget is not built when a tuned config gives it an unpriced model",
@@ -3305,8 +3305,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-tuned-subagent-unpriced",
         "adapt_agent/harness/agent.py",
-        "            for model in models_below(self.toolbox.values()):  # and so is a sub-agent's\n"
-        "                require_price(self.budget, model, agent=self.name)\n",
+        "        for model in models_below(self.toolbox.values()):\n"
+        "            require_price(self.budget, model, agent=self.name)\n",
         "",
         "an agent with a cost budget is not built when a tuned config moves a sub-agent to an "
         "unpriced model",
