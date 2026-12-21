@@ -21,7 +21,8 @@ Four runners, over harness :class:`~adapt_agent.harness.Agent` objects:
   of the others by calling ``transfer_to_<agent>``.
 
 Each returns a :class:`Composition`, with :meth:`~Composition.run`,
-:meth:`~Composition.arun` and :meth:`~Composition.parameters`.
+:meth:`~Composition.arun`, :meth:`~Composition.parameters` and
+:meth:`~Composition.optimize`.
 
 **One run, governed and measured as one.** Each step is an ordinary run of its
 agent, with every gate checkpoint in place, built on the same machinery as a
@@ -75,6 +76,10 @@ extractors as a single run's result does.
 ``<name>.transfer_to_<agent>.description`` for a handoff. Each is bound to the
 live object, so ``OptimizableAgent(composition.run,
 parameters=composition.parameters())`` can apply a config to them.
+:meth:`Composition.optimize` tunes them all in one call, as
+:meth:`Agent.optimize <adapt_agent.harness.Agent.optimize>` tunes an agent's,
+and each runner's ``tuned=`` applies the config it wrote when the composition
+is built (see :mod:`adapt_agent.harness.tuning`).
 
 A step is a harness ``Agent``; a composition is not a step of another
 composition. Compositions are not checkpointed or paused, and keep no run log
@@ -93,6 +98,7 @@ import copy
 import dataclasses
 import inspect
 import json
+import os
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
@@ -118,6 +124,8 @@ from adapt_agent.harness.result import GateVerdict, RunResult, Summary
 from adapt_agent.harness.subagents import FINISHED, ParentRun, models_of
 from adapt_agent.harness.taint import CLEAN, Carried, Taint
 from adapt_agent.harness.tools import render_result
+from adapt_agent.harness.tuning import TuningReport, apply_tuned, tuning_target
+from adapt_agent.harness.tuning import optimize as _optimize
 from adapt_agent.integrations._common import _end_trace_error, gate_view
 from adapt_agent.optimization.extractors import ToolCall, Trajectory
 from adapt_agent.optimization.parameters import Parameter, ParameterKind
@@ -215,6 +223,10 @@ class Composition:
     _adapt_harness_composition: ClassVar[bool] = True
     #: ``"sequence"``, ``"parallel"``, ``"loop"`` or ``"handoff"``.
     kind: ClassVar[str] = ""
+    #: The tuned config applied when the composition was built (``tuned=``; a
+    #: :class:`~adapt_agent.optimization.optimizers.TunedConfig`, with its
+    #: ``provenance``), or ``None``.
+    tuned_config: dict[str, Any] | None = None
 
     def __init__(
         self,
@@ -348,6 +360,116 @@ class Composition:
 
     def _own_parameters(self) -> list[Parameter]:
         return []
+
+    def optimize(
+        self,
+        dataset: Any,
+        *,
+        metrics: Any = None,
+        judge: Any = None,
+        primary_metric: str | None = None,
+        val_dataset: Any = None,
+        max_evals: int = 60,
+        max_cost: float | None = None,
+        constraints: Mapping[str, Any] | None = None,
+        allow_small_sample: bool = False,
+        out: str | os.PathLike[str] | None = None,
+        deps: Any = None,
+        **options: Any,
+    ) -> TuningReport:
+        """Tune this composition's :meth:`parameters` against ``dataset``, in
+        one search, as :meth:`Agent.optimize <adapt_agent.harness.Agent.optimize>`
+        tunes an agent's::
+
+            report = pipeline.optimize(golden, metrics=["exact_match"], out="tuned.yaml")
+            pipeline = sequence(researcher, writer, tuned="tuned.yaml")  # the next start
+
+        Every row runs the whole composition, so a change to one step is
+        scored by the answer the composition gives. The parameters are each
+        step's (``<agent>.system_prompt`` and the rest) and the
+        composition's own (``<name>.max_iterations``,
+        ``<name>.exit_loop.description``,
+        ``<name>.transfer_to_<agent>.description``), and the search changes
+        them in place, on the step agents themselves: do not serve from the
+        composition, or from its agents, while it is tuned. A change is kept
+        only when its gain passes the paired significance test, and ``out``
+        gets what was kept, as ``{agent or composition name: {parameter:
+        value}}``, for a person to review and for ``tuned=`` to load.
+
+        The search's own runs are not written to any agent's run log, nor
+        kept in a checkpoint store. A run that pauses for a person (an agent
+        under ``approve=DEFER``, or a deferred tool) is never resumed and
+        never scored as a finished one: its row counts as failed (see
+        :func:`~adapt_agent.optimization.evaluation.require_finished`).
+
+        Args:
+            dataset, metrics, judge, primary_metric, val_dataset, max_evals,
+            allow_small_sample, out, deps:
+                As for :meth:`Agent.optimize <adapt_agent.harness.Agent.optimize>`.
+            max_cost: The most the search may spend, in USD. It needs a known
+                price for every model any of the composition's agents can
+                answer with (each one's model, model candidates and fallbacks,
+                and its sub-agents'), or it raises ``ValueError`` before
+                anything runs.
+            constraints: Limits a kept change must respect, relative to the
+                untuned composition, as for ``Agent.optimize``. A cost
+                constraint needs known prices, as ``max_cost`` does.
+            **options: Passed to ``make_default_optimizer``, as for
+                ``Agent.optimize``. ``agent_factory`` must build a fresh
+                composition with the same names; each copy is given ``deps``,
+                and none of its agents logs or checkpoints its runs.
+
+        Returns:
+            A :class:`~adapt_agent.harness.tuning.TuningReport` whose ``agent``
+            is the composition's name and ``kind`` its kind. Its run metrics
+            are empty unless the composition keeps a run log of its own.
+        """
+        return _optimize(
+            self,
+            dataset,
+            metrics=metrics,
+            judge=judge,
+            primary_metric=primary_metric,
+            val_dataset=val_dataset,
+            max_evals=max_evals,
+            max_cost=max_cost,
+            constraints=constraints,
+            allow_small_sample=allow_small_sample,
+            out=out,
+            deps=deps,
+            run_log=None,
+            options=dict(options),
+        )
+
+    def _tuned(self, tuned: str | os.PathLike[str] | None) -> Composition:
+        """Apply the tuned config at ``tuned``, if one is given, as the
+        composition is built, as ``Agent(tuned=)`` applies one; return the
+        composition.
+
+        Strict: a key that names none of :meth:`parameters` (a config tuned
+        for another agent or composition, or a misspelt name) or a value out
+        of bounds raises ``ConfigApplyError``, and nothing is written. A
+        config tuned against other values than the composition now holds is
+        applied with a ``UserWarning``. Since a step's model may have been
+        tuned, every model is then priced again under the composition's cost
+        budget and each agent's own; if one has no price the config is taken
+        back off before ``ValueError`` is raised, so no call is ever made at
+        an unknown cost.
+        """
+        if tuned is None:
+            return self
+        before = tuning_target(self).snapshot()
+        config = apply_tuned(self, tuned)
+        try:
+            _require_prices(self.budget, self.agents, self.name)
+            for agent in self.agents:  # each agent's own budget, its sub-agents' models included
+                for model in models_of([agent]):
+                    require_price(agent.budget, model, agent=agent.name)
+        except ValueError:
+            tuning_target(self).restore(before)
+            raise
+        self.tuned_config = config
+        return self
 
 
 class Sequential(Composition):
@@ -630,6 +752,7 @@ def sequence(
     gate: GovernanceGate | None = None,
     approve: bool | Approver | None = None,
     observer: Any = None,
+    tuned: str | os.PathLike[str] | None = None,
 ) -> Sequential:
     """Run ``agents`` in turn, each on the answer of the one before.
 
@@ -637,9 +760,22 @@ def sequence(
     before it as its input (a typed answer's JSON text), which its gate's
     input check screens, and starts with that agent's taint. The sequence
     stops at the first agent that does not finish. The options are as for
-    :class:`Composition`.
+    :class:`Composition`, and:
+
+    Args:
+        tuned: A tuned config to apply as the composition is built: a file
+            :meth:`Composition.optimize` wrote (``out=``). It is applied as
+            ``Agent(tuned=...)`` applies one, to the step agents and the
+            composition: a name none of :meth:`Composition.parameters` has
+            (a config tuned for another agent or composition) or a value out
+            of bounds raises :class:`~adapt_agent.exceptions.ConfigApplyError`
+            and nothing is written; a config tuned against other values than
+            they now hold is applied with a ``UserWarning``; and under a cost
+            budget, the composition's or an agent's own, a step's tuned model
+            needs a known price, or ``ValueError`` is raised and the config
+            is taken back off. ``None`` (the default): nothing is applied.
     """
-    return Sequential(
+    made = Sequential(
         agents,
         name=name,
         budget=budget,
@@ -648,6 +784,8 @@ def sequence(
         approve=approve,
         observer=observer,
     )
+    made._tuned(tuned)
+    return made
 
 
 def parallel(
@@ -659,6 +797,7 @@ def parallel(
     gate: GovernanceGate | None = None,
     approve: bool | Approver | None = None,
     observer: Any = None,
+    tuned: str | os.PathLike[str] | None = None,
 ) -> Parallel:
     """Run ``agents`` at once, each on its own copy of the input, then join
     their answers.
@@ -679,10 +818,11 @@ def parallel(
             * ``None`` (the default): the dict as JSON text, screened as a
               function's text is.
 
-    The other options are as for :class:`Composition`. If an agent raises,
-    the others are cancelled and the error is raised.
+    The other options are as for :class:`Composition`, and ``tuned`` as for
+    :func:`sequence`. If an agent raises, the others are cancelled and the
+    error is raised.
     """
-    return Parallel(
+    made = Parallel(
         agents,
         join=join,
         name=name,
@@ -692,6 +832,8 @@ def parallel(
         approve=approve,
         observer=observer,
     )
+    made._tuned(tuned)
+    return made
 
 
 def loop(
@@ -706,6 +848,7 @@ def loop(
     gate: GovernanceGate | None = None,
     approve: bool | Approver | None = None,
     observer: Any = None,
+    tuned: str | os.PathLike[str] | None = None,
 ) -> Loop:
     """Run ``agent`` round after round, each round on the previous round's answer.
 
@@ -728,9 +871,10 @@ def loop(
         exit_description: What the model is told ``exit_loop`` is for;
             tunable as ``<name>.exit_loop.description``.
 
-    The other options are as for :class:`Composition`.
+    The other options are as for :class:`Composition`, and ``tuned`` as for
+    :func:`sequence`.
     """
-    return Loop(
+    made = Loop(
         agent,
         max_iterations=max_iterations,
         until=until,
@@ -742,6 +886,8 @@ def loop(
         approve=approve,
         observer=observer,
     )
+    made._tuned(tuned)
+    return made
 
 
 def handoff(
@@ -756,6 +902,7 @@ def handoff(
     gate: GovernanceGate | None = None,
     approve: bool | Approver | None = None,
     observer: Any = None,
+    tuned: str | os.PathLike[str] | None = None,
 ) -> Handoff:
     """Run ``agent``, which may hand the conversation to one of the agents in ``to``.
 
@@ -781,9 +928,10 @@ def handoff(
         descriptions: What the model is told each transfer tool is for, by
             target name; tunable as ``<name>.transfer_to_<target>.description``.
 
-    The other options are as for :class:`Composition`.
+    The other options are as for :class:`Composition`, and ``tuned`` as for
+    :func:`sequence`.
     """
-    return Handoff(
+    made = Handoff(
         agent,
         to=to,
         max_handoffs=max_handoffs,
@@ -795,6 +943,8 @@ def handoff(
         approve=approve,
         observer=observer,
     )
+    made._tuned(tuned)
+    return made
 
 
 # -- one run ------------------------------------------------------------------------

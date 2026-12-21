@@ -221,6 +221,8 @@ _TESTS_HARNESS_TAINT = _tests("harness_taint")
 # Run-level hooks, context providers and memory.
 _TESTS_MEMORY = _tests("harness_memory")
 _TESTS_HARNESS_COMPOSITION = _tests("harness_composition")
+# A composition as one optimisation target, and paused runs in evaluation.
+_TESTS_HARNESS_COMPOSITION_TUNING = _tests("harness_composition_tuning")
 # Where the harness features meet: sub-agents with taint, spend and tuning.
 _TESTS_HARNESS_MEET = _tests(
     "harness_integration", "harness_subagents", "harness_taint", "harness_optimize"
@@ -3232,6 +3234,93 @@ MUTANTS: tuple[Mutant, ...] = (
         "",
         "a search under max_cost needs a price for every model a sub-agent can answer with",
         tests=_TESTS_HARNESS_MEET,
+    ),
+    # ------------------------------ a composition as one optimisation target
+    Mutant(
+        "harness-composition-tuned-lenient",
+        "adapt_agent/harness/tuning.py",
+        "        target.components = {agent.name: agent}\n",
+        "        target.components = {agent.name: agent}\n"
+        "        target.apply = lambda config, strict=True, _apply=target.apply: _apply(\n"
+        "            config, strict=False\n"
+        "        )\n",
+        "a composition's tuned config with a name the composition does not have is refused",
+        tests=_TESTS_HARNESS_COMPOSITION_TUNING,
+    ),
+    Mutant(
+        "harness-composition-tuned-unpriced",
+        _HARNESS_COMPOSITION,
+        "            _require_prices(self.budget, self.agents, self.name)\n"
+        "            for agent in self.agents:",
+        "            for agent in ():",
+        "a composition under a cost budget is not built when a tuned config moves a step to an "
+        "unpriced model",
+        tests=_TESTS_HARNESS_COMPOSITION_TUNING,
+    ),
+    Mutant(
+        "harness-composition-tuned-kept-on-refusal",
+        _HARNESS_COMPOSITION,
+        "        except ValueError:\n            tuning_target(self).restore(before)\n",
+        "        except ValueError:\n",
+        "a tuned config refused for an unpriced model is taken back off the step agents",
+        tests=_TESTS_HARNESS_COMPOSITION_TUNING,
+    ),
+    Mutant(
+        "harness-composition-search-logged",
+        "adapt_agent/harness/tuning.py",
+        "                stack.enter_context(_search_runs_unlogged(step))\n",
+        "                pass\n",
+        "a composition's search keeps every step's runs out of that agent's run log",
+        tests=_TESTS_HARNESS_COMPOSITION_TUNING,
+    ),
+    Mutant(
+        "harness-composition-worker-logged",
+        "adapt_agent/harness/tuning.py",
+        "    for agent in copy.agents:\n        agent.run_log = None\n",
+        "    for agent in copy.agents:\n",
+        "the steps of a composition agent_factory built log none of a search's runs",
+        tests=_TESTS_HARNESS_COMPOSITION_TUNING,
+    ),
+    Mutant(
+        "harness-optimize-search-checkpointed",
+        "adapt_agent/harness/tuning.py",
+        "    agent.checkpoints = None\n    agent.run_log = None\n",
+        "    agent.run_log = None\n",
+        "a search's paused runs are not left in the agent's checkpoint store for a resumer",
+        tests=_TESTS_HARNESS_COMPOSITION_TUNING,
+    ),
+    Mutant(
+        "harness-optimize-worker-checkpointed",
+        "adapt_agent/harness/tuning.py",
+        "        copy.checkpoints = None\n",
+        "",
+        "an agent_factory copy keeps none of a search's paused runs in its checkpoint store",
+        tests=_TESTS_HARNESS_COMPOSITION_TUNING,
+    ),
+    Mutant(
+        "harness-evaluate-paused-scored",
+        "adapt_agent/optimization/evaluation.py",
+        '    if getattr(output, "stop_reason", None) != "awaiting_approval" and not pending:\n'
+        "        return output\n",
+        "    return output\n",
+        "a run that paused for a person is a failed row, never scored as a finished one",
+        tests=_TESTS_HARNESS_COMPOSITION_TUNING,
+    ),
+    Mutant(
+        "harness-evaluate-paused-excused",
+        "adapt_agent/optimization/evaluation.py",
+        "        if isinstance(exc, (RowTimeoutError, RunPausedError)):\n",
+        "        if isinstance(exc, RowTimeoutError):\n",
+        "a paused run is never retried, or excused as a provider fault",
+        tests=_TESTS_HARNESS_COMPOSITION_TUNING,
+    ),
+    Mutant(
+        "harness-workflow-paused-flattened",
+        "adapt_agent/optimization/runners.py",
+        "        output = require_finished(_materialize(runner(input_data)))\n",
+        "        output = _materialize(runner(input_data))\n",
+        "a workflow step whose run paused fails its row, not flattened to empty text",
+        tests=_TESTS_HARNESS_COMPOSITION_TUNING,
     ),
     Mutant(
         "harness-runlog-error-taint-dropped",

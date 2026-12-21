@@ -273,6 +273,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     what an earlier step's tools established. A step cannot pause, so it
     fails closed: under `DEFER` its asks are refused, a deferred tool's call
     is answered as not run, and no checkpoint is kept for it.
+  - **Tuning a composition in one call.** `composition.optimize(rows,
+    out="tuned.yaml")` tunes every step's parameters and the composition's
+    own (`<name>.max_iterations`, `<name>.exit_loop.description`,
+    `<name>.transfer_to_<agent>.description`) in one search, as
+    `agent.optimize()` tunes an agent's, and returns a `TuningReport`, which
+    now has a `kind`. The search's runs are kept out of every step agent's run
+    log and checkpoint store; `agent.optimize()` now keeps them out of the
+    agent's checkpoint store too. `tuned=` on `sequence`, `parallel`, `loop`
+    and `handoff` applies such a config as the composition is built, strictly,
+    as `Agent(tuned=)` does, and prices a tuned step model under a cost budget
+    before any call. `AgentWorkflow` and the `adapt` command line take a
+    composition as one component, recognised by its class marker, its
+    parameters prefixed by the component's key. A run that paused for a person
+    (`awaiting_approval`) is never resumed or scored as finished by
+    `evaluate_agent`, an optimiser or an `AgentWorkflow` step: it raises the
+    new `RunPausedError`, and its row counts as failed, never retried or
+    excused.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,

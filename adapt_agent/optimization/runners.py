@@ -50,7 +50,7 @@ from contextvars import copy_context
 from functools import partial
 from typing import Any
 
-from adapt_agent.optimization.evaluation import resolve_runner
+from adapt_agent.optimization.evaluation import require_finished, resolve_runner
 from adapt_agent.optimization.extractors import extract_output_text
 
 #: Sentinel: pick the input adapter automatically from the detected framework.
@@ -100,6 +100,11 @@ def framework_runner(
             is not detected as a delegatable framework object.
         ImportError: When a delegated framework's SDK is needed but not
             installed (the message names the extra to install).
+        RunPausedError: From the callable, when a run of an ADAPT-Agent
+            harness agent or composition paused for a person instead of
+            finishing (see
+            :func:`~adapt_agent.optimization.evaluation.require_finished`). It
+            is never resumed, and an evaluation counts the row as failed.
     """
     adapter = _resolve_input_adapter(agent, input_adapter)
     # Framework detection comes *before* the generic run-method probe. Some
@@ -137,7 +142,9 @@ def framework_runner(
     def _run(input_data: Any) -> Any:
         if adapter is not None:
             input_data = adapter(input_data)
-        output = _materialize(runner(input_data))
+        # A harness run that paused is refused here, before an extractor could
+        # flatten it to its empty answer (an AgentWorkflow step, say).
+        output = require_finished(_materialize(runner(input_data)))
         if output_extractor is not None:
             output = output_extractor(output)
         return output

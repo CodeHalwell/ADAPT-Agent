@@ -156,6 +156,12 @@ def evaluate_agent(
             passed by reference and never recorded. Any other agent raises
             ``TypeError``; give it its dependencies in your own runner.
 
+    A harness run that paused for a person (``stop_reason="awaiting_approval"``)
+    is never resumed and never scored as a finished one: its row fails with
+    :class:`~adapt_agent.optimization.evaluation.RunPausedError`, scores 0 on
+    every metric and is never retried (see
+    :func:`~adapt_agent.optimization.evaluation.require_finished`).
+
     Returns:
         The :class:`~adapt_agent.optimization.evaluation.EvaluationReport`.
     """
