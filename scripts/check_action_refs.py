@@ -99,7 +99,7 @@ def collect_uses() -> tuple[dict[str, set[Path]], dict[str, set[str]]]:
 
 
 def check_use(
-    use: str, labels: set[str], cache: dict[str, set[str] | None]
+    use: str, labels: set[str], cache: dict[str, dict[str, set[str]] | None]
 ) -> tuple[str, list[str]]:
     """Check and print one ref: ``("ok" | "skipped" | "missing", labels that are wrong)``.
 
@@ -150,7 +150,7 @@ def report_broken(
     broken: list[str],
     mismatched: dict[str, list[str]],
     pinned: dict[str, set[Path]],
-    cache: dict[str, set[str] | None],
+    cache: dict[str, dict[str, set[str]] | None],
 ) -> None:
     """GitHub error annotations for every ref that does not resolve, or is mislabelled."""
     print()
@@ -184,7 +184,7 @@ def main() -> int:
 
     broken, skipped = [], []
     mismatched: dict[str, list[str]] = {}
-    cache: dict[str, set[str] | None] = {}
+    cache: dict[str, dict[str, set[str]] | None] = {}
     for use in sorted(pinned):
         verdict, wrong = check_use(use, labels.get(use, set()), cache)
         if verdict == "skipped":
