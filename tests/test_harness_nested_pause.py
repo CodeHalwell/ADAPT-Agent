@@ -341,8 +341,8 @@ def test_an_own_call_whose_id_holds_a_slash_is_named_by_its_escaped_key() -> Non
 
 
 def test_a_sub_agent_call_with_no_id_of_its_own_cannot_wait() -> None:
-    # No key could name the sub-agent's waiting calls: its run is not carried
-    # on, and the call is answered as a sub-agent that stopped.
+    """No key could name the sub-agent's waiting calls: its run is not carried
+    on, and the call is answered as a sub-agent that stopped."""
     desk = Desk()
     child, child_model = make_child(desk, [refund(), reply("never")])
     parent, parent_model = make_parent(
@@ -372,8 +372,7 @@ def test_a_childs_ask_is_refused_when_nothing_above_defers_but_its_deferred_call
     child, child_model = make_child(desk, [refund_and_ask(), reply("asked, not refunded")])
     parent, _ = make_parent(child, [tool_calls(hand()), reply("done")])
     paused = parent.run("go")
-    # Without DEFER anywhere the ask is refused, as at the top; a deferred
-    # tool's call waits wherever the run can pause.
+    # Without DEFER the ask is refused, as at the top; a deferred tool's call still waits.
     assert [(c.key, c.kind) for c in paused.pending] == [("s/h", "deferred")]
     done = parent.resume(paused, results={"s/h": "fine"})
     refused, answered = last_results(child_model)
@@ -397,8 +396,8 @@ def test_a_child_with_an_approver_of_its_own_asks_it_and_does_not_wait() -> None
 
 
 def test_a_middle_agents_approver_serves_the_agents_below_it() -> None:
-    # The parent defers, the middle agent approves for itself and the leaf
-    # below it: only the leaf's deferred call waits.
+    """The parent defers, the middle agent approves for itself and the leaf
+    below it: only the leaf's deferred call waits."""
     desk = Desk()
     asked: list[str] = []
 
@@ -438,9 +437,9 @@ def under(**changes: Any) -> ParentRun:
 
 
 def test_only_a_run_whose_parent_can_pause_for_it_waits() -> None:
-    # A sub-agent under a run that can pause waits on both calls; under one
-    # that cannot (pausable=False), its ask is refused even under DEFER, and
-    # its deferred tool's call is not run.
+    """A sub-agent under a run that can pause waits on both calls; under one
+    that cannot (``pausable=False``), its ask is refused even under DEFER, and
+    its deferred tool's call is not run."""
     desk = Desk()
     child, _ = make_child(desk, [refund_and_ask(), reply("done")], approve=DEFER)
     parent, _ = make_parent(child, [tool_calls(hand()), reply("done")])
@@ -641,8 +640,8 @@ def test_a_sub_agent_that_pauses_again_pauses_its_parent_again() -> None:
 
 
 def test_a_resumed_sub_agents_approved_call_is_checked_by_its_gate_again() -> None:
-    # The policy blocks a refund once the run's state says the account is
-    # frozen; the session's state changes while the run waits.
+    """The policy blocks a refund once the run's state says the account is
+    frozen; the session's state changes while the run waits."""
     policy = PolicyEnforcer()
     policy.add_rule(
         "frozen",
@@ -688,8 +687,7 @@ def test_a_resumed_sub_agents_spend_counts_against_its_parents_budget() -> None:
     paused = parent.run("go")
     assert (paused.usage.input_tokens, paused.usage.output_tokens) == (20, 20)
     done = parent.resume(paused, decisions={"s/b": True})
-    # The sub-agent's resumed stretch spent the parent's budget: the parent
-    # makes no further model call.
+    # The sub-agent's resumed stretch spent the parent's budget: the parent calls no model again.
     assert (done.usage.input_tokens, done.usage.output_tokens, done.usage.calls) == (120, 120, 3)
     assert done.stop_reason == "budget" and len(parent_model.requests) == 1
 
@@ -707,8 +705,7 @@ def test_a_resumed_sub_agent_is_bound_by_its_own_budget() -> None:
     )
     parent, parent_model = make_parent(child, [tool_calls(hand()), reply("done")], approve=DEFER)
     done = parent.resume(parent.run("go"), decisions={"s/b": True})
-    # The approved refund runs, and the spend before the pause still counts:
-    # the next turn takes the sub-agent past its budget, so its lookup is not run.
+    # The refund runs, and with the spend before the pause the next turn passes the budget.
     assert desk.ran == [("refund", "1")] and len(child_model.requests) == 2
     assert "stopped before finishing: a budget was spent" in last_results(parent_model)[0]
     assert done.output == "done"
@@ -914,8 +911,7 @@ def test_each_stretch_is_logged_and_traced_under_the_parents_call(tmp_path: Any)
     traces = {t["trace_id"]: t for t in observer.get_traces()}
     spans = [t for t in observer.get_tool_decisions() if t["tool_name"] == "clerk"]
     started, resumed = spans
-    # The sub-agent's two stretches are one run, each under the parent's
-    # execute_tool span for the call in that stretch.
+    # The sub-agent's two stretches are one run, each under that stretch's execute_tool span.
     (child_first,) = [t for t in traces.values() if t["parent_id"] == started["span_id"]]
     (child_second,) = [t for t in traces.values() if t["parent_id"] == resumed["span_id"]]
     assert child_first["agent_id"] == child_second["agent_id"] == "clerk"

@@ -123,8 +123,7 @@ def test_a_switch_to_another_vendor_sends_none_of_the_first_vendors_settings() -
     )
     OptimizableAgent.from_agent(agent).apply({"agent.model": "other:other-model"})
     agent.run("hi")
-    # Only what every provider reads the same way; no effort, betas, pinned
-    # model or context management, and no error for a policy it cannot take.
+    # Only what every provider reads alike, and no error for a context policy it cannot take.
     assert other.requests[0].settings == {"max_tokens": 900}
 
 
@@ -676,8 +675,7 @@ def test_a_description_override_is_offered_once_the_servers_own_has_passed_the_g
         "mcp__files__read",
         "Read one file under /srv/docs. Call this before quoting a document.",
     )
-    # The gate screened what the server sent, and a tool it blocked stays out
-    # whatever description the agent has for it.
+    # The gate screened the server's text; a blocked tool stays out, whatever the agent describes.
     assert any("Reads a file." in text for text in gate.screened)
     assert [(v.phase, v.tool_name, v.outcome) for v in result.decisions] == [
         ("description", "mcp__files__sneaky", "block")

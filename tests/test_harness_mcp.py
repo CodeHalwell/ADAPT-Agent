@@ -633,8 +633,9 @@ def test_the_mcp_extra_is_named_when_the_sdk_is_missing(monkeypatch: pytest.Monk
 def test_an_mcp_sdk_older_than_version_2_is_refused_clearly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Another package can bring a 1.x SDK into the environment, which has no
-    # mcp.Client. Building a server says so, rather than failing to connect later.
+    """Another package can bring a 1.x SDK, which has no ``mcp.Client``, into
+    the environment: building a server says so, rather than failing to connect
+    later."""
     monkeypatch.setitem(sys.modules, "mcp", ModuleType("mcp"))
     with pytest.raises(ImportError, match=r"version 2 or later.*adapt-agent\[mcp\]"):
         MCPServer.stdio("anything", name="x")

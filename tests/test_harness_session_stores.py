@@ -232,8 +232,7 @@ def test_a_save_that_fails_leaves_the_session_as_the_store_holds_it() -> None:
     store.failing = True
     with pytest.raises(SessionSaveError, match="has not moved on") as caught:
         session.run("two")
-    # The run happened, and its result says what it did; the session and the
-    # store both stay where they were.
+    # The run happened, and its result says what it did; the session and store stay put.
     assert caught.value.result is not None and caught.value.result.output == "second"
     assert caught.value.result.trajectory.tool_names == ["count_visits"]
     assert isinstance(caught.value.__cause__, OSError)
@@ -433,8 +432,7 @@ def test_tools_read_and_write_the_state_and_the_session_keeps_it() -> None:
     state["tier"] = "gold"
     first = session.run("hi")
     assert first.trajectory.tool_calls[0].result == "visit 1 for a gold customer"
-    # The check that followed saw what the tool wrote; the session kept it, in
-    # the same dict, and saved it.
+    # The next check saw what the tool wrote; the session kept it, in the same dict, and saved it.
     assert gate.states[1]["session_state"] == {"tier": "gold", "visits": 1}
     assert session.state is state and state == {"tier": "gold", "visits": 1}
     assert store.get(KEY)["state"] == {"tier": "gold", "visits": 1}  # type: ignore[index]
@@ -659,8 +657,7 @@ def test_a_fork_is_never_less_tainted_than_its_conversation(at: int) -> None:
     session.run("Where is order 1?")  # four messages, nothing untrusted read
     session.run("Prices?")
     assert session.to_dict()["taint"] == {"level": "HIGH", "sources": ["fetch"]}
-    # Cut before the untrusted read, the fork still carries what the
-    # conversation read: the session does not know where its taint came from.
+    # Forked before the untrusted read, it keeps the taint: the session does not know its source.
     fork = session.fork(at=at)
     assert fork.to_dict()["taint"] == {"level": "HIGH", "sources": ["fetch"]}
     result = fork.run("And order 2?")

@@ -533,8 +533,7 @@ def test_a_deferred_result_goes_through_the_hooks_and_the_result_check() -> None
     first, second = model.requests[1].messages[-1].tool_results
     assert first.is_error and "withheld" in first.content and "42" not in first.content
     assert second.content.startswith("yes yes yes yes yes ") and "[truncated" in second.content
-    # The untrusted result the check passed taints the run; the withheld one too
-    # never reached the model.
+    # Only the result the check passed taints the run: the withheld one never reached the model.
     assert (done.taint_level, done.taint_sources) == (TaintLevel.HIGH, ("ask_human",))
     assert [v.phase for v in done.decisions] == ["call", "call", "result", "result"]
     assert [v.outcome for v in done.decisions if v.phase == "result"] == ["block", "allow"]
@@ -598,8 +597,9 @@ def parent_of(child: Agent, script_text: str, **kw: Any) -> tuple[Agent, Scripte
 def test_a_sub_agents_ask_is_refused_when_it_does_not_wait(
     child_approve: Any, parent_approve: Any
 ) -> None:
-    # approve=False keeps a sub-agent refusing under a parent that defers, and
-    # without DEFER anywhere an ask with no approver is refused, as at the top.
+    """``approve=False`` keeps a sub-agent refusing under a parent that defers,
+    and without DEFER anywhere an ask with no approver is refused, as at the
+    top."""
     desk = Desk()
     child, child_model = make_agent(
         desk,
@@ -790,8 +790,7 @@ def test_max_seconds_bounds_each_stretch_and_waiting_is_not_counted() -> None:
     turns = [refund_turn(), reply("done")]
 
     def answer(request: Any) -> Any:
-        # Long enough to measure on any clock: on Windows before Python 3.13,
-        # time.monotonic() moves on only every 15.6 ms.
+        # Long enough for any clock: before 3.13, Windows' time.monotonic() ticks every 15.6 ms.
         time.sleep(0.05)
         return turns.pop(0)
 

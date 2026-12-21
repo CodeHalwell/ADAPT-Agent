@@ -408,16 +408,14 @@ def test_a_fallback_from_another_vendor_is_not_sent_the_first_vendors_blocks() -
     assert result.output == "Both shipped."
     assert (result.provider, result.fallback_calls) == ("anthropic", 1)
     assert len(seen_anthropic) == 3 and len(seen_openai) == 1
-    # The fallback gets the first turn rebuilt from its neutral fields: the
-    # call and its result, never Anthropic's thinking block or its signature.
+    # The fallback gets the first turn's call and result, never the thinking block or signature.
     sent = json.dumps(seen_openai[0])
     assert "a private plan" not in sent and "sig-123" not in sent
     assistant, answer = seen_openai[0]["messages"][-2:]
     assert assistant["tool_calls"][0]["id"] == "toolu_1"
     assert json.loads(assistant["tool_calls"][0]["function"]["arguments"]) == {"order_id": "1"}
     assert answer["role"] == "tool" and answer["tool_call_id"] == "toolu_1"
-    # Back on the primary: its own turn goes back verbatim, thinking and all,
-    # and the fallback's turn is rebuilt in Anthropic's format.
+    # Back on the primary: its turn is resent verbatim, thinking and all; the fallback's is rebuilt.
     messages = seen_anthropic[2]["messages"]
     assert messages[1]["content"] == [thinking, first_call]
     assert messages[3]["content"] == [
@@ -486,8 +484,7 @@ def test_around_model_may_be_a_plain_or_a_coroutine_function(style: str) -> None
     agent = Agent(model=ScriptedProvider(["one", "two"]), hooks=hooks)
     assert agent.run("a").output == "one"
     assert asyncio.run(agent.arun("b")).output == "two"
-    # A plain function waits for call_next() on a thread of its own; a
-    # coroutine function runs on the event loop.
+    # A plain function waits for call_next() on its own thread; a coroutine runs on the loop.
     expected = "adapt-around-hook" if style in ("plain", "method") else "MainThread"
     assert seen == [expected, expected]
 
@@ -904,8 +901,7 @@ def test_plain_around_tool_hooks_do_not_starve_concurrent_tools_of_threads() -> 
         return n
 
     count = 40  # more than the default thread pool has workers
-    # Every wrapper waits until all of them are waiting at once: possible only
-    # if none of them holds a thread the tools need.
+    # All wrappers wait at once: possible only if none of them holds a thread the tools need.
     everyone = threading.Barrier(count, timeout=10)
 
     def wait_for_everyone(ctx: Any, call: Any, call_next: Any) -> Any:

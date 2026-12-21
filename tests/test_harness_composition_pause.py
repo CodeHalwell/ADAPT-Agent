@@ -156,8 +156,7 @@ def test_a_steps_ask_waits_when_the_composition_defers_and_resume_carries_it_on(
     assert (call.key, call.path, call.id, call.kind) == ("mover/c1", ("mover",), "c1", "approval")
     assert isinstance(paused.checkpoint, CompositionCheckpoint)
     assert paused.checkpoint.pending == paused.pending
-    # The step's own result carries no checkpoint, and its agent's store keeps
-    # nothing: the composition's checkpoint holds the step's.
+    # The step's result and its agent's store hold no checkpoint: the composition's holds it.
     [step] = paused.steps
     assert step.stop_reason == "awaiting_approval" and step.checkpoint is None
     assert own.keys() == [] and acts.ran == [] and writer_model.requests == []
@@ -554,8 +553,7 @@ def test_the_checkpoint_is_json_with_its_own_format_and_never_the_deps() -> None
     [step] = record["paused"]
     assert Checkpoint(step["checkpoint"]).pending == paused.steps[0].pending
     assert step["checkpoint"]["format"] == "adapt-agent.checkpoint"
-    # Each waiting call's turn is kept apart from the step's history, which
-    # ends where every call has its answer.
+    # Each waiting call's turn is kept apart: the step's history ends with every call answered.
     assert every_call_answered(Checkpoint(step["checkpoint"]).state().messages)
     assert pipeline.resume(json.loads(text), decisions={"mover/c1": True}, deps={"key": secret})
     with pytest.raises(ValueError, match="version 2 is not supported"):
@@ -631,8 +629,7 @@ def test_a_crash_in_a_later_step_is_resumed_by_a_new_composition_over_the_same_s
     assert checkpoint is not None and checkpoint.pending == ()
     result = fresh.resume(checkpoint)
     assert (result.output, result.run_id) == ("two", run_id)
-    # The first step did not run again, and the second started over from the
-    # state as it was once the first had finished, not part-way through.
+    # The first step did not rerun; the second restarted from the state it began with, not mid-way.
     assert a_model.requests == [] and seen == [["a"]]
     assert [step.agent for step in result.steps] == ["a", "b"]
     # The spend before the crash counts, and so does what was read then.

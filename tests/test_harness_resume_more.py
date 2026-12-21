@@ -717,8 +717,7 @@ def test_a_sessions_resume_that_raised_holds_what_the_store_keeps() -> None:
     paused = session.run("Refund order 1")
     assert [call.id for call in session.pending] == ["b"]
 
-    # The refund crashes as it runs: its call still waits, so the session
-    # still holds the run paused, as the store now keeps it.
+    # The refund crashes as it runs: its call still waits, and the session holds the run paused.
     with pytest.raises(Crash):
         session.resume(decisions={"b": True})
     assert [call.id for call in session.pending] == ["b"] and session.failed is None
@@ -726,8 +725,7 @@ def test_a_sessions_resume_that_raised_holds_what_the_store_keeps() -> None:
     with pytest.raises(ValueError, match="no longer keeps it"):
         agent.resume(paused, decisions={"b": True})
 
-    # The refund runs; then the provider fails. Its calls answered, the run
-    # is held as failed, and the session takes no answers for it.
+    # The refund runs, then the provider fails: its calls answered, the run is held as failed.
     with pytest.raises(ConnectionError):
         session.resume(decisions={"b": True})
     assert session.pending == () and session.failed == paused.run_id
@@ -914,8 +912,7 @@ def test_a_session_whose_save_fails_after_a_resume_lets_the_run_go(checkpoints: 
     with pytest.raises(SessionSaveError) as raised:
         session.resume(decisions={"b": True})
     assert raised.value.result is not None and raised.value.result.output == "Refunded."
-    # The run was carried on and cannot be again: the session lets it go, and
-    # stays at the conversation it held, taking new input.
+    # Carried on once, the run cannot be again: the session lets it go and takes new input.
     assert session.pending == () and session.failed is None
     with pytest.raises(ValueError, match="no paused run, nor a failed one"):
         session.resume(decisions={"b": True})

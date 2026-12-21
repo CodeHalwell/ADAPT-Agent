@@ -412,8 +412,7 @@ def test_elsewhere_a_refused_file_operation_is_not_tried_again(
 def test_keys_list_only_what_the_file_store_wrote(tmp_path: Path) -> None:
     store = FileStore(tmp_path)
     store.put("sessions/a", {})
-    # What else might be in the directory: an editor's leftovers, a temporary
-    # file from a write cut off, names the store would never write.
+    # Other files: an editor's leftovers, a cut-off write's temporary file, names it never writes.
     (tmp_path / "sessions" / ".a.json.x1y2.tmp").write_text("{}")
     (tmp_path / "sessions" / "notes.txt").write_text("x")
     (tmp_path / "sessions" / "Upper.json").write_text("{}")  # capitals are escaped
