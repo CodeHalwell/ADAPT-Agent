@@ -1653,8 +1653,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "hook-claude-agent-error-fails-open",
         "adapt_agent/integrations/claude_agent.py",
-        "                return failure_output(resolved, event, exc, hook_input)",
-        "                return {}",
+        "            return failure_output(resolved, event, exc, hook_input)",
+        "            return {}",
         "a Claude hook that raises answers with a refusal",
         tests=_TESTS_CLAUDE,
     ),
