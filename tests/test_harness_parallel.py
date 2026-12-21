@@ -109,8 +109,7 @@ def test_a_tool_that_is_not_parallel_safe_runs_alone() -> None:
     agent.run("go")
     assert overlap.most == 2
     order = overlap.order
-    # The write starts after both reads before it end, and ends before the
-    # read after it starts.
+    # The write runs after both reads before it, and before the read after it.
     assert order.index("start write c") > max(order.index("end read a"), order.index("end read b"))
     assert order.index("start read d") > order.index("end write c")
     answers = model.requests[1].messages[-1].tool_results

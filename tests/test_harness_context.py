@@ -177,8 +177,7 @@ def test_a_long_conversation_is_summarised_and_carries_on_afresh() -> None:
     result = agent.run("Where is 1042?")
 
     summary_call, after = model.requests[1], model.requests[2]
-    # The summary call is the conversation as it was, plus the instruction,
-    # with the same tools (dropping them would invalidate the history).
+    # The conversation plus the instruction, with the tools: without them the history is invalid.
     results = summary_call.messages[-1]
     assert results.tool_results and results.content[-1] == TextBlock(SUMMARY_PROMPT)
     assert summary_call.tools == model.requests[0].tools

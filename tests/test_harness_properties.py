@@ -73,8 +73,7 @@ def tools(ran: list[tuple[str, int]]) -> list[Any]:
         with lock:
             ran.append((name, n))
 
-    # ``read`` and ``fetch`` are parallel-safe, so a turn calling them back to
-    # back runs them as a concurrent group: every invariant holds there too.
+    # Parallel-safe, so back-to-back calls run as a concurrent group, where the invariants hold too.
     @tool(parallel_safe=True)
     def read(n: int) -> str:
         """Read."""
@@ -258,8 +257,7 @@ def check_answered(messages: list[Message]) -> None:
                 assert list(nxt.content[: len(ids)]) == list(nxt.tool_results)
                 answered.extend(ids)
             else:
-                # Only a request can end on unanswered calls, and never: the
-                # model is only asked after every call is answered.
+                # The model is asked only once every call is answered, so this never happens.
                 raise AssertionError("a request or result ends on unanswered calls")
         elif message.role == "assistant":
             assert not message.tool_results
@@ -399,8 +397,7 @@ def test_summaries_keep_the_gates_guarantees(
         action = verdicts[n][1]
         assert action == "allow" or (action == "ask" and n % 2 == 0), (name, n, action)
 
-    # The summariser repeats everything it is shown, so a withheld result that
-    # reached any request would show up again in every one after it.
+    # The summariser repeats what it is shown, so a withheld result would show up in every request.
     for request in model.requests:
         assert SECRET not in json.dumps([m.to_dict() for m in request.messages])
         check_answered(list(request.messages))
