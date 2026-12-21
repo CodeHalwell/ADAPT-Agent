@@ -34,14 +34,16 @@ class ScanDeadlineExceeded(Exception):
 
 
 class Deadline:
-    """When one scan must stop, and whether anything was abandoned because of it."""
+    """When one scan must stop, and whether anything was abandoned because of it.
+
+    ``exceeded`` is set once any step has seen the deadline pass. The gate
+    reads it afterwards: a scan cut short is a ``scan_timeout``.
+    """
 
     __slots__ = ("at", "exceeded")
 
     def __init__(self, at: float) -> None:
         self.at = at
-        #: Set once any step has observed the deadline in the past. The gate
-        #: reads it afterwards: a scan cut short is a ``scan_timeout``.
         self.exceeded = False
 
     def expired(self) -> bool:

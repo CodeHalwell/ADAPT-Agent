@@ -106,21 +106,22 @@ class TaintTracker:
             max_tracked_items: Maximum number of sources and tainted items to track in memory.
             unknown_source_level: Taint level assigned to a referenced-but-missing
                 source (fail-closed). Defaults to the maximum, CRITICAL.
+
+        ``_data_floor`` maps a data id to the lowest level it may read as: it
+        holds the items evicted from ``_tainted_data`` and the items derived
+        from them. ``_evicted_sources`` holds the referenced sources that were
+        evicted, with the level they had, which a later registration may not go
+        below. ``_saturated_level`` is set once ``_data_floor`` itself
+        overflowed: the highest level lost.
         """
         self.max_propagations = max_propagations
         self.max_tracked_items = max_tracked_items
         self.unknown_source_level = unknown_source_level
         self._taint_sources: dict[str, TaintSource] = {}
         self._tainted_data: dict[str, set[str]] = {}  # data_id -> set of source_ids
-        # deque(maxlen) bounds the ring buffer in O(1) without list.pop(0).
         self._taint_propagation: deque[dict[str, Any]] = deque(maxlen=max_propagations)
-        # data_id -> lowest level the item may read as. Holds items evicted from
-        # ``_tainted_data`` and items derived from them.
         self._data_floor: OrderedDict[str, TaintLevel] = OrderedDict()
-        # Referenced sources that were evicted, with the fail-closed level they
-        # read as; a later registration may not go below it.
         self._evicted_sources: OrderedDict[str, TaintLevel] = OrderedDict()
-        # Set once ``_data_floor`` itself overflowed: the highest level lost.
         self._saturated_level: TaintLevel | None = None
         self._lock = threading.RLock()
 
@@ -194,9 +195,7 @@ class TaintTracker:
             self._taint_sources[source_id] = source
             self._evicted_sources.pop(source_id, None)
 
-            # SECURITY: Prevent memory exhaustion from an unbounded dictionary. Prefer
-            # evicting an unreferenced source (invisible), but the cap must hold even
-            # when every source is referenced -- otherwise the DoS bound is defeated.
+            # SECURITY: bound memory, even when every source is referenced (see _evict_source).
             if len(self._taint_sources) > self.max_tracked_items:
                 self._evict_source(protect=source_id)
 
@@ -236,16 +235,14 @@ class TaintTracker:
             if source_id != protect and source_id not in referenced:
                 del self._taint_sources[source_id]
                 return
-        # 2. Fall back to a referenced source we can drop without a downgrade,
-        #    because the fail-closed unknown level is at least as high as its own.
+        # 2. A referenced source whose level the fail-closed unknown level covers.
         unknown_priority = self._LEVEL_PRIORITY[self.unknown_source_level]
         for source_id, source in self._taint_sources.items():
             if source_id == protect:
                 continue
             if self._LEVEL_PRIORITY[source.level] <= unknown_priority:
                 del self._taint_sources[source_id]
-                # Remember the level it truly had, so that a later registration
-                # under the same id cannot quietly lower it.
+                # Its true level, so a later registration under the same id cannot lower it.
                 self._evicted_sources[source_id] = source.level
                 if len(self._evicted_sources) > self.max_tracked_items:
                     self._evicted_sources.popitem(last=False)
@@ -274,9 +271,7 @@ class TaintTracker:
 
             self._tainted_data[data_id].update(source_ids)
 
-            # SECURITY: Prevent memory exhaustion from unbounded dictionary. The
-            # evicted item is NOT forgotten (that would read as clean): its level
-            # is kept in the bounded floor map.
+            # SECURITY: bound memory, keeping the evicted item's level so it never reads clean.
             if len(self._tainted_data) > self.max_tracked_items:
                 oldest_data = next(iter(self._tainted_data))
                 self._remember_floor(oldest_data, self._derived_level(oldest_data))
@@ -378,6 +373,10 @@ class TaintTracker:
     ) -> None:
         """Propagate taint from one data to another.
 
+        The target gets the source's taint sources. Anything the source only
+        carries as an eviction floor travels as a floor on the target, so
+        propagation cannot be used to wash an evicted item clean.
+
         Args:
             from_data_id: Source data identifier
             to_data_id: Target data identifier
@@ -386,10 +385,6 @@ class TaintTracker:
         with self._lock:
             if not self.is_tainted(from_data_id):
                 return
-
-            # Copy taint sources to target. Anything the source only carries as
-            # an eviction floor travels as a floor on the target, so propagation
-            # cannot be used to wash an evicted item clean.
             source_ids = list(self._tainted_data.get(from_data_id, ()))
             self.mark_tainted(to_data_id, source_ids)
             inherited = self._data_floor.get(from_data_id)
@@ -440,15 +435,14 @@ class TaintTracker:
     def get_stats(self) -> dict[str, Any]:
         """Get taint tracking statistics.
 
-        Fail-closed: distinct sources referenced by live tainted data but missing
-        from the registry are counted under ``unknown_source_level`` rather than
-        being dropped from the distribution.
+        Each distinct source is counted once by its level, however many items
+        it taints. Fail-closed: distinct sources referenced by live tainted data
+        but missing from the registry are counted under ``unknown_source_level``
+        rather than being dropped from the distribution.
 
         Returns:
             Dictionary of statistics
         """
-        # Count each distinct source once by its level. A source that taints
-        # multiple data items must not be counted multiple times.
         taint_level_counts: dict[str, int] = {}
         seen_sources: set[str] = set()
         for sources in list(self._tainted_data.values()):
