@@ -31,6 +31,12 @@ confident-looking score rather than an error. That drop is logged (a
 ``logger.warning`` from wherever it happens -- :class:`~adapt_agent.optimization.providers.CallableProvider`
 or here), because a judge that silently stopped reading its rubric is far
 harder to notice than one that raised.
+
+:data:`CompletionFn` is declared ``Callable[..., str]``, not
+``Callable[[str], str]``, for the same reason: every internal call site invokes
+it as ``complete(prompt, system=rubric)``, so a conforming callable accepts a
+``system`` keyword (typically
+``def complete(prompt: str, *, system: str | None = None) -> str``).
 """
 
 from __future__ import annotations
@@ -45,7 +51,7 @@ import re
 import statistics
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -60,18 +66,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-#: A provider-agnostic text completion function: prompt in, completion out.
-#:
-#: Declared ``Callable[..., str]``, not ``Callable[[str], str]``: every
-#: internal call site invokes it as ``complete(prompt, system=rubric)``, so a
-#: conforming callable should accept a ``system`` keyword (typically
-#: ``def complete(prompt: str, *, system: str | None = None) -> str``) to
-#: receive the grading rubric/instructions. A callable that only takes
-#: ``prompt`` is still accepted -- :class:`~adapt_agent.optimization.providers.CallableProvider`
-#: and :meth:`LLMJudge._invoke` both fall back to calling it plainly on
-#: ``TypeError`` -- but every such call then grades without the rubric, and a
-#: ``logger.warning`` is emitted (not raised) at the point of the fallback so
-#: the degradation is never silent.
+#: A provider-agnostic text completion function: prompt in, completion out (see the module doc).
 CompletionFn = Callable[..., str]
 
 
@@ -88,7 +83,9 @@ class JudgeVerdict:
             completion failed (provider error/timeout), ``metadata["error"]`` is
             ``True``.
         usage: The provider's token counts for this grading call, when it
-            reports them; ``None`` otherwise.
+            reports them (a ``TokenUsage``); ``None`` otherwise, as for a bare
+            callable. Per call and per thread, so it is correct under a
+            concurrent harness, unlike the provider's shared ``last_usage``.
     """
 
     score: float
@@ -96,10 +93,6 @@ class JudgeVerdict:
     reasoning: str = ""
     raw: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
-    #: Token usage of the provider call(s) that produced this verdict, when the
-    #: provider reports it (a ``TokenUsage``); ``None`` for a bare callable.
-    #: Per call and per thread, so it is correct under a concurrent harness --
-    #: unlike the provider's shared ``last_usage``.
     usage: Any = None
 
 
@@ -109,8 +102,7 @@ _DEFAULT_RUBRIC = (
     "factual errors, hallucination, and irrelevance."
 )
 
-#: Adversarial stance injected into the grading/critique system prompt when
-#: ``adversarial=True``. The judge itself becomes the harsh critic.
+#: The harsh-critic stance added to the grading and critique prompts when ``adversarial=True``.
 _ADVERSARIAL_STANCE = (
     "Adopt a harsh, critical ADVERSARY stance. Assume the response is flawed "
     "until it proves otherwise. Actively hunt for missing requirements, "
@@ -140,9 +132,7 @@ _SCORE_SYSTEM = (
     "Where 0 means completely wrong/unusable and {top} means an ideal response."
 )
 
-#: JSON schema for a grade, used when the provider can constrain its output.
-#: No numeric bounds: not every vendor's structured-output dialect enforces
-#: them, and the range is checked when the score is parsed either way.
+#: Schema for a structured grade. No score bounds: not every vendor enforces them; parsing does.
 _SCORE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -445,8 +435,7 @@ class LLMJudge:
         self.on_error = on_error
         self.adversarial = bool(adversarial)
         self.score_is_normalized = bool(score_is_normalized)
-        #: Cleared once the provider shows it cannot do structured output, so
-        #: later calls go straight to free text.
+        #: Cleared once the provider shows it cannot do structured output; then free text is used.
         self._structured_ok = True
 
     # -- grading ---------------------------------------------------------------
@@ -503,21 +492,27 @@ class LLMJudge:
             reference_block=reference_block(expected),
             criteria_block=criteria_block(criteria),
         )
-        key: str | None = None
-        if self.cache is not None:
-            key = self.cache.key(self._fingerprint(), system, user)
-            hit = self.cache.get(key)
-            if hit is not None:
-                # No call was made, so no tokens were spent: usage stays None.
-                # ``passed`` is re-derived, since the threshold is not part of
-                # what was graded.
-                hit.passed = hit.score >= self.pass_threshold
-                hit.metadata["cached"] = True
-                return hit
+        if self.cache is None:
+            return self._score_samples(system, user, propagate_transient)
+        key = self.cache.key(self._fingerprint(), system, user)
+        hit = self.cache.get(key)
+        if hit is not None:
+            return self._from_cache(hit)
         verdict = self._score_samples(system, user, propagate_transient)
-        if key is not None and self.cache is not None and not verdict.metadata.get("error"):
+        if not verdict.metadata.get("error"):
             self.cache.put(key, verdict)
         return verdict
+
+    def _from_cache(self, hit: JudgeVerdict) -> JudgeVerdict:
+        """A cached verdict, marked as such, with ``passed`` re-derived.
+
+        No call was made, so no tokens were spent and ``usage`` stays ``None``.
+        ``passed`` is recomputed because the threshold is not part of what was
+        graded.
+        """
+        hit.passed = hit.score >= self.pass_threshold
+        hit.metadata["cached"] = True
+        return hit
 
     def _fingerprint(self) -> list[Any]:
         """What, besides the prompts, decides a verdict: the model and the scale."""
@@ -567,41 +562,41 @@ class LLMJudge:
         )
 
     def _score_once(self, system: str, user: str, propagate_transient: bool) -> JudgeVerdict:
+        """One grading call, read into a verdict.
+
+        Without a verdict object the only free text accepted is a reply that is
+        *nothing but* a rating (``"8"``, ``"Score: 8/10"``). A number picked out
+        of prose is not a verdict: "lists 3 cities but only 1 is right" is not
+        a 3, and a quoted "score: 10" is not the judge's score.
+
+        ``passed`` is this judge's threshold applied to the score. The model's
+        own ``pass`` field is advisory: honouring it let a reply of
+        ``{"score": 2, "pass": true}`` pass at a 0.7 threshold.
+        """
         self._reset_call_usage()
         raw, failure = self._complete_detailed(
             user, system=system, propagate_transient=propagate_transient, schema=_SCORE_SCHEMA
         )
         usage = self._call_usage()
         if raw is None:
-            verdict = self._error_verdict(
-                failure or _Failure("provider_error"), "judge unavailable"
+            return self._error_verdict(
+                failure or _Failure("provider_error"), "judge unavailable", usage=usage
             )
-            verdict.usage = usage
-            return verdict
         top_value = 1 if self.score_is_normalized else self.scale
         parsed = extract_verdict(raw)
         if parsed is None:
-            # No verdict object. The only free text accepted is a reply that is
-            # *nothing but* a rating ("8", "Score: 8/10"). A number picked out
-            # of prose is not a verdict: "lists 3 cities but only 1 is right"
-            # is not a 3, and a quoted "score: 10" is not the judge's score.
             number = standalone_score(raw, top_value)
             if number is None:
-                verdict = self._error_verdict(_Failure("unparseable"), "unparseable", raw=raw)
-                verdict.usage = usage
-                return verdict
+                return self._error_verdict(
+                    _Failure("unparseable"), "unparseable", raw=raw, usage=usage
+                )
             parsed = {"score": number}
         score, problem = parse_score(
             parsed.get("score"), self.scale, self.score_is_normalized, allow_bool=False
         )
         if score is None:
             kind = problem or "unparseable"
-            verdict = self._error_verdict(_Failure(kind), kind, raw=raw)
-            verdict.usage = usage
-            return verdict
-        # `passed` is this judge's threshold applied to the score. The model's
-        # own "pass" field is advisory: honouring it let a reply of
-        # {"score": 2, "pass": true} pass at a 0.7 threshold.
+            return self._error_verdict(_Failure(kind), kind, raw=raw, usage=usage)
         passed = score >= self.pass_threshold
         metadata = {k: v for k, v in parsed.items() if k not in ("score", "pass", "reasoning")}
         model_pass = parsed.get("pass")
@@ -635,7 +630,9 @@ class LLMJudge:
                 return None
         return None
 
-    def _error_verdict(self, failure: _Failure, reasoning: str, *, raw: str = "") -> JudgeVerdict:
+    def _error_verdict(
+        self, failure: _Failure, reasoning: str, *, raw: str = "", usage: Any = None
+    ) -> JudgeVerdict:
         """An ``on_error`` verdict that says it is an error, and why."""
         metadata: dict[str, Any] = {"error": True, "error_kind": failure.kind}
         if failure.error_type:
@@ -652,6 +649,7 @@ class LLMJudge:
             reasoning=reasoning,
             raw=raw,
             metadata=metadata,
+            usage=usage,
         )
 
     def compare(
@@ -908,8 +906,7 @@ class LLMJudge:
             return verdict.score
 
         metric = Metric(name, fn, needs_example=True, on_error=self.on_error)
-        # So an optimizer can tell that the judge scoring candidates is the one
-        # also writing them -- see `Optimizer(proposer_judge=...)`.
+        # Lets an optimizer see that the judge scoring candidates also writes them (proposer_judge).
         metric.judge = self
         return metric
 
@@ -966,13 +963,13 @@ class LLMJudge:
         * **Anything else returns ``(None, failure)``**, which the caller turns
           into ``on_error`` -- a judge that reliably returns garbage is a real
           failure of this configuration.
-        """
-        from adapt_agent.optimization.providers import (
-            ProviderResponseError,
-            StructuredOutputUnsupported,
-        )
 
-        policy = self.retry
+        Transience is decided by this judge's retry *policy*, not the
+        module-level default: a caller who supplied
+        ``RetryPolicy(is_transient=...)`` for a provider-specific exception must
+        be honoured here too, or the judge swallows into ``on_error`` what the
+        harness would have retried and excluded.
+        """
         attempt = 1
         started = time.monotonic()
         use_schema = schema
@@ -980,98 +977,145 @@ class LLMJudge:
             try:
                 result = self._invoke(prompt, system, use_schema)
                 break
-            except StructuredOutputUnsupported:
-                # Raised before any request: this provider cannot constrain
-                # output, so ask it for free text from now on.
-                self._structured_ok = False
-                use_schema = None
-                continue
-            except ProviderResponseError as exc:
-                logger.warning("Judge completion unusable (%s): %s", exc.kind, exc)
-                return None, _Failure(exc.kind, type(exc).__name__, str(exc), exc.partial_text)
             except Exception as exc:  # noqa: BLE001 -- classify, then act
-                name = type(exc).__name__
-                if any(tag in name for tag in ("Authentication", "Permission", "InvalidAPIKey")):
-                    logger.error("Judge completion failed with auth/permission error: %s", exc)
-                    mark_fatal(exc)
+                step = self._recover(exc, use_schema, attempt, started, propagate_transient)
+                if step == "raise":
                     raise
-                if type(exc) in _CONFIGURATION_ERRORS:
-                    logger.error(
-                        "Judge completion failed with a configuration/programming error "
-                        "(%s); this judge cannot grade anything as configured: %s",
-                        name,
-                        exc,
-                    )
-                    mark_fatal(exc)
-                    raise
-                if (
-                    use_schema is not None
-                    and self._structured_ok
-                    and is_structured_output_rejection(exc)
-                ):
-                    # The endpoint refused the structured-output request (an
-                    # older model or API version). Free text still works and
-                    # the parser handles it; stop asking for a schema.
-                    logger.warning(
-                        "Judge provider rejected structured output (%s); using free text.", exc
-                    )
-                    self._structured_ok = False
-                    use_schema = None
-                    continue
-                # Classify through the *policy*, not the module-level default:
-                # a caller who supplied `RetryPolicy(is_transient=...)` for a
-                # provider-specific exception must be honoured here too, or
-                # the judge swallows into `on_error` what the harness would
-                # have retried and excluded.
-                if policy.should_retry(exc, 0):
-                    elapsed = time.monotonic() - started
-                    if policy.should_retry(exc, attempt, elapsed=elapsed):
-                        delay = policy.delay_for(exc, attempt, elapsed=elapsed)
-                        logger.info(
-                            "Judge completion hit a transient error (attempt %d/%d), "
-                            "retrying in %.2fs: %s",
-                            attempt,
-                            policy.attempts,
-                            delay,
-                            exc,
-                        )
-                        time.sleep(delay)
-                        attempt += 1
-                        continue
-                    logger.warning(
-                        "Judge completion still failing transiently after %d attempt(s); "
-                        "re-raising so the row is excluded from the score: %s",
-                        attempt,
-                        exc,
-                    )
-                    if not propagate_transient:
-                        return None, _Failure("provider_error", name, str(exc))
-                    # Stamped so the harness excludes the row without spending a
-                    # second retry budget on an already-exhausted call.
-                    mark_retries_exhausted(exc)
-                    raise
-                if propagate_transient:
-                    # The metric-adapter path, where the harness is the
-                    # authority on what counts as transient. This policy did
-                    # not recognise the exception, but the harness may have its
-                    # own classifier configured -- consuming it into `on_error`
-                    # here decides the question before the harness is asked,
-                    # and a provider fault then scores as an earned zero.
-                    #
-                    # Deliberately *not* stamped with `mark_retries_exhausted`:
-                    # this policy did not retry it, so the harness should get
-                    # its full budget under its own classifier.
-                    logger.warning(
-                        "Judge completion failed and this policy does not classify it as "
-                        "transient; re-raising so the harness can apply its own: %s",
-                        exc,
-                    )
-                    raise
-                logger.warning("Judge completion failed, returning None: %s", exc)
-                return None, _Failure("provider_error", name, str(exc))
+            if isinstance(step, _Failure):
+                return None, step
+            if step == "free_text":
+                use_schema = None
+            else:
+                attempt += 1
         if result is None:
             return None, _Failure("provider_error", message="the completion function returned None")
         return (result if isinstance(result, str) else str(result)), None
+
+    def _recover(
+        self,
+        exc: Exception,
+        schema: dict[str, Any] | None,
+        attempt: int,
+        started: float,
+        propagate_transient: bool,
+    ) -> str | _Failure:
+        """What to do after a failed completion call.
+
+        ``"raise"`` to re-raise ``exc``, ``"free_text"`` to ask again without a
+        schema, ``"retry"`` (after waiting) to try again, or the
+        :class:`_Failure` to give up with.
+        """
+        from adapt_agent.optimization.providers import (
+            ProviderResponseError,
+            StructuredOutputUnsupported,
+        )
+
+        if isinstance(exc, StructuredOutputUnsupported):
+            # Raised before any request: this provider cannot constrain output at all.
+            self._structured_ok = False
+            return "free_text"
+        if isinstance(exc, ProviderResponseError):
+            logger.warning("Judge completion unusable (%s): %s", exc.kind, exc)
+            return _Failure(exc.kind, type(exc).__name__, str(exc), exc.partial_text)
+        if self._is_fatal(exc):
+            return "raise"
+        if self._rejects_schema(exc, schema):
+            return "free_text"
+        transient = self.retry.should_retry(exc, 0)
+        if transient and self._wait_to_retry(exc, attempt, started):
+            return "retry"
+        if self._should_reraise(exc, attempt, transient, propagate_transient):
+            return "raise"
+        return _Failure("provider_error", type(exc).__name__, str(exc))
+
+    @staticmethod
+    def _is_fatal(exc: Exception) -> bool:
+        """Log and stamp an auth, permission or configuration error; whether it was one.
+
+        Configuration errors are matched on the exact type (a provider error
+        subclassing one keeps the ordinary handling). Retrying them only repeats
+        the bug, and scoring them ``on_error`` hides it behind a
+        plausible-looking number.
+        """
+        name = type(exc).__name__
+        if any(tag in name for tag in ("Authentication", "Permission", "InvalidAPIKey")):
+            logger.error("Judge completion failed with auth/permission error: %s", exc)
+        elif type(exc) in _CONFIGURATION_ERRORS:
+            logger.error(
+                "Judge completion failed with a configuration/programming error "
+                "(%s); this judge cannot grade anything as configured: %s",
+                name,
+                exc,
+            )
+        else:
+            return False
+        mark_fatal(exc)
+        return True
+
+    def _rejects_schema(self, exc: Exception, schema: dict[str, Any] | None) -> bool:
+        """Whether the endpoint refused the structured-output request; if so, stop asking.
+
+        An older model or API version may refuse it. Free text still works and
+        the parser handles it, so later calls go without a schema.
+        """
+        if schema is None or not self._structured_ok or not is_structured_output_rejection(exc):
+            return False
+        logger.warning("Judge provider rejected structured output (%s); using free text.", exc)
+        self._structured_ok = False
+        return True
+
+    def _wait_to_retry(self, exc: Exception, attempt: int, started: float) -> bool:
+        """Sleep before another attempt at a transient error, if the policy allows one."""
+        policy = self.retry
+        elapsed = time.monotonic() - started
+        if not policy.should_retry(exc, attempt, elapsed=elapsed):
+            return False
+        delay = policy.delay_for(exc, attempt, elapsed=elapsed)
+        logger.info(
+            "Judge completion hit a transient error (attempt %d/%d), retrying in %.2fs: %s",
+            attempt,
+            policy.attempts,
+            delay,
+            exc,
+        )
+        time.sleep(delay)
+        return True
+
+    @staticmethod
+    def _should_reraise(
+        exc: Exception, attempt: int, transient: bool, propagate_transient: bool
+    ) -> bool:
+        """Log a failure the judge will not retry; whether to re-raise it.
+
+        Only a ``propagate_transient`` caller (the metric adapter) gets it
+        re-raised. A transient error that outlived its retries is stamped with
+        ``mark_retries_exhausted``, so the harness excludes the row without
+        spending a second retry budget on it. Any other error is re-raised
+        unstamped: there the harness is the authority on what counts as
+        transient and may have its own classifier configured, so consuming the
+        error into ``on_error`` here would decide that before the harness is
+        asked, and a provider fault would score as an earned zero. Since this
+        policy did not retry it, the harness gets its full budget.
+        """
+        if transient:
+            logger.warning(
+                "Judge completion still failing transiently after %d attempt(s); "
+                "re-raising so the row is excluded from the score: %s",
+                attempt,
+                exc,
+            )
+            if propagate_transient:
+                mark_retries_exhausted(exc)
+            return propagate_transient
+        if propagate_transient:
+            logger.warning(
+                "Judge completion failed and this policy does not classify it as "
+                "transient; re-raising so the harness can apply its own: %s",
+                exc,
+            )
+            return True
+        logger.warning("Judge completion failed, returning None: %s", exc)
+        return False
 
     def _invoke(self, prompt: str, system: str | None, schema: dict[str, Any] | None = None) -> Any:
         """Invoke ``self.complete``, passing ``system`` only if it is accepted.
@@ -1086,6 +1130,13 @@ class LLMJudge:
         With ``schema`` and a provider that supports structured output, the
         schema-constrained :meth:`~adapt_agent.optimization.providers.ModelProvider.complete_json`
         is used instead.
+
+        A bare callable that does not accept ``system`` is called with the
+        prompt alone, so the rubric and instructions are dropped, and a warning
+        says so. Silence would be the worst option: the judge would keep
+        returning confident-looking scores while grading blind, which looks
+        identical to a working judge until someone notices the scores don't
+        reflect the rubric.
         """
         from adapt_agent.optimization.providers import ModelProvider, accepts_keyword
 
@@ -1103,12 +1154,6 @@ class LLMJudge:
             return fn(prompt)
         if isinstance(fn, ModelProvider) or accepts_keyword(fn, "system"):
             return fn(prompt, system=system)
-        # A bare callable that does not accept a ``system`` kwarg: it is
-        # used positionally, and the rubric/instructions this call would
-        # have carried are dropped. Silent here is the worst option: the
-        # judge keeps returning confident-looking scores while grading
-        # blind, which looks identical to a working judge until someone
-        # notices the scores don't reflect the rubric.
         logger.warning(
             "LLMJudge: the completion callable does not accept a `system` "
             "keyword, so the system/rubric text for this call was dropped "
@@ -1119,10 +1164,7 @@ class LLMJudge:
         return fn(prompt)
 
 
-#: Exception types that mean the judge is misconfigured, not that one call
-#: failed. Matched on the exact type (a provider error subclassing one of these
-#: keeps the ordinary handling). Retrying them only repeats the bug, and
-#: scoring them ``on_error`` hides it behind a plausible-looking number.
+#: Exception types that mean the judge is misconfigured, not that one call failed.
 _CONFIGURATION_ERRORS = frozenset(
     {TypeError, AttributeError, ImportError, ModuleNotFoundError, NameError}
 )
@@ -1149,10 +1191,7 @@ def is_bad_request(exc: BaseException) -> bool:
     return status_of(exc) == 400 or "BadRequest" in type(exc).__name__
 
 
-#: What a 400 has to mention before it is read as "this endpoint does not do
-#: structured output". Every other 400 -- an over-long prompt, a billing
-#: problem, a content-policy refusal -- is about *this request* and says
-#: nothing about the schema parameter.
+#: What a 400 must mention to be read as "this endpoint does not do structured output".
 _STRUCTURED_REJECTION_HINTS = (
     "output_config",
     "output_format",
@@ -1171,7 +1210,9 @@ def is_structured_output_rejection(exc: BaseException) -> bool:
 
     Only that downgrades the judge to free text. Downgrading on *any* 400 let
     one oversize row switch the rest of the run to the weaker free-text parser,
-    so rows of the same evaluation were graded two different ways.
+    so rows of the same evaluation were graded two different ways. Every other
+    400 -- an over-long prompt, a billing problem, a content-policy refusal --
+    is about *this request* and says nothing about the schema parameter.
     """
     if not is_bad_request(exc):
         return False
@@ -1194,9 +1235,7 @@ def stringify(value: Any) -> str:
         return str(value)
 
 
-#: Fence tag names used to delimit untrusted data. A payload that contains one of
-#: these tags (e.g. a closing ``</response>``) could otherwise break out of its
-#: fence, so :func:`fence` neutralizes them in the content.
+#: Fence tags that delimit untrusted data; :func:`fence` neutralises them inside the content.
 _FENCE_LABELS = (
     "input",
     "response",
@@ -1212,9 +1251,7 @@ _FENCE_LABELS = (
     "component",
     "current_tools",
 )
-#: Any tag spelling a model would read as one of the fences: either slash
-#: position, whitespace inside the brackets (``</response >``, ``</ response>``),
-#: and attributes (``<failure index="2">``). ``\b`` stops ``<inputs>`` matching.
+#: Any spelling of a tag a model would read as one of the fences; see :func:`fence`.
 _FENCE_TAG_RE = re.compile(
     rf"<\s*/?\s*(?:{'|'.join(sorted(_FENCE_LABELS, key=len, reverse=True))})\b[^<>]*>",
     re.IGNORECASE,
@@ -1229,7 +1266,10 @@ def fence(label: str, text: str) -> str:
 
     Any fence tag occurring *inside* the payload (e.g. a literal ``</response>``)
     is neutralized by HTML-escaping its angle brackets, so untrusted content cannot
-    close the fence early and smuggle text out of the data block.
+    close the fence early and smuggle text out of the data block. That covers
+    every spelling a model would read as a fence: either slash position,
+    whitespace inside the brackets (``</response >``, ``</ response>``) and
+    attributes (``<failure index="2">``); ``<inputs>`` is not one.
     """
     safe = _FENCE_TAG_RE.sub(lambda m: m.group(0).replace("<", "&lt;").replace(">", "&gt;"), text)
     return f"\n<{label}>\n{safe}\n</{label}>\n"
@@ -1248,81 +1288,60 @@ def criteria_block(criteria: str | None) -> str:
     return f"\nTASK-SPECIFIC CRITERIA:{fence('criteria', stringify(criteria))}"
 
 
-def scan_balanced_object(text: str) -> str | None:
-    """Return the FIRST balanced ``{...}`` object substring, or None.
+def string_step(ch: str, escaped: bool) -> tuple[bool, bool]:
+    """Read one character inside a JSON string: ``(still_inside, next_is_escaped)``."""
+    if escaped:
+        return True, False
+    if ch == "\\":
+        return True, True
+    return ch != '"', False
+
+
+def balanced_objects(text: str) -> Iterator[tuple[int, int]]:
+    """``(start, end)`` of each balanced top-level ``{...}`` in ``text``, in order.
 
     A brace-depth scanner that respects JSON string literals and escapes, so a
-    ``}`` inside a quoted value does not terminate the object early. Replaces the
-    old greedy ``\\{.*\\}`` which would swallow trailing prose and braces.
+    ``}`` inside a quoted value does not end the object early.
     """
     start = -1
     depth = 0
     in_string = False
-    escape = False
+    escaped = False
     for i, ch in enumerate(text):
         if start == -1:
             if ch == "{":
-                start = i
-                depth = 1
-            continue
-        if in_string:
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_string = False
-            continue
-        if ch == '"':
+                start, depth = i, 1
+        elif in_string:
+            in_string, escaped = string_step(ch, escaped)
+        elif ch == '"':
             in_string = True
         elif ch == "{":
             depth += 1
         elif ch == "}":
             depth -= 1
             if depth == 0:
-                return text[start : i + 1]
-    return None
+                yield start, i + 1
+                start = -1
+
+
+def scan_balanced_object(text: str) -> str | None:
+    """Return the FIRST balanced ``{...}`` object substring, or None.
+
+    See :func:`balanced_objects`. Replaces the old greedy ``\\{.*\\}`` which
+    would swallow trailing prose and braces.
+    """
+    span = next(balanced_objects(text), None)
+    return None if span is None else text[span[0] : span[1]]
 
 
 def top_level_objects(text: str) -> list[tuple[int, int]]:
     """``(start, end)`` spans of every balanced top-level ``{...}`` in ``text``."""
-    spans: list[tuple[int, int]] = []
-    start = -1
-    depth = 0
-    in_string = False
-    escape = False
-    for i, ch in enumerate(text):
-        if start == -1:
-            if ch == "{":
-                start = i
-                depth = 1
-                in_string = False
-                escape = False
-            continue
-        if in_string:
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_string = False
-            continue
-        if ch == '"':
-            in_string = True
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                spans.append((start, i + 1))
-                start = -1
-    return spans
+    return list(balanced_objects(text))
 
 
 _JSON_DECODER = json.JSONDecoder()
 
-#: How many ``{`` positions (counted from the end) are tried as the start of a
-#: verdict object. Bounds the work on a reply full of braces.
+#: How many ``{`` positions, counted from the end, are tried as a verdict's start (bounds work).
 _MAX_VERDICT_CANDIDATES = 256
 
 
@@ -1338,10 +1357,7 @@ def with_score_key(obj: Any) -> dict[str, Any] | None:
     return None
 
 
-#: What may sit between the verdict object and the end of its line: closing
-#: punctuation, a closing fence or tag. Words on the same line mean the object
-#: is part of a sentence (``{"score": 10} is what the response asked for``),
-#: not the judge's verdict. Anything on *later* lines is a remark.
+#: What may follow a verdict object on its line: closing punctuation, a closing fence or tag.
 _VERDICT_TAIL_RE = re.compile(r"[ \t`.;,!)\]}\"']*(?:</[\w:-]+>)?[ \t`.;,!)\]}\"']*(?:\r?\n|\Z)")
 
 
@@ -1353,7 +1369,12 @@ def verdict_objects(text: str) -> list[tuple[dict[str, Any], int]]:
     and never closes it``) or a quoted ``"{"`` does not hide the verdict, and
     neither does what follows it (``</verdict>``, a stray ``)``, a sign-off).
     An object nested inside one already accepted is not a second verdict.
+    Without any JSON verdict, Python-style dicts are tried instead.
     """
+    return json_verdicts(text) or literal_verdicts(text)
+
+
+def json_verdicts(text: str) -> list[tuple[dict[str, Any], int]]:
     starts = [match.start() for match in re.finditer(r"\{", text)][-_MAX_VERDICT_CANDIDATES:]
     found: list[tuple[dict[str, Any], int]] = []
     covered = -1
@@ -1368,9 +1389,12 @@ def verdict_objects(text: str) -> list[tuple[dict[str, Any], int]]:
         if verdict is not None:
             found.append((verdict, end))
             covered = end
-    if found:
-        return found
-    # Not JSON, but perhaps a Python-style dict: single quotes, a trailing comma.
+    return found
+
+
+def literal_verdicts(text: str) -> list[tuple[dict[str, Any], int]]:
+    """Verdicts written as Python dicts (single quotes, a trailing comma), not JSON."""
+    found: list[tuple[dict[str, Any], int]] = []
     for start, end in top_level_objects(text)[-8:]:
         if end - start > 20_000:
             continue
@@ -1395,7 +1419,8 @@ def extract_verdict(text: str) -> dict[str, Any] | None:
     position lets an injected response choose its own grade. A disagreement
     is therefore no verdict at all, and the row is a grading error. So is an
     object with words after it on the same line: that is a sentence about a
-    score, not a verdict.
+    score (``{"score": 10} is what the response asked for``), not a verdict.
+    Anything on *later* lines is a remark.
     """
     stripped = strip_fences(text)
     found = verdict_objects(stripped)
@@ -1503,14 +1528,12 @@ _STANDALONE_SCORE_RE = re.compile(
     rf"\s*{_RATING}?({_NUMBER}){_FRACTION}?\s*\.?\s*\Z",
     re.IGNORECASE,
 )
-#: A *line* that is a rating. Inside a longer reply a bare number is not
-#: enough: it needs a label (``Score: 8``) or a denominator (``8/10``).
+#: A *line* that is a rating: inside a longer reply it needs a label or a denominator.
 _RATING_LINE_RE = re.compile(
     rf"\s*(?:{_RATING}({_NUMBER}){_FRACTION}?|({_NUMBER}){_FRACTION})\s*\.?\s*\Z",
     re.IGNORECASE,
 )
-#: The same at the start of the first line, followed by a remark:
-#: ``8/10 - good answer``, ``Score: 8. Accurate and complete.``
+#: The same at the start of the first line, before a remark: ``8/10 - good answer``.
 _RATING_LEAD_RE = re.compile(
     rf"\s*(?:{_RATING}({_NUMBER}){_FRACTION}?|({_NUMBER}){_FRACTION})\s*(?:[-:;,(]|\.\s|\u2013|\u2014)",
     re.IGNORECASE,
@@ -1589,24 +1612,32 @@ def parse_score(
             # A grading reply of {"score": true} answered a different question.
             return None, "unparseable"
         return (1.0 if raw else 0.0), None
-    stated = isinstance(raw, _StatedScale)
-    if isinstance(raw, (int, float)):
-        value = float(raw)
-    elif isinstance(raw, str):
-        match = _BARE_SCORE_RE.search(raw)
-        if match is None:
-            return None, "unparseable"
-        value = scaled(match, top)
-        stated = isinstance(value, _StatedScale)
-    else:
+    value = score_number(raw, top)
+    if value is None:
         return None, "unparseable"
     if not math.isfinite(value):
         return None, "non_finite"
     if not 0.0 <= value <= top:
         return None, "out_of_range"
-    if top > 1 and not stated and 0.0 < value < 1.0:
+    if top > 1 and not isinstance(value, _StatedScale) and 0.0 < value < 1.0:
         return None, "ambiguous_scale"
     return value / top, None
+
+
+def score_number(raw: Any, top: int) -> float | None:
+    """``raw`` as a number, or ``None`` if it is not one.
+
+    A string is read as a number or a fraction (``"8/10"``, rescaled to
+    ``0..top``). A value that stated its own scale stays a :class:`_StatedScale`.
+    """
+    if isinstance(raw, _StatedScale):
+        return raw
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if not isinstance(raw, str):
+        return None
+    match = _BARE_SCORE_RE.search(raw)
+    return None if match is None else scaled(match, top)
 
 
 def normalize_score(raw: Any, scale: int, default: float, is_normalized: bool = False) -> float:
@@ -1615,8 +1646,7 @@ def normalize_score(raw: Any, scale: int, default: float, is_normalized: bool = 
     return default if value is None else value
 
 
-#: A prose verdict naming a winner: "B is better", "Response A wins",
-#: "the better one is \"A\"", "winner: B", "I prefer B".
+#: A prose verdict naming a winner: "B is better", "Response A wins", "winner: B", "I prefer B".
 _PROSE_WINNER_RES = (
     re.compile(
         r"\b(?:response\s+|output\s+|answer\s+)?((?-i:[AB]))\b[\"']?\s+(?:is\s+)?(?:clearly\s+|much\s+|"
@@ -1648,6 +1678,44 @@ def prose_winner(text: str) -> str | None:
     return found.pop() if len(found) == 1 else None
 
 
+def keyed_list(cleaned: str, key: str) -> Any:
+    """What a reply holds under ``key`` in its JSON object, else the reply as a JSON array.
+
+    ``None`` when it has neither; the value under ``key`` is returned whatever
+    its type, for the caller to check.
+    """
+    parsed = extract_json(cleaned)
+    found = parsed.get(key) if isinstance(parsed, dict) else None
+    if found is not None:
+        return found
+    try:
+        whole = json.loads(cleaned)
+    except Exception:
+        return None
+    return whole if isinstance(whole, list) else None
+
+
+#: A bulleted or numbered list item; group 1 is its text.
+_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s*(.+)")
+
+
+def listed_lines(text: str) -> list[str]:
+    """The items of a bulleted or numbered list in ``text``, else every non-empty line.
+
+    Genuine list markers are preferred, so conversational pre- and postambles
+    such as "Here are the weaknesses:" are not mistaken for items.
+    """
+    lines = text.splitlines()
+    items: list[str] = []
+    for line in lines:
+        match = _LIST_ITEM_RE.match(line)
+        if match and match.group(1).strip():
+            items.append(match.group(1).strip())
+    if items:
+        return items
+    return [line.strip() for line in lines if line.strip()]
+
+
 def extract_string_list(text: str, *, key: str) -> list[str]:
     """Pull a list of strings out of a completion under ``key`` (best-effort).
 
@@ -1655,51 +1723,15 @@ def extract_string_list(text: str, *, key: str) -> list[str]:
     to splitting numbered/bulleted lines.
     """
     cleaned = strip_fences(text)
-    parsed = extract_json(cleaned)
-    candidates: Any = None
-    if isinstance(parsed, dict):
-        candidates = parsed.get(key)
-    if candidates is None:
-        try:
-            arr = json.loads(cleaned)
-            if isinstance(arr, list):
-                candidates = arr
-        except Exception:
-            candidates = None
+    candidates = keyed_list(cleaned, key)
     if isinstance(candidates, list):
         return [str(item).strip() for item in candidates if str(item).strip()]
-    # Fallback: prefer genuine list markers (so conversational pre/postambles
-    # like "Here are the weaknesses:" are not mistaken for items). Only if no
-    # marked lines exist do we fall back to every non-empty line.
-    items: list[str] = []
-    for line in cleaned.splitlines():
-        match = re.match(r"^\s*(?:[-*•]|\d+[.)])\s*(.+)", line)
-        if match:
-            stripped = match.group(1).strip()
-            if stripped:
-                items.append(stripped)
-    if not items:
-        for line in cleaned.splitlines():
-            stripped = line.strip()
-            if stripped:
-                items.append(stripped)
-    return items
+    return listed_lines(cleaned)
 
 
 def extract_tool_suggestions(text: str, n: int) -> list[dict[str, Any]]:
     """Parse ``{"tools": [{name, description, rationale}, ...]}`` (best-effort)."""
-    cleaned = strip_fences(text)
-    parsed = extract_json(cleaned)
-    raw_list: Any = None
-    if isinstance(parsed, dict):
-        raw_list = parsed.get("tools")
-    if raw_list is None:
-        try:
-            arr = json.loads(cleaned)
-            if isinstance(arr, list):
-                raw_list = arr
-        except Exception:
-            raw_list = None
+    raw_list = keyed_list(strip_fences(text), "tools")
     if not isinstance(raw_list, list):
         return []
     out: list[dict[str, Any]] = []
@@ -1740,8 +1772,7 @@ def render_failures(failures: list[dict[str, Any]]) -> str:
             parts.append("EXPECTED:" + fence("expected", stringify(f.get("expected"))))
         if f.get("critique"):
             parts.append("CRITIQUE:" + fence("critique", stringify(f["critique"])))
-        # Not `fence`: the fields inside are already neutralized one by one,
-        # and their own fence tags must survive.
+        # Not fence(): each field is already neutralised, and its own fence tags must survive.
         inner = "".join(parts).strip("\n")
         blocks.append(f'\n<failure index="{i}">\n{inner}\n</failure>\n')
     return "".join(blocks).strip("\n") if blocks else "(no specific failures captured)"

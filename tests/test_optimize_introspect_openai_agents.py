@@ -145,8 +145,9 @@ def test_predicate_rejects_unrelated_object():
 
 
 def test_predicate_rejects_foreign_chat_client():
-    # A Microsoft-ChatAgent-shaped object carrying chat_client must NOT be claimed
-    # by the OpenAI introspector, even if it also happens to expose handoffs/tools.
+    """A Microsoft-ChatAgent-shaped object carrying chat_client must NOT be claimed
+    by the OpenAI introspector, even if it also happens to expose handoffs/tools."""
+
     class FakeChatAgent:
         def __init__(self):
             self.instructions = "You orchestrate."
@@ -230,8 +231,8 @@ def test_unset_handoff_description_emits_no_prompt():
 
 
 def test_model_settings_max_tokens_is_a_real_search_space():
-    # Boundless, the knob enumerated to just its current value -- a parameter
-    # the optimizer could see but never move.
+    """Boundless, the knob enumerated to just its current value -- a parameter
+    the optimizer could see but never move."""
     root = FakeAgent("Bounded Agent", "Hi.")
     by_name = {p.name: p for p in introspect(root)}
     max_tokens = by_name["bounded_agent.max_tokens"]
@@ -254,8 +255,7 @@ def test_handoff_wrapper_tool_description_bound_as_prompt():
     description.write("Handles research and literature review requests")
     assert wrapper.tool_description == "Handles research and literature review requests"
 
-    # The wrapper contributes only its routing text -- there is no reachable
-    # agent behind it to introspect.
+    # The wrapper contributes only its routing text; no reachable agent sits behind it.
     wrapper_params = [p for p in params if p.component == "research_agent_handoff"]
     assert len(wrapper_params) == 1
 

@@ -32,24 +32,35 @@ from typing import Any
 
 from adapt_agent.optimization.introspection import (
     bind_attr,
+    bind_hyperparams,
+    bind_text,
     named_components,
     register,
+    slug,
     tool_subset_candidates,
 )
 from adapt_agent.optimization.parameters import Parameter, ParameterKind
 
-#: Class names, defined in ``google.adk``, whose instances are ADK agents. A
-#: workflow agent (``SequentialAgent`` / ``ParallelAgent`` / ``LoopAgent``) has
-#: sub-agents but no ``instruction``, and a ``Workflow`` is a graph of nodes
-#: rather than an agent at all, so neither can be told apart by attribute shape.
+#: Names of the ``google.adk`` base classes whose instances are ADK agents or workflows.
 _ADK_BASE_NAMES = frozenset({"BaseAgent", "Workflow"})
+
+#: Gemini's generation knobs; ``top_k`` stays within 1..40, which every Gemini generation accepts.
+_GENERATION_KNOBS: tuple[tuple[str, tuple[float, float]], ...] = (
+    ("temperature", (0.0, 2.0)),
+    ("top_p", (0.0, 1.0)),
+    ("top_k", (1, 40)),
+    ("max_output_tokens", (1, 32000)),
+)
 
 
 def is_adk_class_instance(obj: Any) -> bool:
     """Whether ``obj``'s class derives from an ADK agent / workflow base class.
 
     Judged by class name and module along the MRO, so the framework is never
-    imported; a user subclass of ``BaseAgent`` still matches.
+    imported; a user subclass of ``BaseAgent`` still matches. A workflow agent
+    (``SequentialAgent`` / ``ParallelAgent`` / ``LoopAgent``) has sub-agents but
+    no ``instruction``, and a ``Workflow`` is a graph of nodes rather than an
+    agent at all, so neither can be told apart by attribute shape.
     """
     for cls in type(obj).__mro__:
         if cls.__name__ in _ADK_BASE_NAMES and cls.__module__.startswith("google.adk"):
@@ -121,14 +132,6 @@ def child_agents(agent: Any) -> list[Any]:
     return children
 
 
-def slug(text: Any) -> str | None:
-    """Slugify a name string (lowercase, spaces -> underscores). ``None`` if empty."""
-    if not isinstance(text, str):
-        return None
-    slug = text.strip().lower().replace(" ", "_")
-    return slug or None
-
-
 def introspect_model(agent: Any, component: str, clients: set[int]) -> Parameter | None:
     model = getattr(agent, "model", None)
     name = f"{component}.model"
@@ -144,61 +147,22 @@ def introspect_model(agent: Any, component: str, clients: set[int]) -> Parameter
 
 def introspect_generate_config(config: Any, component: str) -> list[Parameter]:
     """Introspect an ADK ``generate_content_config`` object's hyperparameters."""
-    candidates = [
-        bind_attr(
-            config,
-            "temperature",
-            f"{component}.temperature",
-            ParameterKind.HYPERPARAM,
-            component=component,
-            bounds=(0.0, 2.0),
-        ),
-        bind_attr(
-            config,
-            "top_p",
-            f"{component}.top_p",
-            ParameterKind.HYPERPARAM,
-            component=component,
-            bounds=(0.0, 1.0),
-        ),
-        # Kept within (1, 40): valid for every Gemini generation, so a gridded
-        # candidate never turns into a runtime rejection mid-search.
-        bind_attr(
-            config,
-            "top_k",
-            f"{component}.top_k",
-            ParameterKind.HYPERPARAM,
-            component=component,
-            bounds=(1, 40),
-        ),
-        bind_attr(
-            config,
-            "max_output_tokens",
-            f"{component}.max_output_tokens",
-            ParameterKind.HYPERPARAM,
-            component=component,
-            bounds=(1, 32000),
-        ),
-    ]
-    return [p for p in candidates if p is not None]
+    return bind_hyperparams(config, component, _GENERATION_KNOBS)
 
 
 def introspect_agent(agent: Any, component: str, clients: set[int]) -> list[Parameter]:
+    """Bind one agent's prompts, model, generation settings, tools and sub-agent list.
+
+    A prompt is bound only when it is a plain string: an instruction may be a
+    provider callable, which is not a text knob. With two or more tools,
+    drop-one candidates make tool *selection* a real search space. The
+    sub-agent list is structural, but exposed for visibility.
+    """
     params: list[Parameter] = []
 
-    # Prompts: only emit when the value is a plain string (an instruction may be
-    # a provider callable, which is not a tunable text knob).
-    instruction = getattr(agent, "instruction", None)
-    if isinstance(instruction, str):
-        prompt = bind_attr(
-            agent,
-            "instruction",
-            f"{component}.instruction",
-            ParameterKind.PROMPT,
-            component=component,
-        )
-        if prompt is not None:
-            params.append(prompt)
+    prompt = bind_text(agent, "instruction", component)
+    if prompt is not None:
+        params.append(prompt)
 
     global_instruction = getattr(agent, "global_instruction", None)
     if isinstance(global_instruction, str) and not global_instruction_deprecated(agent):
@@ -216,15 +180,11 @@ def introspect_agent(agent: Any, component: str, clients: set[int]) -> list[Para
     if model is not None:
         params.append(model)
 
-    # Generation hyperparameters.
     config = getattr(agent, "generate_content_config", None)
     if config is not None and id(config) not in clients:
         clients.add(id(config))
         params.extend(introspect_generate_config(config, component))
 
-    # Tools allow-list. When the agent carries two or more tools, expose
-    # drop-one ablation candidates so tool *selection* becomes a real search
-    # space the optimizer can explore.
     current_tools = getattr(agent, "tools", None)
     tool_candidates = (
         tool_subset_candidates(current_tools) if isinstance(current_tools, (list, tuple)) else None
@@ -240,7 +200,6 @@ def introspect_agent(agent: Any, component: str, clients: set[int]) -> list[Para
     if tools is not None:
         params.append(tools)
 
-    # Sub-agent routing list (structural, but exposed for visibility).
     routing = bind_attr(
         agent, "sub_agents", f"{component}.sub_agents", ParameterKind.ROUTING, component=component
     )

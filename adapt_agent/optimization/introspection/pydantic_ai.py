@@ -20,7 +20,10 @@ import dataclasses
 from typing import Any
 
 from adapt_agent.optimization.introspection import (
+    PENALTY_KNOBS,
+    SAMPLING_KNOBS,
     bind_attr,
+    bind_hyperparams,
     bind_mapping_key,
     register,
     tool_subset_candidates,
@@ -60,8 +63,7 @@ def component_name(obj: Any) -> str:
     return "agent"
 
 
-#: The two fields a Pydantic AI agent can hold a prompt in, in tie-break
-#: order, with the sequence type each one expects back.
+#: The two prompt fields, in tie-break order, with the sequence type each one expects back.
 _PROMPT_FIELDS = (("_system_prompts", tuple), ("_instructions", list))
 
 
@@ -153,13 +155,39 @@ def with_text(template: Any, value: str) -> Any:
 
 
 def new_entry(current: list[Any], value: str) -> Any:
-    """An entry introducing ``value`` where the field held no static text yet."""
+    """An entry introducing ``value`` where the field held no static text yet.
+
+    It is a fresh, unnamed literal: reusing the template's id or name would make
+    two entries claim the same address, and its ``dynamic`` flag describes a
+    callable.
+    """
     template = next((item for item in current if is_sourced(item)), None)
     if template is None:
         return value
-    # A fresh, unnamed literal: reusing the template's id/name would make two
-    # entries claim the same address, and its `dynamic` flag describes a callable.
     return dataclasses.replace(template, instruction=value, name=None, id=None, dynamic=False)
+
+
+def run_text(prompts: Any) -> Any:
+    """The first run of static text in ``prompts``, joined as the framework renders it."""
+    if prompts is None:
+        return None
+    start, end = first_static_run(prompts)
+    run = prompts[start:end]
+    sep = "\n\n" if any(is_sourced(item) for item in run) else "\n"
+    return sep.join(text for text in map(text_of, run) if text is not None)
+
+
+def with_run(current: list[Any], start: int, end: int, value: str) -> list[Any]:
+    """``current`` with its static run ``[start, end)`` replaced by ``value``.
+
+    With no static text yet the new prompt goes in front, unless there is no
+    prompt either: writing back the empty value a callable-only field reads must
+    leave that field untouched, or the round trip an optimizer performs on every
+    sweep grows an empty instruction each time.
+    """
+    if start != end:
+        return [*current[:start], with_text(current[start], value), *current[end:]]
+    return [new_entry(current, value), *current] if value else list(current)
 
 
 def sequence_prompt_param(obj: Any, attr: str, wrap: Any, component: str) -> Parameter:
@@ -184,13 +212,7 @@ def sequence_prompt_param(obj: Any, attr: str, wrap: Any, component: str) -> Par
     """
 
     def getter() -> Any:
-        prompts = getattr(obj, attr, None)
-        if prompts is None:
-            return None
-        start, end = first_static_run(prompts)
-        run = prompts[start:end]
-        sep = "\n\n" if any(is_sourced(item) for item in run) else "\n"
-        return sep.join(text for text in map(text_of, run) if text is not None)
+        return run_text(getattr(obj, attr, None))
 
     def setter(value: Any) -> None:
         if not isinstance(value, str):
@@ -198,15 +220,7 @@ def sequence_prompt_param(obj: Any, attr: str, wrap: Any, component: str) -> Par
         original = getattr(obj, attr, None)
         current = list(original or ())
         start, end = first_static_run(current)
-        if start == end:  # no static text yet: the new prompt goes in front
-            # ...unless there is no prompt either. Writing back the empty value
-            # a callable-only field reads must leave that field untouched, or
-            # the round trip an optimizer performs on every sweep grows an
-            # empty instruction each time.
-            replaced = [new_entry(current, value), *current] if value else list(current)
-        else:
-            replaced = [*current[:start], with_text(current[start], value), *current[end:]]
-        setattr(obj, attr, wrap(replaced))
+        setattr(obj, attr, wrap(with_run(current, start, end, value)))
         if getter() != value and not (start == end and not value):
             setattr(obj, attr, original)
             raise RuntimeError(f"writing {attr} did not change the prompt the agent reads")
@@ -289,37 +303,7 @@ def model_params(obj: Any, component: str) -> list[Parameter]:
         params.append(
             bind_attr(model, "model", "agent.model", ParameterKind.MODEL, component=component)
         )
-    params.append(
-        bind_attr(
-            model,
-            "temperature",
-            "agent.temperature",
-            ParameterKind.HYPERPARAM,
-            component=component,
-            bounds=(0.0, 2.0),
-        )
-    )
-    params.append(
-        bind_attr(
-            model,
-            "top_p",
-            "agent.top_p",
-            ParameterKind.HYPERPARAM,
-            component=component,
-            bounds=(0.0, 1.0),
-        )
-    )
-    params.append(
-        bind_attr(
-            model,
-            "max_tokens",
-            "agent.max_tokens",
-            ParameterKind.HYPERPARAM,
-            component=component,
-            bounds=(1, 32000),
-        )
-    )
-    return [p for p in params if p is not None]
+    return [p for p in params if p is not None] + bind_hyperparams(model, component, prefix="agent")
 
 
 def model_settings_params(obj: Any, component: str) -> list[Parameter]:
@@ -329,24 +313,17 @@ def model_settings_params(obj: Any, component: str) -> list[Parameter]:
     like every mapping binding here they are only emitted when the user actually
     set them.
     """
-    specs = (
-        ("temperature", "agent.temperature", (0.0, 2.0)),
-        ("top_p", "agent.top_p", (0.0, 1.0)),
-        ("max_tokens", "agent.max_tokens", (1, 32000)),
-        ("frequency_penalty", "agent.frequency_penalty", (-2.0, 2.0)),
-        ("presence_penalty", "agent.presence_penalty", (-2.0, 2.0)),
-    )
     params: list[Parameter | None] = [
         bind_mapping_key(
             obj,
             "model_settings",
             key,
-            name,
+            f"agent.{key}",
             ParameterKind.HYPERPARAM,
             component=component,
             bounds=bounds,
         )
-        for key, name, bounds in specs
+        for key, bounds in SAMPLING_KNOBS + PENALTY_KNOBS
     ]
     return [p for p in params if p is not None]
 
@@ -434,8 +411,7 @@ def introspect(obj: Any) -> list[Parameter]:
 
         params.extend(model_params(obj, component))
 
-        # ``model_settings`` only supplies hyperparameters not already exposed by
-        # an object model above.
+        # ``model_settings`` only adds hyperparameters an object model did not expose.
         existing = {p.name for p in params}
         for param in model_settings_params(obj, component):
             if param.name not in existing:

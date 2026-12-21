@@ -93,9 +93,10 @@ def test_predicate_false_for_crewai_like_object() -> None:
 
 
 def test_predicate_false_for_microsoft_chat_agent_like_object() -> None:
-    # A Microsoft Agent Framework ``ChatAgent`` carries ``instructions`` +
-    # ``chat_client`` + a callable ``run``; the langgraph introspector (registered
-    # earlier) must never hijack it via its ``invoke``/``nodes`` shape.
+    """A Microsoft Agent Framework ``ChatAgent`` carries ``instructions`` +
+    ``chat_client`` + a callable ``run``; the langgraph introspector (registered
+    earlier) must never hijack it via its ``invoke``/``nodes`` shape."""
+
     class FakeChatAgent:
         def __init__(self) -> None:
             self.instructions = "be helpful"
@@ -263,9 +264,6 @@ def test_a_real_compiled_graph_yields_tunable_parameters() -> None:
 
 
 # -- prebuilt agents: the prompt, model and tools live in closures --------------
-#
-# ``create_react_agent`` and ``create_agent`` are the most common LangGraph
-# agents and, being closures over their configuration, introspected to nothing.
 
 
 def recording_model():

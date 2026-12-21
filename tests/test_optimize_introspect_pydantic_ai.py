@@ -83,9 +83,10 @@ def test_predicate_rejects_unrelated_object() -> None:
 
 
 def test_predicate_rejects_microsoft_chat_agent_like_object() -> None:
-    # A Microsoft Agent Framework ``ChatAgent`` carries ``instructions`` +
-    # ``chat_client`` + callable ``run``; the pydantic_ai introspector (registered
-    # earlier) must never hijack it.
+    """A Microsoft Agent Framework ``ChatAgent`` carries ``instructions`` +
+    ``chat_client`` + callable ``run``; the pydantic_ai introspector (registered
+    earlier) must never hijack it."""
+
     class FakeChatAgent:
         model = "x"
         _system_prompts = ("hi",)
@@ -207,11 +208,6 @@ def texts(entries: object) -> list[object]:
 
 
 # -- a prompt field may hold callables as well as strings ----------------------
-#
-# A *dynamic* instruction is a function evaluated per run, and either field can
-# mix one with static text. Requiring every element to be a string read such a
-# list as empty, so it lost the tie to a field that really was empty -- the
-# same bug as binding the wrong field, one layer down.
 
 
 def dynamic(*args: object, **kwargs: object) -> str:  # pragma: no cover - never called
@@ -219,7 +215,13 @@ def dynamic(*args: object, **kwargs: object) -> str:  # pragma: no cover - never
 
 
 class MixedInstructionsAgent:
-    """A Pydantic AI agent whose instructions mix static text with a callable."""
+    """A Pydantic AI agent whose instructions mix static text with a callable.
+
+    A *dynamic* instruction is a function evaluated per run, and either field
+    can mix one with static text. Requiring every element to be a string read
+    such a list as empty, so it lost the tie to a field that really was empty
+    -- the same bug as binding the wrong field, one layer down.
+    """
 
     def __init__(self, instructions: list[object] | None = None) -> None:
         self.model = "openai:gpt-4o"
@@ -292,15 +294,17 @@ def test_a_real_agent_with_a_dynamic_instruction_binds_its_static_text(kwarg: st
 
 
 # -- static text can sit on both sides of a callable ---------------------------
-#
-# Reading every string and writing them back as one collapsed the interleaving:
-# `["before", dynamic, "after"]` became `["before\nafter", dynamic]`, so a plain
-# read-then-write reordered the user's agent and a tuned write deleted "after".
-# The knob is one contiguous run now, and everything past a callable stays put.
 
 
 class InterleavedAgent:
-    """A Pydantic AI agent with static text on both sides of a callable."""
+    r"""A Pydantic AI agent with static text on both sides of a callable.
+
+    Reading every string and writing them back as one collapsed the
+    interleaving: `["before", dynamic, "after"]` became
+    `["before\nafter", dynamic]`, so a plain read-then-write reordered the
+    user's agent and a tuned write deleted "after". The knob is one contiguous
+    run now, and everything past a callable stays put.
+    """
 
     def __init__(self, instructions: list[object]) -> None:
         self.model = "openai:gpt-4o"

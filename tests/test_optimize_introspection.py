@@ -179,10 +179,9 @@ def test_introspect_components_namespacing_and_dedupe(clean_registry):
 
 
 def test_introspect_components_dedupes_duplicate_names(clean_registry):
+    """Two params with the SAME name under one component collide once prefixed; one is dropped."""
     intro._REGISTRY = []
     intro._REGISTERED_NAMES = set()
-    # Introspector returns two params with the SAME name under one component;
-    # after prefixing they collide and the duplicate is dropped.
     register(
         "dummy",
         lambda o: True,
@@ -385,9 +384,7 @@ def test_ensure_loaded_swallows_bad_module(monkeypatch):
 
 
 def test_available_includes_real_frameworks():
-    # No clean_registry fixture: this exercises the real lazy-load path.
+    """No clean_registry fixture: the real lazy load registers the shipped introspectors."""
     names = available()
-    # The package ships several framework introspectors; at least one should
-    # have registered on lazy load.
     assert isinstance(names, list)
     assert "crewai" in names

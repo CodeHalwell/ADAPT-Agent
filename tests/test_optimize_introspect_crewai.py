@@ -84,9 +84,10 @@ def test_predicate_false_for_other_framework() -> None:
 
 
 def test_predicate_false_for_microsoft_chat_agent_like_object() -> None:
-    # A Microsoft Agent Framework ``ChatAgent`` (``chat_client`` + callable
-    # ``run``) might expose an ``agents`` list; the crewai introspector (registered
-    # earlier) must never hijack it.
+    """A Microsoft Agent Framework ``ChatAgent`` (``chat_client`` + callable
+    ``run``) might expose an ``agents`` list; the crewai introspector (registered
+    earlier) must never hijack it."""
+
     class FakeChatAgent:
         def __init__(self) -> None:
             self.agents = []
@@ -344,8 +345,7 @@ def test_a_real_crew_is_introspected_and_written_prompts_reach_the_llm(
 
     crew.kickoff(inputs={"topic": "France"})
     assert "Answer France" in llm.seen[-1]
-    # CrewAI renders the live field in place; the knob must still read the template,
-    # and must write through the stash the next kickoff renders from.
+    # CrewAI renders the field in place; the knob still reads, and writes, the stashed template.
     assert params["geographer.goal"].read() == "Answer {topic}"
 
     assert params["geographer.goal"].setter is not None
