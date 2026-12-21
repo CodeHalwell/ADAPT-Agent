@@ -95,8 +95,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     counts: a fallback's, and each call an `around_model` hook makes, whose
     `call_next` raises once the budget is reached. A reply the provider
     rejected after reporting its usage counts too (`ProviderResponseError`
-    gains `usage`), and once that reaches the budget no retry or fallback is
-    tried. A reply whose provider
+    gains `usage`), and once that reaches the budget no retry, fallback or
+    further `call_next` is tried. A reply whose provider
     reported no usage stops the run whatever the limits, as what it spent is
     unknown. Cost is priced with
     `adapt_agent.optimization.pricing` for the model that answered, and a

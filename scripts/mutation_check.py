@@ -2457,11 +2457,18 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-budget-wrapper-calls-past-budget",
         _HARNESS_LOOP,
-        "        if self._made and self._made_reaches_budget():\n"
-        "            raise _BudgetReached\n",
+        "        if self._made_reaches_budget():\n            raise _BudgetReached\n",
         "",
         "an around_model hook's call_next makes no call once the run's budget is spent",
         tests=("tests/test_harness_integration.py",),
+    ),
+    Mutant(
+        "harness-budget-wrapper-rejected-retried",
+        _HARNESS_LOOP,
+        "        if self._made_reaches_budget():\n            raise _BudgetReached\n",
+        "        if self._made and self._made_reaches_budget():\n            raise _BudgetReached\n",
+        "a hook that catches a rejected reply cannot call again once its usage spends the budget",
+        tests=("tests/test_harness_budget.py",),
     ),
     Mutant(
         "harness-budget-rejected-uncounted",

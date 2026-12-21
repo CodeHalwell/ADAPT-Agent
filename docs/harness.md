@@ -664,7 +664,8 @@ print(result.trajectory.tool_calls[-1].result)  # Tool call 'search' was not run
   usage reported (a network error or a busy server, say) counts nothing, so a
   retried call counts once. A try the provider rejected after reporting its
   usage (a malformed reply, say) was billed all the same, so it counts, and
-  once that reaches the budget no retry or fallback is tried. Once the spend
+  once that reaches the budget no retry or fallback is tried, nor a further
+  `call_next` by a hook that caught the error. Once the spend
   reaches the budget, `call_next` raises rather than call the model again. A
   [sub-agent's](#sub-agents) calls count as they are made, however it ends.
   `RunContext.usage` and `RunContext.cost_usd` are the same spend.

@@ -848,9 +848,12 @@ class _Run:
         Its calls count against the budget as they are made: once what the run
         had spent, with what this hook's earlier calls spent, reaches the
         budget, no further call is made (:class:`_BudgetReached` is raised to
-        the hook instead).
+        the hook instead). The check comes before every call, the first
+        included: a try the provider rejected is counted without being
+        recorded here (:meth:`_count_rejected`), so a hook that catches the
+        rejection and calls again is stopped as well.
         """
-        if self._made and self._made_reaches_budget():
+        if self._made_reaches_budget():
             raise _BudgetReached
         return await self._model_call(snapshot, purpose)
 

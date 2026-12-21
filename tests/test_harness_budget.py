@@ -525,6 +525,28 @@ def test_no_fallback_is_tried_once_a_rejected_reply_spends_the_budget() -> None:
     assert result.usage.total_tokens == 200
 
 
+def test_a_hook_cannot_call_the_model_again_once_a_rejected_reply_spends_the_budget() -> None:
+    """An ``around_model`` hook that catches the rejection and calls again is
+    stopped too: the spend is checked before every ``call_next``, not only
+    once a call has returned."""
+
+    def again(ctx: Any, request: ModelRequest, call_next: Any) -> ModelResponse:
+        try:
+            return call_next()
+        except ProviderResponseError:
+            return call_next()
+
+    agent, model = _agent(
+        [rejected(15, 5), reply("never sent")],
+        hooks=Hooks(around_model=again),
+        budget=Budget(tokens=10),
+    )
+    result = agent.run("go")
+    assert result.stop_reason == "budget"
+    assert len(model.requests) == 1
+    assert result.usage.total_tokens == 20
+
+
 # -- what a stream shows ---------------------------------------------------------------
 
 
