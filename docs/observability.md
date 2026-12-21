@@ -259,8 +259,8 @@ largely attacker-influenced (prompts, model output, exception text). So:
   whatever the model wrote), and a `MissingDependencyError` keeps its
   message. This is `adapt_agent.observability.describe_error(exc)`, exported
   for code that ends traces itself.
-  The same goes for a `chat_span` whose block raised: its span status says
-  `describe_error(exc)`.
+  The same goes for a `chat_span` or `tool_span` whose block raised: its span
+  status says `describe_error(exc)`.
   `AgentObserver(record_error_messages=True)` restores the pre-0.7.0
   behaviour (any exception's message, redacted, escaped and capped at
   `max_error_length`). A `result=` you pass yourself is stored as given.

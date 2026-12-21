@@ -266,15 +266,19 @@ def test_chat_spans_follow_the_genai_conventions(otel):
     assert "hi" not in str(dict(chat.attributes))
 
 
-def test_a_chat_span_gives_the_error_message_only_when_asked_to(otel):
+@pytest.mark.parametrize("kind", ["chat_span", "tool_span"])
+def test_a_span_gives_the_error_message_only_when_asked_to(otel, kind):
+    """A tool's error can quote its arguments, as a provider's can quote the prompt."""
     observer, _framework, exporter = otel
-    observer.record_error_messages = True
-    with pytest.raises(RuntimeError):
-        with observer.chat_span("billing", "model-a"):
-            raise RuntimeError("overloaded\n" + "x" * 5000)
-    (span,) = exporter.get_finished_spans()
-    assert span.status.description.startswith("overloaded\\n")
-    assert len(span.status.description) <= observer.max_error_length
+    for wanted in (False, True):
+        observer.record_error_messages = wanted
+        with pytest.raises(RuntimeError):
+            with getattr(observer, kind)("billing", "name"):
+                raise RuntimeError("overloaded\n" + "x" * 5000)
+    by_default, asked_for = (span.status.description for span in exporter.get_finished_spans())
+    assert by_default == "RuntimeError"
+    assert asked_for.startswith("overloaded\\n")
+    assert len(asked_for) <= observer.max_error_length
 
 
 def test_span_content_is_escaped_and_capped(otel):

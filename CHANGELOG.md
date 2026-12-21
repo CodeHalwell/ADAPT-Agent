@@ -436,6 +436,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tests/api_surface.json`. Code that reached into a private helper needs the new
   name.
 
+### Fixed
+
+- **A failed tool call no longer puts the exception's message on its
+  OpenTelemetry span.** `AgentObserver.tool_span` ignored
+  `record_error_messages=False`, the default, and exported the full message,
+  which can quote the call's arguments. It now gives the class name, as model
+  call spans and traces do. Pass `record_error_messages=True` to keep the
+  message.
+
 ## [0.8.0] - 2026-12-12
 
 **Upgrading from 0.7.0:** this release adds multi-agent workflows

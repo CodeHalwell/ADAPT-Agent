@@ -847,6 +847,14 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_OBSERVER,
     ),
     Mutant(
+        "observer-tool-error-text-exported",
+        _OBSERVER,
+        "            description = self._error_text(exc)\n        elif error_type is not None:",
+        "            description = self._clean(exc)\n        elif error_type is not None:",
+        "a failed tool's message is not put on its span unless asked for",
+        tests=_TESTS_OBSERVER,
+    ),
+    Mutant(
         "otel-ended-span-left-current",
         _OTEL,
         "            handle._active._ended = True\n        self._unwind()",

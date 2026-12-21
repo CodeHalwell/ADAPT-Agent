@@ -390,13 +390,14 @@ class AgentObserver:
             routinely quotes the prompt, the model's output or a credential, so
             it is kept short by default.
         record_error_messages: What ``end_trace(error=exc)`` records as the
-            result when none is given, and what a :meth:`chat_span` whose
-            block raised gives as its span status. ``False`` (the default) records
-            :func:`describe_error` -- the message of the library's own errors,
-            and only the class name of anything else. ``True`` records the
-            exception's message whatever raised it (redacted, escaped and
-            capped at ``max_error_length``), as before 0.7.0; it is exported
-            as the span status description when ``otel`` is on.
+            result when none is given, and what a :meth:`chat_span` or
+            :meth:`tool_span` whose block raised gives as its span status.
+            ``False`` (the default) records :func:`describe_error`: the class
+            name, plus the threat labels of a refusal or the message saying
+            which package to install. ``True`` records the exception's message
+            whatever raised it (redacted, escaped and capped at
+            ``max_error_length``), as before 0.7.0; it is exported as the span
+            status description when ``otel`` is on.
         redactor: Callable applied to every stored free-text string *before*
             escaping and truncation, e.g. :func:`redact_secrets`. A redactor
             that raises makes the text be stored as ``"[redaction failed]"``,
@@ -1113,7 +1114,7 @@ class AgentObserver:
         error_type = record["error_type"]
         description = None
         if exc is not None:
-            description = self._clean(exc, self.max_error_length)
+            description = self._error_text(exc)
         elif error_type is not None:
             description = f"tool call blocked: {record['tool_name']}"
         self._otel_call(
