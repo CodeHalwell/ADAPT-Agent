@@ -227,6 +227,8 @@ _TESTS_HARNESS_MEET = _tests(
 )
 # Pausing, deferred tools, checkpoints and resuming.
 _TESTS_HARNESS_RESUME = ("tests/test_harness_resume.py",)
+# Pausing through sub-agents: nested waiting calls, keys and the parent's checkpoint.
+_TESTS_HARNESS_NESTED_PAUSE = ("tests/test_harness_nested_pause.py",)
 _TESTS_PROVIDER_CONTRACTS = _tests("provider_sdk_contracts", "optimize_providers")
 _TESTS_LANGGRAPH = _binding_tests("langgraph")
 _TESTS_CREWAI = _binding_tests("crewai")
@@ -3289,8 +3291,62 @@ MUTANTS: tuple[Mutant, ...] = (
         _HARNESS_LOOP,
         "        return self.parent is None or self.parent.pausable\n",
         "        return True\n",
-        "a sub-agent's run never pauses: its asks are refused and its deferred calls not run",
-        tests=_TESTS_HARNESS_RESUME,
+        "a nested run pauses only where the run above can pause for it: otherwise its asks "
+        "are refused and its deferred calls not run",
+        tests=(*_TESTS_HARNESS_RESUME, *_TESTS_HARNESS_NESTED_PAUSE),
+    ),
+    Mutant(
+        "harness-nested-ask-waits-without-defer",
+        _HARNESS_LOOP,
+        "            defer=self.defer,\n",
+        "            defer=True,\n",
+        "a sub-agent's ask waits for a person only when a run above it defers; else it is refused",
+        tests=(*_TESTS_HARNESS_RESUME, *_TESTS_HARNESS_NESTED_PAUSE),
+    ),
+    Mutant(
+        "harness-nested-key-path-ignored",
+        "adapt_agent/harness/resume.py",
+        "    waiting = {call.key: call.kind for call in reported(state)}\n",
+        "    waiting = {call.id: call.kind for call in reported(state)}\n",
+        "a decision or result names a nested call by its whole path: a key under another "
+        "sub-agent's call, or with a wrong path, is refused before anything runs",
+        tests=_TESTS_HARNESS_NESTED_PAUSE,
+    ),
+    Mutant(
+        "harness-nested-resume-answer-unchecked",
+        _HARNESS_LOOP,
+        "                return await self._ran(\n"
+        "                    call, tool, self._sub_resume(waiting, tool, span), span, held\n"
+        "                )\n",
+        "                answer = await self._sub_resume(waiting, tool, span)\n"
+        "                return ToolResultBlock(call.id, answer), answer, call, True\n",
+        "a resumed sub-agent's answer passes the parent's after_tool hooks and result check",
+        tests=_TESTS_HARNESS_NESTED_PAUSE,
+    ),
+    Mutant(
+        "harness-nested-resume-spend-uncounted",
+        _HARNESS_LOOP,
+        "            parent=above,\n",
+        "            parent=dataclasses.replace(above, spend=Spend(), limits=()),\n",
+        "a resumed sub-agent's spend counts in its parent's spend and against its budget",
+        tests=_TESTS_HARNESS_NESTED_PAUSE,
+    ),
+    Mutant(
+        "harness-nested-resume-agent-unchecked",
+        "adapt_agent/harness/resume.py",
+        "            check_agent(tool.agent, each.below.state())\n",
+        "            pass\n",
+        "a nested paused run is carried on only by agents that could, checked before anything "
+        "runs",
+        tests=_TESTS_HARNESS_NESTED_PAUSE,
+    ),
+    Mutant(
+        "harness-nested-child-keeps-checkpoints",
+        _HARNESS_LOOP,
+        "        self.store = agent.checkpoints if parent is None else None\n",
+        "        self.store = agent.checkpoints\n",
+        "a sub-agent's run keeps no checkpoints: its parent's checkpoint holds it when it pauses",
+        tests=_TESTS_HARNESS_NESTED_PAUSE,
     ),
     Mutant(
         "harness-filestore-link-followed",

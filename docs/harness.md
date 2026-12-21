@@ -1340,14 +1340,16 @@ print(paused.stop_reason)  # awaiting_approval
 call = paused.pending[0]
 print(call.name, call.arguments, call.kind)  # refund {'order_id': '1042'} approval
 
-done = agent.resume(paused, decisions={call.id: True})
+done = agent.resume(paused, decisions={call.key: True})
 print(done.output, done.run_id == paused.run_id)
 ```
 
 `paused.pending` holds one `PendingCall` for each call the run waits on, in
 call order: its `id`, `name`, the `arguments` the gate checked, its `kind`
 (`"approval"` or `"deferred"`), and for an approval the gate's `reason` and
-`threats`. A paused result's `output` is empty, and its `messages` end at the
+`threats`. Its `key` is what `decisions=` and `results=` name it by: for a
+call of the run itself, its id (a call a [sub-agent](#sub-agents-that-pause)
+waits on has a longer one). A paused result's `output` is empty, and its `messages` end at the
 last finished turn, where every call has its answer; the paused turn is kept
 in `paused.checkpoint`. Without `DEFER` nothing changes: an ask with no
 approver is still refused.
@@ -1355,8 +1357,8 @@ approver is still refused.
 What resuming does:
 
 - `decisions=` must name exactly the calls waiting for approval, each with
-  `True` or `False`, and `results=` exactly the deferred calls. A call left
-  out, an id that names no such call, a decision for a deferred call, or a
+  `True` or `False`, and `results=` exactly the deferred calls, by their
+  `key`. A call left out, a key that names no such call, a decision for a deferred call, or a
   decision that is not a bool raises `ValueError` before anything runs.
 - The restored history, with the answers the paused turn already has, goes
   through the gate's input check again, as a session's does, since it came
@@ -1460,12 +1462,13 @@ session's must, and never the run's `deps`.
 Only a run started with `run`, `arun` or `astream`, or a session's, keeps
 checkpoints. A [sub-agent's](#sub-agents) run and a
 [composition's](#composition) steps keep none, since they cannot be resumed
-on their own.
+on their own: a sub-agent's paused run is kept inside its parent's
+checkpoint.
 
 ### Streams, run logs and traces
 
-An agent that can pause (`approve=DEFER`, or a deferred tool) streams only
-with a checkpoint store; `agent.astream` raises `ValueError` otherwise (a
+An agent that can pause (`approve=DEFER`, or a deferred tool, its own or a
+sub-agent's) streams only with a checkpoint store; `agent.astream` raises `ValueError` otherwise (a
 [session's](#a-paused-run-in-a-session) `astream` needs none). The paused
 result in `RunFinished` carries `pending` but no checkpoint, since that holds
 what the gate kept from view: `agent.resume(event.result, ...)` finds the
@@ -1538,10 +1541,11 @@ the same run id: a paused one has `stop_reason="awaiting_approval"` and a
 of its own: the first's id is the run id, and each resumed stretch's is
 `<run_id>-<n>`, with the run id and `resumed` in its metadata.
 
-A [sub-agent's](#sub-agents) run, and each step of a
-[composition](#composition), never pauses. Under `DEFER` (its own or its
-parent's), a call its gate asks about is refused, as with no approver, and a
-call to a deferred tool is answered as not run.
+Each step of a [composition](#composition) never pauses. Under `DEFER` (its
+own or its composition's), a call its gate asks about is refused, as with no
+approver, and a call to a deferred tool is answered as not run. A
+[sub-agent's](#sub-agents) run pauses with its parent's: see
+[Sub-agents that pause](#sub-agents-that-pause).
 
 ### Resuming once
 
@@ -1702,6 +1706,109 @@ print(done.output, session.failed)  # Order 1042 has shipped. None
   on or its state was changed. Holding a run is best effort: if saving the
   session then fails, the run is logged as a warning and not held, and the
   run's own error is raised.
+
+### Sub-agents that pause
+
+A [sub-agent's](#sub-agents) run pauses where a run of its own would: on a
+call its gate asks about, when it has `approve=DEFER` or the ask would go up
+to an agent that has (neither it nor any agent in between has an approver),
+and on a call to a deferred tool once its gate has passed it. Its parent pauses with it. The
+parent's call to the agent tool waits, the parent answers the rest of the
+turn, and its run ends with `stop_reason="awaiting_approval"`, at any depth.
+A sub-agent with an approver of its own, or with `approve=False`, asks it or
+refuses, as before.
+
+```python
+from adapt_agent.core import GovernanceGate, ToolPolicy
+from adapt_agent.harness import DEFER, Agent, ScriptedProvider, tool
+from adapt_agent.harness.testing import call_tool, reply, tool_calls
+
+
+@tool
+def refund(order_id: str) -> str:
+    """Refund an order."""
+    return f"refunded {order_id}"
+
+
+clerk = Agent(
+    name="clerk",
+    model=ScriptedProvider(
+        [
+            tool_calls(call_tool("refund", {"order_id": "1042"}, id="call_1")),
+            reply("Refunded order 1042."),
+        ]
+    ),
+    tools=[refund],
+    gate=GovernanceGate(tool_policy=ToolPolicy(require_approval=["refund"])),
+)
+desk = Agent(
+    name="desk",
+    model=ScriptedProvider(
+        [
+            tool_calls(call_tool("clerk", {"input": "Refund order 1042"}, id="task_1")),
+            reply("Order 1042 is refunded."),
+        ]
+    ),
+    tools=[clerk.as_tool(description="Handles refunds.")],
+    approve=DEFER,
+)
+paused = desk.run("Refund order 1042")
+call = paused.pending[0]
+print(call.name, call.path, call.key)  # refund ('task_1',) task_1/call_1
+
+done = desk.resume(paused, decisions={call.key: True})
+print(done.output)  # Order 1042 is refunded.
+```
+
+- **Keys and paths.** The parent's `pending` re-reports each call its
+  sub-agent waits on, with the id of the parent's call that started the
+  sub-agent added at the front of its `path`; a sub-agent's sub-agent adds
+  one more (`("task_1", "task_2")`). The call's `key` is its path and its own
+  id joined with `/`, each part with `%` written as `%25` and `/` as `%2F`
+  first, so two calls never share a key; a call of the paused run itself,
+  whose id holds neither character, is named by its id alone.
+  `adapt_agent.harness.result.split_key` gives a key's parts back. Every
+  answer is checked against every waiting call, at every depth, before
+  anything runs: a key with the wrong path, or under another sub-agent's
+  call, raises `ValueError` as an unknown id does.
+- **The checkpoint.** The parent's checkpoint holds the sub-agent's paused
+  run inside its own, so it alone carries both on, in this process or in
+  another; the sub-agent's own `checkpoints=` store keeps nothing. In the
+  record, the parent's waiting call has `kind` `"nested"` and the sub-agent's
+  paused state under `"below"` (the checkpoint's `version` is still 1).
+  Resuming checks, at every depth, that the call names an agent tool of the
+  agent above, whose agent is the one that paused and offers the tools its
+  calls wait on.
+- **Carrying on.** A resumed parent carries the sub-agent's run on before its
+  next model call, with the answers whose keys lead there, as the same run
+  (the same run id). Several sub-agents that paused in one turn are carried
+  on in call order. The sub-agent runs under the parent as it is now: its
+  spend adds to the parent's, and its own budget and every budget above it
+  bound it; it has the resumed stretch's time (or less, if the agent tool has
+  a `timeout`), and the parent's approver, gate, observer and state, as a
+  sub-agent started then would. Its gate checks its approved calls again. A
+  limit the parent reaches first answers the call as a sub-agent that stopped
+  before finishing.
+- **Its answer** is the agent tool's result as any sub-agent's is: the
+  parent's `after_tool` hooks, result check and `max_tool_result_chars`
+  apply, the parent takes on the sub-agent's taint (kept in the checkpoint)
+  only once its result check passes the answer, and a sub-agent that does not
+  finish comes back as an error. If the sub-agent pauses again, so does the
+  parent.
+- **Around-hooks** wrap the sub-agent's first stretch, but cannot answer for
+  it once it pauses: the call waits even if a hook catches what `call_next`
+  raised. The resumed stretch is not wrapped.
+- **Streams.** A parent that streams pauses as a run of its own does: the
+  agent tool's call has a `ToolStarted` but no `ToolFinished`, and the
+  parent needs a checkpoint store if any sub-agent below it can pause (has
+  `DEFER` or a deferred tool), or if it has `DEFER` itself. A session's
+  streamed run needs none.
+- **Run logs and traces.** The parent's run log records each stretch as
+  usual, its `pending` entries with their `path`. A sub-agent with a run log
+  of its own records each of its stretches there, under its one run id,
+  with paths relative to it. Each stretch of the sub-agent's run has a trace
+  under the parent's `execute_tool` span for the call in that stretch:
+  `<run_id>-<n>` for the sub-agent's resumed stretches, as for any run.
 
 ---
 
@@ -2028,9 +2135,8 @@ The two runs are governed and measured as one:
   parent's, so it cannot get round its parent's policy by having none.
 - **Approvals.** A gate `ask` inside the sub-agent goes to its own approver,
   or to its parent's when it was given none. `approve=False` keeps it
-  refusing. A sub-agent's run cannot [pause](#pausing-and-resuming): under
-  `DEFER` an ask is refused, and a call to a deferred tool is answered as not
-  run.
+  refusing. Under `DEFER` above it, and for a call to a deferred tool, the
+  sub-agent's run [pauses with its parent's](#sub-agents-that-pause).
 - **State.** The sub-agent's run uses its parent's
   [state](#session-state) (`RunContext.state`), so the parent's policy rules
   hold inside it, and what its tools write there the parent's checks see.
@@ -2875,10 +2981,9 @@ all with the GenAI semantic conventions' attributes (Gemini's calls are
 
 Planned, and listed in the design's roadmap:
 
-- pausing and checkpoints through sub-agents and compositions: today a
-  sub-agent's run and a composition's steps cannot pause (an ask under
-  `DEFER` is refused, and a deferred tool is answered as not run), and a
-  composition keeps no checkpoints;
+- pausing and checkpoints through compositions: today a composition's steps
+  cannot pause (an ask under `DEFER` is refused, and a deferred tool is
+  answered as not run), and a composition keeps no checkpoints;
 - tuning a composition as one optimisation target through `AgentWorkflow`,
   in one call, as `agent.optimize()` tunes an agent;
 - the three-agent example;

@@ -234,7 +234,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `SessionBusyError` until `session.resume()` (or `aresume()`) carries the
     run on with the session's state as it is now, and moves on when the run
     ends. A streamed session run can pause without a checkpoint store.
-    Sub-agents and composition steps never pause.
+    Composition steps never pause.
+  - **Sub-agents pause with their parent.** A sub-agent's call to a deferred
+    tool waits, as a top-level run's does, and so does its ask when it would
+    go up to an agent with `DEFER`, at any depth: the parent's call to the
+    agent tool waits, the parent answers the rest of the turn and pauses, and
+    `RunResult.pending` re-reports the sub-agent's calls with the parent's
+    call id added to their `path`.
+    `decisions=` and `results=` name calls by `PendingCall.key` (the path and
+    the call's id joined with `/`, escaped), and are checked against every
+    waiting call before anything runs. The parent's checkpoint holds the
+    sub-agent's paused run (a waiting call of kind `"nested"`, with the run
+    under `"below"`; still version 1). On resume the sub-agent carries on as
+    the same run under the parent as it is then: its spend counts against
+    every budget above it, its gate checks its approved calls again, and its
+    answer passes the parent's `after_tool` hooks, result check and taint
+    rules as any sub-agent's does. A sub-agent with its own approver, or with
+    `approve=False`, asks or refuses as before.
   - **Run hooks, context providers and memory.** `Hooks` gains `before_run`,
     whose replacement input the gate's input check then screens, and
     `after_run`, given a copy of the result (without withheld text) once the

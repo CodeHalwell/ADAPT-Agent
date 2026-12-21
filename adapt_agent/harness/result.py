@@ -121,7 +121,9 @@ class PendingCall:
     """A tool call a paused run is waiting on (see :mod:`adapt_agent.harness.resume`).
 
     Attributes:
-        id: The call's id: what ``decisions=`` or ``results=`` names it by.
+        id: The call's own id, as the model wrote it. ``decisions=`` and
+            ``results=`` name the call by :attr:`key`, which for a call of the
+            paused run itself is this id (escaped, see :func:`pending_key`).
         name: The tool's name.
         arguments: The arguments the gate checked (after any ``before_tool``
             hooks), as JSON data. A call approved on resume is checked again

@@ -41,6 +41,7 @@ from adapt_agent.harness.stores import Store
 from adapt_agent.harness.subagents import (
     AgentTool,
     agent_tool,
+    below,
     check_tree,
     models_below,
     sub_agents,
@@ -159,9 +160,11 @@ class Agent:
             :data:`~adapt_agent.harness.resume.DEFER` to pause the run until a
             person decides (see :mod:`adapt_agent.harness.resume`). Run as a
             sub-agent, an agent left at ``None`` asks its parent's approver,
-            and as a composition's step, the composition's; ``False`` keeps
-            refusing. A sub-agent's run, or a step's, never pauses, so under
-            ``DEFER`` its asks are refused.
+            or waits as under ``DEFER`` when its parent defers and has no
+            approver; as a composition's step, it asks the composition's.
+            ``False`` keeps refusing. A sub-agent's run pauses with its
+            parent's (the parent's call that started it waits); a step's never
+            pauses, so under ``DEFER`` its asks are refused.
         on_block: ``"continue"`` (the default) tells the model a call was
             refused or a result withheld, and lets it choose another route;
             ``"raise"`` ends the run with
@@ -185,8 +188,9 @@ class Agent:
             run keeps its state in, under ``"checkpoints/<run_id>"``, at each
             turn boundary and when it pauses, so that :meth:`resume` can carry
             it on (see :mod:`adapt_agent.harness.resume`). Only a top-level
-            run keeps them: none are kept for a run as a sub-agent or a
-            composition's step. ``None`` (the default): none are kept.
+            run keeps them: none are kept for a run as a sub-agent (its
+            parent's checkpoint holds it when it pauses) or a composition's
+            step. ``None`` (the default): none are kept.
         retry: A :class:`~adapt_agent.optimization.retry.RetryPolicy` for model
             calls: an error it calls transient (a rate limit, an overloaded or
             unreachable server) is retried with its backoff. ``None`` (the
@@ -564,11 +568,12 @@ class Agent:
         cancels the run. Errors are raised from the loop, as :meth:`arun`
         raises them. ``history`` and ``deps`` are as for :meth:`run`.
 
-        A run that can pause (``approve=DEFER``, or a deferred tool) streams
-        only with a :attr:`checkpoints` store: the paused result a stream
-        yields carries no checkpoint, which holds what the gate kept from
-        view, so :meth:`resume` finds the paused state in the store by the
-        run's id. A call that waits gets no ``ToolFinished`` in that stream.
+        A run that can pause (``approve=DEFER``, or a deferred tool, in the
+        agent or in a sub-agent below it) streams only with a
+        :attr:`checkpoints` store: the paused result a stream yields carries
+        no checkpoint, which holds what the gate kept from view, so
+        :meth:`resume` finds the paused state in the store by the run's id. A
+        call that waits gets no ``ToolFinished`` in that stream.
 
         Raises:
             ValueError: The agent can pause and has no checkpoint store.
@@ -615,13 +620,11 @@ class Agent:
         checkpoint store: the paused result a stream yields carries no
         checkpoint (it holds what the gate kept from view), so a resume finds
         the paused state in the store."""
-        if self.checkpoints is None and (
-            self.approve is DEFER or any(item.deferred for item in self.run_tools())
-        ):
+        if self.checkpoints is None and self._can_pause():
             raise ValueError(
                 f"agent {self.name!r} can pause for a person (approve=DEFER or a deferred "
-                "tool), so it streams only with a checkpoint store to resume from: pass "
-                "checkpoints="
+                "tool, its own or a sub-agent's), so it streams only with a checkpoint store "
+                "to resume from: pass checkpoints="
             )
 
     def resume(
@@ -763,6 +766,15 @@ class Agent:
         return agent_tool(self, name=name, description=description)
 
     # -- what the loop reads ----------------------------------------------------
+
+    def _can_pause(self) -> bool:
+        """Whether a top-level run of this agent can pause for a person: it,
+        or a sub-agent below it at any depth, has ``approve=DEFER`` or a
+        deferred tool (a sub-agent's run pauses with its parent's)."""
+        return any(
+            each.approve is DEFER or any(item.deferred for item in each.run_tools())
+            for each in (self, *below(self.run_tools()))
+        )
 
     @property
     def approver(self) -> Approver | None:
