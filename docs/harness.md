@@ -1305,6 +1305,12 @@ run, in this process or in another one. The same mechanism serves a call that
 needs a person's approval, a tool a person answers, and a run that failed
 part-way.
 
+[`examples/23_harness_pause_resume.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/23_harness_pause_resume.py)
+runs it offline: a run that pauses with its checkpoint in an `SQLiteStore`, a
+new `Agent` that loads it and carries it on with answers keyed by
+`PendingCall.key`, and a session in the store that holds its paused run until
+`Session.resume`.
+
 ### Waiting for approval
 
 With `approve=DEFER`, a call the gate says needs approval is not run: it
@@ -2463,6 +2469,11 @@ print([(step.agent, step.stop_reason) for step in result.steps])
 # [('triage', 'handoff'), ('billing', 'end_turn')]
 ```
 
+[`examples/22_harness_composition.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/22_harness_composition.py)
+runs three agents as one, offline: a handoff a `ToolPolicy` denies, with the
+agent carrying on to another target, the run's one trace with each agent's run
+under it, and its one budget.
+
 Each runner takes `name=` (the composition's own name, which its agents'
 names must differ from, as must each other's) and the options an `Agent`
 takes under the same names: `budget=`, `max_seconds=`, `gate=`, `approve=`,
@@ -3198,6 +3209,5 @@ all with the GenAI semantic conventions' attributes (Gemini's calls are
 
 Planned, and listed in the design's roadmap:
 
-- the three-agent example;
 - streaming a composition, with run logs of its own;
 - compositions nested as steps of other compositions.

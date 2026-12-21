@@ -346,6 +346,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `evaluate_agent`, an optimiser or an `AgentWorkflow` step: it raises the
     new `RunPausedError`, and its row counts as failed, never retried or
     excused.
+  - **Examples for composition and pausing.**
+    `examples/22_harness_composition.py` runs three agents as one with
+    `handoff`: a transfer a `ToolPolicy` denies, after which the agent hands
+    the case to another desk, the run's one trace with each agent's run under
+    it, and its one budget. `examples/23_harness_pause_resume.py` pauses a run
+    for an approval and a deferred tool, with its checkpoint in an
+    `SQLiteStore`, carries it on from a new `Agent` with answers keyed by
+    `PendingCall.key`, and resumes a paused run that a session in the same
+    store holds. Both run offline on scripted models.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,
