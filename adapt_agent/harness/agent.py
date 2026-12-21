@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import copy
 import dataclasses
 import os
 import warnings
@@ -28,7 +29,7 @@ from adapt_agent.harness.context import request_settings as context_settings
 from adapt_agent.harness.context_providers import ContextProvider, as_providers, provider_tools
 from adapt_agent.harness.events import Event
 from adapt_agent.harness.hooks import Hooks, as_hooks
-from adapt_agent.harness.mcp import MCPServer, usable_name
+from adapt_agent.harness.mcp import MCPServer
 from adapt_agent.harness.mcp import tool_name as mcp_tool_name
 from adapt_agent.harness.output import FINAL_RESULT, OutputValidator, as_validators, output_schema
 from adapt_agent.harness.result import RunResult
@@ -36,7 +37,15 @@ from adapt_agent.harness.resume import DEFER, Checkpoint, _Defer, checkpoint_key
 from adapt_agent.harness.run_context import RunContext
 from adapt_agent.harness.runlog import RunLog
 from adapt_agent.harness.session import Session
-from adapt_agent.harness.skills import LOAD_SKILL, SkillSource, as_skills, skill_tool, skills_prompt
+from adapt_agent.harness.skills import (
+    LOAD_SKILL,
+    SkillLibrary,
+    SkillSource,
+    skill_tool,
+    skills_prompt,
+    split_skills,
+)
+from adapt_agent.harness.sources import ToolSource, usable_name
 from adapt_agent.harness.stores import Store
 from adapt_agent.harness.subagents import (
     AgentTool,
@@ -58,6 +67,7 @@ from adapt_agent.optimization.providers import (
     get_provider,
 )
 from adapt_agent.optimization.retry import RetryPolicy
+from adapt_agent.skills import Skill
 
 _T = TypeVar("_T")
 
@@ -108,13 +118,18 @@ class Agent:
             until ``<name>.tools`` switches it on (see :meth:`parameters`). An
             :class:`~adapt_agent.harness.mcp.MCPServer` here adds that
             server's tools, loaded at the start of each run (see
-            :mod:`adapt_agent.harness.mcp`), and another agent's
+            :mod:`adapt_agent.harness.mcp`), a
+            :class:`~adapt_agent.harness.dotfetch.DotFetchTools` adds the
+            tools of a dotfetch registry that fit the run's input (see
+            :mod:`adapt_agent.harness.dotfetch`), and another agent's
             :meth:`as_tool` adds that agent as a sub-agent (see
             :mod:`adapt_agent.harness.subagents`).
         skills: Skills the model may read (see :mod:`adapt_agent.harness.skills`):
             :class:`~adapt_agent.skills.Skill` objects, or paths to a skill's
             directory or a directory of skills. Their descriptions go into the
-            system prompt and the agent gets a ``load_skill`` tool.
+            system prompt and the agent gets a ``load_skill`` tool. A
+            :class:`~adapt_agent.harness.dotfetch.DotFetchSkills` adds, for
+            each run, the skills of a dotfetch registry that fit its input.
         context_providers: :class:`~adapt_agent.harness.context_providers.ContextProvider`
             objects (see :mod:`adapt_agent.harness.context_providers`), such as
             a :class:`~adapt_agent.harness.memory.Memory`, run in order. Their
@@ -263,8 +278,8 @@ class Agent:
         system_prompt: str = "",
         instructions: Instructions | None = None,
         few_shot: str | Iterable[Message | Mapping[str, Any]] = (),
-        tools: Iterable[Tool | MCPServer | Callable[..., Any]] = (),
-        skills: Iterable[SkillSource] = (),
+        tools: Iterable[Tool | ToolSource | Callable[..., Any]] = (),
+        skills: Iterable[SkillSource | SkillLibrary] = (),
         context_providers: Iterable[ContextProvider] = (),
         output_type: Any = None,
         output_validators: Iterable[OutputValidator] = (),
@@ -324,7 +339,8 @@ class Agent:
         self.system_prompt = system_prompt
         #: Called at the start of each run for text to add to the system prompt.
         self.instructions = instructions
-        toolbox, servers = collect_tools(tools, providers, typed=output_type is not None)
+        toolbox, sources = collect_tools(tools, providers, typed=output_type is not None)
+        servers = {s.name: s for s in sources if isinstance(s, MCPServer)}
         #: The context providers, in order.
         self.context_providers: tuple[ContextProvider, ...] = providers
         #: Every tool the agent was given, its pool included; :attr:`tools` are those runs offer.
@@ -335,6 +351,8 @@ class Agent:
         check_tree(self)
         #: The MCP servers runs load tools from, each allowlist cut to what ``<name>.tools`` chose.
         self.mcp_servers: tuple[MCPServer, ...] = tuple(servers.values())
+        #: Where else runs load tools from (a ``DotFetchTools``): the agent's own copies.
+        self.tool_sources: tuple[ToolSource, ...] = own_sources(sources, providers)
         # The servers as given, whose allowlists bound what <name>.tools chooses.
         self._declared_servers: dict[str, MCPServer] = dict(servers)
         # Each allowlisted MCP tool, by its name in a run, as (server, the server's name for it).
@@ -343,16 +361,16 @@ class Agent:
         self.mcp_descriptions: dict[str, str] = {}
         # The order <name>.tools was last written in: own and MCP tools are held apart.
         self._tool_order: list[str] = []
-        skillbox = as_skills(skills)
-        if skillbox and LOAD_SKILL in toolbox:
-            raise ValueError(f"a tool is named {LOAD_SKILL!r}, the name of the skill tool")
+        skillbox, libraries = split_skills(skills, taken=toolbox)
         #: Every skill the agent was given; :attr:`skills` is the active subset.
         self.skillbox = skillbox
         self.skills = list(skillbox.values())
+        #: Where runs find more skills (a ``DotFetchSkills``).
+        self.skill_sources: tuple[SkillLibrary, ...] = libraries
         # A gate made for an agent given none, which a sub-agent's run swaps for its parent's.
         self.gate: GovernanceGate = gate if gate is not None else GovernanceGate(agent_id=name)
         self._default_gate = None if gate is not None else self.gate
-        if skillbox:
+        if skillbox or libraries:
             warn_if_refused(self.gate, LOAD_SKILL)
         self.approve = approve
         self.observer = observer
@@ -418,9 +436,11 @@ class Agent:
     def __repr__(self) -> str:
         skills = f", skills={[s.name for s in self.skills]!r}" if self.skills else ""
         servers = f", mcp={[s.name for s in self.mcp_servers]!r}" if self.mcp_servers else ""
+        found = [s.name for s in (*self.tool_sources, *self.skill_sources)]
+        sources = f", sources={found!r}" if found else ""
         return (
             f"Agent(name={self.name!r}, model={self.model_id!r}, "
-            f"tools={[t.name for t in self.tools]!r}{skills}{servers})"
+            f"tools={[t.name for t in self.tools]!r}{skills}{servers}{sources})"
         )
 
     # -- running ----------------------------------------------------------------
@@ -740,7 +760,9 @@ class Agent:
     def run_tools(self) -> list[Tool]:
         """The tools offered in a run: :attr:`tools` (never a pooled tool not
         switched on), and ``load_skill`` when the agent has skills. The tools
-        of :meth:`run_servers` join them at the run's start."""
+        of :meth:`run_servers` and of the :attr:`tool_sources` join them at the
+        run's start, as does ``load_skill`` when a run finds skills in the
+        :attr:`skill_sources`."""
         return [*self.tools, skill_tool(self.skills)] if self.skills else list(self.tools)
 
     def run_servers(self) -> list[MCPServer]:
@@ -750,10 +772,13 @@ class Agent:
 
     def run_tool_names(self) -> list[str]:
         """The names of the tools a run may offer, as known before it starts:
-        those of :meth:`run_tools`, then each allowlisted MCP tool of
-        :meth:`run_servers`. A server with no allowlist adds its tools only
-        when they load."""
+        those of :meth:`run_tools`, then ``load_skill`` for an agent whose
+        runs only find skills, then each allowlisted MCP tool of
+        :meth:`run_servers`. A server with no allowlist, or another source,
+        adds its tools only when they load."""
         names = [t.name for t in self.run_tools()]
+        if self.skill_sources and LOAD_SKILL not in names:
+            names.append(LOAD_SKILL)
         for server in self.run_servers():
             names.extend(
                 name
@@ -762,14 +787,15 @@ class Agent:
             )
         return names
 
-    def system_text(self) -> str | None:
-        """The system prompt sent: :attr:`system_prompt`, the skills section,
-        and a text block of examples. A run adds the text :attr:`instructions`
-        returns for it after all of these, then the text of each of the
+    def system_text(self, found: Sequence[Skill] = ()) -> str | None:
+        """The system prompt sent: :attr:`system_prompt`, the skills section
+        (with those a run ``found`` in the :attr:`skill_sources`), and a text
+        block of examples. A run adds the text :attr:`instructions` returns for
+        it after all of these, then the text of each of the
         :attr:`context_providers`."""
         parts = [self.system_prompt] if self.system_prompt else []
-        if self.skills:
-            parts.append(skills_prompt(self.skills))
+        if self.skills or found:
+            parts.append(skills_prompt([*self.skills, *found]))
         if isinstance(self.few_shot, str) and self.few_shot.strip():
             parts.append(self.few_shot)
         return "\n\n".join(parts) or None
@@ -978,6 +1004,8 @@ class Agent:
           settings its :meth:`~adapt_agent.harness.context_providers.ContextProvider.parameters`
           declares, bound to the provider's own fields (its tools'
           descriptions are among the tools' above);
+        * ``<name>.dotfetch.limit`` and ``<name>.dotfetch.threshold`` when the
+          agent has a :class:`~adapt_agent.harness.dotfetch.DotFetchTools`;
         * ``<name>.agent.<child>.*`` for each sub-agent (see :meth:`as_tool`):
           the child's own parameters, bound to the child's fields, so one
           search tunes both.
@@ -1071,6 +1099,8 @@ class Agent:
             )
         for context_provider in self.context_providers:
             params.extend(context_provider.parameters(f"{name}.{context_provider.name}"))
+        for source in self.tool_sources:
+            params.extend(source.parameters(f"{name}.{source.name}"))
         for child in sub_agents(self.toolbox.values()):
             params.extend(child_parameters(child, f"{name}.agent.{child.name}"))
         for param in params:
@@ -1438,25 +1468,26 @@ def output_checks(
 
 
 def collect_tools(
-    tools: Iterable[Tool | MCPServer | Callable[..., Any]],
+    tools: Iterable[Tool | ToolSource | Callable[..., Any]],
     providers: Iterable[ContextProvider],
     *,
     typed: bool,
-) -> tuple[dict[str, Tool], dict[str, MCPServer]]:
+) -> tuple[dict[str, Tool], list[ToolSource]]:
     """The agent's own copies of ``tools`` and of the context providers'
-    tools, by name, and the MCP servers among ``tools``, by name.
+    tools, by name, and the sources of tools (MCP servers, say) among
+    ``tools``.
 
-    Two tools, or two servers, with one name are refused, and so is an Agent
+    Two tools, or two sources, with one name are refused, and so is an Agent
     (its :meth:`~Agent.as_tool` is the tool). For a ``typed`` answer, so is
     a tool named as the tool the answer is given through.
     """
     toolbox: dict[str, Tool] = {}
-    servers: dict[str, MCPServer] = {}
+    sources: dict[str, ToolSource] = {}
     for item in tools:
-        if isinstance(item, MCPServer):
-            if item.name in servers:
-                raise ValueError(f"two MCP servers are named {item.name!r}")
-            servers[item.name] = item
+        if isinstance(item, ToolSource):
+            if item.prefix in sources:
+                raise ValueError(f"two {item.kind}s are named {item.name!r}")
+            sources[item.prefix] = item
         elif isinstance(item, Agent):
             raise TypeError(
                 f"agent {item.name!r} is an Agent, not a tool; pass {item.name}.as_tool() "
@@ -1471,7 +1502,24 @@ def collect_tools(
             f"a tool is named {FINAL_RESULT!r}, the name of the tool a typed answer is given "
             "through"
         )
-    return toolbox, servers
+    return toolbox, list(sources.values())
+
+
+def own_sources(
+    sources: Iterable[ToolSource], providers: Iterable[ContextProvider]
+) -> tuple[ToolSource, ...]:
+    """The agent's own copies of the ``sources`` other than its MCP servers,
+    so tuning one agent's leaves another's alone. One named as a context
+    provider is refused, since their parameters would share names."""
+    own = [copy.copy(source) for source in sources if not isinstance(source, MCPServer)]
+    taken = {provider.name for provider in providers}
+    for source in own:
+        if source.name in taken:
+            raise ValueError(
+                f"a context provider cannot be named {source.name!r}: the agent has parameters "
+                "of its own under that name"
+            )
+    return tuple(own)
 
 
 def add_copy(toolbox: dict[str, Tool], item: Tool) -> None:

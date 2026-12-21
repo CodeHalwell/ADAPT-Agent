@@ -144,7 +144,7 @@ from adapt_agent.harness.composition_resume import (
 )
 from adapt_agent.harness.control import EXIT_LOOP, ControlTool, exit_tool, transfer_tool
 from adapt_agent.harness.loop import _Resuming, _Run, as_text
-from adapt_agent.harness.result import GateVerdict, RunResult, Summary
+from adapt_agent.harness.result import GateVerdict, Retrieval, RunResult, Summary
 from adapt_agent.harness.resume import AWAITING_APPROVAL, DEFER, _Defer, checkpoint_key, claim
 from adapt_agent.harness.stores import Store
 from adapt_agent.harness.subagents import FINISHED, ParentRun, models_of
@@ -190,6 +190,8 @@ class CompositionResult(RunResult):
       composition's own limit stopped it between steps.
     * ``trajectory``, ``decisions`` and ``summaries``: every step's, in the
       order of :attr:`steps`; ``trajectory.steps`` counts every model call.
+    * ``tools_offered``, ``retrieval``: every step's, in the same order, each
+      tool named once.
     * ``usage``, ``cost_usd``: the composition's spend, every step's included.
     * ``fallback_calls``: summed over the steps.
     * ``taint_level``, ``taint_sources``: every source any step read.
@@ -1599,12 +1601,16 @@ class _CompositionRun:
         turns = 0
         decisions: list[GateVerdict] = []
         summaries: list[Summary] = []
+        offered: dict[str, None] = {}
+        retrieval: list[Retrieval] = []
         read = Taint()
         read.add(*self.carried)  # what the run had read before it was resumed
         for result in ending.results:
             calls.extend(result.trajectory.tool_calls)
             turns += result.trajectory.steps or 0
             decisions.extend(result.decisions)
+            offered.update(dict.fromkeys(result.tools_offered))
+            retrieval.extend(result.retrieval)
             summaries.extend(result.summaries)
             read.add(*carried(result))
         level, sources = read.carried()
@@ -1629,6 +1635,8 @@ class _CompositionRun:
             taint_sources=sources,
             pending=() if checkpoint is None else checkpoint.pending,
             checkpoint=checkpoint,
+            tools_offered=tuple(offered),
+            retrieval=tuple(retrieval),
             # A paused step's checkpoint is the composition's to carry on.
             steps=[dataclasses.replace(result, checkpoint=None) for result in ending.results],
             kind=self.composition.kind,

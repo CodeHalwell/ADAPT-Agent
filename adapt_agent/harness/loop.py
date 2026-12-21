@@ -178,7 +178,6 @@ from adapt_agent.harness.hooks import (
 )
 from adapt_agent.harness.mcp import PREFIX as MCP_PREFIX
 from adapt_agent.harness.mcp import connections as mcp_connections
-from adapt_agent.harness.mcp import open_toolsets
 from adapt_agent.harness.output import (
     ACCEPTED,
     FINAL_RESULT,
@@ -195,6 +194,7 @@ from adapt_agent.harness.result import (
     DEFERRED,
     GateVerdict,
     PendingCall,
+    Retrieval,
     RunResult,
     Summary,
 )
@@ -217,6 +217,8 @@ from adapt_agent.harness.resume import (
 )
 from adapt_agent.harness.run_context import RunContext
 from adapt_agent.harness.runlog import error_record
+from adapt_agent.harness.skills import skill_tool
+from adapt_agent.harness.sources import Opening, open_toolsets
 from adapt_agent.harness.stores import json_copy
 from adapt_agent.harness.subagents import (
     MAX_DEPTH,
@@ -228,7 +230,7 @@ from adapt_agent.harness.subagents import (
 )
 from adapt_agent.harness.subagents import answer as sub_answer
 from adapt_agent.harness.taint import Carried, Taint, from_history
-from adapt_agent.harness.tools import Tool, render_result
+from adapt_agent.harness.tools import Tool, ToolFailed, render_result
 from adapt_agent.integrations._common import end_trace_error, error_summary, gate_view
 from adapt_agent.optimization.extractors import ToolCall, Trajectory
 from adapt_agent.optimization.pricing import usage_cost
@@ -743,6 +745,8 @@ class _Run:
         self.calls: list[ToolCall] = []
         # The places in ``calls`` of the calls that did not run.
         self._unran: set[int] = set()
+        # The calls approved, by id(call): each is held here, so its id stays its own.
+        self._approvals: dict[int, ToolUseBlock] = {}
         self.decisions: list[GateVerdict] = []
         self.turns = 0
         self.processed = 0
@@ -854,8 +858,8 @@ class _Run:
         switched on, say) is answered as a call to an unknown tool. A
         composition's tools for its step (see :mod:`adapt_agent.harness.control`)
         are checked by the gate like any call, then handled here, never run.
-        The MCP servers' tools join once the run has connected to them, each
-        with the agent's own description for it if it has one.
+        The tools of the agent's sources (its MCP servers, say) join once the
+        input has passed the gate (see :meth:`_load_tools`).
         """
         self.tools: dict[str, Tool] = {t.name: t for t in offered}
         for control in controls:
@@ -872,7 +876,13 @@ class _Run:
         self.exit_requested = False
         self.servers = agent.run_servers()
         self.mcp_descriptions = dict(agent.mcp_descriptions)
-        # The tools the run may offer, as known before any server is reached.
+        self.sources = (*self.servers, *agent.tool_sources)
+        self.skill_sources = agent.skill_sources
+        #: The run's input as text, which a source may choose by; set once the gate has passed it.
+        self.query = ""
+        #: What each source that chooses for each run chose for this one, when it started.
+        self.retrieval: tuple[Retrieval, ...] = ()
+        # The tools the run may offer, as known before any source is asked.
         self.declared_tools = [*agent.run_tool_names(), *(c.name for c in controls)]
         self.system = agent.system_text()
         self.context_providers = agent.context_providers
@@ -1054,6 +1064,8 @@ class _Run:
             checkpoint=checkpoint,
             dry_run=self.dry_run,
             planned=tuple(self.planned),
+            tools_offered=tuple(self.tools),
+            retrieval=self.retrieval,
         )
 
     async def _turns(
@@ -1084,12 +1096,16 @@ class _Run:
                 return before
         else:
             history = await self._begin_resumed()
+        earlier = None if self._resuming is None else self.retrieval
+        opening = Opening(connections, self.query, self.agent.name, earlier)
         try:
+            if self.skill_sources:
+                await self._by_deadline(self._load_skills(opening))
             await self._by_deadline(self._instruct(history))
             if self.context_providers:
                 await self._by_deadline(self._provide(history))
-            if self.servers:
-                await self._by_deadline(self._open_mcp(connections))
+            if self.sources:
+                await self._by_deadline(self._load_tools(opening))
         except _DeadlineReached:
             self._close_paused(_LIMIT_REASONS["timeout"])
             return self._last_text, "timeout"
@@ -1244,7 +1260,8 @@ class _Run:
         await self.gate.areview_input(
             screened_input(history, input_data), state=self._state(0, history)
         )
-        user = Message.user(as_text(input_data))
+        self.query = as_text(input_data)
+        user = Message.user(self.query)
         examples = agent.example_messages()
         if history:
             # A session's history already starts with the examples, if it has them.
@@ -1252,7 +1269,7 @@ class _Run:
             examples = []
         else:
             self._kept = len(examples)
-        # Set before the instructions and MCP tools load, so a run cut short then still returns it.
+        # Set before the sources are asked, so a run cut short then still returns it.
         self.messages = [*examples, *history, user]
         return None
 
@@ -1293,17 +1310,19 @@ class _Run:
     def _trusted(self, name: str) -> bool:
         """Whether a result of the tool ``name``, in a history whose
         provenance is unknown, can be taken as trusted: only one from a tool
-        this agent has and does not mark untrusted (an MCP tool by its
-        server's mark; an agent tool by whether its agent can read untrusted
-        content), or the answer to the harness's own ``final_result``."""
+        this agent has and does not mark untrusted (one from a source, such as
+        an MCP server, by what the source says; an agent tool by whether its
+        agent can read untrusted content), or the answer to the harness's own
+        ``final_result``."""
         tool = self.tools.get(name) or self.agent.toolbox.get(name)
         if tool is not None:
             return not taints(tool)
         if name == FINAL_RESULT:
             return self.typed is not None
-        for server in self.agent.mcp_servers:
-            if name.startswith(f"{MCP_PREFIX}{server.name}__"):
-                return not server.untrusted
+        agent = self.agent
+        for source in (*agent.mcp_servers, *agent.tool_sources, *agent.skill_sources):
+            if source.offers(name):
+                return source.trusts(name)
         return False
 
     async def _instruct(self, history: Sequence[Message]) -> None:
@@ -1381,37 +1400,76 @@ class _Run:
         if hooks:
             await run_after_run(hooks, self._run_hook_ctx(shown.messages), shown)
 
-    async def _open_mcp(self, connections: contextlib.AsyncExitStack) -> None:
-        """Load the agent's MCP tools (see :mod:`adapt_agent.harness.mcp`).
+    async def _load_skills(self, opening: Opening) -> None:
+        """Load the skills the agent's skill sources have for the run: they
+        join the agent's own in the system prompt and in ``load_skill``,
+        before the instructions' text is added to the first."""
+        found, verdicts = await open_toolsets(
+            self.skill_sources,
+            opening,
+            self.gate,
+            taken=[skill.name for skill in self.agent.skills],
+            on_block=self.agent.on_block,
+        )
+        self.decisions.extend(verdicts)
+        self._note_retrievals(opening)
+        if found:
+            self.system = self.agent.system_text(found)
+            self._offer([skill_tool([*self.agent.skills, *found])])
 
-        The servers' connections join ``connections``. Each tool is screened
-        by the gate's input check, on what the server sent, before it is
-        offered; the verdicts that found something open the run's decisions.
-        A tool that passes is then offered with the agent's own description
-        for it, if it has one (your text, as your own tools' descriptions are).
-        The tool set is fixed from here on, and the trace notes it.
+    async def _load_tools(self, opening: Opening) -> None:
+        """Load the tools the agent's sources have for the run (see
+        :mod:`adapt_agent.harness.sources`).
+
+        An MCP server's connection joins ``opening``'s. Each tool is screened
+        by the gate's input check, on what its source sent, before it is
+        offered; the verdicts that found something are among the run's first
+        decisions. An MCP tool that passes is then offered with the agent's
+        own description for it, if it has one (your text, as your own tools'
+        descriptions are). The tool set is fixed from here on, and the trace
+        notes it.
         """
         tools, verdicts = await open_toolsets(
-            self.servers,
-            connections,
-            self.gate,
-            taken=self.tools,
-            on_block=self.agent.on_block,
+            self.sources, opening, self.gate, taken=self.tools, on_block=self.agent.on_block
         )
         self.decisions.extend(verdicts)
         for item in tools:
             text = self.mcp_descriptions.get(item.name)
             if text:
                 item.description = text
-            self.tools[item.name] = item
-        self.specs = (*self.specs, *(item.spec() for item in tools))
-        if self.observer is not None:
-            names = [item.name for item in tools]
+        self._offer(tools)
+        if self.observer is not None and self.servers:
+            names = [item.name for item in tools if item.name.startswith(MCP_PREFIX)]
             self.observer.log_event(
                 self.trace_id,
                 "mcp_tools",
                 f"{len(names)} MCP tool(s) loaded",
                 metadata={"tools": names},
+            )
+        self._note_retrievals(opening)
+
+    def _offer(self, tools: Sequence[Tool]) -> None:
+        """Offer ``tools`` too, each in place of any tool with its name."""
+        self.tools.update((item.name, item) for item in tools)
+        added = {item.name: item.spec() for item in tools}
+        kept = [added.pop(spec.name, spec) for spec in self.specs]
+        self.specs = (*kept, *added.values())
+
+    def _note_retrievals(self, opening: Opening) -> None:
+        """Keep what each source chose for the run, and note it in the trace.
+        A resumed run keeps what they chose when it started."""
+        chosen, opening.retrievals = opening.retrievals, []
+        self.retrieval += tuple(chosen)
+        if self.observer is None:
+            return
+        for each in chosen:
+            told = {**each.to_dict(), "offered": [item.name for item in each.offered]}
+            told["scores"] = [item.score for item in each.offered]
+            self.observer.log_event(
+                self.trace_id,
+                "retrieval",
+                f"{len(each.offered)} offered from {each.source}",
+                metadata={key: value for key, value in told.items() if value is not None},
             )
 
     async def _call_model(
@@ -2177,8 +2235,8 @@ class _Run:
             raise failed.error  # noqa: B904 - the wrapper's own error, as it raised it
         except _SubAgentPaused:
             pass  # the call waits: see below
-        except SubAgentStopped as stopped:  # the harness's own words, none of the child's
-            outcome = self._error(call, str(stopped), ran=True)
+        except ToolFailed as failure:  # the harness's own words, a stopped sub-agent's included
+            outcome = self._error(call, str(failure), ran=True)
         except _TIMEOUTS as exc:
             if tool.timeout is None:
                 outcome = self._error(
@@ -2286,7 +2344,7 @@ class _Run:
         context."""
         if isinstance(tool, AgentTool):
             return self._sub_run(call, tool, kwargs, span)
-        return tool.ainvoke(kwargs, self._run_context())
+        return tool.ainvoke(kwargs, self._run_context(approved=id(call) in self._approvals))
 
     async def _sub_run(
         self, call: ToolUseBlock, tool: AgentTool, kwargs: dict[str, Any], span: Any
@@ -2523,6 +2581,8 @@ class _Run:
         if asks and self.defer:
             return self._wait(call, APPROVAL, decision, place)
         approved = asks and await self._approved(decision, call)
+        if approved:
+            self._approvals[id(call)] = call
         self._record(GateVerdict("call", call.id, decision, approved), place)
         return (
             None if approved else self._refuse(call, not_approved(call, decision), decision.threats)
@@ -2713,6 +2773,7 @@ class _Run:
         self._given = resuming.given
         self._answers_below = resuming.below
         self._kept_record = resuming.record
+        self.retrieval = state.retrieval
 
     def _restored(self) -> list[Message]:
         """The history a resumed run starts from, as the gate's input check
@@ -2766,6 +2827,7 @@ class _Run:
                 state=self.state,
                 paused=paused,
                 origin=None if self.origin is None else self.origin.digest,
+                retrieval=self.retrieval,
             )
         )
 
@@ -2999,7 +3061,7 @@ class _Run:
         call = waiting.call
         with self._tool_span(call) as span:
             tool = self.tools.get(call.name)
-            if tool is None:  # an MCP tool its server no longer offers
+            if tool is None:  # one its source (an MCP server, say) no longer has
                 if waiting.kind == APPROVAL:
                     self._record_unapproved(waiting)
                 return self._unknown(call)
@@ -3031,6 +3093,7 @@ class _Run:
         if not self._decided[call.id]:
             asked = self._record_unapproved(waiting)
             return self._refuse(call, not_approved(call, asked), asked.threats)
+        self._approvals[id(call)] = call
         kwargs, problems = tool.prepare(call.arguments)
         if kwargs is None:
             return self._invalid(call, problems)
@@ -3151,10 +3214,10 @@ class _Run:
         messages for ``after_run``."""
         return dataclasses.replace(self._ctx(), messages=copy.deepcopy(tuple(messages)))
 
-    def _run_context(self) -> RunContext[Any]:
+    def _run_context(self, approved: bool = False) -> RunContext[Any]:
         """Where the run is, for a tool or the instructions: the deps and the
         run's state by reference, and a copy of the usage, so changing it
-        changes nothing."""
+        changes nothing. ``approved`` is for a tool whose call was approved."""
         return RunContext(
             deps=self.deps,
             run_id=self.run_id,
@@ -3164,6 +3227,7 @@ class _Run:
             cost_usd=self.spend.cost,
             state=self.state,
             dry_run=self.dry_run,
+            approved=approved,
         )
 
     def _state(

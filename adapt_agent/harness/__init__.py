@@ -45,6 +45,7 @@ from adapt_agent.harness.composition import (
 from adapt_agent.harness.composition_resume import CompositionCheckpoint
 from adapt_agent.harness.context import ClearToolResults, ServerCompaction, Summarize
 from adapt_agent.harness.context_providers import ContextProvider
+from adapt_agent.harness.dotfetch import DotFetchError, DotFetchSkills, DotFetchTools
 from adapt_agent.harness.events import (
     Event,
     RunFinished,
@@ -59,7 +60,14 @@ from adapt_agent.harness.loop import WITHHELD
 from adapt_agent.harness.mcp import MCPServer, MCPServerError
 from adapt_agent.harness.memory import Memory
 from adapt_agent.harness.output import RetryOutput
-from adapt_agent.harness.result import GateVerdict, PendingCall, RunResult, Summary
+from adapt_agent.harness.result import (
+    GateVerdict,
+    Offered,
+    PendingCall,
+    Retrieval,
+    RunResult,
+    Summary,
+)
 from adapt_agent.harness.resume import DEFER, Checkpoint
 from adapt_agent.harness.run_context import RunContext
 from adapt_agent.harness.runlog import RunLog
@@ -83,6 +91,9 @@ __all__ = [
     "CompositionCheckpoint",
     "CompositionResult",
     "ContextProvider",
+    "DotFetchError",
+    "DotFetchSkills",
+    "DotFetchTools",
     "Event",
     "FileStore",
     "GateVerdict",
@@ -95,7 +106,9 @@ __all__ = [
     "Message",
     "ModelRequest",
     "ModelResponse",
+    "Offered",
     "PendingCall",
+    "Retrieval",
     "RetryOutput",
     "RunContext",
     "RunFinished",

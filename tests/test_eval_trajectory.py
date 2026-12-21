@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import warnings
+from typing import Any
 
 import pytest
 
@@ -21,13 +22,19 @@ from adapt_agent.optimization.extractors import (
     extract_trajectory,
     extract_usage,
 )
-from adapt_agent.optimization.metrics import checks, exact_match, get_metric
+from adapt_agent.optimization.metrics import (
+    MetricNotApplicable,
+    checks,
+    exact_match,
+    get_metric,
+)
 from adapt_agent.optimization.trajectory import (
     no_forbidden_tools,
     tool_call_args_match,
     tool_call_budget,
     tool_called,
     tool_sequence,
+    tools_offered,
 )
 
 
@@ -212,6 +219,56 @@ def test_per_row_checks_can_name_trajectory_metrics() -> None:
     report = EvaluationHarness([checks()]).evaluate(agent, data)
     assert [r.scores["checks"] for r in report.results] == [1.0, 1.0, 0.0]
     assert get_metric("tool_called").name == "tool_called"
+
+
+# -- what a harness run offered -------------------------------------------------------
+
+
+def offered_run(*names: str) -> Any:
+    """A harness run whose model was offered tools named ``names``."""
+    from adapt_agent.harness import Agent, ScriptedProvider, Tool
+
+    tools = [Tool(lambda: "ok", name, "A tool.", {"type": "object"}) for name in names]
+    return Agent(model=ScriptedProvider(["done"]), tools=tools).run("go")
+
+
+def test_tools_offered_is_the_share_of_the_expected_tools_the_model_was_given() -> None:
+    run = offered_run("search", "shop__fetch")
+    metric = tools_offered()
+    assert metric(run, None, make_row(expected_tools=["search"])) == 1.0
+    assert metric(run, None, make_row(expected_tools=["search", "delete"])) == 0.5
+    assert metric(run, None, make_row(expected_tools=[{"name": "delete"}])) == 0.0
+    # By the name the model is offered, exactly, and each tool once.
+    assert metric(run, None, make_row(expected_tools=["fetch"])) == 0.0
+    assert metric(run, None, make_row(expected_tools=["search", "search", "fetch"])) == 0.5
+    # Its own expectations win over the row's.
+    assert tools_offered(["search"])(run, None, make_row(expected_tools=["delete"])) == 1.0
+
+
+def test_tools_offered_does_not_apply_without_an_expectation_or_a_harness_run() -> None:
+    run = offered_run("search")
+    for row in (make_row(), make_row(expected_tools=[])):
+        with pytest.raises(MetricNotApplicable, match="tools"):
+            tools_offered()(run, None, row)
+    for other in (_RUN, Trajectory([ToolCall("search")]), "text"):
+        with pytest.raises(MetricNotApplicable, match="harness agent"):
+            tools_offered()(other, None, make_row(expected_tools=["search"]))
+    with pytest.raises(ValueError, match="must be a list"):
+        tools_offered()(run, None, make_row(expected_tools=3))
+
+
+def test_tools_offered_reads_the_raw_result_and_leaves_other_rows_out() -> None:
+    data = GoldenDataset.from_list(
+        [
+            {"input": "1", "expected_tools": ["search", "delete"]},
+            {"input": "2"},
+            {"input": "3", "check": "tools_offered", "expected_tools": ["search"]},
+        ]
+    )
+    report = EvaluationHarness([tools_offered()]).evaluate(lambda x: offered_run("search"), data)
+    assert report.aggregate["tools_offered"] == 0.75
+    assert not any(row.error for row in report.results)
+    assert get_metric("tools_offered").name == "tools_offered"
 
 
 def test_concurrent_rows_each_see_their_own_trajectory() -> None:

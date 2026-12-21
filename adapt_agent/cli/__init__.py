@@ -157,6 +157,7 @@ _BUILTIN_METRIC_NAMES = (
     "tool_sequence",
     "no_forbidden_tools",
     "tool_call_budget",
+    "tools_offered",
 )
 _OPTIMIZER_CHOICES = (
     "default",

@@ -98,6 +98,11 @@ class ToolDefinitionError(TypeError):
     """A function cannot be turned into a tool (an unsupported type hint, say)."""
 
 
+class ToolFailed(Exception):
+    """A tool's failure in the harness's own words, which the model is shown
+    as they are; of any other error, only its class. Internal."""
+
+
 @dataclasses.dataclass(eq=False)
 class Tool:
     """A function the model may call.
@@ -1229,6 +1234,7 @@ def structure_to_jsonable(value: Any, depth: int) -> Any:
 __all__ = [
     "Tool",
     "ToolDefinitionError",
+    "ToolFailed",
     "as_tool",
     "function_schema",
     "render_result",

@@ -108,7 +108,9 @@ from adapt_agent.harness.result import (
     APPROVAL,
     DEFERRED,
     GateVerdict,
+    Offered,
     PendingCall,
+    Retrieval,
     Summary,
     pending_key,
     split_key,
@@ -122,6 +124,7 @@ from adapt_agent.optimization.providers import TokenUsage
 
 if TYPE_CHECKING:
     from adapt_agent.harness.agent import Agent
+    from adapt_agent.harness.sources import Source
 
 #: The ``format`` field of a checkpoint record.
 CHECKPOINT_FORMAT = "adapt-agent.checkpoint"
@@ -270,6 +273,8 @@ class State:
     paused: Paused | None = None
     #: For a stretch a session started, the session as it stood then (see Origin).
     origin: str | None = None
+    #: What each source that chooses for each run chose when the run started.
+    retrieval: tuple[Retrieval, ...] = ()
 
 
 def to_record(state: State) -> dict[str, Any]:
@@ -330,6 +335,8 @@ def to_record(state: State) -> dict[str, Any]:
     }
     if state.origin is not None:
         record["origin"] = state.origin
+    if state.retrieval:
+        record["retrieval"] = [each.to_dict() for each in state.retrieval]
     paused = state.paused
     if paused is not None:
         record["paused"] = {
@@ -473,6 +480,7 @@ def read_state(record: Mapping[str, Any], depth: int) -> State:
         stretch=count(record["stretch"], "stretch"),
         state=run_state(record["state"]),
         origin=origin(record.get("origin")),
+        retrieval=retrieval_from_list(record.get("retrieval", [])),
     )
     if state.kept > len(messages):
         raise ValueError("the checkpoint keeps more example turns than it has messages")
@@ -754,11 +762,11 @@ def check_agent(agent: Agent, state: State) -> None:
     Raises:
         ValueError: The agent's name is not the one in the checkpoint, or a
             call the run is waiting on names a tool the agent does not offer
-            (an MCP tool counts as offered if a server of the agent's could
-            offer it), or a deferred call's tool is not deferred, or a
-            sub-agent's call names a tool that is not an agent tool whose
-            agent could carry on the sub-agent's paused run (checked the same
-            way, at every depth).
+            (one from a source of the agent's, such as an MCP server, counts
+            as offered if the source could offer it), or a deferred call's
+            tool is not deferred, or a sub-agent's call names a tool that is
+            not an agent tool whose agent could carry on the sub-agent's
+            paused run (checked the same way, at every depth).
     """
     if state.agent != agent.name:
         raise ValueError(
@@ -768,10 +776,10 @@ def check_agent(agent: Agent, state: State) -> None:
     if state.paused is None:
         return
     tools = {item.name: item for item in agent.run_tools()}
-    servers = [f"mcp__{server.name}__" for server in agent.run_servers()]
+    sources = [*agent.run_servers(), *agent.tool_sources, *agent.skill_sources]
     for each in state.paused.waiting:
         tool = tools.get(each.call.name)
-        check_offered(agent, state.run_id, each, tool, servers)
+        check_offered(agent, state.run_id, each, tool, sources)
         if each.below is not None:
             if not isinstance(tool, AgentTool):
                 raise ValueError(
@@ -782,13 +790,13 @@ def check_agent(agent: Agent, state: State) -> None:
 
 
 def check_offered(
-    agent: Agent, run_id: str, each: Waiting, tool: Tool | None, servers: Sequence[str]
+    agent: Agent, run_id: str, each: Waiting, tool: Tool | None, sources: Sequence[Source]
 ) -> None:
-    """Refuse a waiting call to a tool ``agent`` does not offer (an MCP tool
-    counts as offered under a server's ``servers`` prefix), and a deferred
-    call to a tool that is not deferred."""
+    """Refuse a waiting call to a tool ``agent`` does not offer (one that a
+    source of ``sources`` could give counts as offered), and a deferred call
+    to a tool that is not deferred."""
     name = each.call.name
-    if tool is None and not any(name.startswith(prefix) for prefix in servers):
+    if tool is None and not any(source.offers(name) for source in sources):
         raise ValueError(
             f"run {run_id} is waiting on a call to {name!r}, which agent "
             f"{agent.name!r} does not offer"
@@ -963,6 +971,38 @@ def verdict_from_dict(data: Any) -> GateVerdict:
         text(data["tool_use_id"], "tool use id"),
         decision_from_dict(data["decision"]),
         approved,
+    )
+
+
+def retrieval_from_list(data: Any) -> tuple[Retrieval, ...]:
+    """What a run's sources chose for it, as :meth:`Retrieval.to_dict
+    <adapt_agent.harness.result.Retrieval.to_dict>` wrote each."""
+    return tuple(retrieval_from_dict(item) for item in checked_list(data, "retrieval"))
+
+
+def retrieval_from_dict(data: Any) -> Retrieval:
+    data = mapping(data, "retrieval")
+    backend, reason = data["backend"], data["fallback_reason"]
+    return Retrieval(
+        text(data["source"], "retrieval's source", empty=False),
+        tuple(
+            offered_from_dict(item) for item in checked_list(data["offered"], "retrieval's offers")
+        ),
+        None if backend is None else text(backend, "retrieval's backend"),
+        flag(data["fallback"], "retrieval's fallback"),
+        None if reason is None else text(reason, "retrieval's fallback reason"),
+    )
+
+
+def offered_from_dict(data: Any) -> Offered:
+    data = mapping(data, "retrieval's offer")
+    score = data["score"]
+    if not number(score):
+        raise ValueError("the checkpoint's retrieval scores must be numbers")
+    return Offered(
+        text(data["name"], "offered name", empty=False),
+        float(score),
+        text(data["id"], "offered id", empty=False),
     )
 
 

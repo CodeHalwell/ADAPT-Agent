@@ -72,6 +72,7 @@ from adapt_agent.harness.resume import (
     mapping,
     number,
     read_messages,
+    retrieval_from_list,
     run_state,
     summary_from_dict,
     text,
@@ -323,6 +324,8 @@ def result_to_dict(result: RunResult) -> dict[str, Any]:
         "summaries": [summary_to_dict(summary) for summary in result.summaries],
         "data": to_jsonable(result.data),
         "taint": to_data((result.taint_level, result.taint_sources)),
+        "tools_offered": list(result.tools_offered),
+        "retrieval": [each.to_dict() for each in result.retrieval],
     }
 
 
@@ -358,6 +361,12 @@ def result_from_dict(data: Any) -> RunResult:
         fallback_calls=count(data["fallback_calls"], "fallback calls"),
         taint_level=level,
         taint_sources=sources,
+        # Left out by releases before 0.10.
+        tools_offered=tuple(
+            text(name, "step tools offered")
+            for name in checked_list(data.get("tools_offered", []), "step tools offered")
+        ),
+        retrieval=retrieval_from_list(data.get("retrieval", [])),
     )
 
 

@@ -30,10 +30,11 @@ out, and ``path=`` must name one of them.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
+from adapt_agent.harness.sources import Source
 from adapt_agent.harness.tools import Tool
 from adapt_agent.skills import SKILL_FILE, Skill, find_skills
 
@@ -50,6 +51,32 @@ SKILLS_PROMPT = (
 
 #: An item ``Agent(skills=...)`` takes.
 SkillSource = Skill | str | os.PathLike[str]
+
+
+class SkillLibrary(Source):
+    """A source of skills: an item ``Agent(skills=...)`` takes, whose skills a
+    run reads with ``load_skill`` as it does the agent's own."""
+
+    untrusted = False
+
+    def offers(self, name: str) -> bool:
+        return name == LOAD_SKILL
+
+
+def split_skills(
+    items: Iterable[SkillSource | SkillLibrary], *, taken: Collection[str]
+) -> tuple[dict[str, Skill], tuple[SkillLibrary, ...]]:
+    """``Agent(skills=...)`` as the skills the agent holds (see
+    :func:`as_skills`) and the libraries its runs find more in. ``taken`` are
+    the names of the agent's tools: with any skills, none may be ``load_skill``."""
+    given = [items] if isinstance(items, (str, os.PathLike, SkillLibrary)) else list(items)
+    libraries = {each.name: each for each in given if isinstance(each, SkillLibrary)}
+    held: list[Any] = [each for each in given if not isinstance(each, SkillLibrary)]
+    if len(held) + len(libraries) != len(given):
+        raise ValueError("an agent takes one skill library of each kind")
+    if given and LOAD_SKILL in taken:
+        raise ValueError(f"a tool is named {LOAD_SKILL!r}, the name of the skill tool")
+    return as_skills(held), tuple(libraries.values())
 
 
 def as_skills(items: Iterable[SkillSource]) -> dict[str, Skill]:
@@ -147,4 +174,13 @@ def skill_tool(skills: Sequence[Skill]) -> Tool:
     )
 
 
-__all__ = ["LOAD_SKILL", "SKILLS_PROMPT", "SkillSource", "as_skills", "skill_tool", "skills_prompt"]
+__all__ = [
+    "LOAD_SKILL",
+    "SKILLS_PROMPT",
+    "SkillLibrary",
+    "SkillSource",
+    "as_skills",
+    "skill_tool",
+    "skills_prompt",
+    "split_skills",
+]

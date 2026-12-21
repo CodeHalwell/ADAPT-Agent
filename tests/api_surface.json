@@ -946,6 +946,12 @@
           "check_args",
           "check"
         ]
+      },
+      "tools_offered": {
+        "kind": "function",
+        "parameters": [
+          "expected_tools"
+        ]
       }
     },
     "adapt_agent.exceptions": {
@@ -2068,6 +2074,12 @@
           "mode",
           "check_args",
           "check"
+        ]
+      },
+      "tools_offered": {
+        "kind": "function",
+        "parameters": [
+          "expected_tools"
         ]
       },
       "usage_cost": {

@@ -176,7 +176,7 @@ Dataset files are dispatched by extension: `.json`, `.jsonl`, `.csv`. Metrics
 `regex_match`, `token_f1`, `jaccard`, `numeric_close`, `json_subset`,
 `levenshtein_ratio`, `checks`, and the trajectory metrics `tool_called`,
 `tool_call_args_match`, `tool_sequence`, `no_forbidden_tools`,
-`tool_call_budget` (rows declare `expected_tools` etc. -- see
+`tool_call_budget`, `tools_offered` (rows declare `expected_tools` etc. -- see
 [Running Evals](evals.md#trajectory-tool-call-evals)). `field_match` needs
 options and so cannot be named here; use it through a per-row check or a
 [training config](#adapt-agent-train). Rows may also be

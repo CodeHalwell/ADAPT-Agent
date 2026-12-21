@@ -45,8 +45,10 @@ class GateVerdict:
     """One gate verdict in a run, with where it was given and what came of it.
 
     Attributes:
-        phase: ``"call"`` (before the tool ran) or ``"result"`` (before its
-            result reached the model).
+        phase: ``"call"`` (before the tool ran), ``"result"`` (before its
+            result reached the model) or ``"description"`` (as the run loaded
+            the tool or skill, before it was offered: see
+            :mod:`adapt_agent.harness.sources`).
         tool_use_id: The call it concerns.
         decision: The gate's :class:`~adapt_agent.core.governance.ToolDecision`.
         approved: For a call the gate said needs approval: whether it was
@@ -179,6 +181,55 @@ class PendingCall:
         return out
 
 
+@dataclasses.dataclass(frozen=True)
+class Offered:
+    """A tool or skill a source chose for a run (see :class:`Retrieval`).
+
+    Attributes:
+        name: What the run offered it as (``"dotfetch__shop__lookup_order"``).
+        score: How well it fitted the run's input, on the scale of the backend
+            that chose it.
+        id: What its source calls it (``"shop.lookup_order"``).
+    """
+
+    name: str
+    score: float
+    id: str
+
+
+@dataclasses.dataclass(frozen=True)
+class Retrieval:
+    """What a source that chooses for each run chose for this one (see
+    :mod:`adapt_agent.harness.dotfetch`).
+
+    Attributes:
+        source: The source's name: ``"dotfetch"`` for tools,
+            ``"dotfetch_skills"`` for skills.
+        offered: What the run was offered, best first. One the gate blocked,
+            or whose name was taken, is not here.
+        backend: What chose them: ``"selector"`` (a decision model) or
+            ``"semantic"`` (a vector search). ``None`` where the source does
+            not say, as for skills.
+        fallback: Whether another backend had to stand in for the selector.
+        fallback_reason: Why it did, in the source's own words.
+    """
+
+    source: str
+    offered: tuple[Offered, ...] = ()
+    backend: str | None = None
+    fallback: bool = False
+    fallback_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "offered": [dataclasses.asdict(each) for each in self.offered],
+            "backend": self.backend,
+            "fallback": self.fallback,
+            "fallback_reason": self.fallback_reason,
+        }
+
+
 def pending_key(path: Sequence[str], call_id: str) -> str:
     """The key that names a waiting call in ``decisions=`` and ``results=``.
 
@@ -287,6 +338,10 @@ class RunResult:
             (``"allowed"``), asked a person (``"approval"``) or waited for a
             result (``"deferred"``). Calls the gate refused are not among
             them: see :attr:`blocked`.
+        tools_offered: The names of the tools the model was offered, in order:
+            the agent's own, then those its sources loaded for the run.
+        retrieval: What each source that chooses for each run chose for this
+            one (:class:`Retrieval`); empty for an agent with none.
     """
 
     output: str
@@ -310,6 +365,8 @@ class RunResult:
     checkpoint: Checkpoint | None = dataclasses.field(default=None, repr=False, compare=False)
     dry_run: bool = False
     planned: tuple[PendingCall, ...] = ()
+    tools_offered: tuple[str, ...] = ()
+    retrieval: tuple[Retrieval, ...] = ()
 
     #: Marks a run result for the extractors, which read a plain dataclass as structured output.
     _adapt_harness_result: ClassVar[bool] = True
@@ -329,8 +386,9 @@ class RunResult:
 
     def to_record(self) -> dict[str, Any]:
         """The run as JSON-safe data, for a JSONL log. A paused run's record
-        adds ``"pending"``, and a dry run's ``"dry_run"`` and ``"planned"``;
-        the checkpoint is never part of it."""
+        adds ``"pending"``, a dry run's ``"dry_run"`` and ``"planned"``, and
+        one whose sources chose for it ``"retrieval"``; the checkpoint is
+        never part of it."""
         record: dict[str, Any] = {
             "run_id": self.run_id,
             "agent": self.agent,
@@ -353,6 +411,7 @@ class RunResult:
                 "tool_calls": [to_jsonable(call.to_dict()) for call in self.trajectory.tool_calls],
             },
             "decisions": [verdict.to_dict() for verdict in self.decisions],
+            "tools_offered": list(self.tools_offered),
             "messages": messages_to_dicts(self.messages),
             "summaries": [summary.to_dict() for summary in self.summaries],
             "data": to_jsonable(self.data),
@@ -362,6 +421,8 @@ class RunResult:
         if self.dry_run:
             record["dry_run"] = True
             record["planned"] = [call.to_dict() for call in self.planned]
+        if self.retrieval:
+            record["retrieval"] = [each.to_dict() for each in self.retrieval]
         return record
 
 
@@ -371,7 +432,9 @@ __all__ = [
     "DEFERRED",
     "RUN_STOP_REASONS",
     "GateVerdict",
+    "Offered",
     "PendingCall",
+    "Retrieval",
     "RunResult",
     "Summary",
     "pending_key",

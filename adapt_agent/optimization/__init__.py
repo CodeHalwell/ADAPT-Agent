@@ -157,6 +157,7 @@ from adapt_agent.optimization.trajectory import (
     tool_call_budget,
     tool_called,
     tool_sequence,
+    tools_offered,
 )
 from adapt_agent.optimization.workflow import AgentWorkflow
 
@@ -243,6 +244,7 @@ __all__ = [
     "tool_sequence",
     "no_forbidden_tools",
     "tool_call_budget",
+    "tools_offered",
     # result export / run comparison
     "RunComparison",
     "compare_runs",

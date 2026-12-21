@@ -110,6 +110,13 @@ judges = [
 mcp = [
     "mcp>=2.0",
 ]
+# dotfetch, a tool registry the harness can choose each run's tools and skills
+# from (adapt_agent.harness.DotFetchTools), imported only when one of those is
+# made. 0.28 is the release its tests were run against, and the harness uses
+# what that release says of a retrieval (its backend, and any fallback).
+dotfetch = [
+    "dotfetch>=0.28",
+]
 # A regex engine with a timeout. A golden-dataset row may carry its own pattern
 # (the `regex` check); the standard library's `re` cannot be interrupted, so
 # without this the output searched is capped in length instead. Install it when

@@ -73,7 +73,7 @@ from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 
 from adapt_agent.harness.budget import Budget, Spend
-from adapt_agent.harness.tools import Tool, ToolDefinitionError
+from adapt_agent.harness.tools import Tool, ToolDefinitionError, ToolFailed
 
 if TYPE_CHECKING:
     from adapt_agent.core.governance import GovernanceGate
@@ -114,7 +114,7 @@ _ENDINGS = {
 }
 
 
-class SubAgentStopped(Exception):
+class SubAgentStopped(ToolFailed):
     """A sub-agent's call that comes back to the parent's model as an error
     result: the message, written by the harness, never carries the child's
     text. Internal."""
@@ -343,13 +343,13 @@ def models(agents: Iterable[Agent], *, candidates: bool) -> list[str]:
 def reads_untrusted(agent: Agent) -> bool:
     """Whether a run of ``agent`` can read untrusted content of its own: whether
     it, or an agent below it, has a tool marked ``untrusted`` (its pool
-    included), an MCP server whose tools are, or a context provider whose text
-    is. Such an agent's answer can carry what it read, so it taints the run
-    that reads it (see :mod:`adapt_agent.harness.taint`)."""
+    included), an MCP server or other source whose tools are, or a context
+    provider whose text is. Such an agent's answer can carry what it read, so
+    it taints the run that reads it (see :mod:`adapt_agent.harness.taint`)."""
     for each in (agent, *below(agent.toolbox.values())):
         if any(item.untrusted for item in each.toolbox.values()):
             return True
-        if any(server.untrusted for server in each.mcp_servers):
+        if any(source.untrusted for source in (*each.mcp_servers, *each.tool_sources)):
             return True
         if any(provider.untrusted for provider in each.context_providers):
             return True

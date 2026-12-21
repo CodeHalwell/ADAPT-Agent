@@ -69,7 +69,7 @@ breaks the library is noticed without a commit), and as the gate of a release:
 | Job | What it runs |
 | --- | --- |
 | `lint` | `ruff check .`, `black --check .`, `mypy adapt_agent`, `complexipy` and `scripts/check_conventions.py` (the house rules below), and `scripts/check_action_refs.py` (every workflow action is pinned to a commit that really is the release its comment names). |
-| `test` | `pip install -e ".[dev,mcp]"` -- **no framework** (`pydantic` comes in with the MCP SDK) -- and the whole suite with `--cov-fail-under=85`, on Python 3.11, 3.12, 3.13 and 3.14. |
+| `test` | `pip install -e ".[dev,mcp,dotfetch]"` -- **no framework** (`pydantic` comes in with the MCP SDK and dotfetch) -- and the whole suite with `--cov-fail-under=85`, on Python 3.11, 3.12, 3.13 and 3.14. |
 | `test-os` | The whole suite (minus `timing` tests) on macOS and Windows, Python 3.12. Non-blocking (`continue-on-error`) until it has been seen green on those runners. |
 | `provider-sdks` | The provider contract tests against the real model SDKs (`.[dev,judges,mcp]` with `mistralai`, `cohere`, `boto3` and `huggingface_hub`), offline, on Python 3.13. |
 | `audit` | `pip-audit` over the runtime dependencies (what `pip install adapt-agent` pulls in). |
