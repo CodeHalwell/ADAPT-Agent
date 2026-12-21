@@ -1,9 +1,9 @@
 # Design: `adapt_agent.harness`, a governed and measurable agent loop
 
-**Status:** M1 to M8 built and the open questions decided; M9 and M10 proposed; "Later" for discussion · **Date:** 18 December 2026, roadmap added 20 December 2026, M6 and M7 built and questions decided 21 December 2026 · **Release:** M1 to M7 in 0.9.0, marked experimental
+**Status:** M1 to M9 built and the open questions decided; M10 proposed; "Later" for discussion · **Date:** 18 December 2026, roadmap added 20 December 2026, M6 and M7 built and questions decided 21 December 2026 · **Release:** M1 to M7 in 0.9.0, marked experimental
 
-M1 to M8 are built, and `docs/harness.md` documents them. Each milestone's
-status note says where the build differs from its plan. M9, M10 and what is
+M1 to M9 are built, and `docs/harness.md` documents them. Each milestone's
+status note says where the build differs from its plan. M10 and what is
 listed under "Later" are proposals, not documentation, and names may change.
 This document lives outside `docs/` on purpose: it keeps each plan as it was
 made, with names the build changed in places, and the docs tests resolve every
@@ -880,11 +880,32 @@ gate says and never loosens it.*
 
 ### M9: fast and slow thinking
 
-*Status: proposed. The idea is Kahneman's: a fast system answers what is easy
-and hands over what is not. The fast half here is a System One model, such as
-TypeSafe's Jev: it takes some state and typed questions, and returns a choice, a
-score or a yes/no, each with a probability. It writes no text, so it decides
-and never answers.*
+*Status: built. `docs/harness.md` describes all of it. The idea is Kahneman's: a
+fast system answers what is easy and hands over what is not. The fast half here
+is a System One model, such as TypeSafe's Jev: it takes some state and typed
+questions, and returns a choice, a score or a yes/no, each with a probability.
+It writes no text, so it decides and never answers. Where the build differs from
+the plan below:*
+
+- *An `Ask` is given its decision model, as a router is: `Ask(SystemOne(),
+  "Would this call be hard to undo?", over=0.5, tools=[...])`, on
+  `Agent(ask=[...])`. A sub-agent that runs under its parent's gate is asked its
+  parent's questions too.*
+- *The draft check is off unless `Router(check_drafts=True)`, since it is a call
+  of its own for each answer. `min_confidence` is what it needs for a yes.*
+- *A missing `typesafe-sdk` or key is an error when `SystemOne()` is made. Left
+  to the first decision, a router would take it for an outage.*
+- *When a light model fails with a transient error, the agent's own model comes
+  before its fallbacks.*
+- *`every="turn"` sends the names of the last turn's tools and whether each
+  failed, not their results.*
+- *A run's cost is now unknown (`None`) when any of its calls has no price, a
+  decision's included. It was the sum of the known ones, which would have made a
+  router look cheaper than it is.*
+- *The loss of score is tested against the untuned agent throughout, so that
+  accepted losses do not add up. The test sees a loss spread over the rows. It
+  can miss one that is rare and large when the rows are few, so the result says
+  how many rows would show it.*
 
 ```python
 agent = Agent(

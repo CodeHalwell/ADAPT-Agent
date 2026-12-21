@@ -30,6 +30,7 @@ Add an extra for what you use:
 pip install "adapt-agent[anthropic]"     # LLM-as-judge with Claude   (also: openai, gemini, judges = all three)
 pip install "adapt-agent[pydantic-ai]"   # a framework                (also: langgraph, crewai, openai-agents,
                                          #   claude-agent, google-adk, microsoft-agent-framework)
+pip install "adapt-agent[system-one]"    # a decision model for the agent harness (also: mcp = MCP tools)
 ```
 
 Deterministic checks (`exact_match`, `contains`, `numeric_close`, …) need no model and no extra. Install one framework per environment: they constrain each other's dependencies, and `[all]` deliberately leaves CrewAI out ([details](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/frameworks/index.md)).

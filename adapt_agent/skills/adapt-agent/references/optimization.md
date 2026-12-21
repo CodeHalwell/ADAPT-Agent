@@ -237,6 +237,12 @@ own spend), `judge_cost` / `judge_tokens` (the scoring judge's), `total_cost` /
 `total_tokens` (both), a metric's name or a usage key. Proposer spend is not a
 constraint measure; it is in the run budgets.
 
+**Cheaper rather than better.** `objective="cost", margin=0.02` on an optimizer,
+`make_default_optimizer` or a harness agent's `optimize` keeps a candidate that
+costs less per run and whose score the paired test shows is not worse than the
+untuned agent's by more than the margin. Every run must report a cost
+(`set_model_prices`), or it raises `ValueError`.
+
 **Parallel candidates.** `agent_factory=build_agent, candidate_workers=4` (a
 factory returning a fresh, independent copy each call) lets grid search, random
 search, coordinate ascent and the evolutionary strategy measure candidates side

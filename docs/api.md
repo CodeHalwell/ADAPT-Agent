@@ -604,6 +604,13 @@ Shared constructor options (keyword-only): `max_evals=50`, `seed=0`,
   What proposers spend is a cost of the run, not of a candidate: it counts
   against the run limits below, not against a constraint. See
   [guardrails](optimization.md#guardrails-constraints-relative-to-the-baseline).
+- `objective="score"`, `margin=0.02` — `"cost"` searches for a cheaper
+  configuration instead: one whose runs cost less, and whose score the paired
+  test shows is not worse than the untuned agent's by more than `margin`. Needs
+  a known cost for every run (`ValueError` otherwise), and fills in
+  `OptimizationResult.baseline_cost`, `best_cost`, `validation_baseline_cost`
+  and `validation_cost`. See
+  [optimising for cost](optimization.md#optimising-for-cost).
 - `agent_factory=None`, `candidate_workers=4` — a callable returning a fresh,
   independent copy of the agent. With it, grid search, random search,
   coordinate ascent and the evolutionary strategy measure candidates side by
@@ -807,6 +814,8 @@ this is an index of the names it exports.
 | `Hooks`, `HookContext`, `ModelRequest` | Your own code at fixed points in a run. | [Hooks](harness.md#hooks) |
 | `Approver`, `DEFER`, `Checkpoint` | Approving a call, or pausing the run until a person decides. | [Approvals](harness.md#approvals), [pausing and resuming](harness.md#pausing-and-resuming) |
 | `Budget` | A limit on a run's tokens or cost. | [Budgets](harness.md#budgets) |
+| `Router`, `Route`, `Ask`, `RoutingDecision` | Lighter models for easy runs, questions about tool calls, and what was decided. | [Fast and slow thinking](harness.md#fast-and-slow-thinking) |
+| `SystemOne`, `DecisionModel`, `Decision`, `YesNo`, `Choice`, `Score`, `YesNoAnswer`, `ChoiceAnswer`, `ScoreAnswer`, `ScriptedDecisions` | The model that decides, its questions and answers, and a scripted one for tests. | [Fast and slow thinking](harness.md#fast-and-slow-thinking) |
 | `RetryOutput` | Sending a typed answer back to be corrected. | [Typed output](harness.md#typed-output) |
 | `Event`, `TextEvent`, `TextWithheld`, `ToolStarted`, `ToolFinished`, `Summarized`, `RunFinished` | What a streamed run yields. | [Streaming](harness.md#streaming) |
 | `Session`, `SessionBusyError`, `SessionSaveError` | A conversation carried from run to run. | [Sessions](harness.md#sessions) |

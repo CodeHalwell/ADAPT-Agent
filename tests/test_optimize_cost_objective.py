@@ -135,6 +135,19 @@ def test_too_few_rows_prove_nothing() -> None:
     assert not result.improved
 
 
+@pytest.mark.parametrize("options", [{}, {"verify": "cv", "cv_folds": 3}])
+def test_too_few_rows_to_see_a_rare_loss_are_reported(options: dict[str, Any]) -> None:
+    def notes(margin: float, objective: str = "cost") -> list[str]:
+        agent, _, _ = agent_on(["big", "small"])
+        optimizer = search(margin=margin, objective=objective, **options)
+        found = optimizer.optimize(agent, rows(12)).recommendations
+        return [note for note in found if note.startswith("Rare losses")]
+
+    assert "About 149 rows are needed" in notes(0.02)[0]
+    assert notes(0.25) == [], "0.75 ** 12 is below 0.05"
+    assert notes(1.5) == [] and notes(0.02, "score") == []
+
+
 def test_an_unknown_cost_is_refused_when_the_baseline_has_run() -> None:
     def cost(model: str, row: int) -> float | None:
         return None if row == 3 else 0.01

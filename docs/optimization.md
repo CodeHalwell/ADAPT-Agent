@@ -749,6 +749,56 @@ agent whose results carry no usage, say) raises `ValueError` once the baseline
 is measured, rather than passing everything. Latency is wall-clock and noisy: leave headroom, and
 prefer `tokens` or `cost` where they say the same thing.
 
+### Optimising for cost
+
+A constraint on cost keeps a better agent from getting dearer. To look for a
+**cheaper** one whose answers are as good, set `objective="cost"` (the default
+is `"score"`):
+
+```python
+optimizer = make_default_optimizer(harness, objective="cost", margin=0.02)
+result = optimizer.optimize(agent, data)
+print(result.baseline_cost, result.best_cost, result.margin)
+```
+
+A candidate is accepted when both hold:
+
+- **It is cheaper.** Its runs cost less on average than the best so far's, over
+  the same rows. That is the agent's own spend, as the `cost` measure
+  [above](#guardrails-constraints-relative-to-the-baseline) counts it.
+- **Its score holds.** The paired one-sided test, at `alpha`, shows that its
+  mean score is not worse than the untuned agent's by more than `margin`. That
+  no significant difference was found would not be enough: with few rows,
+  almost nothing differs significantly.
+
+The comparison is with the untuned agent throughout, not with the last accepted
+candidate, so several small losses cannot add up to a large one. The rest works
+as it does for a score: the correction for the number of candidates, repeats,
+the cross-validated check, constraints and budgets. The final check on held-out
+rows asks both questions again, and `min_improvement` is not used.
+
+- `result.significant`, `p_value` and `delta` are those of the test on the
+  score. `result.improved` says that the score holds and that the agent is
+  cheaper, and `result.verified` that held-out rows confirmed the score.
+- `baseline_cost` and `best_cost` are the mean cost of a run on the rows of the
+  search, in USD, and `validation_baseline_cost` and `validation_cost` on the
+  held-out ones. Each `Trial` has a `cost_usd`.
+- **Every run must report its cost**, or `optimize` raises `ValueError` once
+  the baseline has run. An agent that reports only tokens needs a price for its
+  model (`set_model_prices`). A candidate whose cost is not known is never
+  accepted.
+
+**What the rows can show.** The test sees a loss that is spread over the rows.
+A loss that is rare and large, such as one right answer in fifty turned wrong,
+may be on none of them. With a right-or-wrong metric and the default margin,
+about 150 rows without a loss are needed to rule that out at `alpha=0.05`; with
+fewer, `result.recommendations` says so. On fewer than about a hundred rows, a
+single answer that turned wrong is enough to refuse a candidate.
+
+It is what makes a harness agent's [router](harness.md#fast-and-slow-thinking)
+worth tuning. The option is for Python: the command line and `train.yaml`
+search for a score.
+
 ### Few-shot demonstrations are scored on other rows
 
 `FewShotProposer` builds demonstration blocks by copying dataset rows. A block

@@ -2,7 +2,8 @@
 
 All numbered examples run offline by default with the core package, except that
 example 29 needs the `mcp` extra. Example 16 also has an optional mode that calls
-a local model through Ollama, and example 30 one that calls a provider you name.
+a local model through Ollama, example 30 one that calls a provider you name, and
+example 31 one that asks TypeSafe's System One.
 
 ```bash
 python examples/01_firewall_and_policy.py
@@ -38,6 +39,7 @@ python examples/14_end_to_end_support_desk.py     # everything together
 | Keep long runs inside the context window and a budget, and survive a busy provider (experimental) | [`27`](27_harness_long_runs.py) and [context management](../docs/harness.md#context-management) |
 | Delegate to specialist agents, and load house rules when they are needed (experimental) | [`28`](28_harness_sub_agents_and_skills.py) and [sub-agents](../docs/harness.md#sub-agents) |
 | Use tools from an MCP server without trusting it (experimental) | [`29`](29_harness_mcp_tools.py) and [MCP tools](../docs/harness.md#mcp-tools) |
+| Send the easy requests to a small model, and tune how many (experimental) | [`31`](31_harness_fast_and_slow.py) and [fast and slow thinking](../docs/harness.md#fast-and-slow-thinking) |
 | Compare six workflows on seven SDKs with a local model | [Run the benchmark](live_benchmark/README.md) or [read the Qwen results](live_benchmark/RESULTS.md) |
 | Check whether a saved configuration improves unseen cases | [`16`](16_measure_performance.py) and the [experiment guide](performance/README.md) |
 | Do any of this from a shell, or gate CI on eval scores | [`15`](15_cli_tour.py) |
@@ -413,6 +415,16 @@ python examples/30_harness_lab_assistant.py --model anthropic
 ```
 
 This makes real calls, which cost money.
+
+### `31_harness_fast_and_slow.py`
+
+A help desk whose decision model sends the easy requests to a small model. A
+light run that struggles moves up to the agent's own model, a question about
+each tool call can hold it for a person, and an outage of the decision model
+changes nothing but the price. The optimiser then finds the confidence that
+costs least while the answers stay as good. Scripts play every model by default;
+`--system-one` has the real System One make the decisions, which needs
+`pip install "adapt-agent[system-one]"` and `TYPESAFE_API_KEY`.
 
 ## Per-framework example ladders
 

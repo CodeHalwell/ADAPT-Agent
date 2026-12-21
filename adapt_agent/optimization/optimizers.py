@@ -1131,7 +1131,9 @@ class Optimizer:
         margin: With ``objective="cost"``, the most the mean score may lose
             (default ``0.02``). ``min_improvement`` is not used then. The test
             is against the untuned agent throughout, so small losses cannot add
-            up from one accepted candidate to the next.
+            up from one accepted candidate to the next. It sees a loss spread
+            over the rows; one that is rare and large needs more of them, and
+            the result's ``recommendations`` say how many.
         alpha: Significance level of the paired test every acceptance rests on
             (default ``0.05``). A candidate replaces the incumbent only if its
             per-row deltas are unlikely under "the change does nothing"; see
@@ -2631,6 +2633,7 @@ class Optimizer:
                 "verified gain is that of tuning this way, measured on rows each search had "
                 "not seen."
             )
+            notes.extend(self._rare_loss_notes(comparison))
         recommendations = [*final.recommendations, *notes, *self._run_notes()]
         mde = self._mde(comparison) if comparison is not None else None
         changes["validation_baseline_cost"], changes["validation_cost"] = costs or (None, None)
@@ -3508,6 +3511,25 @@ class Optimizer:
             mde_is_adjusted=adjusted,
         )
 
+    def _rare_loss_notes(self, comparison: PairedComparison) -> list[str]:
+        """What a run for cost has to say of losses its rows may have missed.
+
+        The paired test takes a loss as something spread over the rows. One
+        that is rare and whole, a right answer in fifty turned wrong, may be on
+        none of them. Rows with no such loss rule out a rate of ``margin`` only
+        once ``(1 - margin) ** rows`` is below ``alpha``.
+        """
+        if not self._for_cost or self.margin >= 1:
+            return []
+        needed = math.ceil(math.log(self.alpha) / math.log(1 - self.margin))
+        if comparison.n_rows >= needed:
+            return []
+        return [
+            f"Rare losses: {comparison.n_rows} row(s) may have missed a loss that is rare and "
+            f"large, such as one answer in {round(1 / self.margin)} turned wrong. About {needed} "
+            f"rows are needed to see one of that size ({self.margin:g})."
+        ]
+
     def _mde(self, comparison: PairedComparison) -> float | None:
         """The smallest gain ``comparison`` could have confirmed; a run for
         cost looks for none."""
@@ -3535,7 +3557,7 @@ class Optimizer:
         """What an applied-but-unproven or selection-biased verdict needs to say."""
         if comparison is None:
             return []
-        notes: list[str] = []
+        notes = self._rare_loss_notes(comparison)
         if not comparison.decidable:
             notes.append(
                 f"Small sample: {comparison.describe()}. The configuration was applied on "
