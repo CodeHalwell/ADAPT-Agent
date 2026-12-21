@@ -22,6 +22,9 @@ stable. The design, including what is planned next, is in
 from adapt_agent.harness import Agent, ScriptedProvider, tool
 ```
 
+Import `Agent` from `adapt_agent.harness`. The `Agent` in `adapt_agent` itself is
+an older protocol for type hints, and calling it raises `TypeError`.
+
 ---
 
 ## Quick start
@@ -1604,6 +1607,10 @@ taken up, with its spend brought up to date, or a later turn) can be loaded
 with `agent.load_checkpoint(run_id)` and resumed. That is at least once: a
 call that was running when the resume failed is in no checkpoint, so it may
 run again.
+
+A paused run does not expire: how long an approval stays good is your
+application's rule. To withdraw a run, delete its checkpoint
+(`store.delete(f"checkpoints/{run_id}")`), and resuming it raises `ValueError`.
 
 Without a checkpoint store, resuming a state once is yours to see to: each
 resume carries the run on from the state it is given, so resuming the same

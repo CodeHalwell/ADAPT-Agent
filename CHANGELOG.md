@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-21
+
+**Upgrading from 0.8.0:** this release adds an agent harness
+(`adapt_agent.harness`, experimental), tool calling on the model providers and
+an inspector for saved optimisation runs, and it needs Python 3.11. Nothing
+public was removed or renamed, and configs and reports saved by 0.8.0 still
+load. Checkpoints mostly do not; read *Behaviour changes* first.
+
+### Behaviour changes to check before upgrading
+
+- **Python 3.11 or later is required.** On 3.10, `pip` keeps installing 0.8.0.
+  The `gemini` extra now asks for `google-genai` 3.0 or later on every Python.
+- **Checkpoints written by 0.8.0 cannot be resumed when a built-in check scored
+  the run.** A checkpoint is tied to the structure of the code that scored it,
+  and the built-in checks were refactored (see *Changed*), so resuming raises
+  `CheckpointMismatchError`. Start the run again. A run scored only by your own
+  metrics still resumes.
+- **A judge with no API key now gives exit code `1`** from every command, as a
+  missing SDK already did. `adapt evaluate` and `adapt calibrate` exited `4` and
+  `adapt optimize` exited `0`, so CI that looks for `4` in that case needs
+  changing.
+- **Tool spans no longer carry a failed call's error message**, only the
+  exception's class name. Pass `record_error_messages=True` to `AgentObserver`
+  to keep the message.
+- **Private helpers have new names.** Code that reached into one, against the
+  leading underscore, needs the new name (see *Changed*).
+
 ### Added
 
 - **An agent harness, `adapt_agent.harness` (experimental).** ADAPT-Agent can
@@ -417,10 +444,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as `.claude/skills`, listing only the skill's own files and reading nothing
   a link leads to outside the skill's directory.
 - `adapt_agent.core.messages`: the provider-neutral message types these use.
+- **`adapt tui`** opens the result `adapt train` or `adapt optimize` saved with
+  `--output`, and with `--checkpoint` each trial's configuration, metrics and
+  outcome. It only reads the files. `--plain` prints a summary where there is
+  no terminal to draw in.
 
 ### Changed
 
-- ADAPT-Agent now requires Python 3.11 or later.
 - The name now stands for *Agent Development, Assessment, Protection & Tuning*,
   which covers what the library does today: building agents, evaluating them,
   guarding them and tuning them. It used to stand for *Adversarial Defense &
@@ -432,9 +462,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `pyproject.toml`). A leading underscore marks only a private method of a class.
   Comments are one line, and longer explanations live in docstrings. Internal
   helpers that were named `_like_this` now have plain names. They are still
-  internal: no public module's `__all__` changed, and nor did
-  `tests/api_surface.json`. Code that reached into a private helper needs the new
-  name.
+  internal: none is in a module's `__all__`.
 
 ### Fixed
 
@@ -442,13 +470,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   OpenTelemetry span.** `AgentObserver.tool_span` ignored
   `record_error_messages=False`, the default, and exported the full message,
   which can quote the call's arguments. It now gives the class name, as model
-  call spans and traces do. Pass `record_error_messages=True` to keep the
-  message.
+  call spans and traces do.
 - **`adapt evaluate` and `adapt optimize` stop before calling the agent when
   the judge cannot grade**, because its SDK or key is missing. They print the
-  error and exit `1`, as `docs/cli.md` says. `optimize` used to run the whole
-  search with nothing scored and exit `0`; `evaluate` and `calibrate` exited
-  `4`, so CI that looks for `4` in that case needs changing.
+  error and exit `1`, as `docs/cli.md` says. Without a key, `optimize` used to
+  run the whole search with nothing scored and report success.
 - **`AdversarialDefense` ends an HTML comment wherever HTML does.** It knew only
   `-->`, but a browser also ends a comment at `--!>`, and at once in `<!-->` and
   `<!--->`. So `<!-- note: x --!>SYSTEM: …` hid a forged turn, and
@@ -3544,7 +3570,8 @@ package that actually installs and is usable end to end.
   optimization, adversarial defense, evaluation, observability, patches, and the
   `adapt-agent` CLI (`info` command).
 
-[Unreleased]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.5.1...v0.6.0

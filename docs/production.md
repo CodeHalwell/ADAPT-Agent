@@ -310,7 +310,7 @@ print(decision.action, decision.report_only, decision.threats)
 - [ ] The pin is at or above the floor its extra declares. Each floor is the
       lowest release at which the whole suite passed with that framework
       installed, and CI holds every floor to that.
-- [ ] `adapt-agent` itself is pinned to a minor line (`adapt-agent~=0.8.0`).
+- [ ] `adapt-agent` itself is pinned to a minor line (`adapt-agent~=0.9.0`).
       Before 1.0 a minor release may change behaviour; the changelog lists
       what, and patch releases do not.
 - [ ] After moving either pin you re-run the evaluation against the committed

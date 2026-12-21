@@ -4,7 +4,7 @@ ADAPT-Agent: Agent Development, Assessment, Protection & Tuning
 A comprehensive library for LLM agent optimization and security.
 """
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 # Framework adapters
 from adapt_agent.adapters import BaseAdapter
