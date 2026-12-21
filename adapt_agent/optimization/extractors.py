@@ -1648,7 +1648,9 @@ def extract_usage(value: Any) -> dict[str, float] | None:
     ``cost_usd`` when a price is registered for the run's model -- or a
     ``"*"`` default -- with
     :func:`adapt_agent.optimization.pricing.set_model_prices`, so cost budgets
-    work for it too.
+    work for it too. A harness run has priced each of its calls already, for
+    the model that answered it: a cost it does not give is not known, and
+    pricing all its tokens at its last model's rate would be a wrong one.
     """
     try:
         usage = find_usage(value, 3)
@@ -1656,6 +1658,7 @@ def extract_usage(value: Any) -> dict[str, float] | None:
             usage
             and "cost_usd" not in usage
             and ("input_tokens" in usage or "output_tokens" in usage)
+            and not is_harness_result(value)
         ):
             cost = usage_cost(run_model(value), usage)
             if cost is not None:

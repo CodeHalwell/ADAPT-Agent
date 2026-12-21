@@ -1399,7 +1399,13 @@
           "baseline_fingerprint",
           "cv_folds",
           "cv_agreement",
-          "min_detectable_effect_adjusted"
+          "min_detectable_effect_adjusted",
+          "objective",
+          "margin",
+          "baseline_cost",
+          "best_cost",
+          "validation_baseline_cost",
+          "validation_cost"
         ]
       },
       "Optimizer": {
@@ -1436,7 +1442,9 @@
           "max_cost",
           "on_trial",
           "checkpoint_path",
-          "checkpoint_tag"
+          "checkpoint_tag",
+          "objective",
+          "margin"
         ]
       },
       "PairedComparison": {
@@ -1545,7 +1553,9 @@
           "max_cost",
           "on_trial",
           "checkpoint_path",
-          "checkpoint_tag"
+          "checkpoint_tag",
+          "objective",
+          "margin"
         ]
       },
       "RateLimiter": {
@@ -1667,7 +1677,8 @@
           "error",
           "constraint_violations",
           "compared_score",
-          "n_excluded_rows"
+          "n_excluded_rows",
+          "cost_usd"
         ]
       },
       "TunedConfig": {
@@ -1749,7 +1760,8 @@
           "exclude",
           "repeats",
           "interval",
-          "seed"
+          "seed",
+          "margin"
         ]
       },
       "compare_runs": {
