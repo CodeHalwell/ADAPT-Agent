@@ -118,7 +118,7 @@ class Spend:
         self._lock = threading.Lock()
         #: Where everything added here is added too (see the class docstring).
         self.parent = parent
-        #: Everything added, summed; ``cost_usd`` is ``None`` while nothing had a known price.
+        #: Everything added, summed; ``cost_usd`` is that of the calls with a known price.
         self.usage = TokenUsage()
         #: Whether anything was added whose cost is unknown.
         self.unpriced = False
@@ -186,8 +186,14 @@ class Spend:
 
     @property
     def cost(self) -> float | None:
-        """USD spent, or ``None`` when no cost is known."""
-        return self.usage.cost_usd
+        """USD spent, or ``None`` unless the cost of every call is known: the
+        sum of the known ones would pass for less than was spent."""
+        return None if self.unpriced or self.unmetered else self.usage.cost_usd
+
+    @property
+    def reported(self) -> TokenUsage:
+        """:attr:`usage`, with :attr:`cost` as its cost."""
+        return dataclasses.replace(self.usage, cost_usd=self.cost)
 
     def reached(self, budget: Budget | None) -> str | None:
         """Which of ``budget``'s limits this spend has reached, in words, or
@@ -201,7 +207,7 @@ class Spend:
         if budget.cost is not None:
             if self.unpriced:
                 return "the cost of a model call is unknown"
-            spent = self.cost or 0.0
+            spent = self.usage.cost_usd or 0.0
             if spent >= budget.cost:
                 return f"${spent:.6f} spent of a budget of ${budget.cost:g}"
         return None

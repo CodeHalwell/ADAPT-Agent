@@ -33,6 +33,7 @@ from adapt_agent.harness.mcp import tool_name as mcp_tool_name
 from adapt_agent.harness.output import FINAL_RESULT, OutputValidator, as_validators, output_schema
 from adapt_agent.harness.result import RunResult
 from adapt_agent.harness.resume import DEFER, Checkpoint, _Defer, checkpoint_key
+from adapt_agent.harness.routing import Ask, Router, as_asks, router_parameters
 from adapt_agent.harness.run_context import RunContext
 from adapt_agent.harness.runlog import RunLog
 from adapt_agent.harness.session import Session
@@ -43,7 +44,7 @@ from adapt_agent.harness.subagents import (
     agent_tool,
     below,
     check_tree,
-    models_below,
+    models_of,
     sub_agents,
 )
 from adapt_agent.harness.tools import Tool, as_tool
@@ -202,6 +203,14 @@ class Agent:
             cannot be sent the first vendor's own blocks (thinking,
             compaction), so it carries on with less context.
             Its calls are priced for its own model.
+        router: A :class:`~adapt_agent.harness.routing.Router`: a small
+            decision model picks a lighter model or effort for the runs that
+            need no more, and the agent's own model takes the rest (see
+            :mod:`adapt_agent.harness.routing`).
+        ask: :class:`~adapt_agent.harness.routing.Ask` questions (one or
+            several) about each tool call the gate allows; a likely yes sends
+            the call for approval. A sub-agent that runs under its parent's
+            gate asks its parent's too.
         settings: Request settings for every model call (``{"effort": "high"}``),
             written for ``model``'s API. A provider from another vendor that
             ``<name>.model`` switches the run to is sent only
@@ -222,9 +231,9 @@ class Agent:
             fallbacks included; it is checked before each model call and before
             a reply's tools run. A run that reaches it stops with
             ``stop_reason="budget"``. A cost budget needs a known price for the
-            model, for each fallback, for each of the ``model_candidates`` and
-            for each model a sub-agent can answer with, or the agent is not
-            built. A sub-agent's spend counts against it.
+            model, for each fallback, for each of the ``model_candidates``, for
+            each route's model and decision model, and for each model a
+            sub-agent can ask, or the agent is not built. A sub-agent's spend counts against it.
         max_tool_result_chars: Longest tool result the model is shown; longer
             ones are cut, with a note saying so, before they join the history.
         max_pause_turns: Most paused turns (``stop_reason="pause_turn"``)
@@ -278,6 +287,8 @@ class Agent:
         checkpoints: Store | None = None,
         retry: RetryPolicy | None = None,
         fallbacks: Iterable[ModelProvider | str] = (),
+        router: Router | None = None,
+        ask: Ask | Iterable[Ask] | None = None,
         settings: Mapping[str, Any] | None = None,
         context: ContextPolicy | Iterable[ContextPolicy] | None = None,
         max_turns: int = 10,
@@ -309,6 +320,7 @@ class Agent:
         )
         validators = output_checks(output_type, output_validators)
         check_type("budget", budget, Budget)
+        check_type("router", router, Router)
         # A provider's parameters are <name>.<provider>.*, so it may not be named as a setting is.
         providers = as_providers(
             context_providers, reserved={spec.name for spec in provider.tunable_settings()}
@@ -377,20 +389,18 @@ class Agent:
         self.max_seconds = max_seconds
         #: The run budget (:class:`~adapt_agent.harness.budget.Budget`), or ``None``.
         self.budget = budget
-        # Fails closed: a cost budget for a model with no known price is refused.
-        require_price(budget, self.settings.get("model") or self.model_id, agent=name)
-        for fallback in backups:  # a fallback's calls are priced for its own model
-            require_price(budget, fallback.model, agent=name)
         labels, chosen = parse_model_candidates(model_candidates, provider)
         # The providers behind the candidates on another provider, by label.
         self._candidate_providers: dict[str, ModelProvider] = chosen
         #: The models ``<name>.model`` may choose, as its values (see :meth:`parameters`).
         self.model_candidates: list[str] = labels
-        for label in labels:  # as for the fallbacks: any of them may answer a run
-            require_price(budget, self._resolve_model(label)[1], agent=name)
-        # Sub-agents spend against it too, on any model they can answer with or be tuned to.
-        for model in models_below(toolbox.values(), candidates=True):
-            require_price(budget, model, agent=name)
+        #: The :class:`Router`, each route's model named as ``<name>.model`` would name it.
+        self.router: Router | None = settle_routes(router, provider, chosen)
+        #: The :class:`Ask` questions about each tool call.
+        self.ask: tuple[Ask, ...] = as_asks(ask)
+        # Fails closed: any of them may answer, be tuned to or decide, a sub-agent's included.
+        for asked in models_of([self], candidates=True):
+            require_price(budget, asked, agent=name)
         self.max_tool_result_chars = max_tool_result_chars
         self.max_pause_turns = max_pause_turns
         self.on_block = on_block
@@ -411,8 +421,7 @@ class Agent:
         if tuned is None:
             return
         self.tuned_config = apply_tuned(self, tuned)
-        require_price(self.budget, self.settings.get("model") or self.model_id, agent=self.name)
-        for model in models_below(self.toolbox.values()):
+        for model in models_of([self]):
             require_price(self.budget, model, agent=self.name)
 
     def __repr__(self) -> str:
@@ -853,6 +862,8 @@ class Agent:
         max_cost: float | None = None,
         constraints: Mapping[str, Any] | None = None,
         allow_small_sample: bool = False,
+        objective: Literal["score", "cost"] = "score",
+        margin: float = 0.02,
         out: str | os.PathLike[str] | None = None,
         deps: Any = None,
         run_log: RunLog | str | os.PathLike[str] | None = None,
@@ -904,6 +915,13 @@ class Agent:
             allow_small_sample: Keep a change on its point estimate when the
                 rows are too few for any test to be significant. ``False`` (the
                 default) keeps only significant gains.
+            objective: ``"score"`` (the default) keeps a change whose score is
+                significantly better. ``"cost"`` keeps one that is cheaper to
+                run, when the same test shows its score is not worse than the
+                untuned agent's by more than ``margin``: the way to tune a
+                ``router``, whose gain is the price. It needs known prices, as
+                ``max_cost`` does.
+            margin: With ``objective="cost"``, the most the mean score may lose.
             out: Where to write the tuned config (``.yaml``, or ``.json``). It
                 is written whether or not anything was kept, with the run's
                 scores in its header.
@@ -937,6 +955,8 @@ class Agent:
             max_cost=max_cost,
             constraints=constraints,
             allow_small_sample=allow_small_sample,
+            objective=objective,
+            margin=margin,
             out=out,
             deps=deps,
             run_log=run_log,
@@ -974,6 +994,10 @@ class Agent:
           :class:`~adapt_agent.harness.context.Summarize` policy is set;
         * ``<name>.context.max_tool_result_chars``, from a quarter of the
           limit to twice it, when ``max_tool_result_chars`` is set;
+        * ``<name>.router.min_confidence``, and for each route
+          ``<name>.router.<route>.description``, ``.model`` (one of
+          ``model_candidates``, or its own; not with ``every="turn"``) and
+          ``.effort`` (if its model takes one), when the agent has a ``router``;
         * ``<name>.<provider>.*`` for each of the ``context_providers``: the
           settings its :meth:`~adapt_agent.harness.context_providers.ContextProvider.parameters`
           declares, bound to the provider's own fields (its tools'
@@ -1069,6 +1093,7 @@ class Agent:
                     f"{name}.context.max_tool_result_chars", self.max_tool_result_chars
                 )
             )
+        params.extend(router_parameters(self, f"{name}.router"))
         for context_provider in self.context_providers:
             params.extend(context_provider.parameters(f"{name}.{context_provider.name}"))
         for child in sub_agents(self.toolbox.values()):
@@ -1520,6 +1545,27 @@ def parse_model_candidates(
         for value, provider in entries
     ]
     return unique(labels), providers
+
+
+def settle_routes(
+    router: Router | None, home: ModelProvider, providers: dict[str, ModelProvider]
+) -> Router | None:
+    """``router``, with each route's model as a ``<name>.model`` value. The
+    provider behind one on another provider joins ``providers``, which
+    :meth:`Agent._resolve_model` reads."""
+    if router is None:
+        return None
+    routes = []
+    for route in router.routes:
+        if route.model is not None:
+            (label,), found = parse_model_candidates(route.model, home)
+            known = providers.get(label)
+            if known not in (None, route.model) and isinstance(route.model, ModelProvider):
+                raise ValueError(f"route {route.name!r} and another model are both {label!r}")
+            providers.update({name: found[name] for name in found if name not in providers})
+            route = dataclasses.replace(route, model=label)
+        routes.append(route)
+    return dataclasses.replace(router, routes=routes)
 
 
 def home_model(item: Any, home: ModelProvider) -> str | None:

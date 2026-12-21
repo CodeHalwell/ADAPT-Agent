@@ -73,6 +73,7 @@ from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 
 from adapt_agent.harness.budget import Budget, Spend
+from adapt_agent.harness.routing import Ask, models_asked
 from adapt_agent.harness.tools import Tool, ToolDefinitionError
 
 if TYPE_CHECKING:
@@ -191,6 +192,8 @@ class ParentRun:
             too, as under ``approve=DEFER``; without it, the child's ask with
             no approver is refused, as anywhere without ``DEFER``.
         dry_run: Whether the run above is a dry run: the child's is then one too.
+        asks: The parent run's :class:`~adapt_agent.harness.routing.Ask`
+            questions, which a child that runs under the parent's gate asks too.
     """
 
     agent: str
@@ -207,6 +210,7 @@ class ParentRun:
     pausable: bool = False
     defer: bool = False
     dry_run: bool = False
+    asks: tuple[Ask, ...] = ()
 
 
 def outside_a_run(input: str) -> str:
@@ -310,8 +314,9 @@ def models_below(tools: Iterable[Tool], *, candidates: bool = False) -> list[str
     """Every model that can answer in the sub-agents among ``tools``, at any
     depth: each one's model as a run asks for it, and its fallbacks' models.
     With ``candidates``, each one's ``model_candidates`` too, which tuning its
-    ``<name>.model`` may switch it to. A cost budget above them needs a price
-    for each."""
+    ``<name>.model`` may switch it to. The models of its routes, and of the
+    decision models it asks, are among them. A cost budget above them needs a
+    price for each."""
     return models(below(tools), candidates=candidates)
 
 
@@ -334,6 +339,7 @@ def models(agents: Iterable[Agent], *, candidates: bool) -> list[str]:
         models[asked] = None
         for fallback in agent.fallbacks:
             models[fallback.model] = None
+        models.update(dict.fromkeys(models_asked(agent)))
         if candidates:
             for label in agent.model_candidates:
                 models[agent._resolve_model(label)[1]] = None

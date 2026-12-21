@@ -8,6 +8,8 @@ One run, in order::
     before_run hooks                            may replace the input
     gate.review_input(history + input)          blocked -> SecurityBlockedError; nothing runs
     messages = few_shot + history + [user(input)]
+    (a router: its decision model reads the screened input and picks the route,
+     so the model and settings; no usable answer -> the agent's own)
     the agent's instructions(run context)       their text: gate.review_input; blocked ->
                                                 SecurityBlockedError; passed -> added to the
                                                 end of this run's system prompt
@@ -17,6 +19,7 @@ One run, in order::
      gate.review_input(each tool's name, description and schema); blocked -> left out;
      passed -> offered, with the agent's own description for it if it has one)
     each turn:
+        (a router with every="turn": the effort is picked again)
         (before each model call, a summary's included: budget spent -> stop)
         (Summarize policy, once the conversation is long enough: the model
          summarises it; gate.review_input(summary, state), and when streamed
@@ -37,6 +40,10 @@ One run, in order::
          take the run context); the turn's other calls are answered without
          running; rejected -> an error result answering the call, and the model
          tries again, up to output_retries times)
+        (on a lighter route: a typed answer rejected, every tool call failed for
+         two turns running, or a final answer that the output check passed and
+         the router's check_drafts did not -> once, the run moves to the
+         agent's own model and goes on)
         (budget spent -> answer every call as not run; stop)
         run each tool call (below); append one user message holding every result, in order
         (a call waits, for approval under approve=DEFER or for a deferred tool's
@@ -59,7 +66,9 @@ and for each tool call, inside an ``execute_tool`` span::
     unknown tool                                    -> error result; not run
     before_tool hooks                               may replace the arguments
     arguments that fail the schema                  -> error result; not run
-    gate.check_tool_call                            ask -> the approver, or block
+    gate.check_tool_call, then, if it allows the call, the tool's needs_approval and the
+    agent's ask= questions (which can only turn an allow into an ask)
+                                                    ask -> the approver, or block
                                                     (approve=DEFER: the call waits)
     a deferred tool                                 -> the call waits for its result
     blocked                                         -> error result carrying decision.reason
@@ -151,6 +160,7 @@ from adapt_agent.harness.context import (
 )
 from adapt_agent.harness.context_providers import overrides
 from adapt_agent.harness.control import EXIT_ACCEPTED, TRANSFERRED, ControlTool
+from adapt_agent.harness.decisions import Answer, Decision, DecisionModel, Question
 from adapt_agent.harness.events import (
     Event,
     RunFinished,
@@ -166,6 +176,7 @@ from adapt_agent.harness.hooks import (
     ModelRequest,
     for_tool,
     hooks_at,
+    on_own_thread,
     run_after_model,
     run_after_run,
     run_after_tool,
@@ -215,6 +226,17 @@ from adapt_agent.harness.resume import (
     to_record,
     with_spend,
 )
+from adapt_agent.harness.routing import (
+    FAILED_TURNS,
+    FAILING_TOOLS,
+    REJECTED_ANSWER,
+    UNFIT_DRAFT,
+    NotAsked,
+    Routing,
+    failed_turns,
+    needs_person,
+    request_for,
+)
 from adapt_agent.harness.run_context import RunContext
 from adapt_agent.harness.runlog import error_record
 from adapt_agent.harness.stores import json_copy
@@ -223,6 +245,7 @@ from adapt_agent.harness.subagents import (
     AgentTool,
     ParentRun,
     SubAgentStopped,
+    models,
     models_below,
     reads_untrusted,
 )
@@ -797,9 +820,11 @@ class _Run:
         self.observer = agent.observer
         if self.observer is None and parent is not None:
             self.observer = parent.observer  # one trace for the whole run
-        gate = agent.gate
+        gate, asks = agent.gate, agent.ask
         if parent is not None and gate is agent._default_gate:
-            gate = parent.gate
+            gate, asks = parent.gate, (*parent.asks, *asks)
+        #: The run's route, and its Ask questions: the parent's come with the parent's gate.
+        self.routing = Routing(agent.router, asks, self._answer)
         #: The gate as given, before the view: a sub-agent of this run given none uses it.
         self.base_gate = gate
         self.gate = (
@@ -896,11 +921,13 @@ class _Run:
         self.spend = Spend(parent=None if parent is None else parent.spend)
         self.above: tuple[tuple[Spend, Budget], ...] = () if parent is None else parent.limits
         self._check_prices(agent, offered)
-        #: The providers a model call tries, in order.
-        self.chain = (
+        # The agent's own model, then its fallbacks.
+        self._own_chain = (
             _Link(self.provider, self.settings, self.requested_model),
             *(_Link(fb, agent.request_settings(fb), fb.model) for fb in agent.fallbacks),
         )
+        #: The providers a model call tries, in order.
+        self.chain = self._own_chain
 
     def _check_prices(self, agent: Agent, offered: Sequence[Tool]) -> None:
         """Refuse a cost budget, this run's or one above it, that a model the
@@ -910,13 +937,8 @@ class _Run:
         have been tuned to one with no known price since. A sub-agent's
         models are priced too, so a cost budget fails closed on them as well.
         """
-        budgets = (self.budget, *(limit for _, limit in self.above))
-        for budget in budgets:
-            require_price(budget, self.requested_model, agent=agent.name)
-            for fallback in agent.fallbacks:
-                require_price(budget, fallback.model, agent=agent.name)
-        for budget in budgets:
-            for model in models_below(offered):
+        for budget in (self.budget, *(limit for _, limit in self.above)):
+            for model in (*models([agent], candidates=False), *models_below(offered)):
                 require_price(budget, model, agent=agent.name)
 
     def _set_output_type(self, agent: Agent) -> None:
@@ -1037,7 +1059,7 @@ class _Run:
             messages=list(self.messages if checkpoint is None else self.messages[:-1]),
             trajectory=Trajectory(list(self.calls), self.turns),
             decisions=list(self.decisions),
-            usage=self.spend.usage,
+            usage=self.usage,
             cost_usd=self.spend.cost,
             stop_reason=stop,
             model=self.model,
@@ -1054,6 +1076,7 @@ class _Run:
             checkpoint=checkpoint,
             dry_run=self.dry_run,
             planned=tuple(self.planned),
+            routing=list(self.routing.decisions),
         )
 
     async def _turns(
@@ -1082,6 +1105,9 @@ class _Run:
             before = await self._begin(input_data, history)
             if before is not None:
                 return before
+            await self.routing.begin()
+            self._take_route()
+            self.model = self.requested_model
         else:
             history = await self._begin_resumed()
         try:
@@ -1112,6 +1138,9 @@ class _Run:
         if self._expired():
             return self._last_text, "timeout"
         await self._save()
+        if self.turns:
+            await self.routing.next_turn(self.turns + 1, self.messages)
+            self._take_route()
         try:
             if self.summarize is not None:
                 await self._maybe_summarize()
@@ -1192,6 +1221,12 @@ class _Run:
             return None
         if self.typed is not None:
             return await self._plain_answer(message)
+        if self.routing.checks_drafts:
+            await self.gate.areview_output(response.text)
+            if not await self._stands(response.text):
+                self.messages.pop()  # the agent's own model takes this turn again
+                return None
+            self._output_screened = True
         return response.text, "stop_sequence" if reason == "stop_sequence" else "end_turn"
 
     async def _calls_turn(self, message: Message) -> tuple[str, str] | None:
@@ -1211,6 +1246,8 @@ class _Run:
         self.messages.append(Message("user", every_answer(results)))
         if limit is not None:
             return self._last_text, limit
+        if failed_turns(self.messages) >= FAILED_TURNS:
+            self._escalate(FAILING_TOOLS)
         return None
 
     async def _begin(self, input_data: Any, history: Sequence[Message]) -> tuple[str, str] | None:
@@ -1244,7 +1281,8 @@ class _Run:
         await self.gate.areview_input(
             screened_input(history, input_data), state=self._state(0, history)
         )
-        user = Message.user(as_text(input_data))
+        self.routing.request = as_text(input_data)
+        user = Message.user(self.routing.request)
         examples = agent.example_messages()
         if history:
             # A session's history already starts with the examples, if it has them.
@@ -1766,6 +1804,94 @@ class _Run:
             return f"the gate blocked the summary ({', '.join(exc.threats) or 'blocked'})"
         return None
 
+    # -- routing ----------------------------------------------------------------------
+
+    async def _answer(
+        self,
+        model: DecisionModel,
+        state: Any,
+        question: Question,
+        purpose: str,
+        limit: float,
+    ) -> Answer | None:
+        """``model``'s answer to one question, within ``limit`` seconds and
+        the run's time, in a chat span of its own. What it spends counts in
+        the run's spend, at its own model's price; it is not asked once the
+        budget is spent.
+
+        A synchronous run calls it on a thread of its own, so that one that
+        never answers holds nothing up once the time is over.
+        """
+        if self._budget_reached():
+            raise NotAsked(_LIMIT_REASONS["budget"])
+        remaining = self._remaining()
+        questions = {purpose: question}
+        with self._decision_span(model, purpose) as span:
+            async with asyncio.timeout(limit if remaining is None else min(limit, remaining)):
+                if self.sync_model:
+                    decision = await on_own_thread(model.decide, state, questions)
+                else:
+                    decision = await model.adecide(state, questions)
+            if not isinstance(decision, Decision):
+                raise TypeError(f"{type(model).__name__} did not return a Decision")
+            if span is not None:
+                span.record(decision)
+        if decision.usage is None:
+            self.spend.add_unmetered()
+        else:
+            usage = dataclasses.replace(decision.usage, calls=1)
+            self.spend.add(usage, usage_cost(model.model, usage))
+        return decision.answers.get(purpose)
+
+    def _decision_span(self, model: DecisionModel, purpose: str) -> Any:
+        if self.observer is None:
+            return contextlib.nullcontext()
+        return self.observer.chat_span(
+            self.agent.name,
+            model.model,
+            parent_id=self.trace_id,
+            purpose=purpose,
+        )
+
+    def _take_route(self) -> None:
+        """Point the run's model calls at the route it is on. A lighter
+        route's model comes first, then the agent's own and its fallbacks, so
+        an error that would move on to a fallback moves on to them."""
+        route = self.routing.light
+        own = self._own_chain[0]
+        link = own if route is None else _Link(*request_for(self.agent, route))
+        elsewhere = link.provider is not own.provider or link.model != own.model
+        self.chain = (link, *(self._own_chain if elsewhere else self._own_chain[1:]))
+        self.provider, self.settings, self.requested_model = (
+            link.provider,
+            link.settings,
+            link.model,
+        )
+
+    def _escalate(self, reason: str) -> bool:
+        """Move a run on a lighter route to the agent's own model, once (see
+        :meth:`~adapt_agent.harness.routing.Routing.escalate`), if there is
+        another turn for it. Returns whether it moved."""
+        if not self._can_go_on() or not self.routing.escalate(reason):
+            return False
+        logger.info("%s: moved to the agent's own model: %s", self.agent.name, reason)
+        self._take_route()
+        return True
+
+    async def _stands(self, draft: str) -> bool:
+        """Whether a final answer the gate's output check has passed is the
+        run's (see :meth:`~adapt_agent.harness.routing.Routing.keeps`). If
+        not, the run has moved to the agent's own model. With no turn, time or
+        budget left to do better in, it stands."""
+        if not self._can_go_on():
+            return True
+        return await self.routing.keeps(draft) or not self._escalate(UNFIT_DRAFT)
+
+    def _can_go_on(self) -> bool:
+        """Whether the run's limits leave it another turn."""
+        spent = self.turns >= self.agent.max_turns or self._expired()
+        return not spent and not self._budget_reached()
+
     # -- typed output ---------------------------------------------------------------
 
     async def _final_result(self, message: Message) -> tuple[str, str] | None:
@@ -1781,7 +1907,8 @@ class _Run:
         trajectory entry.
 
         Returns ``(output, stop reason)`` when the run ends, or ``None`` when
-        the answer was rejected and the model may try again. The validators
+        the answer was rejected and the model may try again: the agent's own,
+        with every retry left, if the run was on a lighter route. The validators
         run within the run's time limit: raises :class:`_DeadlineReached`,
         once every call is answered, if they run past it.
         """
@@ -1792,7 +1919,7 @@ class _Run:
         final = next(call for call in message.tool_calls if call.name == FINAL_RESULT)
         answer = answer_text(final)
         await self.gate.areview_output(answer)  # before it is read or shown
-        timed_out = False
+        timed_out = moved = False
         try:
             data = await self._by_deadline(
                 run_validators(self.validators, typed.parse(answer), self._run_context())
@@ -1805,8 +1932,29 @@ class _Run:
             verdict = ToolResultBlock(final.id, _UNCHECKED_ANSWER, is_error=True)
             accepted, timed_out = False, True
         else:
-            verdict = ToolResultBlock(final.id, ACCEPTED)
-            accepted = True
+            accepted = await self._stands(answer)
+            moved = not accepted
+            verdict = ToolResultBlock(
+                final.id, REJECTED.format(why=UNFIT_DRAFT) if moved else ACCEPTED, is_error=moved
+            )
+        self._close_answered(message, final, verdict)
+        if timed_out:
+            raise _DeadlineReached
+        if accepted:
+            self.data = data
+        elif moved or self._escalate(REJECTED_ANSWER):
+            return None
+        elif self._output_failures < self.retries:
+            self._output_failures += 1
+            return None
+        self._output_screened = True
+        return answer, "end_turn" if accepted else "invalid_output"
+
+    def _close_answered(
+        self, message: Message, final: ToolUseBlock, verdict: ToolResultBlock
+    ) -> None:
+        """Answer every call of the turn whose call ``final`` was the typed
+        answer, in one user message (see :meth:`_final_result`)."""
         answers: list[ToolResultBlock] = []
         for call in message.tool_calls:
             if call is final:
@@ -1817,28 +1965,21 @@ class _Run:
             else:
                 answers.append(self._unrun(message, call, _BESIDE_THE_ANSWER))
         self.messages.append(Message("user", tuple(answers)))
-        if timed_out:
-            raise _DeadlineReached
-        if accepted:
-            self.data = data
-        elif self._output_failures < self.retries:
-            self._output_failures += 1
-            return None
-        self._output_screened = True
-        return answer, "end_turn" if accepted else "invalid_output"
 
     async def _plain_answer(self, message: Message) -> tuple[str, str] | None:
         """A plain-text answer from an agent with an output type.
 
         It gets one nudge to answer through ``final_result``, which counts
-        against ``output_retries``; returns ``None`` then. Otherwise the run
-        ends with ``invalid_output`` and this text, which the output check
-        screens like any final text.
+        against ``output_retries`` unless it moved the run off a lighter
+        route; returns ``None`` then. Otherwise the run ends with
+        ``invalid_output`` and this text, which the output check screens like
+        any final text.
         """
-        if self._nudged or self._output_failures >= self.retries:
-            return message.text, "invalid_output"
-        self._nudged = True
-        self._output_failures += 1
+        if not self._escalate(REJECTED_ANSWER):
+            if self._nudged or self._output_failures >= self.retries:
+                return message.text, "invalid_output"
+            self._nudged = True
+            self._output_failures += 1
         await self._show(message)
         self.messages.append(Message.user(NUDGE))
         return None
@@ -2412,6 +2553,7 @@ class _Run:
             pausable=self._can_pause(),
             defer=self.defer,
             dry_run=self.dry_run,
+            asks=self.routing.asks,
         )
 
     def _absorb(self, child: _Run, call: ToolUseBlock) -> None:
@@ -2498,16 +2640,24 @@ class _Run:
         return call, tool, kwargs
 
     async def _verdict(
-        self, call: ToolUseBlock, tool: Tool, state: dict[str, Any], span: Any
+        self,
+        call: ToolUseBlock,
+        tool: Tool,
+        state: dict[str, Any],
+        span: Any,
+        *,
+        advised: bool = True,
     ) -> ToolDecision:
         """The gate's verdict on a call, tightened by the tool's own: a call
         the gate allows still needs approval when the tool says every call to
         it does. That holds under a report-only gate, as it is not the gate's
-        rule."""
+        rule. The agent's ``ask`` questions have the last word (``advised``),
+        and only on a call still allowed."""
         decision = await self.gate.acheck_tool_call(call.name, dict(call.arguments), state=state)
         if tool.needs_approval and decision.allowed:
-            threats = (*decision.threats, f"tool:approval:{call.name}")
-            decision = dataclasses.replace(decision, action=ASK, threats=threats, report_only=False)
+            decision = needs_person(decision, f"tool:approval:{call.name}")
+        if advised:
+            decision = await self.routing.advise(call, decision)
         span.record(decision, "call")
         return decision
 
@@ -2705,6 +2855,8 @@ class _Run:
         self.model = state.model
         self.answered_by = state.provider
         self.fallback_calls = state.fallback_calls
+        self.routing.decisions, self.routing.request = list(state.routing), state.request
+        self._take_route()
         self._earlier = state.duration_s
         self._paused = state.paused
         if state.paused is not None:
@@ -2766,6 +2918,8 @@ class _Run:
                 state=self.state,
                 paused=paused,
                 origin=None if self.origin is None else self.origin.digest,
+                routing=list(self.routing.decisions),
+                request=self.routing.request,
             )
         )
 
@@ -3035,7 +3189,8 @@ class _Run:
         if kwargs is None:
             return self._invalid(call, problems)
         state = self._state(self.turns, self.messages, held)
-        checked = await self._verdict(call, tool, state, span)
+        # A person has just approved it, so no Ask is put again.
+        checked = await self._verdict(call, tool, state, span, advised=False)
         action = checked.resolve(approvals_supported=True)
         approved: bool | None = None
         if checked.needs_approval:
@@ -3131,7 +3286,7 @@ class _Run:
     @property
     def usage(self) -> TokenUsage:
         """Tokens and cost spent so far (kept in :attr:`spend`)."""
-        return self.spend.usage
+        return self.spend.reported
 
     def _ctx(self) -> HookContext:
         # A copy: a hook that changes it in place must change nothing in the run.

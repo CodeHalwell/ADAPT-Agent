@@ -115,7 +115,7 @@ import os
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 from adapt_agent.core.governance import GovernanceGate
 from adapt_agent.core.messages import Message
@@ -144,7 +144,7 @@ from adapt_agent.harness.composition_resume import (
 )
 from adapt_agent.harness.control import EXIT_LOOP, ControlTool, exit_tool, transfer_tool
 from adapt_agent.harness.loop import _Resuming, _Run, as_text
-from adapt_agent.harness.result import GateVerdict, RunResult, Summary
+from adapt_agent.harness.result import GateVerdict, RoutingDecision, RunResult, Summary
 from adapt_agent.harness.resume import AWAITING_APPROVAL, DEFER, _Defer, checkpoint_key, claim
 from adapt_agent.harness.stores import Store
 from adapt_agent.harness.subagents import FINISHED, ParentRun, models_of
@@ -192,6 +192,7 @@ class CompositionResult(RunResult):
       order of :attr:`steps`; ``trajectory.steps`` counts every model call.
     * ``usage``, ``cost_usd``: the composition's spend, every step's included.
     * ``fallback_calls``: summed over the steps.
+    * ``routing``: every step's, in the order of :attr:`steps`.
     * ``taint_level``, ``taint_sources``: every source any step read.
     * ``agent``, ``run_id``, ``duration_s``: the composition's name, its run's
       id (also its trace's) and its wall-clock seconds (each stretch's, added
@@ -502,6 +503,8 @@ class Composition:
         max_cost: float | None = None,
         constraints: Mapping[str, Any] | None = None,
         allow_small_sample: bool = False,
+        objective: Literal["score", "cost"] = "score",
+        margin: float = 0.02,
         out: str | os.PathLike[str] | None = None,
         deps: Any = None,
         **options: Any,
@@ -533,7 +536,7 @@ class Composition:
 
         Args:
             dataset, metrics, judge, primary_metric, val_dataset, max_evals,
-            allow_small_sample, out, deps:
+            allow_small_sample, objective, margin, out, deps:
                 As for :meth:`Agent.optimize <adapt_agent.harness.Agent.optimize>`.
             max_cost: The most the search may spend, in USD. It needs a known
                 price for every model any of the composition's agents can
@@ -564,6 +567,8 @@ class Composition:
             max_cost=max_cost,
             constraints=constraints,
             allow_small_sample=allow_small_sample,
+            objective=objective,
+            margin=margin,
             out=out,
             deps=deps,
             run_log=None,
@@ -1599,6 +1604,7 @@ class _CompositionRun:
         turns = 0
         decisions: list[GateVerdict] = []
         summaries: list[Summary] = []
+        routing: list[RoutingDecision] = []
         read = Taint()
         read.add(*self.carried)  # what the run had read before it was resumed
         for result in ending.results:
@@ -1606,6 +1612,7 @@ class _CompositionRun:
             turns += result.trajectory.steps or 0
             decisions.extend(result.decisions)
             summaries.extend(result.summaries)
+            routing.extend(result.routing)
             read.add(*carried(result))
         level, sources = read.carried()
         output = ending.output if ending.output is not None else (last.output if last else "")
@@ -1614,7 +1621,7 @@ class _CompositionRun:
             messages=[] if joined or last is None else list(last.messages),
             trajectory=Trajectory(calls, turns),
             decisions=decisions,
-            usage=self.spend.usage,
+            usage=self.spend.reported,
             cost_usd=self.spend.cost,
             stop_reason=self.stopped or (last.stop_reason if last else "end_turn"),
             model=last.model if last else "",
@@ -1632,6 +1639,7 @@ class _CompositionRun:
             # A paused step's checkpoint is the composition's to carry on.
             steps=[dataclasses.replace(result, checkpoint=None) for result in ending.results],
             kind=self.composition.kind,
+            routing=routing,
         )
 
 

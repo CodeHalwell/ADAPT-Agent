@@ -72,6 +72,7 @@ from adapt_agent.harness.resume import (
     mapping,
     number,
     read_messages,
+    read_routing,
     run_state,
     summary_from_dict,
     text,
@@ -297,7 +298,9 @@ def paused_from_dict(data: Any) -> PausedStep:
 def result_to_dict(result: RunResult) -> dict[str, Any]:
     """A finished step's result, as the composition's checkpoint keeps it: its
     conversation with its hidden marks, as an agent's checkpoint keeps one."""
+    routing = {"routing": [each.to_dict() for each in result.routing]} if result.routing else {}
     return {
+        **routing,
         "agent": result.agent,
         "run_id": result.run_id,
         "output": result.output,
@@ -358,6 +361,7 @@ def result_from_dict(data: Any) -> RunResult:
         fallback_calls=count(data["fallback_calls"], "fallback calls"),
         taint_level=level,
         taint_sources=sources,
+        routing=read_routing(data.get("routing", [])),
     )
 
 

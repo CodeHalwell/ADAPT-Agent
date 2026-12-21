@@ -45,6 +45,18 @@ from adapt_agent.harness.composition import (
 from adapt_agent.harness.composition_resume import CompositionCheckpoint
 from adapt_agent.harness.context import ClearToolResults, ServerCompaction, Summarize
 from adapt_agent.harness.context_providers import ContextProvider
+from adapt_agent.harness.decisions import (
+    Choice,
+    ChoiceAnswer,
+    Decision,
+    DecisionModel,
+    Score,
+    ScoreAnswer,
+    ScriptedDecisions,
+    SystemOne,
+    YesNo,
+    YesNoAnswer,
+)
 from adapt_agent.harness.events import (
     Event,
     RunFinished,
@@ -59,8 +71,15 @@ from adapt_agent.harness.loop import WITHHELD
 from adapt_agent.harness.mcp import MCPServer, MCPServerError
 from adapt_agent.harness.memory import Memory
 from adapt_agent.harness.output import RetryOutput
-from adapt_agent.harness.result import GateVerdict, PendingCall, RunResult, Summary
+from adapt_agent.harness.result import (
+    GateVerdict,
+    PendingCall,
+    RoutingDecision,
+    RunResult,
+    Summary,
+)
 from adapt_agent.harness.resume import DEFER, Checkpoint
+from adapt_agent.harness.routing import Ask, Route, Router
 from adapt_agent.harness.run_context import RunContext
 from adapt_agent.harness.runlog import RunLog
 from adapt_agent.harness.session import Session, SessionBusyError, SessionSaveError
@@ -76,13 +95,18 @@ __all__ = [
     "Agent",
     "AgentTool",
     "Approver",
+    "Ask",
     "Budget",
     "Checkpoint",
+    "Choice",
+    "ChoiceAnswer",
     "ClearToolResults",
     "Composition",
     "CompositionCheckpoint",
     "CompositionResult",
     "ContextProvider",
+    "Decision",
+    "DecisionModel",
     "Event",
     "FileStore",
     "GateVerdict",
@@ -97,11 +121,17 @@ __all__ = [
     "ModelResponse",
     "PendingCall",
     "RetryOutput",
+    "Route",
+    "Router",
+    "RoutingDecision",
     "RunContext",
     "RunFinished",
     "RunLog",
     "RunResult",
     "SQLiteStore",
+    "Score",
+    "ScoreAnswer",
+    "ScriptedDecisions",
     "ScriptedProvider",
     "ServerCompaction",
     "Session",
@@ -111,6 +141,7 @@ __all__ = [
     "Summarize",
     "Summarized",
     "Summary",
+    "SystemOne",
     "TextEvent",
     "TextWithheld",
     "Tool",
@@ -119,6 +150,8 @@ __all__ = [
     "ToolSpec",
     "ToolStarted",
     "TuningReport",
+    "YesNo",
+    "YesNoAnswer",
     "handoff",
     "parallel",
     "sequence",
