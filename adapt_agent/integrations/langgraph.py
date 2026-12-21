@@ -106,14 +106,10 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 #: ``on_tool_violation`` values.
 _TOOL_VIOLATION_MODES = ("raise", "refuse")
 
-#: LangGraph's ``TAG_NOSTREAM``: a chat-model run carrying it is skipped by the
-#: ``stream_mode="messages"`` handler, whose node-output path then delivers the
-#: finished message instead. Spelled out so this module imports no LangGraph.
+#: LangGraph's ``TAG_NOSTREAM``, spelled out so this module imports no LangGraph.
 _TAG_NOSTREAM = "nostream"
 
-#: ``langgraph._internal._constants.CONFIG_KEY_CHECKPOINTER``: where Pregel puts
-#: the run's checkpointer in ``config["configurable"]``. An ``interrupt()``
-#: without one pauses a run that can never be resumed.
+#: LangGraph's ``CONFIG_KEY_CHECKPOINTER``: where Pregel keeps the run's checkpointer.
 _CONFIG_KEY_CHECKPOINTER = "__pregel_checkpointer"
 
 #: Decisions an approver may return, in ``HumanInTheLoopMiddleware``'s terms.
@@ -270,8 +266,7 @@ class _ToolGovernor:
         name = request.tool_call["name"]
         with traced(self.observer, self.gate.agent_id, f"langgraph.tool:{name}"):
             state = self._state(request)
-            # Screens run in a worker thread (they are CPU work); the copied
-            # context keeps LangGraph's `interrupt()` working from inside one.
+            # Screens are CPU work, so in a worker; the copied context keeps interrupt() working.
             outcome = await asyncio.to_thread(self._before, request, state)
             if not is_request(outcome):
                 return outcome
@@ -302,7 +297,12 @@ class _ToolGovernor:
         return request
 
     def _after(self, request: Any, result: Any, state: dict[str, Any]) -> Any:
-        """Screen the tool's result before it can reach the next model call."""
+        """Screen the tool's result before it can reach the next model call.
+
+        A withheld ``Command`` result's state update (a handoff, a custom key) is
+        dropped with its content: half-applying a poisoned result is not
+        withholding it.
+        """
         name = request.tool_call["name"]
         content = getattr(result, "content", result) if is_tool_message(result) else result
         decision = self.gate.check_tool_result(name, content, state=state)
@@ -311,8 +311,6 @@ class _ToolGovernor:
             return result
         if self.on_tool_violation == "raise":
             raise SecurityBlockedError(withheld(decision), list(decision.threats))
-        # A `Command` result's state update (a handoff, a custom key) is dropped
-        # with its content: half-applying a poisoned result is not withholding it.
         return tool_message(request, withheld(decision), status="error")
 
     def _refuse(self, request: Any, decision: ToolDecision) -> Any:
@@ -332,41 +330,46 @@ class _ToolGovernor:
         if kind == "approve":
             return request
         if kind == "edit":
-            edited = body.get("edited_action") if isinstance(body, Mapping) else None
-            if (
-                not isinstance(edited, Mapping)
-                or edited.get("name", call["name"]) != call["name"]
-                or not isinstance(edited.get("args"), Mapping)
-            ):
-                # Switching tools would bypass the name-based policy the human
-                # was asked about; a malformed edit is not an approval.
-                return self._refuse(request, blocked(decision, "tool:approval:invalid_edit"))
-            args = dict(edited["args"])
-            recheck = self.gate.check_tool_call(call["name"], args, state=state)
-            record(self.observer, recheck, "call")
-            if recheck.blocked:
-                # The edit is screened like the model's own call: an approver
-                # cannot paste a payload past the firewall. A remaining "ask"
-                # is the approval list again, which this human just answered.
-                return self._refuse(request, recheck)
-            return request.override(tool_call={**call, "args": args})
+            return self._edited(request, decision, body, state)
         if kind == "respond":
-            message = str(body.get("message", "")) if isinstance(body, Mapping) else ""
-            screened = self.gate.check_tool_result(call["name"], message, state=state)
-            record(self.observer, screened, "result")
-            if screened.blocked:
-                return tool_message(request, withheld(screened), status="error")
-            return tool_message(request, message, status="success")
-        reason = body.get("message") if isinstance(body, Mapping) else None
-        if kind == "reject" and isinstance(reason, str) and reason:
-            text = f"User rejected the tool call for `{call['name']}` with reason: {reason}"
-        else:
-            # A rejection, or an answer this binding cannot read: never a run.
-            text = (
-                f"User rejected the tool call for `{call['name']}`. The tool was not "
-                "executed. Do not retry this tool call unless the user explicitly requests it."
-            )
-        return tool_message(request, text, status="error")
+            return self._responded(request, body, state)
+        return rejected(request, kind, body)
+
+    def _edited(
+        self, request: Any, decision: ToolDecision, body: Any, state: dict[str, Any]
+    ) -> Any:
+        """Run the call with the approver's edited arguments, once they pass the gate.
+
+        Switching tools would bypass the name-based policy the human was asked
+        about, and a malformed edit is not an approval: both are refused. The
+        edit is screened like the model's own call, so an approver cannot paste a
+        payload past the firewall. A remaining "ask" is the approval list again,
+        which this human just answered.
+        """
+        call = request.tool_call
+        edited = body.get("edited_action") if isinstance(body, Mapping) else None
+        if (
+            not isinstance(edited, Mapping)
+            or edited.get("name", call["name"]) != call["name"]
+            or not isinstance(edited.get("args"), Mapping)
+        ):
+            return self._refuse(request, blocked(decision, "tool:approval:invalid_edit"))
+        args = dict(edited["args"])
+        recheck = self.gate.check_tool_call(call["name"], args, state=state)
+        record(self.observer, recheck, "call")
+        if recheck.blocked:
+            return self._refuse(request, recheck)
+        return request.override(tool_call={**call, "args": args})
+
+    def _responded(self, request: Any, body: Any, state: dict[str, Any]) -> Any:
+        """The approver's answer in the tool's place, screened as the tool's result."""
+        call = request.tool_call
+        message = str(body.get("message", "")) if isinstance(body, Mapping) else ""
+        screened = self.gate.check_tool_result(call["name"], message, state=state)
+        record(self.observer, screened, "result")
+        if screened.blocked:
+            return tool_message(request, withheld(screened), status="error")
+        return tool_message(request, message, status="success")
 
     def _approval_request(self, call: Mapping[str, Any], decision: ToolDecision) -> dict[str, Any]:
         """The interrupt value, readable by ``HumanInTheLoopMiddleware`` UIs.
@@ -402,11 +405,7 @@ class _ToolGovernor:
         }
 
 
-#: Published with the interrupt (LangGraph does not enforce a dict schema), so
-#: a client can render the choices. Answers are validated by `parse_decision`,
-#: which also accepts the batched ``{"decisions": [...]}`` shape a
-#: ``HumanInTheLoopMiddleware`` UI sends -- a typed ``response_schema`` would
-#: reject that with an unhandled ``ValidationError``.
+#: Published with the interrupt so a client can render the choices; see `parse_decision`.
 _DECISION_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -425,7 +424,13 @@ def parse_decision(answer: Any) -> tuple[str, Any]:
     ``"reject"`` with an optional ``message``, ``"edit"`` with
     ``edited_action``, ``"respond"`` with ``message``); the batched
     ``{"decisions": [<one decision>]}``; ``True`` / ``False``; or the strings
-    ``"approve"`` / ``"reject"``.
+    ``"approve"`` / ``"reject"``. One interrupt is one call, so several decisions
+    cannot be matched to it.
+
+    Answers are validated here rather than by the interrupt's
+    ``response_schema``, which LangGraph does not enforce for a dict schema: a
+    typed one would reject the batched shape a ``HumanInTheLoopMiddleware`` UI
+    sends with an unhandled ``ValidationError``.
     """
     if answer is True:
         return "approve", {}
@@ -434,7 +439,6 @@ def parse_decision(answer: Any) -> tuple[str, Any]:
     if isinstance(answer, Mapping):
         decisions = answer.get("decisions")
         if decisions is not None:
-            # One interrupt is one call: several decisions cannot be matched to it.
             if isinstance(decisions, (list, tuple)) and len(decisions) == 1:
                 return parse_decision(decisions[0])
             return "invalid", {}
@@ -442,6 +446,20 @@ def parse_decision(answer: Any) -> tuple[str, Any]:
         if kind in _APPROVAL_DECISIONS:
             return str(kind), answer
     return "invalid", {}
+
+
+def rejected(request: Any, kind: str, body: Any) -> Any:
+    """The refusal for a rejection, or for an answer this binding cannot read: never a run."""
+    call = request.tool_call
+    reason = body.get("message") if isinstance(body, Mapping) else None
+    if kind == "reject" and isinstance(reason, str) and reason:
+        text = f"User rejected the tool call for `{call['name']}` with reason: {reason}"
+    else:
+        text = (
+            f"User rejected the tool call for `{call['name']}`. The tool was not "
+            "executed. Do not retry this tool call unless the user explicitly requests it."
+        )
+    return tool_message(request, text, status="error")
 
 
 def blocked(decision: ToolDecision, label: str) -> ToolDecision:
@@ -493,9 +511,7 @@ class _ModelGovernor:
         self.screen_output = screen_output
         self.screen_stream = screen_stream
         self.observer = observer
-        # Messages already screened clean in the same run. The request carries
-        # the whole history on every model call; rescanning it is quadratic.
-        # A run is one invocation of the graph -- see `run_handle`.
+        # Messages screened clean in the same run (see run_handle): each call resends them all.
         self.runs = RunScreens()
 
     def wrap(self, request: Any, handler: Callable[[Any], Any]) -> Any:
@@ -504,15 +520,13 @@ class _ModelGovernor:
             return self._after(handler(request))
 
     async def awrap(self, request: Any, handler: Callable[[Any], Awaitable[Any]]) -> Any:
-        # The scans run in a worker thread: they are CPU work, and on the event
-        # loop one long history would stall every other run sharing it.
+        # In a worker thread: on the loop, one long history would stall every run sharing it.
         with traced(self.observer, self.controls.agent_id, "langgraph.model_call"):
             request = await asyncio.to_thread(self._before, request)
             return await asyncio.to_thread(self._after, await handler(request))
 
     def _before(self, request: Any) -> Any:
-        # `request.messages` is exactly what this call sends, after every
-        # earlier middleware's edits -- not the state as it was at node entry.
+        """Screen ``request.messages``: what this call sends, after every earlier edit."""
         state = policy_state(request.messages, request.state, request.runtime)
         screened = screenable(request.messages)
         if isinstance(screened, list):
@@ -526,9 +540,12 @@ class _ModelGovernor:
         return request
 
     def _after(self, response: Any) -> Any:
-        # Inside the model node, before the response is written to the state
-        # (and checkpointed) or returned: an `after_model` hook runs a node
-        # later, when `stream_mode="updates"` has already delivered it.
+        """Screen the response inside the model node, before it reaches the state.
+
+        That is before it is written to the state (and checkpointed) or
+        returned: an ``after_model`` hook runs a node later, when
+        ``stream_mode="updates"`` has already delivered it.
+        """
         if self.screen_output:
             threats = self.controls.review_output(response)
             record_threats(self.observer, self.controls.agent_id, "output", threats)
@@ -556,6 +573,9 @@ def screenable(messages: Any) -> Any:
 
 def without_token_stream(model: Any) -> Any:
     """A copy of ``model`` whose runs carry LangGraph's ``nostream`` tag.
+
+    The ``stream_mode="messages"`` handler skips a chat-model run carrying the
+    tag, and its node-output path then delivers the finished message instead.
 
     Raises:
         TypeError: When the model cannot be tagged -- ``screen_stream=True``
@@ -698,9 +718,10 @@ def governance_middleware(
 
         @property
         def name(self) -> str:
-            # `create_agent` refuses two middleware with one name; a supervisor
-            # and its sub-agents are separate agents, but one agent may stack
-            # differently-labelled gates.
+            """Named by its gate's label, as ``create_agent`` refuses two middleware of one name.
+
+            One agent may stack differently-labelled gates.
+            """
             return f"AdaptGovernanceMiddleware[{resolved.agent_id}]"
 
         def wrap_model_call(self, request: Any, handler: Any) -> Any:
@@ -982,8 +1003,7 @@ def governance_node(
     def node(state: Any) -> dict[str, Any]:
         messages = state_messages(state)
         if direction == "input":
-            # Always a state: a Pydantic/dataclass graph state used to get
-            # `None` here, which left a configured policy silently inert.
+            # Always a state: None for a Pydantic or dataclass state left policy inert.
             gate.review_input(messages, state=policy_state(messages, state))
         else:
             gate.review_output(messages)
