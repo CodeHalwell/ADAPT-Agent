@@ -63,6 +63,11 @@ and for each tool call, inside an ``execute_tool`` span::
                                                     (approve=DEFER: the call waits)
     a deferred tool                                 -> the call waits for its result
     blocked                                         -> error result carrying decision.reason
+    a composition's control tool                    (transfer_to_<agent>, exit_loop: see
+                                                    adapt_agent.harness.control) handled
+                                                    here, never run; a transfer ends the
+                                                    run, its turn's later calls answered
+                                                    as not run
     around_tool hooks, wrapping:                    may time, retry, cache or cut it short
         run the tool with its timeout               (a RunContext parameter gets the run's
                                                     context); exception -> error result
@@ -137,6 +142,7 @@ from adapt_agent.harness.context import (
     summary_text,
 )
 from adapt_agent.harness.context_providers import overrides
+from adapt_agent.harness.control import EXIT_ACCEPTED, TRANSFERRED, ControlTool
 from adapt_agent.harness.events import (
     Event,
     RunFinished,
@@ -277,6 +283,7 @@ _LIMIT_REASONS = {
     "max_tool_calls": "the run's tool-call limit was reached",
     "timeout": "the run's time limit was reached",
     "budget": "the run's budget was spent",
+    "handoff": "the conversation was handed to another agent",
 }
 
 #: Why a call made beside a typed answer (in the same turn) is not run.
@@ -479,6 +486,7 @@ class _Run:
         taint: Carried | None = None,
         state: dict[str, Any] | None = None,
         resume: _Resuming | None = None,
+        controls: Sequence[ControlTool] = (),
     ):
         self.agent = agent
         #: The caller's dependencies: held by reference, given to tools, hooks
@@ -550,13 +558,28 @@ class _Run:
         # Only what is offered: a call to any other name (a pooled tool not
         # switched on, say) is answered as a call to an unknown tool.
         self.tools: dict[str, Tool] = {t.name: t for t in offered}
-        self.specs = tuple(t.spec() for t in offered)
+        # The tools a composition offers its step (see adapt_agent.harness.control):
+        # checked by the gate like any call, then handled here, never run.
+        for control in controls:
+            if control.name in self.tools:
+                raise ValueError(
+                    f"agent {agent.name!r} has a tool named {control.name!r}, the name of a "
+                    "tool its composition offers it"
+                )
+            self.tools[control.name] = control
+        self.specs = tuple(t.spec() for t in [*offered, *controls])
+        #: The agent a transfer that passed the gate handed the conversation
+        #: to; the run then ends with ``stop_reason="handoff"``.
+        self.handed_to: str | None = None
+        #: Whether an ``exit_loop`` call passed the gate: the loop the run is
+        #: a round of runs no further round.
+        self.exit_requested = False
         # The MCP servers this run connects to, and the descriptions it offers
         # in place of theirs, fixed when it starts.
         self.servers = agent.run_servers()
         self.mcp_descriptions = dict(agent.mcp_descriptions)
         # The tools the run may offer, as known before any server is reached.
-        self.declared_tools = agent.run_tool_names()
+        self.declared_tools = [*agent.run_tool_names(), *(c.name for c in controls)]
         self.system = agent.system_text()
         #: The context providers, fixed when the run starts.
         self.context_providers = agent.context_providers
@@ -1531,6 +1554,8 @@ class _Run:
                 if not did_run or ran.arguments != call.arguments:
                     hide_call(message, call)  # the gate never passed what the model wrote
                 results.append(block)
+        if limit is None and self.handed_to is not None:
+            limit = "handoff"  # the transfer was the turn's last call: the run ends here
         if limit is not None and self._waiting:
             # The run ends at the limit, so nothing will answer the calls that wait.
             for each in self._waiting:
@@ -1543,8 +1568,11 @@ class _Run:
 
         Checked before each group of calls, the first included. The budget is
         checked every time, as a group can spend: a sub-agent's calls count
-        against this run's budget.
+        against this run's budget. Once a transfer has passed the gate, no
+        further call runs: the conversation is another agent's.
         """
+        if self.handed_to is not None:
+            return "handoff"
         if self._budget_reached():
             return "budget"
         limit = self.agent.max_tool_calls
@@ -1718,6 +1746,8 @@ class _Run:
             raise asyncio.CancelledError
         if self.emit is not None:
             self.emit(ToolStarted(self.turns, copy.deepcopy(call)))  # not the live call
+        if isinstance(tool, ControlTool):
+            return self._control(call, tool)
         try:
             value = await self._invoke(call, tool, kwargs, span)
         except SecurityBlockedError:
@@ -1911,6 +1941,24 @@ class _Run:
         runs the child twice keeps what both runs read.
         """
         self._read_below.setdefault(id(call), Taint()).add(*child.taint.carried())
+
+    def _control(self, call: ToolUseBlock, tool: ControlTool) -> _Outcome:
+        """A call to a tool a composition offers (see
+        :mod:`~adapt_agent.harness.control`), once the gate has passed it.
+
+        It is not run: a transfer notes the agent the conversation goes to,
+        which ends the run once the turn's calls are answered (see
+        :meth:`_limit_reached`); ``exit_loop`` notes that the loop ends after
+        this round, and the run carries on. The answer is the harness's own
+        text, so no ``after_tool`` hook or result check sees it.
+        """
+        if tool.target is None:
+            self.exit_requested = True
+            text = EXIT_ACCEPTED
+        else:
+            self.handed_to = tool.target
+            text = TRANSFERRED.format(agent=tool.target)
+        return ToolResultBlock(call.id, text), text, call, True
 
     def _record(self, verdict: GateVerdict, place: int | None) -> None:
         """Add ``verdict`` to the run's decisions, with its call's place in a group."""

@@ -147,10 +147,16 @@ class AgentTool(Tool):
 class ParentRun:
     """What a sub-agent's run takes from the run whose tool it is. Internal.
 
+    A :mod:`composition <adapt_agent.harness.composition>` gives each of its
+    steps one too, so that a step shares the composition's spend, budget,
+    deadline, approver, gate, observer and trace exactly as a sub-agent shares
+    its parent's. Its depth is ``-1``: a step is a top-level run as far as
+    nesting goes, and its own sub-agents may nest :data:`MAX_DEPTH` deep.
+
     Attributes:
-        agent: The parent agent's name.
+        agent: The parent agent's name (a composition's name, for a step).
         run_id: The parent run's id.
-        depth: The parent run's depth (0 for a top-level run).
+        depth: The parent run's depth (0 for a top-level run, -1 for a composition).
         spend: The parent run's spend, which the child's adds to as it goes.
         limits: Every budget above the child, each with the spend it is
             checked against: the parent's own, then those above it.
@@ -161,8 +167,9 @@ class ParentRun:
         gate: The gate the parent run uses, before it was relabelled with the
             parent's name.
         observer: The parent run's observer, or ``None``.
-        span_id: The id of the parent's ``execute_tool`` span for the call,
-            or ``None`` without an observer.
+        span_id: The id of the parent's ``execute_tool`` span for the call
+            (for a step, the composition's trace), or ``None`` without an
+            observer.
         state: The parent run's state, by reference: the child's checks and
             tools use the same one (see
             :attr:`RunContext.state <adapt_agent.harness.run_context.RunContext.state>`).
@@ -284,8 +291,24 @@ def models_below(tools: Iterable[Tool], *, candidates: bool = False) -> list[str
     With ``candidates``, each one's ``model_candidates`` too, which tuning its
     ``<name>.model`` may switch it to. A cost budget above them needs a price
     for each."""
+    return _models(below(tools), candidates=candidates)
+
+
+def models_of(agents: Iterable[Agent], *, candidates: bool = False) -> list[str]:
+    """As :func:`models_below`, for ``agents`` themselves and every sub-agent
+    below them: the models a budget above all of them (a composition's) needs
+    a price for."""
+    every: dict[int, Agent] = {}
+    for agent in agents:
+        every.setdefault(id(agent), agent)
+        for each in below(agent.toolbox.values()):
+            every.setdefault(id(each), each)
+    return _models(every.values(), candidates=candidates)
+
+
+def _models(agents: Iterable[Agent], *, candidates: bool) -> list[str]:
     models: dict[str, None] = {}
-    for agent in below(tools):
+    for agent in agents:
         asked = agent.request_settings().get("model") or agent.model_id or agent.provider.model
         models[asked] = None
         for fallback in agent.fallbacks:

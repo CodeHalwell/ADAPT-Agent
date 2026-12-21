@@ -29,6 +29,7 @@ RUN_STOP_REASONS = frozenset(
         "budget",
         "invalid_output",
         "awaiting_approval",
+        "handoff",
     }
 )
 
@@ -190,7 +191,9 @@ class RunResult:
             ``"invalid_output"`` when no typed answer was accepted within the
             agent's ``output_retries``; ``"awaiting_approval"`` when the run
             paused for the calls in :attr:`pending` (see
-            :mod:`adapt_agent.harness.resume`).
+            :mod:`adapt_agent.harness.resume`); ``"handoff"`` for a step of a
+            :func:`~adapt_agent.harness.composition.handoff` that handed the
+            conversation to another agent.
         model: The model that answered (the last turn).
         run_id: A unique id for the run (also the trace id).
         duration_s: Wall-clock seconds.

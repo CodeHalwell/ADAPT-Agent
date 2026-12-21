@@ -79,6 +79,7 @@ _OBSERVER = "adapt_agent/observability/__init__.py"
 _OTEL = "adapt_agent/observability/otel.py"
 _PATCHES = "adapt_agent/patches/__init__.py"
 _HARNESS_LOOP = "adapt_agent/harness/loop.py"
+_HARNESS_COMPOSITION = "adapt_agent/harness/composition.py"
 _PROVIDERS = "adapt_agent/optimization/providers.py"
 _OPTIMIZERS = "adapt_agent/optimization/optimizers.py"
 _GOVERNED = "adapt_agent/adapters/_governed.py"
@@ -219,6 +220,7 @@ _TESTS_HARNESS_OPTIMIZE = _tests("harness_optimize")
 _TESTS_HARNESS_TAINT = _tests("harness_taint")
 # Run-level hooks, context providers and memory.
 _TESTS_MEMORY = _tests("harness_memory")
+_TESTS_HARNESS_COMPOSITION = _tests("harness_composition")
 # Where the harness features meet: sub-agents with taint, spend and tuning.
 _TESTS_HARNESS_MEET = _tests(
     "harness_integration", "harness_subagents", "harness_taint", "harness_optimize"
@@ -2937,6 +2939,122 @@ MUTANTS: tuple[Mutant, ...] = (
         "{}",
         "a sub-agent's trace sits under its parent's execute_tool span",
         tests=("tests/test_harness_subagents.py",),
+    ),
+    # -------------------------------------------------------- composition runners
+    Mutant(
+        "harness-composition-control-ungated",
+        _HARNESS_LOOP,
+        "        decision = await self.gate.acheck_tool_call(\n",
+        "        if isinstance(tool, ControlTool):\n"
+        "            return call, tool, kwargs\n"
+        "        decision = await self.gate.acheck_tool_call(\n",
+        "a transfer_to_<agent> or exit_loop call passes the gate's tool-call check like any call",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-composition-spend-uncounted",
+        _HARNESS_COMPOSITION,
+        "            spend=self.spend,\n",
+        "            spend=Spend(),\n",
+        "every step's spend counts in the composition's spend, budget and result",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-composition-unbounded",
+        _HARNESS_COMPOSITION,
+        "            limits=((self.spend, budget),) if budget is not None else (),\n",
+        "            limits=(),\n",
+        "the composition's budget bounds each step as it runs, not only between steps",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-composition-deadline-ignored",
+        _HARNESS_COMPOSITION,
+        "            deadline=self.deadline,\n",
+        "            deadline=None,\n",
+        "the composition's time limit bounds each step as it runs",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-composition-gate-not-inherited",
+        _HARNESS_COMPOSITION,
+        "            gate=self.composition._base_gate,\n",
+        "            gate=GovernanceGate(),\n",
+        "a step whose agent was given no gate runs under the composition's",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-composition-approver-not-inherited",
+        _HARNESS_COMPOSITION,
+        "            approver=self.approver,\n",
+        "            approver=None,\n",
+        "an ask in a step whose agent has no approver goes to the composition's",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-composition-taint-not-carried",
+        _HARNESS_COMPOSITION,
+        "            taint=taint,\n            controls=controls,\n",
+        "            taint=None,\n            controls=controls,\n",
+        "a step that reads another step's answer starts with that step's taint",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-composition-taint-unreported",
+        _HARNESS_COMPOSITION,
+        "            summaries.extend(result.summaries)\n            read.add(*_carried(result))\n",
+        "            summaries.extend(result.summaries)\n",
+        "a composition's result reports every source any step read",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-composition-join-unscreened",
+        _HARNESS_COMPOSITION,
+        "        await run.gate.areview_output(text)\n",
+        "",
+        "a parallel join function's text passes the composition gate's output check",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-composition-join-taint-dropped",
+        _HARNESS_COMPOSITION,
+        "await run.step(join, answers, taint=read.carried())",
+        "await run.step(join, answers, taint=CLEAN)",
+        "a join agent starts with the taint of every branch it reads",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-composition-trace-unnested",
+        _HARNESS_COMPOSITION,
+        "            span_id=self.run_id if self.observer is not None else None,\n",
+        "            span_id=None,\n",
+        "each step's trace sits under the composition's",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-handoff-later-calls-run",
+        _HARNESS_LOOP,
+        '        if self.handed_to is not None:\n            return "handoff"\n',
+        "",
+        "once a transfer passes the gate, the turn's later calls are answered as not run",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-handoff-taint-dropped",
+        _HARNESS_COMPOSITION,
+        "            agent, taint = target, _carried(result)\n",
+        "            agent, taint = target, CLEAN\n",
+        "a handoff's target starts with the taint of the agent that handed it on",
+        tests=_TESTS_HARNESS_COMPOSITION,
+    ),
+    Mutant(
+        "harness-handoff-withheld-text-shown",
+        _HARNESS_COMPOSITION,
+        "        shown = public(message)\n",
+        "        shown = message\n",
+        "a handoff's target never reads what the gate kept from view, such as a refused "
+        "call's arguments",
+        tests=_TESTS_HARNESS_COMPOSITION,
     ),
     Mutant(
         "harness-hook-usage-shared",
