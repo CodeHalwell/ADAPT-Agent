@@ -2466,9 +2466,10 @@ print([(step.agent, step.stop_reason) for step in result.steps])
 Each runner takes `name=` (the composition's own name, which its agents'
 names must differ from, as must each other's) and the options an `Agent`
 takes under the same names: `budget=`, `max_seconds=`, `gate=`, `approve=`,
-`observer=` and `checkpoints=`. A composition has `run`, `arun`,
-`parameters`, and `resume`, `aresume` and `load_checkpoint` (see
-[Pausing a composition](#pausing-a-composition)).
+`observer=` and `checkpoints=`, and `tuned=` (see
+[Tuning a composition](#tuning-a-composition)). A composition has `run`,
+`arun`, `parameters` and `optimize`, and `resume`, `aresume` and
+`load_checkpoint` (see [Pausing a composition](#pausing-a-composition)).
 
 A composition's run is governed and measured as one, on the same footing as a
 [sub-agent's](#sub-agents):
@@ -2555,8 +2556,9 @@ target.apply({"polish.max_iterations": 3, "editor.system_prompt": "Tighten the p
 print(len(polish.run("a draft").steps))  # 3
 ```
 
-Tuning a whole composition in one call, as `agent.optimize()` tunes an agent,
-is not there yet. A composition's steps are agents, not other compositions.
+`composition.optimize()` tunes them all in one call, as `agent.optimize()`
+tunes an agent's (see [Tuning a composition](#tuning-a-composition)). A
+composition's steps are agents, not other compositions.
 Compositions are not streamed, and keep no run log of their own (each agent's
 run log records its runs). An agent's `checkpoints=` store keeps nothing for a
 step, since a step alone could not carry the composition on: the
@@ -2815,6 +2817,19 @@ in one call. `evaluate_agent(agent, rows, deps=...)` gives
 [deps](#dependencies-and-the-run-context) to every run it makes, and never
 records them.
 
+**A run that pauses is a failed row.** A run that stops with
+`stop_reason="awaiting_approval"` (an agent under `approve=DEFER`, or a call
+to a deferred tool; see [Pausing and resuming](#pausing-and-resuming)) has not
+finished: its `output` is empty and its trajectory stops at the waiting call.
+Evaluation never resumes it, and never scores it as a finished run.
+`evaluate_agent`, every optimiser's evaluation and an `AgentWorkflow` step
+raise `RunPausedError` (from `adapt_agent.optimization.evaluation`) for it,
+naming the tools the run waits on, so its row counts against the agent: it
+scores 0 on every metric, is listed by `report.failures()`, and is never
+retried or excused as a provider fault, whatever the retry policy says. To
+measure what the agent does once a person has decided, give it an approver
+for the evaluation.
+
 ### Tuning in one call
 
 `agent.optimize(dataset, ...)` searches the agent's own parameters against
@@ -2907,15 +2922,17 @@ answers filled in, `optimize`, and a restart with `tuned=`.
   never recorded.
 - **The search's runs are kept out of the agent's run log,** and out of its
   sub-agents' logs. They run candidate settings, not the agent in use;
-  logged, they would come back from harvesting as rows. The logs are put back
-  when the search ends, however it ends. Do not serve from the agent while it is tuned: the search changes its
-  settings as it goes.
+  logged, they would come back from harvesting as rows. They are kept out of
+  its checkpoint store too, so a candidate's run that paused is not left
+  there for whatever resumes runs from the store. The logs and the store are
+  put back when the search ends, however it ends. Do not serve from the agent
+  while it is tuned: the search changes its settings as it goes.
 - Any other keyword goes to `make_default_optimizer`: `alpha`, `repeats`,
   `holdout_fraction`, `max_seconds`, `max_tokens`, `max_agent_calls`,
   `proposer_judge`, `seed`, `verbose`, `checkpoint_path`, `on_trial`, and
   `agent_factory` (which must build a harness agent; each copy is given the
-  deps, and neither it nor its sub-agents log anything). An unknown one
-  raises `TypeError`.
+  deps, keeps no checkpoints, and neither it nor its sub-agents log
+  anything). An unknown one raises `TypeError`.
 
 It returns a `TuningReport`:
 
@@ -2948,6 +2965,115 @@ through `load_tuned_config(path, agent=...)`, and keeps it as
 - A tuned model under a cost [budget](#budgets) needs a known price, as the
   agent's own model does, and so does a sub-agent's
   (`<name>.agent.<child>.model`).
+
+### Tuning a composition
+
+`composition.optimize(dataset, ...)` tunes a [composition](#composition) as
+one target, in one call, as `agent.optimize()` tunes an agent. Every row runs
+the whole composition, so a change to one step is scored by the answer the
+composition gives. Its parameters are named by step: each step's own
+(`researcher.system_prompt`, `writer.model` and the rest) and the
+composition's (`<name>.max_iterations` and `<name>.exit_loop.description` for
+a loop, `<name>.transfer_to_<agent>.description` for a handoff). Each
+runner's `tuned=` loads what it wrote:
+
+```python
+import json
+import re
+
+from adapt_agent.harness import Agent, ScriptedProvider, sequence, tool
+from adapt_agent.harness.testing import reply, tool_calls
+
+STATUS = {"1040": "shipped", "1041": "delayed", "1042": "delivered", "1043": "lost",
+          "1044": "packed", "1045": "returned", "1046": "shipped", "1047": "cancelled"}
+
+
+@tool
+def lookup_order(order_id: str) -> dict:
+    """The status of an order."""
+    return {"order_id": order_id, "status": STATUS[order_id]}
+
+
+def research(request):
+    """Looks the order up only when the system prompt says to."""
+    last = request.messages[-1]
+    if last.tool_results:
+        order = json.loads(last.tool_results[0].content)
+        return reply(f"{order['order_id']}: {order['status']}")
+    order_id = re.search(r"\d+", last.text).group()
+    if "look the order up" in request.system:
+        return tool_calls(("lookup_order", {"order_id": order_id}))
+    return reply(f"{order_id}: on its way")
+
+
+def write(request):
+    order_id, status = request.messages[-1].text.split(": ")
+    return reply(f"Order {order_id} is {status}.")
+
+
+def build(**extra):
+    researcher = Agent(
+        name="researcher",
+        model=ScriptedProvider(research),
+        system_prompt="Find the order's status.",
+        system_prompt_candidates=["Find the order's status. Always look the order up."],
+        tools=[lookup_order],
+    )
+    writer = Agent(name="writer", model=ScriptedProvider(write))
+    return sequence(researcher, writer, name="pipeline", **extra)
+
+
+rows = [{"input": f"Where is order {n}?", "expected": f"Order {n} is {s}."} for n, s in STATUS.items()]
+report = build().optimize(rows, metrics=["exact_match"], out="pipeline.yaml")
+print(report.kind, report.best_config)  # sequence {'researcher.system_prompt': "... look the order up."}
+
+pipeline = build(tuned="pipeline.yaml")  # the next start, once pipeline.yaml has been reviewed
+print(pipeline.run("Where is order 1043?").output)  # Order 1043 is lost.
+```
+
+- **It reads its arguments as `agent.optimize()` does:** `metrics`, `judge`,
+  `primary_metric`, `val_dataset`, `max_evals`, `constraints`,
+  `allow_small_sample`, `out`, `deps` and the optimiser's own keywords. Only
+  a significant change is kept, and the step agents are left with what was
+  kept. The search changes them in place, so do not serve from the
+  composition, or from its agents, while it is tuned.
+- **`max_cost=`**, and a constraint that reads cost, need a known price for
+  every model any step can answer with, sub-agents' included, or it raises
+  `ValueError` before any run.
+- **The search's runs are kept out of every step agent's run log and
+  checkpoint store,** and out of their sub-agents' logs, and they are put
+  back however the search ends. `agent_factory` must build a composition with
+  the same names; each copy is given the deps, and none of its agents logs or
+  checkpoints anything. There is no `run_log=`: a composition keeps no run
+  log of its own, so the report has no run metrics.
+- **`out=`** writes what was kept as `{agent or composition name: {parameter:
+  value}}`. The report's `agent` is the composition's name and its `kind` the
+  composition's kind (`"sequence"`, `"parallel"`, `"loop"` or `"handoff"`).
+
+`tuned=` on `sequence`, `parallel`, `loop` and `handoff` applies a config as
+the composition is built, as `Agent(tuned=)` does, to the step agents and the
+composition, and keeps it as `composition.tuned_config`. Applying is strict: a
+name none of `composition.parameters()` has (a config tuned for another
+composition, or for one agent alone, or a misspelt name) or a value out of
+bounds raises `ConfigApplyError`, and nothing is written. A config tuned
+against other values than the composition now holds is applied with a
+`UserWarning`. Under a cost budget, the composition's or a step agent's own, a
+tuned step model needs a known price; if one has none, `ValueError` is raised
+and the config is taken back off, so no call is made at an unknown cost.
+
+**Through `AgentWorkflow`.** A composition can also be one component of an
+`AgentWorkflow`, beside others. It is recognised by its class marker, as a
+harness agent is, with no harness import in the optimisation package, and is
+tuned as one unit. Its parameters are prefixed by the component's key, as
+every component's are: each name gets `<key>.` in front unless it already
+starts with it. Keyed by its own name, a loop called `polish` gives
+`polish.writer.system_prompt` and `polish.max_iterations`; keyed `answer`, it
+gives `answer.writer.system_prompt` and `answer.polish.max_iterations`. The
+`adapt` command line finds a composition as it finds an agent, under the
+component name `agent` (`agent.writer.system_prompt`). An optimiser run on
+such a target runs the agents as they are, so their run logs record the
+search's runs; give them none while you tune that way, or use
+`composition.optimize()`.
 
 ### The search space
 
@@ -3072,8 +3198,6 @@ all with the GenAI semantic conventions' attributes (Gemini's calls are
 
 Planned, and listed in the design's roadmap:
 
-- tuning a composition as one optimisation target through `AgentWorkflow`,
-  in one call, as `agent.optimize()` tunes an agent;
 - the three-agent example;
 - streaming a composition, with run logs of its own;
 - compositions nested as steps of other compositions.

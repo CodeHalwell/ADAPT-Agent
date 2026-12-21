@@ -149,6 +149,13 @@ target = team.graph("reader", route, max_steps=3)
   and exhausted step budgets raise errors. To put a parallel stage inside a
   graph, register the result of `fan_out` as a node of a second workflow.
   Child parameters then carry the parent node name as a prefix.
+* A harness composition (`sequence`, `parallel`, `loop` or `handoff` from
+  `adapt_agent.harness`) is one component, tuned as a unit. Its parameters,
+  named by step, gain the component's key as a prefix unless they already
+  start with it: under the key `polish`, a loop's are
+  `polish.writer.system_prompt` and `polish.max_iterations`. A step whose run
+  paused for a person fails its row. See
+  [Tuning a composition](harness.md#tuning-a-composition).
 
 Latency covers the whole workflow. One optimiser call runs the whole team.
 The default text steps discard intermediate usage metadata, so collect token
@@ -1188,6 +1195,13 @@ the agent after that many seconds. The row is recorded as a failure
 (`RowTimeoutError`) and is not retried — a hung call that is retried usually
 hangs again. The timeout covers the agent call, not the metrics: give a judge
 its request timeout on its provider.
+
+**A paused row.** A harness run that paused for a person
+(`stop_reason="awaiting_approval"`) has not finished, so the harness never
+scores it: the row is recorded as a failure (`RunPausedError`), and it is
+never resumed, retried or excused as transient, whatever the retry policy.
+See [Evaluation and optimisation](harness.md#evaluation-and-optimisation) in
+the harness docs.
 
 An async agent's call is cancelled — provided it yields to the event loop.
 `aevaluate()` cannot interrupt an agent that blocks the loop (a synchronous

@@ -161,6 +161,41 @@ class RowTimeoutError(AdaptError):
     """
 
 
+class RunPausedError(AdaptError):
+    """A harness run paused (``stop_reason="awaiting_approval"``) instead of
+    finishing: a call in it waits for a person's approval, or for a deferred
+    tool's result.
+
+    Evaluation never resumes a run, and a paused run is not a finished one:
+    its output is empty and its trajectory stops short, so scoring it would
+    measure an answer the agent never gave. The row is counted against the
+    agent (it scores 0 on every metric and is listed by
+    :meth:`EvaluationReport.failures`), and it is never retried or excused as
+    a provider fault. See :func:`require_finished`.
+    """
+
+
+def require_finished(output: Any) -> Any:
+    """Return ``output``, or raise :class:`RunPausedError` when it is the result
+    of a harness run (or composition) that paused rather than finished.
+
+    Recognised by the result's class marker, so the harness is never imported.
+    The message names the run's agent and the tools its waiting calls are to,
+    never their arguments.
+    """
+    if getattr(type(output), "_adapt_harness_result", False) is not True:
+        return output
+    pending = tuple(getattr(output, "pending", ()) or ())
+    if getattr(output, "stop_reason", None) != "awaiting_approval" and not pending:
+        return output
+    names = sorted({str(getattr(call, "name", "?")) for call in pending})
+    waiting = f" on {', '.join(names)}" if names else ""
+    raise RunPausedError(
+        f"the run of {getattr(output, 'agent', 'the agent')!r} paused, waiting{waiting}, and "
+        "was not resumed; a paused run is not a finished one, so the row counts as failed"
+    )
+
+
 class HungAgentError(FatalEvaluationError):
     """Too many calls to the agent overran ``timeout`` and are still running.
 
@@ -1018,7 +1053,7 @@ class EvaluationHarness:
         it transient **and** the exception must show it came from a provider
         or the network. A caller-supplied classifier is trusted as given.
         """
-        if isinstance(exc, RowTimeoutError):
+        if isinstance(exc, (RowTimeoutError, RunPausedError)):
             return False
         if not self.retry.should_retry(exc, 0):
             return False
@@ -1074,10 +1109,10 @@ class EvaluationHarness:
             try:
                 timeout = getattr(self, "timeout", None)
                 if timeout is None:
-                    return runner(payload), attempt, None
+                    return require_finished(runner(payload)), attempt, None
                 self._check_hung_calls(timeout)
                 return (
-                    _call_with_timeout(runner, payload, timeout, self._abandoned),
+                    require_finished(_call_with_timeout(runner, payload, timeout, self._abandoned)),
                     attempt,
                     None,
                 )
@@ -1112,8 +1147,9 @@ class EvaluationHarness:
             try:
                 timeout = getattr(self, "timeout", None)
                 if timeout is None:
-                    return await runner(payload), attempt, None
-                return await self._await_with_timeout(runner, payload, timeout), attempt, None
+                    return require_finished(await runner(payload)), attempt, None
+                output = await self._await_with_timeout(runner, payload, timeout)
+                return require_finished(output), attempt, None
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # non-fatal: retry if transient, else record
@@ -1894,6 +1930,7 @@ class _Accumulator:
 __all__ = [
     "HungAgentError",
     "RowTimeoutError",
+    "RunPausedError",
     "is_fatal_metric_error",
     "row_guard",
     "EvaluationHarness",
@@ -1901,5 +1938,6 @@ __all__ = [
     "ExampleResult",
     "RetryPolicy",
     "aresolve_runner",
+    "require_finished",
     "resolve_runner",
 ]

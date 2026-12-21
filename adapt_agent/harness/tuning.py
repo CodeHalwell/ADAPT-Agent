@@ -1,5 +1,7 @@
-"""Tuning a harness agent: :meth:`Agent.optimize <adapt_agent.harness.Agent.optimize>`
-and ``Agent(tuned=...)``.
+"""Tuning a harness agent or composition:
+:meth:`Agent.optimize <adapt_agent.harness.Agent.optimize>`,
+:meth:`Composition.optimize <adapt_agent.harness.composition.Composition.optimize>`,
+``Agent(tuned=...)`` and ``sequence(..., tuned=...)``.
 
 ::
 
@@ -9,13 +11,28 @@ and ``Agent(tuned=...)``.
     agent = Agent(..., tuned="tuned.yaml")         # at the next start
 
 ``optimize`` runs :func:`~adapt_agent.optimization.optimizers.make_default_optimizer`
-over :class:`~adapt_agent.optimization.target.OptimizableAgent.from_agent`, and
-writes what it keeps with
+over the target as an :class:`~adapt_agent.optimization.target.OptimizableAgent`
+(:func:`tuning_target`), and writes what it keeps with
 :meth:`~adapt_agent.optimization.optimizers.OptimizationResult.to_config`.
 ``tuned=`` loads such a file with
 :func:`~adapt_agent.optimization.optimizers.load_tuned_config` and applies it
 strictly. The optimisation stack is imported inside these functions, not when
 the harness is imported.
+
+A composition is tuned as one target: its
+:meth:`~adapt_agent.harness.composition.Composition.parameters` are named by
+step (``<agent>.system_prompt``) plus its own (``<name>.max_iterations``,
+``<name>.exit_loop.description``, ``<name>.transfer_to_<agent>.description``),
+each bound to the live step agents and the composition, so a search changes
+them in place.
+
+**Paused runs.** A run that pauses for a person (``approve=DEFER``, or a
+deferred tool) ends with ``stop_reason="awaiting_approval"`` and no answer. The
+evaluation a search makes never resumes it and never scores it as finished:
+it counts as a failed row (see
+:func:`~adapt_agent.optimization.evaluation.require_finished`). The search's
+runs are also kept out of the checkpoint stores, so a paused run of a
+candidate setting is never left where something could resume it.
 """
 
 from __future__ import annotations
@@ -34,6 +51,7 @@ from adapt_agent.optimization.pricing import model_price
 
 if TYPE_CHECKING:
     from adapt_agent.harness.agent import Agent
+    from adapt_agent.harness.composition import Composition
     from adapt_agent.optimization.optimizers import OptimizationResult, TunedConfig
     from adapt_agent.optimization.target import OptimizableAgent
 
@@ -52,17 +70,21 @@ _TOOL_SUGGESTION = re.compile(r"^\[[^\]]+\] (?:consider tool: |tool ')")
 
 @dataclasses.dataclass
 class TuningReport:
-    """What :meth:`Agent.optimize <adapt_agent.harness.Agent.optimize>` found.
+    """What :meth:`Agent.optimize <adapt_agent.harness.Agent.optimize>` or
+    :meth:`Composition.optimize <adapt_agent.harness.composition.Composition.optimize>`
+    found.
 
     Attributes:
-        agent: The agent's name.
+        agent: The agent's name, or the composition's.
         result: The optimiser's own report, an
             :class:`~adapt_agent.optimization.optimizers.OptimizationResult`:
             the scores, the significance test, the configuration it kept
             (``best_config``) and any it discarded (``rejected_config``).
         config: The configuration kept, as ``{agent name: {parameter: value}}``
             (:meth:`~adapt_agent.optimization.optimizers.OptimizationResult.to_config`);
-            empty when no change was kept. This is what ``out`` was given.
+            empty when no change was kept. This is what ``out`` was given. For
+            a composition, each step's parameters are under its agent's name
+            and the composition's own under its name.
         path: Where ``config`` was written, or ``None``.
         tool_suggestions: New tools the judge suggested, for a person to read
             (:class:`~adapt_agent.optimization.proposers.LLMToolProposer`, which
@@ -75,6 +97,8 @@ class TuningReport:
         performance_suggestions: ``AgentOptimizer``'s latency and token
             suggestions from those runs.
         run_log: The log the run metrics came from, or ``None``.
+        kind: What was tuned: ``"agent"``, or the composition's kind
+            (``"sequence"``, ``"parallel"``, ``"loop"`` or ``"handoff"``).
     """
 
     agent: str
@@ -85,6 +109,7 @@ class TuningReport:
     run_metrics: dict[str, Any] = dataclasses.field(default_factory=dict)
     performance_suggestions: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     run_log: str | None = None
+    kind: str = "agent"
 
     @property
     def improved(self) -> bool:
@@ -112,13 +137,14 @@ class TuningReport:
             "run_metrics": dict(self.run_metrics),
             "performance_suggestions": [dict(s) for s in self.performance_suggestions],
             "run_log": self.run_log,
+            "kind": self.kind,
         }
 
     def __str__(self) -> str:
         result = self.result
         p_value = "n/a" if result.p_value is None else f"{result.p_value:.4g}"
         lines = [
-            f"Tuning report for agent {self.agent!r}",
+            f"Tuning report for {self.kind} {self.agent!r}",
             f"  score: {result.baseline_score:.4f} -> {result.best_score:.4f} "
             f"(significant={result.significant}, p={p_value}, n_rows={result.n_rows}, "
             f"basis={result.significance_basis or 'none'})",
@@ -148,22 +174,32 @@ class TuningReport:
         return "\n".join(lines)
 
 
-def tuning_target(agent: Agent, *, deps: Any = None) -> OptimizableAgent:
-    """``agent`` as an :class:`~adapt_agent.optimization.target.OptimizableAgent`
-    whose parameters keep the agent's own names (``<name>.<parameter>``), and
-    whose runs are given ``deps``."""
+def tuning_target(agent: Agent | Composition, *, deps: Any = None) -> OptimizableAgent:
+    """``agent`` (a harness Agent, or a composition) as an
+    :class:`~adapt_agent.optimization.target.OptimizableAgent` whose
+    parameters keep their own names (``<name>.<parameter>``; a composition's
+    named by step, see :meth:`~adapt_agent.harness.composition.Composition.parameters`),
+    and whose runs are given ``deps``."""
+    from adapt_agent.harness.composition import Composition  # (it imports this module)
     from adapt_agent.optimization.target import OptimizableAgent
 
     def runner(input_data: Any) -> Any:
         return agent.run(input_data, deps=deps)
 
+    if isinstance(agent, Composition):
+        # Its parameters, named by step, as they are: introspecting it under
+        # a component name would prefix them all with that name.
+        target = OptimizableAgent(runner, parameters=agent.parameters(), name=agent.name)
+        target.components = {agent.name: agent}
+        return target
     return OptimizableAgent.from_agent(
         agent, runner=runner, component_name=agent.name, name=agent.name
     )
 
 
-def apply_tuned(agent: Agent, path: str | os.PathLike[str]) -> TunedConfig:
-    """Load the tuned config at ``path`` and apply it to ``agent``.
+def apply_tuned(agent: Agent | Composition, path: str | os.PathLike[str]) -> TunedConfig:
+    """Load the tuned config at ``path`` and apply it to ``agent`` (a harness
+    Agent, or a composition).
 
     :func:`~adapt_agent.optimization.optimizers.load_tuned_config` warns
     (``UserWarning``) when the agent no longer holds the values the config was
@@ -208,7 +244,7 @@ def run_metrics(
 
 
 def optimize(
-    agent: Agent,
+    agent: Agent | Composition,
     dataset: Any,
     *,
     metrics: Any,
@@ -224,7 +260,10 @@ def optimize(
     run_log: RunLog | str | os.PathLike[str] | None,
     options: dict[str, Any],
 ) -> TuningReport:
-    """:meth:`Agent.optimize <adapt_agent.harness.Agent.optimize>` (see there)."""
+    """:meth:`Agent.optimize <adapt_agent.harness.Agent.optimize>` and
+    :meth:`Composition.optimize <adapt_agent.harness.composition.Composition.optimize>`
+    (see there)."""
+    from adapt_agent.harness.composition import Composition
     from adapt_agent.optimization.evals import (
         _choose_extractor,
         _coerce_dataset,
@@ -252,7 +291,7 @@ def optimize(
 
     factory = options.pop("agent_factory", None)
     if factory is not None:
-        options["agent_factory"] = _worker_factory(factory, deps)
+        options["agent_factory"] = _worker_factory(factory, deps, like=agent)
     if constraints is not None:
         options["constraints"] = constraints
     optimizer = make_default_optimizer(
@@ -276,11 +315,15 @@ def optimize(
         run_metrics=stats,
         performance_suggestions=suggestions,
         run_log=log_path,
+        kind=agent.kind if isinstance(agent, Composition) else "agent",
     )
 
 
 def require_prices(
-    agent: Agent, *, max_cost: float | None, constraints: Mapping[str, Any] | None
+    agent: Agent | Composition,
+    *,
+    max_cost: float | None,
+    constraints: Mapping[str, Any] | None,
 ) -> None:
     """Refuse a cost limit on a search when a model that can answer has no
     known price.
@@ -290,22 +333,31 @@ def require_prices(
     ``"cost"`` constraint could not be checked. The models are the one the
     agent asks for, every candidate of its ``<name>.model`` parameter (the
     search may switch to any of them) and each fallback's, and the same for
-    each of its sub-agents, whose spend its runs count.
+    each of its sub-agents, whose spend its runs count; for a composition,
+    the same for each of its agents.
     """
+    from adapt_agent.harness.composition import Composition
+
     costed = sorted(name for name in (constraints or {}) if name in _COST_MEASURES)
     if max_cost is None and not costed:
         return
     missing = [model for model in _answering_models(agent) if not _priced(model)]
     if missing:
         limit = "max_cost" if max_cost is not None else f"the {costed[0]!r} constraint"
+        what = "composition" if isinstance(agent, Composition) else "agent"
         raise ValueError(
-            f"agent {agent.name!r} is to be tuned under {limit}, but no price is known for "
+            f"{what} {agent.name!r} is to be tuned under {limit}, but no price is known for "
             f"model(s) {missing}, so the cost of their runs could not be counted; register "
             "their prices with adapt_agent.optimization.pricing.set_model_prices"
         )
 
 
-def _answering_models(agent: Agent) -> list[str]:
+def _answering_models(agent: Agent | Composition) -> list[str]:
+    from adapt_agent.harness.composition import Composition
+
+    if isinstance(agent, Composition):  # every model any of its agents can answer with
+        every = (model for step in agent.agents for model in _answering_models(step))
+        return list(dict.fromkeys(every))
     models: list[str] = [agent.settings.get("model") or agent.model_id]
     for param in agent.parameters():
         if param.name == f"{agent.name}.model":
@@ -350,17 +402,18 @@ def _metrics(metrics: Any, judge: Any) -> list[Any]:
 
 
 def _read_run_metrics(
-    agent: Agent, run_log: RunLog | str | os.PathLike[str] | None
+    agent: Agent | Composition, run_log: RunLog | str | os.PathLike[str] | None
 ) -> tuple[str | None, dict[str, Any], list[dict[str, Any]]]:
     """The run log to read, and the run metrics in it.
 
     ``run_log=None`` reads the agent's own log, when it has one and the file
-    exists; a log named explicitly must exist.
+    exists; a log named explicitly must exist. Only the records of runs of
+    ``agent`` itself (by name) count.
     """
     from adapt_agent.optimization.harvest import read_run_log
 
     if run_log is None:
-        own = agent.run_log
+        own = getattr(agent, "run_log", None)
         if own is None or not os.path.isfile(own.path):
             return None, {}, []
         path = own.path
@@ -374,17 +427,25 @@ def _read_run_metrics(
     return path, stats, suggestions
 
 
-def _worker_factory(factory: Any, deps: Any) -> Any:
-    """``agent_factory`` for the optimisers: each copy keeps the agent's
-    parameter names, is given ``deps`` and logs none of its runs."""
+def _worker_factory(factory: Any, deps: Any, *, like: Agent | Composition) -> Any:
+    """``agent_factory`` for the optimisers: each copy keeps the parameter
+    names of what it copies (``like``: an agent, or a composition), is given
+    ``deps``, and neither logs nor checkpoints any of its runs."""
+    from adapt_agent.harness.composition import Composition
+
+    composed = isinstance(like, Composition)
+    wanted = "composition" if composed else "Agent"
     if not callable(factory):
-        raise TypeError("agent_factory must be a callable returning a fresh harness Agent")
+        raise TypeError(f"agent_factory must be a callable returning a fresh harness {wanted}")
 
     def build() -> OptimizableAgent:
         copy = factory()
+        if composed:
+            return _composition_worker(copy, deps)
         if not getattr(type(copy), "_adapt_harness_agent", False):
             raise TypeError(f"agent_factory must return a harness Agent, not {type(copy).__name__}")
         copy.run_log = None
+        copy.checkpoints = None
         for child in below(copy.toolbox.values()):  # its sub-agents' runs too
             child.run_log = None
         return tuning_target(copy, deps=deps)
@@ -392,17 +453,56 @@ def _worker_factory(factory: Any, deps: Any) -> Any:
     return build
 
 
+def _composition_worker(copy: Any, deps: Any) -> OptimizableAgent:
+    """A composition an ``agent_factory`` built, as a search worker's target:
+    given ``deps``, and with every run of it kept out of the run logs and
+    checkpoint stores (its agents', their sub-agents' and its own, if it has
+    them)."""
+    from adapt_agent.harness.composition import Composition
+
+    if not isinstance(copy, Composition):
+        raise TypeError(
+            f"agent_factory must return a harness composition, not {type(copy).__name__}"
+        )
+    for agent in copy.agents:
+        agent.run_log = None
+        agent.checkpoints = None
+        for child in below(agent.toolbox.values()):
+            child.run_log = None
+    for name in _OWN_RECORDS:
+        if getattr(copy, name, None) is not None:
+            setattr(copy, name, None)
+    return tuning_target(copy, deps=deps)
+
+
 @contextlib.contextmanager
-def _search_runs_unlogged(agent: Agent) -> Iterator[None]:
+def _search_runs_unlogged(agent: Agent | Composition) -> Iterator[None]:
     """Keep the search's runs out of the agent's run log, and its sub-agents'
-    runs out of theirs.
+    runs out of theirs; for a composition, out of every one of its agents'.
 
     They run candidate settings, not the agent in use; logged, they would come
-    back from harvesting as rows, and skew the run metrics. The logs are put
-    back when the search ends, however it ends.
+    back from harvesting as rows, and skew the run metrics. For the same
+    reason they are kept out of the checkpoint store: a candidate's run that
+    paused for a person would otherwise wait there, for something that
+    resumes what it finds in the store to carry it on. The logs and stores
+    are put back when the search ends, however it ends.
     """
+    from adapt_agent.harness.composition import Composition
+
+    if isinstance(agent, Composition):
+        with contextlib.ExitStack() as stack:
+            # Each step's, then the composition's own: put back in reverse
+            # order, so an agent that is a step and also a sub-agent of
+            # another step gets its own log back.
+            for step in agent.agents:
+                stack.enter_context(_search_runs_unlogged(step))
+            stack.enter_context(_own_records_detached(agent))
+            yield
+        return
     log = agent.run_log
+    store = agent.checkpoints
     children = [(child, child.run_log) for child in below(agent.toolbox.values())]
+    agent.checkpoints = None
     agent.run_log = None
     for child, _ in children:
         child.run_log = None
@@ -410,8 +510,32 @@ def _search_runs_unlogged(agent: Agent) -> Iterator[None]:
         yield
     finally:
         agent.run_log = log
+        agent.checkpoints = store
         for child, kept in children:
             child.run_log = kept
+
+
+#: Where a composition keeps records of its own runs: its checkpoint store
+#: (``checkpoints=``), and a run log, were it given one.
+_OWN_RECORDS = ("run_log", "checkpoints")
+
+
+@contextlib.contextmanager
+def _own_records_detached(composition: Composition) -> Iterator[None]:
+    """A composition's own run log and checkpoint store, if it has them, set
+    aside while the block runs and put back however it ends."""
+    kept = {
+        name: getattr(composition, name)
+        for name in _OWN_RECORDS
+        if getattr(composition, name, None) is not None
+    }
+    for name in kept:
+        setattr(composition, name, None)
+    try:
+        yield
+    finally:
+        for name, value in kept.items():
+            setattr(composition, name, value)
 
 
 def _number(value: Any) -> float:
