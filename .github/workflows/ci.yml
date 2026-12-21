@@ -276,9 +276,11 @@ jobs:
   # vulnerability in .jules/sentinel.md -- and fails if the suite stays green.
   # It is what stops a change (human or automated) from weakening a security
   # test while leaving coverage untouched.
+  # The full run takes 10 to 18 minutes on a hosted runner, and a slow runner
+  # can take half as long again, so the limit leaves room for one.
   mutation:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
