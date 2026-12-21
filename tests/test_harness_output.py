@@ -357,6 +357,29 @@ def test_validators_run_in_order_and_may_replace_the_data() -> None:
     assert json.loads(result.output)["number"] == "inv-7"
 
 
+def test_an_async_validator_is_cut_off_at_the_runs_time_limit() -> None:
+    """A validator that waits on I/O cannot hold the run past ``max_seconds``:
+    the answer is not accepted, and the run stops with ``timeout``."""
+
+    async def slow(invoice: Invoice) -> None:
+        await asyncio.sleep(5)
+
+    agent, model = _typed(
+        [answer({"number": "1", "total": 1}, text="Here it is.")],
+        output_validators=[slow],
+        max_seconds=0.2,
+    )
+    result = agent.run("go")
+    assert result.stop_reason == "timeout"
+    assert result.data is None
+    assert result.output == "Here it is."
+    assert result.duration_s < 2
+    (verdict,) = result.messages[-1].tool_results
+    assert verdict.is_error and "time limit" in verdict.content
+    _answered_once(result.messages)
+    assert len(model.requests) == 1
+
+
 def test_a_validator_that_fails_any_other_way_ends_the_run() -> None:
     def broken(invoice: Invoice) -> None:
         raise KeyError("a bug in the validator")

@@ -21,7 +21,8 @@ from typing import Any
 import pytest
 import yaml
 
-from adapt_agent.exceptions import ConfigApplyError
+from adapt_agent.core.messages import Message
+from adapt_agent.exceptions import ConfigApplyError, ParameterWriteError
 from adapt_agent.harness import Agent, Budget, RunContext, RunLog, ScriptedProvider, tool
 from adapt_agent.harness.testing import reply, tool_calls
 from adapt_agent.harness.tuning import TuningReport, run_metrics
@@ -506,6 +507,44 @@ def test_applying_a_tuned_config_is_strict(tmp_path: Path) -> None:
         _support(tuned=path)
     path.write_text("support:\n  max_turns: 4\n", encoding="utf-8")
     assert _support(tuned=path).max_turns == 4
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "system_prompt: 5",
+        "few_shot: 7",
+        "few_shot: null",
+        "few_shot: [{role: user}]",  # a message with no content
+        "tool.lookup_order.description: 3",
+        "tool.lookup_order.description: ''",
+        "max_turns: 2.5",
+        "max_turns: true",
+    ],
+)
+def test_a_tuned_value_of_the_wrong_type_is_refused(tmp_path: Path, line: str) -> None:
+    """Refused as the config is applied, not at the agent's first run."""
+    path = tmp_path / "hand.yaml"
+    path.write_text(f"support:\n  {line}\n", encoding="utf-8")
+    with pytest.raises((ConfigApplyError, ParameterWriteError)):
+        _support(tuned=path)
+
+
+def test_tuned_few_shot_messages_are_read_as_the_constructor_reads_them(tmp_path: Path) -> None:
+    path = tmp_path / "hand.yaml"
+    path.write_text(
+        "support:\n"
+        "  few_shot:\n"
+        "    - {role: user, content: 'Where is order 1?'}\n"
+        "    - {role: assistant, content: 'Order 1 is lost.'}\n",
+        encoding="utf-8",
+    )
+    agent = _support(tuned=path)
+    assert isinstance(agent.few_shot, list)
+    assert all(isinstance(message, Message) for message in agent.few_shot)
+    assert [message.role for message in agent.few_shot] == ["user", "assistant"]
+    agent.run("Where is order 1043?")
+    assert agent.provider.requests[0].messages[0].text == "Where is order 1?"
 
 
 def test_a_tuned_model_needs_a_price_under_a_cost_budget(tmp_path: Path, no_prices: None) -> None:

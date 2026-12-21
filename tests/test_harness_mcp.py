@@ -200,6 +200,27 @@ def test_arguments_are_validated_before_they_reach_the_server() -> None:
     assert answer.is_error and "Invalid arguments" in answer.content
 
 
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": 5},
+        {"type": "object", "properties": {"text": {"enum": 5}}},
+    ],
+)
+def test_a_tool_whose_schema_is_malformed_is_refused_not_the_run(schema: Any) -> None:
+    """A server can list any schema at all: one the arguments cannot be
+    checked against refuses the call, and the run carries on."""
+    server, client = _fake(_listed("echo", schema=schema))
+    agent, model = _agent(
+        [tool_calls(call_tool("mcp__fake__echo", {"text": "a"})), reply("done")], tools=[server]
+    )
+    result = agent.run("go")
+    assert (result.stop_reason, result.output) == ("end_turn", "done")
+    assert client.calls == []
+    answer = model.requests[1].messages[-1].tool_results[0]
+    assert answer.is_error and "schema is malformed" in answer.content
+
+
 def test_names_the_harness_cannot_use_are_made_safe_or_left_out(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

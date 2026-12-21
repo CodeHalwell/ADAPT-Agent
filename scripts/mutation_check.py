@@ -1747,10 +1747,16 @@ MUTANTS: tuple[Mutant, ...] = (
         "harness-typed-answer-read-before-screen",
         _HARNESS_LOOP,
         "        await self.gate.areview_output(answer)  # before it is read or shown\n"
+        "        timed_out = False\n"
         "        try:\n"
-        "            data = await run_validators(self.validators, typed.parse(answer), self._run_context())\n",
+        "            data = await self._by_deadline(\n"
+        "                run_validators(self.validators, typed.parse(answer), self._run_context())\n"
+        "            )\n",
+        "        timed_out = False\n"
         "        try:\n"
-        "            data = await run_validators(self.validators, typed.parse(answer), self._run_context())\n"
+        "            data = await self._by_deadline(\n"
+        "                run_validators(self.validators, typed.parse(answer), self._run_context())\n"
+        "            )\n"
         "            await self.gate.areview_output(answer)\n",
         "a typed answer is screened before it is parsed or a validator sees it",
         tests=("tests/test_harness_output.py",),
@@ -2304,15 +2310,15 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-budget-calls-run",
         _HARNESS_LOOP,
-        "            if self._budget_reached():\n                # Spent: no call runs",
-        "            if False:\n                # Spent: no call runs",
-        "no tool call in a reply that spent the budget runs",
-        tests=("tests/test_harness_budget.py",),
+        '        if self._budget_reached():\n            return "budget"\n',
+        "",
+        "no tool call runs once the budget is spent, by the reply or by an earlier call in it",
+        tests=("tests/test_harness_budget.py", "tests/test_harness_subagents.py"),
     ),
     Mutant(
         "harness-budget-calls-unanswered",
         _HARNESS_LOOP,
-        '                self._answer_unrun(message, _LIMIT_REASONS["budget"])\n',
+        "                results.append(self._unrun(message, calls[index], _LIMIT_REASONS[limit]))\n",
         "",
         "a budget stop answers every call in the last reply, so the history stays valid",
         tests=("tests/test_harness_budget.py",),
@@ -2340,6 +2346,87 @@ MUTANTS: tuple[Mutant, ...] = (
         "",
         "an unknown cost is never taken for a cost of zero by a cost budget",
         tests=("tests/test_harness_budget.py",),
+    ),
+    Mutant(
+        "harness-budget-unmetered-free",
+        "adapt_agent/harness/budget.py",
+        '        if self.unmetered:\n            return "a model call did not report its usage"\n',
+        "",
+        "a call whose provider reported no usage is never taken for one that spent nothing",
+        tests=("tests/test_harness_budget.py",),
+    ),
+    Mutant(
+        "harness-budget-unmetered-not-propagated",
+        "adapt_agent/harness/budget.py",
+        "            self.unmetered = True\n"
+        "        if self.parent is not None:\n"
+        "            self.parent.add_unmetered()\n",
+        "            self.unmetered = True\n",
+        "a sub-agent's call with no usage leaves every run above it with an unknown spend",
+        tests=("tests/test_harness_budget.py",),
+    ),
+    Mutant(
+        "harness-budget-unmetered-uncounted",
+        _HARNESS_LOOP,
+        "        if any(usage is None for _, usage in self._made):\n"
+        "            self.spend.add_unmetered()\n",
+        "",
+        "a model call whose provider reported no usage stops a run that has a budget",
+        tests=("tests/test_harness_budget.py",),
+    ),
+    Mutant(
+        "harness-budget-unmetered-not-recorded",
+        _HARNESS_LOOP,
+        "                self._made.append((link.model, response.usage))\n",
+        "                if response.usage is not None:\n"
+        "                    self._made.append((link.model, response.usage))\n",
+        "every provider call is recorded for the budget, whether or not it reported usage",
+        tests=("tests/test_harness_budget.py",),
+    ),
+    Mutant(
+        "harness-subagent-timeout-ignored",
+        _HARNESS_LOOP,
+        "            parent=self._as_parent(span, tool.timeout),\n",
+        "            parent=self._as_parent(span),\n",
+        "a timeout set on an agent tool bounds the sub-agent's run",
+        tests=("tests/test_harness_subagents.py",),
+    ),
+    Mutant(
+        "harness-fallback-sent-foreign-settings",
+        "adapt_agent/harness/agent.py",
+        "        if target.name != self.home_provider.name:\n            # Another vendor's API",
+        "        if target is self.provider and target.name != self.home_provider.name:\n"
+        "            # Another vendor's API",
+        "a fallback from another vendor is sent only the portable settings",
+        tests=("tests/test_harness_wrap.py",),
+    ),
+    Mutant(
+        "harness-tuned-type-unchecked",
+        "adapt_agent/harness/agent.py",
+        "        setattr(obj, attr, check(label, value))\n",
+        "        setattr(obj, attr, value)\n",
+        "a tuned value of the wrong type is refused as the config is applied",
+        tests=_TESTS_HARNESS_OPTIMIZE,
+    ),
+    Mutant(
+        "harness-validators-unbounded",
+        _HARNESS_LOOP,
+        "            data = await self._by_deadline(\n                run_validators(",
+        "            data = await (\n                run_validators(",
+        "an async output validator is cut short by the run's time limit",
+        tests=("tests/test_harness_output.py",),
+    ),
+    Mutant(
+        "harness-schema-malformed-raises",
+        "adapt_agent/harness/tools.py",
+        "    try:\n"
+        '        _check(schema, value, "", schema, errors, 0)\n'
+        "    except Exception as exc:\n",
+        "    try:\n"
+        '        _check(schema, value, "", schema, errors, 0)\n'
+        "    except ZeroDivisionError as exc:\n",
+        "a call to a tool whose schema cannot be read is refused, not the run ended",
+        tests=_TESTS_HARNESS_MCP,
     ),
     Mutant(
         "harness-budget-fallback-priced-as-primary",
@@ -2379,9 +2466,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-budget-failed-call-uncounted",
         _HARNESS_LOOP,
-        "            for model, usage in self._made:\n"
-        "                self.spend.add(usage, usage_cost(model, usage))\n"
-        "            raise\n",
+        "            _add_made(self.spend, self._made)\n            raise\n",
         "            raise\n",
         "the calls a model call made before it failed count against the run's spend",
         tests=("tests/test_harness_integration.py",),

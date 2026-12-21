@@ -12,6 +12,7 @@ Everything runs offline on ``ScriptedProvider``.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from collections.abc import Iterator
 from typing import Any
 
@@ -89,6 +90,13 @@ def unpriced() -> Iterator[None]:
     clear_model_prices()
     yield
     clear_model_prices()
+
+
+class Unmetered(ScriptedProvider):
+    """A provider that, like some inference servers, reports no usage."""
+
+    def respond(self, *args: Any, **kwargs: Any) -> ModelResponse:
+        return dataclasses.replace(super().respond(*args, **kwargs), usage=None)
 
 
 def _answered(messages: list[Any]) -> bool:
@@ -383,6 +391,63 @@ def test_a_cost_that_turns_unknown_mid_run_stops_the_run(priced: None) -> None:
     assert _answered(result.messages)
 
 
+@pytest.mark.parametrize("budget", [Budget(tokens=1_000_000), Budget(cost=100.0)])
+def test_a_call_that_reports_no_usage_stops_the_run(priced: None, budget: Budget) -> None:
+    """What a call spent is unknown when its provider reports no usage: never
+    taken for nothing, whichever limit the budget sets."""
+    spy = Spy()
+    script = [tool_calls(call_tool("act", {"target": "a"}, id="a")), reply("never sent")]
+    model = Unmetered(script)
+    result = Agent(model=model, tools=[spy.tool()], budget=budget).run("go")
+    assert result.stop_reason == "budget"
+    assert spy.ran == []
+    assert len(model.requests) == 1
+    assert "budget was spent" in result.messages[-1].tool_results[0].content
+    assert _answered(result.messages)
+
+
+def test_a_run_without_a_budget_is_not_stopped_by_missing_usage() -> None:
+    spy = Spy()
+    script = [tool_calls(call_tool("act", {"target": "a"})), reply("Done.")]
+    result = Agent(model=Unmetered(script), tools=[spy.tool()]).run("go")
+    assert (result.stop_reason, result.output, spy.ran) == ("end_turn", "Done.", ["a"])
+
+
+def test_a_cached_answer_from_a_hook_costs_nothing() -> None:
+    """A reply a ``before_model`` hook gives in place of the model, with no
+    usage, made no provider call: the budget is not touched."""
+    calls = iter([tool_calls(call_tool("act", {"target": "a"}))])
+
+    def cached(ctx: Any, request: ModelRequest) -> ModelResponse | None:
+        return next(calls, None)
+
+    spy = Spy()
+    agent, model = _agent(
+        [reply("Done.", usage=(1, 1))],
+        spy,
+        hooks=Hooks(before_model=cached),
+        budget=Budget(tokens=100),
+    )
+    result = agent.run("go")
+    assert (result.stop_reason, result.output, spy.ran) == ("end_turn", "Done.", ["a"])
+    assert len(model.requests) == 1
+
+
+def test_a_hook_cannot_call_the_model_again_after_a_call_reported_no_usage() -> None:
+    """Within one ``around_model`` hook, a call whose spend is unknown stops
+    the next ``call_next`` too."""
+
+    def twice(ctx: Any, request: ModelRequest, call_next: Any) -> ModelResponse:
+        call_next()
+        return call_next()
+
+    model = Unmetered([reply("first"), reply("second")])
+    agent = Agent(model=model, hooks=Hooks(around_model=twice), budget=Budget(tokens=1_000_000))
+    result = agent.run("go")
+    assert result.stop_reason == "budget"
+    assert len(model.requests) == 1
+
+
 # -- what a stream shows ---------------------------------------------------------------
 
 
@@ -427,3 +492,17 @@ def test_a_child_runs_spend_adds_to_its_parents() -> None:
     parent.add(TokenUsage(1, 0, 1), None)  # a child whose cost is unknown
     assert parent.reached(Budget(cost=1.5)) == "the cost of a model call is unknown"
     assert parent.reached(Budget(tokens=1000)) is None
+
+
+def test_spend_that_is_unmetered_has_reached_any_budget() -> None:
+    """A child's call that reported no usage makes its parent's spend unknown
+    too, and a copy keeps it so."""
+    parent = Spend()
+    child = Spend(parent=parent)
+    child.add(TokenUsage(1, 1, 1), 0.0)
+    assert parent.reached(Budget(tokens=10)) is None
+    child.add_unmetered()
+    for spend in (child, parent, parent.copy()):
+        assert spend.reached(Budget(tokens=10)) == "a model call did not report its usage"
+        assert spend.reached(Budget(cost=10.0)) == "a model call did not report its usage"
+        assert spend.reached(None) is None

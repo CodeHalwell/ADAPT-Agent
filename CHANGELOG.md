@@ -74,8 +74,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     answer, or a validator's `RetryOutput`, goes back to the model as an
     error result, up to `output_retries` times, after which the run ends
     with the new stop reason `invalid_output`. A validator whose first
-    parameter is annotated `RunContext` is given the run context too.
-    `output_retries` is a tunable parameter.
+    parameter is annotated `RunContext` is given the run context too; an
+    `async` validator is cut short by `max_seconds`. `output_retries` is a
+    tunable parameter.
   - **Dependencies** (`deps=` on `run`, `arun`, `astream` and a session's
     runs). A tool parameter annotated `RunContext` is given the run's deps,
     id, turn, and usage and cost so far; it is left out of the tool's schema,
@@ -89,17 +90,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     money one run may spend. The spend is counted after every model call,
     summary calls included, and a run that reaches either limit stops with the
     new stop reason `"budget"`, answering the tool calls in its last reply
-    without running them. Every reply a provider sends counts: a fallback's,
-    and each call an `around_model` hook makes, whose `call_next` raises once
-    the budget is reached. Cost is priced with
+    without running them; the spend is checked again before each group of a
+    reply's calls, as a sub-agent call can spend. Every reply a provider sends
+    counts: a fallback's, and each call an `around_model` hook makes, whose
+    `call_next` raises once the budget is reached. A reply whose provider
+    reported no usage stops the run whatever the limits, as what it spent is
+    unknown. Cost is priced with
     `adapt_agent.optimization.pricing` for the model that answered, and a
     cost budget for a model, or a fallback's model, with no known price is
     refused when the agent is built and when a run starts. `RunContext` and
     `RunResult` report the same spend.
   - **Retries, fallbacks and around-hooks.** `retry=` retries transient
     provider errors with a `RetryPolicy`, and `fallbacks=` tries other
-    providers in order once those retries are spent; `RunResult.provider` and
-    `fallback_calls` say who answered, and each try is its own model-call span.
+    providers in order once those retries are spent (one from another vendor
+    is sent only `max_tokens` of the agent's settings); `RunResult.provider`
+    and `fallback_calls` say who answered, and each try is its own model-call
+    span.
     `around_model` and `around_tool` hooks wrap a call with a `call_next` that
     takes no arguments, so they can time, retry, cache or cut short a call but
     not change what runs; the gate still checks the call before it runs and
@@ -113,7 +119,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     screens each one as it loads, and a tool it blocks is left out and
     recorded as a `phase="description"` verdict. Results are marked
     `untrusted`, so they taint the run, and images, audio and
-    binary resources are described rather than sent. Hook matchers apply to
+    binary resources are described rather than sent. A call to a tool whose
+    listed schema cannot be read is refused, not the run ended. Hook matchers apply to
     MCP tool names like any other. `tools=[...]` on a server is an allowlist, and
     `MCPServer.list_tools()` lists what a run would be offered. Needs the new
     `mcp` extra.
@@ -151,9 +158,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     sub-agents; the agent's log in turn supplies latency and token
     suggestions from `AgentOptimizer`; the judge's tool suggestions are
     reported, never added. `Agent(tuned="tuned.yaml")` applies a reviewed
-    config at build: strictly (a misspelt key or an out-of-bounds value
-    raises), and with a warning when the agent has changed since it was
-    tuned. `deps=` reach every run of a tuning or of `evaluate_agent`, and
+    config at build: strictly (a misspelt key, or a value out of bounds or of
+    the wrong type, raises), and with a warning when the agent has changed
+    since it was tuned. `deps=` reach every run of a tuning or of `evaluate_agent`, and
     are never recorded. Example 21 runs the loop offline, from run log to
     restart.
   - **Sub-agents** (`agent.as_tool()`): one harness agent as a tool of
@@ -165,7 +172,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     parent's budget as they are spent, however it ends, and show in the
     parent's `RunResult`, `RunContext` and `HookContext` (which now carries
     `usage` and `cost_usd`); the parent's remaining budget and time bound it,
-    and a cost budget needs a price for every model a sub-agent can answer
+    as does a `timeout` set on the agent tool, and a cost budget needs a price for every model a sub-agent can answer
     with, its model candidates included. A sub-agent that does not finish
     comes back as an error result saying how it ended. Its parameters appear
     among the parent's as `<name>.agent.<child>.*`, so one search tunes both,

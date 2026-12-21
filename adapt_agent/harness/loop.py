@@ -242,6 +242,10 @@ _LIMIT_REASONS = {
 _BESIDE_THE_ANSWER = f"it was made in the same turn as the answer given through {FINAL_RESULT}"
 #: The answer to a further ``final_result`` call in the same turn as the first.
 _UNUSED_ANSWER = f"Only the first {FINAL_RESULT} call in a turn is read; this one was not."
+#: The answer to a ``final_result`` call whose validators ran out the run's time.
+_UNCHECKED_ANSWER = (
+    f"The answer was not accepted: {_LIMIT_REASONS['timeout']} before it was checked."
+)
 
 #: A handled call: the result block, the value for the trajectory, the call as
 #: it ran, and whether it ran (the gate passed its arguments and the tool was
@@ -445,7 +449,7 @@ class _Run:
         self.fallback_calls = 0
         # The provider calls made for the model call in progress, each with the
         # model that answered it, for pricing (see _count).
-        self._made: list[tuple[str, TokenUsage]] = []
+        self._made: list[tuple[str, TokenUsage | None]] = []
         self.deadline: float | None = None
         # Calls in the running group whose checks are done; policy rules count
         # them (see _state). Empty outside a group.
@@ -615,7 +619,10 @@ class _Run:
                     self._answer_unrun(message, "the model's turn ended in a refusal")
                 return response.text, "refusal"
             if self.typed is not None and any(call.name == FINAL_RESULT for call in calls):
-                answered = await self._final_result(message)
+                try:
+                    answered = await self._final_result(message)
+                except _DeadlineReached:
+                    return last_text, "timeout"
                 if answered is not None:
                     return answered
                 continue  # the answer was rejected; the model tries again
@@ -633,10 +640,8 @@ class _Run:
                     continue  # nudged to answer through the tool
                 return response.text, "stop_sequence" if reason == "stop_sequence" else "end_turn"
             await self._show(message)
-            if self._budget_reached():
-                # Spent: no call runs, and each is answered so the history stays valid.
-                self._answer_unrun(message, _LIMIT_REASONS["budget"])
-                return last_text, "budget"
+            # Once the budget is spent no call runs, and each is answered so
+            # the history stays valid (see _limit_reached).
             results, limit = await self._run_calls(message)
             self.messages.append(Message("user", tuple(results)))
             if limit is not None:
@@ -750,8 +755,7 @@ class _Run:
         except BaseException:
             # What the provider calls made for it spent before it failed, was
             # cut off or stopped at the budget was spent all the same.
-            for model, usage in self._made:
-                self.spend.add(usage, usage_cost(model, usage))
+            _add_made(self.spend, self._made)
             raise
 
     def _count(self, response: ModelResponse) -> None:
@@ -761,12 +765,21 @@ class _Run:
         for, or a fallback's own. When an ``around_model`` hook's calls were
         answered by different providers, each call is priced for its own
         model.
+
+        A provider call that reported no usage leaves the spend unknown
+        (:meth:`~adapt_agent.harness.budget.Spend.add_unmetered`), so the
+        budget stops the run: an unreported cost is never taken for a cost of
+        zero. A response a hook gave without calling the model (a cached
+        answer) costs nothing.
         """
+        if any(usage is None for _, usage in self._made):
+            self.spend.add_unmetered()
         if response.usage is None:
             return
-        models = {model for model, _ in self._made}
+        reported = [(model, usage) for model, usage in self._made if usage is not None]
+        models = {model for model, _ in reported}
         if len(models) > 1:
-            costs = [usage_cost(model, usage) for model, usage in self._made]
+            costs = [usage_cost(model, usage) for model, usage in reported]
             cost = None if any(c is None for c in costs) else sum(c or 0.0 for c in costs)
         else:
             model = models.pop() if models else self.requested_model
@@ -850,8 +863,7 @@ class _Run:
         """A copy of ``spend`` with the calls made so far for the model call in
         progress added, each priced for the model that answered it."""
         spent = spend.copy()
-        for model, usage in self._made:
-            spent.add(usage, usage_cost(model, usage))
+        _add_made(spent, self._made)
         return spent
 
     async def _model_call(self, snapshot: tuple[Message, ...], purpose: str) -> ModelResponse:
@@ -891,8 +903,8 @@ class _Run:
                 if index:
                     self._fell_back(link, self.chain[index - 1], failure)
                 self._answered = link.provider
-                if response.usage is not None:
-                    self._made.append((link.model, response.usage))
+                # Usage or not, it was a call the provider may bill for.
+                self._made.append((link.model, response.usage))
                 return response
         raise AssertionError("unreachable: the last provider's error is raised")  # pragma: no cover
 
@@ -1028,7 +1040,9 @@ class _Run:
         trajectory entry.
 
         Returns ``(output, stop reason)`` when the run ends, or ``None`` when
-        the answer was rejected and the model may try again.
+        the answer was rejected and the model may try again. The validators
+        run within the run's time limit: raises :class:`_DeadlineReached`,
+        once every call is answered, if they run past it.
         """
         typed = self.typed
         assert typed is not None
@@ -1038,12 +1052,18 @@ class _Run:
         final = next(call for call in message.tool_calls if call.name == FINAL_RESULT)
         answer = answer_text(final)
         await self.gate.areview_output(answer)  # before it is read or shown
+        timed_out = False
         try:
-            data = await run_validators(self.validators, typed.parse(answer), self._run_context())
+            data = await self._by_deadline(
+                run_validators(self.validators, typed.parse(answer), self._run_context())
+            )
         except RetryOutput as exc:
             why = str(exc) or "a validator asked for another answer"
             verdict = ToolResultBlock(final.id, REJECTED.format(why=why), is_error=True)
             accepted = False
+        except _DeadlineReached:
+            verdict = ToolResultBlock(final.id, _UNCHECKED_ANSWER, is_error=True)
+            accepted, timed_out = False, True
         else:
             verdict = ToolResultBlock(final.id, ACCEPTED)
             accepted = True
@@ -1057,6 +1077,8 @@ class _Run:
             else:
                 answers.append(self._unrun(message, call, _BESIDE_THE_ANSWER))
         self.messages.append(Message("user", tuple(answers)))
+        if timed_out:
+            raise _DeadlineReached
         if accepted:
             self.data = data
         elif self._output_failures < self.retries:
@@ -1121,6 +1143,14 @@ class _Run:
         return results, limit
 
     def _limit_reached(self) -> str | None:
+        """The limit that stops the reply's next call from running, if any.
+
+        Checked before each group of calls, the first included. The budget is
+        checked every time, as a group can spend: a sub-agent's calls count
+        against this run's budget.
+        """
+        if self._budget_reached():
+            return "budget"
         limit = self.agent.max_tool_calls
         if limit is not None and self.processed >= limit:
             return "max_tool_calls"
@@ -1408,7 +1438,7 @@ class _Run:
             tool.agent,
             self.sync_model,
             deps=self.deps,
-            parent=self._as_parent(span),
+            parent=self._as_parent(span, tool.timeout),
             taint=self.taint.carried(),  # its task was written by a model that read this
         )
         try:
@@ -1424,8 +1454,17 @@ class _Run:
             self._absorb(child, call)
         return sub_answer(call.name, result)
 
-    def _as_parent(self, span: Any) -> ParentRun:
-        """This run as a sub-agent's run sees it, for the call ``span`` times."""
+    def _as_parent(self, span: Any, timeout: float | None = None) -> ParentRun:
+        """This run as a sub-agent's run sees it, for the call ``span`` times.
+
+        The child's time is up when this run's is, or sooner once the agent
+        tool's own ``timeout`` has passed: the child then stops as timed out,
+        cleanly, and this run carries on with that as the tool's error.
+        """
+        deadline = self.deadline
+        if timeout:
+            ends = time.monotonic() + timeout
+            deadline = ends if deadline is None else min(deadline, ends)
         own = ((self.spend, self.budget),) if self.budget is not None else ()
         return ParentRun(
             agent=self.agent.name,
@@ -1433,7 +1472,7 @@ class _Run:
             depth=self.depth,
             spend=self.spend,
             limits=(*own, *self.above),
-            deadline=self.deadline,
+            deadline=deadline,
             approver=self.approver,
             gate=self.base_gate,
             observer=self.observer,
@@ -1718,6 +1757,17 @@ class _Run:
 
     def _expired(self) -> bool:
         return self.deadline is not None and time.monotonic() >= self.deadline
+
+
+def _add_made(spend: Spend, made: Sequence[tuple[str, TokenUsage | None]]) -> None:
+    """Add provider calls (each with the model that answered it) to
+    ``spend``, each priced for its own model; one that reported no usage
+    leaves the spend unknown."""
+    for model, usage in made:
+        if usage is None:
+            spend.add_unmetered()
+        else:
+            spend.add(usage, usage_cost(model, usage))
 
 
 def _taints(tool: Tool) -> bool:

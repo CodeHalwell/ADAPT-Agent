@@ -435,6 +435,63 @@ def test_the_parents_budget_counts_the_childs_spend() -> None:
     assert result.messages[-1].tool_results[0].content == "Paris."
 
 
+def test_an_agent_tools_own_timeout_ends_the_childs_run() -> None:
+    """A timeout set on the agent tool bounds the child's run: it stops as
+    timed out, and the parent is answered with that error and carries on."""
+
+    @tool
+    async def nap(seconds: float) -> str:
+        """Wait a while."""
+        await asyncio.sleep(seconds)
+        return "rested"
+
+    child, _ = _child([tool_calls(call_tool("nap", {"seconds": 5})), reply("never")], tools=[nap])
+    helper = dataclasses.replace(child.as_tool(), timeout=0.2)
+    model = ScriptedProvider([ask("go"), reply("Carried on.")])
+    parent = Agent(model=model, name="boss", tools=[helper])
+    started = time.monotonic()
+    result = parent.run("go")
+    assert time.monotonic() - started < 3
+    assert (result.stop_reason, result.output) == ("end_turn", "Carried on.")
+    answer = _result_of(model)
+    assert answer.is_error and "ran out of time" in answer.content
+
+
+def test_a_call_after_a_child_spends_the_parents_budget_is_not_run() -> None:
+    """The budget is checked again between a reply's calls: once a child has
+    spent the parent's budget, the calls after it are answered as not run."""
+    ran: list[str] = []
+
+    @tool
+    def note(target: str) -> str:
+        """Note a target."""
+        ran.append(target)
+        return "noted"
+
+    child, _ = _child([reply("Paris.", usage=(95, 0))])
+    parent, model = _parent(
+        [
+            tool_calls(
+                call_tool("helper", {"input": "go"}, id="a"),
+                call_tool("note", {"target": "x"}, id="b"),
+                usage=(10, 0),
+            ),
+            reply("never"),
+        ],
+        child,
+        tools=[note],
+        budget=Budget(tokens=100),
+    )
+    result = parent.run("go")
+    assert result.stop_reason == "budget"
+    assert ran == []
+    assert len(model.requests) == 1
+    first, second = result.messages[-1].tool_results
+    assert (first.tool_use_id, first.content) == ("a", "Paris.")
+    assert second.tool_use_id == "b"
+    assert second.is_error and "budget was spent" in second.content
+
+
 def test_the_parents_budget_bounds_the_child() -> None:
     def keep_going(request: Any) -> Any:
         return tool_calls(("act", {"target": "x"}), usage=(10, 0))

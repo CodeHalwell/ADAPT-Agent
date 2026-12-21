@@ -170,8 +170,9 @@ class Agent:
             same retries): providers with tool calling, or provider names as
             ``model`` takes. Another error is raised at once. A fallback is
             sent the same conversation, tools and settings, less the model id;
-            one from another vendor cannot be sent the first vendor's own
-            blocks (thinking, compaction), so it carries on with less context.
+            one from another vendor is sent only :data:`PORTABLE_SETTINGS`, and
+            cannot be sent the first vendor's own blocks (thinking,
+            compaction), so it carries on with less context.
             Its calls are priced for its own model.
         settings: Request settings for every model call (``{"effort": "high"}``),
             written for ``model``'s API. A provider from another vendor that
@@ -607,11 +608,12 @@ class Agent:
         """The settings sent with each call: :attr:`settings`, those the
         server-side context policies add, and the model id when tuned away.
 
-        :attr:`settings` are written for :attr:`home_provider`'s API. Once
-        ``<name>.model`` has switched the run to a provider from another
-        vendor (another :attr:`~ModelProvider.name`), that provider is sent
-        only :data:`PORTABLE_SETTINGS` of them, which every provider reads the
-        same way; it is otherwise configured as it was made.
+        :attr:`settings` are written for :attr:`home_provider`'s API. A
+        provider from another vendor (another :attr:`~ModelProvider.name`),
+        whether ``<name>.model`` has switched the run to it or it is one of
+        the :attr:`fallbacks`, is sent only :data:`PORTABLE_SETTINGS` of them,
+        which every provider reads the same way; it is otherwise configured
+        as it was made.
 
         For one of the :attr:`fallbacks` (``provider``), the context policies'
         settings are that provider's, and no model id is sent: a fallback
@@ -619,9 +621,10 @@ class Agent:
         """
         target = self.provider if provider is None else provider
         out = dict(self.settings)
-        if target is self.provider and target.name != self.home_provider.name:
+        if target.name != self.home_provider.name:
             # Another vendor's API: the rest of the settings would be sent to
-            # it untouched, and mean something else there or be refused.
+            # it untouched, and mean something else there or be refused (by a
+            # fallback, just when it is needed).
             out = {key: out[key] for key in PORTABLE_SETTINGS if key in out}
         if target is not self.provider or target is not self.home_provider:
             # A fallback, or a model candidate on a provider of its own,
@@ -805,6 +808,7 @@ class Agent:
                 "system_prompt",
                 f"{name}.system_prompt",
                 ParameterKind.PROMPT,
+                check=_text,
                 candidates=(
                     _unique([self.system_prompt, *self.system_prompt_candidates])
                     if self.system_prompt_candidates
@@ -822,6 +826,7 @@ class Agent:
                 "max_turns",
                 f"{name}.max_turns",
                 ParameterKind.HYPERPARAM,
+                check=_count,
                 bounds=(1, max(2 * self.max_turns, 2)),
                 step=1,
             )
@@ -834,6 +839,7 @@ class Agent:
                     "description",
                     f"{name}.tool.{tool_name}.description",
                     ParameterKind.PROMPT,
+                    check=_description,
                 )
             )
         for tool_name in self._mcp_tools:
@@ -844,7 +850,9 @@ class Agent:
                 params.append(
                     self._skill_description(skill_name, f"{name}.skill.{skill_name}.description")
                 )
-        params.append(_attr(self, "few_shot", f"{name}.few_shot", ParameterKind.FEW_SHOT))
+        params.append(
+            _attr(self, "few_shot", f"{name}.few_shot", ParameterKind.FEW_SHOT, check=_examples)
+        )
         if self.output_type is not None:
             params.append(
                 _attr(
@@ -852,6 +860,7 @@ class Agent:
                     "output_retries",
                     f"{name}.output_retries",
                     ParameterKind.HYPERPARAM,
+                    check=_retries,
                     bounds=(0, max(3, self.output_retries)),
                     step=1,
                 )
@@ -1275,16 +1284,67 @@ def _unique(values: Iterable[Any]) -> list[Any]:
     return out
 
 
-def _attr(obj: Any, attr: str, label: str, kind: ParameterKind, **kw: Any) -> Parameter:
+def _attr(
+    obj: Any,
+    attr: str,
+    label: str,
+    kind: ParameterKind,
+    *,
+    check: Callable[[str, Any], Any],
+    **kw: Any,
+) -> Parameter:
+    """A parameter bound to ``obj.attr``. ``check(label, value)`` returns the
+    value to store, or raises ``ValueError`` for one of the wrong type or
+    form: a tuned config is applied strictly, so a value the agent could not
+    run with is refused when it is applied, not at the first run."""
+
+    def _set(value: Any) -> None:
+        setattr(obj, attr, check(label, value))
+
     return Parameter(
         name=label,
         kind=kind,
         value=getattr(obj, attr),
         getter=lambda: getattr(obj, attr),
-        setter=lambda value: setattr(obj, attr, value),
+        setter=_set,
         metadata={"source": f"attr:{attr}"},
         **kw,
     )
+
+
+def _text(label: str, value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be text, not {type(value).__name__}")
+    return value
+
+
+def _description(label: str, value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} must be non-empty text")
+    return value
+
+
+def _count(label: str, value: Any) -> int:
+    _positive_int(label, value)
+    return int(value)
+
+
+def _retries(label: str, value: Any) -> int:
+    _positive_int(label, value, allow_zero=True)
+    return int(value)
+
+
+def _examples(label: str, value: Any) -> str | list[Message]:
+    """Few-shot examples as the agent holds them: text, or messages (given
+    as :class:`Message` objects or as dicts, as the constructor takes)."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (list, tuple)) and all(isinstance(v, (Message, Mapping)) for v in value):
+        try:
+            return messages_from_dicts(value)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"{label} must be text or a list of messages: {exc}") from exc
+    raise ValueError(f"{label} must be text or a list of messages, not {type(value).__name__}")
 
 
 def _setting(agent: Agent, key: str, label: str, spec: Any) -> Parameter:

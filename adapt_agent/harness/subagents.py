@@ -154,8 +154,9 @@ class ParentRun:
         spend: The parent run's spend, which the child's adds to as it goes.
         limits: Every budget above the child, each with the spend it is
             checked against: the parent's own, then those above it.
-        deadline: When the parent run's time is up (``time.monotonic()``), or
-            ``None``.
+        deadline: When the child's time is up (``time.monotonic()``): the
+            parent run's, or sooner the agent tool's own ``timeout``; ``None``
+            when there is no limit.
         approver: The approver in force in the parent run, or ``None``.
         gate: The gate the parent run uses, before it was relabelled with the
             parent's name.

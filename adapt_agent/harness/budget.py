@@ -20,7 +20,12 @@ registered for that model, or a ``"*"`` default. Without one the agent refuses
 to be built, and refuses to start a run if its model has changed since (a
 tuned config can change ``<name>.model``). If a call's cost is unknown all the
 same (its price was removed part-way through a run), the run stops as if the
-budget were spent: an unknown cost is never taken for a cost of zero.
+budget were spent: an unknown cost is never taken for a cost of zero. So does
+a model call whose provider reported no usage, as some inference servers
+don't: its tokens and cost are unknown, so the run stops at the next check
+whatever its budget limits. A response an ``around_model`` or
+``before_model`` hook gives without calling the model (a cached answer)
+costs nothing.
 
 A sub-agent's calls (see :mod:`adapt_agent.harness.subagents`) count against
 the budget of every run above it, as they are made, and a cost budget needs a
@@ -118,6 +123,9 @@ class Spend:
         self.usage = TokenUsage()
         #: Whether anything was added whose cost is unknown.
         self.unpriced = False
+        #: Whether a model call was made whose provider reported no usage, so
+        #: that neither its tokens nor its cost are known.
+        self.unmetered = False
 
     def add(self, usage: TokenUsage, cost: float | None) -> None:
         """Add ``usage`` (one call's, or a child run's total) and what it cost,
@@ -129,11 +137,20 @@ class Spend:
         if self.parent is not None:  # outside the lock: each spend takes only its own
             self.parent.add(usage, cost)
 
+    def add_unmetered(self) -> None:
+        """Note a model call whose provider reported no usage, here and in
+        the :attr:`parent` spend: what it spent is unknown, so any budget
+        counts as reached from now on."""
+        with self._lock:
+            self.unmetered = True
+        if self.parent is not None:
+            self.parent.add_unmetered()
+
     def copy(self) -> Spend:
         """A detached copy (no parent), to work out what a call would bring it to."""
         out = Spend()
         with self._lock:
-            out.usage, out.unpriced = self.usage, self.unpriced
+            out.usage, out.unpriced, out.unmetered = self.usage, self.unpriced, self.unmetered
         return out
 
     @property
@@ -151,6 +168,8 @@ class Spend:
         ``None`` if neither."""
         if budget is None:
             return None
+        if self.unmetered:
+            return "a model call did not report its usage"
         if budget.tokens is not None and self.tokens >= budget.tokens:
             return f"{self.tokens} tokens spent of a budget of {budget.tokens}"
         if budget.cost is not None:

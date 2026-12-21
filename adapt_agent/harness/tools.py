@@ -653,9 +653,15 @@ def validate(schema: Mapping[str, Any], value: Any) -> list[str]:
     ``minLength``/``maxLength``, ``pattern``, the numeric bounds, ``anyOf``,
     ``oneOf`` (as ``anyOf``), ``allOf`` and local ``$ref``. Unknown keywords
     are ignored. Messages name the field and the expected form, never the value.
+
+    A schema this cannot read (an MCP server can list any schema at all) is
+    one problem, so nothing passes: the value is refused, not the run ended.
     """
     errors: list[str] = []
-    _check(schema, value, "", schema, errors, 0)
+    try:
+        _check(schema, value, "", schema, errors, 0)
+    except Exception as exc:
+        return [f"the schema is malformed ({type(exc).__name__}), so nothing could be checked"]
     if len(errors) > _MAX_ERRORS:
         errors = [*errors[:_MAX_ERRORS], f"... and {len(errors) - _MAX_ERRORS} more"]
     return errors

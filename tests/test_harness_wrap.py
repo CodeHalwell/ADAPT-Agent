@@ -200,20 +200,47 @@ def test_each_model_call_starts_with_the_primary() -> None:
     assert primary.requests[1].messages[-1].tool_results[0].tool_use_id == call_id
 
 
-def test_a_fallback_gets_the_same_request_less_the_model() -> None:
+SETTINGS = {"effort": "high", "max_tokens": 50, "model": "pinned"}
+
+
+def test_a_fallback_from_the_same_vendor_gets_the_same_request_less_the_model() -> None:
+    primary = ScriptedProvider(overloaded, model="primary-model")
+    backup = ScriptedProvider(["fine"], model="backup-model")
+    agent = Agent(
+        model=primary,
+        tools=[lookup],
+        system_prompt="Be brief.",
+        settings=dict(SETTINGS),
+        fallbacks=[backup],
+    )
+    agent.run("hi")
+    sent, fell_back = primary.requests[0], backup.requests[0]
+    assert sent.settings == SETTINGS
+    # It answers with its own model.
+    assert fell_back.settings == {"effort": "high", "max_tokens": 50}
+    assert (fell_back.messages, fell_back.tools, fell_back.system) == (
+        sent.messages,
+        sent.tools,
+        sent.system,
+    )
+
+
+def test_a_fallback_from_another_vendor_is_sent_only_the_portable_settings() -> None:
+    """The settings are written for the first vendor's API, which another
+    vendor's would read differently or refuse, just when it is needed."""
     primary = ScriptedProvider(overloaded, model="primary-model")
     backup = Backup(["fine"], model="backup-model")
     agent = Agent(
         model=primary,
         tools=[lookup],
         system_prompt="Be brief.",
-        settings={"effort": "high", "model": "pinned"},
+        settings=dict(SETTINGS),
         fallbacks=[backup],
     )
-    agent.run("hi")
+    assert agent.run("hi").output == "fine"
     sent, fell_back = primary.requests[0], backup.requests[0]
-    assert sent.settings == {"effort": "high", "model": "pinned"}
-    assert fell_back.settings == {"effort": "high"}  # it answers with its own model
+    assert sent.settings == SETTINGS
+    assert fell_back.settings == {"max_tokens": 50}
     assert (fell_back.messages, fell_back.tools, fell_back.system) == (
         sent.messages,
         sent.tools,

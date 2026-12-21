@@ -652,8 +652,10 @@ print(result.trajectory.tool_calls[-1].result)  # Tool call 'search' was not run
   spend reaches either limit, the run stops with `stop_reason="budget"` and
   makes no further model call. The tool calls in the reply that reached it are
   answered as not run, as the other limits answer them, so the history stays
-  valid. A reply that ends the run anyway, such as a final answer, keeps its
-  own stop reason. A call is never cut off part-way, so a run can go past a
+  valid. The spend is checked again before each group of a reply's calls, as
+  a [sub-agent](#sub-agents) call can spend: once it reaches the budget, the
+  calls after it are answered as not run too. A reply that ends the run
+  anyway, such as a final answer, keeps its own stop reason. A call is never cut off part-way, so a run can go past a
   limit by what its last call spent.
 - **What counts.** Every reply a provider sends counts: a call answered by a
   [fallback](#retries-and-fallbacks), each call an
@@ -675,7 +677,10 @@ print(result.trajectory.tool_calls[-1].result)  # Tool call 'search' was not run
   built, and so does a run that starts without one: a tuned config can change
   `<name>.model` after the agent was built. If a call's cost is unknown all
   the same (its price was removed part-way through a run), the run stops as if
-  the budget were spent.
+  the budget were spent. So does a call whose provider reported no usage, as
+  some inference servers don't, whichever limits the budget sets: what it
+  spent is unknown, never taken as nothing. A reply a `before_model` hook
+  gives in place of the model made no call, so it costs nothing.
 - **Each run has its own budget,** in a [session](#sessions) too.
 
 A budget is a limit, not a setting to tune, so it is not among the agent's
@@ -709,8 +714,10 @@ agent = Agent(
 - Each model call starts again with the agent's own provider.
 - A fallback must have tool calling; this is checked when the agent is built.
   It is sent the same conversation, tools, system prompt and settings, less the
-  model id, since it answers with its own model. A server-side context policy
-  applies to a fallback only if its API has one.
+  model id, since it answers with its own model. The settings are written for
+  the agent's own provider's API, so a fallback from another vendor is sent
+  only the portable ones (`max_tokens`). A server-side context policy applies
+  to a fallback only if its API has one.
 - Waiting to retry counts against `max_seconds`.
 - A retried or fallen-back call is still one turn: the gate checks its answer
   like any other.
@@ -848,8 +855,9 @@ answer. Any other exception from a validator ends the run, as a hook's does.
   its `deps`, the turn, and the tokens and cost spent so far. Any other is
   called as `validator(data)`.
 - Plain validators run on the event loop, as hooks do; make one `async` if it
-  does I/O. They are not cut short by `max_seconds`, though the limit is
-  checked again before a retry.
+  does I/O. A plain one is not cut short by `max_seconds`, though the limit is
+  checked again before a retry; an `async` one is, and the run then stops with
+  `timeout`, the answer not accepted.
 
 Streamed, the answer arrives as one final `TextEvent` carrying the screened
 JSON text, and `RunFinished.result.data` holds the object. `output_retries` is
@@ -1350,7 +1358,8 @@ The two runs are governed and measured as one:
   in the parent's `RunResult` and `RunContext`, whether the sub-agent
   finishes, stops early or fails. The parent's remaining budget, and the
   budgets above it, bound the sub-agent, and so does the parent's
-  `max_seconds`. A cost budget needs a price for every model a sub-agent can
+  `max_seconds`, or sooner a `timeout` set on the agent tool itself
+  (`dataclasses.replace(agent.as_tool(), timeout=30)`). A cost budget needs a price for every model a sub-agent can
   answer with, its `model_candidates` included.
 - **Taint.** The sub-agent starts with its parent's
   [taint](#taint-tracking), and the parent takes on the sub-agent's once its
