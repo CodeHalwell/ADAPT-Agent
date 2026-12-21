@@ -915,8 +915,7 @@ def test_a_handoff_target_is_governed_by_agent_hooks():
         )
         return Agent(name="triage", instructions="x", handoffs=[specialist])
 
-    # A benign run reaches the specialist, and the app's own hooks still run --
-    # all of them, not only the one governance overrides.
+    # A benign run reaches the specialist, and every one of the app's own hooks still runs.
     result = asyncio.run(
         Runner.run(graph(), "route me", run_config=RunConfig(model_provider=Provider()))
     )
@@ -1121,8 +1120,7 @@ def test_a_shared_gate_is_labelled_by_the_binding_that_uses_it():
     error, ids = run(gate=shared, agent_id="researcher")
     assert "[researcher]" in error and ids == ["researcher"]
 
-    # A binding that does not falls back to the gate's own label -- also on the
-    # span, which otherwise reported the hook's default while the error did not.
+    # A binding that does not falls back to the gate's own label, on the span too.
     error, ids = run(gate=shared)
     assert "[shared-pool]" in error and ids == ["shared-pool"]
 

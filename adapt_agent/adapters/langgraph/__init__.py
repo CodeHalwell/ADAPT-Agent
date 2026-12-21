@@ -56,9 +56,7 @@ from adapt_agent.exceptions import AdapterError, SecurityBlockedError
 #: The key under which LangGraph ``version="v1"`` reports pending interrupts.
 _INTERRUPT_KEY = "__interrupt__"
 
-#: The run's ``config`` while the input stages run, so a ``Command`` can be
-#: judged against its thread's checkpoint. A context variable rather than an
-#: attribute: one wrapped graph serves concurrent requests on different threads.
+#: The run's ``config`` while the input stages run, so a ``Command`` is judged by its checkpoint.
 _RUN_CONFIG: ContextVar[Any] = ContextVar("adapt_langgraph_run_config", default=None)
 
 
@@ -119,16 +117,18 @@ def same_content(produced: Any, given: Any) -> bool:
 
 
 def without_echo(result: Mapping[str, Any], produced: list[Any], given: Any) -> Any:
-    """``result`` with the caller's own leading messages reduced to what is new in them."""
+    """``result`` with the caller's own leading messages reduced to what is new in them.
+
+    Same content is not the same message: a node may have rewritten one (by id)
+    with the secret somewhere else. Whatever text it carries that the caller's
+    did not is the run's, and is screened.
+    """
     added: list[Any] = []
     echoed = 0
     for ours, theirs in zip(produced, given, strict=False):
         if not same_content(ours, theirs):
             break
         echoed += 1
-        # Same content is not the same message: a node may have rewritten it
-        # (by id) with the secret somewhere else. Whatever text it carries
-        # that the caller's did not is the run's, and is screened.
         theirs_texts = set(walk_texts(theirs).texts)
         walk = walk_texts(ours)
         if walk.incomplete:
@@ -252,6 +252,10 @@ class _LangGraphGovernedAgent(_GovernedAgent):
         configured is therefore refused, as for any other non-dict input:
         skipping a configured stage would be a control that is accepted and
         silently does nothing.
+
+        The run's ``config`` reaches these stages through a context variable
+        rather than an attribute, because one wrapped graph serves concurrent
+        requests on different threads.
         """
         if not is_command(input_data):
             return (yield from super()._input_stages(input_data))
@@ -263,15 +267,8 @@ class _LangGraphGovernedAgent(_GovernedAgent):
                 "the thread through an adapter without pre-middleware."
             )
         threats = yield input_data
-        if threats and adapter.block_on_violation:
-            self._refused(threats, stage="input")
-            raise SecurityBlockedError("Input blocked by security controls", threats)
-        state = adapter.extract_state(self._thread_state(input_data))
-        blocking = adapter.gate.policy_violations(state)
-        if blocking and adapter.block_on_violation:
-            policy_threats = [f"policy:{v}" for v in blocking]
-            self._refused(policy_threats, stage="policy")
-            raise SecurityBlockedError("Input blocked by policy", policy_threats)
+        self._refuse_input(threats)
+        self._enforce_policy(adapter.extract_state(self._thread_state(input_data)))
         return input_data
 
     def _thread_state(self, command: Any) -> dict[str, Any]:
@@ -483,7 +480,13 @@ class _MessageBuffer:
         return ns, self._single_mode, rest
 
     def push(self, item: Any) -> list[Any]:
-        """Take one streamed item; return the items that may now be released."""
+        """Take one streamed item; return the items that may now be released.
+
+        Anything but a message chunk is screened on its own and released in its
+        turn. A ``values`` event is the whole state so far, which begins with
+        the caller's own messages, so it is screened as ``execute`` screens a
+        final state: without them.
+        """
         ns, mode, data = self._classify(item)
         if mode == "messages" and isinstance(data, tuple) and data:
             chunk = data[0]
@@ -496,10 +499,6 @@ class _MessageBuffer:
             if is_final_chunk(chunk):
                 self._close(key)
             return self._drain()
-        # Not a message chunk: screened on its own, and released in its turn.
-        # A `values` event is the whole state so far, which begins with the
-        # caller's own messages: screened as `execute` screens a final state,
-        # without them.
         view = self._agent._adapter._output_view(data, self._payload) if mode == "values" else data
         self._agent._screen_items([view])
         for key in self._finished_by(hashable(ns), mode, data):
@@ -528,17 +527,18 @@ class _MessageBuffer:
     def _close(self, key: Any) -> None:
         """Screen a finished message as a whole and mark its chunks releasable.
 
+        The chunks' text is joined, so a pattern split across tokens is matched.
+        A streamed tool call carries its arguments the same way -- a JSON string
+        in fragments, with ``content`` empty -- so they are assembled per call
+        before screening, or each fragment would be judged alone.
+
         Raises:
             SecurityBlockedError: If the message is blocked; none of its chunks
                 has been released, and none will be.
         """
         _, held = self._open.pop(key)
         chunks = [self._classify(h.item)[2][0] for h in held]
-        # The chunks' text, joined: a pattern split across tokens is matched.
         joined = "".join(c for c in (chunk_text(chunk) for chunk in chunks) if c)
-        # A streamed tool call carries its arguments the same way -- a JSON
-        # string in fragments, with `content` empty -- so they are assembled
-        # per call before screening, or each fragment is judged alone.
         self._agent._screen_items([joined, *tool_call_arguments(chunks), chunks])
         for h in held:
             h.ready = True
@@ -581,7 +581,9 @@ def tool_call_arguments(chunks: list[Any]) -> list[str]:
     are consecutive pieces of one JSON string, tied together by ``index`` (the
     ``id`` and ``name`` arrive on the first piece only). Calls are kept apart:
     joining the fragments of two parallel calls would screen text no tool was
-    ever going to receive.
+    ever going to receive. ``index`` is the stable key; a provider that omits it
+    sends an id on every piece, and failing both, the position within the chunk
+    is the best evidence of which call a fragment continues.
     """
     assembled: dict[Any, list[str]] = {}
     for chunk in chunks:
@@ -594,9 +596,6 @@ def tool_call_arguments(chunks: list[Any]) -> list[str]:
             call_id = piece_field(piece, "id")
             if not isinstance(fragment, str) or not fragment:
                 continue
-            # `index` is the stable key; a provider that omits it sends an id on
-            # every piece, and failing both the position within the chunk is
-            # the best evidence of which call a fragment continues.
             key = ("index", index) if index is not None else ("id", call_id or position)
             assembled.setdefault(key, []).append(fragment)
     return ["".join(fragments) for fragments in assembled.values()]

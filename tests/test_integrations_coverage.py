@@ -37,6 +37,5 @@ def test_every_row_answers_for_every_surface_and_says_why() -> None:
         assert title and list(cells) == surfaces, binding
         for surface, (reach, note) in cells.items():
             assert reach in {"yes", "partial", "no"}, (binding, surface)
-            # A limit or a gap with no explanation, or a table-breaking cell,
-            # is not documentation.
+            # An unexplained limit or gap, or a table-breaking cell, is not documentation.
             assert note.strip() and "|" not in note and "\n" not in note, (binding, surface)

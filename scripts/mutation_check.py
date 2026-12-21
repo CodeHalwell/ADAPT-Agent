@@ -1002,7 +1002,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gov-input-not-refused",
         _GOVERNED,
-        "        if in_threats and adapter.block_on_violation:",
+        "        if threats and self._adapter.block_on_violation:",
         "        if False:",
         "the adapter refuses an input its controls flagged",
         tests=_TESTS_GATE,
@@ -1303,8 +1303,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gov-middleware-output-unscreened",
         _GOVERNED,
-        "                    if rewritten_threats and adapter.block_on_violation:",
-        "                    if False:",
+        "        if rewritten_threats and adapter.block_on_violation:",
+        "        if False:",
         "input rewritten by pre-middleware is screened again",
         tests=_TESTS_GATE,
     ),
@@ -1321,7 +1321,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gov-input-refusal-unrecorded",
         _GOVERNED,
-        '            self._refused(in_threats, stage="input")\n',
+        '            self._refused(threats, stage="input")\n',
         "",
         "an input refusal is recorded on the observer",
         tests=_TESTS_GATE,

@@ -87,10 +87,12 @@ class PydanticAIAdapter(GovernedAdapter):
         return produced(result)
 
     def _run_content(self, run_kwargs: Mapping[str, Any]) -> list[Any]:
-        # Content, not configuration: both are what the model reads next. A
-        # history is the conversation so far; deferred tool results are tool
-        # output supplied from outside the run, and approvals that may carry
-        # replacement arguments.
+        """The run arguments the model reads next: content, not configuration.
+
+        A ``message_history`` is the conversation so far; ``deferred_tool_results``
+        are tool output supplied from outside the run, and approvals that may
+        carry replacement arguments.
+        """
         found = (run_kwargs.get("message_history"), run_kwargs.get("deferred_tool_results"))
         return [content for content in found if content]
 
@@ -106,7 +108,12 @@ _INPUT_PART_KINDS = frozenset({"system-prompt", "user-prompt"})
 
 
 def produced(result: Any) -> Any:
-    """The part of an ``AgentRunResult`` the run generated; anything else, whole."""
+    """The part of an ``AgentRunResult`` the run generated; anything else, whole.
+
+    Only the requests *before the first model response* restate the caller's
+    input. A user-prompt part after it was written by the run: it is how a
+    tool's ``ToolReturn(content=...)`` reaches the model.
+    """
     if isinstance(result, dict):
         if getattr(result, "__adapt_governed_envelope__", False) and "result" in result:
             view = dict(result)
@@ -128,9 +135,6 @@ def produced(result: Any) -> Any:
             generated.append(message)  # a model response, or a shape we do not know
             answered = True
             continue
-        # Only the requests *before the first model response* restate the
-        # caller's input. A user-prompt part after it was written by the run:
-        # it is how a tool's `ToolReturn(content=...)` reaches the model.
         generated.extend(
             part
             for part in parts

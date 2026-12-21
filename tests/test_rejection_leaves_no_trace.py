@@ -124,6 +124,12 @@ def test_a_request_refused_after_pre_middleware_changes_nothing_else(mode):
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
 def test_a_request_refused_on_output_does_not_become_the_agents_state(mode):
+    """A refused response leaves no state behind and closes its span as an error.
+
+    The model did run -- that cannot be undone -- but nothing of the refused
+    exchange is presented as the agent's state, and the span is not left open
+    or recorded as a success.
+    """
     agent, calls, observer = build()
     run(agent, GOOD, mode)
     served_state = agent.get_state()
@@ -133,9 +139,6 @@ def test_a_request_refused_on_output_does_not_become_the_agents_state(mode):
     with pytest.raises(SecurityBlockedError):
         run(leaky, _run_ok, mode)
 
-    # The model did run -- that cannot be undone -- but nothing of the refused
-    # exchange is presented as the agent's state, and the span is closed as an
-    # error rather than left open or recorded as a success.
     assert leaky_calls["agent"] == 1
     assert leaky.get_state() == {"messages": [], "context": {}}
     assert open_traces(leaky_observer) == []

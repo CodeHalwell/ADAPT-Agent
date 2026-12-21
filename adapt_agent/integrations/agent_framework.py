@@ -133,15 +133,10 @@ _RUN_ITEMS: contextvars.ContextVar[ScreenedItems | None] = contextvars.ContextVa
     "adapt_maf_run_items", default=None
 )
 
-#: Bounded walk over MAF ``Content`` trees (a function result can hold content
-#: that holds content). Deep enough for any real payload; a cyclic or
-#: pathological one stops here rather than recursing forever.
+#: How deep a walk of nested MAF ``Content`` goes, so a cyclic tree stops rather than recursing.
 _MAX_CONTENT_DEPTH = 8
 
-#: Message roles whose content the chat layer screens as model *input*.
-#: ``assistant`` is the model's own earlier output (screened as output when it
-#: was produced) and ``system`` is the developer's instructions -- screening
-#: those with input rules mostly yields false positives on the app's own prompt.
+#: Message roles the chat layer does not screen as model input; see `governance_chat_middleware`.
 _UNSCREENED_INPUT_ROLES = frozenset({"assistant", "system"})
 
 
@@ -186,14 +181,7 @@ _CONTENT_KINDS = frozenset(
     }
 )
 
-#: The ``Content`` fields that can carry text the model reads -- every field
-#: that is not an opaque id, a number, a flag or a binary payload. Binary
-#: payloads (a ``data:`` ``uri`` for an image or audio clip, and
-#: ``screenshot``) are deliberately absent: they are not text, and decoding
-#: megabytes of base64 to regex-scan it only trips the payload budget. A
-#: ``uri`` that is a link rather than data *is* text and is read (see
-#: :func:`content_payload`). ``raw_representation`` is the provider's own copy
-#: of the same content.
+#: The ``Content`` fields that can carry text the model reads; see :func:`content_payload`.
 _CONTENT_TEXT_FIELDS = (
     "text",
     "name",
@@ -222,8 +210,7 @@ _CONTENT_TEXT_FIELDS = (
     "additional_properties",
 )
 
-#: Every attribute a ``Content`` has. An object carrying anything else is not
-#: one, whatever its ``type`` says.
+#: Every attribute a ``Content`` has: an object carrying anything else is not one.
 _CONTENT_FIELDS = frozenset(
     _CONTENT_TEXT_FIELDS
     + (
@@ -322,39 +309,68 @@ def content_payload(value: Any, depth: int = 0) -> list[Any]:
     errors, nested content). Anything that is not recognisably a ``Message`` or
     a ``Content`` is passed through whole for the gate's own structural
     extraction, together with its ``str()`` rendering, so nothing is silently
-    dropped.
+    dropped. The walk is bounded by :data:`_MAX_CONTENT_DEPTH`: a function
+    result can hold content that holds content.
     """
     if depth > _MAX_CONTENT_DEPTH or value is None:
         return []
-    if isinstance(value, (str, bytes, int, float, bool, Mapping)):
+    if isinstance(value, _PLAIN_PAYLOAD_TYPES):
         return [value]
     if isinstance(value, (list, tuple)):
-        out: list[Any] = []
-        for item in value:
-            out.extend(content_payload(item, depth + 1))
-        return out
+        return items_payload(value, depth, content_payload)
     if is_message(value):
-        out = content_payload(list(value.contents), depth + 1)
-        author = getattr(value, "author_name", None)
-        if isinstance(author, str) and author:
-            out.append(author)  # sent to the model as the speaker's name
-        return out
+        return message_payload(value, depth, content_payload)
     if is_content(value):
-        out = []
-        for attr in _CONTENT_TEXT_FIELDS:
-            inner = getattr(value, attr, None)
-            if inner is not None:
-                out.extend(content_payload(inner, depth + 1))
-        uri = getattr(value, "uri", None)
-        if isinstance(uri, str) and uri and not uri[:5].lower() == "data:":
-            out.append(uri)  # a link the model is given, not an encoded payload
-        return out
+        return content_fields_payload(value, depth)
     return [with_rendering(value)]
 
 
-#: Content kinds that are a *request to run a tool*, not something the agent
-#: said. Their arguments are judged at the tool seam, which can refuse the one
-#: call and let the run continue.
+#: Values the gate's own extractor reads as they are.
+_PLAIN_PAYLOAD_TYPES = (str, bytes, int, float, bool, Mapping)
+
+
+def items_payload(
+    items: Iterable[Any], depth: int, walk: Callable[[Any, int], list[Any]]
+) -> list[Any]:
+    """Each of ``items`` walked by ``walk``, one level deeper, in order."""
+    out: list[Any] = []
+    for item in items:
+        out.extend(walk(item, depth + 1))
+    return out
+
+
+def message_payload(message: Any, depth: int, walk: Callable[[Any, int], list[Any]]) -> list[Any]:
+    """A ``Message``'s contents walked by ``walk``, then the author name the model is sent."""
+    out = walk(list(message.contents), depth + 1)
+    author = getattr(message, "author_name", None)
+    if isinstance(author, str) and author:
+        out.append(author)
+    return out
+
+
+def content_fields_payload(content: Any, depth: int) -> list[Any]:
+    """Every text-bearing field of a ``Content``, walked.
+
+    That is every field that is not an opaque id, a number, a flag or a binary
+    payload. Binary payloads (a ``data:`` ``uri`` for an image or audio clip,
+    and ``screenshot``) are deliberately left out: they are not text, and
+    decoding megabytes of base64 to regex-scan it only trips the payload
+    budget. A ``uri`` that is a link rather than data *is* text the model is
+    given, and is read. ``raw_representation`` is the provider's own copy of the
+    same content.
+    """
+    out: list[Any] = []
+    for attr in _CONTENT_TEXT_FIELDS:
+        inner = getattr(content, attr, None)
+        if inner is not None:
+            out.extend(content_payload(inner, depth + 1))
+    uri = getattr(content, "uri", None)
+    if isinstance(uri, str) and uri and not uri[:5].lower() == "data:":
+        out.append(uri)
+    return out
+
+
+#: Content kinds that request a tool run; their arguments are judged at the tool seam.
 _TOOL_REQUEST_KINDS = frozenset(
     {"function_call", "function_approval_request", "function_approval_response"}
 )
@@ -376,13 +392,10 @@ def output_payload(result: Any, depth: int = 0) -> list[Any]:
     """
     if depth > _MAX_CONTENT_DEPTH or result is None:
         return []
-    if isinstance(result, (str, bytes, int, float, bool, Mapping)):
+    if isinstance(result, _PLAIN_PAYLOAD_TYPES):
         return [result]
     if isinstance(result, (list, tuple)):
-        out: list[Any] = []
-        for item in result:
-            out.extend(output_payload(item, depth + 1))
-        return out
+        return items_payload(result, depth, output_payload)
     messages = getattr(result, "messages", None)
     if isinstance(messages, (list, tuple)) and is_response(result):
         out = output_payload(list(messages), depth + 1)
@@ -391,11 +404,7 @@ def output_payload(result: Any, depth: int = 0) -> list[Any]:
             out.append(value)
         return out
     if is_message(result):
-        out = output_payload(list(result.contents), depth + 1)
-        author = getattr(result, "author_name", None)
-        if isinstance(author, str) and author:
-            out.append(author)
-        return out
+        return message_payload(result, depth, output_payload)
     if is_content(result):
         if result.type in _TOOL_REQUEST_KINDS:
             return []
@@ -551,6 +560,15 @@ class _Span:
             else:
                 self._observer.end_trace(self._trace_id, status=status, result=result)
 
+    @contextlib.contextmanager
+    def ends_on_error(self) -> Iterator[None]:
+        """End the span as failed if the block raises, cancellation included."""
+        try:
+            yield
+        except BaseException as exc:
+            self.end("error", error_summary(exc))
+            raise
+
 
 def screen_stream_output(
     context: Any,
@@ -571,8 +589,7 @@ def screen_stream_output(
     stayed open forever.
     """
     if not hasattr(context, "stream_result_gates_after"):
-        # An older release with no stream gates: the response would reach the
-        # consumer unscreened. Refuse rather than pretend.
+        # With no stream gates (an older release) the response would go out unscreened.
         span.end("error", "stream output cannot be screened on this release")
         raise SecurityBlockedError(
             "Streamed output cannot be screened on this agent_framework release; "
@@ -585,11 +602,8 @@ def screen_stream_output(
 
         @contextlib.contextmanager
         def span_scope() -> Iterator[None]:
-            try:
+            with span.ends_on_error():
                 yield
-            except BaseException as exc:
-                span.end("error", error_summary(exc))
-                raise
             span.end("completed")
 
         factories.append(span_scope)
@@ -670,24 +684,10 @@ def governance_function_middleware(
         observer=observer,
     )
 
-    def refuse_or_raise(context: Any, decision: ToolDecision, refusal: str) -> None:
-        if on_tool_violation == "raise":
-            raise blocked_error(refusal, decision.threats)
-        context.result = refusal
-
     async def adapt_tool_governance(context: Any, call_next: Callable[[], Awaitable[None]]) -> None:
-        function = getattr(context, "function", None)
-        raw_name = getattr(function, "name", None)
-        if not isinstance(raw_name, str) or not raw_name:
-            # A call the binding cannot name cannot be judged by name: a
-            # deny-list would not match it and it would run. Refuse it, whatever
-            # the mode, rather than decide it under a made-up name.
-            refusal = resolved._reason("Tool call refused: the tool could not be identified")
-            if resolved.block_on_violation:
-                if on_tool_violation == "raise":
-                    raise blocked_error(refusal, ["tool:unidentified"])
-                context.result = refusal
-                return
+        raw_name = getattr(getattr(context, "function", None), "name", None)
+        if refused_unnamed(context, raw_name, resolved, on_tool_violation):
+            return
         name = str(raw_name or "unknown")
         arguments = arguments_dict(getattr(context, "arguments", None))
         state = as_state([], **context_state(context))
@@ -698,10 +698,10 @@ def governance_function_middleware(
             action = decision.action
             if action == ASK:
                 action = resolve_ask(context, decision, name, approvals=approvals)
-                if action == ASK:
-                    return  # an approval request is now the call's result
+            if action == ASK:
+                return  # an approval request is now the call's result
             if action == BLOCK:
-                refuse_or_raise(context, decision, decision.reason)
+                refuse_or_raise(context, decision.reason, decision.threats, on_tool_violation)
                 return
 
             await call_next()
@@ -713,9 +713,38 @@ def governance_function_middleware(
                 state=state,
             )
             if result_decision.blocked:
-                refuse_or_raise(context, result_decision, withheld(result_decision))
+                refuse_or_raise(
+                    context, withheld(result_decision), result_decision.threats, on_tool_violation
+                )
 
     return mark("function_middleware", adapt_tool_governance)
+
+
+def refuse_or_raise(
+    context: Any, refusal: str, threats: Iterable[str], on_tool_violation: str
+) -> None:
+    """Make ``refusal`` the tool call's result, or raise it as a block in ``"raise"`` mode."""
+    if on_tool_violation == "raise":
+        raise blocked_error(refusal, threats)
+    context.result = refusal
+
+
+def refused_unnamed(
+    context: Any, raw_name: Any, gate: GovernanceGate, on_tool_violation: str
+) -> bool:
+    """Whether a call with no usable tool name was refused, its refusal now its result.
+
+    A call the binding cannot name cannot be judged by name: a deny-list would
+    not match it and it would run. So it is refused, whatever the mode, rather
+    than decided under a made-up name. Raises in ``"raise"`` mode.
+    """
+    if isinstance(raw_name, str) and raw_name:
+        return False
+    refusal = gate._reason("Tool call refused: the tool could not be identified")
+    if not gate.block_on_violation:
+        return False
+    refuse_or_raise(context, refusal, ["tool:unidentified"], on_tool_violation)
+    return True
 
 
 def withheld(decision: ToolDecision) -> str:
@@ -746,14 +775,18 @@ def approved_replay(context: Any, name: str) -> bool:
 
 
 def resolve_ask(context: Any, decision: ToolDecision, name: str, *, approvals: bool) -> str:
-    """Turn an ``"ask"`` into ``allow`` (approved replay), ``block``, or a pending request."""
+    """Turn an ``"ask"`` into ``allow`` (approved replay), ``block``, or a pending request.
+
+    An ask cannot pause without a session, because MAF ignores approval
+    responses it cannot bind to a recorded request and the run could never
+    resume: it is refused at once rather than paused for ever. Nor without a
+    call id: the call was made outside MAF's tool loop, so there is nothing to
+    pause.
+    """
     if approved_replay(context, name):
         return ALLOW
     metadata = getattr(context, "metadata", None)
     call_id = metadata.get("call_id") if isinstance(metadata, Mapping) else None
-    # No session: MAF ignores approval responses it cannot bind to a recorded
-    # request, so the run could never resume -- refuse now instead of pausing
-    # forever. No call id: invoked outside MAF's tool loop, nothing to pause.
     can_pause = approvals and getattr(context, "session", None) is not None and bool(call_id)
     if not can_pause:
         return decision.resolve(approvals_supported=False)
@@ -808,6 +841,17 @@ def governance_chat_middleware(
     ``tool_policy`` is accepted for a uniform signature and has no effect on
     this layer (tool calls are the function layer's job).
 
+    ``assistant`` messages are left out of input screening because they are the
+    model's own earlier output, screened as output when it was produced, and
+    ``system`` ones because they are the developer's instructions, where input
+    rules mostly find false positives on the app's own prompt.
+
+    The request is the whole conversation, re-sent on every step of the tool
+    loop, so a message screened clean on an earlier step of *this run* is not
+    read again. The run is the one the agent layer opened; a chat layer
+    installed on its own has only the session to tell conversations apart, and
+    without either nothing is remembered.
+
     Raises:
         SecurityBlockedError: From the model call, when a blocking gate finds a
             threat. MAF propagates chat-middleware exceptions to the caller.
@@ -824,11 +868,6 @@ def governance_chat_middleware(
         max_scan_seconds=max_scan_seconds,
         observer=observer,
     )
-    # The request is the whole conversation, re-sent on every step of the tool
-    # loop: a message screened clean on an earlier step of *this run* is not
-    # read again. The run is the one the agent layer opened; a chat layer
-    # installed on its own has only the session to tell conversations apart,
-    # and without either nothing is remembered.
     sessions = RunScreens()
 
     async def adapt_model_call_governance(
@@ -838,11 +877,10 @@ def governance_chat_middleware(
         screened = [
             content_payload(m) for m in messages if role_of(m) not in _UNSCREENED_INPUT_ROLES
         ]
-        # In a worker: a regex pass over a long history would otherwise stall
-        # every other request on the loop.
         seen = _RUN_ITEMS.get()
         if seen is None:
             seen = sessions.for_run(getattr(context, "session", None))
+        # In a worker, or a regex pass over a long history stalls every request on the loop.
         threats = await asyncio.to_thread(scan_history, model_gate, screened, seen)
         if threats and model_gate.block_on_violation:
             raise SecurityBlockedError(
@@ -851,35 +889,54 @@ def governance_chat_middleware(
 
         streaming = bool(getattr(context, "stream", False))
         span = _Span(observer, model_gate.agent_id, operation)
-        try:
+        with span.ends_on_error():
             await call_next()
-        except BaseException as exc:
-            span.end("error", error_summary(exc))
-            raise
-        if not screen_output:
-            span.end("completed")
-            return
-        if streaming:
-            screen_stream_output(
-                context,
-                review_output(model_gate),
-                buffer_streams=buffer_streams,
-                span=span,
-            )
-            return
-        try:
-            # The response's *text*. Function-call arguments in it are the tool
-            # layer's to judge -- screening them here aborted the run before a
-            # refusal could be returned to the model.
-            await asyncio.to_thread(
-                model_gate.review_output, output_payload(getattr(context, "result", None))
-            )
-        except BaseException as exc:
-            span.end("error", error_summary(exc))
-            raise
-        span.end("completed")
+        await screen_response(
+            context,
+            model_gate,
+            span,
+            screen_output=screen_output,
+            streaming=streaming,
+            buffer_streams=buffer_streams,
+        )
 
     return mark("chat_middleware", adapt_model_call_governance)
+
+
+async def screen_response(
+    context: Any,
+    resolved: GovernanceGate,
+    span: _Span,
+    *,
+    screen_output: bool,
+    streaming: bool,
+    buffer_streams: bool,
+) -> None:
+    """Screen the response ``call_next`` produced, then close ``span``.
+
+    A streamed response is screened through the stream's gates, which close the
+    span when consumption ends. Otherwise the response is screened inside the
+    span, not after it: a blocked result is exactly the event an observer exists
+    to surface. Only its *text* is screened: function-call arguments in it are
+    the tool layer's to judge, and screening them here aborted the run before a
+    refusal could be returned to the model.
+    """
+    if not screen_output:
+        span.end("completed")
+        return
+    if streaming:
+        screen_stream_output(
+            context,
+            review_output(resolved),
+            buffer_streams=buffer_streams,
+            span=span,
+        )
+        return
+    with span.ends_on_error():
+        await asyncio.to_thread(
+            resolved.review_output, output_payload(getattr(context, "result", None))
+        )
+    span.end("completed")
 
 
 def governance_middleware(
@@ -1005,10 +1062,19 @@ def agent_middleware(
     operation: str,
     inject: list[Callable[..., Awaitable[None]]],
 ) -> Callable[..., Awaitable[None]]:
+    """The agent layer: screens the run's input and final response, and installs ``inject``.
+
+    ``context.messages`` is a list of ``Message``. ``Message.text`` covers plain
+    turns; the explicit content walk adds what it hides (function results or
+    call arguments a caller passes in directly).
+
+    The span carries ``resolved.agent_id``, not the binding's parameter:
+    :func:`build_gate` decides which label wins when a shared gate and a binding
+    both name themselves, and the span must carry the same one the raised error
+    does.
+    """
+
     async def adapt_governance(context: Any, call_next: Callable[[], Awaitable[None]]) -> None:
-        # ``context.messages`` is a list[Message]. ``Message.text`` covers plain
-        # turns; the explicit content walk adds what it hides (function results
-        # or call arguments a caller passes in directly).
         messages = list(getattr(context, "messages", []) or [])
         # `state=` is required, or a configured policy_enforcer never runs.
         await asyncio.to_thread(
@@ -1017,67 +1083,55 @@ def agent_middleware(
             state=as_state(messages, **context_state(context)),
         )
         if inject:
-            client_kwargs = getattr(context, "client_kwargs", None)
-            if not isinstance(client_kwargs, dict):
-                # The tool and model-call layers travel to the chat client on
-                # this dict. Without it they cannot be installed, and carrying
-                # on would leave the agent layer screening the boundary while
-                # every tool call inside the run went ungoverned -- with no
-                # sign that anything was missing.
-                raise SecurityBlockedError(
-                    resolved._reason(
-                        "governance_middleware() could not install its tool and model-call "
-                        "layers: this agent_framework release gives agent middleware no "
-                        "client_kwargs mapping to add them to. Install governance_bundle() "
-                        "on the agent instead, or pass govern_tools=False and "
-                        "screen_model_calls=False to govern the run boundary only"
-                    ),
-                    ["governance:not_installed"],
-                )
-            # A fresh list: the existing one may be shared with the agent's
-            # own configuration, and this run's additions must not leak
-            # into the next run.
-            existing = list(client_kwargs.get("middleware") or [])
-            client_kwargs["middleware"] = [*existing, *inject]
-
+            install_layers(context, resolved, inject)
         streaming = bool(getattr(context, "stream", False))
-        # `resolved.agent_id`, not the parameter: `build_gate` decides which
-        # label wins when a shared gate and a binding both name themselves, and
-        # the span must carry the same one the raised error does.
         span = _Span(observer, resolved.agent_id, operation)
         # What the chat layer has screened clean belongs to this run alone.
         scope = _RUN_ITEMS.set(ScreenedItems())
         try:
-            await call_next()
-        except BaseException as exc:
-            # BaseException: `asyncio.CancelledError` must close the span too.
-            span.end("error", error_summary(exc))
-            raise
+            with span.ends_on_error():
+                await call_next()
         finally:
             _RUN_ITEMS.reset(scope)
-        if not screen_output:
-            span.end("completed")
-            return
-        if streaming:
-            screen_stream_output(
-                context,
-                review_output(resolved),
-                buffer_streams=buffer_streams,
-                span=span,
-            )
-            return
-        # Inside the span, not after it. A blocked result is exactly the event
-        # an observer exists to surface.
-        try:
-            await asyncio.to_thread(
-                resolved.review_output, output_payload(getattr(context, "result", None))
-            )
-        except BaseException as exc:
-            span.end("error", error_summary(exc))
-            raise
-        span.end("completed")
+        await screen_response(
+            context,
+            resolved,
+            span,
+            screen_output=screen_output,
+            streaming=streaming,
+            buffer_streams=buffer_streams,
+        )
 
     return mark("agent_middleware", adapt_governance)
+
+
+def install_layers(
+    context: Any, resolved: GovernanceGate, inject: list[Callable[..., Awaitable[None]]]
+) -> None:
+    """Add the tool and model-call layers to this run's chat-client middleware.
+
+    They travel to the chat client on ``context.client_kwargs``. Without that
+    mapping they cannot be installed, and carrying on would leave the agent
+    layer screening the boundary while every tool call inside the run went
+    ungoverned, with no sign that anything was missing -- so the run is
+    refused. The layers go on a fresh list: the existing one may be shared with
+    the agent's own configuration, and one run's additions must not leak into
+    the next.
+    """
+    client_kwargs = getattr(context, "client_kwargs", None)
+    if not isinstance(client_kwargs, dict):
+        raise SecurityBlockedError(
+            resolved._reason(
+                "governance_middleware() could not install its tool and model-call "
+                "layers: this agent_framework release gives agent middleware no "
+                "client_kwargs mapping to add them to. Install governance_bundle() "
+                "on the agent instead, or pass govern_tools=False and "
+                "screen_model_calls=False to govern the run boundary only"
+            ),
+            ["governance:not_installed"],
+        )
+    existing = list(client_kwargs.get("middleware") or [])
+    client_kwargs["middleware"] = [*existing, *inject]
 
 
 def governance_bundle(

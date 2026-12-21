@@ -200,9 +200,11 @@ def test_denied_tool_never_runs_refuse_mode_and_the_model_gets_the_refusal():
 
 @pytest.mark.parametrize("mode", ["raise", "refuse"])
 def test_blocked_arguments_never_reach_the_tool(mode):
-    # Output screening would already stop a model response carrying the secret
-    # in a tool call (its arguments are part of the response); switched off
-    # here so the tool seam itself is what is under test.
+    """The tool seam itself refuses the call, with output screening switched off.
+
+    Output screening would already stop a model response carrying the secret in
+    a tool call, since its arguments are part of the response.
+    """
     m = model(call("fetch", {"url": "http://x/?k=SECRET-42"}), AIMessage(content="done"))
     g = agent(m, [fetch], on_tool_violation=mode, screen_output=False)
     if mode == "raise":

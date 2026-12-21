@@ -630,15 +630,14 @@ def test_avg_latency_is_per_example_not_wall_clock_over_n():
     ``total_latency`` sums per-example durations, so ``avg_latency`` stays the
     mean time one example took -- comparable across concurrency settings, which
     wall-clock/n would not be.
+
+    The bounds sit far above wall-clock/n (about ``delay / 8`` here) and not
+    absurdly above ``delay``: a tight two-sided window would make the assertion
+    load-sensitive, since a busy machine stretches each sleep.
     """
     delay = 0.02
     harness = EvaluationHarness([exact_match()])
     report = asyncio.run(harness.aevaluate(SlowAsyncScorer(delay=delay), dataset(8), concurrency=8))
-    # The discriminating comparison is against wall-clock/n, which for eight
-    # overlapped examples would be about `delay / 8`. A tight two-sided window
-    # round-trips that meaning into a load-sensitive assertion -- a busy machine
-    # stretches each sleep -- so bound it where the meaning actually lives: far
-    # above wall-clock/n, and not absurdly above `delay`.
     assert report.avg_latency > delay * 0.8, "avg_latency looks like wall-clock/n"
     assert report.avg_latency < delay * 5
     # Eight examples overlapped, so the summed latency far exceeds wall clock.
@@ -686,8 +685,7 @@ def test_threaded_evaluate_consumes_the_dataset_lazily():
 
     class Slow:
         def invoke(self, x):
-            # How much of the dataset had been consumed by the time the first
-            # example started? Eager submission would already have drained it.
+            # Eager submission would have drained the dataset before the first example ran.
             pulled_when_first_ran.append(len(pulled))
             time.sleep(0.01)
             return "a" + x[1:]
@@ -697,8 +695,7 @@ def test_threaded_evaluate_consumes_the_dataset_lazily():
     assert report.score == 1.0
     assert [r.index for r in report.results] == list(range(40))
     assert len(pulled) == 40, "every example must eventually run"
-    # The real guard: only a bounded look-ahead had been pulled when work began.
-    # `ThreadPoolExecutor.map` would report 40 here.
+    # Only a bounded look-ahead was pulled when work began; `Executor.map` would pull 40.
     assert pulled_when_first_ran[0] <= 8, (
         f"{pulled_when_first_ran[0]} examples were consumed before the first "
         "one ran -- the dataset is being materialised eagerly"
@@ -847,8 +844,7 @@ def test_threaded_pool_refills_from_any_completed_future():
 
     assert report.score == 1.0
     assert [r.index for r in report.results] == list(range(24)), "ordering must survive"
-    # With refill the run is bounded by the slow example (~0.30s) plus the rest
-    # spread over the other workers; head-of-line blocking pushes it past 0.45s.
+    # Refill bounds it by the slow example (~0.30s); head-of-line blocking passes 0.45s.
     assert elapsed < 0.45, f"pool stalled behind the slow example ({elapsed:.2f}s)"
 
 

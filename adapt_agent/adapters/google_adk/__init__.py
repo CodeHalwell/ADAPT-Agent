@@ -162,23 +162,26 @@ class GoogleADKAdapter(GovernedAdapter):
     uses ``execute``'s keyword arguments, and
     :class:`~adapt_agent.adapters._governed.GovernedAdapter` for the full
     constructor signature.
+
+    An ADK run needs session and user arguments, so there is no bare run method
+    to bind: a ``Runner`` or ``App`` is adapted by :meth:`_resolve_runner`, and
+    anything else must be a callable.
     """
 
     framework_name = "Google ADK"
-    # An ADK run requires session/user arguments, so binding to a bare
-    # ``runner.run`` would mismatch its signature; `_resolve_runner` adapts a
-    # Runner or App itself, and anything else must be a callable.
     run_method_names = ()
     operation = "google_adk.run"
 
     def __init__(self, *args: Any, **kwargs: Any):
         super().__init__(*args, **kwargs)
-        # One runner per wrapped App, so the sync and async entry points (and
-        # repeated wraps) share its in-memory sessions. Keyed by id with the
-        # App held alongside, so the id cannot be recycled while cached.
         self._app_runners: dict[int, tuple[Any, Any]] = {}
 
     def _runner_for_app(self, app: Any) -> Any:
+        """One runner per wrapped App, so every entry point and wrap shares its sessions.
+
+        Cached by ``id(app)`` with the App held alongside, so the id cannot be
+        recycled while cached.
+        """
         cached = self._app_runners.get(id(app))
         if cached is not None and cached[0] is app:
             return cached[1]
@@ -195,10 +198,11 @@ class GoogleADKAdapter(GovernedAdapter):
         return super()._resolve_runner(agent)
 
     def _run_content(self, run_kwargs: Mapping[str, Any]) -> list[Any]:
-        # Given explicitly, `new_message` *replaces* the prompt the payload
-        # would have supplied, so it is what the model reads. It is screened as
-        # input, or an override would walk past every control the payload went
-        # through.
+        """An explicit ``new_message``, which *replaces* the prompt from the payload.
+
+        It is what the model reads, so it is screened as input, or an override
+        would walk past every control the payload went through.
+        """
         new_message = run_kwargs.get("new_message")
         return [] if new_message is None else [new_message]
 

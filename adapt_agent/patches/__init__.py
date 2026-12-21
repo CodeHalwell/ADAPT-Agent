@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import operator
 import re
 import threading
 import weakref
@@ -12,9 +13,7 @@ from typing import Any, NamedTuple
 logger = logging.getLogger(__name__)
 
 _CLAUSE_RE = re.compile(r"^(~=|==|!=|>=|<=|>|<)?\s*(\d+(?:\.\d+)*)(\.\*)?$")
-#: A PEP 440 version, as packaging tools write and normalise it: an optional
-#: epoch, the release, then pre-, post- and dev-release markers and a local
-#: label (which never affects ordering against a requirement).
+#: A PEP 440 version as packaging tools write it; the local label never affects ordering.
 _VERSION_RE = re.compile(
     r"""^[vV]?
     (?:(?P<epoch>\d+)!)?
@@ -119,31 +118,35 @@ def satisfies(version: _Version, clauses: list[_Clause]) -> bool:
     an epoch is after every version without one. As in PEP 440, ``>1.4`` does
     not admit ``1.4.post1`` and ``<2`` does not admit ``2.0rc1``.
     """
-    for op, wanted, wildcard in clauses:
-        width = max(len(version.release), len(wanted))
-        have = version.key(width)
-        want = _Version(0, wanted, None, None, None).key(width)
-        same_release = version.epoch == 0 and have[1] == want[1]
-        if wildcard:
-            prefix = version.epoch == 0 and have[1][: len(wanted)] == wanted
-            ok = prefix if op == "==" else not prefix
-        elif op == "==":
-            ok = have == want
-        elif op == "!=":
-            ok = have != want
-        elif op == ">=":
-            ok = have >= want
-        elif op == "<=":
-            ok = have <= want
-        elif op == ">":
-            ok = have > want and not (same_release and version.post is not None)
-        elif op == "<":
-            ok = have < want and not same_release
-        else:  # "~=": at least this release, within the same series
-            ok = have >= want and version.epoch == 0 and have[1][: len(wanted) - 1] == wanted[:-1]
-        if not ok:
-            return False
-    return True
+    return all(meets(version, op, wanted, wildcard) for op, wanted, wildcard in clauses)
+
+
+#: The clause operators that are a plain comparison of sort keys.
+_PLAIN_COMPARISONS = {
+    "==": operator.eq,
+    "!=": operator.ne,
+    ">=": operator.ge,
+    "<=": operator.le,
+}
+
+
+def meets(version: _Version, op: str, wanted: tuple[int, ...], wildcard: bool) -> bool:
+    """Whether ``version`` meets the one clause ``op wanted`` (``.*`` if ``wildcard``)."""
+    width = max(len(version.release), len(wanted))
+    have = version.key(width)
+    want = _Version(0, wanted, None, None, None).key(width)
+    same_release = version.epoch == 0 and have[1] == want[1]
+    if wildcard:
+        prefix = version.epoch == 0 and have[1][: len(wanted)] == wanted
+        return prefix if op == "==" else not prefix
+    if op in _PLAIN_COMPARISONS:
+        return bool(_PLAIN_COMPARISONS[op](have, want))
+    if op == ">":
+        return have > want and not (same_release and version.post is not None)
+    if op == "<":
+        return have < want and not same_release
+    # "~=": at least this release, within the same series
+    return have >= want and version.epoch == 0 and have[1][: len(wanted) - 1] == wanted[:-1]
 
 
 class PatchManager:
@@ -155,15 +158,18 @@ class PatchManager:
     A patch is applied **per target**: applying ``p`` to client ``a`` says
     nothing about client ``b``, and ``apply_patch("p", b)`` patches ``b``.
     Applying the same patch to the same target again is a no-op.
+
+    Each applied target is remembered by ``id(target)`` together with something
+    that keeps that id meaningful: a weak reference where the target allows one
+    (the entry dies with the target, so a recycled id is never mistaken for it),
+    otherwise the target itself, which pins it -- and its id -- for the
+    manager's life.
     """
 
     def __init__(self) -> None:
         """Initialize the PatchManager."""
         self._patches: dict[str, dict[str, Any]] = {}
-        # patch id -> {id(target): a reference that keeps that id meaningful}.
-        # A weak reference where the target allows one (the entry dies with the
-        # target, so a recycled id is never mistaken for it); otherwise the
-        # target itself, which pins it -- and its id -- for the manager's life.
+        # patch id -> {id(target): a reference keeping that id meaningful}
         self._applied: dict[str, dict[int, Any]] = {}
         self._lock = threading.RLock()
 
@@ -203,8 +209,7 @@ class PatchManager:
                 "version_requirement": version_requirement,
                 "_clauses": clauses,
             }
-            # A re-registered id is a different patch: reporting it as already
-            # applied would mean the new function never runs.
+            # A re-registered id is a new patch, which must not be reported as applied.
             self._applied.pop(patch_id, None)
 
     def _version_allows(self, patch_id: str, patch: dict[str, Any], version: str | None) -> bool:

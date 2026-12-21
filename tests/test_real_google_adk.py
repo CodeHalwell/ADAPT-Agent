@@ -255,8 +255,7 @@ def test_blocked_arguments_never_reach_the_tool():
     assert llm.saw("refused by ADAPT-Agent", request=1)
     assert not llm.saw("stdout"), "the tool's own output reached the model"
 
-    # With output screening on, the model response carrying the call fails
-    # first -- under `on_block` -- and is never acted on.
+    # With output screening on, the response carrying the call fails first, under `on_block`.
     llm = model(call("shell", cmd="rm -rf /"), "unreachable")
     agent = LlmAgent(name="worker", instruction="w", tools=[tools.shell()], model=llm)
     with pytest.raises(SecurityBlockedError, match="Output blocked"):
@@ -806,8 +805,7 @@ def test_mcp_tools_pass_through_the_plugin(tmp_path):
         timeout=30,
     )
 
-    # The plugin governs MCP calls: a denied one is refused, an allowed one
-    # runs and has its result screened.
+    # A denied MCP call is refused; an allowed one runs and has its result screened.
     unfiltered = McpToolset(connection_params=params, tool_name_prefix="srv")
     llm = model(call("srv_wipe", path="/"), call("srv_fetch", url="http://x"), "done")
     agent = LlmAgent(name="m", instruction="m", tools=[unfiltered], model=llm)
@@ -877,8 +875,7 @@ def test_the_plugin_reads_each_history_item_once_and_off_the_event_loop():
 
     loop_thread = run(main())
     assert len(tools.ran) == 4
-    # Five model requests carried the user's message; the request screen read
-    # it once (the user-message screen reads it once more, at the boundary).
+    # Five requests carried it; the request and user-message screens read it once each.
     assert counting.inputs.count("the one user message") <= 2
     assert loop_thread not in counting.threads
 
@@ -914,11 +911,6 @@ def test_a_final_event_without_the_text_costs_one_more_scan_not_one_per_chunk():
 
 
 # -- live (bidi-streaming) runs ------------------------------------------------------
-#
-# ``runner.run_live`` drives a different flow from ``run_async``: the model's
-# text is yielded as it arrives and no model callback sees it; only output
-# transcriptions, typed user input and tool calls reach the callbacks. These
-# tests run the real live flow against a scripted ``BaseLlmConnection``.
 
 from contextlib import asynccontextmanager  # noqa: E402
 
@@ -993,6 +985,11 @@ def live(
 
     ``turn`` is the model's reply to ``prompt``; ``then`` its reply to a
     second message, sent once the first turn completes.
+
+    ``runner.run_live`` drives a different flow from ``run_async``: the model's
+    text is yielded as it arrives and no model callback sees it; only output
+    transcriptions, typed user input and tool calls reach the callbacks. This
+    runs the real live flow against a scripted ``BaseLlmConnection``.
     """
     turns = 2 if then else 1
     llm = LiveModel(model="live", turns=[list(turn), *([then] if then else [])], sent=[])
@@ -1007,39 +1004,46 @@ def live(
     )
     plugins = [governance_plugin(**kwargs)] if plugin else []
     runner = InMemoryRunner(app=App(name="live", root_agent=agent, plugins=plugins))
-
-    async def session() -> tuple[list, BaseException | None]:
-        await runner.session_service.create_session(app_name="live", user_id="u", session_id="s")
-        queue = LiveRequestQueue()
-        queue.send_content(user(prompt))
-        events: list = []
-        failure: BaseException | None = None
-
-        async def consume() -> None:
-            remaining = turns
-            async for event in runner.run_live(
-                user_id="u",
-                session_id="s",
-                live_request_queue=queue,
-                run_config=RunConfig(response_modalities=["TEXT"]),
-            ):
-                events.append(event)
-                if event.turn_complete:
-                    remaining -= 1
-                    if not remaining:
-                        return
-                    queue.send_content(user("and then?"))
-
-        try:
-            await asyncio.wait_for(consume(), 10)
-        except Exception as exc:  # the run's own failure is what the test reads
-            failure = exc
-        finally:
-            queue.close()
-        return events, failure
-
-    events, failure = run(session())
+    events, failure = run(live_session(runner, prompt, turns))
     return events, llm, failure
+
+
+async def live_session(
+    runner: InMemoryRunner, prompt: str, turns: int
+) -> tuple[list, BaseException | None]:
+    """Send ``prompt`` to a live run; return its events and any error it raised."""
+    await runner.session_service.create_session(app_name="live", user_id="u", session_id="s")
+    queue = LiveRequestQueue()
+    queue.send_content(user(prompt))
+    events: list = []
+    failure: BaseException | None = None
+    try:
+        await asyncio.wait_for(consume_live(runner, queue, turns, events), 10)
+    except Exception as exc:  # the run's own failure is what the test reads
+        failure = exc
+    finally:
+        queue.close()
+    return events, failure
+
+
+async def consume_live(
+    runner: InMemoryRunner, queue: LiveRequestQueue, turns: int, events: list
+) -> None:
+    """Collect events until ``turns`` turns complete, sending a follow-up between them."""
+    remaining = turns
+    async for event in runner.run_live(
+        user_id="u",
+        session_id="s",
+        live_request_queue=queue,
+        run_config=RunConfig(response_modalities=["TEXT"]),
+    ):
+        events.append(event)
+        if not event.turn_complete:
+            continue
+        remaining -= 1
+        if not remaining:
+            return
+        queue.send_content(user("and then?"))
 
 
 def delivered(events: list) -> str:
@@ -1163,8 +1167,10 @@ def test_a_match_split_across_live_output_transcriptions_is_stopped(mode):
 
 
 def test_stream_buffering_does_not_end_clean_live_turns():
-    # In a live run ADK reads *any* response from the after-model hook as a
-    # block, so the SSE buffer's placeholder would cut every spoken turn short.
+    """In a live run ADK reads *any* after-model response as a block.
+
+    The SSE buffer's placeholder would therefore cut every spoken turn short.
+    """
     events, _, failure = live(
         spoke("a perfectly "),
         spoke("fine answer"),
