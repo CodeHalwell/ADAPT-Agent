@@ -25,6 +25,7 @@ evaluate_agent(
     failure_threshold=1.0,        # cutoff used by report.failures()
     concurrency=1,                # rows in flight at once (threads)
     conversation_input="messages",  # how history reaches the agent on multi-turn rows
+    deps=None,                    # for an adapt_agent.harness agent only; never recorded
 ) -> EvaluationReport
 ```
 
@@ -43,13 +44,14 @@ report.aggregate          # {metric_name: mean_score}
 report.n, report.n_errors # example count / how many errored (agent raised, or a metric failed)
 report.n_transient_errors # rows dropped as provider throttling (excluded from the score)
 report.n_metric_errors    # rows where a metric raised or returned NaN/inf
+report.n_not_applicable   # {metric_name: rows left out of its mean: nothing to compare with}
 report.is_complete        # False when any row was dropped as transient
 report.completeness()     # {"rows_total", "rows_scored", "rows_errored",
                           #  "rows_dropped_transient", "rows_metric_errors"}
 report.avg_latency, report.latency_p50, report.latency_p95
 report.usage              # summed tokens / cost_usd when the framework exposes them
 report.results            # list[ExampleResult]: .index .inputs .output .expected .scores
-                          #   .latency .error .metric_errors .usage .turns
+                          #   .latency .error .metric_errors .not_applicable .usage .turns
 report.failures()         # rows below failure_threshold (or errored)
 report.below("judge", 0.5)  # rows below a threshold on one metric, errors not forced in
 report.to_dict()          # JSON-friendly summary
@@ -90,6 +92,10 @@ Build datasets in code with `GoldenDataset.from_list / from_json / from_jsonl /
 from_csv`, then `.split(0.8, seed=0)`, `.sample(50, seed=0)`, `.filter(pred)`,
 `.shuffled(seed)` — all deterministic when seeded.
 
+`adapt harvest runs.jsonl --out candidates.jsonl` turns the run log of an
+`adapt_agent.harness` agent into rows to complete: `expected` is left empty for a
+person to fill in.
+
 ## Built-in checks
 
 Each maps `(output, expected)` to `[0, 1]`.
@@ -126,6 +132,12 @@ A metric that raises, or returns NaN / infinity, scores that row with its
 `on_error` fallback (0.0) and is recorded in `result.metric_errors` /
 `report.n_metric_errors`. It is never silently a pass. If you pinned a golden
 score on the old semantics, expect it to move.
+
+A row with no `expected` is **not applicable** to a check that compares against
+it: the row is left out of that metric's mean and counted in
+`report.n_not_applicable`, neither a pass nor a failure. Raise
+`MetricNotApplicable` (from `adapt_agent.optimization`) in your own metric for the
+same treatment.
 
 ## Per-row checks
 
@@ -328,12 +340,13 @@ call grades without the rubric (a logged warning, not an error).
 registry, so `LLMJudge("claude")` raises `KeyError`. `evaluate_agent(judge=...)`
 goes through `get_judge()`, so `judge="claude"` is fine there.
 
-Providers: `anthropic`/`claude`, `openai`, `azure`, `gemini`/`google`,
+Providers: `anthropic`/`claude`, `openai`, `azure_openai`, `gemini`/`google`,
 `mistral`, `cohere`, `groq`, `together`, `openrouter`, `ollama`, `bedrock`,
 `huggingface`. Each imports its SDK lazily; construct with
-`get_judge(name, model=...)`.
+`get_judge(name, model=...)`. `openai_responses` (OpenAI's Responses API) goes
+through `LLMJudge("openai_responses")` instead.
 
-Judge methods beyond scoring: `compare(a, b, swap=True)` for pairwise
+Judge methods beyond scoring: `compare(input, a, b, swap=True)` for pairwise
 preference with position-swap debiasing, `critique(...)` for actionable
 feedback, `improve_prompt(current, failures)` for rewrites, `red_team(...)` and
 `suggest_tools(...)` for adversarial analysis.
@@ -348,14 +361,14 @@ error (`TruncatedResponseError`, `RefusedResponseError`, `EmptyResponseError`,
 all `ProviderResponseError` in `adapt_agent.optimization.providers`) that the
 judge records as an error rather than a grade. Through `as_metric` (what
 `evaluate_agent(judge=...)` uses) any of these raises `JudgeError` (`.kind`:
-`unparseable`, `out_of_range`, `non_finite`, `truncated`, `refused`, `empty`,
+`unparseable`, `out_of_range`, `ambiguous_scale`, `non_finite`, `truncated`, `refused`, `empty`,
 `provider_error`), so the harness records a **metric error** on that row
 (`report.n_metric_errors`) rather than a plausible-looking `on_error` score. A
 direct `judge.score(...)` returns the error verdict instead of raising.
 **Auth and configuration errors** (a bad key, a parameter the installed SDK does
 not take, no Azure API version) **raise** instead of being scored `0.0`; a
 transient 429/5xx from the judge's provider is retried and, if it persists, the
-row is dropped as transient rather than scored. `compare(a, b)` returns `"tie"`
+row is dropped as transient rather than scored. `compare(...)` returns `"tie"`
 unless the model gave an explicit verdict.
 
 In tests, pass a deterministic stub: a callable taking `(prompt, system=None)`
@@ -406,17 +419,24 @@ zero-scored error rather than aborting the run. The same harness object is what
 optimizers use, so an eval you trust becomes the optimization objective for
 free.
 
+`timeout=30` gives up on a call to the agent after 30 seconds: the row fails with
+`RowTimeoutError` and is not retried. A synchronous call cannot be killed, only
+abandoned, so once `max_hung_calls` (default 8) of them are still running the
+evaluation stops with `HungAgentError`. A harness agent's run that pauses for a
+person's approval is a failed row (`RunPausedError`).
+
 ## Per-framework notes
 
 | Framework | How to pass it | What happens |
 | --- | --- | --- |
 | **LangGraph** | the compiled graph | plain strings wrapped into `{"messages": [{"role": "user", ...}]}`; final message text extracted. Dict inputs pass through — put graph-native state in the dataset for custom schemas, or override with `input_adapter=` |
 | **Microsoft Agent Framework** | the `Agent` (`ChatAgent` before 1.0) | async `run()` awaited; `AgentResponse.text` scored |
-| **Google ADK** | `adk_runner(agent_or_runner)` | builds an `InMemoryRunner` around a bare agent (needs `google-adk`), or drives a `Runner` you built; a **fresh session per example**; events drained, final text extracted. Customise with `user_id=`, `app_name=`, `message_factory=` |
+| **Google ADK** | the agent, or `adk_runner(agent_or_runner)` for a `Runner` you built or your own options | an `InMemoryRunner` is built around a bare agent (needs `google-adk`); a **fresh session per example**; events drained, final text extracted. `adk_runner` takes `user_id=`, `app_name=`, `message_factory=` |
 | **Pydantic AI** | the `Agent` | `run_sync()` used; `.output` scored. A structured `output_type` survives extraction unchanged — score with `json_subset` |
 | **CrewAI** | the `Crew` | `kickoff()` used; `CrewOutput.raw` scored |
-| **OpenAI Agents SDK** | a callable driving `Runner` | `RunResult.final_output` scored |
-| **Claude Agent SDK** | a callable / governed adapter | message stream drained; `ResultMessage.result` scored |
+| **OpenAI Agents SDK** | the `Agent`, or `openai_agents_runner(agent, run_kwargs={...})` | driven with `Runner.run_sync`; `RunResult.final_output` scored |
+| **Claude Agent SDK** | the `ClaudeAgentOptions`, `claude_agent_runner(options)` or a governed adapter | driven with `query`; message stream drained; `ResultMessage.result` scored |
+| **ADAPT-Agent harness** | the `adapt_agent.harness.Agent` or composition | `RunResult.output` scored; its tool calls reach the trajectory checks |
 
 `framework_runner(agent)` performs the run-method discovery, async
 materialisation, input adaptation and extraction on its own if you want the
@@ -467,7 +487,8 @@ report = evaluate_agent(
 The harness keeps each row's **raw** result (before text extraction) and
 `extract_trajectory(result)` recovers the calls for LangGraph / LangChain,
 Pydantic AI, OpenAI Agents, Google ADK, Microsoft Agent Framework, the Claude
-Agent SDK and OpenAI chat-completions shapes. For your own agent return
+Agent SDK, ADAPT-Agent harness results and OpenAI chat-completions shapes. For
+your own agent return
 `{"output": ..., "tool_calls": [{"name": ..., "arguments": {...}, "result": ...}],
 "steps": 3}`. `max_steps` refuses to score when a result does not expose its step
 count; budget `max_tool_calls` instead.
@@ -508,7 +529,8 @@ adapt evaluate "myapp.agents:build()" --data evals/golden.jsonl \
 | `--fail-under [METRIC=]SCORE` | exit 3 when a metric's aggregate is below it; a bare number gates every metric; repeatable; an unknown metric is an error |
 | `--fail-on-error` | exit 4 if any row errored (agent raised, or a metric failed) |
 | `--fail-on-incomplete` | exit 5 if rows were dropped as transient (the score covers part of the data) |
-| `--baseline FILE` + `--fail-on-regression` | exit 6 when a metric or a row dropped by more than `--regression-tolerance` (default 0) |
+| `--baseline FILE` + `--fail-on-regression` | exit 6 when a metric or a row dropped by more than `--regression-tolerance` (default 0); `--row-regression-tolerance` sets it apart for a single row |
+| `--baseline FILE` + `--fail-on-missing` | exit 6 when rows of the baseline are absent from this run |
 | `--output FILE` / `--junit FILE` | full per-row JSON (the baseline format) / JUnit XML |
 | `--concurrency N` | N rows at once |
 
@@ -520,7 +542,7 @@ adapt evaluate "myapp.agents:build()" --data evals/golden.jsonl \
 | `3` | `--fail-under` missed |
 | `4` | rows errored with `--fail-on-error` — **and always** when every row errored, or a metric raised on every row (nothing was measured) |
 | `5` | rows dropped as transient with `--fail-on-incomplete` — **and always** when every row was |
-| `6` | regressed against `--baseline` |
+| `6` | regressed against `--baseline`, or rows missing with `--fail-on-missing` |
 
 When several gates fail the most severe wins (4, then 5, 3, 6) and every failure
 is printed. **Without any gate flag, an eval that scores 0% still exits 0** unless
@@ -554,8 +576,9 @@ adapt-agent evaluate "myapp.agents:build()" --data golden.jsonl \
 
 Target is `module:attribute` (`()` calls a factory). `--metric` repeats (any
 built-in, including the trajectory metrics); `--extract-output` enables framework
-unwrapping; `--judge PROVIDER` adds a `judge` metric and `--metric judge` grades
-every row; `--judge-samples N` averages N gradings, `--judge-rpm` / `--judge-tpm`
+unwrapping; `--judge PROVIDER` adds a `judge` metric that grades every row, unless
+`--metric checks` is given, when it grades only the rows that ask for it;
+`--judge-samples N` averages N gradings, `--judge-rpm` / `--judge-tpm`
 keep the judge under a rate limit; `--primary` picks the headline. Check a judge
 against human labels first: `adapt calibrate labels.jsonl --judge claude
 --min-kappa 0.6` (rows: `input`, `output`, `label` pass/fail or `human_score`;

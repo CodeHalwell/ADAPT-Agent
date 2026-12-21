@@ -143,9 +143,10 @@ Things to decide, and get right, because each fails quietly:
 * **Roll out report-only first.** `block_on_violation=False` lets everything through
   and records what would have been blocked (`decision.report_only`). The detector
   is heuristic, English-first, and flags text that *quotes* attacks.
-* **Streaming.** A token already delivered cannot be recalled; each binding has a
-  buffering option (trading time-to-first-token) that holds a response until it
-  is screened.
+* **Streaming.** A token already delivered cannot be recalled; most bindings can
+  hold a response until it is screened, trading time-to-first-token. The CrewAI
+  and Claude Agent SDK bindings cannot: use their adapters, which drain and
+  screen before returning.
 * **Policy state.** The enforcer is **fail-closed** by default: a rule it cannot
   evaluate is a violation, so a `state['trust_score']` rule blocks everything if
   the binding's state has no such key. `add_rule` rejects an unknown `action`
@@ -232,6 +233,7 @@ report = evaluate_agent(
         {"input": "Summarise our refund policy", "check": "judge",
          "criteria": "Mentions the 30-day window and the exceptions."},
     ],
+    metrics="checks",            # score each row by its own `check`
     judge="claude",              # only needed for judge rows; omit otherwise
 )
 
@@ -305,8 +307,10 @@ report = evaluate_agent(agent, data, judge=ClaudeJudge(model="claude-opus-5-5"))
 Judges are prompt-injection hardened (agent output is fenced as data) and **fail
 loudly**: a score outside the scale, NaN, or a truncated / refused / empty response
 is an error on that row (counted in `report.n_metric_errors`), a misconfigured
-provider raises, and only a throttled call is retried and then dropped. With the
-default per-row `checks`, only rows declaring `{"check": "judge"}` spend judge calls.
+provider raises, and only a throttled call is retried and then dropped. With
+`metrics="checks"`, only rows declaring `{"check": "judge"}` spend judge calls;
+with `judge=` and no `metrics=`, the judge grades **every** row and `check` fields
+are ignored.
 
 ### Gating CI
 
@@ -332,7 +336,7 @@ Turn an agent into a search space and improve it against the same golden data:
 ```python
 from adapt_agent.optimization import (
     OptimizableAgent, EvaluationHarness, CoordinateAscentOptimizer,
-    GoldenDataset, exact_match,
+    GoldenDataset, exact_match, extract_output_text,
 )
 from adapt_agent.optimization.judges import get_judge
 
@@ -342,7 +346,8 @@ train, holdout = data.split(0.8, seed=0)
 target = OptimizableAgent.from_agent(agent)        # discovers prompts/models/tools
 judge = get_judge("claude")                        # provider alias -> ClaudeJudge
 harness = EvaluationHarness([exact_match(), judge.as_metric("quality")],
-                            primary_metric="quality")
+                            primary_metric="quality",
+                            output_extractor=extract_output_text)
 
 result = CoordinateAscentOptimizer(harness, judge=judge).optimize(
     target, train, val_dataset=holdout)
@@ -366,7 +371,7 @@ held-out gain is **not applied** (`validation_rejected`, `rejected_config`).
 **optimize → diff → review → commit** loop — machine-rewritten prompts should not
 reach production unread. `adapt-agent optimize` takes `--alpha`, `--repeats`,
 `--holdout-fraction`, `--val-data`, `--save-config`, and the run limits
-`--max-agent-calls`, `--max-seconds`, `--max-tokens`, `--timeout`,
+`--max-agent-calls`, `--max-seconds`, `--max-tokens`, `--max-cost`, `--timeout`,
 `--checkpoint` / `--checkpoint-tag`, `--verify cv` / `--cv-folds` for a set too
 small to hold rows back, and `--constraint "latency_p95<=1.2"` to refuse a
 candidate that is slower or dearer than the baseline allows (in Python: the same names on the optimizer,
@@ -382,8 +387,8 @@ writes the full result as JSON and `--fail-if-not-improved` exits `7` when
 `improved` is false.
 
 **Several agents as one target.** `AgentWorkflow({"reader": reader, "writer":
-writer})` takes SDK agents from any supported framework, plain functions and
-existing `OptimizableAgent`s; `.sequence(...)`, `.fan_out(..., join=...)`,
+writer})` takes SDK agents from any supported framework, harness agents, plain
+functions and existing `OptimizableAgent`s; `.sequence(...)`, `.fan_out(..., join=...)`,
 `.group_chat(..., max_turns=...)` and `.graph(start, route)` each return an
 `OptimizableAgent` whose parameter names start with the step name
 (`writer.instructions`, or `writer.editor.instructions` when the agent's own
@@ -401,8 +406,10 @@ the declarative `adapt-agent train config.yaml` flow.
 - **Score the answer, not the wrapper.** Outside `evaluate_agent` (driving
   `EvaluationHarness` directly), pass `output_extractor=extract_output_text` or the
   metric sees a `repr()`.
-- **Google ADK needs a runner.** ADK agents execute inside a `Runner` with a
-  session; use `adk_runner(agent_or_runner)` and pass that to `evaluate_agent`.
+- **Google ADK runs inside a `Runner`.** `evaluate_agent` and
+  `OptimizableAgent.from_agent` build one around a bare ADK agent, with a fresh
+  session per row; use `adk_runner(...)` for a `Runner` you built, or to set
+  `user_id=` or `message_factory=`.
 - **Async frameworks are driven synchronously by `execute`/`evaluate`.** Inside an
   already-running event loop use `await guarded.aexecute(...)` and `await
   harness.aevaluate(agent, data, concurrency=8)` — not a worker thread.
