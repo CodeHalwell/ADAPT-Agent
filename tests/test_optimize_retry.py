@@ -137,9 +137,11 @@ def test_an_unparseable_or_absurd_retry_after_is_ignored() -> None:
 
 
 def test_retry_after_is_preferred_over_computed_backoff_and_not_shortened() -> None:
-    # A server-requested wait is honoured as given, not cut to `max_backoff`:
-    # retrying before the server said it would accept the call earns another
-    # 429. Past `max_retry_after` the retry is refused instead of slept.
+    """A server-requested wait is honoured as given, not cut to `max_backoff`.
+
+    Retrying before the server said it would accept the call earns another 429.
+    Past `max_retry_after` the retry is refused instead of slept.
+    """
     policy = RetryPolicy(initial_backoff=0.5, max_backoff=5.0, jitter=0.0, max_retry_after=120.0)
     exc = RuntimeError("rate limit: slow down")
     exc.retry_after = 3.0  # type: ignore[attr-defined]
@@ -376,14 +378,16 @@ def test_a_non_positive_concurrency_is_clamped_to_serial() -> None:
 
 
 # -- transient failures in the judge / metric ---------------------------------
-#
-# Retrying only the agent call covers half the problem. An LLM judge is the
-# documented metric for open-ended tasks, and its provider call is a network
-# round trip too -- so a 429 there biases candidate selection exactly as one on
-# the agent call does, just by a different route.
 
 
 def judge_harness(judge_fn, *, retry=FAST):
+    """A harness scored by an LLM judge built on ``judge_fn``.
+
+    Retrying only the agent call covers half the problem. An LLM judge is the
+    documented metric for open-ended tasks, and its provider call is a network
+    round trip too -- so a 429 there biases candidate selection exactly as one
+    on the agent call does, just by a different route.
+    """
     from adapt_agent.optimization.judge import LLMJudge
 
     judge = LLMJudge(judge_fn, retry=retry)
@@ -507,10 +511,6 @@ def test_an_incomplete_trial_is_not_eligible_to_win() -> None:
 
 
 # -- completeness reaches every path that ranks on score ----------------------
-#
-# Guarding `_record` alone is not enough: it only protects the *global best*.
-# An incomplete report reaching any other comparison lets throttling steer the
-# search from a different direction.
 
 
 def throttle_on(*inputs):
@@ -529,6 +529,10 @@ def test_an_incomplete_baseline_is_re_run_before_seeding_the_search() -> None:
     against it. A throttled baseline sets `best_score` over its survivors, so no
     fully-evaluated candidate can beat it and the search returns the starting
     config -- indistinguishable from "nothing improved on your prompt".
+
+    Guarding `_record` alone protects only the *global best*. An incomplete
+    report reaching any other comparison lets throttling steer the search from
+    a different direction.
     """
     from adapt_agent.optimization.optimizers import Optimizer
 
@@ -611,8 +615,7 @@ def test_an_incomplete_candidate_is_not_bred_from_in_an_evolutionary_search() ->
 
         def evaluate(self, agent, data, **kwargs):
             self.calls += 1
-            # First config is throttled on the hard row (scores 1.0 over one
-            # row); the second is fully evaluated and imperfect (0.5).
+            # The first config is throttled on the hard row (1.0 on one row); the second scores 0.5.
             target = (
                 throttle_on("hard")
                 if self.calls == 1
@@ -778,8 +781,7 @@ def test_a_custom_classifier_reaches_the_judge() -> None:
     assert calls["n"] == 2, "the custom classifier never reached the judge"
     assert report.n_transient_errors == 1
 
-    # ...and the converse: a 429 is *not* transient under that policy, so it is
-    # tried once and collapses to on_error rather than being excluded.
+    # ...and the converse: under that policy a 429 is tried once and scored on_error, not excluded.
     calls["n"] = 0
 
     def plain_429(prompt, **kwargs):
@@ -1096,8 +1098,7 @@ def test_optimize_re_runs_a_throttled_validation_pass(optimizer_name: str) -> No
     val = GoldenDataset(
         [Example(inputs="v_ok", expected="ok"), Example(inputs="v_flaky", expected="ok")]
     )
-    # `attempts=1` means no in-harness retry, so recovery can only come from the
-    # optimizer re-running the whole pass.
+    # `attempts=1`: no in-harness retry, so only the optimizer re-running the pass can recover.
     agent = tunable_agent({"v_flaky"}, throttle_times=1)
     harness = EvaluationHarness([exact_match()], retry=RetryPolicy(attempts=1))
 
@@ -1213,9 +1214,7 @@ def test_validation_completeness_survives_serialisation() -> None:
 
 # -- the message is the weakest signal, so it speaks for the least -------------
 
-#: Deterministic defects whose text happens to mention a transient-sounding
-#: word. Retrying these wastes the budget and then drops the row from the
-#: score, hiding the very bug the run exists to surface.
+#: Deterministic defects whose text happens to mention a transient-sounding word.
 DETERMINISTIC_DEFECTS = [
     ValueError("timeout must be positive"),
     ValueError("invalid timeout value"),
@@ -1250,6 +1249,8 @@ STATUS_PHRASINGS = [
 
 @pytest.mark.parametrize("exc", DETERMINISTIC_DEFECTS, ids=lambda e: type(e).__name__ + str(e)[:24])
 def test_a_deterministic_defect_is_not_transient(exc: Exception) -> None:
+    """A defect is not retried: that wastes the budget and then drops the row
+    from the score, hiding the very bug the run exists to surface."""
     assert is_transient_error(exc) is False
 
 
@@ -1359,8 +1360,7 @@ def test_every_provider_judge_accepts_the_retry_policy(judge_cls) -> None:
     `AnthropicJudge(retry=...)` raised TypeError and the option this release
     adds was unreachable from all 13 provider judges.
     """
-    # An explicit model: half the providers (gateways, deployments, local
-    # servers) have no default and refuse to be built without one.
+    # An explicit model: the gateways, deployments and local servers have no default.
     judge = judge_cls(model="some-model", retry=RetryPolicy(attempts=1))
     assert judge.retry.attempts == 1
 
@@ -1530,18 +1530,20 @@ class _StatusError(Exception):
         self.response = _StatusResponse(status)
 
 
-#: 529 is how Anthropic reports an overloaded model, 52x is the Cloudflare
-#: gateway block, and 507/508/509 are ordinary server faults. All were scored as
-#: earned zeros while the constant's own docstring claimed "the 5xx family".
+#: Statuses a later retry can get past.
 RETRYABLE_STATUSES = [408, 409, 425, 429, 500, 502, 503, 504, 507, 508, 509, 520, 522, 524, 529]
 
-#: Deterministic properties of the request: a retry sends the same thing to the
-#: same server and gets the same answer.
+#: Statuses a retry would only repeat: the same request to the same server, the same answer.
 PERMANENT_STATUSES = [400, 401, 403, 404, 422, 501, 505]
 
 
 @pytest.mark.parametrize("status", RETRYABLE_STATUSES)
 def test_a_server_side_status_is_transient(status: int) -> None:
+    """529 (an overloaded Anthropic model), 52x (a Cloudflare block) and 507-509 are transient.
+
+    All were scored as earned zeros while the constant's own docstring claimed
+    "the 5xx family".
+    """
     assert is_transient_error(_StatusError(status)) is True
 
 
@@ -1638,20 +1640,23 @@ def test_the_marker_still_stops_the_budgets_multiplying() -> None:
 
 
 # -- the marker cannot depend on mutating the provider's exception -------------
-#
-# `mark_retries_exhausted` stamped an attribute and swallowed the failure if
-# the exception refused it. That is not a rare shape: an exception built on a
-# frozen dataclass, or any class with its own `__setattr__`, rejects the stamp,
-# and the budgets then multiply exactly as they did before the marker existed.
-#
-# Two mechanisms cover it, and between them every exception shape. A *builtin*
-# exception takes the attribute but has no `__weakref__` slot; refusing an
-# attribute takes a Python-level `__setattr__`, which takes a Python subclass,
-# which gets `__weakref__`. The gaps are complementary, not overlapping.
 
 
 class RefusesAttributes(RuntimeError):
-    """An exception that rejects attribute assignment, as a frozen one does."""
+    """An exception that rejects attribute assignment, as a frozen one does.
+
+    `mark_retries_exhausted` stamped an attribute and swallowed the failure if
+    the exception refused it. That is not a rare shape: an exception built on a
+    frozen dataclass, or any class with its own `__setattr__`, rejects the
+    stamp, and the budgets then multiply exactly as they did before the marker
+    existed.
+
+    Two mechanisms cover it, and between them every exception shape. A
+    *builtin* exception takes the attribute but has no `__weakref__` slot;
+    refusing an attribute takes a Python-level `__setattr__`, which takes a
+    Python subclass, which gets `__weakref__`. The gaps are complementary, not
+    overlapping.
+    """
 
     def __setattr__(self, name: str, value: object) -> None:
         raise AttributeError(name)
@@ -1891,10 +1896,6 @@ def test_a_declared_fallback_is_clamped() -> None:
 
 
 # -- a declared fallback belongs to one propagation ----------------------------
-#
-# An exception instance is routinely reused: `Mock(side_effect=exc)` raises the
-# same object every call, and a module-level sentinel is ordinary. A note left
-# on it answered for the *next* metric's failure too.
 
 _SHARED_ERROR = ValueError("one singleton error, reused by every metric")
 
@@ -1904,6 +1905,9 @@ def raises_shared(output, expected):
 
 
 def test_two_metrics_sharing_an_exception_keep_their_own_fallbacks() -> None:
+    """An exception instance is routinely reused: `Mock(side_effect=exc)` raises
+    the same object every call, and a module-level sentinel is ordinary. A note
+    left on it answered for the *next* metric's failure too."""
     from adapt_agent.optimization.dataset import Example, GoldenDataset
     from adapt_agent.optimization.evaluation import EvaluationHarness
     from adapt_agent.optimization.metrics import Metric
@@ -2036,16 +2040,16 @@ def test_a_metric_reusing_a_judges_exception_still_gets_its_retries() -> None:
 
 
 # -- every exit from the metric retry loop consumes the note -------------------
-#
-# Five paths leave that except block; only two used to read the fallback. The
-# other three left it on the exception -- including the retry `continue`, so a
-# *successful* retry still leaked one.
 
 _PERMANENT_POLICY = RetryPolicy(attempts=1, is_transient=lambda exc: False)
 
 
 def leaks_through(first, policy):
     """Run one evaluation that takes `first`'s exit, then read what it left.
+
+    Five paths leave the metric retry loop's except block; only two used to
+    read the fallback. The other three left it on the exception -- including
+    the retry `continue`, so a *successful* retry still leaked one.
 
     The second harness classifies the failure as permanent, which is the only
     way a fallback is ever read -- so it is the shape in which a leaked note
@@ -2219,8 +2223,7 @@ def test_concurrent_rows_each_score_their_own_declared_fallback() -> None:
     }
 
     def dispatch(output: object, expected: object) -> float:
-        # What `checks` does: route the row to the scorer it declares. The
-        # harness only ever holds this wrapper, whose own `on_error` is None.
+        # As `checks` does: pick the row's scorer. The harness holds just this wrapper, no on_error.
         try:
             return inner[expected](output, expected)
         except Exception:
@@ -2281,8 +2284,7 @@ def test_a_per_thread_table_still_dies_with_its_exception() -> None:
 
     # The table hangs off the exception...
     assert exc.__adapt_declared_fallback__ == {threading.get_ident(): 0.7}
-    # ...and nothing global holds either of them, so noting cannot outlive or
-    # retain what it was noted against.
+    # ...and nothing global holds either, so a note cannot outlive or retain its exception.
     assert len(_DECLARED_FALLBACK._by_identity) == before
     watch = weakref.ref(exc)
     del exc
@@ -2420,17 +2422,19 @@ def test_the_collector_does_not_substitute_the_exception_it_wraps() -> None:
 
 def test_collection_nests_so_a_dispatcher_does_not_switch_it_off() -> None:
     """A metric may call another, and the inner `with` must not end collection
-    for the outer one on the way out."""
+    for the outer one on the way out.
+
+    It must not swallow either. A truthy `__exit__` would suppress the metric's
+    exception inside the harness's `while True`, which does not fail -- it loops
+    forever, and a hanging guard is worse than none. That is pinned here, where
+    it fails in microseconds.
+    """
     from adapt_agent.optimization.retry import (
         collecting_a_declared_fallback,
         declared_fallback,
         note_declared_fallback,
     )
 
-    # It must also not swallow. A truthy `__exit__` would suppress the metric's
-    # exception inside the harness's `while True`, which does not fail -- it
-    # loops forever, and a hanging guard is worse than none. Pinned here, where
-    # it fails in microseconds.
     with pytest.raises(ValueError, match="boom"):
         with collecting_declared_fallbacks():
             raise ValueError("boom")

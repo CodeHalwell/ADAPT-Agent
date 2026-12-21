@@ -94,10 +94,12 @@ def test_callable_provider_typeerror_fallback():
 
 
 def test_callable_provider_dropping_system_logs_a_warning(caplog):
-    # A callable that cannot accept `system` is still supported, but silently
-    # dropping the grading rubric is the worst failure mode for a judge -- it
-    # keeps returning confident-looking scores while grading blind. The drop
-    # must be logged, not swallowed.
+    """A callable that cannot accept `system` still works, but the drop is logged.
+
+    Silently dropping the grading rubric is the worst failure mode for a judge:
+    it keeps returning confident-looking scores while grading blind.
+    """
+
     def fn(prompt):
         return "ok"
 
@@ -109,8 +111,8 @@ def test_callable_provider_dropping_system_logs_a_warning(caplog):
 
 
 def test_callable_provider_dropping_non_system_override_is_silent(caplog):
-    # Only `system` carries information a judge cannot function without;
-    # a callable ignoring e.g. `temperature` is an ordinary, unremarkable stub.
+    """Only `system` is vital to a judge; a stub ignoring `temperature` is ordinary."""
+
     def fn(prompt):
         return "ok"
 
@@ -472,8 +474,7 @@ def test_openai_provider_with_system():
 
 
 def test_openai_provider_none_content_raises_empty_response():
-    # `content=None` is not an answer; returning "" let the judge score it
-    # 0.0 "unparseable" with no error recorded.
+    """`content=None` is no answer; as "" the judge scored it 0.0 with no error recorded."""
     from adapt_agent.optimization.providers import EmptyResponseError
 
     client = FakeOpenAIClient(None)
@@ -574,8 +575,7 @@ def test_gemini_provider_with_injected_client():
     assert p.complete("prompt") == "hello gemini"
     assert client.models.last["model"] == "gemini-3.8-flash"
     assert client.models.last["contents"] == "prompt"
-    # Gemini's own default temperature is used unless one is asked for:
-    # Google advises against lowering it on current models.
+    # Gemini's own default temperature stands unless asked: Google advises against lowering it.
     assert "temperature" not in client.models.last["config"]
     pinned = GeminiProvider(client=client, temperature=0.0)
     pinned.complete("prompt")
@@ -583,8 +583,7 @@ def test_gemini_provider_with_injected_client():
 
 
 def test_gemini_provider_sends_system_as_system_instruction():
-    # The system text must not be concatenated into `contents`, or the judge's
-    # rubric and the untrusted text it grades share one channel.
+    """The system text stays out of `contents`, so the rubric and the graded text stay apart."""
     client = FakeGeminiClient("x")
     p = GeminiProvider(client=client, system="SYS")
     p.complete("prompt")
@@ -932,8 +931,7 @@ class _SamplingRejectAnthropicClient:
 
 
 def test_anthropic_retries_without_sampling_on_400(caplog):
-    # A model that DOES accept sampling locally, but whose SDK rejects it at
-    # runtime -> the call retries once without temperature/top_p/top_k.
+    """Sampling the SDK takes but the API rejects is dropped, and the call retried once."""
     client = _SamplingRejectAnthropicClient("recovered")
     p = AnthropicProvider(client=client, model="claude-3-5-sonnet-20241022", temperature=0.5)
     with caplog.at_level("WARNING", logger="adapt_agent.optimization.providers"):
@@ -982,9 +980,7 @@ def test_call_with_sampling_retry_helper_strips_only_sampling_keys():
 
 
 def test_get_provider_constructs_all_vendor_classes():
-    # Constructing (without calling complete) must not import any SDK. The
-    # "callable" provider requires a ``fn`` argument, so supply one; every other
-    # provider defines its own default model.
+    """Building any provider, without calling it, imports no SDK (given what it needs)."""
     for name in available_providers():
         if name == "callable":
             p = get_provider(name, fn=lambda prompt: "x")
@@ -1050,8 +1046,7 @@ class _StrictAnthropic:
     "model", ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5", "claude-sonnet-4-6"]
 )
 def test_anthropic_never_sends_a_keyword_the_sdk_does_not_accept(model):
-    # The installed SDK's `create` has no `temperature`: sending it raised a
-    # local TypeError for every model outside a hand-kept marker list.
+    """The installed SDK's `create` has no `temperature`; sending it raised a local TypeError."""
     client = _StrictAnthropic()
     assert AnthropicProvider(model, client=client, temperature=0.5).complete("q") == "ok"
     assert len(client.messages.calls) == 1
@@ -1139,8 +1134,7 @@ class _RetryClient:
 
 
 def test_injected_sdk_client_has_its_own_retries_turned_off():
-    # SDK default retries under the judge's and the harness's policies made one
-    # throttled row cost nine HTTP calls.
+    """SDK retries under the judge's and the harness's made one throttled row cost nine calls."""
     assert AnthropicProvider(client=_RetryClient())._get_client().max_retries == 0
     assert OpenAIProvider(client=_RetryClient())._get_client().max_retries == 0
     kept = _RetryClient()
