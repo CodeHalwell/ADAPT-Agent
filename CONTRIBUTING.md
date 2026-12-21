@@ -10,7 +10,8 @@ By participating in this project you agree to abide by our
 
 ## Development environment
 
-ADAPT-Agent targets supported, currently maintained Python versions. Clone the
+ADAPT-Agent targets supported, currently maintained Python versions (3.11 to
+3.14). Clone the
 repository and install it in editable mode with the development extras:
 
 ```bash
@@ -52,8 +53,9 @@ with several frameworks is not a supported way to run the suite either.
 Tests that need a framework (`tests/test_real_<framework>.py`) -- or `pydantic`,
 which most frameworks pull in but the dev-only environment does not have -- must
 call `pytest.importorskip(...)`, so they skip in the dev-only environment and run
-in the matching one. A test module that imports either at module level breaks
-collection of the whole main CI job. `tests/conftest.py` sets
+in the matching one. A test module that imports a framework at module level breaks
+collection of the whole main CI job, and one that imports `pydantic` breaks the
+jobs that install only `.[dev]`. `tests/conftest.py` sets
 `OPENAI_AGENTS_DISABLE_TRACING=1` before any test imports the OpenAI Agents SDK,
 so the suite never exports traces over the network; keep tests offline (no API
 keys exist in CI).
@@ -67,8 +69,9 @@ breaks the library is noticed without a commit), and as the gate of a release:
 | Job | What it runs |
 | --- | --- |
 | `lint` | `ruff check .`, `black --check .`, `mypy adapt_agent`, and `scripts/check_action_refs.py` (every workflow action is pinned to a commit that really is the release its comment names). |
-| `test` | `pip install -e ".[dev]"` -- **no framework, no pydantic** -- and the whole suite with `--cov-fail-under=85`, on Python 3.11, 3.12, 3.13 and 3.14. |
+| `test` | `pip install -e ".[dev,mcp]"` -- **no framework** (`pydantic` comes in with the MCP SDK) -- and the whole suite with `--cov-fail-under=85`, on Python 3.11, 3.12, 3.13 and 3.14. |
 | `test-os` | The whole suite (minus `timing` tests) on macOS and Windows, Python 3.12. Non-blocking (`continue-on-error`) until it has been seen green on those runners. |
+| `provider-sdks` | The provider contract tests against the real model SDKs (`.[dev,judges,mcp]` with `mistralai`, `cohere`, `boto3` and `huggingface_hub`), offline, on Python 3.13. |
 | `audit` | `pip-audit` over the runtime dependencies (what `pip install adapt-agent` pulls in). |
 | `frameworks` | One job per framework extra (`langgraph`, `pydantic-ai`, `crewai`, `openai-agents`, `claude-agent`, `google-adk`, `microsoft-agent-framework`), each `.[dev,<extra>]` at its latest release on Python 3.12, running the whole suite so the `test_real_*` files execute. |
 | `frameworks-floor` | The same, with each framework pinned to the minimum its extra declares. It is blocking: if you change a floor in `pyproject.toml`, this job is what validates it, and a red one means the declared floor is no longer true. |
@@ -96,7 +99,9 @@ silently unmarked test.
 
 A `timing` marker is registered for tests that assert on wall-clock time, so
 they can be left out on a loaded machine with `pytest -m "not timing"`. Mark
-any new test that compares an elapsed time against a bound.
+any new test that compares an elapsed time against a bound. A `slow` marker is
+for tests that take several seconds; they run by default, and
+`pytest -m "not slow"` leaves them out for a quick loop.
 
 `black` and `ruff` are pinned to one minor line in the `dev` extra, the same
 line `.pre-commit-config.yaml` uses, so CI and the hook cannot disagree. Bump
@@ -105,9 +110,11 @@ both together.
 ### Pre-commit hooks
 
 We use [pre-commit](https://pre-commit.com/) to run formatting and linting before
-each commit. Install the hooks once after cloning:
+each commit. It is not in the `dev` extra. Install it, and the hooks, once after
+cloning:
 
 ```bash
+pip install pre-commit
 pre-commit install
 ```
 
@@ -140,7 +147,7 @@ Coverage shows that a line ran under test, not that a test would notice if the
 line were wrong. For the security-critical modules CI therefore also runs:
 
 ```bash
-python scripts/mutation_check.py          # ~2 minutes
+python scripts/mutation_check.py          # 10 to 18 minutes on a CI runner
 python scripts/mutation_check.py --list   # what it checks
 ```
 
@@ -197,7 +204,7 @@ python tests/test_public_api.py --update   # record it; commit the file
 
 The project is pre-1.0, and the policy is deliberately modest:
 
-- **Patch releases** (`0.7.x`) do not remove or rename anything in the public
+- **Patch releases** (`0.8.x`) do not remove or rename anything in the public
   API record, and do not change what an existing call does except to fix a bug.
 - **Minor releases** (`0.x.0`) may. Where it is practical the old name or
   parameter keeps working for at least one minor release and emits a
@@ -207,7 +214,9 @@ The project is pre-1.0, and the policy is deliberately modest:
 - A change that cannot keep the old behaviour (a security fix, a result that
   was wrong) ships without a deprecation period, and the changelog says so.
 - Names that start with an underscore, and anything not in the record, are
-  internal and can change in any release.
+  internal and can change in any release. The [agent harness](docs/harness.md)
+  (`adapt_agent.harness`) is documented but experimental: it is not in the
+  record yet, and its API may change until it is declared stable.
 - CLI exit codes and `--json` field names are part of the API: scripts depend
   on them. New fields may appear; existing ones are not renamed or removed
   without the same notice.
@@ -229,8 +238,8 @@ fully type-annotated. Please add type hints to any new code and keep `mypy` clea
 
 Contributions are welcome across the library, including:
 
-- **Core** (`adapt_agent/core`) — trust management, policy enforcement, memory,
-  middleware.
+- **Core** (`adapt_agent/core`) — trust management, policy enforcement, the
+  governance gate, memory, middleware.
 - **Security** (`adapt_agent/security`) — firewall and taint tracking.
 - **Adapters** (`adapt_agent/adapters`) — all adapters share the
   `GovernedAdapter` base; adding support for a new framework is usually a thin
@@ -239,8 +248,11 @@ Contributions are welcome across the library, including:
   framework's own seams (middleware, hooks, plugins, guardrails), all deciding
   through `GovernanceGate`. A change here needs a `tests/test_real_<framework>.py`
   test run against the real SDK in that framework's own environment.
+- **Agent harness** (`adapt_agent/harness`) — the agent loop with the gate built
+  in (see [docs/harness.md](docs/harness.md)).
 - **CLI** (`adapt_agent/cli`) — `info`, `validate`, `monitor`, `evaluate`,
-  `optimize`, `train`, `install` and `skills` (see [docs/cli.md](docs/cli.md)).
+  `optimize`, `train`, `calibrate`, `harvest`, `tui`, `install` and `skills` (see
+  [docs/cli.md](docs/cli.md)).
 - **Optimization, adversarial defense, evaluation, observability, and patches.**
 
 For security-relevant changes, please also read [SECURITY.md](SECURITY.md). Do not
@@ -271,8 +283,8 @@ A pull request is ready to merge when:
 - [ ] `CHANGELOG.md` has been updated.
 - [ ] CI is green.
 
-Maintainers: see [docs/releasing.md](docs/releasing.md) for how a version tag
-publishes to PyPI.
+Maintainers: see [docs/releasing.md](docs/releasing.md) for how a version is
+released to PyPI.
 
 ## Commit messages
 

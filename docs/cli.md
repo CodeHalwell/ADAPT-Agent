@@ -48,11 +48,15 @@ Exits non-zero if the skill is unknown, or if it is already installed and
 
 ## `adapt skills`
 
-Lists the skills bundled with this installation.
+Lists the skills bundled with this installation. With `--check` it compares the
+installed copy with this version of the library instead, and exits `1` if the
+copy is missing, stale or of unknown version
+([checking an installation](skill.md#checking-an-installation-is-current)).
 
 ```bash
 adapt skills
 adapt skills --json
+adapt skills --check                       # takes --target and --dir, as install does
 ```
 
 ---
@@ -151,8 +155,8 @@ Evaluates an agent against a golden dataset and prints the metric scores.
 
 The `target` is your agent, given as `module:attribute` — append `()` to call a
 zero-argument factory. It may resolve to an `OptimizableAgent`, a framework
-object (CrewAI `Crew`, Pydantic AI `Agent`, …), or a plain runner callable. The
-current working directory is added to `sys.path`, so a target in your project
+object (CrewAI `Crew`, Pydantic AI `Agent`, …), a [harness](harness.md) agent or
+composition, or a plain runner callable. The current working directory is added to `sys.path`, so a target in your project
 (e.g. `src/agents.py`) is importable as `src.agents:build_agent()`.
 
 ```bash
@@ -179,7 +183,9 @@ options and so cannot be named here; use it through a per-row check or a
 multi-turn conversations (`"turns": [...]`). Adding `--judge PROVIDER` appends
 an LLM-judge metric named `judge` (providers: `claude` or `anthropic`,
 `openai`, `azure_openai`, `gemini` or `google`, `mistral`, `cohere`, `groq`, `together`,
-`openrouter`, `ollama`, `bedrock`, `huggingface`). Anthropic, OpenAI, Gemini,
+`openrouter`, `ollama`, `bedrock`, `huggingface`). With `--metric checks` the
+judge grades only the rows that declare a judge check; add `--metric judge` to
+grade every row as well. Anthropic, OpenAI, Gemini,
 Mistral, Cohere and Bedrock have a default model, listed in
 `adapt_agent.optimization.providers.DEFAULT_MODELS`; the others (Azure OpenAI,
 Groq, Together, OpenRouter, Ollama, Hugging Face) have none and need
@@ -207,6 +213,7 @@ Evaluated 'myapp.agents:agent' over 3 example(s):
     - exact_match: 0.3333  (over 3/3 rows)
   errors: 2   avg latency: 0.0003s   p50: 0.0002s   p95: 0.0009s
     ! row 1 [ToolTimeout]: agent exceeded its step budget
+    ! row 2 [ToolTimeout]: agent exceeded its step budget
   GATE FAILED (exit 3): exact_match = 0.3333 < 0.9000 (--fail-under)
 ```
 
@@ -325,8 +332,9 @@ which belong to `evaluate`. Plus:
 | `--concurrency N` | Rows evaluated at once per trial. |
 | `--verbose` | Log each trial. |
 
-The limits are checked between passes over the dataset, so a run can overshoot
-by one pass. When one is reached the search stops, the final verdict still runs
+The limits are checked before every row, and a pass that would cross one is
+abandoned and discarded ([budgets](optimization.md#budgets)). When one is
+reached the search stops, the final verdict still runs
 on the best configuration found, and the summary names the limit
 (`stopped by : max_agent_calls=...`; `budget_exhausted` in JSON).
 
@@ -347,7 +355,8 @@ rests on:
 put back to the configuration it started with and the CLI prints the trials
 completed, what was spent and the best configuration found so far, marked
 *not verified, not applied*. `--save-config` is not written, because an unfinished search has no
-verdict; `--output` receives the partial result with `"status": "interrupted"`.
+verdict; `--output` receives the partial result, with `"status"` set to
+`"interrupted"` for `Ctrl-C` and `"error"` for an error.
 The exit code is `130` for `Ctrl-C` and `1` for an error. With `--checkpoint`,
 running the same command again resumes. If the agent could not be restored the
 output says so instead, and `"agent_restored"` is `false`.
@@ -377,32 +386,42 @@ Optimized 'capitals:build()' with strategy 'coordinate_ascent':
   baseline   : 0.0000
   best       : 1.0000  (improvement +1.0000)
   significant: yes (p=0.004, 8 rows)
-  evaluations: 10
+  verified   : no -- measured on the rows the search selected on; pass --val-data (or val_path) for a check on unseen rows
+  headline   : +1.0000 on training rows (flattered by the selection; a held-out check gives the figure to quote)
+  detectable : +0.6250 is the smallest gain this check could have confirmed
+  evaluations: 11
+  spent      :
+    agent    : 104 calls
   best config:
     - agent.prompt = 'Answer with ONLY the capital city name.'
 ```
 
 On a toy dataset (fewer than five rows at `alpha=0.05`) no outcome can be
-significant: the line reads `significant: no (...)` with the reason, and
-`improved` is `False` even when `best` is higher. See
+significant: the line reads `significant: no (p=0.062, 4 rows)`, and `improved` is `False` even when `best` is higher. See
 [Optimization & Evaluation](optimization.md#what-improved-means).
 
 `--json` (and `--output`) emit `OptimizationResult.to_dict()` plus
 `recommendations`, `saved_config` when `--save-config` was given, and a
 `gates` block (`passed`, `exit_code`, `failures`). The result fields: `improved`, `baseline_score`,
-`best_score`, `improvement`, `validation_score`, `validation_complete`,
+`best_score`, `improvement`, `headline_improvement`, `verified`,
+`validation_score`, `validation_complete`,
 `validation_baseline_score`, `validation_rejected`, `n_evals`,
-`duration_seconds`, `best_config`, `recommendations`, and the significance
+`duration_seconds`, `best_config`, `recommendations`; the significance
 fields `significant`, `delta`, `p_value`, `ci_low`, `ci_high`, `n_rows`,
-`repeats`, `alpha`, `significance_basis`, `nondeterministic`,
-`untuned_parameters`, `rejected_reason`.
+`repeats`, `alpha`, `alpha_corrected`, `n_comparisons`, `significance_basis`,
+`nondeterministic`, `untuned_parameters`, `rejected_reason`, `inconclusive`,
+`min_detectable_effect`, `min_detectable_effect_adjusted`, `cv_folds`,
+`cv_agreement`; what the run spent and how it ended, `agent_calls`, `usage`,
+`budget_exhausted`, `interrupted`, `restore_failed`; and what the baseline
+pass saw, `baseline_rows`, `baseline_errors`, `baseline_transient_errors`,
+`baseline_first_error`, `baseline_failed`.
 
 !!! warning "The target executes: configs and targets are code"
     `module:attribute` **imports** that module -- running its top-level code --
     and a trailing `()` **calls** the object. The current working directory is
-    appended to `sys.path`, so a module in the directory you run from is
-    importable (appended, not prepended, so it cannot shadow an installed
-    package). The same holds for `--component`, `--runner` and every `target:`
+    appended to `sys.path`, and for `train` the config file's directory too, so
+    a module in either is importable (appended, not prepended, so it cannot
+    shadow an installed package). The same holds for `--component`, `--runner` and every `target:`
     entry of an `adapt train` config. **Only run targets and configs you would
     run as a script**; a config file from an untrusted source is untrusted
     code. An LLM judge or a live framework agent will make real model/API calls
@@ -499,7 +518,7 @@ does the same.
 Training config is valid. Nothing was imported or run.
   entrypoint : train_example_app:run
   components : router
-  dataset    : train_example_golden.jsonl
+  dataset    : /path/to/examples/train_example_golden.jsonl
   metrics    : exact_match
   optimizer  : grid (max_evals=20)
   parameters : router.instruction, router.min_hits
@@ -537,8 +556,9 @@ The config's
 `max_failures`, `on_error`, `temperature`, `max_tokens`, `timeout` (seconds
 per judge call), `retry_deadline` (total seconds one call may spend across
 retries), `samples` (grade each output this many times and average),
-`cache` (a file of verdicts to reuse), `requests_per_minute` and
-`tokens_per_minute` (stay under the provider's rate limit) and `system`;
+`cache` (a file of verdicts to reuse, or `true` to keep them in memory),
+`requests_per_minute` and `tokens_per_minute` (stay under the provider's rate
+limit) and `system` (accepted but ignored, with a warning);
 `judge: anthropic` is shorthand for
 `judge: {provider: anthropic}`. Anything
 else -- notably `base_url` and `api_key` -- is refused, so a config cannot send
@@ -618,7 +638,7 @@ Error records, written for runs that raised, give no row. The
 | Option | Description |
 |--------|-------------|
 | `--out FILE` | Write the rows to this file instead of standard output. The file must not exist yet: a harvested file is where expected answers are written in, so it is never overwritten. It is created readable by its owner only. |
-| `--stop-reason REASON` | Keep only runs that ended with this stop reason (repeatable): `end_turn`, `max_turns`, `timeout` and the others in the [stop-reason table](harness.md#stop-reasons-and-limits). |
+| `--stop-reason REASON` | Keep only runs that ended with this stop reason (repeatable): `end_turn`, `max_turns`, `timeout` and the others in the [stop-reason table](harness.md#stop-reasons-and-limits), except `error`, whose records give no row. |
 | `--blocked` | Keep only runs in which the gate refused a call or withheld a result. |
 | `--sample N` | Keep a random `N` of the rows (all of them when there are fewer), in log order. |
 | `--seed S` | Seed for `--sample` (default 0): the same seed picks the same rows. |

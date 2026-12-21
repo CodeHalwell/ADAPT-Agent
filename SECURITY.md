@@ -43,7 +43,7 @@ Please include as much of the following as you can:
 - Step-by-step reproduction instructions or a proof of concept.
 - Any relevant logs, stack traces, or configuration (with secrets redacted).
 - The component involved (for example, `core` trust/policy, `security` firewall or
-  taint tracker, an adapter, or the CLI).
+  taint tracker, an adapter, the harness, or the CLI).
 
 ## Response process and timelines
 
@@ -73,6 +73,9 @@ In scope:
   blocked result that still reaches the model. Gaps a binding documents as a known
   limitation of the framework's seams are not vulnerabilities, but a binding that
   behaves differently from its documentation is.
+- Issues in the agent harness (`adapt_agent.harness`, experimental) where its loop
+  fails to apply the gate -- for example a refused tool call that still runs, or a
+  withheld result or answer that still reaches the model or the caller.
 - Supply-chain or packaging issues in the distributed wheel/sdist.
 - Code-execution, injection, or path-traversal issues reachable through the public
   API or the `adapt-agent` CLI. Note that `evaluate`, `optimize` and `train`
