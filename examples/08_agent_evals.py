@@ -24,6 +24,12 @@ agent object and the same calls work unchanged:
     from adapt_agent.evaluation import evaluate_agent
     report = evaluate_agent(my_agent, "golden.jsonl", judge="claude")
 
+The same eval is available from the CLI, and gates CI with exit codes::
+
+    adapt-agent evaluate myapp.agents:agent --data golden.jsonl \\
+        --metric checks --judge claude --extract-output \\
+        --fail-under 0.9 --fail-on-error --junit results.xml
+
 Run it with:
 
     python examples/08_agent_evals.py
@@ -40,10 +46,7 @@ from adapt_agent.evaluation import (
     tool_call_args_match,
 )
 
-# --------------------------------------------------------------------------- #
 # A tiny "model" shared by every stub agent below.
-# --------------------------------------------------------------------------- #
-
 _ANSWERS = {
     "What is the capital of France?": "Paris",
     "What is 6 * 7?": "The answer is 42.",
@@ -55,10 +58,7 @@ def answer(question: str) -> str:
     return _ANSWERS.get(question, "I am not sure.")
 
 
-# --------------------------------------------------------------------------- #
-# Framework-shaped stub agents. Each mirrors the *shape* of the real framework
-# object (same run method, same result type), which is all the eval stack sees.
-# --------------------------------------------------------------------------- #
+# Stub agents with the shape of the real framework object, which is all the eval stack sees.
 
 
 class PydanticAIAgent:
@@ -137,10 +137,7 @@ class ADKRunner:
         yield self._Event(answer(new_message))
 
 
-# --------------------------------------------------------------------------- #
 # The golden dataset: each row can declare HOW it is checked.
-# --------------------------------------------------------------------------- #
-
 DATASET = [
     # Exact text match (the default check when a row declares none).
     {"input": "What is the capital of France?", "expected": "Paris"},
@@ -174,19 +171,17 @@ def offline_judge(prompt: str, system: str | None = None) -> str:
     return json.dumps({"score": score, "pass": score >= 6, "reasoning": "offline stub"})
 
 
-# --------------------------------------------------------------------------- #
-# Run the same eval against every framework.
-# --------------------------------------------------------------------------- #
+def every_framework() -> None:
+    """Run the same eval against every framework.
 
-
-def main() -> None:
+    Google ADK agents run inside a ``Runner``; ``adk_runner()`` handles sessions
+    and message packing. ``message_factory`` keeps this stub offline: with the
+    real SDK installed you simply omit it.
+    """
     agents = {
         "Pydantic AI": PydanticAIAgent(),
         "Microsoft Agent Framework": MicrosoftChatAgent(),
         "LangGraph": LangGraphGraph(),
-        # Google ADK agents run inside a Runner; adk_runner() handles sessions
-        # and message packing. (message_factory keeps this stub offline -- with
-        # the real SDK installed you simply omit it.)
         "Google ADK": adk_runner(ADKRunner(), message_factory=lambda s: s),
     }
 
@@ -194,9 +189,13 @@ def main() -> None:
         report = evaluate_agent(agent, DATASET, judge=offline_judge, metrics="checks")
         print(f"{name:28} -> {report}")
 
-    # Dig into one report: aggregate scores, per-example results, failures.
-    # failure_threshold=0.6 treats a judge grade >= 0.6 as passing (the default
-    # of 1.0 would flag every imperfect judge score as a failure).
+
+def one_report_in_detail() -> None:
+    """Dig into one report: aggregate scores, per-example results, failures.
+
+    ``failure_threshold=0.6`` treats a judge grade of 0.6 or more as passing;
+    the default of 1.0 would flag every imperfect judge score as a failure.
+    """
     report = evaluate_agent(
         PydanticAIAgent(),
         DATASET,
@@ -209,7 +208,9 @@ def main() -> None:
         print(f"  #{result.index}: scores={result.scores} output={result.output!r}")
     print("Failures:", [f.inputs for f in report.failures()] or "none")
 
-    # Judge-only evals (no reference answers needed): grade every row.
+
+def judge_only() -> None:
+    """Judge-only evals need no reference answers: the judge grades every row."""
     judged = evaluate_agent(
         PydanticAIAgent(),
         [{"input": "Give me one word for a happy feeling."}],
@@ -217,9 +218,15 @@ def main() -> None:
     )
     print("\nJudge-only:", judged)
 
-    # Trajectory evals: score what the agent *did*. Any framework result works
-    # (LangGraph state, Pydantic AI result, ADK events, ...); a custom agent can
-    # return {"output": ..., "tool_calls": [...]}. Rows declare expectations.
+
+def trajectory() -> None:
+    """Trajectory evals score what the agent *did*.
+
+    Any framework result works (LangGraph state, Pydantic AI result, ADK
+    events, ...); a custom agent can return ``{"output": ..., "tool_calls":
+    [...]}``. Each row declares the tools it expects and the ones it forbids.
+    """
+
     def tool_agent(question: str) -> dict:
         city = question.rsplit(" ", 1)[-1].strip("?")
         return {
@@ -241,7 +248,10 @@ def main() -> None:
     )
     print("\nTrajectory:", trajectory_report.aggregate)
 
-    # Multi-turn: a row is a scripted conversation; history is carried for you.
+
+def multi_turn() -> None:
+    """Multi-turn evals: a row is a scripted conversation; history is carried for you."""
+
     def chat(messages: list) -> str:
         return "Hi!" if len(messages) == 1 else f"You said: {messages[-1]['content']}"
 
@@ -259,10 +269,13 @@ def main() -> None:
     )
     print("Multi-turn:", conversation.score, [t["scores"] for t in conversation.results[0].turns])
 
-    # The same eval is available from the CLI, and gates CI with exit codes:
-    #   adapt-agent evaluate myapp.agents:agent --data golden.jsonl \
-    #       --metric checks --judge claude --extract-output \
-    #       --fail-under 0.9 --fail-on-error --junit results.xml
+
+def main() -> None:
+    every_framework()
+    one_report_in_detail()
+    judge_only()
+    trajectory()
+    multi_turn()
 
 
 if __name__ == "__main__":

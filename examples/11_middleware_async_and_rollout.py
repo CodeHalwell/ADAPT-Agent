@@ -79,8 +79,7 @@ def middleware_pipeline() -> Middleware:
     original = {"messages": [{"role": "user", "content": "mail me at ada@example.com"}]}
     processed = mw.process_input(original)
     print("  in :", processed["messages"][0]["content"], "| tag:", processed["request_tag"])
-    # The caller's payload is unchanged, because `redact_emails` replaced the
-    # message list instead of editing the messages in place (see its docstring).
+    # Untouched because `redact_emails` builds new messages (see its docstring).
     print("  caller's copy untouched:", "ada@example.com" in original["messages"][0]["content"])
     return mw
 
@@ -107,6 +106,12 @@ def failure_policy() -> None:
 
 
 def inside_an_adapter(mw: Middleware) -> None:
+    """Run the middleware inside a governed adapter.
+
+    The order is: screen input, policy, pre-middleware, agent, post-middleware,
+    screen output. Screening sees the caller's original input, and the output
+    is screened *after* post-middleware has had its say.
+    """
     print("\n== 3. Inside a governed adapter ==")
     firewall = Firewall()
     firewall.add_blocked_pattern(r"(?i)internal use only")
@@ -114,9 +119,6 @@ def inside_an_adapter(mw: Middleware) -> None:
 
     result = agent.execute({"messages": [{"role": "user", "content": "I am ada@example.com"}]})
     print("  out:", result["messages"][0]["content"])
-    # Order: screen input -> policy -> pre-middleware -> agent -> post-middleware
-    # -> screen output. Screening sees the caller's original input, and the
-    # output is screened *after* post-middleware has had its say.
 
 
 async def async_entry_point() -> None:
@@ -149,8 +151,7 @@ async def async_entry_point() -> None:
     # Three 0.3s calls in well under 0.9s: they ran concurrently.
     print(f"  three requests, concurrent: {elapsed < 0.75}")
 
-    # The sync entry point cannot drive an async agent from inside a running
-    # loop, and says so rather than deadlocking.
+    # Inside a running loop the sync entry point refuses rather than deadlocking.
     try:
         agent.execute(ask("hello"))
     except AdapterError as exc:
@@ -158,6 +159,11 @@ async def async_entry_point() -> None:
 
 
 def report_only_rollout() -> None:
+    """Run every control in report-only mode, refusing nothing.
+
+    Review the numbers against real traffic, fix any false positives, then drop
+    ``block_on_violation=False`` to start enforcing.
+    """
     print("\n== 5. Report-only: see what would be blocked, refuse nothing ==")
     firewall = Firewall()
     firewall.add_blocked_pattern(r"\b\d{16}\b")
@@ -192,8 +198,6 @@ def report_only_rollout() -> None:
         f"  policy rules that fired         : {[v['rule_name'] for v in policy.get_violations()]}"
     )
     print(f"  rules that never saw their data : {policy.vacuous_rules()}")
-    # Review those numbers against real traffic, fix any false positives, then
-    # drop block_on_violation=False to start enforcing.
 
 
 def main() -> None:

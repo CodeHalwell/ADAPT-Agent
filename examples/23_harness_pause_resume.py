@@ -98,7 +98,14 @@ def first_process(database: Path) -> str:
 
 
 def second_process(database: Path, run_id: str) -> None:
-    """A new Agent object loads the checkpoint and carries the run on."""
+    """A new Agent object loads the checkpoint and carries the run on.
+
+    The answers must name exactly the waiting calls: anything else is refused
+    before anything runs. The approved refund goes through the gate's call
+    check again before it runs, and the warehouse's answer through its result
+    check. A checkpoint is taken up once: resuming the same state again, here
+    or in another process at the same time, is refused before anything runs.
+    """
     print("\n== 2. A new agent carries the run on ==")
     model = ScriptedProvider([reply("The parcel was lost, so I've refunded £45 on order 1045.")])
     with SQLiteStore(database) as store:
@@ -107,8 +114,7 @@ def second_process(database: Path, run_id: str) -> None:
         keys = [call.key for call in checkpoint.pending]
         print(f"loaded: {checkpoint.turns} model calls so far, waiting on {keys}")
 
-        # The answers must name exactly the waiting calls: anything else is
-        # refused before anything runs.
+        # Answers naming anything but the waiting calls are refused before anything runs.
         try:
             agent.resume(checkpoint, decisions={"refund_2": True})
         except ValueError as exc:
@@ -125,8 +131,7 @@ def second_process(database: Path, run_id: str) -> None:
 
         print(f"answer: {done.output}")
         print(f"the same run: {done.run_id == run_id}, {done.trajectory.steps} model calls in all")
-        # The approved refund went through the gate's call check again before it
-        # ran, and the warehouse's answer through its result check.
+        # The approved refund was checked again before it ran, the warehouse's answer too.
         print("verdicts:")
         for verdict in done.decisions:
             approved = f" (approved: {verdict.approved})" if verdict.approved is not None else ""
@@ -135,8 +140,7 @@ def second_process(database: Path, run_id: str) -> None:
         print(f"the model was sent: {sent}")
         print(f"kept in the database once it finished: {store.keys()}")
 
-        # A checkpoint is taken up once: resuming the same state again, here or
-        # in another process at the same time, is refused before anything runs.
+        # A checkpoint is taken up once: the same state again is refused.
         try:
             agent.resume(checkpoint, decisions=decisions, results=results)
         except ValueError as exc:

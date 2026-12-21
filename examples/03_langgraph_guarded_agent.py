@@ -7,8 +7,25 @@ ADAPT-Agent's security and observability stack.
 To keep this example runnable WITHOUT installing langgraph, we define a tiny
 ``FakeGraph`` below. It behaves like a compiled graph: ``invoke(state)`` takes
 a state dict and returns a new state dict. The adapter does not import
-langgraph, so swapping in a real graph is a one-line change (see the comment
-near the bottom of ``main``).
+langgraph, so swapping in a real graph is a one-line change::
+
+    from langgraph.graph import StateGraph, START, END
+
+    builder = StateGraph(dict)
+    builder.add_node("respond", my_node_function)
+    builder.add_edge(START, "respond")
+    builder.add_edge("respond", END)
+    compiled_graph = builder.compile()
+
+    guarded = adapter.wrap_agent(compiled_graph)
+    guarded.execute({"messages": [{"role": "user", "content": "hi"}]})
+
+No other code changes are required: the adapter only needs an object with a
+callable ``invoke(state)`` method. A ``langchain.agents.create_agent`` agent is
+a compiled graph too; to govern each model and tool call inside it, add
+``middleware=[governance_middleware(...)]`` from
+``adapt_agent.integrations.langgraph`` (see
+examples/langgraph/05_tool_governance_middleware.py).
 
 Run it with:
 
@@ -81,28 +98,6 @@ def main() -> None:
             f"  trace {trace['trace_id'][:8]} "
             f"operation={trace['operation']} status={trace['status']}"
         )
-
-    # ------------------------------------------------------------------
-    # Using a REAL compiled LangGraph graph instead of FakeGraph:
-    #
-    #     from langgraph.graph import StateGraph, START, END
-    #
-    #     builder = StateGraph(dict)
-    #     builder.add_node("respond", my_node_function)
-    #     builder.add_edge(START, "respond")
-    #     builder.add_edge("respond", END)
-    #     compiled_graph = builder.compile()
-    #
-    #     guarded = adapter.wrap_agent(compiled_graph)
-    #     guarded.execute({"messages": [{"role": "user", "content": "hi"}]})
-    #
-    # No other code changes are required - the adapter only needs an object
-    # with a callable `invoke(state)` method. A `langchain.agents.create_agent`
-    # agent is a compiled graph too; to govern each model and tool call inside
-    # it, add `middleware=[governance_middleware(...)]` from
-    # `adapt_agent.integrations.langgraph` (see
-    # examples/langgraph/05_tool_governance_middleware.py).
-    # ------------------------------------------------------------------
 
 
 if __name__ == "__main__":
