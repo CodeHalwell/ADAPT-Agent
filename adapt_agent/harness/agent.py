@@ -25,6 +25,7 @@ from adapt_agent.harness import loop
 from adapt_agent.harness.budget import Budget, require_price
 from adapt_agent.harness.context import ContextPolicy, as_policies, summarizer
 from adapt_agent.harness.context import request_settings as context_settings
+from adapt_agent.harness.context_providers import ContextProvider, as_providers, provider_tools
 from adapt_agent.harness.events import Event
 from adapt_agent.harness.hooks import Hooks, as_hooks
 from adapt_agent.harness.mcp import MCPServer, usable_name
@@ -117,6 +118,15 @@ class Agent:
             :class:`~adapt_agent.skills.Skill` objects, or paths to a skill's
             directory or a directory of skills. Their descriptions go into the
             system prompt and the agent gets a ``load_skill`` tool.
+        context_providers: :class:`~adapt_agent.harness.context_providers.ContextProvider`
+            objects (see :mod:`adapt_agent.harness.context_providers`), such as
+            a :class:`~adapt_agent.harness.memory.Memory`, run in order. Their
+            tools join the agent's own as the agent's copies; the text each
+            returns at the start of a run is added to the end of that run's
+            system prompt, after the ``instructions``' text, once the gate's
+            input check has passed it; each is called with a copy of the
+            run's result; and their settings are parameters under
+            ``<name>.<provider>.*``. Each needs a name of its own.
         output_type: The type of the answer (see
             :mod:`adapt_agent.harness.output`): a dataclass, ``TypedDict``,
             ``Enum``, plain type or Pydantic model. The model answers through
@@ -151,8 +161,9 @@ class Agent:
             block.
         hooks: :class:`~adapt_agent.harness.hooks.Hooks` (one or several, run
             in order): your code before, after and around each model call and
-            tool call. They run ahead of the gate's checks, so the gate checks
-            what they produce (see :mod:`adapt_agent.harness.hooks`).
+            tool call, and at the start and end of each run. They run ahead of
+            the gate's checks, so the gate checks what they produce (see
+            :mod:`adapt_agent.harness.hooks`).
         observer: An :class:`~adapt_agent.observability.AgentObserver`; each
             run gets an ``invoke_agent`` trace and each tool call an
             ``execute_tool`` span. Run as a sub-agent, an agent without one
@@ -238,6 +249,7 @@ class Agent:
         few_shot: str | Iterable[Message | Mapping[str, Any]] = (),
         tools: Iterable[Tool | MCPServer | Callable[..., Any]] = (),
         skills: Iterable[SkillSource] = (),
+        context_providers: Iterable[ContextProvider] = (),
         output_type: Any = None,
         output_validators: Iterable[OutputValidator] = (),
         output_retries: int = 1,
@@ -298,6 +310,11 @@ class Agent:
             output_schema(output_type)  # refuse a type with no schema now, not at the first run
         if budget is not None and not isinstance(budget, Budget):
             raise TypeError(f"budget must be a Budget, not {type(budget).__name__}")
+        # A provider's parameters are <name>.<provider>.*, so its name must not
+        # be one the agent's own parameters start with.
+        providers = as_providers(
+            context_providers, reserved={spec.name for spec in provider.tunable_settings()}
+        )
 
         #: The provider each run calls: :attr:`home_provider` unless
         #: ``<name>.model`` has switched to another of the ``model_candidates``.
@@ -329,6 +346,14 @@ class Agent:
             if copied.name in toolbox:
                 raise ValueError(f"two tools are named {copied.name!r}")
             toolbox[copied.name] = copied
+        for item in provider_tools(providers):  # the agent's own copies, like its own tools
+            copied = item.copy()
+            if copied.name in toolbox:
+                raise ValueError(f"two tools are named {copied.name!r}")
+            toolbox[copied.name] = copied
+        #: The context providers, in order (see
+        #: :mod:`adapt_agent.harness.context_providers`).
+        self.context_providers: tuple[ContextProvider, ...] = providers
         #: Every tool the agent was given, its pool included; :attr:`tools` is
         #: the subset each run offers.
         self.toolbox: dict[str, Tool] = toolbox
@@ -592,7 +617,8 @@ class Agent:
     def system_text(self) -> str | None:
         """The system prompt sent: :attr:`system_prompt`, the skills section,
         and a text block of examples. A run adds the text :attr:`instructions`
-        returns for it after all of these."""
+        returns for it after all of these, then the text of each of the
+        :attr:`context_providers`."""
         parts = [self.system_prompt] if self.system_prompt else []
         if self.skills:
             parts.append(skills_prompt(self.skills))
@@ -787,6 +813,10 @@ class Agent:
           :class:`~adapt_agent.harness.context.Summarize` policy is set;
         * ``<name>.context.max_tool_result_chars``, from a quarter of the
           limit to twice it, when ``max_tool_result_chars`` is set;
+        * ``<name>.<provider>.*`` for each of the ``context_providers``: the
+          settings its :meth:`~adapt_agent.harness.context_providers.ContextProvider.parameters`
+          declares, bound to the provider's own fields (its tools'
+          descriptions are among the tools' above);
         * ``<name>.agent.<child>.*`` for each sub-agent (see :meth:`as_tool`):
           the child's own parameters, bound to the child's fields, so one
           search tunes both.
@@ -878,6 +908,8 @@ class Agent:
                     f"{name}.context.max_tool_result_chars", self.max_tool_result_chars
                 )
             )
+        for context_provider in self.context_providers:
+            params.extend(context_provider.parameters(f"{name}.{context_provider.name}"))
         for child in sub_agents(self.toolbox.values()):
             params.extend(_child_parameters(child, f"{name}.agent.{child.name}"))
         for param in params:

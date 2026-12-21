@@ -217,6 +217,8 @@ _TESTS_HARNESS = _tests("harness", "harness_properties")
 _TESTS_HARNESS_MCP = _tests("harness_mcp")
 _TESTS_HARNESS_OPTIMIZE = _tests("harness_optimize")
 _TESTS_HARNESS_TAINT = _tests("harness_taint")
+# Run-level hooks, context providers and memory.
+_TESTS_MEMORY = _tests("harness_memory")
 # Where the harness features meet: sub-agents with taint, spend and tuning.
 _TESTS_HARNESS_MEET = _tests(
     "harness_integration", "harness_subagents", "harness_taint", "harness_optimize"
@@ -3118,6 +3120,99 @@ MUTANTS: tuple[Mutant, ...] = (
         "",
         "a run that raises logs the taint it had reached, as a finished run's record does",
         tests=_TESTS_HARNESS_MEET,
+    ),
+    Mutant(
+        "harness-before-run-unscreened",
+        _HARNESS_LOOP,
+        '        if self.hooks["before_run"]:\n'
+        "            # Before the input check, so the gate screens the input that is sent.\n"
+        "            try:\n"
+        "                input_data = await self._by_deadline(\n"
+        "                    run_before_run(\n"
+        '                        self.hooks["before_run"], self._run_hook_ctx(history), input_data\n'
+        "                    )\n"
+        "                )\n"
+        "            except _DeadlineReached:\n"
+        "                # Nothing new has passed the gate, so nothing is added.\n"
+        "                self.messages = list(history)\n"
+        '                return "", "timeout"\n'
+        "        await self.gate.areview_input(\n"
+        "            _screened_input(history, input_data), state=self._state(0, history)\n"
+        "        )\n",
+        "        await self.gate.areview_input(\n"
+        "            _screened_input(history, input_data), state=self._state(0, history)\n"
+        "        )\n"
+        '        if self.hooks["before_run"]:\n'
+        "            input_data = await run_before_run(\n"
+        '                self.hooks["before_run"], self._run_hook_ctx(history), input_data\n'
+        "            )\n",
+        "the gate's input check screens the input a before_run hook returned",
+        tests=_TESTS_MEMORY,
+    ),
+    Mutant(
+        "harness-before-run-input-shared",
+        "adapt_agent/harness/hooks.py",
+        "answer = await _result(hook.before_run(ctx, copy.deepcopy(input_data)))",
+        "answer = await _result(hook.before_run(ctx, input_data))",
+        "a before_run hook is given a copy of the input",
+        tests=_TESTS_MEMORY,
+    ),
+    Mutant(
+        "harness-after-run-result-shared",
+        "adapt_agent/harness/hooks.py",
+        "answer = await _result(hook.after_run(ctx, copy.deepcopy(result)))",
+        "answer = await _result(hook.after_run(ctx, result))",
+        "an after_run hook is given a copy of the result, so it cannot change it",
+        tests=_TESTS_MEMORY,
+    ),
+    Mutant(
+        "harness-after-run-sees-withheld",
+        _HARNESS_LOOP,
+        "        shown = self.public(result)\n        for provider in providers:",
+        "        shown = result\n        for provider in providers:",
+        "after_run is given the public result, never what the gate kept from view",
+        tests=_TESTS_MEMORY,
+    ),
+    Mutant(
+        "harness-provider-text-unscreened",
+        _HARNESS_LOOP,
+        "await self.gate.areview_input(provided, state=self._state(0, history))",
+        "await " + _ANO_OP + "provided, state=self._state(0, history))",
+        "a context provider's text passes the gate's input check before the model sees it",
+        tests=_TESTS_MEMORY,
+    ),
+    Mutant(
+        "harness-provider-text-untainted",
+        _HARNESS_LOOP,
+        "            if provider.untrusted:\n                self.taint.read(provider.name)\n",
+        "",
+        "an untrusted provider's text, preloaded notes included, taints the run from its start",
+        tests=_TESTS_MEMORY,
+    ),
+    Mutant(
+        "harness-memory-recall-trusted",
+        "adapt_agent/harness/memory.py",
+        "            untrusted=True,\n",
+        "            untrusted=False,\n",
+        "a recalled note taints the run once the gate's result check passes it",
+        tests=_TESTS_MEMORY,
+    ),
+    Mutant(
+        "harness-memory-scope-ignored",
+        "adapt_agent/harness/memory.py",
+        'if metadata.get("scope") != scope or not isinstance(item.get("value"), str):',
+        'if not isinstance(item.get("value"), str):',
+        "a memory recalls and preloads only the notes of the run's own scope",
+        tests=_TESTS_MEMORY,
+    ),
+    Mutant(
+        "harness-subagent-provider-untrusted-ignored",
+        "adapt_agent/harness/subagents.py",
+        "        if any(provider.untrusted for provider in each.context_providers):\n"
+        "            return True\n",
+        "",
+        "a sub-agent with an untrusted context provider counts as reading untrusted content",
+        tests=_TESTS_MEMORY,
     ),
     Mutant(
         "hook-langgraph-model-input",

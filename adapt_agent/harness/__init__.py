@@ -36,6 +36,7 @@ from adapt_agent.core.messages import Message, ModelResponse, ToolSpec
 from adapt_agent.harness.agent import Agent, Approver
 from adapt_agent.harness.budget import Budget
 from adapt_agent.harness.context import ClearToolResults, ServerCompaction, Summarize
+from adapt_agent.harness.context_providers import ContextProvider
 from adapt_agent.harness.events import (
     Event,
     RunFinished,
@@ -48,6 +49,7 @@ from adapt_agent.harness.events import (
 from adapt_agent.harness.hooks import HookContext, Hooks, ModelRequest
 from adapt_agent.harness.loop import WITHHELD
 from adapt_agent.harness.mcp import MCPServer, MCPServerError
+from adapt_agent.harness.memory import Memory
 from adapt_agent.harness.output import RetryOutput
 from adapt_agent.harness.result import GateVerdict, RunResult, Summary
 from adapt_agent.harness.run_context import RunContext
@@ -66,12 +68,14 @@ __all__ = [
     "Approver",
     "Budget",
     "ClearToolResults",
+    "ContextProvider",
     "Event",
     "GateVerdict",
     "HookContext",
     "Hooks",
     "MCPServer",
     "MCPServerError",
+    "Memory",
     "MemoryStore",
     "Message",
     "ModelRequest",

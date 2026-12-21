@@ -155,8 +155,9 @@ class RunResult:
             (see :mod:`~adapt_agent.harness.taint`): ``UNTAINTED`` unless the
             model has read a result from an untrusted tool, in this run or one
             its history came from.
-        taint_sources: The names of the tools whose results tainted it, in
-            the order they first did; never any of the content.
+        taint_sources: The names of the tools whose results tainted it (and
+            of any untrusted context provider whose text did), in the order
+            they first did; never any of the content.
     """
 
     output: str

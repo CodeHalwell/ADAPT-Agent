@@ -295,13 +295,15 @@ def models_below(tools: Iterable[Tool], *, candidates: bool = False) -> list[str
 def reads_untrusted(agent: Agent) -> bool:
     """Whether a run of ``agent`` can read untrusted content of its own: whether
     it, or an agent below it, has a tool marked ``untrusted`` (its pool
-    included) or an MCP server whose tools are. Such an agent's answer can
-    carry what it read, so it taints the run that reads it (see
-    :mod:`adapt_agent.harness.taint`)."""
+    included), an MCP server whose tools are, or a context provider whose text
+    is. Such an agent's answer can carry what it read, so it taints the run
+    that reads it (see :mod:`adapt_agent.harness.taint`)."""
     for each in (agent, *below(agent.toolbox.values())):
         if any(item.untrusted for item in each.toolbox.values()):
             return True
         if any(server.untrusted for server in each.mcp_servers):
+            return True
+        if any(provider.untrusted for provider in each.context_providers):
             return True
     return False
 
