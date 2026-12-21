@@ -34,12 +34,12 @@ from adapt_agent.harness import (
 )
 from adapt_agent.harness.output import FINAL_RESULT
 from adapt_agent.harness.subagents import INPUT_SCHEMA, MAX_DEPTH
-from adapt_agent.harness.testing import call_tool, reply, tool_calls
+from adapt_agent.harness.testing import RecordedRequest, call_tool, reply, tool_calls
 from adapt_agent.harness.tools import ToolDefinitionError
 from adapt_agent.observability import AgentObserver
 from adapt_agent.optimization import OptimizableAgent
 from adapt_agent.optimization.pricing import clear_model_prices, set_model_prices
-from adapt_agent.optimization.providers import TokenUsage
+from adapt_agent.optimization.providers import ProviderResponseError, TokenUsage
 
 # -- shared pieces ----------------------------------------------------------------
 
@@ -488,6 +488,50 @@ def test_a_call_after_a_child_spends_the_parents_budget_is_not_run() -> None:
     assert len(model.requests) == 1
     first, second = result.messages[-1].tool_results
     assert (first.tool_use_id, first.content) == ("a", "Paris.")
+    assert second.tool_use_id == "b"
+    assert second.is_error and "budget was spent" in second.content
+
+
+def test_a_reply_a_childs_provider_billed_then_rejected_counts_against_the_parent() -> None:
+    """The child's provider reported the call's usage, then rejected the
+    answer: the child's run fails, but the parent's budget counts the call, so
+    the calls after it are answered as not run."""
+    ran: list[str] = []
+
+    @tool
+    def note(target: str) -> str:
+        """Note a target."""
+        ran.append(target)
+        return "noted"
+
+    def malformed(request: RecordedRequest) -> Any:
+        raise ProviderResponseError(
+            "scripted model 'scripted' did not produce a usable turn",
+            stop_reason="malformed_model_output",
+            usage=TokenUsage(200, 0, 1),
+        )
+
+    child, _ = _child([malformed])
+    parent, model = _parent(
+        [
+            tool_calls(
+                call_tool("helper", {"input": "go"}, id="a"),
+                call_tool("note", {"target": "x"}, id="b"),
+                usage=(4, 0),
+            ),
+            reply("never"),
+        ],
+        child,
+        tools=[note],
+        budget=Budget(tokens=10),
+    )
+    result = parent.run("go")
+    assert result.stop_reason == "budget"
+    assert ran == []
+    assert len(model.requests) == 1
+    assert result.usage.total_tokens == 204
+    first, second = result.messages[-1].tool_results
+    assert first.tool_use_id == "a" and first.is_error
     assert second.tool_use_id == "b"
     assert second.is_error and "budget was spent" in second.content
 

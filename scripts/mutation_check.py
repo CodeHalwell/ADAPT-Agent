@@ -2457,11 +2457,51 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-budget-wrapper-calls-past-budget",
         _HARNESS_LOOP,
-        "            if spent.reached(self.budget) is not None:\n"
-        "                raise _BudgetReached\n",
+        "        if self._made and self._made_reaches_budget():\n"
+        "            raise _BudgetReached\n",
         "",
         "an around_model hook's call_next makes no call once the run's budget is spent",
         tests=("tests/test_harness_integration.py",),
+    ),
+    Mutant(
+        "harness-budget-rejected-uncounted",
+        _HARNESS_LOOP,
+        "        self.spend.add(usage, usage_cost(link.model, usage))\n"
+        "        return self._made_reaches_budget()\n",
+        "        return self._made_reaches_budget()\n",
+        "a reply the provider rejected after reporting its usage counts against the run's spend",
+        tests=("tests/test_harness_budget.py", "tests/test_harness_subagents.py"),
+    ),
+    Mutant(
+        "harness-budget-rejected-retried",
+        _HARNESS_LOOP,
+        "                        if spent:\n"
+        "                            raise _BudgetReached from exc\n"
+        "                        delay = ",
+        "                        delay = ",
+        "no retry is tried once a rejected reply's usage reaches the budget",
+        tests=("tests/test_harness_budget.py",),
+    ),
+    Mutant(
+        "harness-budget-rejected-falls-back",
+        _HARNESS_LOOP,
+        "                        if spent:\n"
+        "                            raise _BudgetReached from exc\n"
+        "                        failure = exc\n",
+        "                        failure = exc\n",
+        "no fallback is tried once a rejected reply's usage reaches the budget",
+        tests=("tests/test_harness_budget.py",),
+    ),
+    Mutant(
+        "harness-provider-rejected-usage-dropped",
+        _PROVIDERS,
+        "            partial_text=partial_text,\n            usage=usage,\n        )\n",
+        "            partial_text=partial_text,\n        )\n",
+        "a reply a provider rejects after reporting its usage carries that usage on the error",
+        tests=(
+            "tests/test_provider_respond_bedrock_hf.py",
+            "tests/test_provider_respond_mistral_cohere.py",
+        ),
     ),
     Mutant(
         "harness-budget-failed-call-uncounted",

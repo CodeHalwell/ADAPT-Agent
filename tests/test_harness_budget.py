@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -26,6 +28,7 @@ from adapt_agent.harness import (
     Hooks,
     ModelRequest,
     RunFinished,
+    RunLog,
     ScriptedProvider,
     Summarize,
     TextEvent,
@@ -34,10 +37,11 @@ from adapt_agent.harness import (
 )
 from adapt_agent.harness.budget import Spend
 from adapt_agent.harness.result import RUN_STOP_REASONS
-from adapt_agent.harness.testing import call_tool, reply, tool_calls
+from adapt_agent.harness.testing import RecordedRequest, call_tool, reply, tool_calls
 from adapt_agent.optimization import OptimizableAgent
 from adapt_agent.optimization.pricing import clear_model_prices, set_model_prices
-from adapt_agent.optimization.providers import TokenUsage
+from adapt_agent.optimization.providers import ProviderResponseError, TokenUsage
+from adapt_agent.optimization.retry import RetryPolicy
 
 MTOK = 1_000_000
 
@@ -97,6 +101,30 @@ class Unmetered(ScriptedProvider):
 
     def respond(self, *args: Any, **kwargs: Any) -> ModelResponse:
         return dataclasses.replace(super().respond(*args, **kwargs), usage=None)
+
+
+def rejected(input_tokens: int, output_tokens: int) -> Any:
+    """A model turn the provider was billed for, then rejected, as Bedrock
+    rejects a malformed one: the error carries the usage it reported."""
+
+    def turn(request: RecordedRequest) -> Any:
+        raise ProviderResponseError(
+            "scripted model 'scripted' did not produce a usable turn",
+            stop_reason="malformed_model_output",
+            usage=TokenUsage(input_tokens, output_tokens, 1),
+        )
+
+    return turn
+
+
+#: Retries every error at once, a rejected answer included.
+RETRY_ALL = RetryPolicy(attempts=3, initial_backoff=0.0, jitter=0.0, is_transient=lambda exc: True)
+
+
+class Backup(ScriptedProvider):
+    """A fallback provider of its own."""
+
+    name = "backup"
 
 
 def _answered(messages: list[Any]) -> bool:
@@ -446,6 +474,55 @@ def test_a_hook_cannot_call_the_model_again_after_a_call_reported_no_usage() -> 
     result = agent.run("go")
     assert result.stop_reason == "budget"
     assert len(model.requests) == 1
+
+
+# -- a reply the provider rejected ------------------------------------------------------
+
+
+def test_a_reply_the_provider_rejected_counts_though_the_run_fails(tmp_path: Path) -> None:
+    """The provider reported the call's usage before it rejected the answer:
+    billed all the same, so counted, though the run ends with the error."""
+    log = RunLog(tmp_path / "runs.jsonl")
+    agent, _ = _agent([rejected(150, 50)], budget=Budget(tokens=1000), run_log=log)
+    with pytest.raises(ProviderResponseError):
+        agent.run("go")
+    (line,) = Path(log.path).read_text(encoding="utf-8").splitlines()
+    usage = json.loads(line)["usage"]
+    assert (usage["input_tokens"], usage["output_tokens"]) == (150, 50)
+
+
+def test_a_retry_after_a_rejected_reply_counts_both_calls() -> None:
+    spy = Spy()
+    script = [rejected(30, 10), tool_calls(call_tool("act", {"target": "a"}), usage=(20, 5))]
+    script.append(reply("Done.", usage=(1, 0)))
+    agent, model = _agent(script, spy, retry=RETRY_ALL, budget=Budget(tokens=1000))
+    result = agent.run("go")
+    assert (result.stop_reason, result.output, spy.ran) == ("end_turn", "Done.", ["a"])
+    assert len(model.requests) == 3
+    assert (result.usage.total_tokens, result.usage.calls) == (66, 3)
+
+
+def test_no_retry_is_tried_once_a_rejected_reply_spends_the_budget() -> None:
+    script = [rejected(150, 50), reply("never sent")]
+    agent, model = _agent(script, retry=RETRY_ALL, budget=Budget(tokens=100))
+    result = agent.run("go")
+    assert result.stop_reason == "budget"
+    assert len(model.requests) == 1
+    assert result.usage.total_tokens == 200
+
+
+def test_no_fallback_is_tried_once_a_rejected_reply_spends_the_budget() -> None:
+    backup = Backup([reply("never sent")])
+    agent, model = _agent(
+        [rejected(150, 50)],
+        retry=RetryPolicy(attempts=1, is_transient=lambda exc: True),
+        fallbacks=[backup],
+        budget=Budget(tokens=100),
+    )
+    result = agent.run("go")
+    assert result.stop_reason == "budget"
+    assert len(model.requests) == 1 and backup.requests == []
+    assert result.usage.total_tokens == 200
 
 
 # -- what a stream shows ---------------------------------------------------------------

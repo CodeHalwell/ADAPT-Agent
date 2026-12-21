@@ -850,14 +850,20 @@ class _Run:
         budget, no further call is made (:class:`_BudgetReached` is raised to
         the hook instead).
         """
-        if self._made:
-            spent = self._with_made(self.spend)
-            if spent.reached(self.budget) is not None:
-                raise _BudgetReached
-            for above, budget in self.above:  # and no run above it may go past its own
-                if self._with_made(above).reached(budget) is not None:
-                    raise _BudgetReached
+        if self._made and self._made_reaches_budget():
+            raise _BudgetReached
         return await self._model_call(snapshot, purpose)
+
+    def _made_reaches_budget(self) -> bool:
+        """Whether what the run has spent, with the calls made so far for the
+        model call in progress, has reached its budget, or what a run above it
+        has spent has reached that run's: no further call may be made then."""
+        if self._with_made(self.spend).reached(self.budget) is not None:
+            return True
+        for above, budget in self.above:  # no run above it may go past its own
+            if self._with_made(above).reached(budget) is not None:
+                return True
+        return False
 
     def _with_made(self, spend: Spend) -> Spend:
         """A copy of ``spend`` with the calls made so far for the model call in
@@ -866,6 +872,22 @@ class _Run:
         _add_made(spent, self._made)
         return spent
 
+    def _count_rejected(self, link: _Link, exc: Exception) -> bool:
+        """Count a try whose answer the provider rejected after reporting the
+        call's usage: it was billed all the same (see
+        :attr:`~adapt_agent.optimization.providers.ProviderResponseError.usage`).
+        It is added to the run's spend, and every spend above it, at once, as
+        the try is not otherwise recorded.
+
+        Returns whether that leaves the budget reached, so that no retry or
+        fallback is tried for it.
+        """
+        usage = getattr(exc, "usage", None)
+        if not isinstance(usage, TokenUsage):
+            return False
+        self.spend.add(usage, usage_cost(link.model, usage))
+        return self._made_reaches_budget()
+
     async def _model_call(self, snapshot: tuple[Message, ...], purpose: str) -> ModelResponse:
         """The call to the model: the agent's provider, retried while the
         retry policy allows, then each fallback the same way.
@@ -873,6 +895,11 @@ class _Run:
         Only an error the policy calls transient moves on to the next
         provider; any other is raised at once, since sending the same request
         elsewhere would hide it. Each try is its own chat span.
+
+        A try whose answer the provider rejected after reporting its usage is
+        counted at once (:meth:`_count_rejected`). Once that reaches the
+        budget, no retry or fallback is tried: :class:`_BudgetReached` is
+        raised instead.
         """
         policy = self.agent.retry or _ONE_TRY
         failure: Exception | None = None
@@ -883,8 +910,11 @@ class _Run:
                 try:
                     response = await self._attempt(link, snapshot, purpose)
                 except Exception as exc:
+                    spent = self._count_rejected(link, exc)
                     elapsed = time.monotonic() - began
                     if policy.should_retry(exc, attempt, elapsed=elapsed):
+                        if spent:
+                            raise _BudgetReached from exc
                         delay = policy.delay_for(exc, attempt, elapsed=elapsed)
                         logger.info(
                             "%s: %s failed with %s; retrying in %.2fs",
@@ -897,6 +927,8 @@ class _Run:
                         attempt += 1
                         continue
                     if index + 1 < len(self.chain) and policy.should_retry(exc, 0):
+                        if spent:
+                            raise _BudgetReached from exc
                         failure = exc
                         break  # on to the next provider
                     raise

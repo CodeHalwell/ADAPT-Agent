@@ -242,6 +242,9 @@ def test_a_bedrock_turn_that_went_wrong_raises(stop: str) -> None:
     with pytest.raises(ProviderResponseError) as raised:
         provider.respond([Message.user("q")])
     assert raised.value.stop_reason == stop and raised.value.partial_text == "half"
+    # The call was billed all the same: the error carries what it reported.
+    usage = raised.value.usage
+    assert usage is not None and (usage.input_tokens, usage.output_tokens) == (9, 2)
 
 
 def test_a_bedrock_server_tool_call_is_kept_and_never_run() -> None:
@@ -546,6 +549,8 @@ def test_huggingface_rejects_an_unknown_finish_reason() -> None:
     with pytest.raises(ProviderResponseError) as raised:
         provider.respond([Message.user("q")])
     assert raised.value.stop_reason == "new" and raised.value.partial_text == "half"
+    usage = raised.value.usage
+    assert usage is not None and (usage.input_tokens, usage.output_tokens) == (12, 4)
 
 
 def test_huggingface_settings_reach_the_request() -> None:

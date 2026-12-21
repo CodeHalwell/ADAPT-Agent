@@ -324,6 +324,9 @@ class ProviderResponseError(RuntimeError):
         model: The model identifier.
         stop_reason: The vendor's stop / finish reason, as reported.
         partial_text: Whatever text the model did produce (may be ``""``).
+        usage: The call's token counts, when the provider reported them before
+            it rejected the answer, or ``None``. Such a call is billed all the
+            same, and the harness counts it against a run's budget.
     """
 
     kind: str = "invalid_response"
@@ -336,12 +339,14 @@ class ProviderResponseError(RuntimeError):
         model: str = "",
         stop_reason: Any = None,
         partial_text: str = "",
+        usage: TokenUsage | None = None,
     ):
         super().__init__(message)
         self.provider = provider
         self.model = model
         self.stop_reason = stop_reason
         self.partial_text = partial_text
+        self.usage = usage
 
 
 class TruncatedResponseError(ProviderResponseError):
@@ -1006,6 +1011,7 @@ class ModelProvider(ABC):
         *,
         stop_reason: Any = None,
         partial_text: str = "",
+        usage: TokenUsage | None = None,
     ) -> ProviderResponseError:
         return cls(
             f"{self.name} model {self.model!r} {detail}",
@@ -1013,6 +1019,7 @@ class ModelProvider(ABC):
             model=self.model,
             stop_reason=stop_reason,
             partial_text=partial_text,
+            usage=usage,
         )
 
     def __repr__(self) -> str:  # pragma: no cover - cosmetic
@@ -1454,6 +1461,7 @@ class AnthropicProvider(ModelProvider):
                     f"stopped for a reason this version does not know (stop_reason={stop!r})",
                     stop_reason=stop,
                     partial_text=_join_text_blocks(getattr(message, "content", [])),
+                    usage=recorded,
                 )
             reason = known
         answered = getattr(message, "model", None)
@@ -1769,7 +1777,7 @@ class OpenAIProvider(ModelProvider):
             )
         choices = getattr(response, "choices", None) or []
         if not choices:
-            raise self._response_error(ProviderResponseError, "returned no choices")
+            raise self._response_error(ProviderResponseError, "returned no choices", usage=recorded)
         choice = choices[0]
         finish = getattr(choice, "finish_reason", None)
         message = getattr(choice, "message", None)
@@ -1809,6 +1817,7 @@ class OpenAIProvider(ModelProvider):
                     f"stopped for a reason this version does not know (finish_reason={finish!r})",
                     stop_reason=finish,
                     partial_text=content if isinstance(content, str) else "",
+                    usage=recorded,
                 )
             reason = known
         answered = getattr(response, "model", None)
@@ -2191,7 +2200,11 @@ class OpenAIResponsesProvider(OpenAIProvider):
             error = getattr(response, "error", None)
             detail = getattr(error, "message", None) or getattr(error, "code", None) or "no detail"
             raise self._response_error(
-                ProviderResponseError, f"failed ({detail})", stop_reason=status, partial_text=text
+                ProviderResponseError,
+                f"failed ({detail})",
+                stop_reason=status,
+                partial_text=text,
+                usage=recorded,
             )
         else:
             label = f"{status}, {cut}" if cut else str(status)
@@ -2200,6 +2213,7 @@ class OpenAIResponsesProvider(OpenAIProvider):
                 f"returned a response this version does not handle (status={label})",
                 stop_reason=status,
                 partial_text=text,
+                usage=recorded,
             )
         answered = getattr(response, "model", None)
         return ModelResponse(
@@ -2599,7 +2613,9 @@ class GeminiProvider(ModelProvider):
             return ModelResponse((), "refusal", usage=recorded, model=answered, provider="gemini")
         candidates = getattr(response, "candidates", None) or []
         if not candidates:
-            raise self._response_error(ProviderResponseError, "returned no candidates")
+            raise self._response_error(
+                ProviderResponseError, "returned no candidates", usage=recorded
+            )
         candidate = candidates[0]
         content = getattr(candidate, "content", None)
         blocks: list[Any] = []
@@ -2636,6 +2652,7 @@ class GeminiProvider(ModelProvider):
                 f"did not finish normally (finish_reason={finish})",
                 stop_reason=finish,
                 partial_text="".join(b.text for b in blocks if isinstance(b, TextBlock)),
+                usage=recorded,
             )
         return ModelResponse(
             tuple(blocks), reason, usage=recorded, model=answered, provider="gemini"
@@ -2829,7 +2846,7 @@ class MistralProvider(ModelProvider):
             )
         choices = getattr(response, "choices", None) or []
         if not choices:
-            raise self._response_error(ProviderResponseError, "returned no choices")
+            raise self._response_error(ProviderResponseError, "returned no choices", usage=recorded)
         choice = choices[0]
         finish = getattr(choice, "finish_reason", None)
         message = getattr(choice, "message", None)
@@ -2873,6 +2890,7 @@ class MistralProvider(ModelProvider):
                     f"did not finish normally (finish_reason={finish!r})",
                     stop_reason=finish,
                     partial_text="".join(b.text for b in blocks if isinstance(b, TextBlock)),
+                    usage=recorded,
                 )
             reason = known
         answered = getattr(response, "model", None)
@@ -3114,6 +3132,7 @@ class CohereProvider(ModelProvider):
                     f"did not finish normally (finish_reason={finish!r})",
                     stop_reason=finish,
                     partial_text="".join(b.text for b in blocks if isinstance(b, TextBlock)),
+                    usage=recorded,
                 )
             reason = known
         return ModelResponse(tuple(blocks), reason, usage=recorded, model=model, provider="cohere")
@@ -3679,6 +3698,7 @@ class BedrockProvider(ModelProvider):
                     f"{detail} (stopReason={stop!r})",
                     stop_reason=stop,
                     partial_text="".join(b.text for b in blocks if isinstance(b, TextBlock)),
+                    usage=recorded,
                 )
             reason = known
         return ModelResponse(tuple(blocks), reason, usage=recorded, model=model, provider="bedrock")
@@ -3865,7 +3885,7 @@ class HuggingFaceProvider(ModelProvider):
             )
         choices = getattr(response, "choices", None) or []
         if not choices:
-            raise self._response_error(ProviderResponseError, "returned no choices")
+            raise self._response_error(ProviderResponseError, "returned no choices", usage=recorded)
         choice = choices[0]
         finish = getattr(choice, "finish_reason", None)
         message = getattr(choice, "message", None)
@@ -3900,6 +3920,7 @@ class HuggingFaceProvider(ModelProvider):
                 f"stopped for a reason this version does not know (finish_reason={finish!r})",
                 stop_reason=finish,
                 partial_text=content if isinstance(content, str) else "",
+                usage=recorded,
             )
         elif has_calls and known == "end_turn":
             # Text Generation Inference reports "eos_token" (or "stop") with tool calls.

@@ -302,8 +302,11 @@ def test_mistral_stop_reasons(finish: str | None, calls: Any, expected: str) -> 
 @pytest.mark.parametrize("finish", ["error", "something_new"])
 def test_a_mistral_turn_that_went_wrong_raises(finish: str) -> None:
     provider = _mistral([_mistral_reply("partial", finish)], [])
-    with pytest.raises(ProviderResponseError, match=finish):
+    with pytest.raises(ProviderResponseError, match=finish) as raised:
         provider.respond([Message.user("q")])
+    # The call was billed all the same: the error carries what it reported.
+    usage = raised.value.usage
+    assert usage is not None and (usage.input_tokens, usage.output_tokens) == (9, 2)
 
 
 def test_mistral_settings_reach_the_request_and_strangers_are_refused() -> None:
@@ -524,8 +527,10 @@ def test_cohere_stop_reasons(finish: str | None, calls: Any, expected: str) -> N
 
 @pytest.mark.parametrize("finish", ["ERROR", "TIMEOUT", "SOMETHING_NEW"])
 def test_a_cohere_turn_that_went_wrong_raises(finish: str) -> None:
-    with pytest.raises(ProviderResponseError, match=finish):
+    with pytest.raises(ProviderResponseError, match=finish) as raised:
         _cohere([_cohere_reply(finish=finish)], []).respond([Message.user("q")])
+    usage = raised.value.usage
+    assert usage is not None and (usage.input_tokens, usage.output_tokens) == (9, 2)
 
 
 def test_cohere_settings_top_p_strict_tools_and_strangers() -> None:
