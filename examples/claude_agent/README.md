@@ -5,11 +5,12 @@ A five-step ladder showing how to **guard** and **train** a
 with ADAPT-Agent, climbing from a single guarded call to a governed,
 optimizable multi-agent pipeline.
 
-Every example runs **with no API key and no network**: each substitutes a tiny
+Every example runs **with no API key and no network**: 01-04 substitute a tiny
 stand-in for the SDK's `query` async generator (and, for the training examples,
-a deterministic LLM-judge stub). Examples 01 and 05 also build the **real**
-`ClaudeAgentOptions` when `claude-agent-sdk` is installed (they never start the
-CLI) and exit 0 without it. Importing ADAPT-Agent never imports
+a deterministic LLM-judge stub). Example 01 also builds the **real**
+`ClaudeAgentOptions` when `claude-agent-sdk` is installed; example 05 needs the
+SDK and only says so without it. Neither starts the CLI, and both exit 0 without
+the SDK. Importing ADAPT-Agent never imports
 `claude_agent_sdk`, so the only thing you change to go live is the agent you pass
 to `wrap_agent` / the `components` you optimize.
 
@@ -49,7 +50,7 @@ introspects.
 pip install 'adapt-agent[claude-agent]'   # or: pip install claude-agent-sdk
 ```
 
-(The examples ship stand-ins, so you can run them before installing the SDK.)
+(Examples 01-04 ship stand-ins, so you can run them before installing the SDK.)
 
 ## The ladder
 
@@ -76,10 +77,10 @@ python examples/claude_agent/05_tool_governance.py
 
 Each script prints what it ran, what passed, what
 was blocked and why (the `SecurityBlockedError` threat labels), and exits 0. The
-optimization examples print an `OptimizationResult` line such as
-`baseline=0.200, best=0.900, ..., significant=False (p=0.0625, n=4)`: the gain is
-applied, but on a handful of rows no outcome can pass the paired significance
-test, so `improved` stays `False` -- use a larger golden set for a real verdict.
+optimization examples print the improvement and the winning configuration: the
+gain is applied, but on a handful of rows no outcome can pass the paired
+significance test, so `result.improved` stays `False` -- use a larger golden set
+for a real verdict.
 
 ## What gets introspected
 
@@ -94,6 +95,7 @@ For a `ClaudeAgentOptions` object, ADAPT-Agent discovers:
 | `max_turns` | `HYPERPARAM` (bounds 1–100) |
 | `effort` | `HYPERPARAM` (the levels the installed SDK accepts; `max_thinking_tokens` on an SDK without `effort`) |
 | `permission_mode` | `ROUTING`, **read-only** (reported, never written: choosing one is a security decision) |
+| `agents` (sub-agent definitions) | `PROMPT`, `MODEL`, `TOOL` and `SKILL`, from each definition's `prompt`, `description`, `model`, `tools` and `skills` |
 
 See [`docs/frameworks/claude_agent.md`](../../docs/frameworks/claude_agent.md)
 for the full, teach-everything walkthrough.

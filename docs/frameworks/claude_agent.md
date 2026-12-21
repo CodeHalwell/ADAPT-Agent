@@ -15,7 +15,8 @@ has two halves, both framework-agnostic and import-safe:
   post-middleware → output screening.
 - **Train (offline):** turn any agent (or multi-agent system) into a tunable
   search space, score it over a `GoldenDataset` with metrics or an `LLMJudge`,
-  and search for a better configuration that gets applied in place.
+  and search for a better configuration that gets applied in place unless the
+  final check rejects it.
 
 > **Import safety.** Importing `adapt_agent` (and the `ClaudeAgentSDKAdapter`)
 > never imports `claude_agent_sdk`. The SDK is only needed at runtime to build
@@ -37,8 +38,8 @@ from claude_agent_sdk import ClaudeAgentOptions, query
 from adapt_agent.core import ToolPolicy
 from adapt_agent.integrations.claude_agent import governance_hooks, native_tool_options
 
-policy = ToolPolicy(allow=["Read", "Grep", "mcp__docs__search"], deny=["mcp__*"],
-                    require_approval=["Write"])
+policy = ToolPolicy(allow=["Read", "Grep", "Write", "mcp__docs__search"],
+                    require_approval=["Write"])     # an allow-list: nothing else runs
 
 options = ClaudeAgentOptions(
     hooks=governance_hooks(
@@ -48,7 +49,7 @@ options = ClaudeAgentOptions(
         state=lambda: {"trust_score": session.trust},   # what your policy rules read
         observer=observer,
     ),
-    **native_tool_options(policy, mcp_servers=[]),       # the CLI enforces the list too
+    **native_tool_options(policy),                       # the CLI enforces the list too
 )
 async for message in query(prompt="...", options=options):
     ...
@@ -175,8 +176,11 @@ at the hook level (a denied `mcp__...` name is refused by `PreToolUse` and by
 `PostToolUse`). The allow-list is a `ToolPolicy`:
 
 ```python
-ToolPolicy(allow=["Read", "mcp__docs__search"], deny=["mcp__*"])   # deny wins
+ToolPolicy(allow=["Read", "mcp__docs__search"])   # any other mcp__ tool is refused
 ```
+
+A `deny` match wins over `allow`, so adding `deny=["mcp__*"]` here would refuse
+`mcp__docs__search` as well.
 
 `native_tool_options(policy, mcp_servers=[...])` derives the matching
 `ClaudeAgentOptions` values so the CLI removes denied tools from the model's
@@ -363,9 +367,13 @@ Constructor arguments, explained:
 - **`middleware`** — a `Middleware` pipeline can rewrite the payload before the
   agent runs (`process_input`) and the result after (`process_output`).
 - **`agent_id`** — a human-readable identifier used in traces and trust scoring.
+  Defaults to `"claude-agent-sdk-agent"`.
 - **`block_on_violation`** — when `True` (default), a firewall/defense hit or a
   `block` policy rule raises `SecurityBlockedError`. When `False`, the run
   proceeds and threats are still recorded (audit / shadow mode — see below).
+- **`tool_policy`**, **`run_timeout`**, **`max_payload_chars`**,
+  **`max_scan_seconds`**, **`trusted_roles`** — shared by every adapter; see
+  [Framework Adapters](../adapters.md).
 
 All controls are optional. `ClaudeAgentSDKAdapter(firewall=Firewall())` is a
 valid minimal guard.
@@ -490,10 +498,12 @@ policy.add_rule(
 ```
 
 > **Two gotchas in the expression sandbox.** Function calls are not allowed (no
-> `any(...)`, `len(...)`), and negative indices are rejected — index `[0]` (the
-> user turn in a single-message payload), not `[-1]`. The brief's `message[...]`
-> shorthand only applies when you call `PolicyEnforcer.check_message(...)`
-> directly; the adapter calls `check_state(...)`, which exposes `state`.
+> `any(...)`, `len(...)`), and neither is unary `not`; `[0]` is the first message
+> and `[-1]` the last (see
+> [the safe condition language](../policy.md#the-safe-condition-language)). The
+> `message[...]` shorthand only applies when you call
+> `PolicyEnforcer.check_message(...)` directly; the adapter calls
+> `check_state(...)`, which exposes `state`.
 
 The enforcer is fail-closed by default: a condition that cannot be evaluated is
 treated as a violation. `PolicyEnforcer(fail_closed=False)` restores fail-open.
@@ -580,6 +590,7 @@ surfaces these knobs — without importing the SDK:
 | `max_turns` | `HYPERPARAM` | Bounded to `(1, 100)`. |
 | `effort` | `HYPERPARAM` | Candidates are the effort levels the installed SDK accepts. On an SDK with no `effort` field, `max_thinking_tokens` (bounds `(1024, 32000)`) is offered instead. |
 | `permission_mode` | `ROUTING` | **Read-only**: reported, never written. Which tool calls run without a human is a security decision, not a tunable. |
+| `agents` (sub-agent definitions) | `PROMPT`, `MODEL`, `TOOL`, `SKILL` | Each definition's `prompt`, `description`, `model`, `tools` (narrowed only) and `skills`, named after the sub-agent (`fact_checker.prompt`). |
 
 Detect and list the knobs for any options object:
 
@@ -611,28 +622,29 @@ single object you can also use `OptimizableAgent.from_agent(options, runner=...)
 
 ### Declare extra knobs the framework does not expose
 
-If you want to tune something introspection cannot reach — or turn a tool
-allow-list into an explicit ablation search — declare it:
+If you want to tune something introspection cannot reach — a cap your own runner
+enforces, or a tool list you keep yourself — declare it. (A name introspection
+already uses, such as `agent.max_turns`, raises `ValueError`.)
 
 ```python
 from adapt_agent.optimization import Parameter, ParameterKind
 
 # A routing knob bound to a live attribute:
 agent.add_parameter(Parameter(
-    name="agent.max_turns",
+    name="pipeline.max_rounds",
     kind=ParameterKind.ROUTING,
-    bounds=(1, 8), step=1,
-    getter=lambda: options.max_turns,
-    setter=lambda v: setattr(options, "max_turns", v),
+    bounds=(1, 3), step=1,
+    getter=lambda: pipeline.max_rounds,
+    setter=lambda v: setattr(pipeline, "max_rounds", v),
 ))
 
 # Tool/skill ablation as a real search space (full set first, then drop-one):
 agent.add_tool_parameter(
-    "agent.tools",
-    kind=ParameterKind.TOOL,
-    getter=lambda: list(options.allowed_tools),
-    setter=lambda tools: setattr(options, "allowed_tools", list(tools)),
-    candidate_tools=["web_search", "scratchpad"],
+    "researcher.skills",
+    kind=ParameterKind.SKILL,
+    getter=lambda: skills["researcher"],
+    setter=lambda chosen: skills.__setitem__("researcher", chosen),
+    candidate_tools=["web_search", "summarize"],
 )
 ```
 
@@ -711,11 +723,12 @@ result = make_default_optimizer(harness, judge=judge, max_evals=40, seed=0,
 
 print(result.improvement)     # primary-metric delta baseline -> best
 print(result.best_config)     # the winning {param: value}, already applied in place
+                              # (empty when the final check rejects the winner)
 ```
 
 `make_default_optimizer` splits its `max_evals` budget across four stages:
-bootstrap few-shot, prompt coordinate-ascent, grid over models/hyperparameters,
-and coordinate-ascent over tools/skills (drop-one ablation). The winning
+bootstrap few-shot, prompt coordinate-ascent, grid over models, hyperparameters
+and routing, and coordinate-ascent over tools/skills (drop-one ablation). The winning
 configuration is applied to the live objects, so the *next* run of your agent
 already behaves better.
 
@@ -723,13 +736,13 @@ already behaves better.
 
 When two or more tools are present (or you declared an `add_tool_parameter`), the
 optimizer searches over the full set and each drop-one subset — discovering, for
-example, that removing a distracting tool improves the agent. With an adversarial
-judge and `suggest_tools=True`, it also gathers **advisory** new-tool/skill
+example, that removing a distracting tool improves the agent. With a judge (and
+`suggest_tools` not set to `False`), it also gathers **advisory** new-tool/skill
 proposals — never applied automatically — on `result.recommendations`:
 
 ```python
 for tip in result.recommendations:
-    print(tip)   # e.g. "[researcher.tools] tool 'fact_verifier': Cross-checks a claim ..."
+    print(tip)   # e.g. "[agent] consider tool: fact_verifier -- Cross-checks a claim ..."
 ```
 
 ### The YAML config path
@@ -751,18 +764,23 @@ introspect), a `dataset` (a file path), an optional `judge` block
 > **Offline vs real.** The bundled YAML names the `anthropic` judge provider and
 > a file dataset, so running it needs `ANTHROPIC_API_KEY` and a `golden.jsonl`.
 > To dry-run offline, omit the `judge` block and use a metric (`token_f1`) as the
-> `primary_metric`, or set `judge.provider: echo`. The config dataset must be a
+> `primary_metric`, or register a stub judge with `register_provider` before
+> calling `run_training`. `judge.provider: echo` only repeats the prompt, so a
+> judge built on it reaches no verdict. The config dataset must be a
 > *file* — there is no inline-rows form — so write a temp `.jsonl` first.
-> Temperature/sampling bounds are clamped to the provider's max with a warning
-> (Anthropic Opus/Fable models reject sampling params outright).
+> Temperature bounds are clamped to the provider's max with a warning (current
+> Anthropic models reject sampling params outright; see §7).
 
 ---
 
 ## 6. Multi-agent / orchestration
 
-The Claude Agent SDK has **no built-in multi-agent primitive** — you compose one
-by running several configured `query(prompt, options=...)` passes and wiring
-their outputs together in an orchestrator function. A classic shape is
+The Claude Agent SDK's own multi-agent feature is **sub-agents**: definitions in
+`ClaudeAgentOptions(agents=...)` that the main agent delegates to when it decides
+to. `governance_hooks` covers their tool calls and introspection their settings
+(§5). For a fixed sequence of steps you compose the pipeline yourself, by running
+several configured `query(prompt, options=...)` passes and wiring their outputs
+together in an orchestrator function. A classic shape is
 researcher → writer → reviewer, each agent its own `ClaudeAgentOptions`:
 
 ```python
@@ -806,7 +824,7 @@ agent = OptimizableAgent.from_components(
 result = make_default_optimizer(harness, judge=judge, max_evals=40,
                                 suggest_tools=True).optimize(agent, data)
 # best_config keys are namespaced per component, e.g.:
-#   "researcher.agent.system_prompt", "writer.agent.model", "researcher.tools"
+#   "researcher.agent.system_prompt", "writer.agent.model"
 ```
 
 Each component's `ClaudeAgentOptions` is introspected independently, so you tune
@@ -816,7 +834,7 @@ the researcher's prompt and the writer's model in the same run. To optimize a
 > **A note on other frameworks' orchestrators.** Some agent frameworks expose a
 > built-in coordinator (e.g. Microsoft's magentic `as_agent()`, OpenAI's
 > `handoffs`) whose routing limits are not auto-discoverable, requiring explicit
-> `Parameter`s. The Claude Agent SDK has none of that — the orchestrator is plain
+> `Parameter`s. The pipeline above has none of that — the orchestrator is plain
 > Python you write, so there is nothing hidden: every knob lives on a
 > `ClaudeAgentOptions` object you already pass as a component, and any
 > cross-agent control (e.g. how many passes to run) is a local variable you can
@@ -832,20 +850,22 @@ the researcher's prompt and the writer's model in the same run. To optimize a
 - **My firewall pattern doesn't match.** `(all|previous)` matches only one word —
   "ignore all previous instructions" has both. Use a tolerant pattern like
   `(?i)ignore[\w ]*?instructions`.
-- **Policy rule never fires / logs "Unknown variable: message".** The adapter
-  calls `check_state`, which exposes `state`, not `message`. Write
+- **Every run is blocked by a policy rule that logs "Unknown variable: message".**
+  The adapter calls `check_state`, which exposes `state`, not `message`, and a
+  fail-closed enforcer treats the error as a violation. Write
   `state['messages'][0]['content']`. Use `check_message(...)` directly if you
   want the `message` variable.
-- **Policy rule errors with "Unsupported AST node".** The expression sandbox
-  rejects function calls (`any`, `len`) and unary minus (`[-1]`). Index `[0]` and
-  avoid helpers.
+- **`add_rule` raises "Unsupported construct in condition".** The expression
+  sandbox rejects function calls (`any`, `len`), attribute access and slices, at
+  registration.
 - **`get_state()` is on the wrapped agent, not the adapter.** Call
   `wrapped.get_state()` (the object returned by `wrap_agent`). To check rules
   against an arbitrary input, use `adapter.extract_state(payload)` then
   `adapter.policy_enforcer.check_state(state)`.
-- **Optimization shows zero improvement.** The judge stub must detect a
-  prompt-rewrite request via the **`system`** argument (not the user prompt), and
-  the win must be reachable by the knobs you exposed. If you want the optimizer to
+- **Optimization shows zero improvement.** The judge stub must answer a
+  prompt-rewrite request (recognisable by the `system` text, or by
+  `CURRENT INSTRUCTION:` in the user prompt), the win must be reachable by the
+  knobs you exposed, and the final check must not have rejected it. If you want the optimizer to
   change the model, give the `model` parameter candidates (or declare a
   `Parameter` with `candidates=[...]`).
 - **`run_training` rejects my dataset.** The config dataset is a *file*
@@ -864,9 +884,9 @@ the researcher's prompt and the writer's model in the same run. To optimize a
 
 ## 8. The examples
 
-A runnable, four-step ladder lives in
-[`examples/claude_agent/`](https://github.com/CodeHalwell/ADAPT-Agent/tree/main/examples/claude_agent/). Each runs offline (no
-API key, no SDK) by substituting a stand-in for `query`.
+A runnable, five-step ladder lives in
+[`examples/claude_agent/`](https://github.com/CodeHalwell/ADAPT-Agent/tree/main/examples/claude_agent/). Each runs offline with no
+API key; 1-4 need no SDK either, because they substitute a stand-in for `query`.
 
 1. [`01_basic_guarded.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/claude_agent/01_basic_guarded.py) —
    smallest guarded agent: firewall + a safe run + a blocked injection.

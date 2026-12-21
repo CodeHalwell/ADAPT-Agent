@@ -44,15 +44,15 @@ python examples/microsoft_agent_framework/04_magentic_team_and_training.py
 
 Each script prints what it ran, what passed, what
 was blocked and why (the `SecurityBlockedError` threat labels), and exits 0. The
-optimization examples print an `OptimizationResult` line such as
-`baseline=0.200, best=0.900, ..., significant=False (p=0.0625, n=4)`: the gain is
-applied, but on a handful of rows no outcome can pass the paired significance
-test, so `improved` stays `False` -- use a larger golden set for a real verdict.
+optimization examples print the baseline and best scores and the improvement. On
+a handful of rows no outcome can pass the paired significance test, so
+`result.improved` stays `False` -- use a larger golden set for a real verdict.
 
 ## Which settings can I tune?
 
-`introspect(agent)` discovers instructions (`PROMPT`), sampling options such as
-`temperature` (`HYPERPARAM`) and tools (`TOOL`). Pass a built workflow or its
+`introspect(agent)` discovers instructions (`PROMPT`), the model (`MODEL`),
+sampling options such as `temperature` (`HYPERPARAM`), tools (`TOOL`) and skills
+(`SKILL`). Pass a built workflow or its
 `as_agent()` wrapper to `OptimizableAgent.from_agent` to tune the participants.
 Example 4 registers the participants separately so its explicit `ROUTING`
 parameter can rebuild the graph without losing their bindings.

@@ -111,7 +111,8 @@ that MAF installs as one indivisible unit (it refuses to install part of a
 bundle). It takes the same controls as every ADAPT-Agent binding -- `gate`,
 `firewall`, `defense`, `policy_enforcer`, `block_on_violation`, `agent_id`,
 `tool_policy` -- plus `on_tool_violation`, `approvals`, `screen_output`,
-`screen_model_calls`, `buffer_streams` and `observer`. Pass `gate=` to share one
+`screen_model_calls`, `buffer_streams`, `observer`, `operation` (the run span's
+name, §3.11), `trusted_roles` and `max_scan_seconds`. Pass `gate=` to share one
 configured `GovernanceGate` across several agents; each binding's `agent_id`
 still names the agent in errors and spans.
 
@@ -252,8 +253,9 @@ files = MCPStdioTool(
 ```
 
 - `allowed_tools` -- the server's tools the policy does not refuse. MAF matches
-  exact names, so glob patterns need `tool_names=`; without them the helper
-  raises rather than return a filter that filters nothing.
+  exact names, so glob patterns, and a `deny` list with no `allow`, need
+  `tool_names=`; without it the helper raises rather than return a filter that
+  filters nothing.
 - `approval_mode` -- a callable MAF evaluates per discovered tool:
   `"always_require"` for tools the policy sends for approval.
 - `sampling_approval_callback` -- only with `gate=`: approves a server's
@@ -276,7 +278,7 @@ violated, so the state each hook builds is deliberate:
 |------|----------------------------------|
 | agent layer (once per run) | `messages` (the caller's new messages), `context` (`{}`), and every key of the run's `AgentSession.state` |
 | function layer (tool-scoped rules) | `tool` (`{"name", "arguments"}`), `messages` (`[]`), `context`, and every key of `AgentSession.state` |
-| chat layer | policy is not evaluated (content screening only), so a `warn`/`log` rule does not re-fire on every tool step |
+| chat layer | policy is not evaluated (content screening only), so a `warn` rule does not re-fire on every tool step |
 
 Keep a trust score or account flag in the session:
 
@@ -469,9 +471,10 @@ see example 2.
 ### 6.1 What gets introspected for an `Agent`
 
 `detect(agent)` returns `"microsoft_agent_framework"` and `introspect(agent)`
-returns the agent's tunable parameters: its instructions (`PROMPT`), sampling
-options such as `temperature` from `default_options` (`HYPERPARAM`), and its
-`tools` (`TOOL`, with drop-one ablation candidates).
+returns the agent's tunable parameters: its instructions (`PROMPT`), its model
+(`MODEL`), sampling options such as `temperature` from `default_options`
+(`HYPERPARAM`), its `tools` (`TOOL`, with drop-one ablation candidates) and its
+`skills` (`SKILL`), where it has them.
 
 ```python
 from adapt_agent.optimization.introspection import detect, introspect
@@ -495,11 +498,11 @@ async def _ask(q):
 target = OptimizableAgent.from_agent(agent, runner=lambda q: asyncio.run(_ask(q)),
                                      component_name="capital_expert")
 data = GoldenDataset.from_list([{"input": "What is the capital of France?", "expected": "Paris"}])
-judge = LLMJudge(my_completion_fn)               # any str -> str callable, or a provider
+judge = LLMJudge(my_completion_fn)               # any (prompt, system=None) -> str, or a provider
 harness = EvaluationHarness(metrics=[exact_match(), judge.as_metric("quality")],
                             primary_metric="exact_match")
 result = CoordinateAscentOptimizer(harness, judge=judge, seed=0).optimize(target, data)
-result.best_config                                # applied in place
+result.best_config                                # applied in place unless the final check rejects it
 ```
 
 `make_default_optimizer(...)` runs the full pipeline (few-shot, prompts,
