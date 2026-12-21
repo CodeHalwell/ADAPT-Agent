@@ -1879,8 +1879,7 @@ class Optimizer:
                 else None
             )
         except BaseException:
-            # The run never started: leave no budget (with its clock already
-            # running) or half-opened state for the next call to inherit.
+            # The run never started: leave no running budget or half-open state for the next call.
             self._end_run()
             raise
         self._trial_rows = []
@@ -1956,8 +1955,7 @@ class Optimizer:
         kept, family, untracked = self._selection_family(incumbent, challenger, exclude)
         best = [challenger[i] - incumbent[i] for i in kept]  # type: ignore[operator]
         if not family:
-            # No candidate's rows are known (a custom strategy that records
-            # trials its own way): fall back to dividing the level.
+            # No candidate's rows are known (a custom strategy's own trials): divide the level.
             alpha_used = self.alpha / n_comparisons
             sentence = (
                 f" The search compared {n_comparisons} candidate configurations on these rows, "
@@ -2430,8 +2428,7 @@ class Optimizer:
     ) -> tuple[list[float | None] | None, list[float | None] | None]:
         """``(untuned rows, tuned rows)`` for one held-out fold; leaves the baseline applied."""
         if not config:
-            # The search found nothing on this fold's training rows: what it
-            # would ship *is* the untuned agent, so every delta is zero.
+            # Nothing found on this fold: it would ship the untuned agent, so every delta is zero.
             if baseline_rows is None:
                 return None, None
             rows = [baseline_rows[i] for i in test_indices]
@@ -2695,7 +2692,19 @@ class Optimizer:
 
         An explicit but empty ``val_dataset`` is an error rather than "no
         validation": treating it as absent would switch the gate off without a
-        word, and the caller plainly meant to have one.
+        word, and the caller plainly meant to have one. One that shares inputs
+        with the training rows is refused while the gate is on: the gate
+        refuses any result checked on inputs the search saw, so the whole
+        search would be spent for nothing.
+
+        Without one, a hold-out too small to have power is not split off: with
+        ten rows only a 50-point gain can be confirmed. Searching the whole set
+        and correcting the training verdict for the candidates tried keeps more
+        power *and* the false-positive rate; what it cannot do is catch a
+        candidate fitted to these rows, and the result says so. When one input
+        fills so much of the set that no grouped split keeps repeats apart, the
+        plain split is used: it overlaps, and the gate then refuses to call
+        anything verified on it.
         """
         self._holdout_note = ""
         if val_dataset is not None:
@@ -2706,8 +2715,6 @@ class Optimizer:
                 )
             shared = dataset.overlap(val_dataset) if self.validation_gate else []
             if shared:
-                # The gate refuses any result checked on inputs the search saw,
-                # so the whole search would be spent for nothing.
                 raise ValueError(
                     f"{len(shared)} of the {len(val_dataset)} val_dataset rows have an input "
                     "that is also in the training rows, so the validation gate could not "
@@ -2724,11 +2731,6 @@ class Optimizer:
         if n_holdout < floor or len(dataset) - n_holdout < floor:
             return dataset, None, False
         if not self._holdout_has_power(n_holdout):
-            # A hold-out this small rejects most real gains: with ten rows only
-            # a 50-point one can be confirmed. Searching the whole set and
-            # correcting the training verdict for the candidates tried keeps
-            # more power *and* the false-positive rate; what it cannot do is
-            # catch a candidate fitted to these rows, and the result says so.
             mde = min_detectable_effect(n_holdout, self.alpha)
             self._holdout_note = (
                 f"No automatic hold-out: {fraction:.0%} of {len(dataset)} rows is {n_holdout}, "
@@ -2742,9 +2744,6 @@ class Optimizer:
             return dataset, None, False
         train, holdout = dataset.split(1.0 - fraction, seed=self._stat_seed, group_by=input_of)
         if min(len(train), len(holdout)) < floor:
-            # One input fills so much of the set that no split keeps repeats
-            # apart. The plain split overlaps, and the validation gate then
-            # refuses to call anything verified on it.
             train, holdout = dataset.split(1.0 - fraction, seed=self._stat_seed)
         logger.info(
             "[%s] no val_dataset given: holding out %d of %d rows for the final check",
@@ -2935,9 +2934,7 @@ class Optimizer:
         dataset: GoldenDataset,
     ) -> EvaluationReport:
         """A fresh, uncached pass of ``snapshot`` + ``config`` (re-run once if throttled)."""
-        target.restore(snapshot)
-        if config:
-            target.apply(config)
+        apply_over(target, snapshot, config)
         return self._evaluate_validation(target, dataset)
 
     def _paired_passes(
@@ -3395,9 +3392,7 @@ class Optimizer:
         of a non-deterministic target is only a measurement if it is a new
         draw, and a cached one would make every "repeat" the same sample.
         """
-        target.restore(self._current_baseline)
-        if config:
-            target.apply(config)
+        apply_over(target, self._current_baseline, config)
         if fresh:
             return self._evaluate_pass(target, dataset)
         cached = self._cached_report(target, dataset)
@@ -3463,7 +3458,12 @@ class Optimizer:
         config: dict[str, Any],
         dataset: GoldenDataset,
     ) -> tuple[list[EvaluationReport], list[float | None] | None, list[float | None] | None]:
-        """``(challenger reports, incumbent rows, challenger rows)`` for one trial."""
+        """``(challenger reports, incumbent rows, challenger rows)`` for one trial.
+
+        A candidate about to win on one measurement that does not reproduce it
+        was a single lucky draw: its cached report is dropped, and this trial
+        and every later one are measured with repeats.
+        """
         if not self._fresh_measurements():
             report = self._eval_config(target, config, dataset)
             incumbent = getattr(state, "best_rows", None)
@@ -3477,10 +3477,6 @@ class Optimizer:
             assert challenger is not None
             if again_rows is None or not rows_differ(challenger, again_rows):
                 return [report], incumbent, challenger
-            # The candidate that was about to win on one measurement does not
-            # reproduce it. Its recorded report is a single draw, so drop it
-            # from the cache and measure this trial -- and every later one --
-            # with repeats.
             self._switch_to_repeats(challenger, again_rows, "a candidate that was about to win")
             self._forget_report(target, dataset)
         repeats = self._repeats()
@@ -3533,11 +3529,8 @@ class Optimizer:
             error=f"{type(exc).__name__}: {exc}",
         )
         state.history.append(trial)
-        # Back to a known state: the incumbent. If even that cannot be written
-        # the run cannot continue honestly, and the restore raises.
-        target.restore(self._current_baseline)
-        if state.best_config:
-            target.apply(state.best_config)
+        # Back to the incumbent; if even that cannot be written the run cannot go on, so it raises.
+        apply_over(target, self._current_baseline, state.best_config)
         self._announce(trial)
         return False
 
@@ -3721,8 +3714,7 @@ class Optimizer:
         full-dataset pass. Only complete reports are ever cached, so the
         re-run-on-incomplete path below always operates on fresh evaluations.
         """
-        # The run's first baseline is the untuned agent; later ones (a
-        # pipeline stage's, a fold's) start from something already measured.
+        # Only the run's first baseline is the untuned agent; a stage's or a fold's was measured.
         first = getattr(self, "_baseline_stats", None) is None
         cached = self._cached_report(target, dataset)
         if cached is not None:
@@ -3928,9 +3920,7 @@ class Optimizer:
             state.best_rows = rows
         self._announce(trial)
         if self.verbose:
-            # Position out of the run's budget plus wall-clock elapsed time --
-            # not just the score -- so a long run distinguishes "still
-            # working" from "hung" without an external progress indicator.
+            # Budget position and elapsed time tell a run still working from one that hung.
             logger.info(
                 "[%s] trial %d/%d score=%.4f %s (%.1fs elapsed)",
                 self.strategy_name,
@@ -4918,7 +4908,9 @@ def make_default_optimizer(
     leaves unused (an agent with no few-shot knob, say) goes to the stages
     after it. The grid stage sweeps knob by knob when the full product does
     not fit its share, so no model, hyperparameter or routing knob is silently
-    left untried.
+    left untried. Its ``max_configs`` is the overall budget: the stage's real
+    limit is the allowance the pipeline hands it (its share plus what earlier
+    stages left).
 
     ``suggest_tools`` controls whether the pipeline records advisory new-tool/skill
     recommendations: ``None`` (default) auto-enables it whenever a ``judge`` is
@@ -4943,8 +4935,6 @@ def make_default_optimizer(
     per_stage = max(5, max_evals // 4)
     common: dict[str, Any] = {"seed": seed, "judge": judge, "verbose": verbose}
     if proposer_judge is not None:
-        # A separate judge for critique + rewriting, so the model that writes a
-        # candidate prompt is not the one that marks it.
         common["proposer_judge"] = proposer_judge
     if min_improvement is not None:
         common["min_improvement"] = min_improvement
@@ -4974,10 +4964,6 @@ def make_default_optimizer(
             kinds=(ParameterKind.PROMPT,),
             **common,
         ),
-        # `max_configs` is the overall budget: the stage's real limit is the
-        # allowance the pipeline hands it (its share plus what earlier stages
-        # left), and past that the grid sweeps knob by knob rather than
-        # truncating.
         GridSearchOptimizer(harness, max_evals=per_stage, max_configs=max_evals, **common),
         CoordinateAscentOptimizer(
             harness,
@@ -5582,8 +5568,7 @@ class _Checkpoint:
         self.path = Path(path)
         self._evaluations: dict[str, dict[str, Any]] = {}
         self.resumable = 0
-        #: Whether a stored evaluation has been re-measured and found to
-        #: reproduce in this run (nothing to verify in a fresh file).
+        #: Whether a stored evaluation was re-measured and reproduced in this run.
         self.verified = False
         #: The stored evaluation being re-measured: ``(key, report)``.
         self.pending: tuple[str | None, EvaluationReport] | None = None
@@ -5592,8 +5577,7 @@ class _Checkpoint:
             text = self.path.read_text(encoding="utf-8")
             self.load_entries(text, fingerprint)
             if text and not text.endswith("\n"):
-                # The last run died mid-line. Close that line so the next
-                # record does not become part of it.
+                # The last run died mid-line: close it so the next record does not join it.
                 with self.path.open("a", encoding="utf-8") as handle:
                     handle.write("\n")
             self.resumable = len(self._evaluations)
@@ -5782,8 +5766,7 @@ def code_identity(code: types.CodeType) -> list[Any]:
     ]
 
 
-#: Code flags that change how a call binds its arguments or what it returns.
-#: Not the others: a ``from __future__`` import, say, changes no score.
+#: Flags that change how a call binds its arguments or what it returns (``__future__`` ones do not).
 _CALLING_FLAGS = (
     inspect.CO_VARARGS
     | inspect.CO_VARKEYWORDS
