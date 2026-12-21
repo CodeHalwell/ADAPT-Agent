@@ -200,6 +200,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     sub-agent that can read untrusted content ends its group as well.
     `RunResult.taint_level` and `taint_sources`, and the run log's records
     (a failed run's included), report it by tool name only.
+  - **Session stores, state and forks.** `FileStore(directory)` (one JSON file
+    per key, written atomically, owner-only, refusing a key whose path passes
+    through a link) and `SQLiteStore(path)` (one table, standard library only)
+    keep records as `MemoryStore` does. `agent.session(store=..., key=...)` and
+    `Session.open()` open a session kept in a store, which saves it after each
+    successful run; if that save fails the session does not move on and
+    `SessionSaveError` is raised. `session.state` is a JSON-only dict saved
+    with the session: policy rules read a copy as `state['session_state']`,
+    and tools read and write it as `RunContext.state`, kept only when the run
+    succeeds. `session.fork(at=...)` copies the conversation up to a number of
+    messages, refusing a point between a tool call and its answer, and keeps
+    the hidden text marks, the state and the whole conversation's taint.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
   `arespond()` take a conversation and tool specs and return a
   `ModelResponse`, implemented for `AnthropicProvider`, `OpenAIProvider`,

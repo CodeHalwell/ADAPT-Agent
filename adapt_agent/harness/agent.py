@@ -35,6 +35,7 @@ from adapt_agent.harness.run_context import RunContext
 from adapt_agent.harness.runlog import RunLog
 from adapt_agent.harness.session import Session
 from adapt_agent.harness.skills import LOAD_SKILL, SkillSource, as_skills, skill_tool, skills_prompt
+from adapt_agent.harness.stores import Store
 from adapt_agent.harness.subagents import (
     AgentTool,
     agent_tool,
@@ -521,10 +522,39 @@ class Agent:
         """
         return loop.stream(self, input_data, messages_from_dicts(history), deps=deps)
 
-    def session(self, *, messages: Iterable[Message | Mapping[str, Any]] = ()) -> Session:
+    def session(
+        self,
+        *,
+        messages: Iterable[Message | Mapping[str, Any]] = (),
+        state: Mapping[str, Any] | None = None,
+        store: Store | None = None,
+        key: str | None = None,
+    ) -> Session:
         """A :class:`~adapt_agent.harness.session.Session`: a conversation
-        with this agent that carries on from run to run."""
-        return Session(self, messages=messages)
+        with this agent that carries on from run to run.
+
+        Args:
+            messages: The conversation so far, for a new session.
+            state: The session's state to start with (see
+                :attr:`Session.state <adapt_agent.harness.session.Session.state>`).
+            store: Keep the session in this store, under ``key``: the session
+                the store holds there is opened (a new one if it holds none),
+                and it is saved after each successful run. Same as
+                :meth:`Session.open <adapt_agent.harness.session.Session.open>`.
+                A session in a store starts from what the store holds, so
+                ``messages`` and ``state`` cannot be given with it.
+            key: The session's key in ``store``.
+        """
+        if store is None and key is None:
+            return Session(self, messages=messages, state=state)
+        if store is None or key is None:
+            raise TypeError("a session in a store needs both store= and key=")
+        if list(messages) or state is not None:
+            raise TypeError(
+                "a session in a store starts from what the store holds: open it, then "
+                "change its state"
+            )
+        return Session.open(store, key, self)
 
     def as_tool(self, name: str | None = None, description: str | None = None) -> AgentTool:
         """This agent as a tool another agent can use: a sub-agent.

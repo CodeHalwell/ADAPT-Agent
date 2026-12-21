@@ -29,6 +29,9 @@ exception to "hooks are given copies". For the same reason they are never
 recorded: they stay out of the transcript, :meth:`RunResult.to_record()
 <adapt_agent.harness.result.RunResult.to_record>`, the events a stream yields,
 a saved session, the state the gate's policy rules read and the trace.
+
+A session's state reaches tools the same way, as :attr:`RunContext.state`:
+see :class:`~adapt_agent.harness.session.Session`.
 """
 
 from __future__ import annotations
@@ -62,6 +65,16 @@ class RunContext(Generic[DepsT]):
         usage: The tokens the run has used so far (a copy).
         cost_usd: What they cost so far, or ``None`` when no price is known
             for the model.
+        state: The run's state, by reference, as ``deps`` are: in a
+            :class:`~adapt_agent.harness.session.Session`'s run, a working
+            copy of :attr:`Session.state
+            <adapt_agent.harness.session.Session.state>`, which the session
+            takes on when the run succeeds (and drops when it raises); outside
+            a session, an empty dict that ends with the run. A sub-agent's run
+            uses its parent's. A tool may read and write it, and the gate's
+            checks that follow see what it wrote (``state["session_state"]``).
+            Only what JSON holds: anything else ends the run with
+            ``TypeError``. Left out of the ``repr``.
     """
 
     deps: DepsT = dataclasses.field(repr=False)
@@ -70,6 +83,7 @@ class RunContext(Generic[DepsT]):
     turn: int
     usage: TokenUsage
     cost_usd: float | None
+    state: dict[str, Any] = dataclasses.field(default_factory=dict, repr=False)
 
 
 def is_run_context(annotation: Any) -> bool:

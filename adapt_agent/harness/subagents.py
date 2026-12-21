@@ -163,6 +163,9 @@ class ParentRun:
         observer: The parent run's observer, or ``None``.
         span_id: The id of the parent's ``execute_tool`` span for the call,
             or ``None`` without an observer.
+        state: The parent run's state, by reference: the child's checks and
+            tools use the same one (see
+            :attr:`RunContext.state <adapt_agent.harness.run_context.RunContext.state>`).
     """
 
     agent: str
@@ -175,6 +178,7 @@ class ParentRun:
     gate: GovernanceGate
     observer: Any
     span_id: str | None
+    state: dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
 def _outside_a_run(input: str) -> str:
