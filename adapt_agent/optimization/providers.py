@@ -1227,12 +1227,7 @@ class AnthropicProvider(ModelProvider):
                 raise ImportError(
                     "AnthropicProvider requires the 'anthropic' package: " "pip install anthropic"
                 ) from exc
-            kwargs: dict[str, Any] = {"api_key": self._api_key}
-            if self._sdk_max_retries is not None:
-                kwargs["max_retries"] = self._sdk_max_retries
-            if self.timeout is not None:
-                kwargs["timeout"] = self.timeout
-            client = anthropic.Anthropic(**kwargs)
+            client = anthropic.Anthropic(**self._client_kwargs())
             require_anthropic_credentials(client)
             self._client = client
         return self._client
@@ -1247,41 +1242,41 @@ class AnthropicProvider(ModelProvider):
         if self._async_client is None and not self._client_injected:
             import anthropic  # lazy
 
-            kwargs: dict[str, Any] = {"api_key": self._api_key}
-            if self._sdk_max_retries is not None:
-                kwargs["max_retries"] = self._sdk_max_retries
-            if self.timeout is not None:
-                kwargs["timeout"] = self.timeout
-            async_client = anthropic.AsyncAnthropic(**kwargs)
+            async_client = anthropic.AsyncAnthropic(**self._client_kwargs())
             require_anthropic_credentials(async_client)
             self._async_client = async_client
         return self._async_client
+
+    def _client_kwargs(self) -> dict[str, Any]:
+        """The keywords both SDK clients are built with."""
+        kwargs: dict[str, Any] = {"api_key": self._api_key}
+        if self._sdk_max_retries is not None:
+            kwargs["max_retries"] = self._sdk_max_retries
+        if self.timeout is not None:
+            kwargs["timeout"] = self.timeout
+        return kwargs
 
     async def acomplete(self, prompt: str, **overrides: Any) -> str:
         client = self._get_async_client()
         if client is None:
             return await super().acomplete(prompt, **overrides)
         acreate = client.messages.create
-        cfg = self._resolved(overrides)
-        kwargs: dict[str, Any] = {
-            "model": self.model,
-            "max_tokens": cfg["max_tokens"],
-            "messages": [{"role": "user", "content": prompt}],
-            **self._sampling(overrides, acreate),
-        }
-        if cfg["system"]:
-            kwargs["system"] = cfg["system"]
+        kwargs = self._prompt_kwargs(acreate, prompt, overrides)
         try:
             message = await self._acall_remembering(acreate, kwargs)
         except ValueError as exc:
-            if "streaming is required" not in str(exc).lower():
+            if not streaming_required(exc):
                 raise
             return await super().acomplete(prompt, **overrides)  # the sync path streams
         return self._finish(message)
 
     def _request(self, prompt: str, overrides: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
-        cfg = self._resolved(overrides)
         create = self._get_client().messages.create
+        return create, self._prompt_kwargs(create, prompt, overrides)
+
+    def _prompt_kwargs(self, create: Any, prompt: str, overrides: dict[str, Any]) -> dict[str, Any]:
+        """The ``messages.create`` keywords that send ``prompt`` as one user turn."""
+        cfg = self._resolved(overrides)
         kwargs: dict[str, Any] = {
             "model": self.model,
             "max_tokens": cfg["max_tokens"],
@@ -1290,7 +1285,7 @@ class AnthropicProvider(ModelProvider):
         }
         if cfg["system"]:
             kwargs["system"] = cfg["system"]
-        return create, kwargs
+        return kwargs
 
     def complete(self, prompt: str, **overrides: Any) -> str:
         create, kwargs = self._request(prompt, overrides)
@@ -1318,7 +1313,7 @@ class AnthropicProvider(ModelProvider):
         try:
             return self._call_remembering(create, kwargs)
         except ValueError as exc:
-            if "streaming is required" not in str(exc).lower():
+            if not streaming_required(exc):
                 raise
             stream = getattr(
                 api if api is not None else self._get_client().messages, "stream", None
@@ -1334,11 +1329,7 @@ class AnthropicProvider(ModelProvider):
 
     def _finish(self, message: Any) -> str:
         """Check the stop reason, record usage, and return the text."""
-        usage = getattr(message, "usage", None)
-        if usage is not None:
-            self._record_usage(
-                getattr(usage, "input_tokens", 0), getattr(usage, "output_tokens", 0)
-            )
+        self._record_reported(getattr(message, "usage", None), _IO_TOKENS)
         stop = getattr(message, "stop_reason", None)
         text = join_text_blocks(getattr(message, "content", message))
         if stop == "refusal":
@@ -1408,7 +1399,7 @@ class AnthropicProvider(ModelProvider):
         try:
             message = await self._acall_remembering(acreate, kwargs)
         except ValueError as exc:
-            if "streaming is required" not in str(exc).lower():
+            if not streaming_required(exc):
                 raise
             # The sync path streams; run it on a worker thread.
             return await super().arespond(messages, tools=tools, system=system, **settings)
@@ -1543,12 +1534,20 @@ class OpenAIProvider(ModelProvider):
             else configure_sdk_timeout(configure_sdk_retries(client, sdk_max_retries), self.timeout)
         )
 
-    def _client_kwargs(self) -> dict[str, Any]:
+    def _sdk_options(self) -> dict[str, Any]:
+        """The SDK's own retry count and timeout, where set."""
         kwargs: dict[str, Any] = {}
         if self._sdk_max_retries is not None:
             kwargs["max_retries"] = self._sdk_max_retries
         if self.timeout is not None:
             kwargs["timeout"] = self.timeout
+        return kwargs
+
+    def _client_kwargs(self) -> dict[str, Any]:
+        """The keywords both SDK clients are built with."""
+        kwargs: dict[str, Any] = {"api_key": self._api_key, **self._sdk_options()}
+        if self._base_url:
+            kwargs["base_url"] = self._base_url
         return kwargs
 
     def _require_api_key(self) -> None:
@@ -1570,10 +1569,7 @@ class OpenAIProvider(ModelProvider):
                 raise ImportError(
                     "OpenAIProvider requires the 'openai' package: pip install openai"
                 ) from exc
-            kwargs: dict[str, Any] = {"api_key": self._api_key, **self._client_kwargs()}
-            if self._base_url:
-                kwargs["base_url"] = self._base_url
-            self._client = openai.OpenAI(**kwargs)
+            self._client = openai.OpenAI(**self._client_kwargs())
         return self._client
 
     def _get_async_client(self) -> Any:
@@ -1586,30 +1582,15 @@ class OpenAIProvider(ModelProvider):
         self._require_api_key()
         import openai  # lazy
 
-        kwargs: dict[str, Any] = {"api_key": self._api_key, **self._client_kwargs()}
-        if self._base_url:
-            kwargs["base_url"] = self._base_url
-        return openai.AsyncOpenAI(**kwargs)
+        return openai.AsyncOpenAI(**self._client_kwargs())
 
     async def acomplete(self, prompt: str, **overrides: Any) -> str:
         client = self._get_async_client()
         if client is None:
             return await super().acomplete(prompt, **overrides)
         acreate = client.chat.completions.create
-        cfg = self._resolved(overrides)
-        messages = []
-        if cfg["system"]:
-            messages.append({"role": "system", "content": cfg["system"]})
-        messages.append({"role": "user", "content": prompt})
-        kwargs: dict[str, Any] = {
-            "model": self.model,
-            "messages": messages,
-            self._token_key(acreate): cfg["max_tokens"],
-            **self._sampling(overrides, acreate),
-        }
-        response = await self._acall_remembering(
-            acreate, kwargs, token_keys=("max_completion_tokens", "max_tokens")
-        )
+        kwargs = self._prompt_kwargs(acreate, prompt, overrides)
+        response = await self._acall_remembering(acreate, kwargs, token_keys=_TOKEN_KEYS)
         return self._finish(response)
 
     def _token_key(self, create: Any) -> str:
@@ -1622,25 +1603,21 @@ class OpenAIProvider(ModelProvider):
         return "max_tokens"
 
     def _request(self, prompt: str, overrides: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
-        cfg = self._resolved(overrides)
         create = self._get_client().chat.completions.create
-        messages = []
-        if cfg["system"]:
-            messages.append({"role": "system", "content": cfg["system"]})
-        messages.append({"role": "user", "content": prompt})
-        kwargs: dict[str, Any] = {
+        return create, self._prompt_kwargs(create, prompt, overrides)
+
+    def _prompt_kwargs(self, create: Any, prompt: str, overrides: dict[str, Any]) -> dict[str, Any]:
+        """The ``chat.completions.create`` keywords that send ``prompt`` as one user turn."""
+        cfg = self._resolved(overrides)
+        return {
             "model": self.model,
-            "messages": messages,
+            "messages": prompt_messages(prompt, cfg["system"]),
             self._token_key(create): cfg["max_tokens"],
             **self._sampling(overrides, create),
         }
-        return create, kwargs
 
     def _send(self, create: Any, kwargs: dict[str, Any]) -> str:
-        response = self._call_remembering(
-            create, kwargs, token_keys=("max_completion_tokens", "max_tokens")
-        )
-        return self._finish(response)
+        return self._finish(self._call_remembering(create, kwargs, token_keys=_TOKEN_KEYS))
 
     def complete(self, prompt: str, **overrides: Any) -> str:
         create, kwargs = self._request(prompt, overrides)
@@ -1660,11 +1637,7 @@ class OpenAIProvider(ModelProvider):
 
     def _finish(self, response: Any) -> str:
         """Check the finish reason, record usage, and return the text."""
-        usage = getattr(response, "usage", None)
-        if usage is not None:
-            self._record_usage(
-                getattr(usage, "prompt_tokens", 0), getattr(usage, "completion_tokens", 0)
-            )
+        self._record_reported(getattr(response, "usage", None), _CHAT_TOKENS)
         choice = response.choices[0]
         finish = getattr(choice, "finish_reason", None)
         message = choice.message
@@ -1693,8 +1666,7 @@ class OpenAIProvider(ModelProvider):
                 partial_text=content if isinstance(content, str) else "",
             )
         if content is None or (isinstance(content, str) and not content.strip()):
-            # Blank is empty too: "" graded by a judge is a non-answer scored
-            # as an answer.
+            # Blank is empty too: a judge would score "" as an answer.
             raise self._response_error(
                 EmptyResponseError, f"returned no text (finish_reason={finish})", stop_reason=finish
             )
@@ -1718,9 +1690,7 @@ class OpenAIProvider(ModelProvider):
         """
         create = self._get_client().chat.completions.create
         kwargs, model = self._respond_request(create, messages, tools, system, settings)
-        response = self._call_remembering(
-            create, kwargs, token_keys=("max_completion_tokens", "max_tokens")
-        )
+        response = self._call_remembering(create, kwargs, token_keys=_TOKEN_KEYS)
         return self._parse_response(response, model)
 
     async def arespond(
@@ -1736,16 +1706,12 @@ class OpenAIProvider(ModelProvider):
             return await super().arespond(messages, tools=tools, system=system, **settings)
         acreate = client.chat.completions.create
         kwargs, model = self._respond_request(acreate, messages, tools, system, settings)
-        response = await self._acall_remembering(
-            acreate, kwargs, token_keys=("max_completion_tokens", "max_tokens")
-        )
+        response = await self._acall_remembering(acreate, kwargs, token_keys=_TOKEN_KEYS)
         return self._parse_response(response, model)
 
     def tunable_settings(self) -> list[SettingSpec]:
         """``temperature``, unless the model rejects sampling parameters."""
-        if self._sampling_rejected or model_rejects_sampling(self.model):
-            return []
-        return [SettingSpec("temperature", bounds=(0.0, min(1.0, self.max_temperature)))]
+        return self._temperature_settings(min(1.0, self.max_temperature))
 
     def _respond_request(
         self,
@@ -1834,33 +1800,30 @@ class AzureOpenAIProvider(OpenAIProvider):
         self._azure_endpoint = azure_endpoint or os.environ.get("AZURE_OPENAI_ENDPOINT")
         self._api_version = api_version or os.environ.get("OPENAI_API_VERSION")
 
+    def _client_kwargs(self) -> dict[str, Any]:
+        """The keywords both SDK clients are built with."""
+        kwargs: dict[str, Any] = {
+            "api_key": self._api_key,
+            "api_version": self._api_version,
+            **self._sdk_options(),
+        }
+        if self._azure_endpoint:
+            kwargs["azure_endpoint"] = self._azure_endpoint
+        return kwargs
+
     def _get_client(self) -> Any:
         if self._client is None:
             try:
                 import openai  # lazy
             except ImportError as exc:  # pragma: no cover
                 raise ImportError("AzureOpenAIProvider requires 'openai'") from exc
-            kwargs: dict[str, Any] = {
-                "api_key": self._api_key,
-                "api_version": self._api_version,
-                **self._client_kwargs(),
-            }
-            if self._azure_endpoint:
-                kwargs["azure_endpoint"] = self._azure_endpoint
-            self._client = openai.AzureOpenAI(**kwargs)
+            self._client = openai.AzureOpenAI(**self._client_kwargs())
         return self._client
 
     def _build_async_client(self) -> Any:
         import openai  # lazy
 
-        kwargs: dict[str, Any] = {
-            "api_key": self._api_key,
-            "api_version": self._api_version,
-            **self._client_kwargs(),
-        }
-        if self._azure_endpoint:
-            kwargs["azure_endpoint"] = self._azure_endpoint
-        return openai.AsyncAzureOpenAI(**kwargs)
+        return openai.AsyncAzureOpenAI(**self._client_kwargs())
 
 
 class _OpenAICompatibleProvider(OpenAIProvider):
@@ -2274,10 +2237,7 @@ class GeminiProvider(ModelProvider):
         config: dict[str, Any] = {"max_output_tokens": cfg["max_tokens"]}
         if cfg["system"]:
             config["system_instruction"] = cfg["system"]
-        if "temperature" in sampling:
-            config["temperature"] = sampling["temperature"]
-        if "top_p" in sampling:
-            config["top_p"] = sampling["top_p"]
+        config.update(sampling)
         return config
 
     def complete(self, prompt: str, **overrides: Any) -> str:
@@ -2611,22 +2571,14 @@ class MistralProvider(ModelProvider):
         cfg = self._resolved(overrides)
         sampling = self._sampling(overrides)
         client = self._get_client()
-        messages = []
-        if cfg["system"]:
-            messages.append({"role": "system", "content": cfg["system"]})
-        messages.append({"role": "user", "content": prompt})
         kwargs: dict[str, Any] = {
             "model": self.model,
-            "messages": messages,
+            "messages": prompt_messages(prompt, cfg["system"]),
             "max_tokens": cfg["max_tokens"],
             **sampling,
         }
         response = self._call_remembering(client.chat.complete, kwargs)
-        usage = getattr(response, "usage", None)
-        if usage is not None:
-            self._record_usage(
-                getattr(usage, "prompt_tokens", 0), getattr(usage, "completion_tokens", 0)
-            )
+        self._record_reported(getattr(response, "usage", None), _CHAT_TOKENS)
         choice = response.choices[0]
         content = getattr(choice.message, "content", None)
         # A reasoning model returns a list of chunks; only the text ones are the answer.
@@ -2693,9 +2645,7 @@ class MistralProvider(ModelProvider):
         Not ``effort``: which Mistral models take ``reasoning_effort`` is not
         something this module knows, and a guess would fail every call.
         """
-        if self._sampling_rejected or model_rejects_sampling(self.model):
-            return []
-        return [SettingSpec("temperature", bounds=(0.0, min(1.0, self.max_temperature)))]
+        return self._temperature_settings(min(1.0, self.max_temperature))
 
     def _respond_request(
         self,
@@ -2822,26 +2772,19 @@ class CohereProvider(ModelProvider):
         cfg = self._resolved(overrides)
         sampling = self._sampling(overrides)
         client = self._get_client()
-        messages = []
-        if cfg["system"]:
-            messages.append({"role": "system", "content": cfg["system"]})
-        messages.append({"role": "user", "content": prompt})
         kwargs: dict[str, Any] = {
             "model": self.model,
-            "messages": messages,
+            "messages": prompt_messages(prompt, cfg["system"]),
             "max_tokens": cfg["max_tokens"],
             **sampling,
         }
         response = self._call_remembering(client.chat, kwargs)
         tokens = getattr(getattr(response, "usage", None), "tokens", None)
-        if tokens is not None:
-            self._record_usage(
-                getattr(tokens, "input_tokens", 0), getattr(tokens, "output_tokens", 0)
-            )
-        finish = getattr(response, "finish_reason", None)
+        self._record_reported(tokens, _IO_TOKENS)
+        finish = cohere_finish(response)
         return self._checked_text(
             join_text_blocks(getattr(response.message, "content", "") or ""),
-            finish if isinstance(finish, str) else enum_name(finish),
+            finish,
             truncated=("max_tokens",),
             failed=("error", "timeout"),
         )
@@ -2892,9 +2835,7 @@ class CohereProvider(ModelProvider):
 
     def tunable_settings(self) -> list[SettingSpec]:
         """``temperature``, unless the API has rejected sampling parameters."""
-        if self._sampling_rejected or model_rejects_sampling(self.model):
-            return []
-        return [SettingSpec("temperature", bounds=(0.0, self.max_temperature))]
+        return self._temperature_settings(self.max_temperature)
 
     def _respond_request(
         self,
@@ -3363,9 +3304,7 @@ class BedrockProvider(ModelProvider):
         levels = bedrock_effort_levels(self.model)
         if levels:
             return [SettingSpec("effort", candidates=levels)]
-        if self._sampling_rejected or model_rejects_sampling(self.model):
-            return []
-        return [SettingSpec("temperature", bounds=(0.0, self.max_temperature))]
+        return self._temperature_settings(self.max_temperature)
 
     def _respond_request(
         self,
@@ -3514,19 +3453,12 @@ class HuggingFaceProvider(ModelProvider):
         cfg = self._resolved(overrides)
         client = self._get_client()
         sampling = self._sampling(overrides, client.chat_completion)
-        messages = []
-        if cfg["system"]:
-            messages.append({"role": "system", "content": cfg["system"]})
-        messages.append({"role": "user", "content": prompt})
+        messages = prompt_messages(prompt, cfg["system"])
         kwargs: dict[str, Any] = {"model": self.model, "max_tokens": cfg["max_tokens"], **sampling}
         response = self._call_remembering(
             lambda **kw: client.chat_completion(messages, **kw), kwargs
         )
-        usage = getattr(response, "usage", None)
-        if usage is not None:
-            self._record_usage(
-                getattr(usage, "prompt_tokens", 0), getattr(usage, "completion_tokens", 0)
-            )
+        self._record_reported(getattr(response, "usage", None), _CHAT_TOKENS)
         choice = response.choices[0]
         return self._checked_text(
             getattr(choice.message, "content", None),
@@ -3580,9 +3512,7 @@ class HuggingFaceProvider(ModelProvider):
 
     def tunable_settings(self) -> list[SettingSpec]:
         """``temperature``, unless the model rejects sampling parameters."""
-        if self._sampling_rejected or model_rejects_sampling(self.model):
-            return []
-        return [SettingSpec("temperature", bounds=(0.0, min(1.0, self.max_temperature)))]
+        return self._temperature_settings(min(1.0, self.max_temperature))
 
     def _respond_request(
         self,
@@ -3986,6 +3916,8 @@ _CHAT_TOKENS = ("prompt_tokens", "completion_tokens")
 
 #: Where the Messages and Responses APIs, and Cohere, keep them.
 _IO_TOKENS = ("input_tokens", "output_tokens")
+#: The names an OpenAI-style output-token limit goes by, either of which may be rejected.
+_TOKEN_KEYS = ("max_completion_tokens", "max_tokens")
 
 #: Anthropic stop reasons, normalised (see ``adapt_agent.core.messages.StopReason``).
 _ANTHROPIC_STOP_REASONS: dict[str, str] = {
@@ -4070,6 +4002,11 @@ def anthropic_messages_api(client: Any, settings: Mapping[str, Any]) -> Any:
         if api is not None:
             return api
     return client.messages
+
+
+def streaming_required(exc: Exception) -> bool:
+    """Whether the anthropic SDK refused a request as too long to send without streaming."""
+    return "streaming is required" in str(exc).lower()
 
 
 def beta_names(value: Any) -> list[str]:
