@@ -605,6 +605,7 @@ few-shot text, so the part that stays the same from run to run comes first.
 | `budget` | The run spent its [budget](#budgets). The tool calls in the reply that spent it were answered without running. |
 | `pause_turn` | The provider paused more than `max_pause_turns` times in a row (default 5). Shorter pauses are resumed automatically. |
 | `invalid_output` | The agent has an `output_type`, and no answer was accepted within `output_retries` retries (see [typed output](#typed-output)). |
+| `handoff` | A step of a [handoff](#composition) handed the conversation to another agent with a `transfer_to_<agent>` call. Any later calls in that turn were answered without running. |
 | `error` | In a [run log](#run-logs) only: the run raised, so there is no `RunResult`. |
 
 A turn cut off by the token limit or the context window raises
@@ -1399,6 +1400,167 @@ that is answered as not run.
 
 ---
 
+## Composition
+
+Four runners put several harness agents together and run them as one:
+
+- `sequence(a, b, c)` runs the agents in turn, each on the answer of the one
+  before it (a typed answer as its JSON text). It stops at the first agent
+  that does not finish.
+- `parallel(a, b, join=...)` runs the agents at once, each on its own copy of
+  the input, then joins their answers. `join` is a function of the answers
+  (a `{agent name: answer}` dict, in the order given) that returns text; or
+  an `Agent`, run last with that dict as its input; or `None`, the default,
+  for the dict as JSON text. If an agent does not finish, nothing is joined;
+  if one raises, the others are cancelled and the error is raised.
+- `loop(a, max_iterations=..., until=...)` runs one agent again and again,
+  each round on the previous round's answer, until `until(answer)` is true,
+  the agent calls `exit_loop`, or `max_iterations` rounds have run.
+  `max_iterations` is required.
+- `handoff(a, to=[b, c])` runs `a`, offering it a `transfer_to_b` and a
+  `transfer_to_c` tool. Once a transfer passes the gate, `a`'s run ends and
+  the agent it names carries the conversation on.
+
+`sequence`, `parallel` and `handoff` are in `adapt_agent.harness`; `loop` is
+in `adapt_agent.harness.composition`, as `adapt_agent.harness.loop` is the
+module that runs an agent.
+
+```python
+from adapt_agent.harness import Agent, Budget, ScriptedProvider, handoff, parallel, sequence
+from adapt_agent.harness.composition import loop
+from adapt_agent.harness.testing import call_tool, reply, tool_calls
+
+researcher = Agent(name="researcher", model=ScriptedProvider([reply("Five working days.")]))
+writer = Agent(
+    name="writer",
+    model=ScriptedProvider([reply("Your refund will arrive within five working days.")]),
+)
+pipeline = sequence(researcher, writer, name="answer", budget=Budget(tokens=10_000))
+result = pipeline.run("When will I get my money back?")
+
+print(result.output)  # Your refund will arrive within five working days.
+print(writer.provider.requests[0].messages[-1].text)  # Five working days.
+print([step.agent for step in result.steps])  # ['researcher', 'writer']
+
+pros = Agent(name="pros", model=ScriptedProvider([reply("It is cheaper.")]))
+cons = Agent(name="cons", model=ScriptedProvider([reply("It is slower.")]))
+debate = parallel(pros, cons, join=lambda answers: " ".join(answers.values()))
+print(debate.run("Should we switch?").output)  # It is cheaper. It is slower.
+
+editor_model = ScriptedProvider(
+    [reply("A first draft."), tool_calls(call_tool("exit_loop")), reply("A polished draft.")]
+)
+editor = Agent(
+    name="editor",
+    model=editor_model,
+    system_prompt="Improve the text. Call exit_loop once it needs no more work.",
+)
+polish = loop(editor, max_iterations=4, name="polish")
+result = polish.run("a rough draft")
+print(result.output, len(result.steps))  # A polished draft. 2
+
+triage_model = ScriptedProvider([tool_calls(call_tool("transfer_to_billing"))])
+triage = Agent(name="triage", model=triage_model, system_prompt="Route the customer.")
+billing = Agent(name="billing", model=ScriptedProvider([reply("I have refunded order 1.")]))
+sales = Agent(name="sales", model=ScriptedProvider([]))
+desk = handoff(triage, to=[billing, sales], name="desk")
+result = desk.run("Please refund order 1.")
+
+print(triage_model.requests[0].tool_names)  # ['transfer_to_billing', 'transfer_to_sales']
+print(result.output)  # I have refunded order 1.
+print([(step.agent, step.stop_reason) for step in result.steps])
+# [('triage', 'handoff'), ('billing', 'end_turn')]
+```
+
+Each runner takes `name=` (the composition's own name, which its agents'
+names must differ from, as must each other's) and the options an `Agent`
+takes under the same names: `budget=`, `max_seconds=`, `gate=`, `approve=`
+and `observer=`. A composition has `run`, `arun` and `parameters`.
+
+A composition's run is governed and measured as one, on the same footing as a
+[sub-agent's](#sub-agents):
+
+- **The gate.** Each step is an ordinary run of its agent, with every
+  checkpoint in place, under its agent's own gate and name, so each verdict
+  says which agent decided. A step whose agent was given no gate runs under
+  the composition's `gate=`. What a step reads from another step is its
+  input, so its gate's input check screens it.
+- **Approvals.** An `ask` in a step goes to its agent's approver, or to the
+  composition's `approve=` when the agent was given none. `approve=False` on
+  an agent keeps it refusing.
+- **Spend and time.** Every step's tokens and cost, its sub-agents' included,
+  are added to the composition's as they are spent. The composition's
+  `budget=` and `max_seconds=` bound every step as it runs, on top of each
+  agent's own, and the composition stops between steps once either is
+  reached. A cost budget needs a price for every model any step can answer
+  with.
+- **Taint.** A step that reads another step's answer starts with that step's
+  [taint](#taint-tracking), since the model that wrote it read what that step
+  read: the next step in a sequence, the next round of a loop, a parallel's
+  join agent (with every branch's taint) and a handoff's target. The
+  composition's result names every source any step read.
+- **Tracing.** With an observer, the composition has one trace, and each
+  step's `invoke_agent` trace sits under it. A step whose agent has no
+  observer of its own uses the composition's.
+- **Deps** go to every step, by reference, and are never recorded.
+
+`transfer_to_<agent>` and `exit_loop` are tool calls, so the gate's tool-call
+check sees them like any other: a `ToolPolicy` can deny one (an allowlist has
+to name it), an `ask` goes to the approver, and each shows in the trajectory
+and the verdicts. A refused call is answered as refused, and the agent carries
+on. One that passes is handled by the loop, as a typed answer's
+`final_result` is, and never run as a tool. A transfer ends the agent's run
+with `stop_reason="handoff"`, and any later calls in that turn are answered as
+not run. `exit_loop` is answered, the round carries on to its answer, and no
+further round runs.
+
+A handoff's target is given the conversation so far as one text input: the
+user's input, then each agent's text, its tool calls and what they returned,
+less what the gate kept from view (a refused call shows by name only). Text
+only, so it is valid for any provider, whatever tools the target has. With
+`max_handoffs=1`, the default, only the first agent hands off; a higher bound
+lets a target hand on to another target, never back to the first agent, until
+the bound is reached. `descriptions={"billing": "..."}` says what each
+transfer tool is for.
+
+The result is a `CompositionResult`, a `RunResult` with two more fields:
+`steps`, each step's own `RunResult` in the order they ran, and `kind`. Its
+`output`, `data`, `model` and `messages` are the last step's (after a join
+function, `output` is the function's text, which the composition's gate
+screens with its output check, and `data` and `messages` are empty). Its
+`stop_reason` is the last step's, or `budget` or `timeout` when the
+composition's own limit stopped it between steps. Its `trajectory`,
+`decisions`, `usage` and `cost_usd` cover every step, in order, and `agent` is
+the composition's name. It scores with `evaluate_agent` and the extractors
+like any run's result, and `evaluate_agent(composition, rows, deps=...)`
+passes the deps to every run.
+
+`parameters()` lists each step's parameters (`<agent>.*`) and the
+composition's own: `<name>.max_iterations` (an integer hyperparameter) and
+`<name>.exit_loop.description` for a loop, and
+`<name>.transfer_to_<agent>.description` for a handoff. Each is bound to the
+live object, so a config applies to it:
+
+```python
+from adapt_agent.harness import Agent, ScriptedProvider
+from adapt_agent.harness.composition import loop
+from adapt_agent.harness.testing import reply
+from adapt_agent.optimization import OptimizableAgent
+
+editor = Agent(name="editor", model=ScriptedProvider(lambda request: reply("Better.")))
+polish = loop(editor, max_iterations=2, name="polish")
+target = OptimizableAgent(polish.run, parameters=polish.parameters())
+target.apply({"polish.max_iterations": 3, "editor.system_prompt": "Tighten the prose."})
+print(len(polish.run("a draft").steps))  # 3
+```
+
+Tuning a whole composition in one call, as `agent.optimize()` tunes an agent,
+is not there yet. A composition's steps are agents, not other compositions.
+Compositions are not streamed, checkpointed or paused, and keep no run log of
+their own (each agent's run log records its runs).
+
+---
+
 ## Run logs
 
 A run log keeps a record of every run, to measure the agent in use and to
@@ -1806,6 +1968,8 @@ under the names their servers' allowlists give them) and its MCP servers
 the MCP tools that were loaded.
 A [sub-agent's](#sub-agents) run has its own `invoke_agent` trace, under the
 `execute_tool` span of the call that ran it.
+A [composition's](#composition) run has a `harness.composition` trace, with each
+step's `invoke_agent` trace under it and a `handoff` event for each handoff.
 The [OpenTelemetry bridge](observability.md#opentelemetry-bridge) exports them
 all with the GenAI semantic conventions' attributes (Gemini's calls are
 `generate_content` spans, as the conventions name them).

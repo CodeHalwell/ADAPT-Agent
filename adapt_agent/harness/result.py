@@ -24,6 +24,7 @@ RUN_STOP_REASONS = frozenset(
         "timeout",
         "budget",
         "invalid_output",
+        "handoff",
     }
 )
 
@@ -136,7 +137,9 @@ class RunResult:
             ``"budget"`` (the agent's :class:`~adapt_agent.harness.budget.Budget`
             was spent) or ``"pause_turn"`` (too many paused turns);
             ``"invalid_output"`` when no typed answer was accepted within the
-            agent's ``output_retries``.
+            agent's ``output_retries``; ``"handoff"`` for a step of a
+            :func:`~adapt_agent.harness.composition.handoff` that handed the
+            conversation to another agent.
         model: The model that answered (the last turn).
         run_id: A unique id for the run (also the trace id).
         duration_s: Wall-clock seconds.

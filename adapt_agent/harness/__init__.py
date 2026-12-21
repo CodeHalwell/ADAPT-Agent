@@ -35,6 +35,13 @@ same loop offline, from a script of model turns.
 from adapt_agent.core.messages import Message, ModelResponse, ToolSpec
 from adapt_agent.harness.agent import Agent, Approver
 from adapt_agent.harness.budget import Budget
+from adapt_agent.harness.composition import (
+    Composition,
+    CompositionResult,
+    handoff,
+    parallel,
+    sequence,
+)
 from adapt_agent.harness.context import ClearToolResults, ServerCompaction, Summarize
 from adapt_agent.harness.events import (
     Event,
@@ -66,6 +73,8 @@ __all__ = [
     "Approver",
     "Budget",
     "ClearToolResults",
+    "Composition",
+    "CompositionResult",
     "Event",
     "GateVerdict",
     "HookContext",
@@ -97,5 +106,8 @@ __all__ = [
     "ToolSpec",
     "ToolStarted",
     "TuningReport",
+    "handoff",
+    "parallel",
+    "sequence",
     "tool",
 ]

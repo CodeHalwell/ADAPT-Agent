@@ -198,6 +198,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     taint and passes its own back once the parent's gate passes its answer,
     so the parent's rules see what its sub-agents read; a call to a
     sub-agent that can read untrusted content ends its group as well.
+  - **Composition** (`sequence`, `parallel`, `handoff`, and `loop` from
+    `adapt_agent.harness.composition`): several harness agents run as one.
+    A sequence gives each agent the answer of the one before; a parallel runs
+    its agents at once and joins their answers with a function or one more
+    agent; a loop runs one agent on its own answer until a rule holds, it
+    calls `exit_loop`, or `max_iterations` rounds have run; a handoff's first
+    agent may pass the conversation on by calling `transfer_to_<agent>`, which
+    ends its run with the new stop reason `handoff`. Each step passes its own
+    agent's gate under its own name, or the composition's when it has none,
+    with asks going to the composition's approver when it has none of its own;
+    the control tools are checked by the gate like any call. Every step's
+    spend counts against the composition's budget and time limit as it is
+    spent, a step that reads another's answer starts with its taint, and each
+    step's trace sits under the composition's. The result, a
+    `CompositionResult`, holds each step's own result and scores like any
+    run's, and `parameters()` lists every step's parameters with the
+    composition's own (`<name>.max_iterations`,
+    `<name>.transfer_to_<agent>.description`).
     `RunResult.taint_level` and `taint_sources`, and the run log's records
     (a failed run's included), report it by tool name only.
 - **Tool calling on model providers.** `ModelProvider.respond()` and
