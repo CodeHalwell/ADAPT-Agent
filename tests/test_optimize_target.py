@@ -91,8 +91,7 @@ def test_from_agent_falls_back_to_framework_runner_for_openai_shaped_agent(monke
     target = OptimizableAgent.from_agent(agent, name="solo")
     # Driven via the delegated runner, with the final output extracted to text.
     assert target.run("q") == "You answer. -> q"
-    # Introspection still sees the framework object's knobs (namespaced under
-    # the component name from_agent registered the object as).
+    # Introspection still sees its knobs, namespaced under the component name from_agent gave it.
     assert any(p.name == "agent.solo_agent.instructions" for p in target.parameters)
 
 
@@ -115,8 +114,7 @@ def test_from_components_infers_runner_when_one_runnable():
 
 
 def test_from_components_infers_runner_from_plain_callable():
-    # The single runnable component is a bare callable (exercises the
-    # callable branch of is_runnable / resolve_runner).
+    # The single runnable component is a bare callable: the callable branch of is_runnable.
     def fn(x):
         return f"fn:{x}"
 
@@ -151,9 +149,7 @@ def test_from_components_explicit_runner_overrides_inference():
 
 
 def test_declared_param_collides_with_introspected_raises():
-    # Build a fake framework object the CrewAI introspector recognises: it needs
-    # an ``agents`` list and a ``kickoff`` method. Each agent contributes
-    # parameters namespaced under the component name.
+    # The CrewAI introspector recognises an ``agents`` list with a ``kickoff`` method.
     class FakeAgent:
         def __init__(self):
             self.role = "Researcher"
@@ -168,8 +164,7 @@ def test_declared_param_collides_with_introspected_raises():
             return x
 
     crew = FakeCrew()
-    # ``kickoff`` is not a runner shape resolve_runner recognises, so supply an
-    # explicit runner; we only care about the introspected parameters here.
+    # An explicit runner, since only the introspected parameters matter here.
     introspected = OptimizableAgent.from_agent(crew, runner=crew.kickoff, component_name="crew")
     names = {p.name for p in introspected.parameters}
     assert names, "expected the CrewAI-like introspector to find parameters"
@@ -249,8 +244,7 @@ def test_exclude_resolves_two_knobs_on_one_storage():
     )
     assert {introspected_role_name, "crew.role_alias"} <= {p.name for p in duplicated.parameters}
 
-    # With exclude: the introspected duplicate is gone; the hand-bound knob
-    # remains the only way to tune this storage, and it still works.
+    # With exclude the introspected duplicate is gone, and the hand-bound knob still works.
     fixed = OptimizableAgent.from_agent(
         crew,
         runner=crew.kickoff,
@@ -541,8 +535,7 @@ def test_add_tool_parameter_drop_one_candidates(monkeypatch):
 
 
 def test_add_tool_parameter_skill_kind_and_fallback(monkeypatch):
-    # When the helper is unavailable, fall back to the full set as a single
-    # candidate; the parameter is still well-formed.
+    # Without the helper, the full set is the single candidate and the parameter is well-formed.
     import adapt_agent.optimization.introspection as introspection
 
     monkeypatch.delattr(introspection, "tool_subset_candidates", raising=False)
@@ -614,8 +607,7 @@ def test_wrap_components():
 
 
 def test_wrap_components_with_callable_target_as_runner():
-    # When components are given and target is callable but no runner, the
-    # callable target becomes the runner.
+    # With components but no runner, a callable target becomes the runner.
     target = wrap(lambda x: f"fn:{x}", components={"data": {"k": "v"}})
     assert target.run("z") == "fn:z"
 
@@ -672,11 +664,12 @@ def test_wrap_agent_path_forwards_replace():
 
 
 def test_wrap_callable_path_forwards_replace():
-    # from_callable has no components to introspect, so the only way to
-    # exercise collision handling here is two same-named declared parameters
-    # in one list. Sequential add() means the second collides with the first
-    # already in the space -- confirming replace=True actually reaches
-    # OptimizableAgent.from_callable rather than being silently dropped by wrap.
+    """``replace=True`` reaches ``OptimizableAgent.from_callable`` and is not dropped by wrap.
+
+    ``from_callable`` has no components to introspect, so the collision is
+    two same-named declared parameters in one list: added in turn, the
+    second collides with the first.
+    """
     p = Parameter(name="agent.knob", kind=ParameterKind.HYPERPARAM, value=1)
     other = Parameter(name="agent.knob", kind=ParameterKind.HYPERPARAM, value=2)
     with pytest.raises(ValueError):

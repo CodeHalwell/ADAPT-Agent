@@ -224,8 +224,7 @@ def test_adk_runner_awaits_async_session_creation():
 
 @pytest.mark.parametrize("asynchronous", [True, False])
 def test_adk_runner_creates_sessions_inside_a_running_loop(asynchronous):
-    # A notebook cell or an async web handler: the calling thread is already
-    # running a loop, where the async session API cannot be run to completion.
+    # A notebook cell or async handler: a loop is running, so the async session API can't finish.
     import asyncio
 
     fake = _FakeRunner(asynchronous_sessions=asynchronous)
@@ -458,11 +457,7 @@ def test_claude_agent_runner_without_sdk_raises_helpful_error():
         claude_agent_runner(object())
 
 
-# -- framework_runner delegation -------------------------------------------------
-#
-# Objects that are not runnable on their own (no run method, not callable) are
-# delegated by detected framework instead of raising TypeError. Loader helpers
-# are monkeypatched so no SDK is needed.
+# -- framework_runner delegation: what it cannot run goes by its detected framework --
 
 
 class _FakeOpenAIAgent:
@@ -521,8 +516,7 @@ def test_framework_runner_delegates_bare_adk_agent_to_adk_runner():
         instruction = "hi"
         sub_agents: list = []
 
-    # Reaching adk_runner's install-hint error (rather than TypeError) proves
-    # the bare agent was routed to the ADK driving machinery.
+    # adk_runner's install-hint error, not TypeError, proves the bare agent was routed to ADK.
     with pytest.raises(ImportError, match="google-adk"):
         framework_runner(BareAdkAgent())
 
@@ -533,14 +527,15 @@ def test_framework_runner_still_raises_for_unrunnable_unknown_objects():
 
 
 # -- a real Google ADK agent ----------------------------------------------------
-#
-# ADK 2.x ``LlmAgent`` inherits ``BaseNode.run(*, ctx, node_input)``. The generic
-# run-method probe used to grab it and fail on the first call, so the delegation
-# to ``adk_runner`` was never reached. The stub test above fakes an agent with no
-# ``run`` at all, so it could not see this.
 
 
 def real_adk_agent():
+    """A real ADK 2.x ``LlmAgent``, which inherits ``BaseNode.run(*, ctx, node_input)``.
+
+    The generic run-method probe used to grab that and fail on the first
+    call, so the delegation to ``adk_runner`` was never reached. The stub
+    test above fakes an agent with no ``run`` at all, so it could not see this.
+    """
     pytest.importorskip("google.adk")
     pytest.importorskip("google.genai")
     from google.adk.agents import LlmAgent

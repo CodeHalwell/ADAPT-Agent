@@ -91,15 +91,10 @@ class OptimizableAgent:
         # Introspected parameters first (stable, framework-derived names) ...
         for param in introspect_components(self.components):
             space.add(param)
-        # ... minus any the caller wants dropped before anything else sees them
-        # (a name absent from the space -- introspection changed, or never
-        # found it -- is not an error: excluding a knob that turned out not to
-        # exist is a no-op, not a mistake).
+        # ... minus any excluded; excluding a knob that turned out not to exist is a no-op ...
         for excluded_name in exclude or ():
             space.remove(excluded_name)
-        # ... then explicit declarations (allowed to add knobs frameworks miss,
-        # and -- with replace=True -- to override how an introspected one is
-        # read/written without renaming it).
+        # ... then declared ones, which may add knobs or, with replace=True, override one.
         for param in parameters or []:
             if param.name in space and not replace:
                 raise ValueError(
@@ -292,12 +287,10 @@ class OptimizableAgent:
 
                 candidates = tool_subset_candidates(tools)
             except ImportError:
-                # Helper not available yet; fall back to the full set as the
-                # single candidate so the parameter is still well-formed.
+                # No helper: the full set is the sole candidate, so the parameter stays well-formed.
                 candidates = [tools]
             if not candidates:
-                # ``tool_subset_candidates`` returns [] for <2 tools; keep the
-                # current set as the sole candidate.
+                # ``tool_subset_candidates`` returns [] for fewer than two tools; keep the set.
                 candidates = [tools]
 
         param = Parameter(
@@ -382,8 +375,7 @@ def default_agent_runner(agent: Any) -> Callable[[Any], Any]:
     if delegated_framework(agent) is not None:
         return framework_runner(agent)
     kind = detect(agent)
-    # A LangChain runnable that is not a graph (an LCEL chain, a chat model) is
-    # detected as "langgraph" for its tunable prompts, but runs as it always did.
+    # An LCEL chain or chat model is detected as "langgraph" too, but runs as it always did.
     if kind == "microsoft_agent_framework" or (kind == "langgraph" and is_compiled_graph(agent)):
         return framework_runner(agent, output_extractor=None)
     return resolve_runner(agent)
@@ -394,9 +386,7 @@ def is_runnable(obj: Any) -> bool:
 
     if callable(obj) or delegated_framework(obj) is not None:
         return True
-    # Recognize the same entrypoints as ``resolve_runner`` (framework-native run
-    # methods + the governed ``execute``) so a single framework component can be
-    # inferred as the runner.
+    # The entry points resolve_runner recognises, so one framework component can be the runner.
     return any(callable(getattr(obj, name, None)) for name in (*_RUN_METHOD_NAMES, "execute"))
 
 
@@ -431,8 +421,7 @@ def wrap(
             if given
         ]
         if ignored:
-            # Dropping them silently meant `optimize(target, parameters=[...])`
-            # searched the target's *old* space and reported on that.
+            # Silently dropped, optimize(target, parameters=[...]) searched the old space instead.
             warnings.warn(
                 f"wrap()/optimize() received {', '.join(ignored)}= together with an existing "
                 "OptimizableAgent; they are IGNORED because its runner and search space are "

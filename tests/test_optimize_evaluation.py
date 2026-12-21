@@ -404,8 +404,7 @@ def test_report_failures_specific_metric_and_errors_included():
 
     h = EvaluationHarness([echo_match(), const_metric("always", 1.0)])
     report = h.evaluate(runner, dataset())
-    # On 'always' metric nothing is below threshold, but the errored example
-    # is always included.
+    # Nothing is below threshold on 'always', but the errored example is always included.
     fails = report.failures(metric="always")
     assert len(fails) == 1
     assert fails[0].error is not None
@@ -537,14 +536,15 @@ def test_harness_output_extractor_applies_per_example_checks():
 
 
 # -- renaming a metric carries everything it holds -----------------------------
-#
-# The mapping form renames each entry after its key. Both places that do it
-# used to rebuild the metric from a hand-written list of fields, and that list
-# went stale twice: `structural` once, then `on_error` the round it was added.
 
 
 def test_renaming_carries_every_field_a_metric_has() -> None:
     """Exhaustive by construction, so a field added later is covered too.
+
+    The mapping form renames each entry after its key. Both places that do it
+    used to rebuild the metric from a hand-written list of fields, and that
+    list went stale twice: ``structural`` once, then ``on_error`` the round it
+    was added.
 
     Comparing the whole instance dict rather than naming the fields is the
     point: a list of fields in the test would go stale exactly as the list in
@@ -611,10 +611,6 @@ def test_a_renamed_judge_metric_scores_its_own_fallback() -> None:
 
 
 # -- a fallback belongs to the failure, not to the wrapper around it -----------
-#
-# `checks` routes each row to the scorer that row declares, so the harness only
-# ever holds the dispatcher, whose `on_error` says nothing about the metric
-# that actually raised.
 
 
 def always_raises(output, expected):
@@ -622,6 +618,11 @@ def always_raises(output, expected):
 
 
 def test_checks_carries_the_dispatched_metrics_fallback() -> None:
+    """``checks`` routes each row to the scorer that row declares.
+
+    The harness only ever holds the dispatcher, whose ``on_error`` says
+    nothing about the metric that actually raised.
+    """
     from adapt_agent.optimization.metrics import checks
     from adapt_agent.optimization.retry import RetryPolicy
 

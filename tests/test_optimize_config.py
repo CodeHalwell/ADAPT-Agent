@@ -26,9 +26,7 @@ def write(path, text):
     return str(path)
 
 
-# --------------------------------------------------------------------------- #
-# parsing & validation                                                        #
-# --------------------------------------------------------------------------- #
+# -- parsing and validation --
 
 
 def test_parse_minimal_config():
@@ -121,9 +119,7 @@ def test_load_missing_file():
         load_training_config("/no/such/file.yaml")
 
 
-# --------------------------------------------------------------------------- #
-# temperature clamping (the headline error-handling requirement)              #
-# --------------------------------------------------------------------------- #
+# -- temperature clamping (the headline error-handling requirement) --
 
 
 def test_temperature_bounds_clamped_with_default_max(caplog):
@@ -188,9 +184,7 @@ def test_bounds_low_gt_high_rejected():
         validate_bounds(spec)
 
 
-# --------------------------------------------------------------------------- #
-# object resolution & parameter binding                                       #
-# --------------------------------------------------------------------------- #
+# -- object resolution and parameter binding --
 
 
 def test_resolve_object_and_factory():
@@ -229,9 +223,7 @@ def test_build_parameter_unknown_component():
         build_parameter(spec, {})
 
 
-# --------------------------------------------------------------------------- #
-# end-to-end run (offline, no judge)                                          #
-# --------------------------------------------------------------------------- #
+# -- end-to-end run (offline, no judge) --
 
 
 def test_run_training_end_to_end(tmp_path, monkeypatch):
