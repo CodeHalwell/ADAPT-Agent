@@ -444,6 +444,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which can quote the call's arguments. It now gives the class name, as model
   call spans and traces do. Pass `record_error_messages=True` to keep the
   message.
+- **`adapt evaluate` and `adapt optimize` stop before calling the agent when
+  the judge cannot grade**, because its SDK or key is missing. They print the
+  error and exit `1`, as `docs/cli.md` says. `optimize` used to run the whole
+  search with nothing scored and exit `0`; `evaluate` and `calibrate` exited
+  `4`, so CI that looks for `4` in that case needs changing.
 
 ## [0.8.0] - 2026-12-12
 

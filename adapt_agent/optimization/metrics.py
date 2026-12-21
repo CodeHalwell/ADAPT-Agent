@@ -1055,16 +1055,31 @@ def levenshtein_ratio() -> Metric:
     return Metric("levenshtein_ratio", fn)
 
 
+def declared_checks(metadata: dict[str, Any]) -> list[Any] | None:
+    """The check specifications a row's metadata, or one of its turns, declares."""
+    spec = metadata.get("check", metadata.get("checks"))
+    if spec is None:
+        return None
+    return list(spec) if isinstance(spec, (list, tuple)) else [spec]
+
+
+def asks_for_judge(example: Any) -> bool:
+    """Whether :func:`checks` sends this row, or one of its turns, to the judge."""
+    return any(
+        is_judge_check(spec)
+        for metadata in (example.metadata, *(example.turns or ()))
+        for spec in declared_checks(metadata) or ()
+    )
+
+
 def row_checks(
     example: Any, default: Metric | None, judge: Metric | None, cache: dict[Any, Metric]
 ) -> list[Metric]:
-    meta = getattr(example, "metadata", None) or {}
-    spec = meta.get("check", meta.get("checks"))
-    if spec is None:
+    items = declared_checks(getattr(example, "metadata", None) or {})
+    if items is None:
         if default is None:
             raise ValueError("example declares no check and checks(default=None) was set")
         return [default]
-    items = spec if isinstance(spec, (list, tuple)) else [spec]
     if not items:
         raise ValueError("example declares an empty check list")
     return [resolve_check(item, judge, cache, untrusted=True) for item in items]
@@ -1131,6 +1146,11 @@ def checks(
 
 
 _JUDGE_CHECK_NAMES = ("judge", "llm_judge")
+
+
+def is_judge_check(spec: Any) -> bool:
+    name = (spec.get("name") or spec.get("check")) if isinstance(spec, dict) else spec
+    return name in _JUDGE_CHECK_NAMES
 
 
 def mark_untrusted_pattern(name: str, params: dict[str, Any]) -> None:

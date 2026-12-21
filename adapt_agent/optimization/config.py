@@ -93,7 +93,7 @@ from typing import Any
 
 from adapt_agent.optimization import providers as _providers
 from adapt_agent.optimization.dataset import GoldenDataset
-from adapt_agent.optimization.evals import choose_extractor
+from adapt_agent.optimization.evals import choose_extractor, preflight_judge
 from adapt_agent.optimization.evaluation import EvaluationHarness
 from adapt_agent.optimization.introspection import detect
 from adapt_agent.optimization.metrics import (
@@ -1524,15 +1524,13 @@ def training_limits(config: TrainingConfig, limits: dict[str, Any]) -> TrainingC
 
 def training_harness(config: TrainingConfig) -> tuple[EvaluationHarness, Any]:
     judge = build_judge(config.judge)
-    check_ready = getattr(judge, "check_ready", None)
-    if callable(check_ready):
-        try:
-            check_ready()
-        except Exception as exc:  # noqa: BLE001 - reported as a config problem
-            raise TrainingConfigError(
-                f"judge provider {config.judge.provider if config.judge else ''!r} "
-                f"cannot be used: {type(exc).__name__}: {exc}"
-            ) from exc
+    try:
+        preflight_judge(judge)
+    except Exception as exc:  # noqa: BLE001 - reported as a config problem
+        raise TrainingConfigError(
+            f"judge provider {config.judge.provider if config.judge else ''!r} "
+            f"cannot be used: {type(exc).__name__}: {exc}"
+        ) from exc
     harness = build_harness(config, judge)
     if config.optimizer.timeout is not None:
         harness.timeout = config.optimizer.timeout

@@ -1663,11 +1663,13 @@ def run_calibration(args: Any) -> Any:
     if args.output:
         check_writable_path(args.output, "--output", (".json",))
     from adapt_agent.optimization.calibration import calibrate_judge, load_labelled_rows
+    from adapt_agent.optimization.evals import preflight_judge
 
     rows = load_labelled_rows(args.labels_file)
     if not rows:
         raise ValueError(f"{args.labels_file!r} has no rows; nothing to calibrate")
     judge = build_judge(args.judge, args.judge_model, **options)
+    preflight_judge(judge)
     return calibrate_judge(judge, rows, threshold=args.threshold, criteria=args.criteria)
 
 
@@ -2016,6 +2018,8 @@ def run_evaluation(args: Any) -> tuple[Any, dict[str, float], Any]:
     without ``--baseline``.
     """
     from adapt_agent.optimization import EvaluationHarness, reporting
+    from adapt_agent.optimization.evals import preflight_judge
+    from adapt_agent.optimization.metrics import asks_for_judge
 
     for flag, given in (
         ("--fail-on-regression", args.fail_on_regression),
@@ -2034,6 +2038,8 @@ def run_evaluation(args: Any) -> tuple[Any, dict[str, float], Any]:
     metrics, primary = build_metrics(args.metric, judge, args.primary)
     thresholds = parse_fail_under(args.fail_under, [m.name for m in metrics])
     baseline = reporting.load_results(args.baseline) if args.baseline else None
+    if any(metric.name == "judge" for metric in metrics) or any(map(asks_for_judge, dataset)):
+        preflight_judge(judge)
     harness = EvaluationHarness(
         metrics, primary_metric=primary, output_extractor=output_extractor(args)
     )
@@ -2574,6 +2580,7 @@ def print_optimization(result: Any, title: str) -> None:
 def cmd_optimize(args: Any) -> int:
     """Optimize an agent against a golden dataset."""
     from adapt_agent.optimization import EvaluationHarness
+    from adapt_agent.optimization.evals import preflight_judge
 
     try:
         # Values before paths: checking a path creates its directory; a refused run leaves none.
@@ -2588,6 +2595,7 @@ def cmd_optimize(args: Any) -> int:
         val_dataset = load_dataset(args.val_data) if args.val_data else None
         judge = build_judge(args.judge, args.judge_model, **judge_options(args))
         metrics, primary = build_metrics(args.metric, judge, args.primary)
+        preflight_judge(judge)
         harness = EvaluationHarness(
             metrics,
             primary_metric=primary,
