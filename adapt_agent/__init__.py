@@ -6,7 +6,6 @@ A comprehensive library for LLM agent optimization and security.
 
 __version__ = "0.8.0"
 
-# Core exports
 # Framework adapters
 from adapt_agent.adapters import BaseAdapter
 
