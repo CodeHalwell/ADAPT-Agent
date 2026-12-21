@@ -51,7 +51,7 @@ ExtractorPredicate = Callable[[Any], bool]
 #: Unwraps one layer of a recognised value; ``None`` means "could not unwrap".
 ExtractorFn = Callable[[Any], Any]
 
-#: Unwrap depth: room for real nesting (state, messages, message, parts, text), and an end to cycles.
+#: Unwrap depth: enough for real nesting (state, messages, message, parts, text); stops cycles.
 _MAX_DEPTH = 8
 
 #: Conventional mapping keys carrying the final output, tried in order.
@@ -1409,7 +1409,7 @@ def walk_tool_calls_mapping(
 
 
 def record_mapping_block(value: Mapping[Any, Any], b: _TrajectoryBuilder) -> bool:
-    """A call or result written as a mapping: an Anthropic block, a Responses item, a tool message."""
+    """A call or result as a mapping: an Anthropic block, a Responses item, a tool message."""
     kind = value.get("type")
     if kind in ("tool_use", "server_tool_use"):
         b.call(value.get("name"), value.get("input"), value.get("id"))
