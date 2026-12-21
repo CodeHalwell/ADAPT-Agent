@@ -570,8 +570,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-structured-fields",
         _GATE,
-        "            if fields is not None:\n                before = len(texts)",
-        "            if False:\n                before = len(texts)",
+        "        if fields is None:\n            return False",
+        "        if True:\n            return False",
         "fields of a structured output are scanned",
         tests=_TESTS_GATE,
     ),
@@ -763,7 +763,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-opaque-object-clean",
         _GATE,
-        '            reasons.setdefault("opaque", None)',
+        '            self.reasons.setdefault("opaque", None)',
         "            pass",
         "an object that gives up no text but holds unread objects is not clean",
         tests=_TESTS_GATE,
@@ -771,8 +771,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-own-attributes-unread",
         _GATE,
-        "                if isinstance(inner, _PLAIN_VALUE_BASES):\n                    walk(inner, child)",
-        "                if isinstance(inner, _PLAIN_VALUE_BASES):\n                    pass",
+        "            if isinstance(inner, _PLAIN_VALUE_BASES):\n                self.walk(inner, depth)",
+        "            if isinstance(inner, _PLAIN_VALUE_BASES):\n                pass",
         "an object's own string attributes are scanned",
         tests=_TESTS_GATE,
     ),
@@ -1154,27 +1154,27 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-tool-policy-block-ignored",
         _GATE,
-        '                if rule_action == "block":\n'
-        '                    threats.append(f"policy:{violation}")\n'
-        "                    action = BLOCK\n",
-        '                if rule_action == "block":\n'
-        '                    threats.append(f"policy:{violation}")\n',
+        '            if rule_action == "block":\n'
+        '                threats.append(f"policy:{violation}")\n'
+        "                action = BLOCK\n",
+        '            if rule_action == "block":\n'
+        '                threats.append(f"policy:{violation}")\n',
         "a violated tool-scoped block rule blocks the call",
         tests=_TESTS_TOOLS,
     ),
     Mutant(
         "gate-tool-policy-approval-ignored",
         _GATE,
-        "                    if action != BLOCK:\n" "                        action = ASK",
-        "                    if False:\n                        action = ASK",
+        "                if action != BLOCK:\n" "                    action = ASK",
+        "                if False:\n                    action = ASK",
         "a violated require_approval rule asks",
         tests=_TESTS_TOOLS,
     ),
     Mutant(
         "gate-tool-ask-outranks-block",
         _GATE,
-        "                    if action != BLOCK:\n" "                        action = ASK",
-        "                    if True:\n                        action = ASK",
+        "                if action != BLOCK:\n" "                    action = ASK",
+        "                if True:\n                    action = ASK",
         "a block outranks an ask",
         tests=_TESTS_TOOLS,
     ),
@@ -1262,17 +1262,17 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-depth-silent",
         _GATE,
-        "        if depth > max_depth:\n"
-        '            reasons.setdefault("depth", None)\n'
+        "        if depth > self.max_depth:\n"
+        '            self.reasons.setdefault("depth", None)\n'
         "            return",
-        "        if depth > max_depth:\n            return",
+        "        if depth > self.max_depth:\n            return",
         "hitting the depth limit makes the walk incomplete",
         tests=_TESTS_GATE,
     ),
     Mutant(
         "gate-visited-set-removed",
         _GATE,
-        "        if key in seen:\n            return\n",
+        "        if key in self.seen:\n            return\n",
         "",
         "a cyclic payload is walked once, not forever",
         tests=_TESTS_GATE,
@@ -1280,7 +1280,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-node-budget-removed",
         _GATE,
-        "        if len(seen) > max_nodes:\n            raise _BudgetExhausted\n",
+        "        if len(self.seen) > self.max_nodes:\n            raise _BudgetExhausted\n",
         "",
         "the walk stops at its node budget",
         tests=_TESTS_GATE,
@@ -4228,8 +4228,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-nested-result-objects-unread",
         _GATE,
-        "                elif deep:\n                    walk(inner, child)",
-        "                elif deep:\n                    continue",
+        "            elif self.deep:\n                self.walk(inner, depth)",
+        "            elif self.deep:\n                continue",
         "a tool result's nested objects are read",
         tests=_TESTS_GATE,
     ),
