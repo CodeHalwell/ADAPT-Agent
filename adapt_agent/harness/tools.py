@@ -45,8 +45,8 @@ import math
 import re
 import types
 import typing
-from collections.abc import Callable, Mapping
-from typing import Any, Literal, TypeVar, Union, get_args, get_origin, overload
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from typing import Annotated, Any, Literal, TypeVar, Union, get_args, get_origin, overload
 
 from adapt_agent.core.messages import ToolSpec
 from adapt_agent.harness.run_context import RunContext, is_run_context
@@ -59,9 +59,7 @@ _TOOL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 #: Most argument errors reported for one call; the rest are summarised.
 _MAX_ERRORS = 8
 
-_UNION_TYPES: tuple[Any, ...] = (Union,)
-if hasattr(types, "UnionType"):  # Python 3.10+: ``int | None``
-    _UNION_TYPES = (Union, types.UnionType)
+_UNION_TYPES: tuple[Any, ...] = (Union, types.UnionType)
 
 _SEQUENCE_ORIGINS = (
     list,
@@ -73,7 +71,27 @@ _SEQUENCE_ORIGINS = (
 _SET_ORIGINS = (set, frozenset, abc.Set, abc.MutableSet)
 _MAPPING_ORIGINS = (dict, abc.Mapping, abc.MutableMapping)
 
-_ANNOTATED = getattr(typing, "Annotated", None)
+#: The JSON Schema type of each scalar class a hint may name.
+_SCALAR_TYPES = {bool: "boolean", int: "integer", float: "number", str: "string"}
+
+#: The kind of schema a bare container class takes (``list``, not ``list[int]``).
+_BARE_CLASS_KINDS = (
+    ((list, abc.Sequence, abc.Iterable), "sequence"),
+    ((tuple,), "tuple"),
+    ((set, frozenset), "set"),
+    ((dict, abc.Mapping), "mapping"),
+)
+
+#: The kind of schema a subscripted hint takes, by its origin (``list`` for ``list[int]``).
+_ORIGIN_KINDS: dict[Any, str] = {
+    Annotated: "annotated",
+    **dict.fromkeys(_UNION_TYPES, "union"),
+    Literal: "literal",
+    **dict.fromkeys(_SEQUENCE_ORIGINS, "sequence"),
+    tuple: "tuple",
+    **dict.fromkeys(_SET_ORIGINS, "set"),
+    **dict.fromkeys(_MAPPING_ORIGINS, "mapping"),
+}
 
 
 class ToolDefinitionError(TypeError):
@@ -120,6 +138,9 @@ class Tool:
             result, which the gate's result check screens like any other (see
             :mod:`adapt_agent.harness.resume`). ``fn``'s signature still gives
             the schema.
+        validation_schema: The schema arguments are checked against, when it
+            differs from ``input_schema`` (a strict tool accepts omitted
+            optional arguments).
     """
 
     fn: Callable[..., Any]
@@ -132,8 +153,6 @@ class Tool:
     untrusted: bool = False
     enabled: bool = True
     deferred: bool = False
-    #: The schema arguments are checked against, when it differs from
-    #: ``input_schema`` (a strict tool accepts omitted optional arguments).
     validation_schema: dict[str, Any] | None = dataclasses.field(default=None, repr=False)
 
     def __post_init__(self) -> None:
@@ -202,12 +221,14 @@ class Tool:
         errors)``, each error naming a field and what was wrong with it (never
         the value itself). ``kwargs`` shares nothing with ``arguments``, so a
         tool that edits what it is given leaves the call as it was recorded.
+
+        An argument named after a ``RunContext`` parameter is refused, even when
+        ``**kwargs`` or a hand-written schema would accept it: the run's context
+        is the harness's to give, never the model's.
         """
         arguments = copy.deepcopy(dict(arguments))
         if "_raw" in arguments and len(arguments) == 1 and "_raw" not in self._params:
             return None, ["the arguments were not a JSON object"]
-        # The run's context is the harness's to give, never the model's, even
-        # to a tool whose **kwargs or hand-written schema would accept the name.
         forged = [key for key in arguments if key in self._context]
         if forged:
             return None, [f"{key}: not an accepted field" for key in forged]
@@ -365,58 +386,120 @@ def function_schema(
     if arg_docs is None:
         arg_docs = parse_docstring(inspect.getdoc(fn) or "")[1]
     defs: dict[str, Any] = {}
-    properties: dict[str, Any] = {}
-    required: list[str] = []
-    extra: Any = False
-    for param in inspect.signature(fn).parameters.values():
-        if param.kind is inspect.Parameter.VAR_POSITIONAL:
-            raise ToolDefinitionError(
-                f"tool {getattr(fn, '__name__', fn)!r} takes *{param.name}; a tool's "
-                "arguments arrive by name, so use named parameters"
-            )
-        if param.kind is inspect.Parameter.VAR_KEYWORD:
-            annotation = params.get(f"**{param.name}")
-            extra = (
-                True
-                if annotation is None or annotation.annotation is inspect.Parameter.empty
-                else type_schema(annotation.annotation, defs, mode, set())
-            )
-            continue
-        if param.kind is inspect.Parameter.POSITIONAL_ONLY:
-            raise ToolDefinitionError(
-                f"tool {getattr(fn, '__name__', fn)!r} has the positional-only parameter "
-                f"{param.name!r}; a tool's arguments arrive by name"
-            )
-    for key, param in params.items():
-        if key.startswith("**") or is_run_context(param.annotation):
-            continue  # the run's context is filled in by the harness, not the model
-        schema = type_schema(param.annotation, defs, mode, set())
-        doc = arg_docs.get(key)
-        if doc and "description" not in schema:
-            schema = {**schema, "description": doc}
-        optional = param.default is not inspect.Parameter.empty
-        if optional and mode != "plain":
-            schema = nullable(schema)
-        properties[key] = schema
-        if not optional or mode == "strict":
-            required.append(key)
-    out: dict[str, Any] = {"type": "object", "properties": properties}
-    if required:
-        out["required"] = required
-    out["additionalProperties"] = extra
+    extra = keyword_arguments_schema(fn, params, defs, mode)
+    fields = parameter_fields(params, arg_docs, defs, mode)
+    out = object_form(*properties_schema(fields, mode), additional=extra)
     if defs:
         out["$defs"] = defs
     return out
 
 
+def keyword_arguments_schema(
+    fn: Callable[..., Any], params: Mapping[str, inspect.Parameter], defs: dict[str, Any], mode: str
+) -> Any:
+    """What ``additionalProperties`` allows: nothing, unless ``fn`` takes ``**kwargs``.
+
+    Raises:
+        ToolDefinitionError: ``fn`` takes ``*args`` or a positional-only
+            parameter, since a tool's arguments arrive by name.
+    """
+    extra: Any = False
+    for param in inspect.signature(fn).parameters.values():
+        refuse_unnamed_parameter(fn, param)
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            annotated = params.get(f"**{param.name}")
+            if annotated is None or annotated.annotation is inspect.Parameter.empty:
+                extra = True
+            else:
+                extra = type_schema(annotated.annotation, defs, mode, set())
+    return extra
+
+
+def refuse_unnamed_parameter(fn: Callable[..., Any], param: inspect.Parameter) -> None:
+    name = getattr(fn, "__name__", fn)
+    if param.kind is inspect.Parameter.VAR_POSITIONAL:
+        raise ToolDefinitionError(
+            f"tool {name!r} takes *{param.name}; a tool's "
+            "arguments arrive by name, so use named parameters"
+        )
+    if param.kind is inspect.Parameter.POSITIONAL_ONLY:
+        raise ToolDefinitionError(
+            f"tool {name!r} has the positional-only parameter "
+            f"{param.name!r}; a tool's arguments arrive by name"
+        )
+
+
+def parameter_fields(
+    params: Mapping[str, inspect.Parameter],
+    arg_docs: Mapping[str, str],
+    defs: dict[str, Any],
+    mode: str,
+) -> Iterator[tuple[str, dict[str, Any], bool]]:
+    """``(name, schema, optional)`` for each argument the model gives.
+
+    ``**kwargs`` and the parameters the run's context fills in are left out.
+    """
+    for key, param in params.items():
+        if key.startswith("**") or is_run_context(param.annotation):
+            continue
+        schema = type_schema(param.annotation, defs, mode, set())
+        doc = arg_docs.get(key)
+        if doc and "description" not in schema:
+            schema = {**schema, "description": doc}
+        yield key, schema, param.default is not inspect.Parameter.empty
+
+
+def properties_schema(
+    fields: Iterable[tuple[str, dict[str, Any], bool]], mode: str
+) -> tuple[dict[str, Any], list[str]]:
+    """``(properties, required)`` for an object's ``(name, schema, optional)`` fields.
+
+    Outside the plain form an optional field also accepts ``null``; in the
+    strict form every field is listed as required.
+    """
+    properties: dict[str, Any] = {}
+    required: list[str] = []
+    for name, schema, optional in fields:
+        properties[name] = nullable(schema) if optional and mode != "plain" else schema
+        if not optional or mode == "strict":
+            required.append(name)
+    return properties, required
+
+
+def object_form(
+    properties: dict[str, Any], required: list[str], *, additional: Any
+) -> dict[str, Any]:
+    schema: dict[str, Any] = {"type": "object", "properties": properties}
+    if required:
+        schema["required"] = required
+    schema["additionalProperties"] = additional
+    return schema
+
+
 def type_schema(tp: Any, defs: dict[str, Any], mode: str, seen: set[int]) -> dict[str, Any]:
+    """The JSON Schema for the type hint ``tp``.
+
+    ``defs`` collects the ``$defs`` a Pydantic model brings, ``mode`` is
+    ``"plain"``, ``"strict"`` or ``"lenient"`` (see :func:`function_schema`),
+    and ``seen`` holds the ids of the classes being expanded, to refuse a
+    recursive type.
+    """
     if tp is inspect.Parameter.empty or tp is Any or tp is object:
         return {}
     if tp is None or tp is type(None):
         return {"type": "null"}
+    refuse_unschemable(tp)
+    build = _SCHEMA_BUILDERS[schema_kind(tp)]
+    return build(tp, get_args(tp), defs, mode, seen)
+
+
+def refuse_unschemable(tp: Any) -> None:
+    """Refuse ``RunContext`` inside another hint, and a hint left as a string.
+
+    ``RunContext`` anywhere but a parameter of its own (in a union, a list or
+    a field) would become an argument, and the model could forge a context.
+    """
     if is_run_context(tp):
-        # Anywhere but a parameter of its own (in a union, a list, a field), it
-        # would become an argument, and the model could forge a context.
         raise ToolDefinitionError(
             "RunContext can only annotate a parameter of its own, not part of one "
             "(a union, a list or a field)"
@@ -427,102 +510,115 @@ def type_schema(tp: Any, defs: dict[str, Any], mode: str, seen: set[int]) -> dic
             "'from __future__ import annotations') must name a type the tool's module "
             "can import, not one defined inside a function"
         )
+
+
+def schema_kind(tp: Any) -> str:
+    """Which of :data:`_SCHEMA_BUILDERS` makes the schema for ``tp``."""
     origin = get_origin(tp)
-    args = get_args(tp)
-    if _ANNOTATED is not None and origin is _ANNOTATED:
-        schema = type_schema(args[0], defs, mode, seen)
-        notes = [meta for meta in args[1:] if isinstance(meta, str)]
-        return {**schema, "description": " ".join(notes)} if notes else schema
-    if origin in _UNION_TYPES:
-        members = [arg for arg in args if arg is not type(None)]
-        schemas = [type_schema(arg, defs, mode, seen) for arg in members]
-        if len(members) < len(args):
-            schemas.append({"type": "null"})
-        return schemas[0] if len(schemas) == 1 else {"anyOf": schemas}
-    if origin is Literal:
-        values = list(args)
-        literal: dict[str, Any] = {"enum": values}
-        kinds = {json_type(value) for value in values}
-        if len(kinds) == 1 and None not in kinds:
-            literal["type"] = kinds.pop()
-        return literal
-    if tp is bool:
-        return {"type": "boolean"}
-    if tp is int:
-        return {"type": "integer"}
-    if tp is float:
-        return {"type": "number"}
-    if tp is str:
-        return {"type": "string"}
-    if tp in (list, abc.Sequence, abc.Iterable) or (
-        origin in _SEQUENCE_ORIGINS and origin is not None
-    ):
-        item = type_schema(args[0], defs, mode, seen) if args else {}
-        return {"type": "array", "items": item} if item else {"type": "array"}
-    if tp is tuple or origin is tuple:
-        if not args:
-            return {"type": "array"}
-        if len(args) == 2 and args[1] is Ellipsis:
-            return {"type": "array", "items": type_schema(args[0], defs, mode, seen)}
-        return {
-            "type": "array",
-            "prefixItems": [type_schema(arg, defs, mode, seen) for arg in args],
-            "minItems": len(args),
-            "maxItems": len(args),
-        }
-    if tp in (set, frozenset) or origin in _SET_ORIGINS:
-        schema = {"type": "array", "uniqueItems": True}
-        if args:
-            schema["items"] = type_schema(args[0], defs, mode, seen)
-        return schema
-    if tp in (dict, abc.Mapping) or origin in _MAPPING_ORIGINS:
-        schema = {"type": "object"}
-        if len(args) == 2:
-            if args[0] is not str:
-                raise ToolDefinitionError(f"{tp!r}: JSON object keys are strings")
-            value = type_schema(args[1], defs, mode, seen)
-            schema["additionalProperties"] = value if value else True
-        return schema
+    if origin is not None:
+        return _ORIGIN_KINDS.get(origin, "class")
+    if any(tp is scalar for scalar in _SCALAR_TYPES):
+        return "scalar"
+    for classes, kind in _BARE_CLASS_KINDS:
+        if tp in classes:
+            return kind
+    return "class"
+
+
+def annotated_schema(
+    tp: Any, args: tuple[Any, ...], defs: dict[str, Any], mode: str, seen: set[int]
+) -> dict[str, Any]:
+    schema = type_schema(args[0], defs, mode, seen)
+    notes = [meta for meta in args[1:] if isinstance(meta, str)]
+    return {**schema, "description": " ".join(notes)} if notes else schema
+
+
+def union_schema(
+    tp: Any, args: tuple[Any, ...], defs: dict[str, Any], mode: str, seen: set[int]
+) -> dict[str, Any]:
+    members = [arg for arg in args if arg is not type(None)]
+    schemas = [type_schema(arg, defs, mode, seen) for arg in members]
+    if len(members) < len(args):
+        schemas.append({"type": "null"})
+    return schemas[0] if len(schemas) == 1 else {"anyOf": schemas}
+
+
+def literal_schema(
+    tp: Any, args: tuple[Any, ...], defs: dict[str, Any], mode: str, seen: set[int]
+) -> dict[str, Any]:
+    return enum_schema(list(args))
+
+
+def enum_schema(values: list[Any]) -> dict[str, Any]:
+    """``{"enum": values}``, with their ``type`` when they all share one."""
+    schema: dict[str, Any] = {"enum": values}
+    kinds = {json_type(value) for value in values}
+    if len(kinds) == 1 and None not in kinds:
+        schema["type"] = kinds.pop()
+    return schema
+
+
+def scalar_schema(
+    tp: Any, args: tuple[Any, ...], defs: dict[str, Any], mode: str, seen: set[int]
+) -> dict[str, Any]:
+    return {"type": _SCALAR_TYPES[tp]}
+
+
+def sequence_schema(
+    tp: Any, args: tuple[Any, ...], defs: dict[str, Any], mode: str, seen: set[int]
+) -> dict[str, Any]:
+    item = type_schema(args[0], defs, mode, seen) if args else {}
+    return {"type": "array", "items": item} if item else {"type": "array"}
+
+
+def tuple_schema(
+    tp: Any, args: tuple[Any, ...], defs: dict[str, Any], mode: str, seen: set[int]
+) -> dict[str, Any]:
+    if not args:
+        return {"type": "array"}
+    if len(args) == 2 and args[1] is Ellipsis:
+        return {"type": "array", "items": type_schema(args[0], defs, mode, seen)}
+    return {
+        "type": "array",
+        "prefixItems": [type_schema(arg, defs, mode, seen) for arg in args],
+        "minItems": len(args),
+        "maxItems": len(args),
+    }
+
+
+def set_schema(
+    tp: Any, args: tuple[Any, ...], defs: dict[str, Any], mode: str, seen: set[int]
+) -> dict[str, Any]:
+    schema: dict[str, Any] = {"type": "array", "uniqueItems": True}
+    if args:
+        schema["items"] = type_schema(args[0], defs, mode, seen)
+    return schema
+
+
+def mapping_schema(
+    tp: Any, args: tuple[Any, ...], defs: dict[str, Any], mode: str, seen: set[int]
+) -> dict[str, Any]:
+    schema: dict[str, Any] = {"type": "object"}
+    if len(args) == 2:
+        if args[0] is not str:
+            raise ToolDefinitionError(f"{tp!r}: JSON object keys are strings")
+        value = type_schema(args[1], defs, mode, seen)
+        schema["additionalProperties"] = value if value else True
+    return schema
+
+
+def class_schema(
+    tp: Any, args: tuple[Any, ...], defs: dict[str, Any], mode: str, seen: set[int]
+) -> dict[str, Any]:
+    """The schema for an ``Enum``, a dataclass, a ``TypedDict`` or a Pydantic model."""
     if isinstance(tp, type) and issubclass(tp, enum.Enum):
-        values = [member.value for member in tp]
-        schema = {"enum": values}
-        kinds = {json_type(value) for value in values}
-        if len(kinds) == 1 and None not in kinds:
-            schema["type"] = kinds.pop()
-        return schema
+        return enum_schema([member.value for member in tp])
     if id(tp) in seen:
         raise ToolDefinitionError(f"{tp!r} refers to itself; recursive types are not supported")
     if isinstance(tp, type) and dataclasses.is_dataclass(tp):
-        hints = type_hints(tp)
-        properties: dict[str, Any] = {}
-        required: list[str] = []
-        for field in dataclasses.fields(tp):
-            if not field.init:
-                continue
-            prop = type_schema(hints.get(field.name, Any), defs, mode, seen | {id(tp)})
-            has_default = (
-                field.default is not dataclasses.MISSING
-                or field.default_factory is not dataclasses.MISSING
-            )
-            if has_default and mode != "plain":
-                prop = nullable(prop)
-            properties[field.name] = prop
-            if not has_default or mode == "strict":
-                required.append(field.name)
-        return object_schema(properties, required, tp)
+        return dataclass_schema(tp, defs, mode, seen | {id(tp)})
     if is_typeddict(tp):
-        hints = type_hints(tp)
-        required_keys = set(getattr(tp, "__required_keys__", hints))
-        properties = {}
-        required = []
-        for key, hint in hints.items():
-            prop = type_schema(hint, defs, mode, seen | {id(tp)})
-            if key not in required_keys and mode != "plain":
-                prop = nullable(prop)
-            properties[key] = prop
-            if key in required_keys or mode == "strict":
-                required.append(key)
-        return object_schema(properties, required, tp)
+        return typeddict_schema(tp, defs, mode, seen | {id(tp)})
     model_schema = getattr(tp, "model_json_schema", None)
     if callable(model_schema):
         schema = dict(model_schema())
@@ -533,11 +629,46 @@ def type_schema(tp: Any, defs: dict[str, Any], mode: str, seen: set[int]) -> dic
     raise ToolDefinitionError(f"no JSON Schema form for the type hint {tp!r}")
 
 
+def dataclass_schema(tp: Any, defs: dict[str, Any], mode: str, seen: set[int]) -> dict[str, Any]:
+    hints = type_hints(tp)
+    fields = (
+        (
+            field.name,
+            type_schema(hints.get(field.name, Any), defs, mode, seen),
+            field_has_default(field),
+        )
+        for field in dataclasses.fields(tp)
+        if field.init
+    )
+    return object_schema(*properties_schema(fields, mode), tp)
+
+
+def typeddict_schema(tp: Any, defs: dict[str, Any], mode: str, seen: set[int]) -> dict[str, Any]:
+    hints = type_hints(tp)
+    required_keys = set(getattr(tp, "__required_keys__", hints))
+    fields = (
+        (key, type_schema(hint, defs, mode, seen), key not in required_keys)
+        for key, hint in hints.items()
+    )
+    return object_schema(*properties_schema(fields, mode), tp)
+
+
+#: The builder for each kind of type hint :func:`schema_kind` names.
+_SCHEMA_BUILDERS: dict[str, Callable[..., dict[str, Any]]] = {
+    "annotated": annotated_schema,
+    "union": union_schema,
+    "literal": literal_schema,
+    "scalar": scalar_schema,
+    "sequence": sequence_schema,
+    "tuple": tuple_schema,
+    "set": set_schema,
+    "mapping": mapping_schema,
+    "class": class_schema,
+}
+
+
 def object_schema(properties: dict[str, Any], required: list[str], tp: Any) -> dict[str, Any]:
-    schema: dict[str, Any] = {"type": "object", "properties": properties}
-    if required:
-        schema["required"] = required
-    schema["additionalProperties"] = False
+    schema = object_form(properties, required, additional=False)
     doc = inspect.getdoc(tp)
     generated = (
         dataclasses.is_dataclass(tp)
@@ -691,50 +822,82 @@ def check(
         return
     ref = schema.get("$ref")
     if isinstance(ref, str):
-        target = resolve(root, ref)
-        if target is None:
-            errors.append(f"{label(path)}: the schema refers to {ref!r}, which is not defined")
-            return
-        check(target, value, path, root, errors, depth + 1)
+        check_ref(ref, value, path, root, errors, depth)
         return
-    options = schema.get("anyOf") or schema.get("oneOf")
-    if isinstance(options, list) and options:
-        if not any(not problems(option, value, root, depth) for option in options):
-            errors.append(f"{label(path)}: matches none of the allowed forms")
-            return
+    if not matches_any_of(schema, value, root, depth):
+        errors.append(f"{label(path)}: matches none of the allowed forms")
+        return
     for part in schema.get("allOf", ()) or ():
         check(part, value, path, root, errors, depth + 1)
-    if "enum" in schema and not any(same(value, allowed) for allowed in schema["enum"]):
-        errors.append(f"{label(path)}: must be one of {short(schema['enum'])}")
+    problem = form_problem(schema, value)
+    if problem:
+        errors.append(f"{label(path)}: {problem}")
         return
-    if "const" in schema and not same(value, schema["const"]):
-        errors.append(f"{label(path)}: must be {short(schema['const'])}")
-        return
-    kind = schema.get("type")
-    if kind is not None:
-        kinds = [kind] if isinstance(kind, str) else list(kind)
-        if not any(is_type(value, k) for k in kinds):
-            errors.append(f"{label(path)}: expected {' or '.join(kinds)}, got {type_name(value)}")
-            return
     if isinstance(value, Mapping):
-        properties = schema.get("properties") or {}
-        for key in schema.get("required", ()) or ():
-            if key not in value:
-                errors.append(f"{join(path, key)}: missing (required)")
-        extra = schema.get("additionalProperties", True)
-        for key, item in value.items():
-            if key in properties:
-                check(properties[key], item, join(path, key), root, errors, depth + 1)
-            elif extra is False:
-                errors.append(f"{join(path, str(key))}: not an accepted field")
-            elif isinstance(extra, Mapping):
-                check(extra, item, join(path, str(key)), root, errors, depth + 1)
+        check_object(schema, value, path, root, errors, depth)
     elif isinstance(value, (list, tuple)):
         check_array(schema, value, path, root, errors, depth)
     elif isinstance(value, str):
         check_string(schema, value, path, errors)
     elif isinstance(value, (int, float)) and not isinstance(value, bool):
         check_number(schema, value, path, errors)
+
+
+def check_ref(
+    ref: str, value: Any, path: str, root: Mapping[str, Any], errors: list[str], depth: int
+) -> None:
+    target = resolve(root, ref)
+    if target is None:
+        errors.append(f"{label(path)}: the schema refers to {ref!r}, which is not defined")
+        return
+    check(target, value, path, root, errors, depth + 1)
+
+
+def matches_any_of(
+    schema: Mapping[str, Any], value: Any, root: Mapping[str, Any], depth: int
+) -> bool:
+    """Whether ``value`` matches one of the schema's ``anyOf`` (or ``oneOf``) forms, if it lists any."""
+    options = schema.get("anyOf") or schema.get("oneOf")
+    if not isinstance(options, list) or not options:
+        return True
+    return any(not problems(option, value, root, depth) for option in options)
+
+
+def form_problem(schema: Mapping[str, Any], value: Any) -> str | None:
+    """What is wrong with ``value`` by the schema's ``enum``, ``const`` and ``type``, if anything."""
+    if "enum" in schema and not any(same(value, allowed) for allowed in schema["enum"]):
+        return f"must be one of {short(schema['enum'])}"
+    if "const" in schema and not same(value, schema["const"]):
+        return f"must be {short(schema['const'])}"
+    kind = schema.get("type")
+    if kind is None:
+        return None
+    kinds = [kind] if isinstance(kind, str) else list(kind)
+    if not any(is_type(value, k) for k in kinds):
+        return f"expected {' or '.join(kinds)}, got {type_name(value)}"
+    return None
+
+
+def check_object(
+    schema: Mapping[str, Any],
+    value: Mapping[str, Any],
+    path: str,
+    root: Mapping[str, Any],
+    errors: list[str],
+    depth: int,
+) -> None:
+    properties = schema.get("properties") or {}
+    for key in schema.get("required", ()) or ():
+        if key not in value:
+            errors.append(f"{join(path, key)}: missing (required)")
+    extra = schema.get("additionalProperties", True)
+    for key, item in value.items():
+        if key in properties:
+            check(properties[key], item, join(path, key), root, errors, depth + 1)
+        elif extra is False:
+            errors.append(f"{join(path, str(key))}: not an accepted field")
+        elif isinstance(extra, Mapping):
+            check(extra, item, join(path, str(key)), root, errors, depth + 1)
 
 
 def check_array(
@@ -750,22 +913,24 @@ def check_array(
         errors.append(f"{label(path)}: needs at least {low} items, got {len(value)}")
     if isinstance(high, int) and len(value) > high:
         errors.append(f"{label(path)}: takes at most {high} items, got {len(value)}")
-    if schema.get("uniqueItems"):
-        seen: list[Any] = []
-        for item in value:
-            if any(same(item, other) for other in seen):
-                errors.append(f"{label(path)}: items must be unique")
-                break
-            seen.append(item)
+    if schema.get("uniqueItems") and has_duplicates(value):
+        errors.append(f"{label(path)}: items must be unique")
     prefix = schema.get("prefixItems")
     items = schema.get("items")
     for index, item in enumerate(value):
-        if isinstance(prefix, list) and index < len(prefix):
-            part = prefix[index]
-        else:
-            part = items
+        part = prefix[index] if isinstance(prefix, list) and index < len(prefix) else items
         if isinstance(part, Mapping):
             check(part, item, f"{path}[{index}]", root, errors, depth + 1)
+
+
+def has_duplicates(values: list[Any] | tuple[Any, ...]) -> bool:
+    """Whether two of ``values`` are equal as JSON (pairwise, as they need not be hashable)."""
+    seen: list[Any] = []
+    for item in values:
+        if any(same(item, other) for other in seen):
+            return True
+        seen.append(item)
+    return False
 
 
 def check_string(schema: Mapping[str, Any], value: str, path: str, errors: list[str]) -> None:
@@ -889,16 +1054,10 @@ def coerce(tp: Any, value: Any) -> Any:
         return value
     origin = get_origin(tp)
     args = get_args(tp)
-    if _ANNOTATED is not None and origin is _ANNOTATED:
+    if origin is Annotated:
         return coerce(args[0], value)
     if origin in _UNION_TYPES:
-        members = [arg for arg in args if arg is not type(None)]
-        if len(members) == 1:
-            return coerce(members[0], value)
-        for member in members:
-            if not validate(type_schema(member, {}, "plain", set()), value):
-                return coerce(member, value)
-        return value
+        return coerce_union(args, value)
     if tp is int and isinstance(value, float):
         return int(value)
     if tp is float and isinstance(value, int) and not isinstance(value, bool):
@@ -906,35 +1065,59 @@ def coerce(tp: Any, value: Any) -> Any:
     if isinstance(tp, type) and issubclass(tp, enum.Enum):
         return tp(value)
     if isinstance(value, list):
-        item = args[0] if args else Any
-        if tp is tuple or origin is tuple:
-            if len(args) == 2 and args[1] is Ellipsis:
-                return tuple(coerce(args[0], v) for v in value)
-            if args:
-                return tuple(coerce(a, v) for a, v in zip(args, value, strict=False))
-            return tuple(value)
-        if tp in (set, frozenset) or origin in _SET_ORIGINS:
-            kind = frozenset if (tp is frozenset or origin is frozenset) else set
-            return kind(coerce(item, v) for v in value)
-        return [coerce(item, v) for v in value]
+        return coerce_array(tp, origin, args, value)
     if isinstance(value, dict):
-        if isinstance(tp, type) and dataclasses.is_dataclass(tp):
-            hints = type_hints(tp)
-            fields = {f.name for f in dataclasses.fields(tp) if f.init}
-            built = {
-                key: coerce(hints.get(key, Any), item)
-                for key, item in value.items()
-                if key in fields and not (item is None and has_default(tp, key))
-            }
-            return tp(**built)
-        validator = getattr(tp, "model_validate", None)
-        if callable(validator):
-            return validator(value)
-        if (tp in (dict, abc.Mapping) or origin in _MAPPING_ORIGINS) and len(args) == 2:
-            return {key: coerce(args[1], item) for key, item in value.items()}
-        if is_typeddict(tp):
-            hints = type_hints(tp)
-            return {key: coerce(hints.get(key, Any), item) for key, item in value.items()}
+        return coerce_object(tp, origin, args, value)
+    return value
+
+
+def coerce_union(args: tuple[Any, ...], value: Any) -> Any:
+    """``value`` converted to the first member of the union whose schema it matches."""
+    members = [arg for arg in args if arg is not type(None)]
+    if len(members) == 1:
+        return coerce(members[0], value)
+    for member in members:
+        if not validate(type_schema(member, {}, "plain", set()), value):
+            return coerce(member, value)
+    return value
+
+
+def coerce_array(tp: Any, origin: Any, args: tuple[Any, ...], value: list[Any]) -> Any:
+    if tp is tuple or origin is tuple:
+        return coerce_tuple(args, value)
+    item = args[0] if args else Any
+    if tp in (set, frozenset) or origin in _SET_ORIGINS:
+        kind = frozenset if (tp is frozenset or origin is frozenset) else set
+        return kind(coerce(item, v) for v in value)
+    return [coerce(item, v) for v in value]
+
+
+def coerce_tuple(args: tuple[Any, ...], value: list[Any]) -> tuple[Any, ...]:
+    if len(args) == 2 and args[1] is Ellipsis:
+        return tuple(coerce(args[0], v) for v in value)
+    if args:
+        return tuple(coerce(a, v) for a, v in zip(args, value, strict=False))
+    return tuple(value)
+
+
+def coerce_object(tp: Any, origin: Any, args: tuple[Any, ...], value: dict[str, Any]) -> Any:
+    if isinstance(tp, type) and dataclasses.is_dataclass(tp):
+        hints = type_hints(tp)
+        fields = {f.name for f in dataclasses.fields(tp) if f.init}
+        built = {
+            key: coerce(hints.get(key, Any), item)
+            for key, item in value.items()
+            if key in fields and not (item is None and has_default(tp, key))
+        }
+        return tp(**built)
+    validator = getattr(tp, "model_validate", None)
+    if callable(validator):
+        return validator(value)
+    if (tp in (dict, abc.Mapping) or origin in _MAPPING_ORIGINS) and len(args) == 2:
+        return {key: coerce(args[1], item) for key, item in value.items()}
+    if is_typeddict(tp):
+        hints = type_hints(tp)
+        return {key: coerce(hints.get(key, Any), item) for key, item in value.items()}
     return value
 
 
@@ -944,7 +1127,7 @@ def accepts_none(tp: Any) -> bool:
         return True
     origin = get_origin(tp)
     args = get_args(tp)
-    if _ANNOTATED is not None and origin is _ANNOTATED:
+    if origin is Annotated:
         return accepts_none(args[0])
     if origin in _UNION_TYPES:
         return any(accepts_none(arg) for arg in args)
@@ -954,13 +1137,13 @@ def accepts_none(tp: Any) -> bool:
 
 
 def has_default(tp: Any, name: str) -> bool:
-    for item in dataclasses.fields(tp):
-        if item.name == name:
-            return (
-                item.default is not dataclasses.MISSING
-                or item.default_factory is not dataclasses.MISSING
-            )
-    return False
+    return any(item.name == name and field_has_default(item) for item in dataclasses.fields(tp))
+
+
+def field_has_default(field: dataclasses.Field[Any]) -> bool:
+    return (
+        field.default is not dataclasses.MISSING or field.default_factory is not dataclasses.MISSING
+    )
 
 
 def is_async_callable(fn: Any) -> bool:
@@ -1002,16 +1185,21 @@ def to_jsonable(value: Any, _depth: int = 0) -> Any:
             f.name: to_jsonable(getattr(value, f.name), _depth + 1)
             for f in dataclasses.fields(value)
         }
+    return structure_to_jsonable(value, _depth)
+
+
+def structure_to_jsonable(value: Any, depth: int) -> Any:
+    """A model (by its ``model_dump()``), mapping or collection as JSON data; anything else as text."""
     dump = getattr(value, "model_dump", None)
     if callable(dump) and not isinstance(value, type):
         try:
-            return to_jsonable(dump(mode="json"), _depth + 1)
+            return to_jsonable(dump(mode="json"), depth + 1)
         except Exception:  # noqa: BLE001 - fall through to str()
             pass
     if isinstance(value, Mapping):
-        return {str(k): to_jsonable(v, _depth + 1) for k, v in value.items()}
+        return {str(k): to_jsonable(v, depth + 1) for k, v in value.items()}
     if isinstance(value, (list, tuple, set, frozenset)):
-        return [to_jsonable(v, _depth + 1) for v in value]
+        return [to_jsonable(v, depth + 1) for v in value]
     return str(value)
 
 
