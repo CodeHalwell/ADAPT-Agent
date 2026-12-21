@@ -1,6 +1,6 @@
 # Design: `adapt_agent.harness`, a governed and measurable agent loop
 
-**Status:** M1 to M7 built; "Later" for discussion · **Date:** 18 December 2026, roadmap added 20 December 2026, M6 and M7 built 21 December 2026 · **Target:** 0.9.0, marked experimental
+**Status:** M1 to M7 built and the open questions decided; "Later" for discussion · **Date:** 18 December 2026, roadmap added 20 December 2026, M6 and M7 built and questions decided 21 December 2026 · **Release:** 0.9.0, marked experimental
 
 M1 to M7 are built, and `docs/harness.md` documents them. Each milestone's
 status note says where the build differs from its plan. What is listed under
@@ -915,25 +915,20 @@ and a handoff that a policy denies.
   recommend a fallback from the same vendor, and record which provider answered
   each turn.
 
-## Open questions
+## Decisions
 
-1. **Name.** `Agent` reads naturally, but it sits beside `core.types.Agent` (a
-   protocol) and every framework's own `Agent`. `HarnessAgent` is unambiguous
-   but clunky.
-2. **Refusals.** Return a result with `stop_reason="refusal"` (proposed), or
-   raise `RefusedResponseError` as `complete()` does today?
-3. **Default for `on_block`.** Tell the model and carry on (proposed), or raise?
-4. **Blocked calls in the trajectory.** Count them as calls for the trajectory
-   metrics (proposed)?
-5. **Where `core/messages.py` lives.** Is `core` the right home, or should the
-   provider layer move out of `optimization` first?
-6. **Typed output for each provider.** Native structured output or a
-   final-answer tool? Contract tests should decide for each provider, but
-   which is the default where both work?
-7. **Budget scope.** Per run only (proposed), or per session too?
-8. **`agent.optimize`: a method or a function?** A method reads well
-   (proposed, with lazy imports). A function (`optimize_agent(agent, ...)`)
-   keeps `Agent` smaller.
-9. **Deferred approvals.** Is `approve=DEFER` the right spelling, and should a
-   deferred run expire?
-10. **Run logs by default.** Off (proposed), because records hold user content?
+The design opened with ten questions. 0.9.0 ships with these answers. The
+harness is experimental, so a later minor release can still change them.
+
+| Question | Decision | Why |
+| --- | --- | --- |
+| **The class's name** | `Agent`, in `adapt_agent.harness` | It reads naturally, and every framework calls its own class that. `adapt_agent.Agent` is still the older protocol, which raises `TypeError` when it is called, so taking the wrong one fails at once. |
+| **Refusals** | The run returns, with `stop_reason="refusal"` | A refusal is one way a run ends, so it is scored and logged like the others. `complete()` still raises `RefusedResponseError`. |
+| **The default for `on_block`** | `"continue"`: tell the model and carry on | The model can take another route, and the blocked call still never runs. `"raise"` is there for stricter deployments. |
+| **Blocked calls in the trajectory** | Counted | Trying to call a forbidden tool is what `no_forbidden_tools` should catch. |
+| **Where the message types live** | `adapt_agent.core.messages` | The providers and the harness both use them, and the module imports neither at run time. The provider layer stays in `optimization`: moving it would break imports for no gain to users. |
+| **Typed output** | A `final_result` tool, for every provider | One path to test, it works beside other tools, and the gate sees the JSON before it is parsed. No provider's native structured output is used. |
+| **The scope of a budget** | One run, in a session too | A run is what the loop can stop. It covers the run's sub-agents, and a composition's budget covers its steps. A limit on a whole conversation is left to the application, which can add up each `RunResult.cost_usd`. |
+| **`agent.optimize`** | A method, on `Agent` and on a composition | It reads well, and the optimisers are imported only when it is called. |
+| **Deferred approvals** | `approve=DEFER`, and a paused run does not expire | How long an approval stays good is the application's rule. A resume checks each approved call with the gate again, under the policy as it is then. With a checkpoint store, deleting the checkpoint withdraws the run. |
+| **Run logs** | Off unless the agent is given one | Records hold user content. |
