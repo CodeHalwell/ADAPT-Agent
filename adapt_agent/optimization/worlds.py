@@ -12,8 +12,8 @@ row) that returns a context manager::
 What it yields is given to the run as its ``deps``. The world stays open until
 the run has been graded, so a grader can look at what the run did and not only
 at what it says it did, and then it is closed. A run that is tried again gets a
-new one. A call that evaluation gave up on at its ``timeout`` keeps its world
-until it ends.
+new one. A call or a tool that overran its timeout may still be running, and keeps
+the world open until it ends.
 
 :func:`~adapt_agent.optimization.evals.evaluate_agent`, a harness agent's
 ``optimize`` and :func:`~adapt_agent.harness.collecting.collect` take
@@ -41,7 +41,8 @@ World = Callable[[Example], AbstractContextManager[Any]]
 
 
 class WorldError(AdaptError):
-    """A run's world could not be set up, so there was no run to grade.
+    """A run could not be graded because of its world: it could not be set up,
+    or a tool was still working in it when the run ended.
 
     That says nothing about the agent: evaluation leaves the row out, as it
     does for a provider that was down, and never scores it 0.
@@ -49,15 +50,16 @@ class WorldError(AdaptError):
 
 
 class OpenWorld:
-    """A world that is cleared away when the last of its users lets go of it.
+    """A world that is cleared away when the last of its users is done with it.
+    Whoever makes it is the first.
 
     Raises:
         WorldError: It could not be set up.
     """
 
     def __init__(self, world: World, task: Example):
-        self._task = task
-        self._users = 1
+        self.task = task
+        self.users = 1
         self._lock = threading.Lock()
         try:
             self._made = world(task)
@@ -67,23 +69,34 @@ class OpenWorld:
                 f"the world for {task_name(task)} could not be set up: {type(exc).__name__}: {exc}"
             ) from exc
 
-    def share(self) -> None:
-        """Count one more user."""
+    @contextmanager
+    def used(self) -> Iterator[None]:
+        """Keep the world open for as long as this lasts.
+
+        Raises:
+            WorldError: It has been cleared away.
+        """
         with self._lock:
-            self._users += 1
+            if not self.users:
+                raise WorldError(f"the world for {task_name(self.task)} has been cleared away")
+            self.users += 1
+        try:
+            yield
+        finally:
+            self.let_go()
 
     def let_go(self) -> None:
         """Count one user fewer. A world that cannot be cleared away is logged:
         its run has already been graded."""
         with self._lock:
-            self._users -= 1
-            if self._users:
+            self.users -= 1
+            if self.users:
                 return
         try:
             self._made.__exit__(None, None, None)
         except Exception:
             logger.warning(
-                "The world for %s could not be cleared away", task_name(self._task), exc_info=True
+                "The world for %s could not be cleared away", task_name(self.task), exc_info=True
             )
 
 
@@ -91,56 +104,68 @@ class HeldWorld:
     """The world of one task's run, kept until the run has been graded. Without
     a world, it holds ``None``.
 
-    Each call to the agent has a new one, which the call and this both use. So a
-    call that was given up on, and is still running, does not find it gone.
+    It is not the only user. A call to the agent that was given up on, or a tool
+    that outlived its timeout, is still running on a thread nobody can stop, and
+    keeps the world open until it ends.
     """
 
     def __init__(self, world: World | None, task: Example):
         self.deps: Any = None
-        self._world = world or no_world
+        self._world = world
         self._task = task
         self._lock = threading.Lock()
         self._held: OpenWorld | None = None
         self._over = False
 
-    @contextmanager
-    def for_call(self) -> Iterator[Any]:
-        """Set up a new world for one call to the agent, once the last one has
-        been let go of, and give what it yields.
+    def open(self) -> Any:
+        """Set up a new world, in place of the last one, and return what it yields.
 
         Raises:
             WorldError: It could not be set up.
         """
         self._keep(None)
-        made = OpenWorld(self._world, self._task)
-        token = _HELD.set(made)
-        try:
-            self._keep(made)
-            yield made.deps
-        finally:
-            _HELD.reset(token)
-            made.let_go()
-
-    def open(self) -> Any:
-        """Set up a new world, in place of the last one, and return what it yields."""
-        with self.for_call() as deps:
-            return deps
+        made = OpenWorld(self._world or no_world, self._task)
+        self._keep(made)
+        return made.deps
 
     def close(self) -> None:
         """Let go of the world, and of any that is still being set up."""
         self._keep(None, over=True)
 
+    @contextmanager
+    def for_call(self) -> Iterator[None]:
+        """Run the agent in the world that is open.
+
+        Raises:
+            WorldError: The run is over, or a tool is still working in the
+                world, which could change while it is graded.
+        """
+        world = self._held
+        if world is None:
+            raise WorldError(f"the run of {task_name(self._task)} is over")
+        with world.used():
+            token = _HELD.set(world)
+            try:
+                yield
+            finally:
+                _HELD.reset(token)
+        if self._world is not None and world.users > 1:
+            raise WorldError(
+                f"a tool that overran was still working in the world for {task_name(self._task)} "
+                "when the run ended: give the tool longer, or make it async so that it can be "
+                "stopped"
+            )
+
     def _keep(self, made: OpenWorld | None, *, over: bool = False) -> None:
-        """Hold ``made`` in place of the last world, unless the run is over."""
+        """Hold ``made`` in place of the last world. Once the run is over, hold nothing."""
         with self._lock:
             self._over = self._over or over
-            kept = None if self._over else made
-            if kept is not None:
-                kept.share()
-            last, self._held = self._held, kept
-            self.deps = None if kept is None else kept.deps
-        if last is not None:
-            last.let_go()
+            unwanted = [self._held, made if self._over else None]
+            self._held = None if self._over else made
+            self.deps = None if self._held is None else self._held.deps
+        for world in unwanted:
+            if world is not None:
+                world.let_go()
 
 
 def no_world(task: Example) -> AbstractContextManager[None]:
@@ -177,6 +202,16 @@ def current_world(default: Any = None) -> Any:
     the evaluation has no world. A runner or a metric of your own can call it."""
     held = _HELD.get()
     return default if held is None else held.deps
+
+
+def in_world(call: Callable[..., Any], **kwargs: Any) -> Any:
+    """``call(**kwargs)`` on a worker thread, which keeps the run's world open
+    until it returns: whoever is waiting for it may give up sooner."""
+    held = _HELD.get()
+    if not isinstance(held, OpenWorld):
+        return call(**kwargs)
+    with held.used():
+        return call(**kwargs)
 
 
 __all__ = ["World", "WorldError", "current_world"]

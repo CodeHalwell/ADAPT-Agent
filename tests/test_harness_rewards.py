@@ -215,34 +215,85 @@ def test_a_cancelled_run_leaves_no_world_behind() -> None:
     assert [made.open for made in Shop.made] == [False]
 
 
-@pytest.mark.parametrize("opening, working", [(0.0, 0.4), (0.4, 0.0)])
-def test_a_call_that_was_given_up_on_keeps_its_world_until_it_ends(
-    opening: float, working: float
-) -> None:
+def wait_until(happened: Callable[[], bool]) -> bool:
+    deadline = time.monotonic() + 5
+    while not happened() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return happened()
+
+
+def test_a_call_that_was_given_up_on_keeps_its_world_until_it_ends() -> None:
     """It is still running, on a thread nobody can stop."""
     found: list[bool] = []
-    ended = threading.Event()
+    go_on = threading.Event()
+
+    def overruns(payload: Any) -> str:
+        go_on.wait(5)
+        found.append(current_world().open)
+        return "late"
+
+    harness = EvaluationHarness([exact_match], timeout=0.05, world=shop)
+    (row,) = harness.evaluate(overruns, GoldenDataset.from_list(TASKS[:1])).results
+    assert row.error_type == "RowTimeoutError" and found == []
+    go_on.set()
+    assert wait_until(lambda: bool(found)) and found == [True]
+    assert wait_until(lambda: not Shop.made[0].open)
+
+
+def test_a_call_that_was_given_up_on_before_its_world_was_ready_never_starts() -> None:
+    started: list[Any] = []
+    go_on = threading.Event()
 
     @contextmanager
     def slow_to_open(task: Example) -> Iterator[Shop]:
-        time.sleep(opening)
+        go_on.wait(5)
         with shop(task) as made:
             yield made
 
-    def overruns(payload: Any) -> str:
-        time.sleep(working)
-        found.append(current_world().open)
-        ended.set()
-        return "late"
+    harness = EvaluationHarness([exact_match], timeout=0.05, world=slow_to_open)
+    harness.evaluate(started.append, GoldenDataset.from_list(TASKS[:1]))
+    go_on.set()
+    assert wait_until(lambda: [made.open for made in Shop.made] == [False])
+    assert started == []
 
-    harness = EvaluationHarness([exact_match], timeout=0.1, world=slow_to_open)
-    (row,) = harness.evaluate(overruns, GoldenDataset.from_list(TASKS[:1])).results
-    assert row.error_type == "RowTimeoutError" and not ended.is_set()
-    assert ended.wait(5) and found == [True]
-    deadline = time.monotonic() + 5
-    while Shop.made[0].open and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert [made.open for made in Shop.made] == [False]
+
+@pytest.mark.parametrize("scored_by", ["collect", "evaluate"])
+def test_a_run_whose_tool_is_still_working_is_not_graded(scored_by: str) -> None:
+    """The world could change while it is being looked at."""
+    found: list[bool] = []
+    go_on = threading.Event()
+
+    @tool(timeout=0.05)
+    def slow_refund(ctx: RunContext[Shop], order_id: str) -> str:
+        """Refund an order, slowly."""
+        go_on.wait(5)
+        found.append(ctx.deps.open)
+        ctx.deps.refunds.append(order_id)
+        return "refunded"
+
+    script = [tool_calls(("slow_refund", {"order_id": "7"})), "Refunded."]
+    agent = Agent(model=ScriptedPolicy(script), tools=[slow_refund])
+
+    async def runs() -> Any:
+        if scored_by == "collect":
+            return (await acollect(agent, TASKS[:1], reward=Reward(full), world=shop, runs=1)).runs
+        harness = EvaluationHarness([Reward(full)], world=shop)
+
+        async def runner(payload: Any) -> Any:
+            return await agent.arun(payload, deps=current_world())
+
+        return (await harness.aevaluate(runner, GoldenDataset.from_list(TASKS[:1]))).results
+
+    async def then_go_on() -> Any:
+        found_by = await runs()
+        go_on.set()
+        return found_by
+
+    (run,) = asyncio.run(then_go_on())
+    assert "still working" in str(run.error)
+    assert run.reward is None if scored_by == "collect" else run.transient
+    assert wait_until(lambda: bool(found)) and found == [True]
+    assert wait_until(lambda: not Shop.made[0].open)
 
 
 def test_an_awaited_call_that_is_cut_off_finishes_in_its_world() -> None:

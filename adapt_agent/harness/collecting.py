@@ -279,9 +279,10 @@ async def play(agent: Agent, task: Example, reward: Reward, world: World | None)
     try:
         deps = await asyncio.to_thread(held.open)
         try:
-            result = await loop.run(
-                agent, task.inputs, (), sync_model=False, deps=deps, recorder=recorder
-            )
+            with held.for_call():
+                result = await loop.run(
+                    agent, task.inputs, (), sync_model=False, deps=deps, recorder=recorder
+                )
         except SecurityBlockedError as exc:
             grade, error = Grade(0.0), describe(exc)
         else:

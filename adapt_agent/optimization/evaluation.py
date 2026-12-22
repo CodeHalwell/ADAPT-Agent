@@ -1357,6 +1357,7 @@ class EvaluationHarness:
         with holding_world(self._world_for(example), example) as held:
 
             def in_new_world(payload: Any) -> Any:
+                held.open()
                 with held.for_call():
                     return runner(payload)
 
@@ -1391,6 +1392,7 @@ class EvaluationHarness:
         with holding_world(self._world_for(example), example) as held:
 
             async def in_new_world(payload: Any) -> Any:
+                held.open()
                 with held.for_call():
                     return await runner(payload)
 

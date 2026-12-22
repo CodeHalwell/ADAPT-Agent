@@ -107,8 +107,8 @@ reward = Reward(refund_made)
 **A world** is a function of the task that returns a context manager. What it
 yields is the run's [`deps`](harness.md#dependencies-and-the-run-context). Every
 run has one to itself, which stays open until the run has been graded and is then
-cleared away. Tools run on worker threads, so it must allow that. An evaluation
-that gives up on a call at its `timeout=` leaves the world open until that call ends.
+cleared away. Tools run on worker threads, so it must allow that. A call or a tool
+that overran its timeout may still be running, and keeps the world open until it ends.
 
 **A reward** scores a run from 0 to 1. Its parts are functions like the one
 above, any [metric](evals.md), or both, averaged by `weights=` if you give
@@ -155,8 +155,8 @@ between good and bad runs of the same task, so a task that is always or never
 solved teaches it nothing, and the summary lists those.
 
 - **A run that could not be graded has no reward.** Its world could not be set
-  up, a provider was down, or the grader raised. It is left out and listed with its
-  error. A 0 would teach the model that its answer was wrong.
+  up, a provider was down, the grader raised, or a tool that overran its timeout was
+  still changing the world. It is left out and listed with its error. A 0 would teach the model that its answer was wrong.
 - **A run that reached its turn or token limit** is graded on what it did.
 - **The gate stays on.** A run it stops scores 0. A call it blocks is in
   `run.blocked`, beside the reward, and changes it only if a check in `require=`
