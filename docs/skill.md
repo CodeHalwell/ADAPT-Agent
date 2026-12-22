@@ -92,7 +92,7 @@ The exit code is the useful part: put it beside the lint step in CI and a
 forgotten re-run fails the build instead of quietly shipping old guidance.
 
 ```
-  adapt-agent: installed 0.8.0, running 0.9.0 -- stale
+  adapt-agent: installed 0.9.0, running 0.10.0 -- stale
 
 Install with: adapt install skill adapt-agent --force
 ```
