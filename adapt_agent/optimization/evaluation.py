@@ -188,7 +188,7 @@ def require_finished(output: Any) -> Any:
     waiting = f" on {', '.join(names)}" if names else ""
     raise RunPausedError(
         f"the run of {getattr(output, 'agent', 'the agent')!r} paused, waiting{waiting}, and "
-        "was not resumed; a paused run is not a finished one, so the row counts as failed"
+        "was not resumed; a paused run is not a finished one, so it was not scored"
     )
 
 

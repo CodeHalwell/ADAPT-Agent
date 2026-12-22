@@ -266,7 +266,11 @@ def checked_tasks(tasks: GoldenDataset | Iterable[Any] | str | Path) -> list[Exa
 
 
 async def play(agent: Agent, task: Example, reward: Reward, world: World | None) -> ScoredRun:
-    """One run of ``task``, in a world of its own, and its reward."""
+    """One run of ``task``, in a world of its own, and its reward. A run that
+    paused has none: a tool source can bring in a deferred tool that
+    :func:`require_trainable` could not see."""
+    from adapt_agent.optimization.evaluation import require_finished
+
     recorder = RolloutRecorder(agent.provider) if agent.provider.returns_tokens else None
     held = HeldWorld(world, task)
     result = None
@@ -281,13 +285,15 @@ async def play(agent: Agent, task: Example, reward: Reward, world: World | None)
         except SecurityBlockedError as exc:
             grade, error = Grade(0.0), describe(exc)
         else:
-            grade = await asyncio.to_thread(reward.grade, result, task, deps)
+            grade = await asyncio.to_thread(reward.grade, require_finished(result), task, deps)
     except Exception as exc:
         logger.warning("A run of %s has no reward: %s", task_name(task), describe(exc))
         error = describe(exc)
     finally:
         await asyncio.to_thread(held.close)
-    rollout = None if recorder is None else recorder.rollout()
+    rollout = None if result is None else result.rollout
+    if result is None and recorder is not None:
+        rollout = recorder.rollout(complete=grade is not None)
     if grade is None:
         return ScoredRun(task, result=result, rollout=rollout, error=error)
     return ScoredRun(task, grade.reward, grade.parts, grade.failed, result, rollout, error)

@@ -37,6 +37,7 @@ from adapt_agent.harness import (
     sequence,
     tool,
 )
+from adapt_agent.harness.sources import Listing, Offer, Opening, ToolSource
 from adapt_agent.harness.testing import RecordedRequest, reply, tool_calls
 from adapt_agent.optimization import evaluate_agent
 from adapt_agent.optimization.dataset import Example, GoldenDataset
@@ -353,7 +354,7 @@ def test_a_grader_that_crashes_leaves_no_reward() -> None:
         groups = collect(agent, TASKS[:1], reward=reward, world=shop, runs=1)
         (run,) = groups.runs
         assert run.reward is None and "the grader fell over" in str(run.error)
-        assert run.result is not None and run.rollout is not None
+        assert run.result is not None and run.rollout is not None and run.rollout.complete
         assert "Not graded, 1 run(s): RuntimeError: the grader fell over" in groups.summary()
 
 
@@ -364,6 +365,7 @@ def test_a_provider_that_is_down_leaves_no_reward() -> None:
     agent = build_agent(ScriptedPolicy(down), retry=RetryPolicy(attempts=1))
     (run,) = collect(agent, TASKS[:1], reward=Reward(full), runs=1).runs
     assert run.reward is None and run.result is None and "refused" in str(run.error)
+    assert run.rollout is not None and not run.rollout.complete
 
 
 def test_a_run_that_reached_its_limit_is_graded_on_what_it_did() -> None:
@@ -406,6 +408,31 @@ def test_nobody_is_there_to_approve() -> None:
     for agent in (waits, boss):
         with pytest.raises(ValueError, match="wait for a person"):
             collect(agent, TASKS, reward=Reward(full))
+
+
+class Colleagues(ToolSource):
+    """A source whose tool is answered by a person: only a run finds that out."""
+
+    name, untrusted, prefix = "colleagues", False, "ask_"
+
+    async def load(self, opening: Opening) -> Listing:
+        shown = {"name": "ask_boss", "description": "Ask the boss."}
+        return Listing([Offer("boss", shown, lambda _: ask_boss, screened=False)])
+
+
+@tool(deferred=True)
+def ask_boss(question: str) -> str:
+    """Ask the boss."""
+    raise AssertionError("a person answers this")
+
+
+def test_a_run_that_paused_has_no_reward_and_is_not_trained_on() -> None:
+    policy = ScriptedPolicy(lambda request: tool_calls(("ask_boss", {"question": "May I?"})))
+    agent = Agent(model=policy, tools=[Colleagues()])
+    groups = collect(agent, TASKS[:1], reward=Reward(full), runs=2)
+    for run in groups.runs:
+        assert run.reward is None and "waiting on ask_boss" in str(run.error)
+        assert run.rollout is not None and not run.rollout.complete
 
 
 def test_what_cannot_be_collected_is_refused() -> None:

@@ -4984,6 +4984,22 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_HARNESS_REWARDS,
     ),
     Mutant(
+        "reward-paused-run-scores",
+        _HARNESS_COLLECTING,
+        "reward.grade, require_finished(result), task",
+        "reward.grade, result, task",
+        "a run that paused for a person is not scored as a finished one",
+        tests=_TESTS_HARNESS_REWARDS,
+    ),
+    Mutant(
+        "reward-paused-run-trained-on",
+        _HARNESS_COLLECTING,
+        "    rollout = None if result is None else result.rollout\n    if result is None and",
+        "    rollout = recorder and recorder.rollout()\n    if result is None and",
+        "a collected run that paused still says that its record is not all of it",
+        tests=_TESTS_HARNESS_REWARDS,
+    ),
+    Mutant(
         "reward-broken-world-scores",
         "adapt_agent/optimization/evaluation.py",
         "        if isinstance(exc, WorldError):\n            return True\n",
