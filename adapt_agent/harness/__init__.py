@@ -44,6 +44,7 @@ from adapt_agent.harness.collecting import (
     check_reward,
     collect,
 )
+from adapt_agent.harness.comparing import Comparison, compare
 from adapt_agent.harness.composition import (
     Composition,
     CompositionResult,
@@ -118,6 +119,7 @@ __all__ = [
     "ChoiceAnswer",
     "ClearToolResults",
     "Collected",
+    "Comparison",
     "Composition",
     "CompositionCheckpoint",
     "CompositionResult",
@@ -188,6 +190,7 @@ __all__ = [
     "acollect",
     "check_reward",
     "collect",
+    "compare",
     "handoff",
     "parallel",
     "sequence",

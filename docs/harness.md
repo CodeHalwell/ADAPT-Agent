@@ -116,6 +116,7 @@ says more about each.
 | [`31_harness_fast_and_slow.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/31_harness_fast_and_slow.py) | [Fast and slow thinking](#fast-and-slow-thinking): easy requests on a small model, tuned for cost |
 | [`32_harness_dotfetch.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/32_harness_dotfetch.py) | [A few tools per run](#tools-from-dotfetch) from a large registry, and tuning how many |
 | [`33_harness_rewards.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/33_harness_rewards.py) | [Tasks, worlds and rewards](training.md#tasks-worlds-and-rewards) to train a model on |
+| [`34_harness_train_on_tinker.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/34_harness_train_on_tinker.py) | [Training on Tinker](training.md#train-on-tinker). It runs offline up to the part that costs money |
 | [`30_harness_lab_assistant.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/30_harness_lab_assistant.py) | A complete agent with a [dry run](#dry-runs), which `--model` runs on a real model |
 
 ---

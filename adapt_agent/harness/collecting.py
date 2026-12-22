@@ -156,12 +156,14 @@ class Collected:
 
     def summary(self) -> str:
         """The pass rate, the tasks that teach nothing, and what the reward
-        leaves out, as text."""
+        leaves out, as text. One run of a task cannot show that it teaches
+        nothing, so those are listed only when there were more."""
         runs = self.runs
         rate = "none graded" if self.pass_rate is None else f"{self.pass_rate:.0%} solved"
         lines = [f"{len(self)} task(s), {len(runs)} run(s): {rate}"]
-        lines += listed("Always solved", self.always)
-        lines += listed("Never solved", self.never)
+        if len(runs) > len(self):
+            lines += listed("Always solved", self.always)
+            lines += listed("Never solved", self.never)
         for error, times in Counter(run.error for run in self.ungraded).most_common():
             lines.append(f"Not graded, {times} run(s): {error}")
         blocked = Counter(verdict.tool_name for run in runs for verdict in run.blocked)

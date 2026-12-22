@@ -227,7 +227,7 @@ def render_lines(
     return list(map(ord, head + "".join(map(message_line, messages))))
 
 
-def parse_line(sampled: Sequence[int]) -> tuple[Block, ...]:
+def parse_line(sampled: Sequence[int], tools: Sequence[ToolSpec]) -> tuple[Block, ...]:
     """A :class:`ScriptedPolicy`'s reply; one that was cut off is its text."""
     text = "".join(map(chr, sampled))
     try:

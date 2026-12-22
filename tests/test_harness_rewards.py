@@ -326,6 +326,12 @@ def test_groups_say_which_tasks_teach_something() -> None:
     assert "Never solved, 1 task(s): 'impossible'" in summary
 
 
+def test_one_run_of_a_task_does_not_show_that_it_teaches_nothing() -> None:
+    agent = build_agent(ScriptedPolicy(plays(solve)))
+    groups = collect(agent, TASKS, reward=Reward(refund_made), world=shop, runs=1)
+    assert groups.summary() == "2 task(s), 2 run(s): 100% solved"
+
+
 def test_each_run_keeps_its_own_tokens() -> None:
     agent = build_agent(ScriptedPolicy(plays(solve, only_says_so)))
     reward = Reward(refund_made)

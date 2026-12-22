@@ -14,7 +14,7 @@ It is three functions, and a trainer's library has all three:
 - ``render(system, messages, tools)`` returns the prompt's token ids;
 - ``sample(prompt, max_tokens)`` returns a :class:`Sample`, or an awaitable of
   one. ``max_tokens`` is the agent's own setting, or ``None`` for the trainer's;
-- ``parse(sampled)`` returns the reply's content blocks.
+- ``parse(sampled, tools)`` returns the reply's content blocks.
 
 :mod:`adapt_agent.harness.tinker` fills them in for Tinker, and
 :class:`~adapt_agent.harness.testing.ScriptedPolicy` plays a script, offline.
@@ -50,20 +50,22 @@ class Sample:
         logprobs: The log-probability of each.
         id: The sampler's own name for the sample, if it gives one.
         truncated: Whether it was cut off at the token limit.
+        cached: How many of the prompt's ids the sampler had cached.
     """
 
     ids: Sequence[int]
     logprobs: Sequence[float]
     id: str | None = None
     truncated: bool = False
+    cached: int = 0
 
 
 #: Messages and tools to the prompt's token ids.
 Render = Callable[[str | None, Sequence[Message], Sequence[ToolSpec]], Sequence[int]]
 #: The prompt's ids, and the most tokens to sample, to the reply.
 Sampler = Callable[[Sequence[int], int | None], Sample | Awaitable[Sample]]
-#: The sampled ids to the reply's blocks.
-Parse = Callable[[Sequence[int]], Iterable[Block]]
+#: The sampled ids, and the tools on offer, to the reply's blocks.
+Parse = Callable[[Sequence[int], Sequence[ToolSpec]], Iterable[Block]]
 
 
 class SampledPolicy(ModelProvider):
@@ -134,13 +136,15 @@ class SampledPolicy(ModelProvider):
             usage=self._record_usage(len(prompt), len(sample.ids)),
             model=self.model,
             provider=self.name,
-            tokens=CallTokens(prompt, tuple(sample.ids), tuple(sample.logprobs), sample.id),
+            tokens=CallTokens(
+                prompt, tuple(sample.ids), tuple(sample.logprobs), sample.id, sample.cached
+            ),
         )
 
     def _reply(self, sample: Sample, tools: Sequence[ToolSpec]) -> tuple[tuple[Block, ...], str]:
         """The reply's blocks and stop reason. A call in a reply that was cut
         off is left out: it may be cut off too."""
-        blocks = tuple(self._parse(sample.ids))
+        blocks = tuple(self._parse(sample.ids, tools))
         if sample.truncated:
             whole = tuple(block for block in blocks if not isinstance(block, ToolUseBlock))
             return whole, "max_tokens"
@@ -171,16 +175,25 @@ class SampledPolicy(ModelProvider):
 
 def text_arguments(arguments: Mapping[str, Any], schema: Mapping[str, Any]) -> dict[str, Any]:
     """``arguments`` with each value that ``schema`` says is a string put back
-    into the text the model wrote (``7`` to ``"7"``, ``True`` to ``"true"``)."""
+    into text (``7`` to ``"7"``, ``True`` to ``"true"``)."""
     properties = schema.get("properties", {})
     return {
         name: (
             json.dumps(value, ensure_ascii=False)
-            if not isinstance(value, str) and properties.get(name, {}).get("type") == "string"
+            if not isinstance(value, str) and wants_text(properties.get(name, {}), value)
             else value
         )
         for name, value in arguments.items()
     }
+
+
+def wants_text(schema: Mapping[str, Any], value: Any) -> bool:
+    """Whether a parameter with ``schema`` takes text, so that ``value`` should
+    have been left as text. An optional one takes ``None`` as well."""
+    kinds = {option.get("type") for option in schema.get("anyOf", [schema])}
+    if value is None and "null" in kinds:
+        return False
+    return "string" in kinds and kinds <= {"string", "null"}
 
 
 __all__ = ["Sample", "SampledPolicy"]

@@ -295,6 +295,8 @@ class CallTokens:
         sampled: The ids it wrote.
         logprobs: The log-probability of each sampled id, as it was sampled.
         sample_id: The sampler's own name for the sample, if it gives one.
+        cached: How many of the prompt's ids the sampler had cached, which
+            cost less.
 
     Raises:
         ValueError: There is not one finite log-probability for each sampled
@@ -305,6 +307,7 @@ class CallTokens:
     sampled: tuple[int, ...]
     logprobs: tuple[float, ...]
     sample_id: str | None = None
+    cached: int = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "prompt", tuple(self.prompt))
@@ -324,6 +327,7 @@ class CallTokens:
             "sampled": list(self.sampled),
             "logprobs": list(self.logprobs),
             "sample_id": self.sample_id,
+            "cached": self.cached,
         }
 
 

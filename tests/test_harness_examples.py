@@ -170,3 +170,10 @@ def test_a_leaky_reward_is_found_and_the_runs_are_scored():
     assert "Always solved, 1 task(s): 'lost'" in out
     assert "Never solved, 1 task(s): 'new card'" in out
     assert "2 model calls in one sequence" in out
+
+
+def test_the_tinker_example_spends_nothing_unless_it_is_told_to():
+    out = example_output("34_harness_train_on_tinker.py")
+    assert "192 tasks to train on, 48 kept back." in out
+    assert "The reward scored every honest run 1 and every cheat 0." in out
+    assert "with a Tinker account: --estimate" in out

@@ -72,6 +72,7 @@ breaks the library is noticed without a commit), and as the gate of a release:
 | `test` | `pip install -e ".[dev,mcp,dotfetch]"` -- **no framework** (`pydantic` comes in with the MCP SDK and dotfetch) -- and the whole suite with `--cov-fail-under=85`, on Python 3.11, 3.12, 3.13 and 3.14. |
 | `test-os` | The whole suite (minus `timing` tests) on macOS and Windows, Python 3.12. Non-blocking (`continue-on-error`) until it has been seen green on those runners. |
 | `provider-sdks` | The provider contract tests against the real model SDKs (`.[dev,judges,mcp,system-one]` with `mistralai`, `cohere`, `boto3` and `huggingface_hub`), offline, on Python 3.13. |
+| `tinker` | `tests/test_harness_tinker.py` against the real Tinker cookbook, with a stand-in for its service: no account, and nothing spent. Every other job skips that file. Python 3.12. |
 | `audit` | `pip-audit` over the runtime dependencies (what `pip install adapt-agent` pulls in). |
 | `frameworks` | One job per framework extra (`langgraph`, `pydantic-ai`, `crewai`, `openai-agents`, `claude-agent`, `google-adk`, `microsoft-agent-framework`), each `.[dev,<extra>]` at its latest release on Python 3.12, running the whole suite so the `test_real_*` files execute. |
 | `frameworks-floor` | The same, with each framework pinned to the minimum its extra declares. It is blocking: if you change a floor in `pyproject.toml`, this job is what validates it, and a red one means the declared floor is no longer true. |

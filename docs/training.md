@@ -37,7 +37,8 @@ for segment in result.rollout.segments:
 
 `SampledPolicy(render, sample, parse)` is a provider made of three functions,
 which a trainer's library already has: messages to token ids, token ids to a
-sampled reply, and sampled ids back to text and tool calls.
+sampled reply, and sampled ids back to text and tool calls. For Tinker they are
+[filled in for you](#train-on-tinker).
 
 - **Only the model's own words are trained on.** A reply from a fallback, a
   routed model or a sub-agent on another model is context. So is one that a hook
@@ -178,3 +179,110 @@ report = evaluate_agent(build_agent(policy), tasks, metrics=reward, world=shop)
 
 `agent.optimize(tasks, metrics=reward, world=shop)` takes them too. A row whose
 world could not be set up is left out of the score.
+
+---
+
+## Train on Tinker
+
+[Tinker](https://thinkingmachines.ai/tinker/) is a hosted service that samples and
+updates an open model for you. The training loop runs on your own computer and
+needs no GPU. It is paid for by the token, and needs an account and
+`TINKER_API_KEY`. The loop is the Tinker cookbook's own, and
+`adapt_agent.harness.tinker` gives it your agent's runs.
+
+```bash
+pip install "adapt-agent[tinker]"
+```
+
+The cookbook needs PyTorch, and on Linux that brings several GB of GPU libraries
+with it. Nothing here uses them. To do without, install the CPU build first:
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+```
+
+With `build_agent`, `reward` and `shop` from above, and some tasks kept back:
+
+```python
+import asyncio
+import logging
+
+from tinker_cookbook.rl import train
+
+from adapt_agent.harness.tinker import AgentTasks, Training
+
+MODEL, RENDERER = "Qwen/Qwen3.5-4B", "qwen3_5_preserve_thinking"
+
+setup = Training(build_agent, tasks, reward=reward, world=shop, runs=8, test=held_out)
+dataset = AgentTasks(setup=setup, model_name=MODEL, renderer_name=RENDERER, batch_size=16)
+print(dataset.estimate(steps=36, max_tokens=1024))  # plays a few real runs, then gives a price
+
+logging.getLogger("tinker_cookbook.rl.train").setLevel(logging.WARNING)
+config = train.Config(
+    model_name=MODEL,
+    recipe_name="refunds",
+    dataset_builder=dataset,
+    learning_rate=4e-5,
+    max_tokens=1024,
+    remove_constant_reward_groups=True,
+    log_path="runs/refunds",
+)
+asyncio.run(train.main(config))  # this is what costs money
+```
+
+- **Estimate first.** `estimate` plays a few tasks once each, counts the tokens
+  and prices the whole of training, without the `test` tasks. It also shows how
+  the untrained model does. If it never solves a task, there is nothing for it to
+  learn from yet.
+- **Choose a renderer that keeps the model's reasoning** in the history. One that
+  drops it writes the history differently for every call, so each call is trained
+  on by itself, at about twice the price.
+- **`remove_constant_reward_groups=True`** drops a task whose runs all scored the
+  same. It costs money and teaches nothing, but the cookbook keeps it by default.
+- **Everything the model reads and writes goes to Tinker,** what the gate withheld
+  included. The cookbook also writes the full text of a few runs to its log for
+  every batch, and has no setting for that. The `logging` line above keeps them out.
+- **A run that could not be graded** is left out and reported as a rollout error. If
+  that is every run of a task, training stops, so that you do not pay for a broken
+  world. The cookbook's `catch_group_errors=True` carries on instead.
+- **Watch more than the reward.** The cookbook logs `solved`, `blocked_calls`,
+  `segments`, each part of the reward and how often each check in `require=`
+  failed. It does so for each of the names in a row's `tags` as well.
+
+### Was it worth it?
+
+A model that does better on the tasks it was trained on has shown little.
+`compare` runs the trained agent on the tasks you kept back, beside the ones it has
+to beat:
+
+```python
+from adapt_agent.harness import compare
+from adapt_agent.harness.tinker import hosted_policy
+
+before = hosted_policy(MODEL, RENDERER)
+after = hosted_policy(MODEL, RENDERER, weights="tinker://...")  # from checkpoints.jsonl
+
+result = compare(
+    build_agent(after),
+    {"original": build_agent(before), "tuned prompt": tuned_agent},
+    held_out,
+    reward=reward,
+    world=shop,
+    runs=4,
+)
+print(result.better)
+print(result.summary())
+```
+
+Each task's runs are averaged, and the averages are compared pair by pair with the
+[test the optimisers use](evals.md). `better` is true only if the trained agent beat
+every other one by more than chance. More runs make each average steadier, but only
+more tasks can show a gain: with fewer than five it is never true. The summary also
+gives what the reward leaves out: turns, tokens and blocked calls.
+
+`compare` works with any provider, so it can judge a model trained elsewhere.
+
+Example [`34`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/34_harness_train_on_tinker.py)
+has all of this in one script. It tests its reward offline, and spends nothing
+until it is told to. The adapter is tested against the real cookbook with a
+stand-in for the service. No model has been trained with it on Tinker yet.

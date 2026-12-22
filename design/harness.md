@@ -1,10 +1,11 @@
 # Design: `adapt_agent.harness`, a governed and measurable agent loop
 
-**Status:** M1 to M10 built and the open questions decided; M11 to M13 proposed; "Later" for discussion · **Date:** 18 December 2026, roadmap added 20 December 2026, M6 and M7 built and questions decided 21 December 2026, M8 to M10 built and M11 to M13 proposed 22 December 2026 · **Release:** M1 to M7 in 0.9.0, marked experimental
+**Status:** M1 to M13 built, except for one real training run (M13), and the open questions decided; "Later" for discussion · **Date:** 18 December 2026, roadmap added 20 December 2026, M6 and M7 built and questions decided 21 December 2026, M8 to M13 built 22 December 2026 · **Release:** M1 to M7 in 0.9.0, marked experimental
 
-M1 to M10 are built, and `docs/harness.md` documents them. Each milestone's
-status note says where the build differs from its plan. M11 to M13, and what is
-listed under "Later", are proposals, not documentation, and names may change.
+M1 to M13 are built. `docs/harness.md` documents M1 to M10, and
+`docs/training.md` M11 to M13. Each milestone's status note says where the build
+differs from its plan. What is listed under "Later" is a proposal, not
+documentation, and names may change.
 This document lives outside `docs/` on purpose: it keeps each plan as it was
 made, with names the build changed in places, and the docs tests resolve every
 `adapt_agent` import in a snippet.
@@ -1043,8 +1044,8 @@ installed.
 
 ### Training a model in the harness
 
-*Status: proposed on 22 December 2026, for review. Nothing in M11 to M13 is
-built, and names may change.*
+*Status: M11 to M13 built on 22 December 2026, except for M13's one real
+training run.*
 
 The optimiser changes the words an agent is given. Reinforcement learning (RL)
 changes the model's weights: the model tries each task several times, each try
@@ -1067,6 +1068,17 @@ and tasks.
 | A model trained on a balanced set of 18 harness variations scored 39.0 on average with harnesses it had not seen. Trained on one harness, it scored 29.8, and untrained, 21.9 ([Harness Scaling](https://arxiv.org/abs/2610.29458)). A plain mix of six harnesses gained nothing in [another study](https://arxiv.org/abs/2609.13739). | Varying the harness is part of M13, but optional and last. |
 
 ### M11: a record to train on
+
+*Status: built on 22 December 2026. Differences from the plan below:*
+
+- *A run whose reply is cut off at the token limit ends with
+  `stop_reason="max_tokens"`, so that it can be scored. With any other provider
+  it still raises.*
+- *A draft the router turned down and a summary the harness refused are left out
+  too, and `rollout.left_out` counts everything that was.*
+- *The record has the run's id. The task and its group are on `ScoredRun` and
+  `Group` (M12), and the sampler's own ids say which weights a call came from.
+  There is no fingerprint of the settings, as nothing varies them yet.*
 
 ```python
 policy = SampledPolicy(render, sample, parse)  # M13 fills these in for Tinker
@@ -1112,6 +1124,20 @@ broken sequence, keeping a reply that a hook changed, and accepting a reply
 without log-probabilities.
 
 ### M12: tasks and rewards
+
+*Status: built on 22 December 2026. Differences from the plan below:*
+
+- *`check_reward` takes `build_agent` first. The scripts play in place of the
+  agent's model, so they meet its tools and gate as well as its world.*
+- *A run the gate stops scores 0, even when what it stopped was the task's own
+  input.*
+- *A world is an ordinary context manager; there is no async one. One that
+  cannot be cleared away is logged, and the run keeps its reward.*
+- *A tool that fails mid-run is answered with its error, as in any run. The
+  reward has to raise if that should void it.*
+- *`world=` is on `evaluate_agent`, `EvaluationHarness` and both `optimize`
+  methods. Each try of a row has a world of its own. It cannot be combined with
+  `deps=`, or used with conversations.*
 
 ```python
 @contextmanager
@@ -1161,6 +1187,23 @@ own world; `check_reward` catches a loophole planted in a reward; and a grader
 that crashes leaves no reward. There are mutants for each.
 
 ### M13: training on Tinker, and proof that it helped
+
+*Status: built on 22 December 2026, except for the one real run, which needs a
+Tinker account and money, and for varying the harness, which waits for it.
+Differences from the plan below:*
+
+- *`AgentTasks` takes the names of the model and the renderer, as it renders the
+  prompts itself, and `estimate()` is on it instead of on `Training`.*
+- *If no run of a task could be graded, training stops, unless the cookbook is
+  told to carry on. A broken world would otherwise be paid for.*
+- *Text arguments are read back from what the model wrote. The cookbook reads
+  `1.10` as the number 1.1, which the tool's schema alone cannot undo.*
+- *`compare()` is not tied to Tinker: it compares any agents.*
+- *The CI job runs the cookbook's whole training loop, and not only its rollout
+  and data classes, against a stand-in for the service.*
+- *A check's failures are logged for every run. The cookbook averages a measure
+  over the runs that report it, so reporting failures alone would always read as
+  all of them.*
 
 Tinker is Thinking Machines' hosted training service. The training loop runs on
 your own computer and needs no GPU, because the model is sampled and updated on

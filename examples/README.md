@@ -43,6 +43,7 @@ python examples/14_end_to_end_support_desk.py     # everything together
 | Send the easy requests to a small model, and tune how many (experimental) | [`31`](31_harness_fast_and_slow.py) and [fast and slow thinking](../docs/harness.md#fast-and-slow-thinking) |
 | Offer a model a few tools per run out of a large registry, and tune how many (experimental) | [`32`](32_harness_dotfetch.py) and [tools from dotfetch](../docs/harness.md#tools-from-dotfetch) |
 | Score an agent's runs by what they did, test that score, and collect runs to train a model on (experimental) | [`33`](33_harness_rewards.py) and [training a model](../docs/training.md) |
+| Train a small model inside the agent it will be used in, and find out whether it helped (experimental) | [`34`](34_harness_train_on_tinker.py) and [Train on Tinker](../docs/training.md#train-on-tinker) |
 | Compare six workflows on seven SDKs with a local model | [Run the benchmark](live_benchmark/README.md) or [read the Qwen results](live_benchmark/RESULTS.md) |
 | Check whether a saved configuration improves unseen cases | [`16`](16_measure_performance.py) and the [experiment guide](performance/README.md) |
 | Do any of this from a shell, or gate CI on eval scores | [`15`](15_cli_tour.py) |
@@ -445,6 +446,15 @@ a small SQLite shop of its own, and the reward looks at what the run did to it.
 Scripts that only look as if they did the job find the hole in a first reward
 that believes the agent. The second one holds, so every task is run eight times,
 and the summary says which tasks have something to teach.
+
+### `34_harness_train_on_tinker.py`
+
+Trains a small open model to handle refunds, on Tinker's hosted service. With no
+flag it runs offline and spends nothing: it makes the tasks, keeps some back and
+tests the reward. `--estimate` plays a few real runs and gives a price, `--train`
+trains the model, and `--compare` says whether it now does better on the tasks
+that were kept back. Those three cost money, and need
+`pip install "adapt-agent[tinker]"` and `TINKER_API_KEY`.
 
 ## Per-framework example ladders
 

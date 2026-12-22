@@ -86,6 +86,7 @@ _HARNESS_ROUTING = "adapt_agent/harness/routing.py"
 _HARNESS_ROLLOUT = "adapt_agent/harness/rollout.py"
 _HARNESS_REWARDS = "adapt_agent/harness/rewards.py"
 _HARNESS_COLLECTING = "adapt_agent/harness/collecting.py"
+_HARNESS_COMPARING = "adapt_agent/harness/comparing.py"
 _PROVIDERS = "adapt_agent/optimization/providers.py"
 _OPTIMIZERS = "adapt_agent/optimization/optimizers.py"
 _GOVERNED = "adapt_agent/adapters/_governed.py"
@@ -219,6 +220,7 @@ _TESTS_HARNESS_ROUTING_AND_OUTPUT = tests("harness_routing", "harness_output")
 _TESTS_HARNESS_DECISIONS = tests("harness_decisions")
 _TESTS_HARNESS_ROLLOUT = tests("harness_rollout")
 _TESTS_HARNESS_REWARDS = tests("harness_rewards")
+_TESTS_HARNESS_COMPARING = tests("harness_comparing")
 _TESTS_COST_OBJECTIVE = tests("optimize_cost_objective")
 _TESTS_COST_REPRICED = tests("optimize_extractors", "harness_routing", "harness_optimize")
 _TESTS_HARNESS_OPTIMIZE = tests("harness_optimize")
@@ -4950,6 +4952,14 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_HARNESS_ROLLOUT,
     ),
     Mutant(
+        "rollout-number-for-text",
+        "adapt_agent/harness/policy.py",
+        '    return "string" in kinds and kinds <= {"string", "null"}\n',
+        "    return False\n",
+        "an argument the tool takes as text reaches it as text, though a parser read a number",
+        tests=_TESTS_HARNESS_ROLLOUT,
+    ),
+    Mutant(
         "reward-shared-world",
         _HARNESS_COLLECTING,
         "    held = HeldWorld(world, task)\n",
@@ -5004,6 +5014,38 @@ MUTANTS: tuple[Mutant, ...] = (
         "    if False:\n",
         "an agent that would wait for a person is refused",
         tests=_TESTS_HARNESS_REWARDS,
+    ),
+    Mutant(
+        "compare-any-gain-is-better",
+        _HARNESS_COMPARING,
+        "all(test.significant for",
+        "all(test.delta > 0 for",
+        "a gain that could be chance is not reported as one",
+        tests=_TESTS_HARNESS_COMPARING,
+    ),
+    Mutant(
+        "compare-beats-one-of-them",
+        _HARNESS_COMPARING,
+        "        return all(test.significant",
+        "        return any(test.significant",
+        "a trained agent is better only if it beat every other one, the tuned prompt included",
+        tests=_TESTS_HARNESS_COMPARING,
+    ),
+    Mutant(
+        "compare-ungraded-scores",
+        _HARNESS_COMPARING,
+        "len(group.rewards) if group.rewards else None",
+        "len(group.rewards) if group.rewards else 0.0",
+        "a task that could not be graded does not count against the agent",
+        tests=_TESTS_HARNESS_COMPARING,
+    ),
+    Mutant(
+        "compare-sides-swapped",
+        _HARNESS_COMPARING,
+        "compare_rows(rows[name], rows[TRAINED],",
+        "compare_rows(rows[TRAINED], rows[name],",
+        "a gain is the trained agent's, not the other one's",
+        tests=_TESTS_HARNESS_COMPARING,
     ),
     Mutant(
         "opt-cost-dearer-accepted",

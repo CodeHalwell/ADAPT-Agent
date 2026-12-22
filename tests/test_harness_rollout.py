@@ -462,7 +462,7 @@ def test_every_sampled_token_needs_a_finite_probability(logprobs: tuple[float, .
     policy = SampledPolicy(
         lambda system, messages, tools: [1, 2],
         lambda prompt, max_tokens: Sample([3, 4], logprobs),
-        lambda sampled: [TextBlock("Hi.")],
+        lambda sampled, tools: [TextBlock("Hi.")],
     )
     with pytest.raises(ValueError, match="log-probabilit"):
         Agent(model=policy).run("Hello")
@@ -480,7 +480,9 @@ def test_an_async_sampler_is_waited_for_and_told_the_token_limit() -> None:
         limits.append(max_tokens)
         return Sample([5], [-0.1], "s1")
 
-    policy = SampledPolicy(lambda *a: [1], sample, lambda sampled: [TextBlock("Hi.")], model="m")
+    policy = SampledPolicy(
+        lambda *a: [1], sample, lambda sampled, tools: [TextBlock("Hi.")], model="m"
+    )
     for settings in ({}, {"max_tokens": 9}):
         result = Agent(model=policy, settings=settings).run("Hello")
         assert (result.output, result.model, result.provider) == ("Hi.", "m", "policy")
@@ -500,6 +502,11 @@ def test_text_the_parser_took_for_something_else_is_put_back() -> None:
     }
     parsed = {"id": 7, "flag": True, "name": "é", "count": 7, "any": 7, "extra": 7}
     assert text_arguments(parsed, schema) == {**parsed, "id": "7", "flag": "true"}
+    maybe = {"properties": {"id": {"anyOf": [{"type": "string"}, {"type": "null"}]}}}
+    assert text_arguments({"id": 7}, maybe) == {"id": "7"}
+    assert text_arguments({"id": None}, maybe) == {"id": None}
+    either = {"properties": {"id": {"anyOf": [{"type": "string"}, {"type": "integer"}]}}}
+    assert text_arguments({"id": 7}, either) == {"id": 7}
 
 
 def test_a_call_parsed_with_no_id_is_given_one() -> None:
@@ -509,7 +516,7 @@ def test_a_call_parsed_with_no_id_is_given_one() -> None:
     ]
     replies = iter([calls, [TextBlock("Paid.")]])
     policy = SampledPolicy(
-        lambda *a: [1], lambda *a: Sample([2], [-0.1]), lambda sampled: next(replies)
+        lambda *a: [1], lambda *a: Sample([2], [-0.1]), lambda sampled, tools: next(replies)
     )
     result = Agent(model=policy, tools=[lookup]).run("Orders?")
     assert [call.result for call in result.trajectory.tool_calls] == [
