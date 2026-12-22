@@ -900,6 +900,32 @@ def child_asking(kw: dict[str, Any]) -> Agent:
     )
 
 
+@pytest.mark.parametrize("risk", [0.1, 0.9])
+def test_a_call_is_not_run_once_its_own_ask_has_spent_the_budget(risk: float) -> None:
+    ran: list[str] = []
+
+    @tool
+    def pay(order_id: str) -> str:
+        """Pay for an order."""
+        ran.append(order_id)
+        return "paid"
+
+    agent = Agent(
+        model=ScriptedProvider([tool_calls(("pay", {"order_id": "7"}), usage=(1, 0))]),
+        tools=[pay],
+        ask=Ask(ScriptedDecisions([risk], usage=(100, 0)), "Is it risky?", name="risky"),
+        approve=lambda decision, call: pytest.fail("asked about a call that will not run"),
+        budget=Budget(tokens=100),
+    )
+    result = agent.run("pay for order 7")
+    assert ran == [] and result.stop_reason == "budget"
+    assert result.trajectory.tool_calls[0].result == (
+        "Tool call 'pay' was not run: the run's budget was spent."
+    )
+    (verdict,) = result.decisions
+    assert (verdict.action, verdict.approved) == (("allow", None) if risk < 0.5 else ("ask", False))
+
+
 def test_a_spent_budget_stops_the_questions_too(prices: None) -> None:
     decider = ScriptedDecisions(["quick", 0.9], usage=(100, 0))
     agent, provider, _ = routed(

@@ -338,6 +338,8 @@ _LIMIT_REASONS = {
 _BESIDE_THE_ANSWER = f"it was made in the same turn as the answer given through {FINAL_RESULT}"
 #: The answer to a further ``final_result`` call in the same turn as the first.
 _UNUSED_ANSWER = f"Only the first {FINAL_RESULT} call in a turn is read; this one was not."
+#: The answer to a call that is not run, for a reason that is not the call's own.
+_NOT_RUN = "Tool call {tool!r} was not run: {why}."
 #: The answer to a call that would wait, but has no id of its own to be answered by.
 _NO_ID = (
     "Tool call {tool!r} was not run: it has no id of its own, so no decision or "
@@ -2680,9 +2682,13 @@ class _Run:
         place: int | None,
     ) -> _Decided:
         """The gate's check of a call that is ready to run, and the
-        approver's say where the gate asks for one (see :meth:`_decide`)."""
+        approver's say where the gate asks for one (see :meth:`_decide`). A
+        call whose own ``ask`` questions spent the last of the budget is not
+        run, and nobody is asked to approve it."""
         # This call is not pending yet, so every pending call counts.
         decision = await self._verdict(call, tool, self._state(self.turns, self.messages), span)
+        if not decision.blocked and self._budget_reached():
+            return self._overspent(call, decision, place)
         if decision.needs_approval:
             answer = await self._ask(call, tool, decision, place)
             if answer is not None:
@@ -2696,6 +2702,14 @@ class _Run:
         if tool.deferred:
             return self._defer(call, decision, place)
         return call, tool, kwargs
+
+    def _overspent(self, call: ToolUseBlock, decision: ToolDecision, place: int | None) -> _Outcome:
+        """The answer to a call the gate let past, once the budget is spent: it
+        is not run, and one that needed approval counts as not approved."""
+        approved = False if decision.needs_approval else None
+        self._record(GateVerdict("call", call.id, decision, approved), place)
+        why = _LIMIT_REASONS["budget"]
+        return self._error(call, _NOT_RUN.format(tool=call.name, why=why), ran=False)
 
     async def _verdict(
         self,
@@ -2824,7 +2838,7 @@ class _Run:
         """Answer ``call``, one of ``message``'s, without running it: a new
         entry in the trajectory, or for a call that waited, the entry at
         ``slot`` held for it."""
-        text = f"Tool call {call.name!r} was not run: {why}."
+        text = _NOT_RUN.format(tool=call.name, why=why)
         entry = ToolCall(call.name, dict(call.arguments), text, call.id)
         self._unran.add(self._put_call(entry, slot))
         hide_call(message, call)

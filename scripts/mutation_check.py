@@ -1703,6 +1703,14 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_HARNESS,
     ),
     Mutant(
+        "harness-ask-overspends",
+        _HARNESS_LOOP,
+        "        if not decision.blocked and self._budget_reached():\n",
+        "        if False:\n",
+        "a call whose Ask spent the last of the budget is not run",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
         "harness-route-rejected-draft-returned",
         _HARNESS_LOOP,
         "                self._last_text = self._text_before\n",
