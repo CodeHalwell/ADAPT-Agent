@@ -970,6 +970,8 @@ class _Run:
         and its calls that wait, and on resume, the answers given for them."""
         # The last text the model wrote, and the paused turns resumed so far.
         self._last_text = ""
+        # What it was before the last turn, for a turn whose answer the router turns down.
+        self._text_before = ""
         self._pauses = 0
         # This turn's calls that wait (see _wait), and their ids.
         self._waiting: list[Waiting] = []
@@ -1196,6 +1198,7 @@ class _Run:
             self.answered_by = self._answered.name
         message = response.to_message()
         self.messages.append(message)
+        self._text_before = self._last_text
         if response.text:
             self._last_text = response.text
         reason = response.stop_reason
@@ -1238,6 +1241,7 @@ class _Run:
             await self.gate.areview_output(response.text)
             if not await self._stands(response.text):
                 self.messages.pop()  # the agent's own model takes this turn again
+                self._last_text = self._text_before
                 return None
             self._output_screened = True
         return response.text, "stop_sequence" if reason == "stop_sequence" else "end_turn"

@@ -1703,6 +1703,14 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_HARNESS,
     ),
     Mutant(
+        "harness-route-rejected-draft-returned",
+        _HARNESS_LOOP,
+        "                self._last_text = self._text_before\n",
+        "",
+        "a draft the router turned down is not the output of a run that then hits a limit",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
         "harness-ask-without-approver",
         _HARNESS_LOOP,
         "approvals_supported=self.approver is not None",

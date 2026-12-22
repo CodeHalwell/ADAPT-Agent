@@ -417,6 +417,28 @@ def test_a_draft_that_does_not_answer_is_answered_again(verdict: Any) -> None:
     assert len(provider.requests[1].messages) == 1, "the agent's own model never saw the draft"
 
 
+def test_a_draft_turned_down_is_not_the_output_of_a_run_cut_short() -> None:
+    """The agent's own model runs out of time: the run ends on what it had said
+    before the draft, never on the draft."""
+
+    class Stalling(Levels):
+        async def arespond(self, messages: Any, **kw: Any) -> Any:
+            if kw.get("model", "big") == "big":
+                await asyncio.sleep(30)
+            return await super().arespond(messages, **kw)
+
+    looked = tool_calls(call_tool("lookup", {"order_id": "7"}), text="Looking.")
+    agent = Agent(
+        model=Stalling([looked, reply("DRAFT")], model="big"),
+        router=Router(ScriptedDecisions(["quick", 0.1]), [QUICK], check_drafts=True),
+        tools=[lookup],
+        max_seconds=1,
+    )
+    result = asyncio.run(agent.arun("Where is order 7?"))
+    assert (result.output, result.stop_reason) == ("Looking.", "timeout")
+    assert result.routing[-1].point == "escalate"
+
+
 def test_a_good_draft_stands_and_the_agents_own_answers_are_not_checked() -> None:
     agent, provider, decider = routed(
         ["quick", 0.7, "default"], drafts, router={"check_drafts": True}
