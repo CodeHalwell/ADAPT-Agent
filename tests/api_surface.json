@@ -307,7 +307,8 @@
           "retry",
           "conversation_input",
           "timeout",
-          "max_hung_calls"
+          "max_hung_calls",
+          "world"
         ]
       },
       "Example": {
@@ -561,7 +562,8 @@
           "retry",
           "conversation_input",
           "timeout",
-          "max_hung_calls"
+          "max_hung_calls",
+          "world"
         ]
       },
       "EvaluationReport": {
@@ -755,7 +757,8 @@
           "failure_threshold",
           "concurrency",
           "conversation_input",
-          "deps"
+          "deps",
+          "world"
         ]
       },
       "exact_match": {
@@ -1146,7 +1149,8 @@
           "retry",
           "conversation_input",
           "timeout",
-          "max_hung_calls"
+          "max_hung_calls",
+          "world"
         ]
       },
       "EvaluationReport": {
@@ -1812,7 +1816,8 @@
           "failure_threshold",
           "concurrency",
           "conversation_input",
-          "deps"
+          "deps",
+          "world"
         ]
       },
       "exact_match": {

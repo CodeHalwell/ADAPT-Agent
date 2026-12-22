@@ -65,6 +65,7 @@ from adapt_agent.optimization.providers import (
     get_provider,
 )
 from adapt_agent.optimization.retry import RetryPolicy
+from adapt_agent.optimization.worlds import World
 from adapt_agent.skills import Skill
 
 #: The settings every provider reads alike, the only ones another vendor's provider is sent.
@@ -888,6 +889,7 @@ class Agent:
         margin: float = 0.02,
         out: str | os.PathLike[str] | None = None,
         deps: Any = None,
+        world: World | None = None,
         run_log: RunLog | str | os.PathLike[str] | None = None,
         **options: Any,
     ) -> TuningReport:
@@ -949,6 +951,8 @@ class Agent:
                 scores in its header.
             deps: Given to every run the search makes, as to :meth:`run`. They
                 are never recorded.
+            world: In place of ``deps``: a new world for every run, open until
+                it has been scored (see :mod:`adapt_agent.optimization.worlds`).
             run_log: The run log whose records feed the run metrics
                 (:class:`~adapt_agent.optimization.performance.AgentOptimizer`):
                 a :class:`RunLog` or its path. ``None``: the agent's own log,
@@ -981,6 +985,7 @@ class Agent:
             margin=margin,
             out=out,
             deps=deps,
+            world=world,
             run_log=run_log,
             options=dict(options),
         )

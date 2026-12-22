@@ -160,3 +160,13 @@ def test_the_lab_assistant_chats_at_the_terminal(lab_assistant, monkeypatch, cap
     out = capsys.readouterr().out
     assert "[order_chemical {'name': 'acetone', 'litres': 25}]" not in out
     assert "[order_chemical {'name': 'acetone', 'litres': 5}]" in out
+
+
+def test_a_leaky_reward_is_found_and_the_runs_are_scored():
+    out = example_output("33_harness_rewards.py")
+    assert "6 problems, such as: only_says_so on 'broken' scored 1, not 0" in out
+    assert "every script scored as it should" in out
+    assert "3 task(s), 24 run(s): 50% solved" in out
+    assert "Always solved, 1 task(s): 'lost'" in out
+    assert "Never solved, 1 task(s): 'new card'" in out
+    assert "2 model calls in one sequence" in out

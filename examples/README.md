@@ -42,6 +42,7 @@ python examples/14_end_to_end_support_desk.py     # everything together
 | Use tools from an MCP server without trusting it (experimental) | [`29`](29_harness_mcp_tools.py) and [MCP tools](../docs/harness.md#mcp-tools) |
 | Send the easy requests to a small model, and tune how many (experimental) | [`31`](31_harness_fast_and_slow.py) and [fast and slow thinking](../docs/harness.md#fast-and-slow-thinking) |
 | Offer a model a few tools per run out of a large registry, and tune how many (experimental) | [`32`](32_harness_dotfetch.py) and [tools from dotfetch](../docs/harness.md#tools-from-dotfetch) |
+| Score an agent's runs by what they did, test that score, and collect runs to train a model on (experimental) | [`33`](33_harness_rewards.py) and [training a model](../docs/training.md) |
 | Compare six workflows on seven SDKs with a local model | [Run the benchmark](live_benchmark/README.md) or [read the Qwen results](live_benchmark/RESULTS.md) |
 | Check whether a saved configuration improves unseen cases | [`16`](16_measure_performance.py) and the [experiment guide](performance/README.md) |
 | Do any of this from a shell, or gate CI on eval scores | [`15`](15_cli_tour.py) |
@@ -428,6 +429,7 @@ changes nothing but the price. The optimiser then finds the confidence that
 costs least while the answers stay as good. Scripts play every model by default;
 `--system-one` has the real System One make the decisions, which needs
 `pip install "adapt-agent[system-one]"` and `TYPESAFE_API_KEY`.
+
 ### `32_harness_dotfetch.py`
 
 A dotfetch registry holds sixty back-office tools, and each run is offered the
@@ -435,6 +437,14 @@ few that fit its input. The agent's policy denies every `delete_*` tool with
 one glob, and `agent.optimize` raises `tools_offered`, the share of the
 expected tools a run was offered, by tuning how many that is. Needs
 `pip install "adapt-agent[dotfetch]"`; without it the example says so and stops.
+
+### `33_harness_rewards.py`
+
+Everything reinforcement learning needs before the training starts. Each run gets
+a small SQLite shop of its own, and the reward looks at what the run did to it.
+Scripts that only look as if they did the job find the hole in a first reward
+that believes the agent. The second one holds, so every task is run eight times,
+and the summary says which tasks have something to teach.
 
 ## Per-framework example ladders
 

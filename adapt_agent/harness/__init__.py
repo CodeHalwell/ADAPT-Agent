@@ -35,6 +35,15 @@ same loop offline, from a script of model turns.
 from adapt_agent.core.messages import CallTokens, Message, ModelResponse, ToolSpec
 from adapt_agent.harness.agent import Agent, Approver
 from adapt_agent.harness.budget import Budget
+from adapt_agent.harness.collecting import (
+    Collected,
+    Group,
+    RewardCheckError,
+    ScoredRun,
+    acollect,
+    check_reward,
+    collect,
+)
 from adapt_agent.harness.composition import (
     Composition,
     CompositionResult,
@@ -83,6 +92,7 @@ from adapt_agent.harness.result import (
     Summary,
 )
 from adapt_agent.harness.resume import DEFER, Checkpoint
+from adapt_agent.harness.rewards import Grade, Reward
 from adapt_agent.harness.rollout import Rollout, SampledCall, Segment
 from adapt_agent.harness.routing import Ask, Route, Router
 from adapt_agent.harness.run_context import RunContext
@@ -107,6 +117,7 @@ __all__ = [
     "Choice",
     "ChoiceAnswer",
     "ClearToolResults",
+    "Collected",
     "Composition",
     "CompositionCheckpoint",
     "CompositionResult",
@@ -119,6 +130,8 @@ __all__ = [
     "Event",
     "FileStore",
     "GateVerdict",
+    "Grade",
+    "Group",
     "HookContext",
     "Hooks",
     "MCPServer",
@@ -132,6 +145,8 @@ __all__ = [
     "PendingCall",
     "Retrieval",
     "RetryOutput",
+    "Reward",
+    "RewardCheckError",
     "Rollout",
     "Route",
     "Router",
@@ -146,6 +161,7 @@ __all__ = [
     "SampledPolicy",
     "Score",
     "ScoreAnswer",
+    "ScoredRun",
     "ScriptedDecisions",
     "ScriptedPolicy",
     "ScriptedProvider",
@@ -169,6 +185,9 @@ __all__ = [
     "TuningReport",
     "YesNo",
     "YesNoAnswer",
+    "acollect",
+    "check_reward",
+    "collect",
     "handoff",
     "parallel",
     "sequence",

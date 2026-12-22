@@ -84,6 +84,8 @@ _HARNESS_SOURCES = "adapt_agent/harness/sources.py"
 _HARNESS_DOTFETCH = "adapt_agent/harness/dotfetch.py"
 _HARNESS_ROUTING = "adapt_agent/harness/routing.py"
 _HARNESS_ROLLOUT = "adapt_agent/harness/rollout.py"
+_HARNESS_REWARDS = "adapt_agent/harness/rewards.py"
+_HARNESS_COLLECTING = "adapt_agent/harness/collecting.py"
 _PROVIDERS = "adapt_agent/optimization/providers.py"
 _OPTIMIZERS = "adapt_agent/optimization/optimizers.py"
 _GOVERNED = "adapt_agent/adapters/_governed.py"
@@ -216,6 +218,7 @@ _TESTS_HARNESS_ROUTING = tests("harness_routing")
 _TESTS_HARNESS_ROUTING_AND_OUTPUT = tests("harness_routing", "harness_output")
 _TESTS_HARNESS_DECISIONS = tests("harness_decisions")
 _TESTS_HARNESS_ROLLOUT = tests("harness_rollout")
+_TESTS_HARNESS_REWARDS = tests("harness_rewards")
 _TESTS_COST_OBJECTIVE = tests("optimize_cost_objective")
 _TESTS_COST_REPRICED = tests("optimize_extractors", "harness_routing", "harness_optimize")
 _TESTS_HARNESS_OPTIMIZE = tests("harness_optimize")
@@ -2981,7 +2984,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-optimize-deps-dropped",
         "adapt_agent/harness/tuning.py",
-        "        return agent.run(input_data, deps=deps)\n",
+        "        return agent.run(input_data, deps=current_world(deps))\n",
         "        return agent.run(input_data)\n",
         "every run a search makes is given the deps",
         tests=_TESTS_HARNESS_OPTIMIZE,
@@ -3021,7 +3024,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-evaluate-deps-dropped",
         "adapt_agent/optimization/evals.py",
-        "    target = agent if deps is None else with_deps(agent, deps)\n",
+        "    target = agent if deps is None and world is None else with_deps(agent, deps)\n",
         "    target = agent\n",
         "every run evaluate_agent makes of a harness agent is given the deps",
         tests=_TESTS_HARNESS_OPTIMIZE,
@@ -4945,6 +4948,62 @@ MUTANTS: tuple[Mutant, ...] = (
         "        if sample.truncated and not blocks:\n",
         "a tool call in a reply that was cut off is never run",
         tests=_TESTS_HARNESS_ROLLOUT,
+    ),
+    Mutant(
+        "reward-shared-world",
+        _HARNESS_COLLECTING,
+        "    held = HeldWorld(world, task)\n",
+        "    held = agent.__dict__.setdefault('held', HeldWorld(world, task))\n",
+        "every run has a world of its own",
+        tests=_TESTS_HARNESS_REWARDS,
+    ),
+    Mutant(
+        "reward-retry-in-used-world",
+        "adapt_agent/optimization/evaluation.py",
+        "                held.open()\n                return runner(payload)\n",
+        "                held.deps or held.open()\n                return runner(payload)\n",
+        "a run that is tried again does not find what the last try did",
+        tests=_TESTS_HARNESS_REWARDS,
+    ),
+    Mutant(
+        "reward-crashed-grader-scores",
+        _HARNESS_COLLECTING,
+        "        error = describe(exc)\n    finally:",
+        "        grade, error = Grade(0.0), describe(exc)\n    finally:",
+        "a run that could not be graded has no reward, never a 0",
+        tests=_TESTS_HARNESS_REWARDS,
+    ),
+    Mutant(
+        "reward-broken-world-scores",
+        "adapt_agent/optimization/evaluation.py",
+        "        if isinstance(exc, WorldError):\n            return True\n",
+        "        if isinstance(exc, WorldError):\n            return False\n",
+        "a row whose world broke is left out, not counted against the agent",
+        tests=_TESTS_HARNESS_REWARDS,
+    ),
+    Mutant(
+        "reward-cheat-passes",
+        _HARNESS_COLLECTING,
+        "abs(run.reward - wanted) <= ROUNDING",
+        "run.reward >= wanted - ROUNDING",
+        "a cheat that scores is found before anything is trained on it",
+        tests=_TESTS_HARNESS_REWARDS,
+    ),
+    Mutant(
+        "reward-check-only-lowers",
+        _HARNESS_REWARDS,
+        "                return Grade(0.0, failed=failed)\n",
+        "                pass\n",
+        "a check that fails leaves the run with nothing",
+        tests=_TESTS_HARNESS_REWARDS,
+    ),
+    Mutant(
+        "reward-waits-for-nobody",
+        _HARNESS_COLLECTING,
+        "    if agent._can_pause():\n",
+        "    if False:\n",
+        "an agent that would wait for a person is refused",
+        tests=_TESTS_HARNESS_REWARDS,
     ),
     Mutant(
         "opt-cost-dearer-accepted",

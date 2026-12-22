@@ -41,6 +41,7 @@ from adapt_agent.optimization.retry import (
     is_transient_error,
 )
 from adapt_agent.optimization.trajectory import scoring_raw_output
+from adapt_agent.optimization.worlds import World, WorldError, holding_world, task_name
 
 logger = logging.getLogger(__name__)
 
@@ -955,12 +956,14 @@ class EvaluationHarness:
         conversation_input: str | Callable[[list[dict[str, Any]], Any], Any] = "messages",
         timeout: float | None = None,
         max_hung_calls: int = 8,
+        world: World | None = None,
     ):
         if timeout is not None and (
             isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0
         ):
             raise ValueError(f"timeout must be a positive number of seconds, got {timeout!r}")
         self.timeout = timeout
+        self.world = world
         if isinstance(max_hung_calls, bool) or not isinstance(max_hung_calls, int):
             raise ValueError(f"max_hung_calls must be an integer, got {max_hung_calls!r}")
         if max_hung_calls < 1:
@@ -1188,6 +1191,8 @@ class EvaluationHarness:
         """
         if isinstance(exc, (RowTimeoutError, RunPausedError)):
             return False
+        if isinstance(exc, WorldError):
+            return True
         if not self.retry.should_retry(exc, 0):
             return False
         if self.retry.is_transient is not is_transient_error:
@@ -1346,6 +1351,27 @@ class EvaluationHarness:
         return task.result()
 
     def _run_one(self, runner: Callable[[Any], Any], index: int, example: Example) -> ExampleResult:
+        """Run and score one row, in a world of its own when there is one."""
+        if self.world is None:
+            return self._run_row(runner, index, example)
+        with holding_world(self._world_for(example), example) as held:
+
+            def in_new_world(payload: Any) -> Any:
+                held.open()
+                return runner(payload)
+
+            return self._run_row(in_new_world, index, example)
+
+    def _world_for(self, example: Example) -> World:
+        if example.is_conversation:
+            raise ValueError(
+                f"row {task_name(example)} is a conversation, and world= gives every call to "
+                "the agent a new world: evaluate conversations without one"
+            )
+        assert self.world is not None
+        return self.world
+
+    def _run_row(self, runner: Callable[[Any], Any], index: int, example: Example) -> ExampleResult:
         if example.is_conversation:
             return self._run_conversation(runner, index, example)
         start = time.perf_counter()
@@ -1359,7 +1385,21 @@ class EvaluationHarness:
     async def _arun_one(
         self, runner: Callable[[Any], Awaitable[Any]], index: int, example: Example
     ) -> ExampleResult:
-        """The async twin of :meth:`_run_one`, which scores the output on a worker thread.
+        """The async twin of :meth:`_run_one`."""
+        if self.world is None:
+            return await self._arun_row(runner, index, example)
+        with holding_world(self._world_for(example), example) as held:
+
+            async def in_new_world(payload: Any) -> Any:
+                held.open()
+                return await runner(payload)
+
+            return await self._arun_row(in_new_world, index, example)
+
+    async def _arun_row(
+        self, runner: Callable[[Any], Awaitable[Any]], index: int, example: Example
+    ) -> ExampleResult:
+        """The async twin of :meth:`_run_row`, which scores the output on a worker thread.
 
         Metrics are synchronous by contract, and an LLM judge's provider call
         is a network round trip: scored inline, the agent calls would overlap

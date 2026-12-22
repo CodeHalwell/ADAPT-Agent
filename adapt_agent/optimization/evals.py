@@ -43,7 +43,6 @@ by this module.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +59,7 @@ from adapt_agent.optimization.metrics import (
     metric_factory,
 )
 from adapt_agent.optimization.runners import AUTO, framework_runner
+from adapt_agent.optimization.worlds import World, current_world
 
 #: Metric names routed to the LLM-as-judge instead of a deterministic built-in.
 _JUDGE_NAMES = ("judge", "llm_judge")
@@ -87,6 +87,7 @@ def evaluate_agent(
     concurrency: int = 1,
     conversation_input: str | Callable[[list[dict[str, Any]], Any], Any] = "messages",
     deps: Any = None,
+    world: World | None = None,
 ) -> EvaluationReport:
     """Evaluate any agent against a golden dataset and return the report.
 
@@ -155,6 +156,11 @@ def evaluate_agent(
             given to every run as ``agent.run(input, deps=deps)``. They are
             passed by reference and never recorded. Any other agent raises
             ``TypeError``; give it its dependencies in your own runner.
+        world: For the same agents, in place of ``deps``: a function of the
+            row that returns a context manager, whose value is the ``deps`` of
+            that row's run and no other's. It stays open while the row is
+            scored (see :mod:`adapt_agent.optimization.worlds`). A row whose
+            world cannot be set up is left out of the score, not counted as 0.
 
     A harness run that paused for a person (``stop_reason="awaiting_approval"``)
     is never resumed and never scored as a finished one: its row fails with
@@ -165,6 +171,7 @@ def evaluate_agent(
     Returns:
         The :class:`~adapt_agent.optimization.evaluation.EvaluationReport`.
     """
+    require_one_source(deps, world)
     dataset = coerce_dataset(data, input_key=input_key, expected_key=expected_key)
     judge_obj = coerce_judge(judge)
     preflight_judge(judge_obj)
@@ -187,14 +194,22 @@ def evaluate_agent(
         failure_threshold=failure_threshold,
         output_extractor=extractor,
         conversation_input=conversation_input,
+        world=world,
     )
-    target = agent if deps is None else with_deps(agent, deps)
+    target = agent if deps is None and world is None else with_deps(agent, deps)
     runner = framework_runner(target, input_adapter=input_adapter, output_extractor=None)
     return harness.evaluate(runner, dataset, concurrency=concurrency)
 
 
+def require_one_source(deps: Any, world: World | None) -> None:
+    """Refuse ``deps`` and ``world`` together: both say what a run is given."""
+    if deps is not None and world is not None:
+        raise ValueError("pass deps= (the same for every run) or world= (new for each), not both")
+
+
 def with_deps(agent: Any, deps: Any) -> Callable[..., Any]:
-    """A harness agent's (or composition's) ``run`` with ``deps`` given to every call."""
+    """A harness agent's (or composition's) ``run``, each call given ``deps``,
+    or what the row's own world holds when there is one."""
     # The harness marks its Agent and Composition classes, so it need not be imported here.
     kind = type(agent)
     if not (
@@ -202,11 +217,15 @@ def with_deps(agent: Any, deps: Any) -> Callable[..., Any]:
         or getattr(kind, "_adapt_harness_composition", False)
     ):
         raise TypeError(
-            "deps= is given to the runs of an ADAPT-Agent harness agent "
+            "deps= and world= are given to the runs of an ADAPT-Agent harness agent "
             f"(adapt_agent.harness.Agent) or composition, not a {type(agent).__name__}; give "
             "this agent its dependencies in a runner of your own"
         )
-    return partial(agent.run, deps=deps)
+
+    def run(input_data: Any) -> Any:
+        return agent.run(input_data, deps=current_world(deps))
+
+    return run
 
 
 def choose_extractor(metrics: list[Any]) -> Callable[[Any], Any]:

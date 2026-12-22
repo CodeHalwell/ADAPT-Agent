@@ -176,7 +176,7 @@ print([(v.phase, v.tool_name, v.outcome) for v in run.decisions])   # every verd
 - **Conversations** — streaming, sessions kept in files or SQLite, memory, typed output and context management.
 - **Several agents as one** — `sequence`, `parallel`, `loop` and `handoff`, under one trace and one budget.
 
-Its API may change before it is declared stable. Start with the [harness guide](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/harness.md) and [the thirteen harness examples](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/README.md#building-an-agent-on-the-harness), which all run offline.
+Its API may change before it is declared stable. Start with the [harness guide](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/harness.md) and [the fourteen harness examples](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/README.md#building-an-agent-on-the-harness), which all run offline.
 
 ## What is in the box
 

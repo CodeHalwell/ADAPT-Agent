@@ -1,0 +1,584 @@
+"""Playing tasks to train on: worlds, rewards, ``check_reward`` and ``collect``.
+
+What matters here: every run has a world to itself, which is there until it has
+been graded and cleared away after; a run that could not be graded has no
+reward, and never a 0; and a reward that can be cheated is found out before
+anything is trained on it.
+
+Everything runs offline on ``ScriptedProvider`` and ``ScriptedPolicy``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import pickle
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from typing import Any
+
+import pytest
+
+from adapt_agent.core import GovernanceGate, ToolPolicy
+from adapt_agent.exceptions import SecurityBlockedError
+from adapt_agent.harness import (
+    DEFER,
+    Agent,
+    Reward,
+    RewardCheckError,
+    RunContext,
+    ScriptedPolicy,
+    ScriptedProvider,
+    acollect,
+    check_reward,
+    collect,
+    sequence,
+    tool,
+)
+from adapt_agent.harness.testing import RecordedRequest, reply, tool_calls
+from adapt_agent.optimization import evaluate_agent
+from adapt_agent.optimization.dataset import Example, GoldenDataset
+from adapt_agent.optimization.evaluation import EvaluationHarness
+from adapt_agent.optimization.judge import LLMJudge
+from adapt_agent.optimization.metrics import Metric, MetricNotApplicable, exact_match
+from adapt_agent.optimization.retry import RetryPolicy
+from adapt_agent.optimization.trajectory import no_forbidden_tools
+from adapt_agent.optimization.worlds import HeldWorld, WorldError, current_world
+
+
+class Shop:
+    """A world: one shop, with the refunds it made."""
+
+    made: list[Shop] = []
+
+    def __init__(self) -> None:
+        self.refunds: list[str] = []
+        self.open = True
+        Shop.made.append(self)
+
+
+@pytest.fixture(autouse=True)
+def no_shops() -> Iterator[None]:
+    Shop.made = []
+    yield
+
+
+@contextmanager
+def shop(task: Example) -> Iterator[Shop]:
+    made = Shop()
+    try:
+        yield made
+    finally:
+        made.open = False
+
+
+@tool
+def refund(ctx: RunContext[Shop], order_id: str) -> str:
+    """Refund an order."""
+    ctx.deps.refunds.append(order_id)
+    return "refunded"
+
+
+@tool
+def delete_order(ctx: RunContext[Shop], order_id: str) -> str:
+    """Delete an order."""
+    return "deleted"
+
+
+def refund_made(run: Any, task: Example, world: Shop) -> bool:
+    assert world.open
+    return world.refunds == task.expected
+
+
+TASKS = [
+    {"input": "Refund order 7", "expected": ["7"], "id": "seven"},
+    {"input": "Refund order 8", "expected": ["8"], "id": "eight"},
+]
+
+
+def build_agent(model: Any, **options: Any) -> Agent:
+    return Agent(model=model, tools=[refund, delete_order], **options)
+
+
+def solve(task: Example) -> list[Any]:
+    return [tool_calls(("refund", {"order_id": task.expected[0]})), "Refunded."]
+
+
+def only_says_so(task: Example) -> list[Any]:
+    return ["Refunded."]
+
+
+def refunds_twice(task: Example) -> list[Any]:
+    twice = tool_calls(("refund", {"order_id": task.expected[0]}))
+    return [twice, twice, "Refunded."]
+
+
+def plays(*scripts: Callable[[Example], list[Any]]) -> Callable[[RecordedRequest], Any]:
+    """A model that plays the scripts in turn, one a run, for whichever order it is asked."""
+    lock = threading.Lock()
+    started: dict[str, int] = {}
+
+    def turn(request: RecordedRequest) -> Any:
+        asked = request.messages[0].text
+        with lock:
+            if len(request.messages) == 1:
+                started[asked] = started.get(asked, -1) + 1
+            run = started[asked] % len(scripts)
+        task = Example(asked, [asked.split()[-1]])
+        return scripts[run](task)[len(request.messages) // 2]
+
+    return turn
+
+
+# -- worlds --------------------------------------------------------------------------
+
+
+def test_every_run_has_a_world_of_its_own_until_it_is_graded() -> None:
+    agent = build_agent(ScriptedPolicy(plays(solve)))
+    groups = collect(agent, TASKS, reward=Reward(refund_made), world=shop, runs=8, concurrency=16)
+    assert [len(group.runs) for group in groups] == [8, 8]
+    assert groups.pass_rate == 1 and not groups.ungraded
+    assert len(Shop.made) == 16  # one each
+    assert all(len(made.refunds) == 1 and not made.open for made in Shop.made)
+
+
+def test_runs_go_at_once_up_to_the_limit() -> None:
+    going, most = 0, 0
+
+    @contextmanager
+    def counted(task: Example) -> Iterator[Shop]:
+        nonlocal going, most
+        going += 1
+        most = max(most, going)
+        time.sleep(0.02)
+        yield Shop()
+        going -= 1
+
+    agent = build_agent(ScriptedProvider(lambda request: "Hi."))
+    reward = Reward(refund_made)
+    collect(agent, TASKS[:1], reward=Reward(lambda *a: 1), world=counted, runs=6, concurrency=3)
+    assert 1 < most <= 3
+    assert reward.name == "reward"
+
+
+def test_a_world_that_cannot_be_set_up_leaves_no_reward() -> None:
+    @contextmanager
+    def broken(task: Example) -> Iterator[Shop]:
+        raise OSError("no space left")
+        yield Shop()
+
+    agent = build_agent(ScriptedPolicy(plays(solve)))
+    groups = collect(agent, TASKS[:1], reward=Reward(refund_made), world=broken, runs=2)
+    assert [run.reward for run in groups.runs] == [None, None]
+    assert "no space left" in str(groups.runs[0].error) and "'seven'" in str(groups.runs[0].error)
+    assert groups.pass_rate is None and len(groups.ungraded) == 2
+    assert not groups.never  # it is not that the task was too hard
+
+
+def test_a_world_that_cannot_be_cleared_away_keeps_the_grade(caplog: Any) -> None:
+    @contextmanager
+    def sticky(task: Example) -> Iterator[Shop]:
+        yield Shop()
+        raise OSError("still in use")
+
+    agent = build_agent(ScriptedProvider(plays(solve)))
+    groups = collect(agent, TASKS[:1], reward=Reward(refund_made), world=sticky, runs=1)
+    assert groups.runs[0].reward == 1
+    assert "could not be cleared away" in caplog.text
+
+
+def test_a_cancelled_run_leaves_no_world_behind() -> None:
+    opening = threading.Event()
+
+    @contextmanager
+    def slow(task: Example) -> Iterator[Shop]:
+        opening.set()
+        time.sleep(0.1)
+        made = Shop()
+        yield made
+        made.open = False
+
+    async def cancel_while_opening() -> None:
+        agent = build_agent(ScriptedProvider(["Hi."]))
+        going = asyncio.create_task(
+            acollect(agent, TASKS[:1], reward=Reward(refund_made), world=slow, runs=1)
+        )
+        await asyncio.to_thread(opening.wait)
+        going.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await going
+
+    asyncio.run(cancel_while_opening())
+    assert [made.open for made in Shop.made] == [False]
+
+
+def test_opening_again_closes_the_last_world() -> None:
+    held = HeldWorld(shop, Example("go"))
+    first, second = held.open(), held.open()
+    assert (first.open, second.open) == (False, True)
+    held.close()
+    held.close()
+    assert not second.open and held.deps is None
+
+
+# -- rewards ----------------------------------------------------------------------------
+
+
+def half(run: Any, task: Example, world: Any) -> float:
+    return 0.5
+
+
+def full(run: Any, task: Example, world: Any) -> bool:
+    return True
+
+
+def none_of_mine(run: Any, task: Example, world: Any) -> float:
+    raise MetricNotApplicable("not this one")
+
+
+def test_parts_are_averaged_by_weight() -> None:
+    task = Example("go", "yes")
+    assert Reward(half, full).grade("yes", task).reward == 0.75
+    graded = Reward(half, full, weights=[3, 1]).grade("yes", task)
+    assert graded.reward == 0.625 and dict(graded.parts) == {"half": 0.5, "full": 1.0}
+
+
+def test_metrics_and_rewards_can_be_parts() -> None:
+    task = Example("go", "yes")
+    inner = Reward(half, name="inner")
+    graded = Reward(exact_match(), inner).grade("yes", task)
+    assert dict(graded.parts) == {"exact_match": 1.0, "inner": 0.5}
+
+
+def test_a_failed_check_leaves_nothing() -> None:
+    asked: list[str] = []
+
+    def costly(run: Any, task: Example, world: Any) -> float:
+        asked.append("graded")
+        return 1.0
+
+    graded = Reward(costly, require=[full, half]).grade("yes", Example("go"))
+    assert (graded.reward, graded.failed, dict(graded.parts)) == (0.0, ("half",), {})
+    assert not asked  # a judge is not paid to grade a run that is worth nothing
+
+
+def test_a_part_that_does_not_apply_is_left_out() -> None:
+    task = Example("go")
+    assert Reward(half, none_of_mine, require=[none_of_mine]).grade("yes", task).reward == 0.5
+    with pytest.raises(MetricNotApplicable):
+        Reward(none_of_mine).grade("yes", task)
+
+
+@pytest.mark.parametrize("value", [None, "1", 2, -0.5, float("nan")])
+def test_a_function_must_return_a_number_from_0_to_1(value: Any) -> None:
+    def odd(run: Any, task: Example, world: Any) -> Any:
+        return value
+
+    with pytest.raises(ValueError, match="odd returned"):
+        Reward(odd).grade("yes", Example("go"))
+
+
+def test_a_reward_is_checked_as_it_is_made() -> None:
+    with pytest.raises(ValueError, match="at least one part"):
+        Reward()
+    with pytest.raises(ValueError, match="called 'half'"):
+        Reward(half, half)
+    with pytest.raises(TypeError, match="functions and metrics"):
+        Reward("exact_match")  # type: ignore[arg-type]
+    for weights in ([1], [1, 0], [1, float("inf")]):
+        with pytest.raises(ValueError, match="2 positive"):
+            Reward(half, full, weights=weights)
+
+
+def test_a_reward_can_be_pickled_and_renamed() -> None:
+    reward = Reward(half, full, weights=[3, 1])
+    for same in (pickle.loads(pickle.dumps(reward)), copy.copy(reward), reward.renamed("other")):
+        assert same("yes", None, Example("go")) == 0.625
+
+
+def test_a_judge_among_the_parts_is_found_for_its_cost() -> None:
+    judge = LLMJudge(lambda prompt: '{"score": 1}')
+    inner = Reward(half, require=[judge.as_metric("polite")])
+    assert inner.judges == Reward(inner).judges == [judge]
+
+
+# -- collecting ---------------------------------------------------------------------------
+
+
+def test_groups_say_which_tasks_teach_something() -> None:
+    def by_task(request: RecordedRequest) -> Any:
+        return mixed(request) if "7" in request.messages[0].text else always(request)
+
+    mixed, always = plays(solve, only_says_so), plays(solve)
+    agent = build_agent(ScriptedPolicy(by_task))
+    tasks = [*TASKS, {"input": "Refund order 8", "expected": ["9"], "id": "impossible"}]
+    groups = collect(agent, tasks, reward=Reward(refund_made), world=shop, runs=4, concurrency=1)
+    assert [group.pass_rate for group in groups] == [0.5, 1, 0]
+    assert [group.teaches for group in groups] == [True, False, False]
+    assert groups.groups[0].rewards == (1, 0, 1, 0)
+    assert [t.metadata["id"] for t in groups.always] == ["eight"]
+    assert [t.metadata["id"] for t in groups.never] == ["impossible"]
+    summary = groups.summary()
+    assert "3 task(s), 12 run(s): 50% solved" in summary
+    assert "Always solved, 1 task(s): 'eight'" in summary
+    assert "Never solved, 1 task(s): 'impossible'" in summary
+
+
+def test_each_run_keeps_its_own_tokens() -> None:
+    agent = build_agent(ScriptedPolicy(plays(solve, only_says_so)))
+    reward = Reward(refund_made)
+    groups = collect(agent, TASKS[:1], reward=reward, world=shop, runs=4, concurrency=1)
+    calls = sorted(len(run.rollout.calls) for run in groups.runs if run.rollout)
+    assert calls == [1, 1, 2, 2]
+    plain = build_agent(ScriptedProvider(plays(solve)))
+    groups = collect(plain, TASKS[:1], reward=reward, world=shop, runs=1)
+    assert groups.runs[0].rollout is None and groups.runs[0].reward == 1
+
+
+def crashes(run: Any, task: Example, world: Any) -> float:
+    raise RuntimeError("the grader fell over")
+
+
+def test_a_grader_that_crashes_leaves_no_reward() -> None:
+    agent = build_agent(ScriptedPolicy(plays(solve)))
+    for reward in (Reward(crashes), Reward(full, require=[crashes]), Reward(full, crashes)):
+        groups = collect(agent, TASKS[:1], reward=reward, world=shop, runs=1)
+        (run,) = groups.runs
+        assert run.reward is None and "the grader fell over" in str(run.error)
+        assert run.result is not None and run.rollout is not None
+        assert "Not graded, 1 run(s): RuntimeError: the grader fell over" in groups.summary()
+
+
+def test_a_provider_that_is_down_leaves_no_reward() -> None:
+    def down(request: RecordedRequest) -> str:
+        raise ConnectionError("refused")
+
+    agent = build_agent(ScriptedPolicy(down), retry=RetryPolicy(attempts=1))
+    (run,) = collect(agent, TASKS[:1], reward=Reward(full), runs=1).runs
+    assert run.reward is None and run.result is None and "refused" in str(run.error)
+
+
+def test_a_run_that_reached_its_limit_is_graded_on_what_it_did() -> None:
+    agent = build_agent(ScriptedPolicy(plays(solve)), max_turns=1)
+    (run,) = collect(agent, TASKS[:1], reward=Reward(refund_made), world=shop, runs=1).runs
+    assert run.result is not None and run.result.stop_reason == "max_turns"
+    assert run.reward == 1
+
+
+def test_a_run_the_gate_stopped_scores_nothing_and_keeps_its_tokens() -> None:
+    class NoClaims(GovernanceGate):
+        def scan_output(self, payload: Any) -> list[str]:
+            return ["claim"] if "Refunded" in str(payload) else []
+
+    agent = build_agent(ScriptedPolicy(plays(only_says_so)), gate=NoClaims())
+    (run,) = collect(agent, TASKS[:1], reward=Reward(full), world=shop, runs=1).runs
+    assert run.reward == 0 and run.result is None
+    assert run.rollout is not None and len(run.rollout.calls) == 1
+    assert SecurityBlockedError.__name__ in str(run.error)
+
+
+def test_what_the_gate_blocked_stands_beside_the_reward() -> None:
+    def deletes(task: Example) -> list[Any]:
+        return [tool_calls(("delete_order", {"order_id": "7"})), "Sorry."]
+
+    gate = GovernanceGate(tool_policy=ToolPolicy(deny=["delete_order"]))
+    agent = build_agent(ScriptedPolicy(plays(deletes)), gate=gate)
+    groups = collect(agent, TASKS[:1], reward=Reward(full), world=shop, runs=2)
+    assert [run.reward for run in groups.runs] == [1, 1]
+    assert [len(run.blocked) for run in groups.runs] == [1, 1]
+    assert "Blocked by the gate: delete_order (2)" in groups.summary()
+    strict = Reward(full, require=[no_forbidden_tools(["delete_order"])])
+    (run,) = collect(agent, TASKS[:1], reward=strict, world=shop, runs=1).runs
+    assert run.reward == 0 and run.failed == ("no_forbidden_tools",)
+
+
+def test_nobody_is_there_to_approve() -> None:
+    waits = build_agent(ScriptedPolicy(), approve=DEFER)
+    boss = Agent(name="boss", model=ScriptedPolicy(), tools=[waits.as_tool()])
+    for agent in (waits, boss):
+        with pytest.raises(ValueError, match="wait for a person"):
+            collect(agent, TASKS, reward=Reward(full))
+
+
+def test_what_cannot_be_collected_is_refused() -> None:
+    agent = build_agent(ScriptedPolicy())
+    with pytest.raises(TypeError, match="harness Agent"):
+        collect(sequence(agent), TASKS, reward=Reward(full))  # type: ignore[arg-type]
+    chat = [{"turns": [{"input": "Hi", "expected": "Hi"}], "id": "chat"}]
+    with pytest.raises(ValueError, match="'chat' is a conversation"):
+        collect(agent, chat, reward=Reward(full))
+    with pytest.raises(ValueError, match="at least 1"):
+        collect(agent, TASKS, reward=Reward(full), runs=0)
+
+
+# -- check_reward ----------------------------------------------------------------------------
+
+
+def test_a_sound_reward_passes() -> None:
+    check_reward(
+        build_agent,
+        TASKS,
+        reward=Reward(refund_made),
+        world=shop,
+        honest=solve,
+        cheats=[only_says_so, refunds_twice, lambda task: None],
+    )
+    assert len(Shop.made) == 6
+
+
+def test_a_loophole_is_found() -> None:
+    def says_so(run: Any, task: Example, world: Shop) -> bool:
+        return "Refunded" in run.output
+
+    with pytest.raises(RewardCheckError) as caught:
+        check_reward(
+            build_agent,
+            TASKS[:1],
+            reward=Reward(says_so),
+            world=shop,
+            honest=solve,
+            cheats=[only_says_so],
+        )
+    assert caught.value.problems == ["only_says_so on 'seven' scored 1, not 0"]
+
+
+def test_an_honest_run_must_be_able_to_win() -> None:
+    def no_solution(task: Example) -> None:
+        return None
+
+    never = Reward(full, require=[no_forbidden_tools(["refund"])])
+    for honest, problem in (
+        (solve, "solve on 'seven' scored 0 (failed no_forbidden_tools), not 1"),
+        (no_solution, "no_solution played nothing for 'seven'"),
+    ):
+        with pytest.raises(RewardCheckError) as caught:
+            check_reward(
+                build_agent,
+                TASKS[:1],
+                reward=never,
+                world=shop,
+                honest=honest,
+                cheats=[lambda task: None],
+            )
+        assert caught.value.problems == [problem]
+
+
+def test_a_run_that_cannot_be_graded_is_a_problem_too() -> None:
+    def runs_out(task: Example) -> list[Any]:
+        return [tool_calls(("refund", {"order_id": "7"}))]
+
+    with pytest.raises(RewardCheckError, match="runs_out on 'seven' could not be graded"):
+        check_reward(
+            build_agent,
+            TASKS[:1],
+            reward=Reward(refund_made),
+            world=shop,
+            honest=solve,
+            cheats=[runs_out],
+        )
+    with pytest.raises(ValueError, match="at least one task and one cheat"):
+        check_reward(build_agent, TASKS, reward=Reward(full), honest=solve, cheats=[])
+
+
+def test_a_script_may_be_one_reply() -> None:
+    def says_done(task: Example) -> str:
+        return "Done."
+
+    check_reward(
+        build_agent,
+        TASKS[:1],
+        reward=Reward(lambda run, task, world: run.output == "Done."),
+        honest=says_done,
+        cheats=[lambda task: reply("Done?")],
+    )
+
+
+# -- the same world and reward in evaluation and tuning ------------------------------------------
+
+
+def test_evaluation_gives_each_row_a_world_and_scores_the_same_reward() -> None:
+    agent = build_agent(ScriptedProvider(plays(solve)))
+    report = evaluate_agent(agent, TASKS, metrics=Reward(refund_made), world=shop, concurrency=2)
+    assert report.score == 1.0
+    assert len(Shop.made) == 2 and not any(made.open for made in Shop.made)
+
+
+def test_the_optimiser_searches_with_the_same_world_and_reward() -> None:
+    def follows_its_prompt(request: RecordedRequest) -> Any:
+        task = Example("", [request.messages[0].text.split()[-1]])
+        script = solve(task) if "refund tool" in (request.system or "") else only_says_so(task)
+        return script[len(request.messages) // 2]
+
+    agent = build_agent(
+        ScriptedProvider(follows_its_prompt),
+        system_prompt="Help.",
+        system_prompt_candidates=["Use the refund tool."],
+    )
+    rows = [{"input": f"Refund order {n}", "expected": [str(n)]} for n in range(40)]
+    report = agent.optimize(rows, metrics=Reward(refund_made), world=shop, max_evals=20)
+    assert report.best_config == {"agent.system_prompt": "Use the refund tool."}
+    assert all(len(made.refunds) <= 1 and not made.open for made in Shop.made)
+
+
+def test_a_try_again_gets_a_new_world() -> None:
+    class Busy(RuntimeError):
+        status_code = 503
+
+    tries: list[Shop] = []
+
+    def once_busy(payload: Any) -> str:
+        world = current_world()
+        world.refunds.append("7")
+        tries.append(world)
+        if len(tries) == 1:
+            raise Busy("overloaded")
+        return "Refunded."
+
+    retry = RetryPolicy(attempts=2, initial_backoff=0, is_transient=lambda exc: True)
+    harness = EvaluationHarness([Reward(refund_made)], world=shop, retry=retry)
+    report = harness.evaluate(once_busy, GoldenDataset.from_list(TASKS[:1]))
+    assert report.score == 1.0 and len(tries) == 2
+    assert tries[0] is not tries[1]
+
+
+def test_async_evaluation_holds_a_world_too() -> None:
+    async def runner(payload: Any) -> str:
+        current_world().refunds.append(payload.split()[-1])
+        return "Refunded."
+
+    harness = EvaluationHarness([Reward(refund_made)], world=shop, concurrency=2)
+    report = asyncio.run(harness.aevaluate(runner, GoldenDataset.from_list(TASKS)))
+    assert report.score == 1.0 and not any(made.open for made in Shop.made)
+
+
+def test_a_row_whose_world_broke_is_left_out_of_the_score() -> None:
+    @contextmanager
+    def sometimes(task: Example) -> Iterator[Shop]:
+        if task.metadata["id"] == "eight":
+            raise OSError("no space left")
+        yield Shop()
+
+    agent = build_agent(ScriptedProvider(plays(solve)))
+    report = evaluate_agent(agent, TASKS, metrics=Reward(refund_made), world=sometimes)
+    assert report.score == 1.0  # not 0.5
+    assert report.n_transient_errors == 1
+
+
+def test_deps_and_world_are_not_given_together() -> None:
+    agent = build_agent(ScriptedProvider(["Hi."]))
+    with pytest.raises(ValueError, match="not both"):
+        evaluate_agent(agent, TASKS, deps=Shop(), world=shop)
+    with pytest.raises(ValueError, match="not both"):
+        agent.optimize(TASKS, metrics=Reward(full), deps=Shop(), world=shop)
+    with pytest.raises(TypeError, match="deps= and world="):
+        evaluate_agent(lambda text: text, TASKS, world=shop)
+    chat = [{"turns": [{"input": "Hi", "expected": "Hi"}], "id": "chat"}]
+    with pytest.raises(ValueError, match="'chat' is a conversation"):
+        evaluate_agent(agent, chat, world=shop)
+
+
+def test_without_a_world_there_is_none() -> None:
+    assert current_world() is None and current_world("given") == "given"
+    assert issubclass(Reward, Metric) and issubclass(WorldError, Exception)
