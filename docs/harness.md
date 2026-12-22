@@ -3170,6 +3170,10 @@ The agent declares its own tunable parameters, bound to its own fields, so
 | `<name>.output_retries` | hyperparameter | 0 to 3, for an agent with an `output_type`. |
 | `<name>.context.summarize.trigger_tokens` | hyperparameter | A quarter of the current trigger up to the trigger itself, in steps of a quarter, for an agent with a `Summarize` policy. |
 | `<name>.context.max_tool_result_chars` | hyperparameter | A quarter of the current limit up to twice it, for an agent with `max_tool_result_chars`. |
+| `<name>.router.min_confidence` | routing | 0.5 to 0.9 in steps of 0.1, and its own value, for an agent with a [router](#fast-and-slow-thinking). |
+| `<name>.router.<route>.description` | prompt | Proposed by the optimiser. |
+| `<name>.router.<route>.model` | model | The route's own model and the agent's `model_candidates`. Not with `every="turn"`. |
+| `<name>.router.<route>.effort` | hyperparameter | The levels the route's model takes, if it takes any. |
 | `<name>.agent.<child>.*` | (the child's) | Each [sub-agent's](#sub-agents) own parameters, bound to the child's fields. |
 
 Any optimiser works on it. Example 20 tunes the system prompt with
