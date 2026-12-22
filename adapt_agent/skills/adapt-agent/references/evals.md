@@ -26,6 +26,8 @@ evaluate_agent(
     concurrency=1,                # rows in flight at once (threads)
     conversation_input="messages",  # how history reaches the agent on multi-turn rows
     deps=None,                    # for an adapt_agent.harness agent only; never recorded
+    world=None,                   # the same, new for each row: a function of the row that
+                                  # returns a context manager (see harness.md)
 ) -> EvaluationReport
 ```
 

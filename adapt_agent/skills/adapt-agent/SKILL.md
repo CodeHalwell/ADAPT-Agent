@@ -1,6 +1,6 @@
 ---
 name: adapt-agent
-description: Evaluate, guard, and optimize LLM agents built with LangGraph, Microsoft Agent Framework, Google ADK, Pydantic AI, CrewAI, the OpenAI Agents SDK, or the Claude Agent SDK, using the ADAPT-Agent Python library. Use when writing or running agent evals against a golden dataset (text, numeric, regex, JSON, tool-call trajectory, multi-turn, or LLM-as-judge scoring) and gating CI on them, when adding guardrails to an agent (governing tool calls with allow/deny/approval policy, prompt-injection firewall, policy rules, trust and taint tracking, OpenTelemetry tracing), or when automatically tuning an agent's prompts, models, hyperparameters, or tools against a dataset. Also use when building an agent on ADAPT-Agent's own harness (adapt_agent.harness), a governed tool-calling loop.
+description: Evaluate, guard, and optimize LLM agents built with LangGraph, Microsoft Agent Framework, Google ADK, Pydantic AI, CrewAI, the OpenAI Agents SDK, or the Claude Agent SDK, using the ADAPT-Agent Python library. Use when writing or running agent evals against a golden dataset (text, numeric, regex, JSON, tool-call trajectory, multi-turn, or LLM-as-judge scoring) and gating CI on them, when adding guardrails to an agent (governing tool calls with allow/deny/approval policy, prompt-injection firewall, policy rules, trust and taint tracking, OpenTelemetry tracing), or when automatically tuning an agent's prompts, models, hyperparameters, or tools against a dataset. Also use when building an agent on ADAPT-Agent's own harness (adapt_agent.harness), a governed tool-calling loop, or training an open model on that agent's runs.
 license: MIT
 ---
 
@@ -25,9 +25,9 @@ pip install adapt-agent          # or: uv add adapt-agent
 The core install is dependency-light. Framework extras (`adapt-agent[langgraph]`,
 `[microsoft-agent-framework]`, `[google-adk]`, `[pydantic-ai]`, `[crewai]`,
 `[openai-agents]`, `[claude-agent]`) install the framework itself — you need one
-only if your agent already uses it. `[otel]` adds the OpenTelemetry bridge. An
-LLM judge needs its provider's SDK: `[anthropic]`, `[openai]`, `[gemini]`, or
-`[judges]` for all three.
+only if your agent already uses it. `[otel]` adds the OpenTelemetry bridge. `[mcp]`,
+`[dotfetch]`, `[system-one]` and `[tinker]` are for the harness. An LLM judge needs
+its provider's SDK: `[anthropic]`, `[openai]`, `[gemini]`, or `[judges]` for all three.
 **Install one framework per environment**: `[all]` omits CrewAI (it pins
 `openai<3`), so give CrewAI its own environment.
 
@@ -42,6 +42,7 @@ LLM judge needs its provider's SDK: `[anthropic]`, `[openai]`, `[gemini]`, or
 | Grade open-ended answers | LLM-as-judge — below | [references/evals.md](references/evals.md) |
 | Improve prompts/models/tools automatically | an optimizer — below | [references/optimization.md](references/optimization.md) |
 | Build a new agent with no framework | `adapt_agent.harness.Agent` (experimental) | [references/harness.md](references/harness.md) |
+| Score an agent by what it changed, or train an open model on its runs | `Reward` and `adapt_agent.harness.tinker` (experimental) | [references/harness.md](references/harness.md) |
 
 Read the reference file for the task at hand before writing non-trivial code;
 each carries the full API surface, per-framework notes and gotchas:
@@ -65,7 +66,8 @@ each carries the full API surface, per-framework notes and gotchas:
 - [references/harness.md](references/harness.md) — building an agent on
   ADAPT-Agent's own loop: tools, the gate, approvals and pausing, sessions,
   streaming, typed output, limits, sub-agents and composition, MCP, tools chosen
-  for each run by dotfetch, tuning, and testing with a scripted model.
+  for each run by dotfetch, a router between fast and slow models, tuning, worlds
+  and rewards, training a model, and testing with a scripted model.
 
 ## Adding guardrails
 
