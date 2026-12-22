@@ -147,7 +147,7 @@ Coverage shows that a line ran under test, not that a test would notice if the
 line were wrong. For the security-critical modules CI therefore also runs:
 
 ```bash
-python scripts/mutation_check.py          # 10 to 18 minutes on a CI runner
+python scripts/mutation_check.py          # 17 to 30 minutes on a CI runner
 python scripts/mutation_check.py --list   # what it checks
 ```
 
