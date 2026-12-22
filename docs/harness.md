@@ -2314,9 +2314,10 @@ offered (1 to 50), `namespaces` the ones to choose from (all, by default), and
   `drop_*` and `refund_*`) needs [approval](#approvals), so your approver,
   `DEFER` and dry runs work as usual. dotfetch is told that a call is confirmed
   only when that very call was approved, by the agent's `approve` or by the
-  decision given on resume. Otherwise its own policy has the last word: a call
-  it holds back is not run, and the model is told so. No dotfetch tool counts
-  as `read_only` or `parallel_safe`, so a dry run runs none of them.
+  decision given on resume. (`approve=True` approves every call that asks, so it
+  answers for dotfetch's too.) Otherwise its own policy has the last word: a
+  call it holds back is not run, and the model is told so. No dotfetch tool
+  counts as `read_only` or `parallel_safe`, so a dry run runs none of them.
 - **Trust follows the source.** A function you registered with
   `@fetcher.register` is yours: its description is not screened, and its
   results do not [taint](#taint-tracking) the run. A tool from anywhere else
