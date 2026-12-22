@@ -3284,7 +3284,7 @@ class _Run:
 
     @property
     def usage(self) -> TokenUsage:
-        """Tokens and cost spent so far (kept in :attr:`spend`)."""
+        """A copy of the tokens and cost spent so far (kept in :attr:`spend`)."""
         return self.spend.reported
 
     def _ctx(self) -> HookContext:
@@ -3293,9 +3293,7 @@ class _Run:
             self.agent.name, self.run_id, self.turns, copy.deepcopy(tuple(self.messages))
         )
         # The spend so far, sub-agents' included: a copy, as the rest is.
-        context = dataclasses.replace(
-            context, usage=copy.copy(self.usage), cost_usd=self.spend.cost
-        )
+        context = dataclasses.replace(context, usage=self.usage, cost_usd=self.spend.cost)
         # The deps are the exception: the caller's own objects, by reference.
         return dataclasses.replace(context, deps=self.deps, dry_run=self.dry_run)
 
@@ -3314,7 +3312,7 @@ class _Run:
             run_id=self.run_id,
             agent=self.agent.name,
             turn=self.turns,
-            usage=copy.copy(self.usage),
+            usage=self.usage,
             cost_usd=self.spend.cost,
             state=self.state,
             dry_run=self.dry_run,

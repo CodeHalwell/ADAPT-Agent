@@ -2279,8 +2279,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-run-context-usage-shared",
         _HARNESS_LOOP,
-        "            usage=copy.copy(self.usage),\n",
-        "            usage=self.usage,\n",
+        "            turn=self.turns,\n            usage=self.usage,\n",
+        "            turn=self.turns,\n            usage=self.spend.usage,\n",
         "a tool or the instructions are given a copy of the run's usage",
         tests=("tests/test_harness_deps.py",),
     ),
@@ -3196,8 +3196,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-hook-usage-shared",
         _HARNESS_LOOP,
-        "context, usage=copy.copy(self.usage), cost_usd=self.spend.cost",
         "context, usage=self.usage, cost_usd=self.spend.cost",
+        "context, usage=self.spend.usage, cost_usd=self.spend.cost",
         "a hook is given a copy of the run's usage, never the run's own",
         tests=("tests/test_harness_subagents.py",),
     ),
