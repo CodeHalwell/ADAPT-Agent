@@ -42,18 +42,26 @@ comment together. When bumping by hand, take the SHA from
 For `setup-uv` the comment must be a full `vX.Y.Z`: it stopped publishing
 floating major tags after v7, so there is no `v8`, `v9` or `v10` to point at.
 
-The action installs the latest uv release by default, which is what attestation
-upload needs; pinning an older uv via its `version:` input would still publish,
-but without PEP 740 provenance.
+The action installs the latest uv release by default. Uploading attestations
+needs uv 0.9.12 or later, so do not pin an older one with its `version:` input.
 
-**Provenance.** `uv publish` with Trusted Publishing uploads a
-[PEP 740](https://peps.python.org/pep-0740/) attestation for each file, signed
-with the workflow's OIDC identity, so PyPI shows which repository, workflow and
-commit built a release. There is deliberately no separate
-`actions/attest-build-provenance` step: it would record the same fact a second
-time in a different place. Check a release's files on PyPI for the
-"provenance" badge after the first publish; if it is missing, the publish ran
-with a uv too old to attest.
+**Provenance.** Each file is published with a
+[PEP 740](https://peps.python.org/pep-0740/) attestation, signed with the
+workflow's OIDC identity, so PyPI shows which repository, workflow and commit
+built a release. `uv publish` uploads attestations but does not make them:
+[`astral-sh/attest-action`](https://github.com/astral-sh/attest-action) signs
+the files in the step before, and the job stops if it cannot. There is
+deliberately no `actions/attest-build-provenance` step as well, which would
+record the same fact in a second place.
+
+Releases up to 0.10.0 were published without this and have no provenance; a
+published file cannot be given it later. To check a release, ask PyPI for it.
+This prints `200` when it is there and `404` when it is not:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' \
+  https://pypi.org/integrity/adapt-agent/X.Y.Z/adapt_agent-X.Y.Z-py3-none-any.whl/provenance
+```
 
 **What gates a release.** The release reuses `ci.yml`, so everything that
 guards `main` guards a release: lint and type checks, the test matrix on
@@ -194,7 +202,7 @@ after deletion — so the pipeline front-loads everything that could go wrong:
 | `build` | The built filenames carry the expected version. |
 | `build` | The wheel really contains `SKILL.md` and its reference files, `py.typed`, and both console scripts; the sdist carries the skill too. |
 | `build` | A clean `uv venv` installs the wheel, runs `adapt --version`, and runs `adapt install skill` end to end. |
-| `publish-pypi` | `uv publish --trusted-publishing always` in the `pypi` environment. PEP 740 attestations are generated and uploaded by default, and `--check-url` makes a re-run skip files already on the index. |
+| `publish-pypi` | Signs each file (PEP 740), then runs `uv publish --trusted-publishing always` in the `pypi` environment, which uploads the attestations too. `--check-url` makes a re-run skip files already on the index. |
 | `github-release` | Creates the tag (when it does not already exist) and the GitHub Release, with generated notes and the exact artifacts that went to PyPI. |
 | `docs` | After a real (non-pre-release) publish: builds the manual with `mkdocs build --strict` and deploys it to GitHub Pages if Pages is enabled; otherwise skips with a notice. A failure here cannot affect what was published. |
 
