@@ -182,7 +182,8 @@ Pass `gate=` *or* the individual controls, not both: a shared gate carries its
 own, so `gate=` together with `firewall=`, `defense=`, `policy_enforcer=`,
 `tool_policy=`, `trusted_roles=` or `max_scan_seconds=` raises `ValueError` rather
 than quietly dropping the extra one. So does `block_on_violation=False` with a
-gate that blocks: make the gate itself report-only.
+gate that blocks: make the gate itself report-only. (OpenAI Agents'
+`governance_guardrails()` takes both, as its tripwire is its own.)
 Put the tool policy on the gate itself:
 `GovernanceGate(..., tool_policy=ToolPolicy(...))`. `agent_id` is the exception
 — it labels the binding, so it is applied on top of a shared gate. The binding

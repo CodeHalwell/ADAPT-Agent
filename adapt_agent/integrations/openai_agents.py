@@ -2582,13 +2582,12 @@ def governance_guardrails(
             integrations this one must build real ``InputGuardrail`` objects.
     """
     agents = optional_import("agents", "openai-agents", "governance_guardrails")
-    # Never raise here: the SDK's tripwire is the refusal, so the guardrail converts the threats.
+    # The guardrails only scan, which never raises: the SDK's tripwire is the refusal.
     resolved = build_gate(
         gate=gate,
         firewall=firewall,
         defense=defense,
         policy_enforcer=policy_enforcer,
-        block_on_violation=False,
         agent_id=agent_id,
         tool_policy=tool_policy,
         trusted_roles=trusted_roles,
