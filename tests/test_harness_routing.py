@@ -47,7 +47,7 @@ from adapt_agent.harness import (
 )
 from adapt_agent.harness.testing import RecordedRequest, call_tool, reply, tool_calls
 from adapt_agent.observability import AgentObserver
-from adapt_agent.optimization import OptimizableAgent
+from adapt_agent.optimization import OptimizableAgent, evaluate_agent
 from adapt_agent.optimization.pricing import clear_model_prices, set_model_prices
 from adapt_agent.optimization.providers import SettingSpec, TokenUsage
 from adapt_agent.optimization.retry import RetryPolicy
@@ -791,6 +791,13 @@ def test_a_cost_that_is_not_all_known_is_none(prices: None, unknown: str) -> Non
     result = agent.run("hi")
     assert result.cost_usd is None and result.usage.cost_usd is None
     assert result.usage.input_tokens >= MTOK
+
+
+def test_an_evaluation_does_not_make_up_a_cost_the_run_does_not_know(prices: None) -> None:
+    agent, _, _ = routed(ScriptedDecisions(["quick"], model="free", usage=(10, 0)))
+    row = [{"input": "hi", "expected": "done"}]
+    report = evaluate_agent(agent, row, metrics=["exact_match"])
+    assert report.usage["input_tokens"] >= 10 and "cost_usd" not in report.usage
 
 
 def test_a_cost_budget_needs_a_price_for_every_model_routing_may_ask(prices: None) -> None:

@@ -160,11 +160,16 @@ def test_an_unknown_cost_is_refused_when_the_baseline_has_run() -> None:
 
 
 def test_a_candidate_whose_cost_is_unknown_is_never_the_cheaper_one() -> None:
-    agent, state, _ = agent_on(
-        ["big", "small"], cost=lambda model, row: None if (model, row) == ("small", 2) else 0.001
-    )
+    def cost(model: str, row: int) -> float | None:
+        return None if (model, row) == ("mid", 2) else COSTS[model]
+
+    agent, state, _ = agent_on(["big", "mid"], cost=cost)
     assert not search().optimize(agent, rows(8)).improved
     assert state["model"] == "big"
+
+    agent, state, _ = agent_on(["big", "small", "mid"], cost=cost)
+    assert search().optimize(agent, rows(8)).improved
+    assert state["model"] == "small", "it did not displace one that is known to be cheaper"
 
 
 # -- the final checks ----------------------------------------------------------------

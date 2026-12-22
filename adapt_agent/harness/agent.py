@@ -233,7 +233,8 @@ class Agent:
             ``stop_reason="budget"``. A cost budget needs a known price for the
             model, for each fallback, for each of the ``model_candidates``, for
             each route's model and decision model, and for each model a
-            sub-agent can ask, or the agent is not built. A sub-agent's spend counts against it.
+            sub-agent can ask, or the agent is not built. A sub-agent's spend
+            counts against it.
         max_tool_result_chars: Longest tool result the model is shown; longer
             ones are cut, with a note saying so, before they join the history.
         max_pause_turns: Most paused turns (``stop_reason="pause_turn"``)
