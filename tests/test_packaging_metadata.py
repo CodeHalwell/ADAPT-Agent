@@ -303,6 +303,15 @@ def test_a_release_publishes_the_docs_only_after_pypi() -> None:
         assert "docs" not in needs, f"{name} must not depend on the docs job"
 
 
+@pytest.mark.parametrize("job", ["publish-testpypi", "publish-pypi"])
+def test_a_release_is_signed_before_it_is_published(job: str) -> None:
+    """`uv publish` uploads attestations but does not make them."""
+    steps = read_workflow("release.yml")["jobs"][job]["steps"]
+    signs = next(i for i, step in enumerate(steps) if "attest-action" in step.get("uses", ""))
+    publishes = next(i for i, step in enumerate(steps) if "uv publish" in step.get("run", ""))
+    assert signs < publishes
+
+
 def test_code_scanning_has_only_the_permissions_it_needs() -> None:
     workflow = read_workflow("codeql.yml")
     assert workflow["permissions"] == {"contents": "read"}

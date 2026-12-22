@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Signed provenance on PyPI.** Each file of a release now carries a
+  [PEP 740](https://peps.python.org/pep-0740/) attestation of the repository,
+  workflow and commit that built it. The release guide said this already
+  happened, but no release up to 0.10.0 has one.
+
 ## [0.10.0] - 2026-12-22
 
 **Upgrading from 0.9.0:** this release adds to the agent harness

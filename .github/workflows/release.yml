@@ -266,7 +266,7 @@ jobs:
       name: testpypi
       url: https://test.pypi.org/p/adapt-agent
     permissions:
-      id-token: write # Trusted Publishing (OIDC); no API token needed.
+      id-token: write # Trusted Publishing and signing (OIDC); no API token needed.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -278,6 +278,11 @@ jobs:
         with:
           name: dist
           path: dist/
+
+      # `uv publish` uploads attestations but does not make them: this signs each
+      # file in dist/ with the workflow's identity, and fails the job if it cannot.
+      - name: Sign the distributions
+        uses: astral-sh/attest-action@feb3cb0c981e24ce823147a4d0027be06c8276d5 # v0.0.8
 
       - name: Publish
         run: |
@@ -302,7 +307,7 @@ jobs:
       name: pypi
       url: https://pypi.org/p/adapt-agent
     permissions:
-      id-token: write # Trusted Publishing (OIDC); no API token needed.
+      id-token: write # Trusted Publishing and signing (OIDC); no API token needed.
     steps:
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -312,6 +317,11 @@ jobs:
         with:
           name: dist
           path: dist/
+
+      # `uv publish` uploads attestations but does not make them: this signs each
+      # file in dist/ with the workflow's identity, and fails the job if it cannot.
+      - name: Sign the distributions
+        uses: astral-sh/attest-action@feb3cb0c981e24ce823147a4d0027be06c8276d5 # v0.0.8
 
       # `--trusted-publishing always` fails loudly if OIDC is unavailable
       # rather than silently falling back to an anonymous upload attempt.
