@@ -33,6 +33,7 @@ matching ``from_dict()``, so a transcript can be logged and reloaded.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, get_args
@@ -281,6 +282,52 @@ class ToolSpec:
 
 
 @dataclass(frozen=True)
+class CallTokens:
+    """The exact tokens of one model call, for training the model that made it
+    (see :mod:`adapt_agent.harness.rollout`).
+
+    They are the ones the model was given and gave back. Text turned into
+    tokens again afterwards can come out different, so they are never worked
+    out from a message.
+
+    Args:
+        prompt: The ids the model was given: the whole conversation so far.
+        sampled: The ids it wrote.
+        logprobs: The log-probability of each sampled id, as it was sampled.
+        sample_id: The sampler's own name for the sample, if it gives one.
+
+    Raises:
+        ValueError: There is not one finite log-probability for each sampled
+            id.
+    """
+
+    prompt: tuple[int, ...]
+    sampled: tuple[int, ...]
+    logprobs: tuple[float, ...]
+    sample_id: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "prompt", tuple(self.prompt))
+        object.__setattr__(self, "sampled", tuple(self.sampled))
+        object.__setattr__(self, "logprobs", tuple(self.logprobs))
+        if len(self.logprobs) != len(self.sampled):
+            raise ValueError(
+                f"{len(self.sampled)} sampled tokens came with {len(self.logprobs)} "
+                "log-probabilities; training needs one for each"
+            )
+        if not all(math.isfinite(logprob) for logprob in self.logprobs):
+            raise ValueError("a sampled token's log-probability is not a finite number")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "prompt": list(self.prompt),
+            "sampled": list(self.sampled),
+            "logprobs": list(self.logprobs),
+            "sample_id": self.sample_id,
+        }
+
+
+@dataclass(frozen=True)
 class ModelResponse:
     """One model turn, as :meth:`ModelProvider.respond` returns it.
 
@@ -291,6 +338,9 @@ class ModelResponse:
         model: The model that answered.
         provider: The wire format that produced it; carried onto the
             assistant message so ``raw`` goes back only to its own API.
+        tokens: The call's exact tokens, from a provider that records them
+            (:class:`~adapt_agent.harness.policy.SampledPolicy`); ``None``
+            from any other.
     """
 
     content: tuple[Block, ...]
@@ -298,6 +348,7 @@ class ModelResponse:
     usage: TokenUsage | None = None
     model: str = ""
     provider: str = ""
+    tokens: CallTokens | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.content, tuple):
@@ -370,6 +421,7 @@ __all__ = [
     "STOP_REASONS",
     "TRUNCATED_STOP_REASONS",
     "Block",
+    "CallTokens",
     "Message",
     "ModelResponse",
     "RawBlock",

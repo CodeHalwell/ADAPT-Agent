@@ -32,7 +32,7 @@ optimised::
 same loop offline, from a script of model turns.
 """
 
-from adapt_agent.core.messages import Message, ModelResponse, ToolSpec
+from adapt_agent.core.messages import CallTokens, Message, ModelResponse, ToolSpec
 from adapt_agent.harness.agent import Agent, Approver
 from adapt_agent.harness.budget import Budget
 from adapt_agent.harness.composition import (
@@ -72,6 +72,7 @@ from adapt_agent.harness.loop import WITHHELD
 from adapt_agent.harness.mcp import MCPServer, MCPServerError
 from adapt_agent.harness.memory import Memory
 from adapt_agent.harness.output import RetryOutput
+from adapt_agent.harness.policy import Sample, SampledPolicy
 from adapt_agent.harness.result import (
     GateVerdict,
     Offered,
@@ -82,13 +83,14 @@ from adapt_agent.harness.result import (
     Summary,
 )
 from adapt_agent.harness.resume import DEFER, Checkpoint
+from adapt_agent.harness.rollout import Rollout, SampledCall, Segment
 from adapt_agent.harness.routing import Ask, Route, Router
 from adapt_agent.harness.run_context import RunContext
 from adapt_agent.harness.runlog import RunLog
 from adapt_agent.harness.session import Session, SessionBusyError, SessionSaveError
 from adapt_agent.harness.stores import FileStore, MemoryStore, SQLiteStore, Store
 from adapt_agent.harness.subagents import AgentTool
-from adapt_agent.harness.testing import ScriptedProvider
+from adapt_agent.harness.testing import ScriptedPolicy, ScriptedProvider
 from adapt_agent.harness.tools import Tool, ToolDefinitionError, tool
 from adapt_agent.harness.tuning import TuningReport
 
@@ -100,6 +102,7 @@ __all__ = [
     "Approver",
     "Ask",
     "Budget",
+    "CallTokens",
     "Checkpoint",
     "Choice",
     "ChoiceAnswer",
@@ -129,6 +132,7 @@ __all__ = [
     "PendingCall",
     "Retrieval",
     "RetryOutput",
+    "Rollout",
     "Route",
     "Router",
     "RoutingDecision",
@@ -137,10 +141,15 @@ __all__ = [
     "RunLog",
     "RunResult",
     "SQLiteStore",
+    "Sample",
+    "SampledCall",
+    "SampledPolicy",
     "Score",
     "ScoreAnswer",
     "ScriptedDecisions",
+    "ScriptedPolicy",
     "ScriptedProvider",
+    "Segment",
     "ServerCompaction",
     "Session",
     "SessionBusyError",

@@ -1,0 +1,186 @@
+"""A model that is being trained, as a provider: :class:`SampledPolicy`.
+
+A trainer samples its model from token ids, not from messages. ``SampledPolicy``
+turns the harness's messages into ids, has the trainer sample the reply, and
+turns the ids back into a reply, so the tokens it records are exactly the ones
+the model was given and gave back (see :mod:`~adapt_agent.harness.rollout`)::
+
+    policy = SampledPolicy(render, sample, parse)
+    agent = Agent(model=policy, tools=[refund_order])
+    agent.run("Refund order 7.").rollout
+
+It is three functions, and a trainer's library has all three:
+
+- ``render(system, messages, tools)`` returns the prompt's token ids;
+- ``sample(prompt, max_tokens)`` returns a :class:`Sample`, or an awaitable of
+  one. ``max_tokens`` is the agent's own setting, or ``None`` for the trainer's;
+- ``parse(sampled)`` returns the reply's content blocks.
+
+:mod:`adapt_agent.harness.tinker` fills them in for Tinker, and
+:class:`~adapt_agent.harness.testing.ScriptedPolicy` plays a script, offline.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import inspect
+import itertools
+import json
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from typing import Any
+
+from adapt_agent.core.messages import (
+    Block,
+    CallTokens,
+    Message,
+    ModelResponse,
+    ToolSpec,
+    ToolUseBlock,
+)
+from adapt_agent.harness._waiting import run_to_completion
+from adapt_agent.optimization.providers import ModelProvider
+
+
+@dataclasses.dataclass(frozen=True)
+class Sample:
+    """One reply, as a trainer's sampler gives it.
+
+    Args:
+        ids: The sampled token ids.
+        logprobs: The log-probability of each.
+        id: The sampler's own name for the sample, if it gives one.
+        truncated: Whether it was cut off at the token limit.
+    """
+
+    ids: Sequence[int]
+    logprobs: Sequence[float]
+    id: str | None = None
+    truncated: bool = False
+
+
+#: Messages and tools to the prompt's token ids.
+Render = Callable[[str | None, Sequence[Message], Sequence[ToolSpec]], Sequence[int]]
+#: The prompt's ids, and the most tokens to sample, to the reply.
+Sampler = Callable[[Sequence[int], int | None], Sample | Awaitable[Sample]]
+#: The sampled ids to the reply's blocks.
+Parse = Callable[[Sequence[int]], Iterable[Block]]
+
+
+class SampledPolicy(ModelProvider):
+    """The model being trained, sampled a token at a time (see the module docstring).
+
+    Each reply carries its exact tokens, so an agent that runs on it returns a
+    :attr:`RunResult.rollout <adapt_agent.harness.RunResult.rollout>`.
+
+    The trainer decides how the model is sampled. A request setting other than
+    ``max_tokens`` (a temperature, an effort) raises ``ValueError``: ignoring
+    it would record probabilities for a model that was sampled another way.
+
+    A tool call written as plain text has no types, so a parser has to guess
+    them, and reads the order number ``7`` as a number. Where the tool's schema
+    asks for a string, such a value is put back into text.
+
+    Args:
+        render: Messages and tools to token ids.
+        sample: Token ids to a :class:`Sample`; may be a coroutine function.
+        parse: Sampled ids to content blocks. A tool call may leave its ``id``
+            empty.
+        model: The model's name, for its price and for the record.
+    """
+
+    name = "policy"
+    returns_tokens = True
+
+    def __init__(self, render: Render, sample: Sampler, parse: Parse, *, model: str = "policy"):
+        super().__init__(model, temperature=None)
+        self._render = render
+        self._sample = sample
+        self._parse = parse
+        self._call_ids = itertools.count(1)
+
+    def respond(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolSpec] = (),
+        system: str | None = None,
+        **settings: Any,
+    ) -> ModelResponse:
+        return run_to_completion(
+            lambda: self.arespond(messages, tools=tools, system=system, **settings)
+        )
+
+    async def arespond(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolSpec] = (),
+        system: str | None = None,
+        **settings: Any,
+    ) -> ModelResponse:
+        refused = sorted(set(settings) - {"max_tokens"})
+        if refused:
+            raise ValueError(
+                f"the trainer decides how its model is sampled, so {type(self).__name__} "
+                f"takes no {', '.join(refused)}; set it in the trainer"
+            )
+        prompt = tuple(self._render(system, messages, tools))
+        sampled = self._sample(prompt, settings.get("max_tokens"))
+        sample = await sampled if inspect.isawaitable(sampled) else sampled
+        content, stop_reason = self._reply(sample, tools)
+        return ModelResponse(
+            content,
+            stop_reason,
+            usage=self._record_usage(len(prompt), len(sample.ids)),
+            model=self.model,
+            provider=self.name,
+            tokens=CallTokens(prompt, tuple(sample.ids), tuple(sample.logprobs), sample.id),
+        )
+
+    def _reply(self, sample: Sample, tools: Sequence[ToolSpec]) -> tuple[tuple[Block, ...], str]:
+        """The reply's blocks and stop reason. A call in a reply that was cut
+        off is left out: it may be cut off too."""
+        blocks = tuple(self._parse(sample.ids))
+        if sample.truncated:
+            whole = tuple(block for block in blocks if not isinstance(block, ToolUseBlock))
+            return whole, "max_tokens"
+        schemas = {tool.name: tool.input_schema for tool in tools}
+        content = tuple(
+            (
+                self._call(block, schemas.get(block.name, {}))
+                if isinstance(block, ToolUseBlock)
+                else block
+            )
+            for block in blocks
+        )
+        called = any(isinstance(block, ToolUseBlock) for block in content)
+        return content, "tool_use" if called else "end_turn"
+
+    def _call(self, call: ToolUseBlock, schema: Mapping[str, Any]) -> ToolUseBlock:
+        """``call`` with an id of its own and its text arguments as text."""
+        return dataclasses.replace(
+            call,
+            id=call.id or f"call_{next(self._call_ids)}",
+            arguments=text_arguments(call.arguments, schema),
+        )
+
+    def complete(self, prompt: str, **overrides: Any) -> str:
+        """The reply to one prompt, as text."""
+        return self.respond([Message.user(prompt)], **overrides).text
+
+
+def text_arguments(arguments: Mapping[str, Any], schema: Mapping[str, Any]) -> dict[str, Any]:
+    """``arguments`` with each value that ``schema`` says is a string put back
+    into the text the model wrote (``7`` to ``"7"``, ``True`` to ``"true"``)."""
+    properties = schema.get("properties", {})
+    return {
+        name: (
+            json.dumps(value, ensure_ascii=False)
+            if not isinstance(value, str) and properties.get(name, {}).get("type") == "string"
+            else value
+        )
+        for name, value in arguments.items()
+    }
+
+
+__all__ = ["Sample", "SampledPolicy"]

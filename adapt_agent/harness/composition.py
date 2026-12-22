@@ -120,6 +120,7 @@ from typing import Any, ClassVar, Literal
 from adapt_agent.core.governance import GovernanceGate
 from adapt_agent.core.messages import Message
 from adapt_agent.harness._redaction import public
+from adapt_agent.harness._waiting import run_to_completion
 from adapt_agent.harness.agent import (
     Agent,
     Approver,
@@ -130,7 +131,6 @@ from adapt_agent.harness.agent import (
     count,
     description,
     positive_int,
-    run_to_completion,
 )
 from adapt_agent.harness.budget import Budget, Spend, require_price
 from adapt_agent.harness.composition_resume import (

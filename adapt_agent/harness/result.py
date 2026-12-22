@@ -15,6 +15,7 @@ from adapt_agent.security.taint_tracker import TaintLevel
 
 if TYPE_CHECKING:
     from adapt_agent.harness.resume import Checkpoint
+    from adapt_agent.harness.rollout import Rollout
 
 #: Every value :attr:`RunResult.stop_reason` can take.
 RUN_STOP_REASONS = frozenset(
@@ -28,6 +29,7 @@ RUN_STOP_REASONS = frozenset(
         "timeout",
         "budget",
         "invalid_output",
+        "max_tokens",
         "awaiting_approval",
         "handoff",
     }
@@ -334,7 +336,9 @@ class RunResult:
             ``"budget"`` (the agent's :class:`~adapt_agent.harness.budget.Budget`
             was spent) or ``"pause_turn"`` (too many paused turns);
             ``"invalid_output"`` when no typed answer was accepted within the
-            agent's ``output_retries``; ``"awaiting_approval"`` when the run
+            agent's ``output_retries``; ``"max_tokens"`` when a reply was cut
+            off in a run recorded to train on (any other run raises);
+            ``"awaiting_approval"`` when the run
             paused for the calls in :attr:`pending` (see
             :mod:`adapt_agent.harness.resume`); ``"handoff"`` for a step of a
             :func:`~adapt_agent.harness.composition.handoff` that handed the
@@ -384,6 +388,10 @@ class RunResult:
             route, any escalation and each ask (:class:`RoutingDecision`).
             Empty without a ``router`` or ``ask``. A sub-agent's are not among
             them.
+        rollout: The exact tokens of the run, to train on (a
+            :class:`~adapt_agent.harness.rollout.Rollout`), for an agent whose
+            provider records them; ``None`` otherwise, and in a copy a stream
+            or a run log is given. It holds what the gate kept from view.
     """
 
     output: str
@@ -410,6 +418,7 @@ class RunResult:
     tools_offered: tuple[str, ...] = ()
     retrieval: tuple[Retrieval, ...] = ()
     routing: list[RoutingDecision] = dataclasses.field(default_factory=list)
+    rollout: Rollout | None = dataclasses.field(default=None, repr=False, compare=False)
 
     #: Marks a run result for the extractors, which read a plain dataclass as structured output.
     _adapt_harness_result: ClassVar[bool] = True
@@ -431,7 +440,8 @@ class RunResult:
         """The run as JSON-safe data, for a JSONL log. A paused run's record
         adds ``"pending"``, a dry run's ``"dry_run"`` and ``"planned"``, one
         whose sources chose for it ``"retrieval"``, and one with routing
-        decisions ``"routing"``; the checkpoint is never part of it."""
+        decisions ``"routing"``; the checkpoint and the rollout are never part
+        of it."""
         record: dict[str, Any] = {
             "run_id": self.run_id,
             "agent": self.agent,

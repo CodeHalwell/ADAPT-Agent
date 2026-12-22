@@ -226,6 +226,7 @@ from adapt_agent.harness.resume import (
     to_record,
     with_spend,
 )
+from adapt_agent.harness.rollout import Rollout, RolloutRecorder
 from adapt_agent.harness.routing import (
     FAILED_TURNS,
     FAILING_TOOLS,
@@ -383,7 +384,9 @@ class _NoSpan:
 
 
 #: Stop reasons that end the run on a turn whose text is not yet emitted (a limit or pause has).
-_ENDS_ON_ITS_TEXT = frozenset({"end_turn", "stop_sequence", "refusal", "invalid_output"})
+_ENDS_ON_ITS_TEXT = frozenset(
+    {"end_turn", "stop_sequence", "refusal", "invalid_output", "max_tokens"}
+)
 
 _DONE = object()
 
@@ -399,6 +402,7 @@ async def run(
     state: dict[str, Any] | None = None,
     origin: Origin | None = None,
     dry_run: bool = False,
+    recorder: RolloutRecorder | None = None,
 ) -> RunResult:
     """Run ``agent`` once. ``sync_model`` calls ``respond`` on a worker thread
     instead of ``arespond`` (see :meth:`Agent.run <adapt_agent.harness.Agent.run>`).
@@ -409,7 +413,9 @@ async def run(
     own); ``None`` starts from an empty one. ``origin``, for a session's run,
     is the session as it stood (see :class:`~adapt_agent.harness.resume.Origin`):
     every checkpoint the run writes carries it. ``dry_run`` runs no tool that
-    is not ``read_only`` (see :meth:`_Run._plan`)."""
+    is not ``read_only`` (see :meth:`_Run._plan`). ``recorder`` keeps the
+    policy's calls even if the run raises; without one, an agent whose provider
+    records tokens gets one of its own."""
     return await _Run(
         agent,
         sync_model,
@@ -418,6 +424,7 @@ async def run(
         state=state,
         origin=origin,
         dry_run=dry_run,
+        recorder=recorder,
     ).execute(input_data, history)
 
 
@@ -732,6 +739,7 @@ class _Run:
         controls: Sequence[ControlTool] = (),
         origin: Origin | None = None,
         dry_run: bool = False,
+        recorder: RolloutRecorder | None = None,
     ):
         self.agent = agent
         #: Whether no tool but a ``read_only`` one runs; a sub-agent of a dry run is one too.
@@ -760,6 +768,7 @@ class _Run:
         self.hooks = {point: hooks_at(agent.hooks, point) for point in POINTS}
         self._set_gate(agent, parent)
         self._set_identity(resume, origin)
+        self._set_recorder(recorder, parent)
         #: Whether a call that needs approval waits for a person's decision, pausing the run.
         self.defer = self._defers(agent, parent)
         #: Where checkpoints are kept: only a real top-level run can be resumed, so only it does.
@@ -859,6 +868,20 @@ class _Run:
         self.origin = origin
         if origin is not None:
             origin.run_id = self.run_id
+
+    def _set_recorder(self, recorder: RolloutRecorder | None, parent: ParentRun | None) -> None:
+        """Set what keeps the policy's calls to train on (see
+        :mod:`~adapt_agent.harness.rollout`): the parent's, for a sub-agent's
+        run, or one of this run's own if its provider records tokens."""
+        #: Where this run and the sub-agents below it record; ``None`` when nothing does.
+        self.recorder = parent.recorder if parent is not None else None
+        #: Whether the record is this run's own, for its result.
+        self._own_record = self.recorder is None and not self.dry_run
+        if self._own_record and self.provider.returns_tokens:
+            self.recorder = recorder or RolloutRecorder(self.provider)
+            self.recorder.run_id = self.run_id
+        # The replies given for the model call in progress, each with its provider.
+        self._replies: list[tuple[ModelProvider, ModelResponse]] = []
 
     def _defers(self, agent: Agent, parent: ParentRun | None) -> bool:
         """Whether a call the gate says needs approval waits for a person's
@@ -1091,7 +1114,14 @@ class _Run:
             tools_offered=tuple(self.tools),
             retrieval=self.retrieval,
             routing=list(self.routing.decisions),
+            rollout=self._rollout(finished=checkpoint is None),
         )
+
+    def _rollout(self, finished: bool) -> Rollout | None:
+        """The run's own record to train on, if it keeps one."""
+        if self.recorder is None or not self._own_record:
+            return None
+        return self.recorder.rollout(complete=finished and self.stretch == 0)
 
     async def _turns(
         self,
@@ -1180,6 +1210,10 @@ class _Run:
             if calls:
                 self._answer_unrun(message, "the model's turn ended in a refusal")
             return response.text, "refusal"
+        if response.stop_reason in TRUNCATED_STOP_REASONS:
+            if calls:
+                self._answer_unrun(message, "the model's turn was cut off at its token limit")
+            return response.text, "max_tokens"
         if self.typed is not None and any(call.name == FINAL_RESULT for call in calls):
             return await self._typed_answer(message)
         if not calls:
@@ -1189,7 +1223,9 @@ class _Run:
     def _take(self, response: ModelResponse) -> Message:
         """Count a turn's response, append it to the conversation as it came,
         and return it as a message. A response cut off at its token limit
-        raises :class:`TruncatedResponseError`: its tool calls are not run."""
+        raises :class:`TruncatedResponseError`: its tool calls are not run.
+        Where the run is recorded to train on, it ends the run instead (see
+        :meth:`_act_on`): the policy has to learn from it."""
         self.turns += 1
         self._count(response)
         if response.usage is not None:
@@ -1204,7 +1240,7 @@ class _Run:
         if response.text:
             self._last_text = response.text
         reason = response.stop_reason
-        if reason in TRUNCATED_STOP_REASONS:
+        if reason in TRUNCATED_STOP_REASONS and self.recorder is None:
             raise TruncatedResponseError(
                 f"{self.answered_by} model {self.model!r} stopped at its token limit "
                 f"(stop_reason={reason}) before finishing; its tool calls were not run. "
@@ -1242,6 +1278,7 @@ class _Run:
         if self.routing.checks_drafts:
             await self.gate.areview_output(response.text)
             if not await self._stands(response.text):
+                self._drop_call()
                 self.messages.pop()  # the agent's own model takes this turn again
                 self._last_text = self._text_before
                 return None
@@ -1612,6 +1649,7 @@ class _Run:
         with the model hooks around it."""
         snapshot = tuple(self.messages if messages is None else messages)
         self._answered = None
+        self._replies = []
         response: ModelResponse | None = None
         if self.hooks["before_model"]:
             request = ModelRequest(snapshot, self.specs, self.system, self.settings, purpose)
@@ -1629,7 +1667,17 @@ class _Run:
                 response = await self._model_call(snapshot, purpose)
         if self.hooks["after_model"]:
             response = await run_after_model(self.hooks["after_model"], self._ctx(), response)
+        if self.recorder is not None:
+            self.recorder.add(
+                self.run_id, self.agent.name, self.turns + 1, purpose, response, self._replies
+            )
         return response
+
+    def _drop_call(self) -> None:
+        """Leave the latest model call out of the record to train on: the run
+        turned its reply down, so what follows does not come from it."""
+        if self.recorder is not None:
+            self.recorder.drop(self.run_id)
 
     async def _next_model_call(self, snapshot: tuple[Message, ...], purpose: str) -> ModelResponse:
         """A model call an ``around_model`` hook asks for with ``call_next``.
@@ -1696,6 +1744,7 @@ class _Run:
             if index:
                 self._fell_back(link, self.chain[index - 1], failure)
             self._answered = link.provider
+            self._replies.append((link.provider, response))
             # Usage or not, it was a call the provider may bill for.
             self._made.append((link.model, response.usage))
             return response
@@ -1816,6 +1865,7 @@ class _Run:
         if failure is None:
             failure = await self._screen_summary(text)
         if failure is not None:
+            self._drop_call()
             self._summary_failed = True
             logger.warning("%s: %s; carrying on without one", self.agent.name, failure)
             return
@@ -2614,6 +2664,7 @@ class _Run:
             defer=self.defer,
             dry_run=self.dry_run,
             asks=self.routing.asks,
+            recorder=self.recorder,
         )
 
     def _absorb(self, child: _Run, call: ToolUseBlock) -> None:
@@ -3330,9 +3381,10 @@ class _Run:
         The text of a turn the output screen withheld, and the arguments of the
         calls the gate never passed as the model wrote them, are left out of
         the messages, the summaries and the trajectory (see
-        :mod:`~adapt_agent.harness._redaction`), and so is a paused run's
-        checkpoint, which holds them. ``result`` itself, the replay record,
-        keeps them, and is returned as it is if nothing is left out.
+        :mod:`~adapt_agent.harness._redaction`), and so are a paused run's
+        checkpoint and the record to train on, which hold them. ``result``
+        itself, the replay record, keeps them, and is returned as it is if
+        nothing is left out.
         """
         messages = public_messages(result.messages)
         summaries = [public_summary(summary) for summary in result.summaries]
@@ -3344,6 +3396,7 @@ class _Run:
             and not changed_summaries
             and not self._unran
             and result.checkpoint is None
+            and result.rollout is None
         ):
             return result
         calls = [
@@ -3356,6 +3409,7 @@ class _Run:
             trajectory=Trajectory(calls, result.trajectory.steps),
             summaries=summaries,
             checkpoint=None,
+            rollout=None,
         )
 
     # -- helpers ------------------------------------------------------------------

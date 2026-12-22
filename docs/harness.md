@@ -789,6 +789,7 @@ few-shot text, so the part that stays the same from run to run comes first.
 | `pause_turn` | The provider paused more than `max_pause_turns` times in a row (default 5). Shorter pauses are resumed automatically. |
 | `awaiting_approval` | The run is waiting for a person: a decision on a call (`approve=DEFER`) or a deferred tool's result. `pending` lists the calls; `agent.resume`, a session's `resume` or a composition's `resume` carries the run on (see [pausing and resuming](#pausing-and-resuming) and [pausing a composition](#pausing-a-composition)). |
 | `invalid_output` | The agent has an `output_type`, and no answer was accepted within `output_retries` retries (see [typed output](#typed-output)). |
+| `max_tokens` | A reply was cut off at the token limit in a run [recorded for training](training.md). Any other run raises (see below). |
 | `handoff` | A step of a [handoff](#composition) handed the conversation to another agent with a `transfer_to_<agent>` call. Any later calls in that turn were answered without running. |
 | `error` | In a [run log](#run-logs) only: the run raised, so there is no `RunResult`. |
 

@@ -83,6 +83,7 @@ _HARNESS_COMPOSITION = "adapt_agent/harness/composition.py"
 _HARNESS_SOURCES = "adapt_agent/harness/sources.py"
 _HARNESS_DOTFETCH = "adapt_agent/harness/dotfetch.py"
 _HARNESS_ROUTING = "adapt_agent/harness/routing.py"
+_HARNESS_ROLLOUT = "adapt_agent/harness/rollout.py"
 _PROVIDERS = "adapt_agent/optimization/providers.py"
 _OPTIMIZERS = "adapt_agent/optimization/optimizers.py"
 _GOVERNED = "adapt_agent/adapters/_governed.py"
@@ -214,6 +215,7 @@ _TESTS_HARNESS_DOTFETCH = tests("harness_dotfetch")
 _TESTS_HARNESS_ROUTING = tests("harness_routing")
 _TESTS_HARNESS_ROUTING_AND_OUTPUT = tests("harness_routing", "harness_output")
 _TESTS_HARNESS_DECISIONS = tests("harness_decisions")
+_TESTS_HARNESS_ROLLOUT = tests("harness_rollout")
 _TESTS_COST_OBJECTIVE = tests("optimize_cost_objective")
 _TESTS_COST_REPRICED = tests("optimize_extractors", "harness_routing", "harness_optimize")
 _TESTS_HARNESS_OPTIMIZE = tests("harness_optimize")
@@ -4879,6 +4881,70 @@ MUTANTS: tuple[Mutant, ...] = (
         "        if client is None:\n",
         "System One's async client is never used on an event loop it was not made on",
         tests=_TESTS_HARNESS_DECISIONS,
+    ),
+    Mutant(
+        "rollout-joins-broken-sequence",
+        _HARNESS_ROLLOUT,
+        "        elif call.follows(last):\n",
+        "        elif why:\n",
+        "calls are joined only where one's prompt starts with exactly the last one's tokens",
+        tests=_TESTS_HARNESS_ROLLOUT,
+    ),
+    Mutant(
+        "rollout-keeps-changed-reply",
+        _HARNESS_ROLLOUT,
+        "if provider is self.policy and as_written(reply, used):",
+        "if provider is self.policy:",
+        "a reply a hook changed is not trained on as if the run had used it",
+        tests=_TESTS_HARNESS_ROLLOUT,
+    ),
+    Mutant(
+        "rollout-keeps-turned-down-draft",
+        _HARNESS_LOOP,
+        "                self._drop_call()\n                self.messages.pop()",
+        "                self.messages.pop()",
+        "a draft the router turned down is not trained on",
+        tests=_TESTS_HARNESS_ROLLOUT,
+    ),
+    Mutant(
+        "rollout-missing-logprobs",
+        "adapt_agent/core/messages.py",
+        "        if len(self.logprobs) != len(self.sampled):\n",
+        "        if len(self.logprobs) > len(self.sampled):\n",
+        "a reply without a log-probability for each token is refused, never trained on",
+        tests=_TESTS_HARNESS_ROLLOUT,
+    ),
+    Mutant(
+        "rollout-tokens-lost",
+        _HARNESS_ROLLOUT,
+        "                kept = self._tokens(reply)\n",
+        "                kept = reply.tokens\n",
+        "a policy's reply that comes without its tokens ends the run",
+        tests=_TESTS_HARNESS_ROLLOUT,
+    ),
+    Mutant(
+        "rollout-streamed",
+        _HARNESS_LOOP,
+        "            and result.rollout is None\n",
+        "",
+        "the record, which holds what the gate withheld, is never streamed",
+        tests=_TESTS_HARNESS_ROLLOUT,
+    ),
+    Mutant(
+        "rollout-half-a-run",
+        _HARNESS_LOOP,
+        "self.recorder.rollout(complete=finished and self.stretch == 0)",
+        "self.recorder.rollout()",
+        "a paused or resumed run says that its record is not all of it",
+        tests=_TESTS_HARNESS_ROLLOUT,
+    ),
+    Mutant(
+        "rollout-cut-off-call-runs",
+        "adapt_agent/harness/policy.py",
+        "        if sample.truncated:\n",
+        "        if sample.truncated and not blocks:\n",
+        "a tool call in a reply that was cut off is never run",
+        tests=_TESTS_HARNESS_ROLLOUT,
     ),
     Mutant(
         "opt-cost-dearer-accepted",

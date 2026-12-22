@@ -112,6 +112,7 @@ from typing import TYPE_CHECKING, Any
 from adapt_agent.core.messages import Message, ToolUseBlock, messages_from_dicts
 from adapt_agent.harness import loop
 from adapt_agent.harness._redaction import restore, to_marks
+from adapt_agent.harness._waiting import run_to_completion
 from adapt_agent.harness.events import Event
 from adapt_agent.harness.result import PendingCall, RunResult
 from adapt_agent.harness.resume import (
@@ -292,9 +293,6 @@ class Session:
             SessionSaveError: The session is in a store, and saving it after
                 the run failed; the session has not moved on.
         """
-        # Imported here: the agent module imports this one.
-        from adapt_agent.harness.agent import run_to_completion
-
         with self._busy():
             self._not_paused()
             working = checked_state(self._state)
@@ -426,9 +424,6 @@ class Session:
             SessionBusyError: Another run of the session is going.
             SessionSaveError: As for :meth:`run`.
         """
-        # Imported here: the agent module imports this one.
-        from adapt_agent.harness.agent import run_to_completion
-
         with self._busy():
             held, working = self._to_resume(checkpoint)
             origin = self._origin()
