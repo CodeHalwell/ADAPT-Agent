@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Fast and slow thinking in the harness (experimental).** `Agent(router=...)`
+  has a decision model pick a route for each run: a lighter model or lighter
+  settings for an easy request, and the agent's own for the rest and whenever
+  the decision model is unsure, slow or down. A light run that struggles moves
+  up to the agent's own model once. `Agent(ask=[Ask(...)])` puts a yes/no
+  question about each allowed tool call, and a likely yes needs a person's
+  approval. `SystemOne` asks TypeSafe's System One (the new `system-one` extra),
+  and `DecisionModel` is the base class for any other. Decisions are in
+  `RunResult.routing`, the traces, the run's usage and its budget, and a paused
+  run keeps its route.
+- **Optimising for cost.** `objective="cost"` on the optimisers,
+  `make_default_optimizer` and a harness agent's `optimize` keeps a candidate
+  that costs less per run and whose score is shown not to be worse than the
+  untuned agent's by more than `margin`. Results say what a run costs before and
+  after.
 - **Dry runs of a harness agent (experimental).** `agent.run(..., dry_run=True)`
   (and `arun`, `astream`) runs the model and the gate but no tool, and lists the
   calls it would have made in `RunResult.planned`, each saying whether it would
@@ -34,6 +49,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `RunPausedError`, the `error_type` of an evaluation row whose harness run
   paused for a person, is exported from `adapt_agent.optimization`.
 - `OpenAIResponsesJudge`, a judge on OpenAI's Responses API.
+
+### Changed
+
+- A harness run's `cost_usd`, and `usage.cost_usd`, is `None` when the cost of
+  any of its calls is not known, as the guide already said. It was the sum of
+  the known ones. An evaluation no longer prices such a run's tokens at its last
+  model's rate.
+- `"router"` cannot be the name of a harness context provider any more, as it is
+  part of the names of a router's parameters.
 
 ### Fixed
 

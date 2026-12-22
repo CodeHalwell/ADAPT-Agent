@@ -100,6 +100,44 @@ class GateVerdict:
 
 
 @dataclasses.dataclass(frozen=True)
+class RoutingDecision:
+    """One thing a decision model settled in a run, or an escalation (see
+    :mod:`adapt_agent.harness.routing`).
+
+    Attributes:
+        point: ``"route"`` (the route picked at the start), ``"effort"`` (the
+            one picked again for a later turn), ``"draft"`` (whether a lighter
+            route's answer stands), ``"escalate"`` (the move to the agent's own
+            model, which asks nothing) or ``"ask"`` (an
+            :class:`~adapt_agent.harness.routing.Ask` about a tool call).
+        route: The route the run is on afterwards; ``"default"`` is the
+            agent's own model and settings, and an agent with no router is
+            always on it.
+        reason: Why the agent's own model was used although it was not chosen,
+            why the run escalated, or for an ask, the threat label it added.
+            Empty when there is nothing to explain.
+        fell_back: Whether the decision could not be used (an error, a timeout,
+            low confidence, an unknown route), so the careful side was taken.
+        confidence: How sure the model was of its choice of route, if it answered.
+        probabilities: The probability of each route, or of ``"yes"``.
+        model: The decision model asked; empty for an escalation.
+        tool: For an ask, the tool's name.
+    """
+
+    point: str
+    route: str
+    reason: str = ""
+    fell_back: bool = False
+    confidence: float | None = None
+    probabilities: Mapping[str, float] = dataclasses.field(default_factory=dict)
+    model: str = ""
+    tool: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**dataclasses.asdict(self), "probabilities": dict(self.probabilities)}
+
+
+@dataclasses.dataclass(frozen=True)
 class Summary:
     """A summary that replaced the conversation part-way through a run
     (see :class:`~adapt_agent.harness.context.Summarize`).
@@ -342,6 +380,10 @@ class RunResult:
             the agent's own, then those its sources loaded for the run.
         retrieval: What each source that chooses for each run chose for this
             one (:class:`Retrieval`); empty for an agent with none.
+        routing: What the agent's decision models settled, in order: the
+            route, any escalation and each ask (:class:`RoutingDecision`).
+            Empty without a ``router`` or ``ask``. A sub-agent's are not among
+            them.
     """
 
     output: str
@@ -367,6 +409,7 @@ class RunResult:
     planned: tuple[PendingCall, ...] = ()
     tools_offered: tuple[str, ...] = ()
     retrieval: tuple[Retrieval, ...] = ()
+    routing: list[RoutingDecision] = dataclasses.field(default_factory=list)
 
     #: Marks a run result for the extractors, which read a plain dataclass as structured output.
     _adapt_harness_result: ClassVar[bool] = True
@@ -386,9 +429,9 @@ class RunResult:
 
     def to_record(self) -> dict[str, Any]:
         """The run as JSON-safe data, for a JSONL log. A paused run's record
-        adds ``"pending"``, a dry run's ``"dry_run"`` and ``"planned"``, and
-        one whose sources chose for it ``"retrieval"``; the checkpoint is
-        never part of it."""
+        adds ``"pending"``, a dry run's ``"dry_run"`` and ``"planned"``, one
+        whose sources chose for it ``"retrieval"``, and one with routing
+        decisions ``"routing"``; the checkpoint is never part of it."""
         record: dict[str, Any] = {
             "run_id": self.run_id,
             "agent": self.agent,
@@ -423,6 +466,8 @@ class RunResult:
             record["planned"] = [call.to_dict() for call in self.planned]
         if self.retrieval:
             record["retrieval"] = [each.to_dict() for each in self.retrieval]
+        if self.routing:
+            record["routing"] = [decision.to_dict() for decision in self.routing]
         return record
 
 
@@ -435,6 +480,7 @@ __all__ = [
     "Offered",
     "PendingCall",
     "Retrieval",
+    "RoutingDecision",
     "RunResult",
     "Summary",
     "pending_key",

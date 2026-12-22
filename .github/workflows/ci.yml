@@ -144,7 +144,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,judges,mcp]" mistralai cohere boto3 huggingface_hub
+          pip install -e ".[dev,judges,mcp,system-one]" mistralai cohere boto3 huggingface_hub
       - name: Provider contract tests
         run: >-
           pytest --no-cov -rs
@@ -152,6 +152,7 @@ jobs:
           tests/test_provider_respond_mistral_cohere.py
           tests/test_provider_respond_bedrock_hf.py
           tests/test_optimize_providers.py
+          tests/test_harness_decisions.py
 
   # Known vulnerabilities in what `pip install adapt-agent` pulls in. Only the
   # runtime dependencies are audited: an advisory against a lint tool is not a

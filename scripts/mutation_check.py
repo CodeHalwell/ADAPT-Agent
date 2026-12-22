@@ -82,6 +82,7 @@ _HARNESS_LOOP = "adapt_agent/harness/loop.py"
 _HARNESS_COMPOSITION = "adapt_agent/harness/composition.py"
 _HARNESS_SOURCES = "adapt_agent/harness/sources.py"
 _HARNESS_DOTFETCH = "adapt_agent/harness/dotfetch.py"
+_HARNESS_ROUTING = "adapt_agent/harness/routing.py"
 _PROVIDERS = "adapt_agent/optimization/providers.py"
 _OPTIMIZERS = "adapt_agent/optimization/optimizers.py"
 _GOVERNED = "adapt_agent/adapters/_governed.py"
@@ -210,6 +211,11 @@ _TESTS_CLAUDE = binding_tests("claude_agent", "claude_hooks_stubbed")
 _TESTS_HARNESS = tests("harness", "harness_properties")
 _TESTS_HARNESS_MCP = tests("harness_mcp")
 _TESTS_HARNESS_DOTFETCH = tests("harness_dotfetch")
+_TESTS_HARNESS_ROUTING = tests("harness_routing")
+_TESTS_HARNESS_ROUTING_AND_OUTPUT = tests("harness_routing", "harness_output")
+_TESTS_HARNESS_DECISIONS = tests("harness_decisions")
+_TESTS_COST_OBJECTIVE = tests("optimize_cost_objective")
+_TESTS_COST_REPRICED = tests("optimize_extractors", "harness_routing", "harness_optimize")
 _TESTS_HARNESS_OPTIMIZE = tests("harness_optimize")
 _TESTS_HARNESS_TAINT = tests("harness_taint")
 # Run-level hooks, context providers and memory.
@@ -1096,7 +1102,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "opt-gate-never-rejects",
         _OPTIMIZERS,
-        "if not self._passes(comparison):\n            # Leave the baseline applied:",
+        "if refusal is not None:\n            # Leave the baseline applied:",
         "if False:\n            # Leave the baseline applied:",
         "a config that regresses on held-out data is not applied",
         tests=_TESTS_OPTIMIZER_GATE,
@@ -1168,7 +1174,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-tool-policy-approval-ignored",
         _GATE,
-        "                if action != BLOCK:\n" "                    action = ASK",
+        "                if action != BLOCK:\n                    action = ASK",
         "                if False:\n                    action = ASK",
         "a violated require_approval rule asks",
         tests=_TESTS_TOOLS,
@@ -1176,7 +1182,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-tool-ask-outranks-block",
         _GATE,
-        "                if action != BLOCK:\n" "                    action = ASK",
+        "                if action != BLOCK:\n                    action = ASK",
         "                if True:\n                    action = ASK",
         "a block outranks an ask",
         tests=_TESTS_TOOLS,
@@ -1192,8 +1198,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "gate-tool-ask-fails-open",
         _GATE,
-        "        if self.action == ASK and not approvals_supported:\n" "            return BLOCK",
-        "        if self.action == ASK and not approvals_supported:\n" "            return ALLOW",
+        "        if self.action == ASK and not approvals_supported:\n            return BLOCK",
+        "        if self.action == ASK and not approvals_supported:\n            return ALLOW",
         "an ask with no approval mechanism fails closed",
         tests=_TESTS_TOOLS,
     ),
@@ -1535,7 +1541,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "fw-normalize-ignored",
         _FIREWALL,
-        "            if normalized != content:\n" "                forms.append(normalized)",
+        "            if normalized != content:\n                forms.append(normalized)",
         "            if False:\n                forms.append(normalized)",
         "normalize=True also matches the normalised form",
         tests=_TESTS_DETECTOR,
@@ -1577,7 +1583,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "fw-redos-alternation",
         _FIREWALL,
-        "        check_branches(body, ignore_case)\n" "        if inner.first",
+        "        check_branches(body, ignore_case)\n        if inner.first",
         "        if inner.first",
         "overlapping alternation under a repeat is rejected",
         tests=_TESTS_DETECTOR,
@@ -1755,12 +1761,12 @@ MUTANTS: tuple[Mutant, ...] = (
         "harness-typed-answer-read-before-screen",
         _HARNESS_LOOP,
         "        await self.gate.areview_output(answer)  # before it is read or shown\n"
-        "        timed_out = False\n"
+        "        timed_out = moved = False\n"
         "        try:\n"
         "            data = await self._by_deadline(\n"
         "                run_validators(self.validators, typed.parse(answer), self._run_context())\n"
         "            )\n",
-        "        timed_out = False\n"
+        "        timed_out = moved = False\n"
         "        try:\n"
         "            data = await self._by_deadline(\n"
         "                run_validators(self.validators, typed.parse(answer), self._run_context())\n"
@@ -1796,8 +1802,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-typed-nudge-uncounted",
         _HARNESS_LOOP,
-        "        self._nudged = True\n        self._output_failures += 1\n",
-        "        self._nudged = True\n",
+        "            self._nudged = True\n            self._output_failures += 1\n",
+        "            self._nudged = True\n",
         "the nudge after a plain-text answer counts against output_retries",
         tests=("tests/test_harness_output.py",),
     ),
@@ -2276,8 +2282,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-run-context-usage-shared",
         _HARNESS_LOOP,
-        "            usage=copy.copy(self.usage),\n",
-        "            usage=self.usage,\n",
+        "            turn=self.turns,\n            usage=self.usage,\n",
+        "            turn=self.turns,\n            usage=self.spend.usage,\n",
         "a tool or the instructions are given a copy of the run's usage",
         tests=("tests/test_harness_deps.py",),
     ),
@@ -2333,17 +2339,20 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-budget-unpriced-agent",
         "adapt_agent/harness/agent.py",
-        '        require_price(budget, self.settings.get("model") or self.model_id, agent=name)\n',
-        "",
+        "        for asked in models_of([self], candidates=True):\n"
+        "            require_price(budget, asked, agent=name)\n",
+        "        for asked in models_of([self], candidates=True):\n"
+        '            if asked != (self.settings.get("model") or self.model_id):\n'
+        "                require_price(budget, asked, agent=name)\n",
         "an agent with a cost budget and no known price for its model is not built",
         tests=("tests/test_harness_budget.py",),
     ),
     Mutant(
         "harness-budget-unpriced-run",
         _HARNESS_LOOP,
-        "            require_price(budget, self.requested_model, agent=agent.name)\n",
-        "            if budget is not self.budget:\n"
-        "                require_price(budget, self.requested_model, agent=agent.name)\n",
+        "                require_price(budget, model, agent=agent.name)\n",
+        "                if budget is not self.budget or model != self.requested_model:\n"
+        "                    require_price(budget, model, agent=agent.name)\n",
         "a run under a cost budget does not start when its model has no known price",
         tests=("tests/test_harness_budget.py",),
     ),
@@ -2447,20 +2456,20 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-budget-fallback-unpriced-agent",
         "adapt_agent/harness/agent.py",
-        "        for fallback in backups:  # a fallback's calls are priced for its own model\n"
-        "            require_price(budget, fallback.model, agent=name)\n",
-        "",
+        "        for asked in models_of([self], candidates=True):\n"
+        "            require_price(budget, asked, agent=name)\n",
+        "        for asked in models_of([self], candidates=True):\n"
+        "            if asked not in [fallback.model for fallback in backups]:\n"
+        "                require_price(budget, asked, agent=name)\n",
         "an agent with a cost budget and no known price for a fallback's model is not built",
         tests=("tests/test_harness_integration.py",),
     ),
     Mutant(
         "harness-budget-fallback-unpriced-run",
         _HARNESS_LOOP,
-        "            for fallback in agent.fallbacks:\n"
-        "                require_price(budget, fallback.model, agent=agent.name)\n",
-        "            for fallback in agent.fallbacks:\n"
-        "                if budget is not self.budget:\n"
-        "                    require_price(budget, fallback.model, agent=agent.name)\n",
+        "                require_price(budget, model, agent=agent.name)\n",
+        "                if budget is not self.budget or model not in [fallback.model for fallback in agent.fallbacks]:\n"
+        "                    require_price(budget, model, agent=agent.name)\n",
         "a run under a cost budget does not start when a fallback's model has no known price",
         tests=("tests/test_harness_integration.py",),
     ),
@@ -2868,8 +2877,11 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-model-candidate-unpriced",
         "adapt_agent/harness/agent.py",
-        "require_price(budget, self._resolve_model(label)[1], agent=name)",
-        "pass",
+        "        for asked in models_of([self], candidates=True):\n"
+        "            require_price(budget, asked, agent=name)\n",
+        "        for asked in models_of([self], candidates=True):\n"
+        "            if asked not in [self._resolve_model(label)[1] for label in labels]:\n"
+        "                require_price(budget, asked, agent=name)\n",
         "a cost budget needs a known price for every model candidate",
         tests=("tests/test_harness_search.py",),
     ),
@@ -2908,9 +2920,11 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-tuned-unpriced-model",
         "adapt_agent/harness/agent.py",
-        '        require_price(self.budget, self.settings.get("model") or self.model_id, '
-        "agent=self.name)\n",
-        "",
+        "        for model in models_of([self]):\n"
+        "            require_price(self.budget, model, agent=self.name)\n",
+        "        for model in models_of([self]):\n"
+        '            if model != (self.settings.get("model") or self.model_id):\n'
+        "                require_price(self.budget, model, agent=self.name)\n",
         "an agent with a cost budget is not built when a tuned config gives it an unpriced model",
         tests=_TESTS_HARNESS_OPTIMIZE,
     ),
@@ -2925,7 +2939,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-optimize-unpriced-max-cost",
         "adapt_agent/harness/tuning.py",
-        "    require_prices(agent, max_cost=max_cost, constraints=constraints)\n",
+        "    require_prices(agent, max_cost=max_cost, constraints=constraints, objective=objective)\n",
         "",
         "a search under max_cost or a cost constraint needs a price for every model that can answer",
         tests=_TESTS_HARNESS_OPTIMIZE,
@@ -3073,9 +3087,11 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-subagent-price-unchecked",
         "adapt_agent/harness/agent.py",
-        "        for model in models_below(toolbox.values(), candidates=True):\n"
-        "            require_price(budget, model, agent=name)\n",
-        "",
+        "        for asked in models_of([self], candidates=True):\n"
+        "            require_price(budget, asked, agent=name)\n",
+        "        for asked in models_of([self], candidates=True):\n"
+        "            if asked in [self.model_id, *(self._resolve_model(label)[1] for label in labels)]:\n"
+        "                require_price(budget, asked, agent=name)\n",
         "a cost budget needs a price for every model that can answer in a sub-agent",
         tests=("tests/test_harness_subagents.py",),
     ),
@@ -3157,8 +3173,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-composition-taint-unreported",
         _HARNESS_COMPOSITION,
-        "            summaries.extend(result.summaries)\n            read.add(*carried(result))\n",
-        "            summaries.extend(result.summaries)\n",
+        "            routing.extend(result.routing)\n            read.add(*carried(result))\n",
+        "            routing.extend(result.routing)\n",
         "a composition's result reports every source any step read",
         tests=_TESTS_HARNESS_COMPOSITION,
     ),
@@ -3311,8 +3327,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-hook-usage-shared",
         _HARNESS_LOOP,
-        "context, usage=copy.copy(self.usage), cost_usd=self.spend.cost",
         "context, usage=self.usage, cost_usd=self.spend.cost",
+        "context, usage=self.spend.usage, cost_usd=self.spend.cost",
         "a hook is given a copy of the run's usage, never the run's own",
         tests=("tests/test_harness_subagents.py",),
     ),
@@ -3444,17 +3460,22 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-subagent-candidate-unpriced",
         "adapt_agent/harness/agent.py",
-        "models_below(toolbox.values(), candidates=True)",
-        "models_below(toolbox.values())",
+        "        for asked in models_of([self], candidates=True):\n"
+        "            require_price(budget, asked, agent=name)\n",
+        "        for asked in models_of([self], candidates=True):\n"
+        "            if asked in models_of([self]) or asked in [self._resolve_model(label)[1] for label in labels]:\n"
+        "                require_price(budget, asked, agent=name)\n",
         "a cost budget needs a price for every model a sub-agent may be tuned to",
         tests=_TESTS_HARNESS_MEET,
     ),
     Mutant(
         "harness-tuned-subagent-unpriced",
         "adapt_agent/harness/agent.py",
-        "        for model in models_below(self.toolbox.values()):\n"
+        "        for model in models_of([self]):\n"
         "            require_price(self.budget, model, agent=self.name)\n",
-        "",
+        "        for model in models_of([self]):\n"
+        '            if model == (self.settings.get("model") or self.model_id):\n'
+        "                require_price(self.budget, model, agent=self.name)\n",
         "an agent with a cost budget is not built when a tuned config moves a sub-agent to an "
         "unpriced model",
         tests=_TESTS_HARNESS_MEET,
@@ -3479,8 +3500,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-optimize-subagent-unpriced",
         "adapt_agent/harness/tuning.py",
-        "    models.extend(models_below(agent.toolbox.values(), candidates=True))\n",
-        "",
+        "    models.extend(models_of([agent], candidates=True))\n",
+        "    models.extend(fallback.model for fallback in agent.fallbacks)\n",
         "a search under max_cost needs a price for every model a sub-agent can answer with",
         tests=_TESTS_HARNESS_MEET,
     ),
@@ -4079,7 +4100,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "                        sync_model=True,\n"
         "                        deps=deps,\n"
         "                        run_state=working,\n",
-        "                        sync_model=True,\n" "                        deps=deps,\n",
+        "                        sync_model=True,\n                        deps=deps,\n",
         "a session's resumed run is checked against the session's state as it is now",
         tests=_TESTS_HARNESS_MEET,
     ),
@@ -4317,7 +4338,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "opt-agent-failure-transient",
         "adapt_agent/optimization/evaluation.py",
-        "        return is_infrastructure_error(exc)\n" "\n" "    def _should_retry_agent",
+        "        return is_infrastructure_error(exc)\n\n    def _should_retry_agent",
         "        return True\n\n    def _should_retry_agent",
         "an agent's own exception is not excused as transient",
         tests=_TESTS_OPTIMIZER,
@@ -4341,7 +4362,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "opt-claude-permission-mode-writable",
         "adapt_agent/optimization/introspection/claude_agent.py",
-        "            read_only(\n" "                obj,\n" '                "permission_mode",',
+        "            read_only(\n                obj,\n" '                "permission_mode",',
         "            (lambda o, a, n, k, c, note: bind_attr(o, a, n, k, component=c))(\n"
         "                obj,\n"
         '                "permission_mode",',
@@ -4599,6 +4620,310 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_DETECTOR,
     ),
     *hook_mutants(),
+    # -- fast and slow thinking: routes, escalation, asks and tuning for cost ------
+    Mutant(
+        "harness-route-low-confidence",
+        _HARNESS_ROUTING,
+        "    if answer.confidence < router.min_confidence:\n",
+        "    if False:\n",
+        "a decision model that is not sure leaves the agent's own model",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-route-failure-raises",
+        _HARNESS_ROUTING,
+        "        except Exception as exc:  # noqa: BLE001 - a run never fails because of its router\n",
+        "        except NotAsked as exc:\n",
+        "a run never fails because its decision model did",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-route-timeout-unbounded",
+        _HARNESS_LOOP,
+        "limit if remaining is None else min(limit, remaining)",
+        "remaining",
+        "a decision model that hangs holds a run up for its timeout and no longer",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-route-past-deadline",
+        _HARNESS_LOOP,
+        "limit if remaining is None else min(limit, remaining)",
+        "limit",
+        "waiting for a decision model never outlasts the run's own time limit",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-route-before-screen",
+        _HARNESS_LOOP,
+        "            before = await self._begin(input_data, history)\n"
+        "            if before is not None:\n"
+        "                return before\n"
+        "            await self.routing.begin()\n",
+        "            self.routing.request = as_text(input_data)\n"
+        "            await self.routing.begin()\n"
+        "            before = await self._begin(input_data, history)\n"
+        "            if before is not None:\n"
+        "                return before\n",
+        "an input the gate blocks is never sent to the decision model",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-route-escalates-again",
+        _HARNESS_ROUTING,
+        "        if self.light is None:\n" "            return False\n" "        self.decisions",
+        "        self.decisions",
+        "a run moves to the agent's own model at most once",
+        tests=_TESTS_HARNESS_ROUTING_AND_OUTPUT,
+    ),
+    Mutant(
+        "harness-route-back-down",
+        _HARNESS_ROUTING,
+        ' or router.every != "turn" or self._escalated:',
+        ' or router.every != "turn":',
+        "a run that has moved up to the agent's own model stays there",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-route-foreign-settings",
+        _HARNESS_ROUTING,
+        "        settings = agent.request_settings(provider)\n",
+        "        settings = agent.request_settings()\n",
+        "a route to another vendor's model is sent only the agent's portable settings",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-route-turn-changes-model",
+        _HARNESS_ROUTING,
+        '                if route.model is not None or set(route.settings) - {"effort"}:\n',
+        "                if False:\n",
+        'every="turn" may change the effort and nothing else',
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-route-error-quoted",
+        _HARNESS_ROUTING,
+        'f"error: {type(exc).__name__}"',
+        'f"error: {exc}"',
+        "a decision model's error message, which may quote the input, is not recorded",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-route-lost-on-resume",
+        _HARNESS_LOOP,
+        "        self.routing.decisions, self.routing.request = list(state.routing), state.request\n",
+        "        self.routing.request = state.request\n",
+        "a resumed run keeps the route it had",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-route-unused-on-resume",
+        _HARNESS_LOOP,
+        "state.request\n" "        self._take_route()\n",
+        "state.request\n",
+        "a resumed run carries on with the model it had",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-route-spend-uncounted",
+        _HARNESS_LOOP,
+        "            self.spend.add(usage, usage_cost(model.model, usage))\n",
+        "            pass\n",
+        "what the decision model spends counts in the run's spend",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-route-spend-unknown-ignored",
+        _HARNESS_LOOP,
+        "        if decision.usage is None:\n" "            self.spend.add_unmetered()\n",
+        "        if decision.usage is None:\n" "            pass\n",
+        "a decision with no usage reported leaves the run's cost unknown",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-route-asked-over-budget",
+        _HARNESS_LOOP,
+        "        if self._budget_reached():\n" "            raise NotAsked",
+        "        if False:\n" "            raise NotAsked",
+        "no question is put to a decision model once the run's budget is spent",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-route-unpriced",
+        "adapt_agent/harness/subagents.py",
+        "        models.update(dict.fromkeys(models_asked(agent)))\n",
+        "",
+        "a cost budget needs a price for every route's model and decision model",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-draft-unscreened",
+        _HARNESS_LOOP,
+        "            await self.gate.areview_output(response.text)\n"
+        "            if not await self._stands(response.text):\n",
+        "            if not await self._stands(response.text):\n",
+        "a draft passes the gate's output check before the decision model sees it",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-draft-error-stands",
+        _HARNESS_ROUTING,
+        "probability is not None and probability >= router.min_confidence",
+        "probability is None or probability >= router.min_confidence",
+        "a light model's draft stands only when the decision model says that it answers",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-draft-kept",
+        _HARNESS_LOOP,
+        "                self.messages.pop()  # the agent's own model takes this turn again\n",
+        "",
+        "a draft that was given up is in neither the conversation nor the record",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-ask-loosens",
+        _HARNESS_ROUTING,
+        "            if not decision.allowed:\n"
+        "                break\n"
+        "            if ask.covers",
+        "            if ask.covers",
+        "an Ask is never put about a call the gate refused, and cannot loosen its verdict",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-ask-error-allows",
+        _HARNESS_ROUTING,
+        "        if probability is not None and probability <= ask.over:\n",
+        "        if probability is None or probability <= ask.over:\n",
+        "an Ask that gets no answer asks for approval",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-ask-approved-again",
+        _HARNESS_LOOP,
+        "span, advised=False)",
+        "span)",
+        "a call a person has just approved is not asked about again",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-ask-report-only",
+        _HARNESS_ROUTING,
+        "            if not decision.allowed:\n                break\n            if ask.covers",
+        "            if not decision.allowed or decision.report_only:\n"
+        "                break\n            if ask.covers",
+        "an Ask holds under a report-only gate",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-ask-parent-dropped",
+        _HARNESS_LOOP,
+        "gate, asks = parent.gate, (*parent.asks, *asks)",
+        "gate = parent.gate",
+        "a sub-agent under its parent's gate is asked its parent's questions",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-cost-partial-sum",
+        "adapt_agent/harness/budget.py",
+        "        return None if self.unpriced or self.unmetered else self.usage.cost_usd\n",
+        "        return self.usage.cost_usd\n",
+        "a run's cost is unknown when any call's is, never the sum of the others",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-cost-objective-unpriced",
+        "adapt_agent/harness/tuning.py",
+        'not costed and objective != "cost":',
+        "not costed:",
+        "a search for a lower cost needs a price for every model that can answer",
+        tests=_TESTS_HARNESS_ROUTING,
+    ),
+    Mutant(
+        "harness-decision-unmetered",
+        "adapt_agent/harness/decisions.py",
+        "        known = given is not None and received is not None\n",
+        "        known, given, received = True, given or 0, received or 0\n",
+        "tokens System One did not report are unknown, never none",
+        tests=_TESTS_HARNESS_DECISIONS,
+    ),
+    Mutant(
+        "harness-decision-out-of-range",
+        "adapt_agent/harness/decisions.py",
+        "    if not real or not -_ROUNDING <= value <= 1 + _ROUNDING:",
+        "    if not real:",
+        "a probability outside 0 to 1, NaN included, is refused",
+        tests=_TESTS_HARNESS_DECISIONS,
+    ),
+    Mutant(
+        "harness-decision-client-across-loops",
+        "adapt_agent/harness/decisions.py",
+        "        if made_on is not loop:\n",
+        "        if client is None:\n",
+        "System One's async client is never used on an event loop it was not made on",
+        tests=_TESTS_HARNESS_DECISIONS,
+    ),
+    Mutant(
+        "opt-cost-dearer-accepted",
+        _OPTIMIZERS,
+        "        return pair is not None and pair[1] < pair[0]  #",
+        "        return pair is not None  #",
+        "a search for a lower cost keeps only a cheaper candidate",
+        tests=_TESTS_COST_OBJECTIVE,
+    ),
+    Mutant(
+        "opt-cost-unknown-accepted",
+        _OPTIMIZERS,
+        "        return pair is not None and pair[1] < pair[0]  #",
+        "        return pair is not None and not pair[1] >= pair[0]  #",
+        "a candidate whose cost is not known is never the cheaper one",
+        tests=_TESTS_COST_OBJECTIVE,
+    ),
+    Mutant(
+        "opt-cost-score-unchecked",
+        _OPTIMIZERS,
+        "        if self._passes(comparison):\n"
+        "            return None\n"
+        "        inconclusive = comparison.delta > -self.margin\n",
+        "        if comparison is not None:\n"
+        "            return None\n"
+        "        inconclusive = comparison.delta > -self.margin\n",
+        "a cheaper configuration that answers worse on held-out rows is not applied",
+        tests=_TESTS_COST_OBJECTIVE,
+    ),
+    Mutant(
+        "opt-cost-margin-creeps",
+        _OPTIMIZERS,
+        "        return self._untuned_rows if self._for_cost else row_scores(best)\n",
+        "        return row_scores(best)\n",
+        "small losses do not add up from one accepted candidate to the next",
+        tests=_TESTS_COST_OBJECTIVE,
+    ),
+    Mutant(
+        "opt-cost-held-out-dearer",
+        _OPTIMIZERS,
+        "        if not costs[1] < costs[0]:\n",
+        "        if False:\n",
+        "a winner that costs more on the held-out rows is not applied",
+        tests=_TESTS_COST_OBJECTIVE,
+    ),
+    Mutant(
+        "opt-cost-unknown-baseline",
+        _OPTIMIZERS,
+        "            check_costs(row_costs(report), report)\n",
+        "            pass\n",
+        "a search for a lower cost is refused when a run's cost is unknown",
+        tests=_TESTS_COST_OBJECTIVE,
+    ),
+    Mutant(
+        "opt-cost-repriced",
+        "adapt_agent/optimization/extractors.py",
+        "            and not is_harness_result(value)\n",
+        "",
+        "a harness run's unknown cost is not made up from its last model's price",
+        tests=_TESTS_COST_REPRICED,
+    ),
 )
 
 

@@ -25,6 +25,7 @@ from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.harness import (
     DEFER,
     Agent,
+    Ask,
     Checkpoint,
     ContextProvider,
     DotFetchError,
@@ -33,8 +34,11 @@ from adapt_agent.harness import (
     Hooks,
     MemoryStore,
     Retrieval,
+    Route,
+    Router,
     RunContext,
     RunLog,
+    ScriptedDecisions,
     ScriptedProvider,
     sequence,
     tool,
@@ -611,6 +615,38 @@ def test_a_resumed_run_is_offered_the_tools_it_started_with() -> None:
     assert [block.content for block in answers(model)] == ["7 refunded"]
     assert done.retrieval == paused.retrieval
     assert done.tools_offered == paused.tools_offered == (REFUND, LOOKUP)
+
+
+def test_a_routed_run_held_by_an_ask_resumes_with_its_route_and_its_tools() -> None:
+    """The router and dotfetch each choose once, for the same input, and the
+    person an Ask brought in is the one dotfetch is told of."""
+
+    def desk(script: Any, picks: Any, risks: Any) -> tuple[Any, FakeFetcher, list[Any]]:
+        router, advisor, fetcher = ScriptedDecisions(picks), ScriptedDecisions(risks), shop()
+        agent, model = make_agent(
+            script,
+            fetcher,
+            router=Router(router, [Route("quick", "One simple request.", model="small")]),
+            ask=Ask(advisor, "Is this hard to undo?", tools=["dotfetch__*"], name="risky"),
+            approve=DEFER,
+        )
+        return agent, fetcher, [model, router, advisor]
+
+    agent, fetcher, (model, router, _) = desk([asks(REFUND, "r1", order_id="7")], ["quick"], [0.9])
+    paused = agent.run("Refund my order")
+    assert [call.threats for call in paused.pending] == [("ask:risky",)]
+    assert [request.state for request in router.requests] == ["Refund my order"]
+    assert fetcher.queries[0].context.query == "Refund my order"
+    assert model.requests[0].settings["model"] == "small" and fetcher.calls == []
+
+    record = json.loads(json.dumps(paused.checkpoint.to_record()))
+    agent, fetcher, (model, router, advisor) = desk([reply("Refunded.")], [], [])
+    done = agent.resume(record, decisions={"r1": True})
+    assert done.output == "Refunded." and fetcher.ran == [("refund_order", False)]
+    assert model.requests[0].settings["model"] == "small"
+    assert router.requests == advisor.requests == fetcher.queries == []
+    assert [each.point for each in done.routing] == ["route", "ask"]
+    assert done.retrieval == paused.retrieval
 
 
 def test_a_refused_call_never_reaches_dotfetch() -> None:

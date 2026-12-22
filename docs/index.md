@@ -73,6 +73,8 @@ pip install "adapt-agent[mcp]"
 
 # A few tools per run from a large dotfetch registry, for the agent harness
 pip install "adapt-agent[dotfetch]"
+# The System One decision model, for routing in the agent harness
+pip install "adapt-agent[system-one]"
 
 # Agent frameworks -- one per environment
 pip install "adapt-agent[langgraph]"                   # LangGraph

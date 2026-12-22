@@ -8,7 +8,7 @@ release may change it. Prefer a framework binding
 
 The full guide is `docs/harness.md` in the repository
 (https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/harness.md), and
-examples 20 to 30 and 32 there run offline.
+examples 20 to 32 there run offline.
 
 ## Contents
 
@@ -19,6 +19,7 @@ examples 20 to 30 and 32 there run offline.
 - Conversations and streaming
 - Typed output
 - Limits, retries and context
+- Fast and slow thinking
 - Several agents
 - Skills, MCP and memory
 - Evaluating and tuning
@@ -146,6 +147,35 @@ up to `output_retries` times. Then the run stops with `invalid_output`.
   errors only.
 - `context=Summarize(trigger_tokens=...)` works with any provider.
   `ServerCompaction` and `ClearToolResults` need Anthropic.
+
+## Fast and slow thinking
+
+```python
+from adapt_agent.harness import Agent, Ask, Route, Router, SystemOne
+
+
+def build(tools):
+    decisions = SystemOne()  # adapt-agent[system-one], TYPESAFE_API_KEY
+    return Agent(
+        model="anthropic:claude-opus-5-5",
+        tools=tools,
+        router=Router(
+            decisions,
+            routes=[Route("quick", "A greeting, or one lookup.", model="claude-haiku-5-5")],
+        ),
+        ask=[Ask(decisions, "Would this call be hard to undo?", tools=["refund_*"])],
+    )
+```
+
+- The router picks a route from the screened input when a run starts. Low
+  confidence, an error or a timeout means the agent's own model. A light run that
+  struggles moves up to it once.
+- An `Ask` can only turn an allowed call into one that needs approval, so give the
+  agent an approver.
+- `result.routing` lists the decisions. Tune the router with
+  `agent.optimize(rows, metrics=[...], objective="cost")`.
+- For a cost budget or a known `cost_usd`, register a price for the decision model
+  too. Test with `ScriptedDecisions`.
 
 ## Several agents
 

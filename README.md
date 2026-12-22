@@ -30,6 +30,7 @@ Add an extra for what you use:
 pip install "adapt-agent[anthropic]"     # LLM-as-judge with Claude   (also: openai, gemini, judges = all three)
 pip install "adapt-agent[pydantic-ai]"   # a framework                (also: langgraph, crewai, openai-agents,
                                          #   claude-agent, google-adk, microsoft-agent-framework)
+pip install "adapt-agent[system-one]"    # a decision model for the agent harness (also: mcp = MCP tools)
 ```
 
 Deterministic checks (`exact_match`, `contains`, `numeric_close`, …) need no model and no extra. Install one framework per environment: they constrain each other's dependencies, and `[all]` deliberately leaves CrewAI out ([details](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/frameworks/index.md)).
@@ -175,7 +176,7 @@ print([(v.phase, v.tool_name, v.outcome) for v in run.decisions])   # every verd
 - **Conversations** — streaming, sessions kept in files or SQLite, memory, typed output and context management.
 - **Several agents as one** — `sequence`, `parallel`, `loop` and `handoff`, under one trace and one budget.
 
-Its API may change before it is declared stable. Start with the [harness guide](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/harness.md) and [the twelve harness examples](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/README.md#building-an-agent-on-the-harness), which all run offline.
+Its API may change before it is declared stable. Start with the [harness guide](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/harness.md) and [the thirteen harness examples](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/README.md#building-an-agent-on-the-harness), which all run offline.
 
 ## What is in the box
 

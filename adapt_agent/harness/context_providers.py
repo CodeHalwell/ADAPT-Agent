@@ -92,6 +92,7 @@ RESERVED = frozenset(
         "max_turns",
         "model",
         "output_retries",
+        "router",
         "skill",
         "skills",
         "system_prompt",

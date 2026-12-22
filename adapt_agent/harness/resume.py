@@ -111,6 +111,7 @@ from adapt_agent.harness.result import (
     Offered,
     PendingCall,
     Retrieval,
+    RoutingDecision,
     Summary,
     pending_key,
     split_key,
@@ -275,6 +276,9 @@ class State:
     origin: str | None = None
     #: What each source that chooses for each run chose when the run started.
     retrieval: tuple[Retrieval, ...] = ()
+    #: What the run's decision models settled so far, its route included, and what it was asked.
+    routing: list[RoutingDecision] = dataclasses.field(default_factory=list)
+    request: str = ""
 
 
 def to_record(state: State) -> dict[str, Any]:
@@ -337,6 +341,9 @@ def to_record(state: State) -> dict[str, Any]:
         record["origin"] = state.origin
     if state.retrieval:
         record["retrieval"] = [each.to_dict() for each in state.retrieval]
+    if state.routing:
+        record["routing"] = [decision.to_dict() for decision in state.routing]
+        record["request"] = state.request
     paused = state.paused
     if paused is not None:
         record["paused"] = {
@@ -481,12 +488,37 @@ def read_state(record: Mapping[str, Any], depth: int) -> State:
         state=run_state(record["state"]),
         origin=origin(record.get("origin")),
         retrieval=retrieval_from_list(record.get("retrieval", [])),
+        routing=read_routing(record.get("routing", [])),
+        request=text(record.get("request", ""), "request"),
     )
     if state.kept > len(messages):
         raise ValueError("the checkpoint keeps more example turns than it has messages")
     if "paused" in record:
         state.paused = paused_from_dict(record["paused"], calls, depth)
     return state
+
+
+def read_routing(data: Any) -> list[RoutingDecision]:
+    """The routing decisions a checkpoint holds; one written by 0.9 holds none."""
+    return [routing_from_dict(item) for item in checked_list(data, "routing decisions")]
+
+
+def routing_from_dict(data: Any) -> RoutingDecision:
+    data = mapping(data, "routing decision")
+    confidence, probabilities = data["confidence"], mapping(data["probabilities"], "probabilities")
+    known = [*probabilities.values(), *([] if confidence is None else [confidence])]
+    if not all(number(value) for value in known):
+        raise ValueError("a routing decision's confidence is not a number")
+    return RoutingDecision(
+        point=text(data["point"], "routing point", empty=False),
+        route=text(data["route"], "route", empty=False),
+        reason=text(data["reason"], "routing reason"),
+        fell_back=flag(data["fell_back"], "fell back"),
+        confidence=confidence,
+        probabilities=dict(probabilities),
+        model=text(data["model"], "decision model"),
+        tool=text(data["tool"], "routed tool"),
+    )
 
 
 def paused_from_dict(data: Any, calls: Sequence[ToolCall], depth: int) -> Paused:

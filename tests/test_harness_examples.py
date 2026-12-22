@@ -1,4 +1,4 @@
-"""Examples 24 to 30, and 32, show what they say they show.
+"""Examples 24 to 32 show what they say they show.
 
 ``test_examples_run.py`` runs every numbered example and checks that it exits
 cleanly. These tests check the outcome each harness example exists to
@@ -105,6 +105,19 @@ def test_the_lab_assistant_puts_the_pieces_together():
     assert "would call order_chemical {'name': 'acetone', 'litres': 5} (approval)" in out
     assert out.count("  orders placed: []") == 1
     assert "evaluation: {'contains': 1.0, 'tool_called': 1.0}" in out
+
+
+def test_easy_requests_cost_less_and_an_outage_changes_nothing():
+    out = example_output("31_harness_fast_and_slow.py")
+    assert "small says: We open at 9.  [$0.000456]" in section(out, 1)
+    assert "route: default, confidence 0.55 (low confidence)" in section(out, 1)
+    assert "escalate: default (tool calls kept failing)" in section(out, 2)
+    assert "ask write_off_fine: 92% likely (ask:hard_to_undo)" in section(out, 3)
+    assert "route: default (error: ConnectionError)" in section(out, 4)
+    assert "large says: We open at 9." in section(out, 4)
+    assert "score: 1.00 -> 1.00" in section(out, 5)
+    assert "cost per run: $0.004506 -> $0.002481" in section(out, 5)
+    assert "kept: {'desk.router.min_confidence': 0.6}" in section(out, 5)
 
 
 def test_dotfetch_offers_a_few_tools_the_gate_denies_one_and_the_limit_is_tuned():

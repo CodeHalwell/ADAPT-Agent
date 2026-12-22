@@ -1156,8 +1156,9 @@ class AgentObserver:
             operation: ``gen_ai.operation.name``.
             parent_id: The id of the enclosing agent trace, if any; the call
                 is also logged as a ``model_call`` event on it.
-            purpose: Why the call was made (the harness says ``"turn"`` or
-                ``"summary"``).
+            purpose: Why the call was made (the harness says ``"turn"``,
+                ``"summary"``, or for a decision model what it was asked:
+                ``"route"``, ``"effort"``, ``"draft"`` or ``"ask"``).
             metadata: Optional metadata for the in-memory record.
         """
         handle_span = ChatSpan(
