@@ -29,12 +29,14 @@ import logging
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from typing import Any
+from typing import Any, TypeVar
 
 from adapt_agent.exceptions import AdaptError
 from adapt_agent.optimization.dataset import Example
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 #: A task to the context manager that sets its world up and clears it away.
 World = Callable[[Example], AbstractContextManager[Any]]
@@ -104,9 +106,9 @@ class HeldWorld:
     """The world of one task's run, kept until the run has been graded. Without
     a world, it holds ``None``.
 
-    It is not the only user. A call to the agent that was given up on, or a tool
-    that outlived its timeout, is still running on a thread nobody can stop, and
-    keeps the world open until it ends.
+    It is not the only user. A call to the agent that was given up on, a tool
+    that outlived its timeout or a grader whose evaluation was cancelled is still
+    running on a thread nobody can stop, and keeps the world open until it ends.
     """
 
     def __init__(self, world: World | None, task: Example):
@@ -133,6 +135,19 @@ class HeldWorld:
         self._keep(None, over=True)
 
     @contextmanager
+    def used(self) -> Iterator[OpenWorld]:
+        """Keep the world that is open now open for as long as this lasts.
+
+        Raises:
+            WorldError: The run is over.
+        """
+        world = self._held
+        if world is None:
+            raise WorldError(f"the run of {task_name(self._task)} is over")
+        with world.used():
+            yield world
+
+    @contextmanager
     def for_call(self) -> Iterator[None]:
         """Run the agent in the world that is open.
 
@@ -140,10 +155,7 @@ class HeldWorld:
             WorldError: The run is over, or a tool is still working in the
                 world, which could change while it is graded.
         """
-        world = self._held
-        if world is None:
-            raise WorldError(f"the run of {task_name(self._task)} is over")
-        with world.used():
+        with self.used() as world:
             token = _HELD.set(world)
             try:
                 yield
@@ -185,16 +197,25 @@ _HELD: contextvars.ContextVar[HeldWorld | OpenWorld | None] = contextvars.Contex
 
 
 @contextmanager
+def showing(held: HeldWorld) -> Iterator[None]:
+    """Let :func:`current_world` and :func:`in_world` find ``held``."""
+    token = _HELD.set(held)
+    try:
+        yield
+    finally:
+        _HELD.reset(token)
+
+
+@contextmanager
 def holding_world(world: World, task: Example) -> Iterator[HeldWorld]:
     """Hold ``task``'s worlds for :func:`current_world`, and close the last one
     at the end."""
     held = HeldWorld(world, task)
-    token = _HELD.set(held)
-    try:
-        yield held
-    finally:
-        _HELD.reset(token)
-        held.close()
+    with showing(held):
+        try:
+            yield held
+        finally:
+            held.close()
 
 
 def current_world(default: Any = None) -> Any:
@@ -204,14 +225,14 @@ def current_world(default: Any = None) -> Any:
     return default if held is None else held.deps
 
 
-def in_world(call: Callable[..., Any], **kwargs: Any) -> Any:
-    """``call(**kwargs)`` on a worker thread, which keeps the run's world open
-    until it returns: whoever is waiting for it may give up sooner."""
+def in_world(call: Callable[..., _T], /, *args: Any, **kwargs: Any) -> _T:
+    """Call ``call`` on a worker thread, which keeps the run's world open until
+    it returns: whoever is waiting for it may give up sooner."""
     held = _HELD.get()
-    if not isinstance(held, OpenWorld):
-        return call(**kwargs)
+    if held is None:
+        return call(*args, **kwargs)
     with held.used():
-        return call(**kwargs)
+        return call(*args, **kwargs)
 
 
 __all__ = ["World", "WorldError", "current_world"]

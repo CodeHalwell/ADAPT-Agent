@@ -49,7 +49,7 @@ from adapt_agent.harness.rollout import Rollout, RolloutRecorder
 from adapt_agent.harness.testing import ScriptedProvider
 from adapt_agent.optimization.dataset import Example, GoldenDataset
 from adapt_agent.optimization.providers import ModelProvider
-from adapt_agent.optimization.worlds import HeldWorld, World, task_name
+from adapt_agent.optimization.worlds import HeldWorld, World, in_world, showing, task_name
 
 logger = logging.getLogger(__name__)
 
@@ -286,7 +286,9 @@ async def play(agent: Agent, task: Example, reward: Reward, world: World | None)
         except SecurityBlockedError as exc:
             grade, error = Grade(0.0), describe(exc)
         else:
-            grade = await asyncio.to_thread(reward.grade, require_finished(result), task, deps)
+            finished = require_finished(result)
+            with showing(held):
+                grade = await asyncio.to_thread(in_world, reward.grade, finished, task, deps)
     except Exception as exc:
         logger.warning("A run of %s has no reward: %s", task_name(task), describe(exc))
         error = describe(exc)

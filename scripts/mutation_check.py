@@ -5001,6 +5001,22 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_HARNESS_REWARDS,
     ),
     Mutant(
+        "reward-grader-loses-world",
+        _HARNESS_COLLECTING,
+        "asyncio.to_thread(in_world, reward.grade,",
+        "asyncio.to_thread(reward.grade,",
+        "a grader whose collection was cancelled keeps the world it is looking at",
+        tests=_TESTS_HARNESS_REWARDS,
+    ),
+    Mutant(
+        "reward-tool-argument-clash",
+        "adapt_agent/optimization/worlds.py",
+        "def in_world(call: Callable[..., _T], /, *args",
+        "def in_world(call: Callable[..., _T], *args",
+        "a tool may have a parameter of any name, call included",
+        tests=_TESTS_HARNESS_REWARDS,
+    ),
+    Mutant(
         "reward-graded-while-changing",
         "adapt_agent/optimization/worlds.py",
         "        if self._world is not None and world.users > 1:\n",
@@ -5019,8 +5035,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "reward-paused-run-scores",
         _HARNESS_COLLECTING,
-        "reward.grade, require_finished(result), task",
-        "reward.grade, result, task",
+        "            finished = require_finished(result)\n",
+        "            finished = result\n",
         "a run that paused for a person is not scored as a finished one",
         tests=_TESTS_HARNESS_REWARDS,
     ),

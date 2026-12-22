@@ -41,7 +41,7 @@ from adapt_agent.optimization.retry import (
     is_transient_error,
 )
 from adapt_agent.optimization.trajectory import scoring_raw_output
-from adapt_agent.optimization.worlds import World, WorldError, holding_world, task_name
+from adapt_agent.optimization.worlds import World, WorldError, holding_world, in_world, task_name
 
 logger = logging.getLogger(__name__)
 
@@ -1416,7 +1416,9 @@ class EvaluationHarness:
         latency = time.perf_counter() - start
         if exc is not None:
             return self._error_result(index, example, latency, exc, attempts=attempts)
-        return await asyncio.to_thread(self._score_one, index, example, output, latency, attempts)
+        return await asyncio.to_thread(
+            in_world, self._score_one, index, example, output, latency, attempts
+        )
 
     def _error_result(
         self, index: int, example: Example, latency: float, exc: Exception, *, attempts: int = 1

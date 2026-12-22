@@ -296,6 +296,50 @@ def test_a_run_whose_tool_is_still_working_is_not_graded(scored_by: str) -> None
     assert wait_until(lambda: not Shop.made[0].open)
 
 
+@pytest.mark.parametrize("scored_by", ["collect", "evaluate"])
+def test_a_grader_keeps_its_world_when_the_grading_is_cancelled(scored_by: str) -> None:
+    grading, go_on = threading.Event(), threading.Event()
+    found: list[bool] = []
+
+    def slow(run: Any, task: Example, world: Shop) -> bool:
+        grading.set()
+        go_on.wait(5)
+        found.append(world.open)
+        return True
+
+    async def answer(payload: Any) -> str:
+        return "Hi."
+
+    def scoring() -> Any:
+        if scored_by == "collect":
+            agent = build_agent(ScriptedProvider(["Hi."]))
+            return acollect(agent, TASKS[:1], reward=Reward(slow), world=shop, runs=1)
+        harness = EvaluationHarness([Reward(slow)], world=shop)
+        return harness.aevaluate(answer, GoldenDataset.from_list(TASKS[:1]))
+
+    async def cancel_while_grading() -> None:
+        going = asyncio.create_task(scoring())
+        await asyncio.to_thread(grading.wait, 5)
+        going.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await going
+        go_on.set()
+
+    asyncio.run(cancel_while_grading())
+    assert found == [True] and [made.open for made in Shop.made] == [False]
+
+
+def test_a_tools_arguments_can_have_any_names() -> None:
+    @tool
+    def ring(call: str, held: str, args: str, self: str) -> str:
+        """Ring somebody."""
+        return f"{call} {held} {args} {self}"
+
+    sent = {"call": "a", "held": "b", "args": "c", "self": "d"}
+    agent = Agent(model=ScriptedProvider([tool_calls(("ring", sent)), "Rung."]), tools=[ring])
+    assert agent.run("Go").trajectory.tool_calls[0].result == "a b c d"
+
+
 def test_an_awaited_call_that_is_cut_off_finishes_in_its_world() -> None:
     found: list[bool] = []
 
