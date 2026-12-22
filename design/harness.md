@@ -1,10 +1,10 @@
 # Design: `adapt_agent.harness`, a governed and measurable agent loop
 
-**Status:** M1 to M10 built and the open questions decided; "Later" for discussion · **Date:** 18 December 2026, roadmap added 20 December 2026, M6 and M7 built and questions decided 21 December 2026, M8 to M10 built 22 December 2026 · **Release:** M1 to M7 in 0.9.0, marked experimental
+**Status:** M1 to M10 built and the open questions decided; M11 to M13 proposed; "Later" for discussion · **Date:** 18 December 2026, roadmap added 20 December 2026, M6 and M7 built and questions decided 21 December 2026, M8 to M10 built and M11 to M13 proposed 22 December 2026 · **Release:** M1 to M7 in 0.9.0, marked experimental
 
 M1 to M10 are built, and `docs/harness.md` documents them. Each milestone's
-status note says where the build differs from its plan. What is listed under
-"Later" is a proposal, not documentation, and names may change.
+status note says where the build differs from its plan. M11 to M13, and what is
+listed under "Later", are proposals, not documentation, and names may change.
 This document lives outside `docs/` on purpose: it keeps each plan as it was
 made, with names the build changed in places, and the docs tests resolve every
 `adapt_agent` import in a snippet.
@@ -497,6 +497,9 @@ What each milestone adds to the search space:
 | M5 | `<name>.agent.<child>.*`, a sub-agent's own parameters under its parent's name; MCP tools in `<name>.tools`, with descriptions tuned like any other tool's |
 | M6 | None: state, not behaviour |
 | M7 | Parameters named by step (`<step>.system_prompt`), through `composition.optimize()` or `AgentWorkflow`; `<name>.max_iterations` and `<name>.exit_loop.description` for loops; `<name>.transfer_to_<agent>.description` for handoffs; `<name>.memory.recall_limit` and `<name>.memory.preload` for memory |
+| M9 | `<name>.router.min_confidence`, and each route's description, model and effort |
+| M10 | `<name>.dotfetch.limit` and `<name>.dotfetch.threshold` |
+| M8, M11 to M13 | None. M13 can draw its harness variations from the parameters above |
 
 ## Milestones
 
@@ -1038,12 +1041,200 @@ M8 is small and goes first. M9 and M10 do not depend on each other. They share
 only the TypeSafe key: M9 has its own small client, so neither needs the other
 installed.
 
+### Training a model in the harness
+
+*Status: proposed on 22 December 2026, for review. Nothing in M11 to M13 is
+built, and names may change.*
+
+The optimiser changes the words an agent is given. Reinforcement learning (RL)
+changes the model's weights: the model tries each task several times, each try
+is scored, and training makes the better tries more likely. That only works
+with a model whose weights you can train, such as an open one.
+
+The work splits in two. The harness plays the tasks, records what the model
+wrote and scores it. A trainer, which is somebody else's library, updates the
+weights. This is what recent papers say the harness's half has to get right.
+They are preprints, and the figures are the authors' own, on their own models
+and tasks.
+
+| Finding | What it means here |
+| --- | --- |
+| A trainer needs the exact tokens of every call. Turning messages back into tokens afterwards gives different ones, for example where a template drops old reasoning. On coding tasks, only 36% of runs stayed one unbroken sequence ([Agent Lightning v1.0](https://arxiv.org/abs/2608.17528)). | M11 records tokens as each call is made. Where the sequence breaks, it starts a new segment. |
+| Count a run once, however many pieces its record is in. Treating each call as a sample of its own, with the whole run's reward, led to reward hacking ([Polar](https://arxiv.org/abs/2605.24220)). | A run has one reward, and its segments stay together. |
+| Models learn to cheat the grader. With tests as the only reward, cheating rose from 18.5% to 38.6%. With a judge that also gave cheating runs nothing, it was 19.0%. Stricter tests alone only delayed it: 20.6% halfway through, 39.2% by the end ([TMin](https://arxiv.org/abs/2612.04874)). | M12 lets a check void a reward, and reports what the reward does not cover. |
+| Grade what changed, not what the agent says it did, and test the grader first: honest solutions must score 1 and scripted cheats 0 ([Signed RL Environments](https://arxiv.org/abs/2611.39532)). | M12's rewards see the state a run leaves behind, and `check_reward` tests them. |
+| Tuning the prompt against the same reward is cheap, and a prompt that cheats often says so in plain words. RL took roughly 20 to 160 times as many model calls ([Biddulph and Carroll](https://arxiv.org/abs/2611.35282)). | The optimiser we have runs first, on the same tasks and reward. |
+| A model trained on a balanced set of 18 harness variations scored 39.0 on average with harnesses it had not seen. Trained on one harness, it scored 29.8, and untrained, 21.9 ([Harness Scaling](https://arxiv.org/abs/2610.29458)). A plain mix of six harnesses gained nothing in [another study](https://arxiv.org/abs/2609.13739). | Varying the harness is part of M13, but optional and last. |
+
+### M11: a record to train on
+
+```python
+policy = OpenAIProvider(
+    "Qwen/Qwen3.5-4B",
+    base_url="http://localhost:8000/v1",
+    tokens="vllm",  # ask the server for its tokens, and keep them
+)
+agent = Agent(model=policy, tools=[refund_order], gate=gate)
+rollout = agent.run("Refund order 7.").rollout
+rollout.segments  # what a trainer is given
+```
+
+- **Three things per call.** `ModelResponse.tokens` holds the prompt's token
+  ids, the sampled ids, and the log-probability of each sampled one. vLLM and
+  SGLang name these differently, and the provider hides that. In a trial
+  against a stand-in for vLLM, today's provider already sent the settings that
+  ask for them, then dropped what came back.
+- **Never worked out afterwards.** The ids are the ones the server used. If it
+  returns none, the run raises. It does not guess.
+- **Recorded where the call is made,** before any hook. If an `after_model` or
+  `around_model` hook changes or discards a reply, the reply is recorded but
+  not trained on, because what followed came from different words.
+- **Only the policy's own words.** The policy is the model being trained. An
+  answer from a fallback, a routed model, a judge or a decision model is not
+  trained on. A sub-agent on the same provider is. So is a call that the gate
+  blocked: the model wrote it, and has to learn from it.
+- **Segments.** Calls join up while each prompt begins with exactly the tokens
+  so far. A summary, a sub-agent or a template that rewrites history starts a
+  new segment. The record counts the breaks and says why, because a run in many
+  pieces is slow to train on.
+- **Log-probabilities have to match the sampling.** vLLM reports them from
+  before the temperature is applied, unless it is started with
+  `--logprobs-mode processed_logprobs`. A reply does not say which, so a
+  temperature other than 1, or any `top_p` or `top_k` cut, is refused unless
+  the provider is told the server was started that way.
+- **Labelled** with the run, the task and its group, a fingerprint of the
+  agent's settings, and the version of the weights when the trainer gives one.
+- **Private.** It holds everything the model read and wrote, including text the
+  gate withheld from the user. Run logs, sessions and checkpoints leave it out,
+  and nothing writes it to disk. `rollout.to_dict()` is there for a caller who
+  wants to. A run that was paused and resumed has only part of a record, says
+  so, and is not trained on.
+- **Parameters:** none. It records behaviour and does not change it.
+
+**Done when:** offline, a scripted token server plays a run with a blocked
+call, a summary, a sub-agent and a fallback, and the segments hold exactly the
+tokens it sampled, without the fallback's. There are mutants for joining across
+a broken sequence, training on a reply that a hook changed, and filling in
+missing ids.
+
+### M12: tasks and rewards
+
+```python
+@contextmanager
+def shop(task):  # a fresh world for every run
+    with ShopDb.from_fixture(task.metadata["fixture"]) as db:
+        yield db
+
+def refund_made(run, task, db):  # what happened, not what the agent says happened
+    return db.refunds == task.expected
+
+reward = Reward(refund_made, require=[no_forbidden_tools(["delete_order"])])
+check_reward(reward, tasks, world=shop, honest=solve, cheats=[only_says_so, refunds_twice])
+groups = collect(agent, tasks, reward=reward, world=shop, runs=8)
+```
+
+- **Tasks are golden rows.** A `GoldenDataset` is the task set, harvested rows
+  included, and `split()` keeps some back for the test at the end.
+- **A world for every run.** Runs change things, and eight of them go at once,
+  so each gets its own deps, kept until it has been graded and then cleaned up.
+  `evaluate_agent(deps=)` gives every run the same ones, so it gains `world=`
+  as well.
+- **Rewards can be swapped and combined.** A reward is a function like the one
+  above, any existing `Metric`, or several with weights. If a check in
+  `require=` fails, the reward is 0, whatever the rest scored.
+- **Rewards are tested before they are used.** `solve` and the cheats are
+  scripts for `ScriptedProvider`. `check_reward` plays them in the same world,
+  and fails unless every honest run scores 1 and every cheat 0.
+- **A failure to grade is not a zero.** If the world, a tool server or the
+  grader breaks, the run has no reward and is left out. A zero would teach the
+  model that its answer was wrong. A run that reaches its turn or token limit
+  is graded on what it left behind.
+- **The gate stays on, and its verdicts stand beside the reward.** They do not
+  change the reward unless a check in `require=` reads them. Nobody is there to
+  approve a call, so an agent with `approve=DEFER` is refused.
+- **Pass rates.** Each group is one task's runs. A task that always or never
+  succeeds teaches nothing, so `collect` lists those.
+- **The optimiser first.** The same tasks, world and reward go to
+  `agent.optimize()`. That gives a cheap baseline for training to beat, and
+  another look for loopholes.
+- **Parameters:** none.
+
+This is useful without any training: it gives evaluation a fresh world per run,
+and a way to test a grader.
+
+**Done when:** an offline example collects eight runs of each task, each in its
+own world; `check_reward` catches a loophole planted in a reward; and a grader
+that crashes leaves no reward. There are mutants for each.
+
+### M13: training, and proof that it helped
+
+```python
+SETUP = Training(build_agent, tasks, reward=reward, world=shop)
+
+class RefundLoop(AgentRolloutLoop):  # TRL's rollout loop, with an ADAPT agent inside
+    setup = SETUP
+
+class RefundTrainer(AsyncGRPOTrainer):  # TRL's own trainer
+    loop_cls = RefundLoop
+```
+
+- **The trainer is not ours.** The loss, the weights and the GPUs belong to a
+  library that does that well. ADAPT gives it scored runs.
+- **One policy for two trainers.** Hugging Face's TRL and Thinking Machines'
+  Tinker both sample from token ids. So one small provider, `SampledPolicy`,
+  serves both. It takes three functions: messages to ids, ids to sampled ids,
+  and those back to a reply. Each library already has all three.
+- **TRL, for anyone with a GPU.** `AsyncGRPOTrainer` lets a subclass replace
+  the loop that plays a task. From reading TRL 1.20.0:
+  - its own sampler makes each call, so its settings and weights are used;
+  - it gives the loop a task's prompt but not its row, so tasks are looked up
+    by prompt, and two with the same prompt are refused;
+  - it joins a turn only to the one just before, so turns are handed over a
+    segment at a time, or a sub-agent's would split its parent's;
+  - the loop runs in a process of its own, so the agent is built there, by a
+    function that can be imported.
+- **Tinker, for anyone without one.** It is a hosted, paid service. Its
+  cookbook asks for a group of scored runs, which is what `collect` returns.
+  The tokens of every run go to that service.
+- **Other trainers, by address.** Agent Lightning, verifiers and veRL's
+  Uni-Agent sit between the agent and the model and keep the tokens themselves.
+  They need the agent to use their base URL and key, and to send back a reward.
+  `OpenAIProvider` takes both already, so this is a documented example, not an
+  adapter for each.
+- **Settings stay fixed during training.** Tune the prompt, train with it, and
+  tune again afterwards if the test says that helps.
+- **Proof.** The trained model, the original, and the original with the tuned
+  prompt each run the tasks that were kept back. The paired test the optimiser
+  uses says whether the trained one is better by more than chance. The report
+  also gives what the reward left out, such as blocked calls, cost and turns.
+- **Varying the harness, last and optional.** `parameters()` already lists the
+  prompt, the tools and their descriptions, the turn limit and when to
+  summarise. A balanced set of variations comes from those, and each run is
+  labelled with its own. All the runs in a group share one, so that they are
+  compared like with like. This waits until plain training works.
+- **Extras:** `trl` and `tinker`, both imported lazily.
+
+**Done when:** a CI job drives each adapter through the library's real classes
+with a scripted sampler. Then one real run on a small model is written up,
+whether or not it helped. The real run needs a GPU or a Tinker account, so CI
+cannot do it.
+
+### Order for M11 to M13
+
+M11, then M12, then M13, and all three before the next release. M11 and M12 are
+the same whichever trainer comes first.
+
+One question needs an answer before M13: is there a GPU to train on? If so, TRL
+comes first. If not, Tinker does.
+
 ### Later
 
 - **A run viewer:** `adapt tui` reads run logs.
 - **Serving adapters** for A2A and AG-UI.
 - **Durable execution adapters** (Temporal, DBOS), built on M6's checkpoints.
 - **Declarative agent files,** in the same format as a tuned config.
+- **Credit for part of a run:** training on the turns that decided it, instead
+  of one reward for them all.
 
 ### Not taken
 
@@ -1054,7 +1245,11 @@ installed.
   prompt cache and for thinking blocks.
 - **A second middleware pipeline.** Around-hooks are the one way to wrap a
   call.
-- **Self-tuning while serving.** Tuning stays offline and reviewed.
+- **Self-tuning while serving.** Tuning stays offline and reviewed, and so does
+  training.
+- **A trainer of our own.** TRL, Tinker and others do that part.
+- **Training on transcripts from a hosted model.** They come without the tokens
+  and log-probabilities that this kind of training needs.
 
 ## Risks
 
@@ -1093,6 +1288,17 @@ installed.
 - **Fallbacks across vendors lose native blocks mid-run.** Mitigation:
   recommend a fallback from the same vendor, and record which provider answered
   each turn.
+- **Training on the wrong tokens fails quietly:** the loss still falls, and the
+  model gets worse. Mitigation: ids are only ever those the model was given and
+  gave back, a missing one is an error, and mutants cover how segments join.
+- **A model that learns to please the grader.** Mitigation: `check_reward`,
+  checks that void a reward, the prompt optimiser first, and a final report on
+  what the reward left out. None of these proves that a reward is sound.
+- **Training records hold private data.** Mitigation: they are off unless asked
+  for, never written to disk by the harness, and left out of run logs, sessions
+  and checkpoints.
+- **Trainers change quickly.** Mitigation: two thin adapters behind extras,
+  tested against the real libraries in CI, and the rest by address.
 
 ## Decisions
 
