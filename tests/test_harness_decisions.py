@@ -28,6 +28,7 @@ from adapt_agent.harness import (
     SystemOne,
     YesNo,
     YesNoAnswer,
+    decisions,
 )
 from adapt_agent.harness.decisions import SYSTEM_ONE_DEFAULT_MODEL
 from adapt_agent.harness.testing import ScriptExhausted
@@ -225,6 +226,28 @@ def test_system_one_uses_an_async_client_when_it_has_one() -> None:
     assert len(sync.calls) == 1, "with only a sync client, adecide uses that"
 
 
+def test_an_async_client_is_kept_for_its_event_loop_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its connections die with the loop: a second ``asyncio.run`` on the same
+    client fails, and a router would take that for an outage."""
+    made: list[AsyncClient] = []
+
+    def async_client(api_key: str | None) -> AsyncClient:
+        made.append(AsyncClient(sdk_response()))
+        return made[-1]
+
+    sdk = SimpleNamespace(TypeSafeClient=lambda api_key: None, AsyncTypeSafeClient=async_client)
+    monkeypatch.setattr(decisions, "typesafe_sdk", lambda: sdk)
+    model = SystemOne(api_key="test-key")
+
+    async def twice() -> None:
+        await model.adecide("hi", QUESTIONS)
+        await model.adecide("hi", QUESTIONS)
+
+    asyncio.run(twice())
+    asyncio.run(twice())
+    assert [len(client.calls) for client in made] == [2, 2]
+
+
 @pytest.mark.parametrize("missing", ["input_tokens", "output_tokens"])
 def test_usage_the_api_did_not_report_stays_unknown(missing: str) -> None:
     client = Client(sdk_response(**{missing: None}))
@@ -330,5 +353,9 @@ def test_system_one_builds_the_real_clients(monkeypatch: pytest.MonkeyPatch) -> 
         SystemOne()
     model = SystemOne(api_key="test-key")
     assert isinstance(model._get_client(), sdk.TypeSafeClient)
-    assert isinstance(model._get_async_client(), sdk.AsyncTypeSafeClient)
+
+    async def async_client() -> Any:
+        return model._get_async_client()
+
+    assert isinstance(asyncio.run(async_client()), sdk.AsyncTypeSafeClient)
     assert "test-key" not in repr(model)

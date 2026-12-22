@@ -4679,8 +4679,9 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-ask-report-only",
         _HARNESS_ROUTING,
-        "decision, action=ASK, threats=(*decision.threats, threat), report_only=False",
-        "decision, action=ASK, threats=(*decision.threats, threat), report_only=True",
+        "            if not decision.allowed:\n                break\n            if ask.covers",
+        "            if not decision.allowed or decision.report_only:\n"
+        "                break\n            if ask.covers",
         "an Ask holds under a report-only gate",
         tests=_TESTS_HARNESS_ROUTING,
     ),
@@ -4722,6 +4723,14 @@ MUTANTS: tuple[Mutant, ...] = (
         "    if not real or not -_ROUNDING <= value <= 1 + _ROUNDING:",
         "    if not real:",
         "a probability outside 0 to 1, NaN included, is refused",
+        tests=_TESTS_HARNESS_DECISIONS,
+    ),
+    Mutant(
+        "harness-decision-client-across-loops",
+        "adapt_agent/harness/decisions.py",
+        "        if made_on is not loop:\n",
+        "        if client is None:\n",
+        "System One's async client is never used on an event loop it was not made on",
         tests=_TESTS_HARNESS_DECISIONS,
     ),
     Mutant(

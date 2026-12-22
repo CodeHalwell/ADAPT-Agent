@@ -305,14 +305,15 @@ class Routing:
         if self.router is not None:
             await self._pick(self.router, "route", self.request)
 
-    async def next_turn(self, turn: int, messages: Sequence[Message]) -> None:
+    async def next_turn(self, turn: int, messages: Sequence[Message]) -> bool:
         """Pick the effort for turn number ``turn``, with ``every="turn"``;
-        not once the run has escalated."""
+        not once the run has escalated. Returns whether it was picked."""
         router = self.router
         if router is None or router.every != "turn" or self._escalated:
-            return
+            return False
         state = {"request": self.request, "turn": turn, "last_calls": last_calls(messages)}
         await self._pick(router, "effort", state)
+        return True
 
     @property
     def _escalated(self) -> bool:

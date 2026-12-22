@@ -30,6 +30,7 @@ offline tests.
 from __future__ import annotations
 
 import abc
+import asyncio
 import dataclasses
 import importlib
 import numbers
@@ -266,6 +267,8 @@ class SystemOne(DecisionModel):
         self._client_injected = client is not None
         self._client = client
         self._async_client = async_client
+        # The async client made here, and the event loop it was made on.
+        self._made: tuple[Any, Any] = (None, None)
         if client is None and async_client is None:
             # Now, not at the first decision: a router would take the error for an outage.
             self._get_client()
@@ -290,9 +293,19 @@ class SystemOne(DecisionModel):
         return self._client
 
     def _get_async_client(self) -> Any:
-        if self._async_client is None and not self._client_injected:
-            self._async_client = typesafe_sdk().AsyncTypeSafeClient(api_key=self._api_key)
-        return self._async_client
+        """The async client, or ``None`` when only a sync one was given.
+
+        One made here serves the running event loop. Its open connections
+        cannot be used on another, and the error would pass for an outage.
+        """
+        if self._async_client is not None or self._client_injected:
+            return self._async_client
+        loop = asyncio.get_running_loop()
+        made_on, client = self._made
+        if made_on is not loop:
+            client = typesafe_sdk().AsyncTypeSafeClient(api_key=self._api_key)
+            self._made = (loop, client)
+        return client
 
     def _request(self, state: Any, questions: Mapping[str, Question]) -> tuple[Any, dict[str, Any]]:
         return state, {name: to_wire(question) for name, question in questions.items()}

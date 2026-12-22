@@ -1138,8 +1138,7 @@ class _Run:
         if self._expired():
             return self._last_text, "timeout"
         await self._save()
-        if self.turns:
-            await self.routing.next_turn(self.turns + 1, self.messages)
+        if self.turns and await self.routing.next_turn(self.turns + 1, self.messages):
             self._take_route()
         try:
             if self.summarize is not None:

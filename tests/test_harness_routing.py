@@ -565,6 +565,41 @@ def test_a_resumed_run_carries_on_with_the_model_it_had() -> None:
     assert result.routing[0] == held.routing[0]
 
 
+def test_a_paused_sub_agent_keeps_its_route_and_its_parents_questions() -> None:
+    def family(decisions: Any, asks: Any) -> tuple[Agent, ScriptedDecisions]:
+        helper, _, _ = routed(
+            decisions,
+            lambda r: (
+                reply(f"done by {asked_for(r)}")
+                if r.messages[-1].tool_results
+                else tool_calls(call_tool("refund", {"order_id": "7"}, id="c1"))
+            ),
+            name="helper",
+            tools=[refund],
+        )
+        advisor = ScriptedDecisions(asks)
+        turns = {False: tool_calls(call_tool("helper", {"input": "refund 7"}, id="h1"))}
+        lead = Agent(
+            model=ScriptedProvider(
+                lambda r: turns.get(bool(r.messages[-1].tool_results))
+                or reply(r.messages[-1].tool_results[0].content)
+            ),
+            tools=[helper.as_tool(description="Helps.")],
+            ask=Ask(advisor, "Is it risky?", tools=["refund"], name="risky"),
+            approve=DEFER,
+        )
+        return lead, advisor
+
+    held = family(["quick"], [0.9])[0].run("refund order 7")
+    (call,) = held.pending
+    assert (call.path, call.threats) == (("h1",), ("ask:risky",))
+    assert held.checkpoint is not None
+    lead, advisor = family([], [])
+    result = lead.resume(through_json(held.checkpoint), decisions={call.key: True})
+    assert "done by small" in result.output
+    assert advisor.requests == []
+
+
 def test_a_route_that_is_gone_on_resume_is_the_agents_own_model() -> None:
     agent, _, _ = paused()
     held = agent.run("refund order 7")
@@ -723,8 +758,13 @@ def test_an_ask_covers_the_tools_its_globs_name() -> None:
 
 
 def test_an_ask_holds_under_a_report_only_gate() -> None:
-    agent, _ = asking([0.9], gate=GovernanceGate(block_on_violation=False))
-    assert [v.action for v in agent.run("refund order 7").decisions] == ["ask"]
+    gate = GovernanceGate(tool_policy=ToolPolicy(deny=["refund"]), block_on_violation=False)
+    agent, _ = asking([0.9], gate=gate)
+    result = agent.run("refund order 7")
+    (verdict,) = result.decisions
+    assert (verdict.action, verdict.outcome) == ("ask", "block")
+    assert not verdict.decision.report_only and len(verdict.threats) == 2
+    assert "refunded" not in str(result.trajectory.tool_calls[0].result)
 
 
 def test_an_approved_call_is_not_asked_about_again_on_resume() -> None:
@@ -857,6 +897,17 @@ def test_a_spent_budget_stops_the_questions_too(prices: None) -> None:
     result = agent.run("hi")
     assert (result.output, result.stop_reason) == ("DRAFT", "end_turn")
     assert len(decider.requests) == 1, "nothing left to do better with, so nothing is asked"
+
+    first, second = ScriptedDecisions([0.1], usage=(100, 0)), ScriptedDecisions([0.1])
+    agent = Agent(
+        model=ScriptedProvider([tool_calls(call_tool("refund", {"order_id": "7"}))]),
+        tools=[refund],
+        ask=[Ask(first, "Is it risky?"), Ask(second, "Is it rash?")],
+        budget=Budget(tokens=100),
+    )
+    result = agent.run("refund order 7")
+    assert second.requests == [] and result.routing[1].fell_back
+    assert result.blocked[0].threats == ("ask:is_it_rash",)
 
 
 def test_routing_is_in_the_record_the_run_log_and_a_composition(tmp_path: Path) -> None:
