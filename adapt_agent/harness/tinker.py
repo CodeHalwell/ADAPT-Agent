@@ -488,12 +488,18 @@ class AgentTasks(RLDatasetBuilder):
                 runs=1,
             )
         )
-        steps = math.ceil(len(tasks) / self.batch_size) if steps is None else steps
-        runs = steps * min(self.batch_size, len(tasks)) * self.setup.runs
-        return priced(self.model_name, played, runs)
+        trained_on = len(tasks) if steps is None else tasks_in(steps, len(tasks), self.batch_size)
+        return priced(self.model_name, played, trained_on * self.setup.runs)
 
 
 # -- the price ------------------------------------------------------------------------------
+
+
+def tasks_in(steps: int, tasks: int, batch_size: int) -> int:
+    """How many tasks ``steps`` training steps play, over and over: the last
+    batch of a pass can be a small one."""
+    passes, rest = divmod(steps, math.ceil(tasks / batch_size))
+    return passes * tasks + min(rest * batch_size, tasks)
 
 
 @dataclasses.dataclass(frozen=True)

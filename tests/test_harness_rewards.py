@@ -232,7 +232,7 @@ def test_a_call_that_was_given_up_on_keeps_its_world_until_it_ends() -> None:
         found.append(current_world().open)
         return "late"
 
-    harness = EvaluationHarness([exact_match], timeout=0.05, world=shop)
+    harness = EvaluationHarness([exact_match()], timeout=0.05, world=shop)
     (row,) = harness.evaluate(overruns, GoldenDataset.from_list(TASKS[:1])).results
     assert row.error_type == "RowTimeoutError" and found == []
     go_on.set()
@@ -240,21 +240,30 @@ def test_a_call_that_was_given_up_on_keeps_its_world_until_it_ends() -> None:
     assert wait_until(lambda: not Shop.made[0].open)
 
 
-def test_a_call_that_was_given_up_on_before_its_world_was_ready_never_starts() -> None:
-    started: list[Any] = []
-    go_on = threading.Event()
+@pytest.mark.parametrize("awaited", [False, True])
+def test_a_slow_world_costs_neither_its_own_row_nor_the_others(awaited: bool) -> None:
+    """Setting one up is not the agent's time, and an event loop does not wait for it."""
+    threads: list[threading.Thread] = []
 
     @contextmanager
-    def slow_to_open(task: Example) -> Iterator[Shop]:
-        go_on.wait(5)
+    def slow(task: Example) -> Iterator[Shop]:
+        threads.append(threading.current_thread())
+        time.sleep(0.7)
         with shop(task) as made:
             yield made
+        threads.append(threading.current_thread())
 
-    harness = EvaluationHarness([exact_match], timeout=0.05, world=slow_to_open)
-    harness.evaluate(started.append, GoldenDataset.from_list(TASKS[:1]))
-    go_on.set()
-    assert wait_until(lambda: [made.open for made in Shop.made] == [False])
-    assert started == []
+    async def answer(payload: Any) -> str:
+        return "Hi."
+
+    harness = EvaluationHarness([exact_match()], timeout=0.5, world=slow, concurrency=4)
+    rows = GoldenDataset.from_list([{"input": str(n), "expected": "Hi."} for n in range(4)])
+    if awaited:
+        report = asyncio.run(harness.aevaluate(answer, rows))
+        assert threading.current_thread() not in threads
+    else:
+        report = harness.evaluate(lambda payload: "Hi.", rows)
+    assert report.score == 1 and len(threads) == 8
 
 
 @pytest.mark.parametrize("scored_by", ["collect", "evaluate"])
@@ -350,7 +359,7 @@ def test_an_awaited_call_that_is_cut_off_finishes_in_its_world() -> None:
             found.append(current_world().open)
         return "never"
 
-    harness = EvaluationHarness([exact_match], timeout=0.05, world=shop)
+    harness = EvaluationHarness([exact_match()], timeout=0.05, world=shop)
     asyncio.run(harness.aevaluate(overruns, GoldenDataset.from_list(TASKS[:1])))
     assert found == [True] and [made.open for made in Shop.made] == [False]
 

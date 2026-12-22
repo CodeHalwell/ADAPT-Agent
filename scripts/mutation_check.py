@@ -4970,9 +4970,9 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "reward-retry-in-used-world",
         "adapt_agent/optimization/evaluation.py",
-        "                held.open()\n                with held.for_call():\n                    return run",
-        "                held.deps or held.open()\n                with held.for_call():\n"
-        "                    return run",
+        "                if held is not None:\n                    held.open()\n",
+        "                if held is not None and held.deps is None:\n"
+        "                    held.open()\n",
         "a run that is tried again does not find what the last try did",
         tests=_TESTS_HARNESS_REWARDS,
     ),

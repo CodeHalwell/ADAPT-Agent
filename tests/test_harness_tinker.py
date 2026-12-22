@@ -48,6 +48,7 @@ from adapt_agent.harness.tinker import (
     UngradedTaskError,
     cookbook_policy,
     renderer_for,
+    tasks_in,
     to_cookbook,
 )
 from adapt_agent.optimization.dataset import Example
@@ -606,19 +607,24 @@ def test_an_estimate_counts_the_tokens_and_prices_them(monkeypatch: pytest.Monke
     monkeypatch.setattr("adapt_agent.harness.tinker.fetch_model_pricing", lambda name: rates)
     policy = Plays(careful)
     found = dataset().estimate(steps=10, sample=2, policy=policy)
-    assert found.runs == 10 * 2 * 4  # steps, tasks and runs of each
+    assert found.runs == 5 * 3 * 4  # ten steps are five passes: tasks, and runs of each
     sampled = sum(map(len, policy.sampled))
-    assert found.tokens["sampled"] == sampled * 80 / 2
-    assert found.tokens["cached"] == 10 * len(policy.sampled) * 80 / 2
+    assert found.tokens["sampled"] == sampled * 60 / 2
+    assert found.tokens["cached"] == 10 * len(policy.sampled) * 60 / 2
     tokens = found.tokens
-    want = tokens["prefill"] + 0.1 * tokens["cached"] + 5 * sampled * 40 + 7 * tokens["trained"]
+    want = tokens["prefill"] + 0.1 * tokens["cached"] + 5 * sampled * 30 + 7 * tokens["trained"]
     assert found.usd == pytest.approx(want / 1e6)
-    assert "80 runs: about $" in str(found) and "100% solved" in str(found)
+    assert "60 runs: about $" in str(found) and "100% solved" in str(found)
 
     monkeypatch.setattr("adapt_agent.harness.tinker.fetch_model_pricing", lambda name: None)
     unpriced = dataset().estimate(policy=Plays(careful))
     assert unpriced.usd is None and "price not known" in str(unpriced)
-    assert unpriced.runs == 2 * 2 * 4  # one pass
+    assert unpriced.runs == 3 * 4  # one pass
+
+
+def test_the_last_batch_of_a_pass_can_be_a_small_one() -> None:
+    assert [tasks_in(steps, 17, 16) for steps in (1, 2, 3, 4)] == [16, 17, 33, 34]
+    assert tasks_in(3, 5, 16) == 15 and tasks_in(2, 32, 16) == 32
 
 
 def test_an_estimate_leaves_the_tasks_to_train_on(monkeypatch: pytest.MonkeyPatch) -> None:
