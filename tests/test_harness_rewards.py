@@ -248,7 +248,7 @@ def test_a_slow_world_costs_neither_its_own_row_nor_the_others(awaited: bool) ->
     @contextmanager
     def slow(task: Example) -> Iterator[Shop]:
         threads.append(threading.current_thread())
-        time.sleep(0.7)
+        time.sleep(1.5)
         with shop(task) as made:
             yield made
         threads.append(threading.current_thread())
@@ -256,7 +256,7 @@ def test_a_slow_world_costs_neither_its_own_row_nor_the_others(awaited: bool) ->
     async def answer(payload: Any) -> str:
         return "Hi."
 
-    harness = EvaluationHarness([exact_match()], timeout=0.5, world=slow, concurrency=4)
+    harness = EvaluationHarness([exact_match()], timeout=1, world=slow, concurrency=4)
     rows = GoldenDataset.from_list([{"input": str(n), "expected": "Hi."} for n in range(4)])
     if awaited:
         report = asyncio.run(harness.aevaluate(answer, rows))

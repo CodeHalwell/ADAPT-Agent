@@ -102,7 +102,6 @@ def test_a_coroutine_returning_a_stream_is_drained():
     assert asyncio.run(guarded.aexecute({"messages": []}))["result"] == ["part one", "part two"]
 
 
-@pytest.mark.timing
 def test_aevaluate_does_not_score_on_the_event_loop():
     """Metrics are synchronous by contract, and a judge's call is a network hop.
 
@@ -113,29 +112,20 @@ def test_aevaluate_does_not_score_on_the_event_loop():
     from adapt_agent.optimization.dataset import Example
     from adapt_agent.optimization.metrics import Metric
 
-    delay = 0.2  # long enough that scheduler noise is small beside it
+    all_four = threading.Barrier(4)
 
     def slow_judge(output, expected):
-        time.sleep(delay)
+        all_four.wait(timeout=5)  # raises unless four judges are working at once
         return 1.0
 
     class Agent:
         async def run(self, inputs):
-            await asyncio.sleep(delay / 10)
             return "ok"
 
     examples = [Example(inputs=f"q{i}", expected="ok") for i in range(4)]
     harness = EvaluationHarness([Metric("slow_judge", slow_judge)])
-
-    async def main():
-        started = time.perf_counter()
-        report = await harness.aevaluate(Agent(), examples, concurrency=4)
-        return time.perf_counter() - started, report.score
-
-    elapsed, score = asyncio.run(main())
-    assert score == 1.0
-    # Four judges in series take 4 x delay; overlapped, about one.
-    assert elapsed < delay * 3, "scoring serialised on the event loop"
+    report = asyncio.run(harness.aevaluate(Agent(), examples, concurrency=4))
+    assert report.score == 1.0, "scoring serialised on the event loop"
 
 
 @pytest.mark.timing
@@ -823,7 +813,6 @@ def test_cancelling_aexecute_closes_the_observer_span():
     assert observer.events == ["start", "end:error"]
 
 
-@pytest.mark.timing
 def test_threaded_pool_refills_from_any_completed_future():
     """One slow example must not idle the rest of the pool behind it.
 
@@ -832,20 +821,21 @@ def test_threaded_pool_refills_from_any_completed_future():
     when latency is variable -- i.e. on every real LLM workload.
     """
 
+    others = threading.Semaphore(0)
+
     class SlowFirst:
         def invoke(self, x):
-            time.sleep(0.30 if x == "q0" else 0.02)
+            """The first example takes as long as all the others together."""
+            if x != "q0":
+                others.release()
+            elif not all(others.acquire(timeout=5) for _ in range(23)):
+                return "the pool stalled behind the slow example"
             return "a" + x[1:]
 
     harness = EvaluationHarness([exact_match()])
-    started = time.perf_counter()
     report = harness.evaluate(SlowFirst(), dataset(24), concurrency=4)
-    elapsed = time.perf_counter() - started
-
     assert report.score == 1.0
     assert [r.index for r in report.results] == list(range(24)), "ordering must survive"
-    # Refill bounds it by the slow example (~0.30s); head-of-line blocking passes 0.45s.
-    assert elapsed < 0.45, f"pool stalled behind the slow example ({elapsed:.2f}s)"
 
 
 def test_openai_agents_direct_wrap_gets_an_async_sdk_runner():

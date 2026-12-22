@@ -559,8 +559,8 @@ def test_adapt_harvest_prints_rows_and_checks_its_flags(
 def test_runs_are_timed_without_the_logs_own_work(log: RunLog) -> None:
     class Slow(RunLog):
         def write(self, record: Any) -> None:
-            time.sleep(0.2)
+            time.sleep(1)
             super().write(record)
 
     result = make_agent(["ok"], Slow(log.path)).run("go")
-    assert result.duration_s < 0.2
+    assert result.duration_s < 1

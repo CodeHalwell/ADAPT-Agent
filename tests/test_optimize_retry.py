@@ -355,21 +355,23 @@ def test_a_per_call_concurrency_overrides_the_instance_default() -> None:
 
 
 def test_harness_concurrency_reaches_aevaluate_with_no_kwargs() -> None:
-    delay = 0.05
     dataset = GoldenDataset([Example(inputs=str(i), expected="ok") for i in range(6)])
 
     class Agent:
+        live = peak = 0
+
         async def run(self, inputs):
-            await asyncio.sleep(delay)
+            self.live += 1
+            self.peak = max(self.peak, self.live)
+            await asyncio.sleep(0.05)
+            self.live -= 1
             return "ok"
 
-    harness = EvaluationHarness([exact_match()], concurrency=6)
-    started = time.perf_counter()
-    report = asyncio.run(harness.aevaluate(Agent(), dataset))
-    elapsed = time.perf_counter() - started
-
-    assert report.score == 1.0
-    assert elapsed < delay * len(dataset) * 0.6, "aevaluate ignored the harness concurrency default"
+    for concurrency in (6, 2):
+        agent = Agent()
+        harness = EvaluationHarness([exact_match()], concurrency=concurrency)
+        assert asyncio.run(harness.aevaluate(agent, dataset)).score == 1.0
+        assert agent.peak == concurrency, "aevaluate ignored the harness concurrency default"
 
 
 def test_a_non_positive_concurrency_is_clamped_to_serial() -> None:
