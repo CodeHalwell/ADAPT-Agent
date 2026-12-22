@@ -30,6 +30,7 @@ Add an extra for what you use:
 pip install "adapt-agent[anthropic]"     # LLM-as-judge with Claude   (also: openai, gemini, judges = all three)
 pip install "adapt-agent[pydantic-ai]"   # a framework                (also: langgraph, crewai, openai-agents,
                                          #   claude-agent, google-adk, microsoft-agent-framework)
+pip install "adapt-agent[system-one]"    # a decision model for the agent harness (also: mcp = MCP tools)
 ```
 
 Deterministic checks (`exact_match`, `contains`, `numeric_close`, …) need no model and no extra. Install one framework per environment: they constrain each other's dependencies, and `[all]` deliberately leaves CrewAI out ([details](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/frameworks/index.md)).
@@ -170,12 +171,12 @@ print([(v.phase, v.tool_name, v.outcome) for v in run.decisions])   # every verd
 `support` needs no adapter for the rest of the library: `evaluate_agent(support, data)` scores it, and `support.optimize(data, out="tuned.yaml")` tunes it. The harness also has:
 
 - **Models** — Anthropic, OpenAI (Chat Completions and Responses), Gemini, Mistral, Cohere, Bedrock, Hugging Face and OpenAI-compatible servers such as Ollama, with retries and fallbacks.
-- **Tools** — typed Python functions, MCP servers, skills, and other agents as sub-agents.
+- **Tools** — typed Python functions, MCP servers, the few a [dotfetch](https://github.com/CodeHalwell/dotfetch) registry has for each run, skills, and other agents as sub-agents.
 - **Control** — approvals that can pause a run and resume it in another process, budgets on tokens and cost, taint tracking of untrusted content, and hooks.
 - **Conversations** — streaming, sessions kept in files or SQLite, memory, typed output and context management.
 - **Several agents as one** — `sequence`, `parallel`, `loop` and `handoff`, under one trace and one budget.
 
-Its API may change before it is declared stable. Start with the [harness guide](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/harness.md) and [the eleven harness examples](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/README.md#building-an-agent-on-the-harness), which all run offline.
+Its API may change before it is declared stable. Start with the [harness guide](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/harness.md) and [the thirteen harness examples](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/README.md#building-an-agent-on-the-harness), which all run offline.
 
 ## What is in the box
 
@@ -183,7 +184,7 @@ Its API may change before it is declared stable. Start with the [harness guide](
 
 - **`evaluate_agent`** — one call to score an agent from any supported framework; framework-native results (an `AgentRunResult`, LangGraph state, ADK events, …) are unwrapped to the final response text.
 - **Checks** — `exact_match`, `contains`, `regex_match`, `numeric_close`, `token_f1`, `jaccard`, `levenshtein_ratio`, `json_subset`, `field_match`, and **per-row checks** (each dataset row declares how it is scored).
-- **Trajectory and multi-turn evals** — score what the agent *did*: `tool_called`, `tool_sequence`, `tool_call_args_match`, `no_forbidden_tools`, `tool_call_budget`; conversations scored turn by turn.
+- **Trajectory and multi-turn evals** — score what the agent *did*: `tool_called`, `tool_sequence`, `tool_call_args_match`, `no_forbidden_tools`, `tool_call_budget`, `tools_offered`; conversations scored turn by turn.
 - **`LLMJudge`** — model-graded scoring through pluggable providers (Anthropic, OpenAI, Azure OpenAI, Gemini, Mistral, Cohere, Groq, Together, OpenRouter, Ollama, Bedrock, Hugging Face).
 - **CI gating and reports** — score thresholds, error and completeness gates, baseline comparison, JSON and JUnit output.
 
@@ -243,7 +244,7 @@ Start with the [governance quick start](https://github.com/CodeHalwell/ADAPT-Age
 | Claude Agent SDK | `claude-agent` | yes | `claude_agent.governance_hooks()` |
 | Google ADK | `google-adk` | yes | `google_adk.governance_plugin()` |
 | Microsoft Agent Framework | `microsoft-agent-framework` | yes | `agent_framework.governance_bundle()` |
-| ADAPT-Agent's own [harness](#build-the-agent-here-the-harness-experimental) | none (`mcp` for MCP tools) | yes | built into the loop: `Agent(gate=...)` |
+| ADAPT-Agent's own [harness](#build-the-agent-here-the-harness-experimental) | none (`mcp` for MCP tools, `dotfetch` for a dotfetch registry's) | yes | built into the loop: `Agent(gate=...)` |
 
 Each framework has a guide with runnable examples under [docs/frameworks/](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/frameworks/index.md). These frameworks move quickly and the bindings track recent releases; the minimum versions are in [`pyproject.toml`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/pyproject.toml).
 

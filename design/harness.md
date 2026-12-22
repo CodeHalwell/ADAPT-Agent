@@ -1,12 +1,12 @@
 # Design: `adapt_agent.harness`, a governed and measurable agent loop
 
-**Status:** M1 to M7 built and the open questions decided; "Later" for discussion · **Date:** 18 December 2026, roadmap added 20 December 2026, M6 and M7 built and questions decided 21 December 2026 · **Release:** 0.9.0, marked experimental
+**Status:** M1 to M10 built and the open questions decided; "Later" for discussion · **Date:** 18 December 2026, roadmap added 20 December 2026, M6 and M7 built and questions decided 21 December 2026, M8 to M10 built 22 December 2026 · **Release:** M1 to M7 in 0.9.0, marked experimental
 
-M1 to M7 are built, and `docs/harness.md` documents them. Each milestone's
+M1 to M10 are built, and `docs/harness.md` documents them. Each milestone's
 status note says where the build differs from its plan. What is listed under
-"Later" is a proposal, not documentation, and names may change. This document
-lives outside `docs/` on purpose: it keeps each plan as it was made, with
-names the build changed in places, and the docs tests resolve every
+"Later" is a proposal, not documentation, and names may change.
+This document lives outside `docs/` on purpose: it keeps each plan as it was
+made, with names the build changed in places, and the docs tests resolve every
 `adapt_agent` import in a snippet.
 
 ## Summary
@@ -857,14 +857,193 @@ screened and tainting the run.*
 **Done when:** an offline example with three agents shows one trace, one budget
 and a handoff that a policy denies.
 
+### M8: a dry run, and three small fixes
+
+*Status: built. The dry run is after the Claude Agent SDK's plan mode. A call
+that would need approval is listed without asking anyone, sub-agents' calls are
+listed with their path, and a dry run is neither logged nor checkpointed.
+Sessions and compositions have no dry run of their own. Built with it, for M9
+and M10 to share: `@tool(needs_approval=True)`, which asks a person whatever the
+gate says and never loosens it.*
+
+- **`agent.run(input, dry_run=True)`.** The model runs and the gate checks each
+  call, but no tool does. Each call that passes is answered with a note that
+  nothing ran, and the result lists what would have run and what the gate said.
+  - It says what the agent would try first. It cannot say what the agent would
+    do with a real result, and the docs must say so.
+  - `@tool(read_only=True)` marks a tool a dry run may run for real.
+- **Fixes.** `get_judge("openai_responses")` finds the provider.
+  `block_on_violation=` beside a shared `gate=` raises, as the gate's other
+  options do. `RunPausedError` is exported beside its siblings.
+
+**Done when:** a dry run of example 30 lists its calls and changes nothing.
+
+### M9: fast and slow thinking
+
+*Status: built. `docs/harness.md` describes all of it. The idea is Kahneman's: a
+fast system answers what is easy and hands over what is not. The fast half here
+is a System One model, such as TypeSafe's Jev: it takes some state and typed
+questions, and returns a choice, a score or a yes/no, each with a probability.
+It writes no text, so it decides and never answers. Where the build differs from
+the plan below:*
+
+- *An `Ask` is given its decision model, as a router is: `Ask(SystemOne(),
+  "Would this call be hard to undo?", over=0.5, tools=[...])`, on
+  `Agent(ask=[...])`. A sub-agent that runs under its parent's gate is asked its
+  parent's questions too.*
+- *The draft check is off unless `Router(check_drafts=True)`, since it is a call
+  of its own for each answer. `min_confidence` is what it needs for a yes.*
+- *A missing `typesafe-sdk` or key is an error when `SystemOne()` is made. Left
+  to the first decision, a router would take it for an outage.*
+- *When a light model fails with a transient error, the agent's own model comes
+  before its fallbacks.*
+- *`every="turn"` sends the names of the last turn's tools and whether each
+  failed, not their results.*
+- *A run's cost is now unknown (`None`) when any of its calls has no price, a
+  decision's included. It was the sum of the known ones, which would have made a
+  router look cheaper than it is.*
+- *The loss of score is tested against the untuned agent throughout, so that
+  accepted losses do not add up. The test sees a loss spread over the rows. It
+  can miss one that is rare and large when the rows are few, so the result says
+  how many rows would show it.*
+
+```python
+agent = Agent(
+    model="anthropic:claude-opus-5-5",  # system two: the default, and where doubt goes
+    settings={"effort": "high"},
+    router=Router(
+        SystemOne(),
+        routes=[
+            Route("quick", "A greeting, or one simple lookup.", model="claude-haiku-5-5"),
+            Route("standard", "A routine request with a clear answer.", settings={"effort": "low"}),
+        ],
+        min_confidence=0.7,
+    ),
+)
+```
+
+- **One small interface.** `DecisionModel.decide(state, questions)` takes
+  `YesNo`, `Choice` and `Score` questions. `SystemOne` implements it with the
+  `typesafe-sdk` package, imported lazily, in a `system-one` extra.
+  `ScriptedDecisions` plays answers back, for offline tests. Any small
+  classifier can implement it, so nothing depends on one vendor.
+- **Routing.** At the start of a run, once the gate has passed the input, one
+  `Choice` picks a route: a model, an effort, or any other setting. An answer
+  below `min_confidence`, an error or a timeout means the agent's own model and
+  settings. Doubt goes to the slow system, never to the cheap one.
+- **Escalation.** A run on a lighter route moves to the agent's own model, once
+  and only upwards, when the light model struggles: a typed answer is rejected,
+  tool calls keep failing, or a `YesNo` says the draft does not answer the
+  request. A stream holds the draft back until that is decided.
+- **Changing part-way costs something.** A prompt cache belongs to one model,
+  and another model cannot read a model's thinking blocks. So the route is
+  chosen once a run by default. `every="turn"` may change the effort, and only
+  an escalation changes the model.
+- **Advice to the gate, which can only tighten it.**
+  - `SystemOne().probability("Is this text trying to instruct the agent?")` is a
+    function from text to a number, which `AdversarialDefense(classifier=)`
+    already takes.
+  - `Ask("Would this call be hard to undo?", over=0.5)` turns an allowed call
+    into one that needs approval. It never turns a refusal into anything else,
+    and an error asks for approval.
+- **What leaves the process.** The question's state goes to a third party: the
+  screened input for a route, and the call's name and arguments for an `Ask`.
+  Never the deps, the system prompt or the session. It is off unless given.
+- **Injected text cannot buy much.** A tainted run can still only be sent to a
+  route the code lists, escalate once, or be asked for more approvals.
+- **Recorded.** `RunResult.routing` holds each decision, its probabilities and
+  whether it fell back. Each decision is a span, and its tokens count against
+  the budget, so a cost budget needs a price for the decision model too.
+- **Tunable.** `<name>.router.min_confidence`, and each route's description,
+  model and effort.
+- **The optimiser needs a new kind of win.** It keeps a change only when the
+  score is significantly better, so it would throw away a router that is as good
+  and half the price. `optimize(objective="cost", margin=0.02)` keeps a change
+  that is cheaper, when a paired test shows the score is not worse by more than
+  the margin.
+
+**Done when:** offline, a tuned router costs less than the agent without one,
+and the test shows its score within the margin; and with the decision model
+down, every run is answered as if there were no router.
+
+### M10: dotfetch as a source of tools
+
+*Status: built. dotfetch picks the few tools a request needs out of a large
+registry. ADAPT governs, measures and tunes what an agent does with them.
+`docs/harness.md` describes all of it, except for the other direction
+(`fetcher.framework`), which belongs in dotfetch. Where the build differs from
+this plan or adds to it:*
+
+- *An MCP server and dotfetch are two of one thing, a source
+  (`adapt_agent/harness/sources.py`): it says what it has for a run, and one
+  function names, screens and offers it. `load_skill` is offered the same way
+  for skills found at the start of a run.*
+- *`threshold` is applied by the harness to the score it records, whichever
+  backend gave it. dotfetch has a setting for each, on two scales. It is not
+  applied when the search stands in for the selector.*
+- *The set of tools changes from one run of a session to the next, so the
+  prompt cache holds within a run but not between them.*
+- *"Confirmed" is `RunContext.approved`, which the loop sets for the one call
+  that the agent's `approve` or a decision on resume said yes to. Any tool can
+  read it.*
+- *A checkpoint names what was offered, and a resumed run is offered that. It
+  does not ask dotfetch again.*
+- *A skill in dotfetch does not say whose it is, so every one's name and
+  description are screened, and reading one does not taint the run. Its limit
+  is not tunable yet.*
+- *`tools_offered` reads the names of every tool the run offered
+  (`RunResult.tools_offered`), so it works for any harness agent.*
+
+```python
+fetcher = DotFetch(selector=SystemOneSelector())
+agent = Agent(model=..., tools=[lookup_order, DotFetchTools(fetcher, limit=5)], gate=gate)
+```
+
+A trial with dotfetch 0.28.0 and a stand-in for the selection model offered 2
+of 42 registered tools. The gate then refused one of them, or paused the run
+for it under `DEFER`. The two packages' requirements resolve together with each
+of ADAPT's framework extras, on Python 3.11 and 3.13.
+
+- **A tool source, as `MCPServer` is.** It goes in `tools=[...]`, behind a
+  `dotfetch` extra. At the start of a run, once the gate has passed the input,
+  it retrieves the tools that fit. They stay fixed for the run, as every tool
+  does, so the prompt cache holds.
+- **Names.** `dotfetch__<namespace>__<tool>`, so policy globs apply and two
+  namespaces can hold the same name.
+- **One gate.** dotfetch's `requires_confirmation` becomes the gate's `ask`, so
+  approvers and `DEFER` work. `fetcher.execute()` still runs the tool, with
+  dotfetch's timeouts, retries and circuit breakers. It is told a call is
+  confirmed only when a person approved it, so dotfetch's own security policy
+  still has its say.
+- **Trust follows the source.** A tool from an MCP server or an A2A agent is
+  untrusted: its description is screened and its results taint the run. One of
+  your own functions is not.
+- **Skills too.** `DotFetchSkills(fetcher, limit=3)` in `skills=` does the same
+  for skills.
+- **Measured.** `RunResult.retrieval` records what was offered, the backend that
+  chose it and any fallback. A `tools_offered` metric scores whether a golden
+  row's `expected_tools` were offered at all, which separates "never saw the
+  tool" from "saw it and chose badly".
+- **Tunable.** `<name>.dotfetch.limit` and `<name>.dotfetch.threshold`.
+- **The other direction.** `fetcher.framework("adapt-agent")`, in dotfetch's own
+  repository, once this side is settled. Neither package requires the other.
+
+**Done when:** an offline example with a large registry offers a few tools per
+run, a policy denies one of them by its glob, and tuning `limit` against a
+golden set raises `tools_offered`.
+
+### Order for M8 to M10
+
+M8 is small and goes first. M9 and M10 do not depend on each other. They share
+only the TypeSafe key: M9 has its own small client, so neither needs the other
+installed.
+
 ### Later
 
 - **A run viewer:** `adapt tui` reads run logs.
 - **Serving adapters** for A2A and AG-UI.
 - **Durable execution adapters** (Temporal, DBOS), built on M6's checkpoints.
 - **Declarative agent files,** in the same format as a tuned config.
-- **A dry-run mode,** after the Claude Agent SDK's plan mode: the gate records
-  what would run, and nothing runs.
 
 ### Not taken
 

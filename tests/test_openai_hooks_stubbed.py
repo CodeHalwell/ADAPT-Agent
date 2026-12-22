@@ -19,7 +19,7 @@ import types
 import pytest
 
 from adapt_agent.adversarial import AdversarialDefense
-from adapt_agent.core import PolicyEnforcer
+from adapt_agent.core import GovernanceGate, PolicyEnforcer
 from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.security import Firewall
 
@@ -95,6 +95,16 @@ def test_input_guardrail_trips_on_a_firewall_hit_and_passes_clean_input(oa):
     clean = trip(guard, "hello")
     assert clean.tripwire_triggered is False
     assert clean.output_info["threats"] == []
+
+
+@pytest.mark.parametrize("blocks", [None, False])
+def test_guardrails_take_a_shared_gate_and_their_own_report_only_setting(oa, blocks):
+    """Whether the tripwire trips is the guardrail's own choice, not the gate's."""
+    gate = GovernanceGate(firewall=firewall(), agent_id="shared")
+    guard = oa.governance_guardrails(gate=gate, block_on_violation=blocks)["input_guardrails"][0]
+    hit = trip(guard, "this is FORBIDDEN")
+    assert hit.output_info == {"agent_id": "shared", "threats": ["firewall"]}
+    assert hit.tripwire_triggered is (blocks is None)
 
 
 def test_input_guardrail_trips_on_adversarial_input(oa):

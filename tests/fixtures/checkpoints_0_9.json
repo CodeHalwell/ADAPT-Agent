@@ -1,0 +1,303 @@
+{
+  "written_by": "0.9.0",
+  "agent": {
+    "agent": "support",
+    "decisions": [],
+    "duration_s": 0.0016546730003028642,
+    "fallback_calls": 0,
+    "format": "adapt-agent.checkpoint",
+    "hidden": [],
+    "kept": 0,
+    "last_text": "",
+    "messages": [
+      {
+        "content": [
+          {
+            "text": "Refund order 1042.",
+            "type": "text"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "model": "scripted",
+    "nudged": false,
+    "output_failures": 0,
+    "pause_turns": 0,
+    "paused": {
+      "answers": [
+        null
+      ],
+      "hidden": [],
+      "message": {
+        "content": [
+          {
+            "arguments": {
+              "order_id": "1042"
+            },
+            "id": "call_a",
+            "name": "refund",
+            "type": "tool_use"
+          }
+        ],
+        "provider": "scripted",
+        "role": "assistant"
+      },
+      "waiting": [
+        {
+          "call": {
+            "arguments": {
+              "order_id": "1042"
+            },
+            "id": "call_a",
+            "name": "refund"
+          },
+          "decision": {
+            "action": "ask",
+            "agent_id": "support",
+            "report_only": false,
+            "threats": [
+              "tool:approval:refund"
+            ],
+            "tool_name": "refund"
+          },
+          "kind": "approval",
+          "place": 0,
+          "slot": 0
+        }
+      ]
+    },
+    "provider": "scripted",
+    "reported_tokens": 0,
+    "requested_model": "scripted",
+    "run_id": "d97782d39d4c4ddd83f1fe3683f65501",
+    "spend": {
+      "calls": 1,
+      "cost_usd": null,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "unmetered": false,
+      "unpriced": true
+    },
+    "state": {},
+    "stretch": 0,
+    "summaries": [],
+    "summary_failed": false,
+    "taint": {
+      "level": "UNTAINTED",
+      "sources": []
+    },
+    "tool_calls_processed": 1,
+    "trajectory": {
+      "steps": 1,
+      "tool_calls": [
+        {
+          "arguments": {
+            "order_id": "1042"
+          },
+          "id": "call_a",
+          "name": "refund",
+          "result": null
+        }
+      ],
+      "unran": []
+    },
+    "version": 1
+  },
+  "composition": {
+    "agents": [
+      "triage",
+      "support"
+    ],
+    "composition": "desk",
+    "duration_s": 0.002047639999545936,
+    "format": "adapt-agent.composition-checkpoint",
+    "kind": "sequence",
+    "paused": [
+      {
+        "agent": "support",
+        "checkpoint": {
+          "agent": "support",
+          "decisions": [],
+          "duration_s": 0.0006895919996168232,
+          "fallback_calls": 0,
+          "format": "adapt-agent.checkpoint",
+          "hidden": [],
+          "kept": 0,
+          "last_text": "",
+          "messages": [
+            {
+              "content": [
+                {
+                  "text": "Refund order 1042.",
+                  "type": "text"
+                }
+              ],
+              "role": "user"
+            }
+          ],
+          "model": "scripted",
+          "nudged": false,
+          "output_failures": 0,
+          "pause_turns": 0,
+          "paused": {
+            "answers": [
+              null
+            ],
+            "hidden": [],
+            "message": {
+              "content": [
+                {
+                  "arguments": {
+                    "order_id": "1042"
+                  },
+                  "id": "call_a",
+                  "name": "refund",
+                  "type": "tool_use"
+                }
+              ],
+              "provider": "scripted",
+              "role": "assistant"
+            },
+            "waiting": [
+              {
+                "call": {
+                  "arguments": {
+                    "order_id": "1042"
+                  },
+                  "id": "call_a",
+                  "name": "refund"
+                },
+                "decision": {
+                  "action": "ask",
+                  "agent_id": "support",
+                  "report_only": false,
+                  "threats": [
+                    "tool:approval:refund"
+                  ],
+                  "tool_name": "refund"
+                },
+                "kind": "approval",
+                "place": 0,
+                "slot": 0
+              }
+            ]
+          },
+          "provider": "scripted",
+          "reported_tokens": 0,
+          "requested_model": "scripted",
+          "run_id": "bbdd521d07f043a3840979c6703127a1",
+          "spend": {
+            "calls": 1,
+            "cost_usd": null,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "unmetered": false,
+            "unpriced": true
+          },
+          "state": {},
+          "stretch": 0,
+          "summaries": [],
+          "summary_failed": false,
+          "taint": {
+            "level": "UNTAINTED",
+            "sources": []
+          },
+          "tool_calls_processed": 1,
+          "trajectory": {
+            "steps": 1,
+            "tool_calls": [
+              {
+                "arguments": {
+                  "order_id": "1042"
+                },
+                "id": "call_a",
+                "name": "refund",
+                "result": null
+              }
+            ],
+            "unran": []
+          },
+          "version": 1
+        },
+        "exit_requested": false
+      }
+    ],
+    "position": {
+      "given": "Refund order 1042.",
+      "step": 1,
+      "taint": {
+        "level": "UNTAINTED",
+        "sources": []
+      }
+    },
+    "results": [
+      {
+        "agent": "triage",
+        "cost_usd": null,
+        "data": null,
+        "decisions": [],
+        "duration_s": 0.0009606880003047991,
+        "fallback_calls": 0,
+        "hidden": [],
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "hi",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          {
+            "content": [
+              {
+                "text": "Refund order 1042.",
+                "type": "text"
+              }
+            ],
+            "provider": "scripted",
+            "role": "assistant"
+          }
+        ],
+        "model": "scripted",
+        "output": "Refund order 1042.",
+        "provider": "scripted",
+        "run_id": "87ece09091144a718c6f7ac415c962dd",
+        "stop_reason": "end_turn",
+        "summaries": [],
+        "taint": {
+          "level": "UNTAINTED",
+          "sources": []
+        },
+        "trajectory": {
+          "steps": 1,
+          "tool_calls": []
+        },
+        "usage": {
+          "calls": 1,
+          "cost_usd": null,
+          "input_tokens": 0,
+          "output_tokens": 0
+        }
+      }
+    ],
+    "run_id": "60ad6e6ed62e4ad38594950f8d443a05",
+    "spend": {
+      "calls": 2,
+      "cost_usd": null,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "unmetered": false,
+      "unpriced": true
+    },
+    "state": {},
+    "stretch": 0,
+    "taint": {
+      "level": "UNTAINTED",
+      "sources": []
+    },
+    "version": 1
+  }
+}

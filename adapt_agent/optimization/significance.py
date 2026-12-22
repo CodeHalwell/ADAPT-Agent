@@ -108,6 +108,8 @@ class PairedComparison:
         n_worse: Rows where the challenger scored lower.
         alpha: Significance level the verdict uses.
         min_effect: Minimum mean delta required on top of significance.
+            Negative for a non-inferiority test (``compare_rows(margin=)``),
+            whose p-value is for "the challenger is worse by less than this".
         repeats: Measurements per configuration that were averaged per row.
         ci_low: Lower end of a two-sided ``1 - 2 * alpha`` interval for
             :attr:`delta`, when one was computed (bootstrap, or a normal
@@ -184,6 +186,8 @@ class PairedComparison:
             f"({self.n_better} better, {self.n_worse} worse{interval}), "
             f"p={self.p_value:.4f} at alpha={self.alpha:g}"
         )
+        if self.min_effect < 0:
+            text += f", against a loss of {-self.min_effect:g} or more"
         if self.repeats > 1:
             text += f", {self.repeats} repeats per configuration"
         if not self.decidable:
@@ -192,7 +196,7 @@ class PairedComparison:
                 f"(even if every row improved, p={0.5 ** self.n_rows:.4f}; "
                 f"at least {self.min_rows} needed)"
             )
-        elif self.n_changed < self.min_rows and self.delta > 0:
+        elif self.n_changed < self.min_rows and self.delta > 0 and self.min_effect >= 0:
             text += (
                 f"; only {self.n_changed} row(s) changed, and at least {self.min_rows} must "
                 "improve for a gain to be significant"
@@ -281,6 +285,7 @@ def compare_rows(
     repeats: int = 1,
     interval: bool = False,
     seed: int | None = 0,
+    margin: float = 0.0,
 ) -> PairedComparison:
     """Paired comparison of two per-row measurements over the same rows.
 
@@ -300,6 +305,11 @@ def compare_rows(
             one-sided test. Costs more than
             the test, so the search leaves it off and the final verdict asks.
         seed: Seed for any resampling, so a result is reproducible.
+        margin: Test for non-inferiority instead: that the challenger is worse
+            by less than ``margin`` on average, rather than better. The test is
+            the same one, on each row's delta plus ``margin``; ``min_effect`` is
+            then ``-margin``, and :attr:`PairedComparison.delta` is still the
+            plain mean delta.
     """
     excluded = set(exclude)
     deltas = [
@@ -314,12 +324,12 @@ def compare_rows(
         ci_low, ci_high = bootstrap_interval(deltas, alpha, seed)
     return PairedComparison(
         delta=delta,
-        p_value=sign_flip_p_value(deltas, seed=seed),
+        p_value=sign_flip_p_value([d + margin for d in deltas], seed=seed),
         n_rows=n,
         n_better=sum(1 for d in deltas if d > _TIE),
         n_worse=sum(1 for d in deltas if d < -_TIE),
         alpha=alpha,
-        min_effect=min_effect,
+        min_effect=-margin if margin else min_effect,
         repeats=repeats,
         ci_low=ci_low,
         ci_high=ci_high,

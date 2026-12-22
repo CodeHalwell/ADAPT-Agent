@@ -24,11 +24,11 @@ connection closes when the run ends, however it ends.
 
 **A server's tools are untrusted input.** Before a tool is offered, the gate's
 input check screens what the model would read about it: its name, its
-description and its input schema. A tool the check blocks is left out of the
-run (with ``on_block="raise"`` the run ends instead), logged, and recorded in
-:attr:`RunResult.decisions <adapt_agent.harness.result.RunResult.decisions>` as
-a verdict with ``phase="description"``. A report-only gate keeps the tool and
-records what it found. Each call then passes the same checks as any other tool
+description and its input schema (see :mod:`adapt_agent.harness.sources`). A
+tool the check blocks is left out of the run (with ``on_block="raise"`` the run
+ends instead), logged, and recorded in :attr:`RunResult.decisions
+<adapt_agent.harness.result.RunResult.decisions>` as a verdict with
+``phase="description"``. Each call then passes the same checks as any other tool
 call: the arguments are validated against the server's schema and checked by
 the gate before they are sent, and the result is screened before the model
 sees it. MCP tools are marked ``untrusted=True`` by default.
@@ -54,19 +54,29 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
+import functools
 import importlib
 import importlib.metadata
 import json
 import logging
 import os
 import re
-from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from typing import Any
 
-from adapt_agent.core.governance import ALLOW, BLOCK, GovernanceGate, ToolDecision
-from adapt_agent.exceptions import AdaptError, SecurityBlockedError
-from adapt_agent.harness.result import GateVerdict
+from adapt_agent.core.governance import GovernanceGate
+from adapt_agent.exceptions import AdaptError
+from adapt_agent.harness.sources import (
+    Listing,
+    Offer,
+    Opening,
+    ToolSource,
+    open_toolsets,
+    prefixed,
+    tool_offer,
+    who,
+)
 from adapt_agent.harness.tools import Tool, to_jsonable
 
 logger = logging.getLogger(__name__)
@@ -76,9 +86,6 @@ PREFIX = "mcp__"
 
 #: A server's name, with single underscores only, so ``mcp__<server>__<tool>`` splits one way.
 _SERVER_NAME = re.compile(r"^[A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*$")
-
-#: A harness tool name (see :class:`~adapt_agent.harness.tools.Tool`).
-_TOOL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 #: Most pages of tools read from one server before the listing is refused.
 _MAX_PAGES = 100
@@ -123,7 +130,7 @@ def sdk() -> Any:
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
-class MCPServer:
+class MCPServer(ToolSource):
     """An MCP server whose tools an :class:`~adapt_agent.harness.Agent` may use.
 
     Usually made with :meth:`stdio` or :meth:`http`. Construct one directly to
@@ -153,6 +160,9 @@ class MCPServer:
     untrusted: bool = True
     transport: str = "custom"
 
+    kind = "MCP server"
+    noun = "MCP tool"
+
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not _SERVER_NAME.match(self.name):
             raise ValueError(
@@ -176,6 +186,11 @@ class MCPServer:
         # Never the command, URL, environment or headers: they can hold credentials.
         allowed = "" if self.tools is None else f", tools={list(self.tools)!r}"
         return f"MCPServer(name={self.name!r}, transport={self.transport!r}{allowed})"
+
+    @property
+    def prefix(self) -> str:
+        """What every one of its tools' names starts with: ``mcp__<name>__``."""
+        return prefixed("mcp", self.name, "")
 
     @classmethod
     def stdio(
@@ -296,8 +311,22 @@ class MCPServer:
         """
         screen = gate if gate is not None else GovernanceGate()
         async with connections() as stack:
-            tools, _ = await open_toolsets([self], stack, screen, taken=())
+            tools, _ = await open_toolsets([self], Opening(stack), screen, taken=())
         return tools
+
+    async def load(self, opening: Opening) -> Listing:
+        """The tools the server lists that its allowlist names, for one run.
+
+        The connection is entered on ``opening``'s stack, so it closes when
+        the run's turns end.
+
+        Raises:
+            MCPServerError: It could not be reached, or would not list its tools.
+        """
+        link = await connect(self, opening.connections)
+        listed = await listing(self, link.client)
+        warn_missing(self, listed, opening.agent)
+        return Listing(offers(self, link, listed))
 
 
 @contextlib.asynccontextmanager
@@ -321,68 +350,25 @@ async def connections(label: str = "") -> AsyncIterator[contextlib.AsyncExitStac
             )
 
 
-async def open_toolsets(
-    servers: Sequence[MCPServer],
-    stack: contextlib.AsyncExitStack,
-    gate: GovernanceGate,
-    *,
-    taken: Collection[str],
-    on_block: str = "continue",
-) -> tuple[list[Tool], list[GateVerdict]]:
-    """Connect to ``servers`` and load their tools, for one run.
-
-    Each connection is entered on ``stack``, so it closes when the stack does.
-    Returns the tools to offer, in the servers' order, and the gate's verdicts
-    on the descriptions it found something in. A tool whose name is ``taken``
-    (or is already another MCP tool's) is left out.
-
-    Raises:
-        MCPServerError: A server could not be reached or would not list its tools.
-        SecurityBlockedError: The gate blocked a description and ``on_block``
-            is ``"raise"``.
-    """
-    agent = str(getattr(gate, "agent_id", "") or "")
-    names = set(taken)
-    tools: list[Tool] = []
-    verdicts: list[GateVerdict] = []
-    for server in servers:
-        link = await connect(server, stack)
-        listed = await listing(server, link.client)
-        loaded, found = await load_listed(server, link, listed, gate, names, on_block, agent)
-        tools.extend(loaded)
-        verdicts.extend(found)
-        warn_missing(server, listed, agent)
-    return tools, verdicts
-
-
-async def load_listed(
-    server: MCPServer,
-    link: _Link,
-    listed: list[Any],
-    gate: GovernanceGate,
-    names: set[str],
-    on_block: str,
-    agent: str,
-) -> tuple[list[Tool], list[GateVerdict]]:
-    """The tools to offer from one server's listing, with the gate's verdicts.
-
-    Each tool loaded has its name added to ``names``, so no later tool takes it.
-    """
-    tools: list[Tool] = []
-    verdicts: list[GateVerdict] = []
+def offers(server: MCPServer, link: _Link, listed: list[Any]) -> list[Offer]:
+    """What ``server`` has for a run, from its listing: each named tool on its allowlist."""
+    out: list[Offer] = []
     for item in listed:
         mcp_name = listed_name(item)
         if mcp_name is None:
             continue
         if server.tools is not None and mcp_name not in server.tools:
             continue  # not on the allowlist
-        loaded, verdict = await load(server, link, item, mcp_name, gate, names, on_block, agent)
-        if verdict is not None:
-            verdicts.append(verdict)
-        if loaded is not None:
-            names.add(loaded.name)
-            tools.append(loaded)
-    return tools, verdicts
+        out.append(
+            tool_offer(
+                mcp_name,
+                name=tool_name(server.name, mcp_name),
+                description=field(item, "description"),
+                input_schema=field(item, "input_schema", "inputSchema"),
+                build=functools.partial(tool, server, link, mcp_name),
+            )
+        )
+    return out
 
 
 def listed_name(item: Any) -> str | None:
@@ -409,13 +395,7 @@ def tool_name(server: str, tool: str) -> str:
     ``mcp__<server>__<tool>``, with each character a tool name cannot hold
     made ``_``. Known without connecting, so an agent can name the tools on a
     server's allowlist before any run."""
-    return PREFIX + server + "__" + re.sub(r"[^A-Za-z0-9_-]", "_", tool)
-
-
-def usable_name(name: str) -> bool:
-    """Whether ``name`` can be a tool's name (at most 64 letters, digits, ``_``
-    or ``-``); a run leaves out an MCP tool whose name cannot."""
-    return bool(_TOOL_NAME.match(name))
+    return prefixed("mcp", server, tool)
 
 
 class _Link:
@@ -457,63 +437,6 @@ async def listing(server: MCPServer, client: Any) -> list[Any]:
             f"MCP server {server.name!r} would not list its tools ({type(exc).__name__})"
         ) from exc
     raise MCPServerError(f"MCP server {server.name!r} listed more than {_MAX_PAGES} pages of tools")
-
-
-async def load(
-    server: MCPServer,
-    link: _Link,
-    item: Any,
-    mcp_name: str,
-    gate: GovernanceGate,
-    names: Collection[str],
-    on_block: str,
-    agent: str,
-) -> tuple[Tool | None, GateVerdict | None]:
-    """One listed tool: the :class:`Tool` to offer (``None`` to leave it out),
-    and the gate's verdict on it when the screen found something."""
-    name = tool_name(server.name, mcp_name)
-    why = ""
-    schema = field(item, "input_schema", "inputSchema")
-    if not _TOOL_NAME.match(name):
-        why = f"{name!r} is not a usable tool name (at most 64 letters, digits, '_' or '-')"
-    elif name in names:
-        why = f"the name {name!r} is already taken"
-    elif not isinstance(schema, Mapping):
-        why = "it has no input schema"
-    if why:
-        logger.warning(
-            "%sleft out MCP tool %r of server %r: %s", who(agent), mcp_name, server.name, why
-        )
-        return None, None
-    description = field(item, "description")
-    # What the model would read about the tool. The server wrote all of it.
-    shown = {
-        "name": name,
-        "description": description if isinstance(description, str) else "",
-        "input_schema": to_jsonable(schema),
-    }
-    try:
-        threats = await gate.areview_input(shown)
-    except SecurityBlockedError as exc:
-        if on_block == "raise":
-            raise
-        found = tuple(dict.fromkeys(exc.threats))
-        logger.warning(
-            "%sleft out MCP tool %r: the gate blocked its description (%s)",
-            who(agent),
-            name,
-            ", ".join(found) or "blocked",
-        )
-        return None, GateVerdict(
-            "description", "", ToolDecision(BLOCK, name, found, agent_id=agent)
-        )
-    verdict = None
-    if threats:  # a report-only gate: the tool is kept, and what it found recorded
-        found = tuple(dict.fromkeys(threats))
-        verdict = GateVerdict(
-            "description", "", ToolDecision(ALLOW, name, found, report_only=True, agent_id=agent)
-        )
-    return tool(server, link, mcp_name, shown), verdict
 
 
 def tool(server: MCPServer, link: _Link, mcp_name: str, shown: Mapping[str, Any]) -> Tool:
@@ -617,10 +540,6 @@ def field(obj: Any, *names: str) -> Any:
     return None
 
 
-def who(agent: str) -> str:
-    return f"{agent}: " if agent else ""
-
-
 __all__ = [
     "ERROR_NOTE",
     "PREFIX",
@@ -628,8 +547,6 @@ __all__ = [
     "MCPServer",
     "MCPServerError",
     "connections",
-    "open_toolsets",
     "render_result",
     "tool_name",
-    "usable_name",
 ]

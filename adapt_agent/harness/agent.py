@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import copy
 import dataclasses
 import os
 import warnings
@@ -28,22 +29,31 @@ from adapt_agent.harness.context import request_settings as context_settings
 from adapt_agent.harness.context_providers import ContextProvider, as_providers, provider_tools
 from adapt_agent.harness.events import Event
 from adapt_agent.harness.hooks import Hooks, as_hooks
-from adapt_agent.harness.mcp import MCPServer, usable_name
+from adapt_agent.harness.mcp import MCPServer
 from adapt_agent.harness.mcp import tool_name as mcp_tool_name
 from adapt_agent.harness.output import FINAL_RESULT, OutputValidator, as_validators, output_schema
 from adapt_agent.harness.result import RunResult
 from adapt_agent.harness.resume import DEFER, Checkpoint, _Defer, checkpoint_key
+from adapt_agent.harness.routing import Ask, Router, as_asks, router_parameters
 from adapt_agent.harness.run_context import RunContext
 from adapt_agent.harness.runlog import RunLog
 from adapt_agent.harness.session import Session
-from adapt_agent.harness.skills import LOAD_SKILL, SkillSource, as_skills, skill_tool, skills_prompt
+from adapt_agent.harness.skills import (
+    LOAD_SKILL,
+    SkillLibrary,
+    SkillSource,
+    skill_tool,
+    skills_prompt,
+    split_skills,
+)
+from adapt_agent.harness.sources import ToolSource, usable_name
 from adapt_agent.harness.stores import Store
 from adapt_agent.harness.subagents import (
     AgentTool,
     agent_tool,
     below,
     check_tree,
-    models_below,
+    models_of,
     sub_agents,
 )
 from adapt_agent.harness.tools import Tool, as_tool
@@ -58,6 +68,7 @@ from adapt_agent.optimization.providers import (
     get_provider,
 )
 from adapt_agent.optimization.retry import RetryPolicy
+from adapt_agent.skills import Skill
 
 _T = TypeVar("_T")
 
@@ -108,13 +119,18 @@ class Agent:
             until ``<name>.tools`` switches it on (see :meth:`parameters`). An
             :class:`~adapt_agent.harness.mcp.MCPServer` here adds that
             server's tools, loaded at the start of each run (see
-            :mod:`adapt_agent.harness.mcp`), and another agent's
+            :mod:`adapt_agent.harness.mcp`), a
+            :class:`~adapt_agent.harness.dotfetch.DotFetchTools` adds the
+            tools of a dotfetch registry that fit the run's input (see
+            :mod:`adapt_agent.harness.dotfetch`), and another agent's
             :meth:`as_tool` adds that agent as a sub-agent (see
             :mod:`adapt_agent.harness.subagents`).
         skills: Skills the model may read (see :mod:`adapt_agent.harness.skills`):
             :class:`~adapt_agent.skills.Skill` objects, or paths to a skill's
             directory or a directory of skills. Their descriptions go into the
-            system prompt and the agent gets a ``load_skill`` tool.
+            system prompt and the agent gets a ``load_skill`` tool. A
+            :class:`~adapt_agent.harness.dotfetch.DotFetchSkills` adds, for
+            each run, the skills of a dotfetch registry that fit its input.
         context_providers: :class:`~adapt_agent.harness.context_providers.ContextProvider`
             objects (see :mod:`adapt_agent.harness.context_providers`), such as
             a :class:`~adapt_agent.harness.memory.Memory`, run in order. Their
@@ -202,6 +218,14 @@ class Agent:
             cannot be sent the first vendor's own blocks (thinking,
             compaction), so it carries on with less context.
             Its calls are priced for its own model.
+        router: A :class:`~adapt_agent.harness.routing.Router`: a small
+            decision model picks a lighter model or effort for the runs that
+            need no more, and the agent's own model takes the rest (see
+            :mod:`adapt_agent.harness.routing`).
+        ask: :class:`~adapt_agent.harness.routing.Ask` questions (one or
+            several) about each tool call the gate allows; a likely yes sends
+            the call for approval. A sub-agent that runs under its parent's
+            gate asks its parent's too.
         settings: Request settings for every model call (``{"effort": "high"}``),
             written for ``model``'s API. A provider from another vendor that
             ``<name>.model`` switches the run to is sent only
@@ -222,9 +246,10 @@ class Agent:
             fallbacks included; it is checked before each model call and before
             a reply's tools run. A run that reaches it stops with
             ``stop_reason="budget"``. A cost budget needs a known price for the
-            model, for each fallback, for each of the ``model_candidates`` and
-            for each model a sub-agent can answer with, or the agent is not
-            built. A sub-agent's spend counts against it.
+            model, for each fallback, for each of the ``model_candidates``, for
+            each route's model and decision model, and for each model a
+            sub-agent can ask, or the agent is not built. A sub-agent's spend
+            counts against it.
         max_tool_result_chars: Longest tool result the model is shown; longer
             ones are cut, with a note saying so, before they join the history.
         max_pause_turns: Most paused turns (``stop_reason="pause_turn"``)
@@ -263,8 +288,8 @@ class Agent:
         system_prompt: str = "",
         instructions: Instructions | None = None,
         few_shot: str | Iterable[Message | Mapping[str, Any]] = (),
-        tools: Iterable[Tool | MCPServer | Callable[..., Any]] = (),
-        skills: Iterable[SkillSource] = (),
+        tools: Iterable[Tool | ToolSource | Callable[..., Any]] = (),
+        skills: Iterable[SkillSource | SkillLibrary] = (),
         context_providers: Iterable[ContextProvider] = (),
         output_type: Any = None,
         output_validators: Iterable[OutputValidator] = (),
@@ -278,6 +303,8 @@ class Agent:
         checkpoints: Store | None = None,
         retry: RetryPolicy | None = None,
         fallbacks: Iterable[ModelProvider | str] = (),
+        router: Router | None = None,
+        ask: Ask | Iterable[Ask] | None = None,
         settings: Mapping[str, Any] | None = None,
         context: ContextPolicy | Iterable[ContextPolicy] | None = None,
         max_turns: int = 10,
@@ -309,6 +336,7 @@ class Agent:
         )
         validators = output_checks(output_type, output_validators)
         check_type("budget", budget, Budget)
+        check_type("router", router, Router)
         # A provider's parameters are <name>.<provider>.*, so it may not be named as a setting is.
         providers = as_providers(
             context_providers, reserved={spec.name for spec in provider.tunable_settings()}
@@ -324,7 +352,8 @@ class Agent:
         self.system_prompt = system_prompt
         #: Called at the start of each run for text to add to the system prompt.
         self.instructions = instructions
-        toolbox, servers = collect_tools(tools, providers, typed=output_type is not None)
+        toolbox, sources = collect_tools(tools, providers, typed=output_type is not None)
+        servers = {s.name: s for s in sources if isinstance(s, MCPServer)}
         #: The context providers, in order.
         self.context_providers: tuple[ContextProvider, ...] = providers
         #: Every tool the agent was given, its pool included; :attr:`tools` are those runs offer.
@@ -335,6 +364,8 @@ class Agent:
         check_tree(self)
         #: The MCP servers runs load tools from, each allowlist cut to what ``<name>.tools`` chose.
         self.mcp_servers: tuple[MCPServer, ...] = tuple(servers.values())
+        #: Where else runs load tools from (a ``DotFetchTools``): the agent's own copies.
+        self.tool_sources: tuple[ToolSource, ...] = own_sources(sources, providers)
         # The servers as given, whose allowlists bound what <name>.tools chooses.
         self._declared_servers: dict[str, MCPServer] = dict(servers)
         # Each allowlisted MCP tool, by its name in a run, as (server, the server's name for it).
@@ -343,16 +374,16 @@ class Agent:
         self.mcp_descriptions: dict[str, str] = {}
         # The order <name>.tools was last written in: own and MCP tools are held apart.
         self._tool_order: list[str] = []
-        skillbox = as_skills(skills)
-        if skillbox and LOAD_SKILL in toolbox:
-            raise ValueError(f"a tool is named {LOAD_SKILL!r}, the name of the skill tool")
+        skillbox, libraries = split_skills(skills, taken=toolbox)
         #: Every skill the agent was given; :attr:`skills` is the active subset.
         self.skillbox = skillbox
         self.skills = list(skillbox.values())
+        #: Where runs find more skills (a ``DotFetchSkills``).
+        self.skill_sources: tuple[SkillLibrary, ...] = libraries
         # A gate made for an agent given none, which a sub-agent's run swaps for its parent's.
         self.gate: GovernanceGate = gate if gate is not None else GovernanceGate(agent_id=name)
         self._default_gate = None if gate is not None else self.gate
-        if skillbox:
+        if skillbox or libraries:
             warn_if_refused(self.gate, LOAD_SKILL)
         self.approve = approve
         self.observer = observer
@@ -377,20 +408,18 @@ class Agent:
         self.max_seconds = max_seconds
         #: The run budget (:class:`~adapt_agent.harness.budget.Budget`), or ``None``.
         self.budget = budget
-        # Fails closed: a cost budget for a model with no known price is refused.
-        require_price(budget, self.settings.get("model") or self.model_id, agent=name)
-        for fallback in backups:  # a fallback's calls are priced for its own model
-            require_price(budget, fallback.model, agent=name)
         labels, chosen = parse_model_candidates(model_candidates, provider)
         # The providers behind the candidates on another provider, by label.
         self._candidate_providers: dict[str, ModelProvider] = chosen
         #: The models ``<name>.model`` may choose, as its values (see :meth:`parameters`).
         self.model_candidates: list[str] = labels
-        for label in labels:  # as for the fallbacks: any of them may answer a run
-            require_price(budget, self._resolve_model(label)[1], agent=name)
-        # Sub-agents spend against it too, on any model they can answer with or be tuned to.
-        for model in models_below(toolbox.values(), candidates=True):
-            require_price(budget, model, agent=name)
+        #: The :class:`Router`, each route's model named as ``<name>.model`` would name it.
+        self.router: Router | None = settle_routes(router, provider, chosen)
+        #: The :class:`Ask` questions about each tool call.
+        self.ask: tuple[Ask, ...] = as_asks(ask)
+        # Fails closed: any of them may answer, be tuned to or decide, a sub-agent's included.
+        for asked in models_of([self], candidates=True):
+            require_price(budget, asked, agent=name)
         self.max_tool_result_chars = max_tool_result_chars
         self.max_pause_turns = max_pause_turns
         self.on_block = on_block
@@ -411,16 +440,17 @@ class Agent:
         if tuned is None:
             return
         self.tuned_config = apply_tuned(self, tuned)
-        require_price(self.budget, self.settings.get("model") or self.model_id, agent=self.name)
-        for model in models_below(self.toolbox.values()):
+        for model in models_of([self]):
             require_price(self.budget, model, agent=self.name)
 
     def __repr__(self) -> str:
         skills = f", skills={[s.name for s in self.skills]!r}" if self.skills else ""
         servers = f", mcp={[s.name for s in self.mcp_servers]!r}" if self.mcp_servers else ""
+        found = [s.name for s in (*self.tool_sources, *self.skill_sources)]
+        sources = f", sources={found!r}" if found else ""
         return (
             f"Agent(name={self.name!r}, model={self.model_id!r}, "
-            f"tools={[t.name for t in self.tools]!r}{skills}{servers})"
+            f"tools={[t.name for t in self.tools]!r}{skills}{servers}{sources})"
         )
 
     # -- running ----------------------------------------------------------------
@@ -431,6 +461,7 @@ class Agent:
         *,
         history: Iterable[Message | Mapping[str, Any]] = (),
         deps: Any = None,
+        dry_run: bool = False,
     ) -> RunResult:
         """Run the agent on ``input_data`` and wait for the result.
 
@@ -449,6 +480,16 @@ class Agent:
                 :class:`~adapt_agent.harness.run_context.RunContext`, to hooks
                 and to the ``instructions``. They are never copied and never
                 recorded.
+            dry_run: Run the model and the gate, but no tool. Each call that
+                would have run is answered with a note saying it did not, and
+                listed in :attr:`RunResult.planned
+                <adapt_agent.harness.result.RunResult.planned>`; nobody is
+                asked to approve anything. Tools made with ``read_only=True``
+                run, and a sub-agent's run is a dry run too. Hooks and context
+                providers still run, and can read ``ctx.dry_run``. Nothing is
+                written to the run log or the checkpoint store. It shows what
+                the agent would try first, not what it would do with real
+                results.
 
         Raises:
             SecurityBlockedError: The gate blocked the input or the final
@@ -458,7 +499,9 @@ class Agent:
         """
         previous = messages_from_dicts(history)
         return run_to_completion(
-            lambda: loop.run(self, input_data, previous, sync_model=True, deps=deps)
+            lambda: loop.run(
+                self, input_data, previous, sync_model=True, deps=deps, dry_run=dry_run
+            )
         )
 
     async def arun(
@@ -467,10 +510,16 @@ class Agent:
         *,
         history: Iterable[Message | Mapping[str, Any]] = (),
         deps: Any = None,
+        dry_run: bool = False,
     ) -> RunResult:
         """Async twin of :meth:`run`, using the provider's async client."""
         return await loop.run(
-            self, input_data, messages_from_dicts(history), sync_model=False, deps=deps
+            self,
+            input_data,
+            messages_from_dicts(history),
+            sync_model=False,
+            deps=deps,
+            dry_run=dry_run,
         )
 
     def astream(
@@ -479,6 +528,7 @@ class Agent:
         *,
         history: Iterable[Message | Mapping[str, Any]] = (),
         deps: Any = None,
+        dry_run: bool = False,
     ) -> AsyncGenerator[Event, None]:
         """Run the agent, yielding events as the run goes::
 
@@ -492,20 +542,26 @@ class Agent:
         :class:`~adapt_agent.harness.result.RunResult`, less what the gate
         kept from view (a session keeps the full record). Leaving the loop early
         cancels the run. Errors are raised from the loop, as :meth:`arun`
-        raises them. ``history`` and ``deps`` are as for :meth:`run`.
+        raises them. ``history``, ``deps`` and ``dry_run`` are as for
+        :meth:`run`; a dry run's calls get a ``ToolFinished`` with no
+        ``ToolStarted``, as nothing started.
 
         A run that can pause (``approve=DEFER``, or a deferred tool, in the
         agent or in a sub-agent below it) streams only with a
         :attr:`checkpoints` store: the paused result a stream yields carries
         no checkpoint, which holds what the gate kept from view, so
         :meth:`resume` finds the paused state in the store by the run's id. A
-        call that waits gets no ``ToolFinished`` in that stream.
+        call that waits gets no ``ToolFinished`` in that stream. A dry run
+        never pauses, so it needs no store.
 
         Raises:
             ValueError: The agent can pause and has no checkpoint store.
         """
-        self._check_streamable()
-        return loop.stream(self, input_data, messages_from_dicts(history), deps=deps)
+        if not dry_run:
+            self._check_streamable()
+        return loop.stream(
+            self, input_data, messages_from_dicts(history), deps=deps, dry_run=dry_run
+        )
 
     def astream_resume(
         self,
@@ -714,7 +770,9 @@ class Agent:
     def run_tools(self) -> list[Tool]:
         """The tools offered in a run: :attr:`tools` (never a pooled tool not
         switched on), and ``load_skill`` when the agent has skills. The tools
-        of :meth:`run_servers` join them at the run's start."""
+        of :meth:`run_servers` and of the :attr:`tool_sources` join them at the
+        run's start, as does ``load_skill`` when a run finds skills in the
+        :attr:`skill_sources`."""
         return [*self.tools, skill_tool(self.skills)] if self.skills else list(self.tools)
 
     def run_servers(self) -> list[MCPServer]:
@@ -724,10 +782,13 @@ class Agent:
 
     def run_tool_names(self) -> list[str]:
         """The names of the tools a run may offer, as known before it starts:
-        those of :meth:`run_tools`, then each allowlisted MCP tool of
-        :meth:`run_servers`. A server with no allowlist adds its tools only
-        when they load."""
+        those of :meth:`run_tools`, then ``load_skill`` for an agent whose
+        runs only find skills, then each allowlisted MCP tool of
+        :meth:`run_servers`. A server with no allowlist, or another source,
+        adds its tools only when they load."""
         names = [t.name for t in self.run_tools()]
+        if self.skill_sources and LOAD_SKILL not in names:
+            names.append(LOAD_SKILL)
         for server in self.run_servers():
             names.extend(
                 name
@@ -736,14 +797,15 @@ class Agent:
             )
         return names
 
-    def system_text(self) -> str | None:
-        """The system prompt sent: :attr:`system_prompt`, the skills section,
-        and a text block of examples. A run adds the text :attr:`instructions`
-        returns for it after all of these, then the text of each of the
+    def system_text(self, found: Sequence[Skill] = ()) -> str | None:
+        """The system prompt sent: :attr:`system_prompt`, the skills section
+        (with those a run ``found`` in the :attr:`skill_sources`), and a text
+        block of examples. A run adds the text :attr:`instructions` returns for
+        it after all of these, then the text of each of the
         :attr:`context_providers`."""
         parts = [self.system_prompt] if self.system_prompt else []
-        if self.skills:
-            parts.append(skills_prompt(self.skills))
+        if self.skills or found:
+            parts.append(skills_prompt([*self.skills, *found]))
         if isinstance(self.few_shot, str) and self.few_shot.strip():
             parts.append(self.few_shot)
         return "\n\n".join(parts) or None
@@ -827,6 +889,8 @@ class Agent:
         max_cost: float | None = None,
         constraints: Mapping[str, Any] | None = None,
         allow_small_sample: bool = False,
+        objective: Literal["score", "cost"] = "score",
+        margin: float = 0.02,
         out: str | os.PathLike[str] | None = None,
         deps: Any = None,
         run_log: RunLog | str | os.PathLike[str] | None = None,
@@ -878,6 +942,13 @@ class Agent:
             allow_small_sample: Keep a change on its point estimate when the
                 rows are too few for any test to be significant. ``False`` (the
                 default) keeps only significant gains.
+            objective: ``"score"`` (the default) keeps a change whose score is
+                significantly better. ``"cost"`` keeps one that is cheaper to
+                run, when the same test shows its score is not worse than the
+                untuned agent's by more than ``margin``: the way to tune a
+                ``router``, whose gain is the price. It needs known prices, as
+                ``max_cost`` does.
+            margin: With ``objective="cost"``, the most the mean score may lose.
             out: Where to write the tuned config (``.yaml``, or ``.json``). It
                 is written whether or not anything was kept, with the run's
                 scores in its header.
@@ -911,6 +982,8 @@ class Agent:
             max_cost=max_cost,
             constraints=constraints,
             allow_small_sample=allow_small_sample,
+            objective=objective,
+            margin=margin,
             out=out,
             deps=deps,
             run_log=run_log,
@@ -948,10 +1021,16 @@ class Agent:
           :class:`~adapt_agent.harness.context.Summarize` policy is set;
         * ``<name>.context.max_tool_result_chars``, from a quarter of the
           limit to twice it, when ``max_tool_result_chars`` is set;
+        * ``<name>.router.min_confidence``, and for each route
+          ``<name>.router.<route>.description``, ``.model`` (one of
+          ``model_candidates``, or its own; not with ``every="turn"``) and
+          ``.effort`` (if its model takes one), when the agent has a ``router``;
         * ``<name>.<provider>.*`` for each of the ``context_providers``: the
           settings its :meth:`~adapt_agent.harness.context_providers.ContextProvider.parameters`
           declares, bound to the provider's own fields (its tools'
           descriptions are among the tools' above);
+        * ``<name>.dotfetch.limit`` and ``<name>.dotfetch.threshold`` when the
+          agent has a :class:`~adapt_agent.harness.dotfetch.DotFetchTools`;
         * ``<name>.agent.<child>.*`` for each sub-agent (see :meth:`as_tool`):
           the child's own parameters, bound to the child's fields, so one
           search tunes both.
@@ -1043,8 +1122,11 @@ class Agent:
                     f"{name}.context.max_tool_result_chars", self.max_tool_result_chars
                 )
             )
+        params.extend(router_parameters(self, f"{name}.router"))
         for context_provider in self.context_providers:
             params.extend(context_provider.parameters(f"{name}.{context_provider.name}"))
+        for source in self.tool_sources:
+            params.extend(source.parameters(f"{name}.{source.name}"))
         for child in sub_agents(self.toolbox.values()):
             params.extend(child_parameters(child, f"{name}.agent.{child.name}"))
         for param in params:
@@ -1412,25 +1494,26 @@ def output_checks(
 
 
 def collect_tools(
-    tools: Iterable[Tool | MCPServer | Callable[..., Any]],
+    tools: Iterable[Tool | ToolSource | Callable[..., Any]],
     providers: Iterable[ContextProvider],
     *,
     typed: bool,
-) -> tuple[dict[str, Tool], dict[str, MCPServer]]:
+) -> tuple[dict[str, Tool], list[ToolSource]]:
     """The agent's own copies of ``tools`` and of the context providers'
-    tools, by name, and the MCP servers among ``tools``, by name.
+    tools, by name, and the sources of tools (MCP servers, say) among
+    ``tools``.
 
-    Two tools, or two servers, with one name are refused, and so is an Agent
+    Two tools, or two sources, with one name are refused, and so is an Agent
     (its :meth:`~Agent.as_tool` is the tool). For a ``typed`` answer, so is
     a tool named as the tool the answer is given through.
     """
     toolbox: dict[str, Tool] = {}
-    servers: dict[str, MCPServer] = {}
+    sources: dict[str, ToolSource] = {}
     for item in tools:
-        if isinstance(item, MCPServer):
-            if item.name in servers:
-                raise ValueError(f"two MCP servers are named {item.name!r}")
-            servers[item.name] = item
+        if isinstance(item, ToolSource):
+            if item.prefix in sources:
+                raise ValueError(f"two {item.kind}s are named {item.name!r}")
+            sources[item.prefix] = item
         elif isinstance(item, Agent):
             raise TypeError(
                 f"agent {item.name!r} is an Agent, not a tool; pass {item.name}.as_tool() "
@@ -1445,7 +1528,24 @@ def collect_tools(
             f"a tool is named {FINAL_RESULT!r}, the name of the tool a typed answer is given "
             "through"
         )
-    return toolbox, servers
+    return toolbox, list(sources.values())
+
+
+def own_sources(
+    sources: Iterable[ToolSource], providers: Iterable[ContextProvider]
+) -> tuple[ToolSource, ...]:
+    """The agent's own copies of the ``sources`` other than its MCP servers,
+    so tuning one agent's leaves another's alone. One named as a context
+    provider is refused, since their parameters would share names."""
+    own = [copy.copy(source) for source in sources if not isinstance(source, MCPServer)]
+    taken = {provider.name for provider in providers}
+    for source in own:
+        if source.name in taken:
+            raise ValueError(
+                f"a context provider cannot be named {source.name!r}: the agent has parameters "
+                "of its own under that name"
+            )
+    return tuple(own)
 
 
 def add_copy(toolbox: dict[str, Tool], item: Tool) -> None:
@@ -1494,6 +1594,27 @@ def parse_model_candidates(
         for value, provider in entries
     ]
     return unique(labels), providers
+
+
+def settle_routes(
+    router: Router | None, home: ModelProvider, providers: dict[str, ModelProvider]
+) -> Router | None:
+    """``router``, with each route's model as a ``<name>.model`` value. The
+    provider behind one on another provider joins ``providers``, which
+    :meth:`Agent._resolve_model` reads."""
+    if router is None:
+        return None
+    routes = []
+    for route in router.routes:
+        if route.model is not None:
+            (label,), found = parse_model_candidates(route.model, home)
+            known = providers.get(label)
+            if known not in (None, route.model) and isinstance(route.model, ModelProvider):
+                raise ValueError(f"route {route.name!r} and another model are both {label!r}")
+            providers.update({name: found[name] for name in found if name not in providers})
+            route = dataclasses.replace(route, model=label)
+        routes.append(route)
+    return dataclasses.replace(router, routes=routes)
 
 
 def home_model(item: Any, home: ModelProvider) -> str | None:

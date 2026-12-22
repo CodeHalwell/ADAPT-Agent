@@ -57,6 +57,7 @@ from adapt_agent.optimization.providers import (
     ModelProvider,
     OllamaProvider,
     OpenAIProvider,
+    OpenAIResponsesProvider,
     OpenRouterProvider,
     TogetherProvider,
 )
@@ -132,6 +133,13 @@ class OpenAIJudge(ProviderJudge):
     """LLM judge backed by OpenAI."""
 
     provider_cls = OpenAIProvider
+    default_model = OPENAI_DEFAULT_MODEL
+
+
+class OpenAIResponsesJudge(ProviderJudge):
+    """LLM judge backed by OpenAI's Responses API."""
+
+    provider_cls = OpenAIResponsesProvider
     default_model = OPENAI_DEFAULT_MODEL
 
 
@@ -214,6 +222,7 @@ JUDGE_REGISTRY: dict[str, type[ProviderJudge]] = {
     "anthropic": ClaudeJudge,
     "claude": ClaudeJudge,
     "openai": OpenAIJudge,
+    "openai_responses": OpenAIResponsesJudge,
     "azure_openai": AzureOpenAIJudge,
     "gemini": GeminiJudge,
     "google": GeminiJudge,
@@ -249,6 +258,7 @@ __all__ = [
     "ClaudeJudge",
     "AnthropicJudge",
     "OpenAIJudge",
+    "OpenAIResponsesJudge",
     "AzureOpenAIJudge",
     "GeminiJudge",
     "GoogleJudge",

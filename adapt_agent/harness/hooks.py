@@ -174,6 +174,9 @@ class HookContext:
         usage: The tokens the run has spent so far, as its budget counts them
             (its sub-agents' included): a copy, so changing it changes nothing.
         cost_usd: What they cost so far, or ``None`` when a price is not known.
+        dry_run: Whether this is a dry run, whose tools do not run (see
+            :meth:`Agent.run <adapt_agent.harness.Agent.run>`): a hook that
+            writes something should not.
     """
 
     agent: str
@@ -183,6 +186,7 @@ class HookContext:
     deps: Any = dataclasses.field(default=None, repr=False)
     usage: TokenUsage = dataclasses.field(default_factory=TokenUsage)
     cost_usd: float | None = None
+    dry_run: bool = False
 
 
 @dataclasses.dataclass(frozen=True)

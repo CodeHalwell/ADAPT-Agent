@@ -72,12 +72,12 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: "pip"
-      # The `mcp` extra too, so the harness's MCP tests start a real server
-      # here rather than skipping.
+      # The `mcp` and `dotfetch` extras too, so the harness's tests of them run
+      # against the real packages here rather than skipping.
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,mcp]"
+          pip install -e ".[dev,mcp,dotfetch]"
       - name: Run tests
         run: pytest --cov=adapt_agent --cov-report=xml --cov-report=term-missing --cov-fail-under=85
       # The headline figure where a reviewer looks first, without opening logs.
@@ -144,7 +144,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,judges,mcp]" mistralai cohere boto3 huggingface_hub
+          pip install -e ".[dev,judges,mcp,system-one]" mistralai cohere boto3 huggingface_hub
       - name: Provider contract tests
         run: >-
           pytest --no-cov -rs
@@ -152,6 +152,7 @@ jobs:
           tests/test_provider_respond_mistral_cohere.py
           tests/test_provider_respond_bedrock_hf.py
           tests/test_optimize_providers.py
+          tests/test_harness_decisions.py
 
   # Known vulnerabilities in what `pip install adapt-agent` pulls in. Only the
   # runtime dependencies are audited: an advisory against a lint tool is not a
@@ -285,7 +286,7 @@ jobs:
   # can take half as long again, so the limit leaves room for one.
   mutation:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

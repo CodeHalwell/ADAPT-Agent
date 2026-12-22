@@ -98,6 +98,11 @@ class ToolDefinitionError(TypeError):
     """A function cannot be turned into a tool (an unsupported type hint, say)."""
 
 
+class ToolFailed(Exception):
+    """A tool's failure in the harness's own words, which the model is shown
+    as they are; of any other error, only its class. Internal."""
+
+
 @dataclasses.dataclass(eq=False)
 class Tool:
     """A function the model may call.
@@ -138,6 +143,12 @@ class Tool:
             result, which the gate's result check screens like any other (see
             :mod:`adapt_agent.harness.resume`). ``fn``'s signature still gives
             the schema.
+        needs_approval: Every call to the tool needs a person's approval, as
+            if the gate's ``ToolPolicy(require_approval=)`` named it. It can
+            only tighten the gate: a call the gate refuses is still refused.
+        read_only: The tool changes nothing, so a dry run
+            (``agent.run(..., dry_run=True)``) runs it for real. Any other
+            tool is not run in one.
         validation_schema: The schema arguments are checked against, when it
             differs from ``input_schema`` (a strict tool accepts omitted
             optional arguments).
@@ -153,25 +164,12 @@ class Tool:
     untrusted: bool = False
     enabled: bool = True
     deferred: bool = False
+    needs_approval: bool = False
+    read_only: bool = False
     validation_schema: dict[str, Any] | None = dataclasses.field(default=None, repr=False)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.name, str) or not _TOOL_NAME.match(self.name):
-            raise ToolDefinitionError(
-                f"tool name {self.name!r} must be 1-64 letters, digits, '_' or '-'"
-            )
-        if self.timeout is not None and (
-            isinstance(self.timeout, bool)
-            or not isinstance(self.timeout, (int, float))
-            or not self.timeout > 0
-        ):
-            raise ToolDefinitionError(f"timeout must be a positive number, not {self.timeout!r}")
-        if not isinstance(self.enabled, bool):
-            raise ToolDefinitionError(f"enabled must be True or False, not {self.enabled!r}")
-        if not isinstance(self.deferred, bool):
-            raise ToolDefinitionError(f"deferred must be True or False, not {self.deferred!r}")
-        if not isinstance(self.input_schema, Mapping):
-            raise ToolDefinitionError("input_schema must be a JSON Schema object (a mapping)")
+        self._check_options()
         self.input_schema = dict(self.input_schema)
         params = signature_params(self.fn)
         #: The parameters the run's context fills in; never arguments.
@@ -188,6 +186,26 @@ class Tool:
                     f"tool {self.name!r}: {listed[0]!r} is filled in with the run's context, "
                     "so it cannot also be an argument in the schema"
                 )
+
+    def _check_options(self) -> None:
+        """Refuse a name, timeout, flag or schema that is not of its kind."""
+        if not isinstance(self.name, str) or not _TOOL_NAME.match(self.name):
+            raise ToolDefinitionError(
+                f"tool name {self.name!r} must be 1-64 letters, digits, '_' or '-'"
+            )
+        if self.timeout is not None and (
+            isinstance(self.timeout, bool)
+            or not isinstance(self.timeout, (int, float))
+            or not self.timeout > 0
+        ):
+            raise ToolDefinitionError(f"timeout must be a positive number, not {self.timeout!r}")
+        for flag in ("enabled", "deferred", "needs_approval", "read_only"):
+            if not isinstance(getattr(self, flag), bool):
+                raise ToolDefinitionError(
+                    f"{flag} must be True or False, not {getattr(self, flag)!r}"
+                )
+        if not isinstance(self.input_schema, Mapping):
+            raise ToolDefinitionError("input_schema must be a JSON Schema object (a mapping)")
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         return self.fn(*args, **kwargs)
@@ -291,6 +309,8 @@ def tool(
     untrusted: bool = False,
     enabled: bool = True,
     deferred: bool = False,
+    needs_approval: bool = False,
+    read_only: bool = False,
 ) -> Callable[[_F], Tool]: ...
 
 
@@ -306,6 +326,8 @@ def tool(
     untrusted: bool = False,
     enabled: bool = True,
     deferred: bool = False,
+    needs_approval: bool = False,
+    read_only: bool = False,
 ) -> Tool | Callable[[Callable[..., Any]], Tool]:
     """Turn a function into a :class:`Tool`, as ``@tool`` or ``@tool(...)``.
 
@@ -322,6 +344,10 @@ def tool(
             for an agent's tool pool.
         deferred: See :class:`Tool`. ``@tool(deferred=True)`` declares a tool
             a person, or a job elsewhere, answers.
+        needs_approval: See :class:`Tool`. ``@tool(needs_approval=True)``
+            declares a tool a person signs off, whatever the gate says.
+        read_only: See :class:`Tool`. ``@tool(read_only=True)`` declares a tool
+            a dry run may run.
 
     Raises:
         ToolDefinitionError: A parameter's type hint has no JSON Schema form,
@@ -352,6 +378,8 @@ def tool(
             untrusted=untrusted,
             enabled=enabled,
             deferred=deferred,
+            needs_approval=needs_approval,
+            read_only=read_only,
         )
 
     return build(fn) if fn is not None else build
@@ -1206,6 +1234,7 @@ def structure_to_jsonable(value: Any, depth: int) -> Any:
 __all__ = [
     "Tool",
     "ToolDefinitionError",
+    "ToolFailed",
     "as_tool",
     "function_schema",
     "render_result",

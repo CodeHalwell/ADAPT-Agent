@@ -522,6 +522,47 @@ def test_approvers(approve: Any, runs: bool) -> None:
     assert result.decisions[0].approved is runs
 
 
+@pytest.mark.parametrize("block_on_violation", [True, False])
+@pytest.mark.parametrize("approves", [True, False])
+def test_a_tool_can_need_approval_whatever_the_gate_says(
+    approves: bool, block_on_violation: bool
+) -> None:
+    sent: list[str] = []
+
+    @tool(needs_approval=True)
+    def send(text: str) -> str:
+        """Send a message."""
+        sent.append(text)
+        return "sent"
+
+    agent = Agent(
+        model=ScriptedProvider([tool_calls(("send", {"text": "hi"})), reply("Done.")]),
+        tools=[send],
+        gate=GovernanceGate(block_on_violation=block_on_violation),
+        approve=lambda decision, call: approves,
+    )
+    verdict = agent.run("Say hi").decisions[0]
+    assert verdict.action == "ask" and verdict.approved is approves
+    assert verdict.threats == ("tool:approval:send",)
+    assert sent == (["hi"] if approves else [])
+
+
+def test_a_tools_needs_approval_never_loosens_the_gate() -> None:
+    @tool(needs_approval=True)
+    def send(text: str) -> str:
+        """Send a message."""
+        raise AssertionError("refused by the gate")
+
+    agent = Agent(
+        model=ScriptedProvider([tool_calls(("send", {"text": "hi"})), reply("Oh.")]),
+        tools=[send],
+        gate=GovernanceGate(tool_policy=ToolPolicy(deny=["send"])),
+        approve=lambda decision, call: pytest.fail("a refused call is not put to anyone"),
+    )
+    verdict = agent.run("Say hi").decisions[0]
+    assert verdict.action == "block" and verdict.threats == ("tool:denied:send",)
+
+
 def test_an_async_approver_sees_the_decision_and_the_call() -> None:
     seen: list[Any] = []
 

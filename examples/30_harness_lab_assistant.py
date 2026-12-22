@@ -9,6 +9,7 @@ stock. It puts together what the other harness examples show one at a time:
 - a streamed conversation kept in an SQLite database, with memory;
 - limits on turns and tokens;
 - a trace for each run, and a run log to tune from later;
+- a dry run, which lists what the agent would do and does none of it;
 - an evaluation of the same agent, on its answers and its tool calls.
 
 Run it as it is and a script plays the model::
@@ -66,7 +67,7 @@ class Lab:
     orders: list[str] = field(default_factory=list)
 
 
-@tool(parallel_safe=True)
+@tool(parallel_safe=True, read_only=True)
 def find_chemical(ctx: RunContext[Lab], name: str) -> str:
     """How much of a chemical the lab holds. Call this before ordering any.
 
@@ -76,7 +77,7 @@ def find_chemical(ctx: RunContext[Lab], name: str) -> str:
     return f"{ctx.deps.litres.get(name, 0):g} litres of {name}"
 
 
-@tool(untrusted=True)
+@tool(untrusted=True, read_only=True)
 def safety_sheet(name: str) -> str:
     """The supplier's safety sheet for a chemical."""
     return SAFETY_SHEETS.get(name, "No safety sheet found.")
@@ -198,6 +199,23 @@ async def scripted_chat(folder: Path) -> None:
     print(f"runs logged: {len(log.read_text(encoding='utf-8').splitlines())}")
 
 
+def rehearse() -> None:
+    """A dry run: reading tools run, and the rest are listed instead."""
+    model = ScriptedProvider(
+        [
+            tool_calls(("find_chemical", {"name": "acetone"})),
+            tool_calls(("order_chemical", {"name": "acetone", "litres": 5})),
+            reply("I would order 5 litres of acetone, once somebody approves it."),
+        ]
+    )
+    lab = Lab(chemist="priya")
+    result = lab_assistant(model, small_orders).run("Top up the acetone.", deps=lab, dry_run=True)
+    print(f"\ndry run: {result.output}")
+    for call in result.planned:
+        print(f"  would call {call.name} {call.arguments} ({call.kind})")
+    print(f"  orders placed: {lab.orders}")
+
+
 def evaluate() -> None:
     """Score the agent on its answer and on whether it checked the stock."""
     model = ScriptedProvider(
@@ -231,6 +249,7 @@ def main() -> None:
         return
     with tempfile.TemporaryDirectory() as folder:
         asyncio.run(scripted_chat(Path(folder)))
+    rehearse()
     evaluate()
 
 

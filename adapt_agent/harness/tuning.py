@@ -46,7 +46,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
 from adapt_agent.harness.runlog import RunLog
-from adapt_agent.harness.subagents import below, models_below
+from adapt_agent.harness.subagents import below, models_of
 from adapt_agent.optimization.pricing import model_price
 
 if TYPE_CHECKING:
@@ -145,6 +145,7 @@ class TuningReport:
             f"  score: {result.baseline_score:.4f} -> {result.best_score:.4f} "
             f"(significant={result.significant}, p={p_value}, n_rows={result.n_rows}, "
             f"basis={result.significance_basis or 'none'})",
+            *cost_lines(result),
             f"  kept: {', '.join(sorted(result.best_config)) or 'nothing'}",
         ]
         if result.rejected_config:
@@ -169,6 +170,19 @@ class TuningReport:
             shown = f"{value:.4g}" if isinstance(value, (int, float)) else value
             lines.append(f"  run metrics: {item.get('suggestion')} ({item.get('metric')}={shown})")
         return "\n".join(lines)
+
+
+def cost_lines(result: OptimizationResult) -> list[str]:
+    """What a run costs before and after, for a search for a lower cost."""
+    from adapt_agent.optimization.optimizers import fmt_change
+
+    if result.objective != "cost":
+        return []
+    line = f"  cost per run: {fmt_change(result.baseline_cost, result.best_cost)}"
+    if result.validation_cost is not None:
+        held_out = fmt_change(result.validation_baseline_cost, result.validation_cost)
+        line += f"; held out: {held_out}"
+    return [f"{line}, for a score within {result.margin:g}"]
 
 
 def tuning_target(agent: Agent | Composition, *, deps: Any = None) -> OptimizableAgent:
@@ -252,6 +266,8 @@ def optimize(
     max_cost: float | None,
     constraints: Mapping[str, Any] | None,
     allow_small_sample: bool,
+    objective: str,
+    margin: float,
     out: str | os.PathLike[str] | None,
     deps: Any,
     run_log: RunLog | str | os.PathLike[str] | None,
@@ -270,7 +286,7 @@ def optimize(
     from adapt_agent.optimization.evaluation import EvaluationHarness
     from adapt_agent.optimization.optimizers import make_default_optimizer
 
-    require_prices(agent, max_cost=max_cost, constraints=constraints)
+    require_prices(agent, max_cost=max_cost, constraints=constraints, objective=objective)
     data = coerce_dataset(dataset, input_key=None, expected_key=None)
     held_out = (
         None
@@ -297,6 +313,8 @@ def optimize(
         max_evals=max_evals,
         max_cost=max_cost,
         allow_small_sample=allow_small_sample,
+        objective=objective,
+        margin=margin,
         **options,
     )
     target = tuning_target(agent, deps=deps)
@@ -321,26 +339,30 @@ def require_prices(
     *,
     max_cost: float | None,
     constraints: Mapping[str, Any] | None,
+    objective: str = "score",
 ) -> None:
-    """Refuse a cost limit on a search when a model that can answer has no
-    known price.
+    """Refuse a cost limit on a search, or a search for a lower cost, when a
+    model that can answer has no known price.
 
     ``max_cost`` counts the cost each run reports, and a run on a model with
     no price reports none, so the search could spend past the limit; a
-    ``"cost"`` constraint could not be checked. The models are the one the
-    agent asks for, every candidate of its ``<name>.model`` parameter (the
-    search may switch to any of them) and each fallback's, and the same for
+    ``"cost"`` constraint could not be checked, nor two costs compared. The
+    models are the one the agent asks for, every candidate of its
+    ``<name>.model`` parameter (the search may switch to any of them), each
+    fallback's and route's, and the decision models it asks, and the same for
     each of its sub-agents, whose spend its runs count; for a composition,
     the same for each of its agents.
     """
     from adapt_agent.harness.composition import Composition
 
     costed = sorted(name for name in (constraints or {}) if name in _COST_MEASURES)
-    if max_cost is None and not costed:
+    if max_cost is None and not costed and objective != "cost":
         return
     missing = [model for model in answering_models(agent) if not priced(model)]
     if missing:
-        limit = "max_cost" if max_cost is not None else f"the {costed[0]!r} constraint"
+        limit = "max_cost" if max_cost is not None else "objective='cost'"
+        if max_cost is None and costed:
+            limit = f"the {costed[0]!r} constraint"
         what = "composition" if isinstance(agent, Composition) else "agent"
         raise ValueError(
             f"{what} {agent.name!r} is to be tuned under {limit}, but no price is known for "
@@ -359,9 +381,8 @@ def answering_models(agent: Agent | Composition) -> list[str]:
     for param in agent.parameters():
         if param.name == f"{agent.name}.model":
             models.extend(str(m) for m in param.candidates or () if m is not None)
-    models.extend(fallback.model for fallback in agent.fallbacks)
-    # Each sub-agent's, at any depth: its model, fallbacks and model candidates.
-    models.extend(models_below(agent.toolbox.values(), candidates=True))
+    # Its fallbacks', routes' and decision models, and each sub-agent's, at any depth.
+    models.extend(models_of([agent], candidates=True))
     return list(dict.fromkeys(m for m in models if m))
 
 

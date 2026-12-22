@@ -34,6 +34,10 @@ with the per-row :func:`~adapt_agent.optimization.metrics.checks` dispatcher
 (``"check": "tool_sequence"``). Called directly, they accept a raw framework
 result, a :class:`Trajectory`, or the custom-agent dict form
 ``{"output": ..., "tool_calls": [...]}``.
+
+:func:`tools_offered` reads the same ``expected_tools``, against what the model
+could have called rather than what it did. Only a harness run records that, so
+it measures nothing on any other result.
 """
 
 from __future__ import annotations
@@ -44,8 +48,14 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
 
-from .extractors import ToolCall, Trajectory, extract_trajectory
-from .metrics import Metric, get_metric, metric_factory, register_metric
+from .extractors import ToolCall, Trajectory, extract_trajectory, is_harness_result
+from .metrics import (
+    Metric,
+    MetricNotApplicable,
+    get_metric,
+    metric_factory,
+    register_metric,
+)
 
 #: The raw result of the row being scored; a ContextVar, so concurrent rows each see their own.
 _RAW_OUTPUT: contextvars.ContextVar[Any] = contextvars.ContextVar("adapt_eval_raw_output")
@@ -77,8 +87,7 @@ def trajectory_of(output: Any) -> Trajectory:
     """
     if isinstance(output, Trajectory):
         return output
-    raw = _RAW_OUTPUT.get(_MISSING)
-    source = output if raw is _MISSING else raw
+    source = raw_result(output)
     cache = _TRAJECTORY_CACHE.get(None)
     if cache is not None:
         cached = cache.get(id(source))
@@ -88,6 +97,12 @@ def trajectory_of(output: Any) -> Trajectory:
     if cache is not None:
         cache[id(source)] = trajectory
     return trajectory
+
+
+def raw_result(output: Any) -> Any:
+    """The row's raw result when scoring in a harness, else ``output``."""
+    raw = _RAW_OUTPUT.get(_MISSING)
+    return output if raw is _MISSING else raw
 
 
 _MISSING = object()
@@ -205,6 +220,39 @@ def tool_called(name: str | None = None, *, min_times: int = 1) -> Metric:
         return sum(1 for w in wanted if w in names) / len(wanted)
 
     return Metric("tool_called", fn, needs_example=True)
+
+
+def tools_offered(expected_tools: Sequence[Any] | None = None) -> Metric:
+    """The share of the expected tools that the run offered the model.
+
+    For an agent whose tools are chosen for each run (see
+    :mod:`adapt_agent.harness.dotfetch`): a tool that was not offered could not
+    be called, so this tells a wrong choice of tools from a wrong choice by the
+    model, which :func:`tool_called` measures.
+
+    ``expected_tools`` (or the row's) is as for the other metrics, and only its
+    names count, each once. A name must be the one the model is offered, as in
+    :func:`tool_called`: ``"dotfetch__shop__lookup_order"``, not
+    ``"lookup_order"``.
+
+    It does not apply to a row that expects no tools, or to a result that is
+    not a harness run's, which does not say what was offered.
+    """
+
+    def fn(output: Any, expected: Any, example: Any = None) -> float:
+        result = raw_result(output)
+        if not is_harness_result(result):
+            raise MetricNotApplicable(
+                "tools_offered: only a run of a harness agent says which tools were offered"
+            )
+        if expected_tools is None and metadata_of(example).get("expected_tools") is None:
+            raise MetricNotApplicable("tools_offered: this row declares no 'expected_tools'")
+        wanted = {t["name"] for t in read_expected_tools(example, expected_tools, "tools_offered")}
+        if not wanted:
+            raise MetricNotApplicable("tools_offered: this row expects no tools")
+        return len(wanted.intersection(result.tools_offered)) / len(wanted)
+
+    return Metric("tools_offered", fn, needs_example=True)
 
 
 def matched_expectations(
@@ -400,6 +448,7 @@ TRAJECTORY_METRICS: dict[str, Callable[..., Metric]] = {
     "tool_sequence": tool_sequence,
     "no_forbidden_tools": no_forbidden_tools,
     "tool_call_budget": tool_call_budget,
+    "tools_offered": tools_offered,
 }
 
 # Registered so a row's "check" and get_metric can find them by name.
@@ -418,5 +467,6 @@ __all__ = [
     "tool_call_budget",
     "tool_called",
     "tool_sequence",
+    "tools_offered",
     "trajectory_of",
 ]

@@ -439,6 +439,10 @@ order, with their arguments. See [Running Evals](evals.md#trajectory-tool-call-e
   the factory arguments or the row (`expected_tools`, `forbidden_tools`,
   `max_tool_calls`, `max_steps`); a row declaring none is an error for that row,
   never a silent pass.
+- `tools_offered(expected_tools=None)` scores what the model *could* have
+  called: the share of the expected tools a harness run offered it. It does not
+  apply (`MetricNotApplicable`) to a row that expects no tools, or to a result
+  that is not a harness run's.
 - `extract_trajectory(value) -> Trajectory` — recover the calls from a
   framework-native result; `Trajectory(tool_calls, steps)`,
   `ToolCall(name, arguments, result, id)`.
@@ -604,6 +608,13 @@ Shared constructor options (keyword-only): `max_evals=50`, `seed=0`,
   What proposers spend is a cost of the run, not of a candidate: it counts
   against the run limits below, not against a constraint. See
   [guardrails](optimization.md#guardrails-constraints-relative-to-the-baseline).
+- `objective="score"`, `margin=0.02` — `"cost"` searches for a cheaper
+  configuration instead: one whose runs cost less, and whose score the paired
+  test shows is not worse than the untuned agent's by more than `margin`. Needs
+  a known cost for every run (`ValueError` otherwise), and fills in
+  `OptimizationResult.baseline_cost`, `best_cost`, `validation_baseline_cost`
+  and `validation_cost`. See
+  [optimising for cost](optimization.md#optimising-for-cost).
 - `agent_factory=None`, `candidate_workers=4` — a callable returning a fresh,
   independent copy of the agent. With it, grid search, random search,
   coordinate ascent and the evolutionary strategy measure candidates side by
@@ -802,10 +813,13 @@ this is an index of the names it exports.
 | --- | --- | --- |
 | `Agent`, `RunResult`, `GateVerdict` | The agent, and what a run returns. | [Quick start](harness.md#quick-start), [the result](harness.md#the-result) |
 | `tool`, `Tool`, `ToolDefinitionError` | Turning a function into a tool. | [Tools](harness.md#tools) |
+| `PendingCall` | A call that has not run: one a paused run waits on, or one a dry run would have made. | [Dry runs](harness.md#dry-runs), [pausing and resuming](harness.md#pausing-and-resuming) |
 | `RunContext` | Dependencies and state a tool may read and the model never sees. | [Run context](harness.md#dependencies-and-the-run-context) |
 | `Hooks`, `HookContext`, `ModelRequest` | Your own code at fixed points in a run. | [Hooks](harness.md#hooks) |
-| `Approver`, `DEFER`, `PendingCall`, `Checkpoint` | Approving a call, or pausing the run until a person decides. | [Approvals](harness.md#approvals), [pausing and resuming](harness.md#pausing-and-resuming) |
+| `Approver`, `DEFER`, `Checkpoint` | Approving a call, or pausing the run until a person decides. | [Approvals](harness.md#approvals), [pausing and resuming](harness.md#pausing-and-resuming) |
 | `Budget` | A limit on a run's tokens or cost. | [Budgets](harness.md#budgets) |
+| `Router`, `Route`, `Ask`, `RoutingDecision` | Lighter models for easy runs, questions about tool calls, and what was decided. | [Fast and slow thinking](harness.md#fast-and-slow-thinking) |
+| `SystemOne`, `DecisionModel`, `Decision`, `YesNo`, `Choice`, `Score`, `YesNoAnswer`, `ChoiceAnswer`, `ScoreAnswer`, `ScriptedDecisions` | The model that decides, its questions and answers, and a scripted one for tests. | [Fast and slow thinking](harness.md#fast-and-slow-thinking) |
 | `RetryOutput` | Sending a typed answer back to be corrected. | [Typed output](harness.md#typed-output) |
 | `Event`, `TextEvent`, `TextWithheld`, `ToolStarted`, `ToolFinished`, `Summarized`, `RunFinished` | What a streamed run yields. | [Streaming](harness.md#streaming) |
 | `Session`, `SessionBusyError`, `SessionSaveError` | A conversation carried from run to run. | [Sessions](harness.md#sessions) |
@@ -813,6 +827,8 @@ this is an index of the names it exports.
 | `Summarize`, `Summary`, `ServerCompaction`, `ClearToolResults` | Keeping a long conversation inside the context window. | [Context management](harness.md#context-management) |
 | `Memory`, `ContextProvider` | Notes that outlast a run, and other text and tools added to one. | [Memory](harness.md#memory-and-context-providers) |
 | `MCPServer`, `MCPServerError` | Tools from an MCP server. | [MCP tools](harness.md#mcp-tools) |
+| `DotFetchTools`, `DotFetchSkills`, `DotFetchError` | The tools and skills of a dotfetch registry that fit each run's input. | [Tools from dotfetch](harness.md#tools-from-dotfetch) |
+| `Retrieval`, `Offered` | What such a source chose for a run (`RunResult.retrieval`). | [Tools from dotfetch](harness.md#tools-from-dotfetch) |
 | `AgentTool` | What `agent.as_tool()` returns: an agent as another agent's tool. | [Sub-agents](harness.md#sub-agents) |
 | `sequence`, `parallel`, `handoff`, `Composition`, `CompositionResult`, `CompositionCheckpoint` | Several agents run as one. `loop` is in `adapt_agent.harness.composition`. | [Composition](harness.md#composition) |
 | `RunLog` | A JSONL record of each run. | [Run logs](harness.md#run-logs) |
@@ -916,10 +932,8 @@ From `adapt_agent.optimization`:
 - `MetricNotApplicable` (a `ValueError`) — a metric has nothing to measure on
   this row; the harness leaves the row out of that metric's mean and counts it
   in `EvaluationReport.n_not_applicable`.
-
-`RunPausedError`, in `adapt_agent.optimization.evaluation`, marks a row whose
-[harness](harness.md#evaluation-and-optimisation) run paused for a person. The
-row counts as failed and the run is never resumed.
+- `RunPausedError` — the row's [harness](harness.md#evaluation-and-optimisation)
+  run paused for a person. The row counts as failed and the run is never resumed.
 
 `ProviderResponseError` and its subclasses live in
 `adapt_agent.optimization.providers` (see [Model providers](#model-providers)).

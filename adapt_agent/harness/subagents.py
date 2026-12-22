@@ -73,7 +73,8 @@ from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 
 from adapt_agent.harness.budget import Budget, Spend
-from adapt_agent.harness.tools import Tool, ToolDefinitionError
+from adapt_agent.harness.routing import Ask, models_asked
+from adapt_agent.harness.tools import Tool, ToolDefinitionError, ToolFailed
 
 if TYPE_CHECKING:
     from adapt_agent.core.governance import GovernanceGate
@@ -114,7 +115,7 @@ _ENDINGS = {
 }
 
 
-class SubAgentStopped(Exception):
+class SubAgentStopped(ToolFailed):
     """A sub-agent's call that comes back to the parent's model as an error
     result: the message, written by the harness, never carries the child's
     text. Internal."""
@@ -190,6 +191,9 @@ class ParentRun:
             ``approve=None`` with no approver above it then waits on an ask
             too, as under ``approve=DEFER``; without it, the child's ask with
             no approver is refused, as anywhere without ``DEFER``.
+        dry_run: Whether the run above is a dry run: the child's is then one too.
+        asks: The parent run's :class:`~adapt_agent.harness.routing.Ask`
+            questions, which a child that runs under the parent's gate asks too.
     """
 
     agent: str
@@ -205,6 +209,8 @@ class ParentRun:
     state: dict[str, Any] = dataclasses.field(default_factory=dict)
     pausable: bool = False
     defer: bool = False
+    dry_run: bool = False
+    asks: tuple[Ask, ...] = ()
 
 
 def outside_a_run(input: str) -> str:
@@ -308,8 +314,9 @@ def models_below(tools: Iterable[Tool], *, candidates: bool = False) -> list[str
     """Every model that can answer in the sub-agents among ``tools``, at any
     depth: each one's model as a run asks for it, and its fallbacks' models.
     With ``candidates``, each one's ``model_candidates`` too, which tuning its
-    ``<name>.model`` may switch it to. A cost budget above them needs a price
-    for each."""
+    ``<name>.model`` may switch it to. The models of its routes, and of the
+    decision models it asks, are among them. A cost budget above them needs a
+    price for each."""
     return models(below(tools), candidates=candidates)
 
 
@@ -332,6 +339,7 @@ def models(agents: Iterable[Agent], *, candidates: bool) -> list[str]:
         models[asked] = None
         for fallback in agent.fallbacks:
             models[fallback.model] = None
+        models.update(dict.fromkeys(models_asked(agent)))
         if candidates:
             for label in agent.model_candidates:
                 models[agent._resolve_model(label)[1]] = None
@@ -341,13 +349,13 @@ def models(agents: Iterable[Agent], *, candidates: bool) -> list[str]:
 def reads_untrusted(agent: Agent) -> bool:
     """Whether a run of ``agent`` can read untrusted content of its own: whether
     it, or an agent below it, has a tool marked ``untrusted`` (its pool
-    included), an MCP server whose tools are, or a context provider whose text
-    is. Such an agent's answer can carry what it read, so it taints the run
-    that reads it (see :mod:`adapt_agent.harness.taint`)."""
+    included), an MCP server or other source whose tools are, or a context
+    provider whose text is. Such an agent's answer can carry what it read, so
+    it taints the run that reads it (see :mod:`adapt_agent.harness.taint`)."""
     for each in (agent, *below(agent.toolbox.values())):
         if any(item.untrusted for item in each.toolbox.values()):
             return True
-        if any(server.untrusted for server in each.mcp_servers):
+        if any(source.untrusted for source in (*each.mcp_servers, *each.tool_sources)):
             return True
         if any(provider.untrusted for provider in each.context_providers):
             return True

@@ -53,7 +53,8 @@ def build_gate(
     already carries its own, so the extra one could only be dropped, and a
     ``firewall=`` or ``tool_policy=`` that is accepted and then never consulted
     looks exactly like one that is working. The same holds for the gate's
-    options, ``trusted_roles`` and ``max_scan_seconds``.
+    options, ``trusted_roles`` and ``max_scan_seconds``, and for
+    ``block_on_violation=False`` with a gate that blocks.
 
     ``agent_id`` is the exception, because it identifies the *binding* rather
     than the controls. Sharing one gate across a graph is exactly the case where
@@ -83,6 +84,8 @@ def build_gate(
             dropped.append("trusted_roles")
         if max_scan_seconds != DEFAULT_MAX_SCAN_SECONDS:
             dropped.append("max_scan_seconds")
+        if not block_on_violation and gate.block_on_violation:
+            dropped.append("block_on_violation")
         if dropped:
             raise ValueError(
                 f"gate= was passed together with {', '.join(dropped)}, which would be "

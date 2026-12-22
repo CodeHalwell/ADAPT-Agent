@@ -8,7 +8,7 @@ release may change it. Prefer a framework binding
 
 The full guide is `docs/harness.md` in the repository
 (https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/harness.md), and
-examples 20 to 30 there run offline.
+examples 20 to 32 there run offline.
 
 ## Contents
 
@@ -19,6 +19,7 @@ examples 20 to 30 there run offline.
 - Conversations and streaming
 - Typed output
 - Limits, retries and context
+- Fast and slow thinking
 - Several agents
 - Skills, MCP and memory
 - Evaluating and tuning
@@ -73,7 +74,8 @@ controls.
 `RunResult`: `output`, `data` (typed output), `stop_reason`, `messages`,
 `trajectory.tool_names`, `decisions` (every gate verdict), `usage`, `cost_usd`
 (`None` when no price is registered, never `0.0`), `tainted`, `taint_sources`,
-`pending` and `checkpoint` (a paused run), `run_id`.
+`pending` and `checkpoint` (a paused run), `planned` (a dry run), `tools_offered`,
+`retrieval` (what a dotfetch source chose), `run_id`.
 
 `stop_reason` is `end_turn` or `stop_sequence` when the model finished. Otherwise
 it is `refusal`, `max_turns`, `max_tool_calls`, `timeout`, `budget`, `pause_turn`,
@@ -86,10 +88,14 @@ and carries on.
 
 - The schema comes from the type hints, the description from the docstring. A tool
   with no description is refused.
-- `@tool(timeout=, strict=True, parallel_safe=True, untrusted=True, deferred=True)`.
-  Mark a tool `parallel_safe` only if it just reads, and `untrusted` if it returns
-  what somebody else wrote (web pages, email). Policy rules can then read
-  `state['tainted']`.
+- `@tool(timeout=, strict=True, parallel_safe=True, read_only=True, untrusted=True, needs_approval=True, deferred=True)`.
+  Mark a tool `parallel_safe` or `read_only` only if it just reads, and
+  `untrusted` if it returns what somebody else wrote (web pages, email). Policy
+  rules can then read `state['tainted']`.
+- `agent.run(..., dry_run=True)` runs the model and the gate but only the
+  `read_only` tools. `result.planned` lists the calls that would have run, asked
+  for approval or waited (`call.kind`). It shows what the agent would try first,
+  not what it would do with real results.
 - A parameter annotated `RunContext` is filled in by the harness and hidden from
   the model. `ctx.deps` is what was passed as `run(..., deps=...)`, and `ctx.state`
   is the session's state.
@@ -142,6 +148,35 @@ up to `output_retries` times. Then the run stops with `invalid_output`.
 - `context=Summarize(trigger_tokens=...)` works with any provider.
   `ServerCompaction` and `ClearToolResults` need Anthropic.
 
+## Fast and slow thinking
+
+```python
+from adapt_agent.harness import Agent, Ask, Route, Router, SystemOne
+
+
+def build(tools):
+    decisions = SystemOne()  # adapt-agent[system-one], TYPESAFE_API_KEY
+    return Agent(
+        model="anthropic:claude-opus-5-5",
+        tools=tools,
+        router=Router(
+            decisions,
+            routes=[Route("quick", "A greeting, or one lookup.", model="claude-haiku-5-5")],
+        ),
+        ask=[Ask(decisions, "Would this call be hard to undo?", tools=["refund_*"])],
+    )
+```
+
+- The router picks a route from the screened input when a run starts. Low
+  confidence, an error or a timeout means the agent's own model. A light run that
+  struggles moves up to it once.
+- An `Ask` can only turn an allowed call into one that needs approval, so give the
+  agent an approver.
+- `result.routing` lists the decisions. Tune the router with
+  `agent.optimize(rows, metrics=[...], objective="cost")`.
+- For a cost budget or a known `cost_usd`, register a price for the decision model
+  too. Test with `ScriptedDecisions`.
+
 ## Several agents
 
 - `other.as_tool(description="...")` in `tools=[...]` makes a sub-agent. Pass the
@@ -157,6 +192,12 @@ up to `output_retries` times. Then the run stops with `invalid_output`.
 - `MCPServer.stdio(command, args, name="files", tools=[...])` or
   `MCPServer.http(url, name=...)` in `tools=`. Needs `adapt-agent[mcp]`. Its tools are
   named `mcp__<server>__<tool>`, so `ToolPolicy` globs apply.
+- `DotFetchTools(fetcher, limit=5)` in `tools=` offers each run the few tools of a
+  `dotfetch.DotFetch` registry that fit its input, as `dotfetch__<namespace>__<tool>`.
+  `DotFetchSkills(fetcher, limit=3)` in `skills=` does the same for skills. Needs
+  `adapt-agent[dotfetch]`. dotfetch's `requires_confirmation` needs approval here, and
+  tools that are not the user's own functions are untrusted. Score the choice with
+  the `tools_offered` metric and tune `<name>.dotfetch.limit`.
 - `context_providers=[Memory(store=store, scope=lambda ctx: ctx.deps.user_id)]`
   keeps notes between runs, one scope for each user.
 

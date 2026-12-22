@@ -1,4 +1,4 @@
-"""Examples 24 to 30 show what they say they show.
+"""Examples 24 to 32 show what they say they show.
 
 ``test_examples_run.py`` runs every numbered example and checks that it exits
 cleanly. These tests check the outcome each harness example exists to
@@ -11,6 +11,7 @@ import sys
 
 import pytest
 
+from tests.dotfetch_support import dotfetch_available
 from tests.mcp_support import mcp_available
 from tests.test_examples_run import REPO_ROOT, example_output
 
@@ -101,7 +102,44 @@ def test_the_lab_assistant_puts_the_pieces_together():
     assert "conversations kept: ['priya']" in out
     assert "model calls traced: 6" in out
     assert "runs logged: 3" in out
+    assert "would call order_chemical {'name': 'acetone', 'litres': 5} (approval)" in out
+    assert out.count("  orders placed: []") == 1
     assert "evaluation: {'contains': 1.0, 'tool_called': 1.0}" in out
+
+
+def test_easy_requests_cost_less_and_an_outage_changes_nothing():
+    out = example_output("31_harness_fast_and_slow.py")
+    assert "small says: We open at 9.  [$0.000456]" in section(out, 1)
+    assert "route: default, confidence 0.55 (low confidence)" in section(out, 1)
+    assert "escalate: default (tool calls kept failing)" in section(out, 2)
+    assert "ask write_off_fine: 92% likely (ask:hard_to_undo)" in section(out, 3)
+    assert "route: default (error: ConnectionError)" in section(out, 4)
+    assert "large says: We open at 9." in section(out, 4)
+    assert "score: 1.00 -> 1.00" in section(out, 5)
+    assert "cost per run: $0.004506 -> $0.002481" in section(out, 5)
+    assert "kept: {'desk.router.min_confidence': 0.6}" in section(out, 5)
+
+
+def test_dotfetch_offers_a_few_tools_the_gate_denies_one_and_the_limit_is_tuned():
+    out = example_output("32_harness_dotfetch.py")
+    assert out.isascii()
+    if not dotfetch_available():
+        assert out.startswith("skipped: ")
+        return
+    chosen = section(out, 1)
+    assert "tools in the registry: 60" in chosen
+    first, second = chosen.split("Export every invoice\n")
+    assert first.count(" dotfetch__") == second.count(" dotfetch__") == 4
+    assert "dotfetch__shop__find_order" in first
+    assert "dotfetch__money__export_invoice" in second
+    verdicts = [line.split() for line in section(out, 2).splitlines() if line.startswith("  ")]
+    assert verdicts == [
+        ["call", "dotfetch__shop__find_order", "allow"],
+        ["result", "dotfetch__shop__find_order", "allow"],
+        ["call", "dotfetch__shop__delete_order", "block"],
+    ]
+    assert "kept: {'backoffice.dotfetch.limit': 2}" in out
+    assert "tools_offered: 0.41 -> 0.87" in out
 
 
 @pytest.fixture

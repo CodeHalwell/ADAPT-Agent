@@ -36,6 +36,8 @@ RUN_STOP_REASONS = frozenset(
 #: The kinds of :attr:`PendingCall.kind`: waiting for approval, or for a deferred tool's result.
 APPROVAL = "approval"
 DEFERRED = "deferred"
+#: The kind of a dry run's call that would simply have run.
+ALLOWED = "allowed"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -43,8 +45,10 @@ class GateVerdict:
     """One gate verdict in a run, with where it was given and what came of it.
 
     Attributes:
-        phase: ``"call"`` (before the tool ran) or ``"result"`` (before its
-            result reached the model).
+        phase: ``"call"`` (before the tool ran), ``"result"`` (before its
+            result reached the model) or ``"description"`` (as the run loaded
+            the tool or skill, before it was offered: see
+            :mod:`adapt_agent.harness.sources`).
         tool_use_id: The call it concerns.
         decision: The gate's :class:`~adapt_agent.core.governance.ToolDecision`.
         approved: For a call the gate said needs approval: whether it was
@@ -96,6 +100,44 @@ class GateVerdict:
 
 
 @dataclasses.dataclass(frozen=True)
+class RoutingDecision:
+    """One thing a decision model settled in a run, or an escalation (see
+    :mod:`adapt_agent.harness.routing`).
+
+    Attributes:
+        point: ``"route"`` (the route picked at the start), ``"effort"`` (the
+            one picked again for a later turn), ``"draft"`` (whether a lighter
+            route's answer stands), ``"escalate"`` (the move to the agent's own
+            model, which asks nothing) or ``"ask"`` (an
+            :class:`~adapt_agent.harness.routing.Ask` about a tool call).
+        route: The route the run is on afterwards; ``"default"`` is the
+            agent's own model and settings, and an agent with no router is
+            always on it.
+        reason: Why the agent's own model was used although it was not chosen,
+            why the run escalated, or for an ask, the threat label it added.
+            Empty when there is nothing to explain.
+        fell_back: Whether the decision could not be used (an error, a timeout,
+            low confidence, an unknown route), so the careful side was taken.
+        confidence: How sure the model was of its choice of route, if it answered.
+        probabilities: The probability of each route, or of ``"yes"``.
+        model: The decision model asked; empty for an escalation.
+        tool: For an ask, the tool's name.
+    """
+
+    point: str
+    route: str
+    reason: str = ""
+    fell_back: bool = False
+    confidence: float | None = None
+    probabilities: Mapping[str, float] = dataclasses.field(default_factory=dict)
+    model: str = ""
+    tool: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**dataclasses.asdict(self), "probabilities": dict(self.probabilities)}
+
+
+@dataclasses.dataclass(frozen=True)
 class Summary:
     """A summary that replaced the conversation part-way through a run
     (see :class:`~adapt_agent.harness.context.Summarize`).
@@ -116,7 +158,9 @@ class Summary:
 
 @dataclasses.dataclass(frozen=True)
 class PendingCall:
-    """A tool call a paused run is waiting on (see :mod:`adapt_agent.harness.resume`).
+    """A tool call that has not run: one a paused run is waiting on (see
+    :mod:`adapt_agent.harness.resume`), or one a dry run would have made (see
+    :attr:`RunResult.planned`).
 
     Attributes:
         id: The call's own id, as the model wrote it. ``decisions=`` and
@@ -129,7 +173,8 @@ class PendingCall:
         kind: ``"approval"``: the gate says the call needs a person's
             approval (``Agent(approve=DEFER)``). ``"deferred"``: a call to a
             tool made with ``deferred=True``, which the gate has passed and a
-            person, or a job elsewhere, answers.
+            person, or a job elsewhere, answers. ``"allowed"``, in a dry run
+            only: the gate has passed the call and nothing else stops it.
         reason: For an approval, the gate's reason, as the model would be
             told it (the tool's name and the threat labels, never the
             arguments); ``None`` for a deferred call.
@@ -172,6 +217,55 @@ class PendingCall:
         if self.path:
             out["path"] = list(self.path)
         return out
+
+
+@dataclasses.dataclass(frozen=True)
+class Offered:
+    """A tool or skill a source chose for a run (see :class:`Retrieval`).
+
+    Attributes:
+        name: What the run offered it as (``"dotfetch__shop__lookup_order"``).
+        score: How well it fitted the run's input, on the scale of the backend
+            that chose it.
+        id: What its source calls it (``"shop.lookup_order"``).
+    """
+
+    name: str
+    score: float
+    id: str
+
+
+@dataclasses.dataclass(frozen=True)
+class Retrieval:
+    """What a source that chooses for each run chose for this one (see
+    :mod:`adapt_agent.harness.dotfetch`).
+
+    Attributes:
+        source: The source's name: ``"dotfetch"`` for tools,
+            ``"dotfetch_skills"`` for skills.
+        offered: What the run was offered, best first. One the gate blocked,
+            or whose name was taken, is not here.
+        backend: What chose them: ``"selector"`` (a decision model) or
+            ``"semantic"`` (a vector search). ``None`` where the source does
+            not say, as for skills.
+        fallback: Whether another backend had to stand in for the selector.
+        fallback_reason: Why it did, in the source's own words.
+    """
+
+    source: str
+    offered: tuple[Offered, ...] = ()
+    backend: str | None = None
+    fallback: bool = False
+    fallback_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "offered": [dataclasses.asdict(each) for each in self.offered],
+            "backend": self.backend,
+            "fallback": self.fallback,
+            "fallback_reason": self.fallback_reason,
+        }
 
 
 def pending_key(path: Sequence[str], call_id: str) -> str:
@@ -275,6 +369,21 @@ class RunResult:
             :class:`~adapt_agent.harness.resume.Checkpoint`); ``None``
             otherwise, and in a copy a stream or a run log is given. It is the
             replay record, so it holds what the gate kept from view.
+        dry_run: Whether this was a dry run (``agent.run(..., dry_run=True)``).
+        planned: For a dry run, the calls it would have made, sub-agents'
+            included, in the order the gate checked them: each a
+            :class:`PendingCall` whose ``kind`` says whether it would have run
+            (``"allowed"``), asked a person (``"approval"``) or waited for a
+            result (``"deferred"``). Calls the gate refused are not among
+            them: see :attr:`blocked`.
+        tools_offered: The names of the tools the model was offered, in order:
+            the agent's own, then those its sources loaded for the run.
+        retrieval: What each source that chooses for each run chose for this
+            one (:class:`Retrieval`); empty for an agent with none.
+        routing: What the agent's decision models settled, in order: the
+            route, any escalation and each ask (:class:`RoutingDecision`).
+            Empty without a ``router`` or ``ask``. A sub-agent's are not among
+            them.
     """
 
     output: str
@@ -296,6 +405,11 @@ class RunResult:
     taint_sources: tuple[str, ...] = ()
     pending: tuple[PendingCall, ...] = ()
     checkpoint: Checkpoint | None = dataclasses.field(default=None, repr=False, compare=False)
+    dry_run: bool = False
+    planned: tuple[PendingCall, ...] = ()
+    tools_offered: tuple[str, ...] = ()
+    retrieval: tuple[Retrieval, ...] = ()
+    routing: list[RoutingDecision] = dataclasses.field(default_factory=list)
 
     #: Marks a run result for the extractors, which read a plain dataclass as structured output.
     _adapt_harness_result: ClassVar[bool] = True
@@ -315,7 +429,9 @@ class RunResult:
 
     def to_record(self) -> dict[str, Any]:
         """The run as JSON-safe data, for a JSONL log. A paused run's record
-        adds ``"pending"``; the checkpoint is never part of it."""
+        adds ``"pending"``, a dry run's ``"dry_run"`` and ``"planned"``, one
+        whose sources chose for it ``"retrieval"``, and one with routing
+        decisions ``"routing"``; the checkpoint is never part of it."""
         record: dict[str, Any] = {
             "run_id": self.run_id,
             "agent": self.agent,
@@ -338,21 +454,33 @@ class RunResult:
                 "tool_calls": [to_jsonable(call.to_dict()) for call in self.trajectory.tool_calls],
             },
             "decisions": [verdict.to_dict() for verdict in self.decisions],
+            "tools_offered": list(self.tools_offered),
             "messages": messages_to_dicts(self.messages),
             "summaries": [summary.to_dict() for summary in self.summaries],
             "data": to_jsonable(self.data),
         }
         if self.pending:
             record["pending"] = [call.to_dict() for call in self.pending]
+        if self.dry_run:
+            record["dry_run"] = True
+            record["planned"] = [call.to_dict() for call in self.planned]
+        if self.retrieval:
+            record["retrieval"] = [each.to_dict() for each in self.retrieval]
+        if self.routing:
+            record["routing"] = [decision.to_dict() for decision in self.routing]
         return record
 
 
 __all__ = [
+    "ALLOWED",
     "APPROVAL",
     "DEFERRED",
     "RUN_STOP_REASONS",
     "GateVerdict",
+    "Offered",
     "PendingCall",
+    "Retrieval",
+    "RoutingDecision",
     "RunResult",
     "Summary",
     "pending_key",
