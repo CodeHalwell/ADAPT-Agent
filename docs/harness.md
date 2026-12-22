@@ -15,7 +15,7 @@ It is a small loop, not another framework: one agent (or a few, run as a
 [composition](#composition)), your tools (your own functions, an MCP
 server's, or the few a [dotfetch registry](#tools-from-dotfetch) has for the
 task), and a model provider, with fallbacks if you want them. It is
-**experimental** in 0.9.0, and its API may change before it is declared
+**experimental** in 0.10.0, and its API may change before it is declared
 stable. The design, including what is planned next, is in
 [`design/harness.md`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/design/harness.md).
 

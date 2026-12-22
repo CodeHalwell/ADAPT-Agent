@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-22
+
+**Upgrading from 0.9.0:** this release adds to the agent harness
+(`adapt_agent.harness`, still experimental): a fast model for the easy requests,
+dry runs, tools from a dotfetch registry, and training a model on an agent's
+runs. The optimisers can also search for a cheaper agent. Nothing public was
+removed or renamed, and what 0.9.0 saved still loads: configs, reports, sessions
+and checkpoints, an optimiser's included.
+
+### Behaviour changes to check before upgrading
+
+- **A harness run's `cost_usd` is `None` when one of its calls has no known
+  price**, such as a fallback's. It was the sum of the others, which looked like
+  a whole cost. Code that adds costs up has to allow for `None`, or
+  `set_model_prices` can price the model.
+- **`block_on_violation=False` together with a `gate=` that blocks raises
+  `ValueError`.** It was ignored, so the gate blocked anyway. Set it on the
+  `GovernanceGate`.
+- **A harness context provider cannot be named `"router"`.** An agent with one
+  raises `ValueError` when it is built.
+
 ### Added
 
 - **Fast and slow thinking in the harness (experimental).** `Agent(router=...)`
@@ -88,6 +109,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   raised `KeyError` although the provider exists.
 - `block_on_violation=False` beside a shared `gate=` that blocks was ignored
   without a word. It now raises `ValueError`, as the gate's other options do.
+
+### Known limits
+
+- No model has been trained on Tinker with this release. The adapter is tested
+  with the real cookbook and a stand-in for the service.
 
 ## [0.9.0] - 2026-12-21
 
@@ -3652,7 +3678,8 @@ package that actually installs and is usable end to end.
   optimization, adversarial defense, evaluation, observability, patches, and the
   `adapt-agent` CLI (`info` command).
 
-[Unreleased]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.6.0...v0.7.0

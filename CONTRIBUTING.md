@@ -205,7 +205,7 @@ python tests/test_public_api.py --update   # record it; commit the file
 
 The project is pre-1.0, and the policy is deliberately modest:
 
-- **Patch releases** (`0.9.x`) do not remove or rename anything in the public
+- **Patch releases** (`0.10.x`) do not remove or rename anything in the public
   API record, and do not change what an existing call does except to fix a bug.
 - **Minor releases** (`0.x.0`) may. Where it is practical the old name or
   parameter keeps working for at least one minor release and emits a

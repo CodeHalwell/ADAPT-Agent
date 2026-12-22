@@ -1,6 +1,6 @@
 # Design: `adapt_agent.harness`, a governed and measurable agent loop
 
-**Status:** M1 to M13 built, except for one real training run (M13), and the open questions decided; "Later" for discussion · **Date:** 18 December 2026, roadmap added 20 December 2026, M6 and M7 built and questions decided 21 December 2026, M8 to M13 built 22 December 2026 · **Release:** M1 to M7 in 0.9.0, marked experimental
+**Status:** M1 to M13 built, except for one real training run (M13), and the open questions decided; "Later" for discussion · **Date:** 18 December 2026, roadmap added 20 December 2026, M6 and M7 built and questions decided 21 December 2026, M8 to M13 built 22 December 2026 · **Release:** M1 to M7 in 0.9.0 and M8 to M13 in 0.10.0, marked experimental
 
 M1 to M13 are built. `docs/harness.md` documents M1 to M10, and
 `docs/training.md` M11 to M13. Each milestone's status note says where the build
