@@ -1069,53 +1069,47 @@ and tasks.
 ### M11: a record to train on
 
 ```python
-policy = OpenAIProvider(
-    "Qwen/Qwen3.5-4B",
-    base_url="http://localhost:8000/v1",
-    tokens="vllm",  # ask the server for its tokens, and keep them
-)
+policy = SampledPolicy(render, sample, parse)  # M13 fills these in for Tinker
 agent = Agent(model=policy, tools=[refund_order], gate=gate)
 rollout = agent.run("Refund order 7.").rollout
 rollout.segments  # what a trainer is given
 ```
 
-- **Three things per call.** `ModelResponse.tokens` holds the prompt's token
-  ids, the sampled ids, and the log-probability of each sampled one. vLLM and
-  SGLang name these differently, and the provider hides that. In a trial
-  against a stand-in for vLLM, today's provider already sent the settings that
-  ask for them, then dropped what came back.
-- **Never worked out afterwards.** The ids are the ones the server used. If it
-  returns none, the run raises. It does not guess.
+- **A provider that works in tokens.** `SampledPolicy` is a `ModelProvider`
+  made of three functions: messages and tools to token ids, ids to sampled ids,
+  and those back to a reply. A trainer's library has all three already.
+- **What each call keeps.** `ModelResponse.tokens` holds the prompt's ids, the
+  sampled ids, the log-probability of each sampled one, and the sampler's own
+  id for the sample. The ids are the ones the model was given and gave back,
+  never worked out afterwards. If the log-probabilities are missing, the run
+  raises.
 - **Recorded where the call is made,** before any hook. If an `after_model` or
-  `around_model` hook changes or discards a reply, the reply is recorded but
-  not trained on, because what followed came from different words.
-- **Only the policy's own words.** The policy is the model being trained. An
-  answer from a fallback, a routed model, a judge or a decision model is not
-  trained on. A sub-agent on the same provider is. So is a call that the gate
+  `around_model` hook changes or discards a reply, the call is left out,
+  because what followed came from different words.
+- **Only the policy's own words.** The policy is the model being trained. A
+  call answered by a fallback, a routed model, a judge or a decision model is
+  left out. A sub-agent on the same policy is kept. So is a call that the gate
   blocked: the model wrote it, and has to learn from it.
 - **Segments.** Calls join up while each prompt begins with exactly the tokens
   so far. A summary, a sub-agent or a template that rewrites history starts a
   new segment. The record counts the breaks and says why, because a run in many
-  pieces is slow to train on.
-- **Log-probabilities have to match the sampling.** vLLM reports them from
-  before the temperature is applied, unless it is started with
-  `--logprobs-mode processed_logprobs`. A reply does not say which, so a
-  temperature other than 1, or any `top_p` or `top_k` cut, is refused unless
-  the provider is told the server was started that way.
+  pieces costs more to train on.
+- **The trainer sets the sampling.** `SampledPolicy` takes `max_tokens` and
+  refuses other settings, such as a temperature, instead of ignoring them.
 - **Labelled** with the run, the task and its group, a fingerprint of the
   agent's settings, and the version of the weights when the trainer gives one.
 - **Private.** It holds everything the model read and wrote, including text the
   gate withheld from the user. Run logs, sessions and checkpoints leave it out,
-  and nothing writes it to disk. `rollout.to_dict()` is there for a caller who
-  wants to. A run that was paused and resumed has only part of a record, says
-  so, and is not trained on.
+  and the harness never writes it to disk. `rollout.to_dict()` is there for a
+  caller who wants to. A run that was paused and resumed has only part of a
+  record, says so, and is not trained on.
 - **Parameters:** none. It records behaviour and does not change it.
 
-**Done when:** offline, a scripted token server plays a run with a blocked
-call, a summary, a sub-agent and a fallback, and the segments hold exactly the
-tokens it sampled, without the fallback's. There are mutants for joining across
-a broken sequence, training on a reply that a hook changed, and filling in
-missing ids.
+**Done when:** offline, a scripted sampler plays a run with a blocked call, a
+summary, a sub-agent and a fallback, and the segments hold exactly the tokens
+it sampled, without the fallback's. There are mutants for joining across a
+broken sequence, keeping a reply that a hook changed, and accepting a reply
+without log-probabilities.
 
 ### M12: tasks and rewards
 
@@ -1166,41 +1160,55 @@ and a way to test a grader.
 own world; `check_reward` catches a loophole planted in a reward; and a grader
 that crashes leaves no reward. There are mutants for each.
 
-### M13: training, and proof that it helped
+### M13: training on Tinker, and proof that it helped
+
+Tinker is Thinking Machines' hosted training service. The training loop runs on
+your own computer and needs no GPU, because the model is sampled and updated on
+theirs. It is paid for by the token.
 
 ```python
-SETUP = Training(build_agent, tasks, reward=reward, world=shop)
+setup = Training(build_agent, tasks, reward=reward, world=shop, runs=8)
 
-class RefundLoop(AgentRolloutLoop):  # TRL's rollout loop, with an ADAPT agent inside
-    setup = SETUP
-
-class RefundTrainer(AsyncGRPOTrainer):  # TRL's own trainer
-    loop_cls = RefundLoop
+config = train.Config(  # the Tinker cookbook's own trainer
+    model_name="Qwen/Qwen3.5-4B",
+    renderer_name="qwen3_5_preserve_thinking",
+    dataset_builder=AgentTasks(setup=setup, batch_size=16),
+    ...,
+)
+asyncio.run(train.main(config))
 ```
 
-- **The trainer is not ours.** The loss, the weights and the GPUs belong to a
-  library that does that well. ADAPT gives it scored runs.
-- **One policy for two trainers.** Hugging Face's TRL and Thinking Machines'
-  Tinker both sample from token ids. So one small provider, `SampledPolicy`,
-  serves both. It takes three functions: messages to ids, ids to sampled ids,
-  and those back to a reply. Each library already has all three.
-- **TRL, for anyone with a GPU.** `AsyncGRPOTrainer` lets a subclass replace
-  the loop that plays a task. From reading TRL 1.20.0:
-  - its own sampler makes each call, so its settings and weights are used;
-  - it gives the loop a task's prompt but not its row, so tasks are looked up
-    by prompt, and two with the same prompt are refused;
-  - it joins a turn only to the one just before, so turns are handed over a
-    segment at a time, or a sub-agent's would split its parent's;
-  - the loop runs in a process of its own, so the agent is built there, by a
-    function that can be imported.
-- **Tinker, for anyone without one.** It is a hosted, paid service. Its
-  cookbook asks for a group of scored runs, which is what `collect` returns.
-  The tokens of every run go to that service.
-- **Other trainers, by address.** Agent Lightning, verifiers and veRL's
-  Uni-Agent sit between the agent and the model and keep the tokens themselves.
-  They need the agent to use their base URL and key, and to send back a reward.
-  `OpenAIProvider` takes both already, so this is a documented example, not an
-  adapter for each.
+- **The trainer is not ours.** The loss and the weights belong to a library
+  that does that well. ADAPT gives it scored runs. `AgentTasks` hands the
+  cookbook one `RolloutLoop` for each task, which plays that task's group as
+  `collect` does.
+- **Tried first.** On 22 December, a small refund agent went through the
+  rollout and data classes of tinker-cookbook 0.8.5, offline, with a scripted
+  sampler and a stand-in tokenizer. Every sampled token reached a training row,
+  and the run that made the refund was marked up against the one that did not.
+  The trial, and reading the source, settled these:
+  - **Keep the model's reasoning in the history.** With the default template
+    for Qwen3.5, two runs of five calls made five training rows. With
+    `qwen3_5_preserve_thinking` they made two, one for each run.
+  - **Put text back into text.** Qwen writes a call's arguments without types,
+    so the cookbook read order `7` as a number, and the harness refused the
+    call. `SampledPolicy` uses the tool's schema to put it right.
+  - **Keep the sampler's ids.** The default loss refuses a row without them.
+  - **Hand over one segment at a time.** A call joins only the one just before
+    it, so a sub-agent's calls would split its parent's.
+  - **Leave out a run with no reward.** The cookbook takes only numbers, so the
+    run is dropped from its group and reported as an error.
+  - **Skip a group that all scored the same.** It teaches nothing and still
+    costs money. The cookbook can drop such groups, but does not by default.
+- **What leaves the process.** The tokens of every run go to Tinker. The
+  cookbook also writes the full text of up to eight runs to a log file for each
+  batch, and has no setting to stop it. The example turns that logger down, and
+  the docs say so.
+- **Cost.** `Training.estimate()` plays a few runs, counts their tokens and
+  gives a price before anything is trained. As a guide, 50 steps of 16 tasks
+  with 8 runs each is 6,400 runs. At four calls a run, 2,000 tokens a prompt
+  and 300 a reply, that is about $27 on Qwen3.5-4B at the prices listed on 22
+  December, or about $52 if every call is a row of its own.
 - **Settings stay fixed during training.** Tune the prompt, train with it, and
   tune again afterwards if the test says that helps.
 - **Proof.** The trained model, the original, and the original with the tuned
@@ -1212,20 +1220,20 @@ class RefundTrainer(AsyncGRPOTrainer):  # TRL's own trainer
   summarise. A balanced set of variations comes from those, and each run is
   labelled with its own. All the runs in a group share one, so that they are
   compared like with like. This waits until plain training works.
-- **Extras:** `trl` and `tinker`, both imported lazily.
+- **A `tinker` extra,** imported lazily. Its requirements resolve beside
+  ADAPT's on Python 3.11 to 3.13. The cookbook needs PyTorch, which made a 6 GB
+  install on Linux. The docs will say how to get the much smaller CPU build,
+  which is enough here.
 
-**Done when:** a CI job drives each adapter through the library's real classes
-with a scripted sampler. Then one real run on a small model is written up,
-whether or not it helped. The real run needs a GPU or a Tinker account, so CI
-cannot do it.
+**Done when:** a CI job runs the trial above as a test, against the real
+cookbook. Then one real run on a small model is written up, whether or not it
+helped. The real run needs a Tinker account and spends money, so CI does not do
+it.
 
 ### Order for M11 to M13
 
-M11, then M12, then M13, and all three before the next release. M11 and M12 are
-the same whichever trainer comes first.
-
-One question needs an answer before M13: is there a GPU to train on? If so, TRL
-comes first. If not, Tinker does.
+M11, then M12, then M13, and all three before the next release. Tinker is the
+first trainer, decided on 22 December 2026: it needs no GPU of our own.
 
 ### Later
 
@@ -1233,6 +1241,18 @@ comes first. If not, Tinker does.
 - **Serving adapters** for A2A and AG-UI.
 - **Durable execution adapters** (Temporal, DBOS), built on M6's checkpoints.
 - **Declarative agent files,** in the same format as a tuned config.
+- **TRL as a second trainer,** for anyone with a GPU. Its `AsyncGRPOTrainer`
+  lets a subclass replace the loop that plays a task, and samples from token
+  ids as Tinker does, so `SampledPolicy` fits. From reading TRL 1.20.0, it
+  gives the loop a task's prompt but not its row, so tasks would be looked up
+  by prompt.
+- **Other trainers, by address.** Agent Lightning, verifiers and veRL's
+  Uni-Agent sit between the agent and the model and keep the tokens themselves.
+  They need the agent to use their base URL and key, and to send back a reward.
+  `OpenAIProvider` takes both already, so this is a documented example.
+- **Recording from your own model server.** vLLM and SGLang can return the
+  tokens of a chat call. Today's `OpenAIProvider` can ask for them, but drops
+  them.
 - **Credit for part of a run:** training on the turns that decided it, instead
   of one reward for them all.
 
@@ -1297,8 +1317,10 @@ comes first. If not, Tinker does.
 - **Training records hold private data.** Mitigation: they are off unless asked
   for, never written to disk by the harness, and left out of run logs, sessions
   and checkpoints.
-- **Trainers change quickly.** Mitigation: two thin adapters behind extras,
-  tested against the real libraries in CI, and the rest by address.
+- **Training costs money, and runs unattended.** Mitigation: an estimate before
+  it starts, a cap on steps, and the prompt optimiser first.
+- **Trainers change quickly.** Mitigation: one thin adapter behind an extra,
+  tested against the real library in CI.
 
 ## Decisions
 
