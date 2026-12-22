@@ -621,6 +621,9 @@ class ModelProvider(ABC):
     #: Wire format of the server-side context management :meth:`respond` takes, or ``None``.
     context_editing: str | None = None
 
+    #: Whether each :meth:`respond` reply carries its exact tokens (``ModelResponse.tokens``).
+    returns_tokens: bool = False
+
     def __init__(
         self,
         model: str,

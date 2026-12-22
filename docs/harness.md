@@ -115,6 +115,8 @@ says more about each.
 | [`21_harness_tuning_loop.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/21_harness_tuning_loop.py) | [Run logs](#run-logs) turned into a [tuned config](#tuning-in-one-call) |
 | [`31_harness_fast_and_slow.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/31_harness_fast_and_slow.py) | [Fast and slow thinking](#fast-and-slow-thinking): easy requests on a small model, tuned for cost |
 | [`32_harness_dotfetch.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/32_harness_dotfetch.py) | [A few tools per run](#tools-from-dotfetch) from a large registry, and tuning how many |
+| [`33_harness_rewards.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/33_harness_rewards.py) | [Tasks, worlds and rewards](training.md#tasks-worlds-and-rewards) to train a model on |
+| [`34_harness_train_on_tinker.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/34_harness_train_on_tinker.py) | [Training on Tinker](training.md#train-on-tinker). It runs offline up to the part that costs money |
 | [`30_harness_lab_assistant.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/30_harness_lab_assistant.py) | A complete agent with a [dry run](#dry-runs), which `--model` runs on a real model |
 
 ---
@@ -789,6 +791,7 @@ few-shot text, so the part that stays the same from run to run comes first.
 | `pause_turn` | The provider paused more than `max_pause_turns` times in a row (default 5). Shorter pauses are resumed automatically. |
 | `awaiting_approval` | The run is waiting for a person: a decision on a call (`approve=DEFER`) or a deferred tool's result. `pending` lists the calls; `agent.resume`, a session's `resume` or a composition's `resume` carries the run on (see [pausing and resuming](#pausing-and-resuming) and [pausing a composition](#pausing-a-composition)). |
 | `invalid_output` | The agent has an `output_type`, and no answer was accepted within `output_retries` retries (see [typed output](#typed-output)). |
+| `max_tokens` | A reply was cut off at the token limit in a run [recorded for training](training.md). Any other run raises (see below). |
 | `handoff` | A step of a [handoff](#composition) handed the conversation to another agent with a `transfer_to_<agent>` call. Any later calls in that turn were answered without running. |
 | `error` | In a [run log](#run-logs) only: the run raised, so there is no `RunResult`. |
 

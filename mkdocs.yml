@@ -59,6 +59,7 @@ nav:
       - OpenAI Agents SDK: frameworks/openai_agents.md
       - Claude Agent SDK: frameworks/claude_agent.md
   - Agent Harness (experimental): harness.md
+  - Training a Model (experimental): training.md
   - Governance:
       - Governance Quick Start: governance-quickstart.md
       - Security Model: security.md

@@ -76,6 +76,9 @@ pip install "adapt-agent[dotfetch]"
 # The System One decision model, for routing in the agent harness
 pip install "adapt-agent[system-one]"
 
+# The Tinker cookbook, for training a model in the agent harness. It brings in PyTorch
+pip install "adapt-agent[tinker]"
+
 # Agent frameworks -- one per environment
 pip install "adapt-agent[langgraph]"                   # LangGraph
 pip install "adapt-agent[microsoft-agent-framework]"   # Microsoft Agent Framework

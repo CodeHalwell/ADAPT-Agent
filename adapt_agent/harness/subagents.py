@@ -80,6 +80,7 @@ if TYPE_CHECKING:
     from adapt_agent.core.governance import GovernanceGate
     from adapt_agent.harness.agent import Agent
     from adapt_agent.harness.result import RunResult
+    from adapt_agent.harness.rollout import RolloutRecorder
 
 #: How deep sub-agents nest (a top-level run is 0); a deeper call is not run, so no cycle loops.
 MAX_DEPTH = 5
@@ -112,6 +113,7 @@ _ENDINGS = {
     "budget": "a budget was spent",
     "pause_turn": "its model paused too many times",
     "invalid_output": "it gave no answer its output type accepts",
+    "max_tokens": "its reply was cut off at its token limit",
 }
 
 
@@ -194,6 +196,9 @@ class ParentRun:
         dry_run: Whether the run above is a dry run: the child's is then one too.
         asks: The parent run's :class:`~adapt_agent.harness.routing.Ask`
             questions, which a child that runs under the parent's gate asks too.
+        recorder: What the parent run records its policy's calls with, to train
+            on, which the child's calls go to as well; ``None`` when nothing
+            is recorded.
     """
 
     agent: str
@@ -211,6 +216,7 @@ class ParentRun:
     defer: bool = False
     dry_run: bool = False
     asks: tuple[Ask, ...] = ()
+    recorder: RolloutRecorder | None = None
 
 
 def outside_a_run(input: str) -> str:

@@ -39,6 +39,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RunResult.retrieval` records what was chosen, a resumed run is offered the
   same tools, and `<name>.dotfetch.limit` and `<name>.dotfetch.threshold` are
   tunable. The `dotfetch` extra installs it; example 32 shows it.
+- **Training a model in the harness (experimental).** The harness plays an
+  agent's tasks and scores the runs, and a trainer updates the model's weights
+  (new guide: `docs/training.md`).
+  - *The record:* an agent on a `SampledPolicy` returns the exact tokens and
+    log-probabilities of every reply in `RunResult.rollout`, joined into
+    sequences only where they really follow on. Run logs, sessions, checkpoints
+    and streams leave it out.
+  - *Rewards:* a `Reward` scores what a run did to its world, from functions and
+    metrics, and a check in `require=` can void it. `check_reward` plays honest
+    scripts and cheats to test it. `collect` runs each task several times, and a
+    run that could not be graded has no reward.
+  - *Tinker:* `adapt_agent.harness.tinker` gives an agent's runs to the Tinker
+    cookbook's own trainer, and estimates the price first (the new `tinker`
+    extra).
+  - *Proof:* `compare` tests whether the trained agent does better than the
+    others on tasks it was not trained on.
+- **A world for each run.** `evaluate_agent(world=...)`, `EvaluationHarness` and
+  a harness agent's `optimize` take a function that opens a fresh world for each
+  try of a row and clears it away after scoring. A row whose world broke is left
+  out of the score.
 - The `tools_offered` metric: the share of a row's `expected_tools` that a
   harness run offered the model, whether or not it called them. It does not
   apply to a row that expects none, or to any other result.

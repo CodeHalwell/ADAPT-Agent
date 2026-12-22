@@ -21,23 +21,30 @@ A script entry is a :class:`~adapt_agent.core.messages.ModelResponse`, a
 string (a plain answer), a :class:`~adapt_agent.core.messages.ToolUseBlock`
 (one tool call), or a function of the request returning one of those. The
 whole script may also be a single such function, called for every request.
+
+:class:`ScriptedPolicy` plays the same scripts as a model being trained, whose
+runs return a :class:`~adapt_agent.harness.rollout.Rollout`.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import itertools
+import json
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from adapt_agent.core.messages import (
+    TRUNCATED_STOP_REASONS,
+    Block,
     Message,
     ModelResponse,
     TextBlock,
     ToolSpec,
     ToolUseBlock,
 )
+from adapt_agent.harness.policy import Sample, SampledPolicy
 from adapt_agent.optimization.providers import ModelProvider, TokenUsage
 
 _call_ids = itertools.count(1)
@@ -151,6 +158,84 @@ class ScriptedProvider(ModelProvider):
         return self.respond([Message.user(prompt)], system=overrides.get("system")).text
 
 
+class ScriptedPolicy(SampledPolicy):
+    """A model being trained, played from a script: a
+    :class:`~adapt_agent.harness.policy.SampledPolicy` that needs no trainer.
+
+    Its tokens are characters: a prompt is the system prompt and tools, then
+    each message, as lines of JSON, so ``"".join(map(chr, segment.tokens))``
+    reads as the conversation. A reply scripted with
+    ``stop_reason="max_tokens"``, or longer than the agent's ``max_tokens``,
+    is cut off.
+
+    Args:
+        script: As for :class:`ScriptedProvider`.
+
+    Attributes:
+        requests: Every request received, in order.
+    """
+
+    #: The log-probability given to every sampled token.
+    LOGPROB = -0.5
+
+    def __init__(
+        self,
+        script: Sequence[ScriptItem] | Callable[[RecordedRequest], Any] = (),
+        *,
+        model: str = "scripted-policy",
+    ):
+        super().__init__(render_lines, self._play, parse_line, model=model)
+        self._scripted = ScriptedProvider(script)
+        self._sample_ids = itertools.count(1)
+
+    @property
+    def requests(self) -> list[RecordedRequest]:
+        return self._scripted.requests
+
+    def _play(self, prompt: Sequence[int], max_tokens: int | None) -> Sample:
+        head, *lines = "".join(map(chr, prompt)).splitlines()
+        opening = json.loads(head)
+        response = self._scripted.respond(
+            [Message.from_dict(json.loads(line)) for line in lines],
+            tools=[ToolSpec(**spec) for spec in opening["tools"]],
+            system=opening["system"],
+        )
+        ids = list(map(ord, message_line(response.to_message())))
+        limit = len(ids) if max_tokens is None else max_tokens
+        return Sample(
+            ids[:limit],
+            [self.LOGPROB] * len(ids[:limit]),
+            f"sample_{next(self._sample_ids)}",
+            len(ids) > limit or response.stop_reason in TRUNCATED_STOP_REASONS,
+        )
+
+
+def message_line(message: Message) -> str:
+    content = [block.to_dict() for block in message.content]
+    return json.dumps({"role": message.role, "content": content}) + "\n"
+
+
+def render_lines(
+    system: str | None, messages: Sequence[Message], tools: Sequence[ToolSpec]
+) -> list[int]:
+    """A :class:`ScriptedPolicy`'s prompt, as character codes."""
+    specs = [
+        {"name": t.name, "description": t.description, "input_schema": dict(t.input_schema)}
+        for t in tools
+    ]
+    head = json.dumps({"system": system, "tools": specs}) + "\n"
+    return list(map(ord, head + "".join(map(message_line, messages))))
+
+
+def parse_line(sampled: Sequence[int], tools: Sequence[ToolSpec]) -> tuple[Block, ...]:
+    """A :class:`ScriptedPolicy`'s reply; one that was cut off is its text."""
+    text = "".join(map(chr, sampled))
+    try:
+        return Message.from_dict(json.loads(text)).content
+    except ValueError:
+        return (TextBlock(text),)
+
+
 def reply(
     text: str,
     *,
@@ -215,6 +300,7 @@ __all__ = [
     "RecordedRequest",
     "ScriptExhausted",
     "ScriptItem",
+    "ScriptedPolicy",
     "ScriptedProvider",
     "call_tool",
     "reply",

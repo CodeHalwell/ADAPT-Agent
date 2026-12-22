@@ -50,6 +50,7 @@ from typing import Annotated, Any, Literal, TypeVar, Union, get_args, get_origin
 
 from adapt_agent.core.messages import ToolSpec
 from adapt_agent.harness.run_context import RunContext, is_run_context
+from adapt_agent.optimization.worlds import in_world
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
@@ -287,7 +288,7 @@ class Tool:
         if is_async_callable(self.fn):
             call = self.fn(**kwargs)
         else:
-            call = asyncio.to_thread(self.fn, **kwargs)
+            call = asyncio.to_thread(in_world, self.fn, **kwargs)
         result = await (asyncio.wait_for(call, self.timeout) if self.timeout else call)
         if inspect.isawaitable(result):  # a plain function that returned a coroutine
             result = await (asyncio.wait_for(result, self.timeout) if self.timeout else result)

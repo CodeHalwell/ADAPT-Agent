@@ -833,6 +833,11 @@ this is an index of the names it exports.
 | `sequence`, `parallel`, `handoff`, `Composition`, `CompositionResult`, `CompositionCheckpoint` | Several agents run as one. `loop` is in `adapt_agent.harness.composition`. | [Composition](harness.md#composition) |
 | `RunLog` | A JSONL record of each run. | [Run logs](harness.md#run-logs) |
 | `TuningReport` | What `agent.optimize()` returns. | [Tuning in one call](harness.md#tuning-in-one-call) |
+| `Reward`, `Grade`, `check_reward`, `RewardCheckError` | Scoring a run by what it did, and testing that score. | [Tasks, worlds and rewards](training.md#tasks-worlds-and-rewards) |
+| `collect`, `acollect`, `Collected`, `Group`, `ScoredRun` | Running each task several times and scoring the runs. | [Collect the runs](training.md#collect-the-runs) |
+| `compare`, `Comparison` | Whether a trained agent beats the others on tasks it has not seen. | [Was it worth it?](training.md#was-it-worth-it) |
+| `SampledPolicy`, `Sample`, `Rollout`, `Segment`, `SampledCall` | A model that works in tokens, and the record of a run on one. `adapt_agent.harness.tinker` has the one for Tinker. | [The record of a run](training.md#the-record-of-a-run), [Train on Tinker](training.md#train-on-tinker) |
+| `ScriptedPolicy` | A scripted model that leaves such a record, for tests. | [The record of a run](training.md#the-record-of-a-run) |
 | `ScriptedProvider` | A scripted model, for tests and examples. `reply` and `tool_calls` are in `adapt_agent.harness.testing`. | [Testing](harness.md#testing-with-a-scripted-model) |
 | `Message`, `ModelResponse`, `ToolSpec`, `WITHHELD` | The conversation as the harness holds it, and the placeholder for text the gate withheld. | [Streaming](harness.md#streaming) |
 

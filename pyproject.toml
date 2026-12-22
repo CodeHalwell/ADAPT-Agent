@@ -124,6 +124,14 @@ dotfetch = [
 system-one = [
     "typesafe-sdk>=0.7",
 ]
+# The Tinker cookbook, to train a model on a harness agent's runs
+# (adapt_agent.harness.tinker, which only `import adapt_agent.harness.tinker`
+# loads). It brings in PyTorch, several GB by default on Linux, so it is left out
+# of `all`; docs/training.md says how to get the small CPU build. The floor is the
+# release tests/test_harness_tinker.py was run against.
+tinker = [
+    "tinker-cookbook>=0.8.5",
+]
 # A regex engine with a timeout. A golden-dataset row may carry its own pattern
 # (the `regex` check); the standard library's `re` cannot be interrupted, so
 # without this the output searched is capped in length instead. Install it when
@@ -301,6 +309,10 @@ module = [
     # Optional timeout-capable regex engine (adapt_agent.optimization.metrics)
     "regex.*",
     "huggingface_hub.*",
+    # The Tinker cookbook and what comes with it (adapt_agent.harness.tinker)
+    "chz.*",
+    "tinker.*",
+    "tinker_cookbook.*",
     # PyYAML ships no type stubs in this project's pinned set
     "yaml.*",
 ]

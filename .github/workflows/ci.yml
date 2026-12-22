@@ -154,6 +154,32 @@ jobs:
           tests/test_optimize_providers.py
           tests/test_harness_decisions.py
 
+  # Training on Tinker, against the real cookbook with a stand-in for the
+  # service: no account, no download from Hugging Face, nothing spent. PyTorch
+  # comes from its CPU index first, or the cookbook would bring in the CUDA
+  # build, which is several GB.
+  tinker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HF_HUB_OFFLINE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Install dependencies
+        run: |
+          uv pip install --system torch --index-url https://download.pytorch.org/whl/cpu
+          uv pip install --system -e ".[dev,tinker]"
+      # A skip here would mean the cookbook did not import, so nothing was tested.
+      - name: Train on a stand-in for Tinker
+        run: |
+          python -c "import adapt_agent.harness.tinker"
+          pytest --no-cov -rs tests/test_harness_tinker.py
+
   # Known vulnerabilities in what `pip install adapt-agent` pulls in. Only the
   # runtime dependencies are audited: an advisory against a lint tool is not a
   # reason to block a change to this library. Needs no secret -- it reads the

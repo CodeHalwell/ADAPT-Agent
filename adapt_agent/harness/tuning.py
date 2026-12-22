@@ -48,6 +48,7 @@ from typing import TYPE_CHECKING, Any
 from adapt_agent.harness.runlog import RunLog
 from adapt_agent.harness.subagents import below, models_of
 from adapt_agent.optimization.pricing import model_price
+from adapt_agent.optimization.worlds import World, current_world
 
 if TYPE_CHECKING:
     from adapt_agent.harness.agent import Agent
@@ -190,14 +191,15 @@ def tuning_target(agent: Agent | Composition, *, deps: Any = None) -> Optimizabl
     :class:`~adapt_agent.optimization.target.OptimizableAgent` whose
     parameters keep their own names (``<name>.<parameter>``; a composition's
     named by step, see :meth:`~adapt_agent.harness.composition.Composition.parameters`),
-    and whose runs are given ``deps``. A composition's parameters are taken as
+    and whose runs are given ``deps``, or the row's own world when there is
+    one. A composition's parameters are taken as
     they are, not introspected under a component name, which would prefix
     them all with that name."""
     from adapt_agent.harness.composition import Composition  # (it imports this module)
     from adapt_agent.optimization.target import OptimizableAgent
 
     def runner(input_data: Any) -> Any:
-        return agent.run(input_data, deps=deps)
+        return agent.run(input_data, deps=current_world(deps))
 
     if isinstance(agent, Composition):
         target = OptimizableAgent(runner, parameters=agent.parameters(), name=agent.name)
@@ -270,6 +272,7 @@ def optimize(
     margin: float,
     out: str | os.PathLike[str] | None,
     deps: Any,
+    world: World | None,
     run_log: RunLog | str | os.PathLike[str] | None,
     options: dict[str, Any],
 ) -> TuningReport:
@@ -282,10 +285,12 @@ def optimize(
         coerce_dataset,
         coerce_judge,
         preflight_judge,
+        require_one_source,
     )
     from adapt_agent.optimization.evaluation import EvaluationHarness
     from adapt_agent.optimization.optimizers import make_default_optimizer
 
+    require_one_source(deps, world)
     require_prices(agent, max_cost=max_cost, constraints=constraints, objective=objective)
     data = coerce_dataset(dataset, input_key=None, expected_key=None)
     held_out = (
@@ -297,7 +302,10 @@ def optimize(
     preflight_judge(judge_obj)
     metric_list = search_metrics(metrics, judge_obj)
     harness = EvaluationHarness(
-        metric_list, primary_metric=primary_metric, output_extractor=choose_extractor(metric_list)
+        metric_list,
+        primary_metric=primary_metric,
+        output_extractor=choose_extractor(metric_list),
+        world=world,
     )
     # The agent in use, before the search adds runs of its own.
     log_path, stats, suggestions = read_run_metrics(agent, run_log)

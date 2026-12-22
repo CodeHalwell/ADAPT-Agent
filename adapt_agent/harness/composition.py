@@ -120,6 +120,7 @@ from typing import Any, ClassVar, Literal
 from adapt_agent.core.governance import GovernanceGate
 from adapt_agent.core.messages import Message
 from adapt_agent.harness._redaction import public
+from adapt_agent.harness._waiting import run_to_completion
 from adapt_agent.harness.agent import (
     Agent,
     Approver,
@@ -130,7 +131,6 @@ from adapt_agent.harness.agent import (
     count,
     description,
     positive_int,
-    run_to_completion,
 )
 from adapt_agent.harness.budget import Budget, Spend, require_price
 from adapt_agent.harness.composition_resume import (
@@ -161,6 +161,7 @@ from adapt_agent.harness.tuning import optimize as _optimize
 from adapt_agent.integrations._common import end_trace_error, gate_view
 from adapt_agent.optimization.extractors import ToolCall, Trajectory
 from adapt_agent.optimization.parameters import Parameter, ParameterKind
+from adapt_agent.optimization.worlds import World
 
 logger = logging.getLogger(__name__)
 
@@ -515,6 +516,7 @@ class Composition:
         margin: float = 0.02,
         out: str | os.PathLike[str] | None = None,
         deps: Any = None,
+        world: World | None = None,
         **options: Any,
     ) -> TuningReport:
         """Tune this composition's :meth:`parameters` against ``dataset``, in
@@ -544,7 +546,7 @@ class Composition:
 
         Args:
             dataset, metrics, judge, primary_metric, val_dataset, max_evals,
-            allow_small_sample, objective, margin, out, deps:
+            allow_small_sample, objective, margin, out, deps, world:
                 As for :meth:`Agent.optimize <adapt_agent.harness.Agent.optimize>`.
             max_cost: The most the search may spend, in USD. It needs a known
                 price for every model any of the composition's agents can
@@ -579,6 +581,7 @@ class Composition:
             margin=margin,
             out=out,
             deps=deps,
+            world=world,
             run_log=None,
             options=dict(options),
         )

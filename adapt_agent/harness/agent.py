@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import contextvars
 import copy
 import dataclasses
 import os
@@ -12,17 +10,16 @@ from collections.abc import (
     AsyncGenerator,
     Awaitable,
     Callable,
-    Coroutine,
     Iterable,
     Mapping,
     Sequence,
 )
-from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal
 
 from adapt_agent.core.governance import BLOCK, GovernanceGate, ToolDecision
 from adapt_agent.core.messages import Message, ToolUseBlock, messages_from_dicts
 from adapt_agent.harness import loop
+from adapt_agent.harness._waiting import run_to_completion
 from adapt_agent.harness.budget import Budget, require_price
 from adapt_agent.harness.context import ContextPolicy, as_policies, summarizer
 from adapt_agent.harness.context import request_settings as context_settings
@@ -68,9 +65,8 @@ from adapt_agent.optimization.providers import (
     get_provider,
 )
 from adapt_agent.optimization.retry import RetryPolicy
+from adapt_agent.optimization.worlds import World
 from adapt_agent.skills import Skill
-
-_T = TypeVar("_T")
 
 #: The settings every provider reads alike, the only ones another vendor's provider is sent.
 PORTABLE_SETTINGS = ("max_tokens",)
@@ -893,6 +889,7 @@ class Agent:
         margin: float = 0.02,
         out: str | os.PathLike[str] | None = None,
         deps: Any = None,
+        world: World | None = None,
         run_log: RunLog | str | os.PathLike[str] | None = None,
         **options: Any,
     ) -> TuningReport:
@@ -954,6 +951,8 @@ class Agent:
                 scores in its header.
             deps: Given to every run the search makes, as to :meth:`run`. They
                 are never recorded.
+            world: In place of ``deps``: a new world for every run, open until
+                it has been scored (see :mod:`adapt_agent.optimization.worlds`).
             run_log: The run log whose records feed the run metrics
                 (:class:`~adapt_agent.optimization.performance.AgentOptimizer`):
                 a :class:`RunLog` or its path. ``None``: the agent's own log,
@@ -986,6 +985,7 @@ class Agent:
             margin=margin,
             out=out,
             deps=deps,
+            world=world,
             run_log=run_log,
             options=dict(options),
         )
@@ -1795,22 +1795,6 @@ def setting(agent: Agent, key: str, label: str, spec: Any) -> Parameter:
         setter=set_value,
         metadata={"source": f"settings[{key}]"},
     )
-
-
-def run_to_completion(make: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
-    """Run the coroutine ``make()`` returns, even from inside a running event loop.
-
-    Outside a loop it gets a fresh one. Inside one (where ``asyncio.run`` is
-    refused) it runs on a helper thread with its own loop, carrying the
-    caller's context variables across.
-    """
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(make())
-    context = contextvars.copy_context()
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(context.run, lambda: asyncio.run(make())).result()
 
 
 __all__ = ["Agent", "Approver", "Instructions"]

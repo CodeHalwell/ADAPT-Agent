@@ -41,6 +41,15 @@ from adapt_agent.optimization.retry import (
     is_transient_error,
 )
 from adapt_agent.optimization.trajectory import scoring_raw_output
+from adapt_agent.optimization.worlds import (
+    HeldWorld,
+    World,
+    WorldError,
+    holding_world,
+    in_world,
+    showing,
+    task_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -187,7 +196,7 @@ def require_finished(output: Any) -> Any:
     waiting = f" on {', '.join(names)}" if names else ""
     raise RunPausedError(
         f"the run of {getattr(output, 'agent', 'the agent')!r} paused, waiting{waiting}, and "
-        "was not resumed; a paused run is not a finished one, so the row counts as failed"
+        "was not resumed; a paused run is not a finished one, so it was not scored"
     )
 
 
@@ -916,8 +925,8 @@ class EvaluationHarness:
             or lock it holds, until the process exits. Give the agent's own
             client a timeout as well; this one is the backstop. On
             :meth:`aevaluate` the coroutine is cancelled, which does stop it.
-            Covers the agent call only: give an LLM judge its own request
-            timeout on its provider.
+            Covers the agent call only, and not setting up its ``world``:
+            give an LLM judge its own request timeout on its provider.
         max_hung_calls: How many abandoned synchronous calls may still be
             running at once (default 8). When a call would be started beyond
             that the evaluation stops with :class:`HungAgentError` instead of
@@ -955,12 +964,14 @@ class EvaluationHarness:
         conversation_input: str | Callable[[list[dict[str, Any]], Any], Any] = "messages",
         timeout: float | None = None,
         max_hung_calls: int = 8,
+        world: World | None = None,
     ):
         if timeout is not None and (
             isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0
         ):
             raise ValueError(f"timeout must be a positive number of seconds, got {timeout!r}")
         self.timeout = timeout
+        self.world = world
         if isinstance(max_hung_calls, bool) or not isinstance(max_hung_calls, int):
             raise ValueError(f"max_hung_calls must be an integer, got {max_hung_calls!r}")
         if max_hung_calls < 1:
@@ -1188,6 +1199,8 @@ class EvaluationHarness:
         """
         if isinstance(exc, (RowTimeoutError, RunPausedError)):
             return False
+        if isinstance(exc, WorldError):
+            return True
         if not self.retry.should_retry(exc, 0):
             return False
         if self.retry.is_transient is not is_transient_error:
@@ -1232,9 +1245,16 @@ class EvaluationHarness:
             )
 
     def _call_with_retry(
-        self, runner: Callable[[Any], Any], payload: Any, index: int
+        self,
+        runner: Callable[[Any], Any],
+        payload: Any,
+        index: int,
+        held: HeldWorld | None = None,
     ) -> tuple[Any, int, Exception | None]:
         """Run the agent once, retrying excusable failures. ``(output, attempts, error)``.
+
+        Each try has a new world, when there is one. Setting it up is not the
+        agent's time, so ``timeout`` does not cover it.
 
         Runs on a thread-pool worker, or on the caller's own thread on the
         serial path, so it sleeps between attempts: blocking is the
@@ -1244,6 +1264,8 @@ class EvaluationHarness:
         started = time.monotonic()
         while True:
             try:
+                if held is not None:
+                    held.open()
                 return self._call_agent(runner, payload), attempt, None
             except HungAgentError:
                 raise
@@ -1255,17 +1277,24 @@ class EvaluationHarness:
                 attempt += 1
 
     async def _acall_with_retry(
-        self, runner: Callable[[Any], Awaitable[Any]], payload: Any, index: int
+        self,
+        runner: Callable[[Any], Awaitable[Any]],
+        payload: Any,
+        index: int,
+        held: HeldWorld | None = None,
     ) -> tuple[Any, int, Exception | None]:
         """The async twin of :meth:`_call_with_retry`.
 
-        Waits with ``asyncio.sleep``, never ``time.sleep``: the coroutine shares
-        the caller's loop with every other example in flight.
+        Waits with ``asyncio.sleep``, never ``time.sleep``, and sets a world up
+        on a worker thread: the coroutine shares the caller's loop with every
+        other example in flight.
         """
         attempt = 1
         started = time.monotonic()
         while True:
             try:
+                if held is not None:
+                    await asyncio.to_thread(held.open)
                 return await self._acall_agent(runner, payload), attempt, None
             except asyncio.CancelledError:
                 raise
@@ -1346,10 +1375,37 @@ class EvaluationHarness:
         return task.result()
 
     def _run_one(self, runner: Callable[[Any], Any], index: int, example: Example) -> ExampleResult:
+        """Run and score one row, in a world of its own when there is one."""
+        if self.world is None:
+            return self._run_row(runner, index, example)
+        with holding_world(self._world_for(example), example) as held:
+
+            def in_its_world(payload: Any) -> Any:
+                with held.for_call():
+                    return runner(payload)
+
+            return self._run_row(in_its_world, index, example, held)
+
+    def _world_for(self, example: Example) -> World:
+        if example.is_conversation:
+            raise ValueError(
+                f"row {task_name(example)} is a conversation, and world= gives every call to "
+                "the agent a new world: evaluate conversations without one"
+            )
+        assert self.world is not None
+        return self.world
+
+    def _run_row(
+        self,
+        runner: Callable[[Any], Any],
+        index: int,
+        example: Example,
+        held: HeldWorld | None = None,
+    ) -> ExampleResult:
         if example.is_conversation:
             return self._run_conversation(runner, index, example)
         start = time.perf_counter()
-        output, attempts, exc = self._call_with_retry(runner, example.inputs, index)
+        output, attempts, exc = self._call_with_retry(runner, example.inputs, index, held)
         if exc is not None:
             return self._error_result(
                 index, example, time.perf_counter() - start, exc, attempts=attempts
@@ -1359,7 +1415,29 @@ class EvaluationHarness:
     async def _arun_one(
         self, runner: Callable[[Any], Awaitable[Any]], index: int, example: Example
     ) -> ExampleResult:
-        """The async twin of :meth:`_run_one`, which scores the output on a worker thread.
+        """The async twin of :meth:`_run_one`."""
+        if self.world is None:
+            return await self._arun_row(runner, index, example)
+        held = HeldWorld(self._world_for(example), example)
+
+        async def in_its_world(payload: Any) -> Any:
+            with held.for_call():
+                return await runner(payload)
+
+        with showing(held):
+            try:
+                return await self._arun_row(in_its_world, index, example, held)
+            finally:
+                await asyncio.to_thread(held.close)
+
+    async def _arun_row(
+        self,
+        runner: Callable[[Any], Awaitable[Any]],
+        index: int,
+        example: Example,
+        held: HeldWorld | None = None,
+    ) -> ExampleResult:
+        """The async twin of :meth:`_run_row`, which scores the output on a worker thread.
 
         Metrics are synchronous by contract, and an LLM judge's provider call
         is a network round trip: scored inline, the agent calls would overlap
@@ -1370,11 +1448,13 @@ class EvaluationHarness:
         if example.is_conversation:
             return await self._arun_conversation(runner, index, example)
         start = time.perf_counter()
-        output, attempts, exc = await self._acall_with_retry(runner, example.inputs, index)
+        output, attempts, exc = await self._acall_with_retry(runner, example.inputs, index, held)
         latency = time.perf_counter() - start
         if exc is not None:
             return self._error_result(index, example, latency, exc, attempts=attempts)
-        return await asyncio.to_thread(self._score_one, index, example, output, latency, attempts)
+        return await asyncio.to_thread(
+            in_world, self._score_one, index, example, output, latency, attempts
+        )
 
     def _error_result(
         self, index: int, example: Example, latency: float, exc: Exception, *, attempts: int = 1
