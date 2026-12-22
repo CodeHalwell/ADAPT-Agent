@@ -107,7 +107,8 @@ reward = Reward(refund_made)
 **A world** is a function of the task that returns a context manager. What it
 yields is the run's [`deps`](harness.md#dependencies-and-the-run-context). Every
 run has one to itself, which stays open until the run has been graded and is then
-cleared away. Tools run on worker threads, so it must allow that.
+cleared away. Tools run on worker threads, so it must allow that. An evaluation
+that gives up on a call at its `timeout=` leaves the world open until that call ends.
 
 **A reward** scores a run from 0 to 1. Its parts are functions like the one
 above, any [metric](evals.md), or both, averaged by `weights=` if you give

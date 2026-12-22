@@ -414,7 +414,7 @@ def test_the_tasks_come_in_batches_and_can_be_sent_elsewhere() -> None:
     assert [len(train_set.get_batch(i)) for i in range(2)] == [2, 1]
     again = pickle.loads(pickle.dumps(train_set.get_batch(0)[0]))
     assert isinstance(again, TaskRuns) and again.task.expected == ["7"]
-    assert again.setup.tasks == () and again.logging_tags() == ["order 7"]
+    assert again.setup.tasks == [] and again.logging_tags() == ["order 7"]
 
 
 def test_an_agent_that_waits_for_a_person_is_refused_at_the_start() -> None:
@@ -619,6 +619,18 @@ def test_an_estimate_counts_the_tokens_and_prices_them(monkeypatch: pytest.Monke
     unpriced = dataset().estimate(policy=Plays(careful))
     assert unpriced.usd is None and "price not known" in str(unpriced)
     assert unpriced.runs == 2 * 2 * 4  # one pass
+
+
+def test_an_estimate_leaves_the_tasks_to_train_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tasks can come from a generator, which can be read only once."""
+    monkeypatch.setattr("adapt_agent.harness.tinker.fetch_model_pricing", lambda name: None)
+    once = Training(
+        build_agent, iter(TASKS), reward=Reward(refund_made), world=shop, test=iter(TASKS[:1])
+    )
+    tasks = AgentTasks(setup=once, model_name=MODEL, renderer_name=KEEPS_THINKING, batch_size=2)
+    tasks.estimate(policy=Plays(careful))
+    train_set, test_set = asyncio.run(tasks())
+    assert test_set is not None and (len(train_set.loops), len(test_set.loops)) == (3, 1)
 
 
 def test_an_estimate_says_why_nothing_was_counted() -> None:

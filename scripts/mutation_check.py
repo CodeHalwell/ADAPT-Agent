@@ -4970,9 +4970,25 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "reward-retry-in-used-world",
         "adapt_agent/optimization/evaluation.py",
-        "                held.open()\n                return runner(payload)\n",
+        "                with held.for_call():\n                    return runner(payload)\n",
         "                held.deps or held.open()\n                return runner(payload)\n",
         "a run that is tried again does not find what the last try did",
+        tests=_TESTS_HARNESS_REWARDS,
+    ),
+    Mutant(
+        "reward-world-gone-early",
+        "adapt_agent/optimization/evaluation.py",
+        "                with held.for_call():\n                    return runner(payload)\n",
+        "                held.open()\n                return runner(payload)\n",
+        "a call that was given up on, and is still running, keeps its world until it ends",
+        tests=_TESTS_HARNESS_REWARDS,
+    ),
+    Mutant(
+        "reward-world-left-behind",
+        "adapt_agent/optimization/worlds.py",
+        "            kept = None if self._over else made\n",
+        "            kept = made\n",
+        "a world that was still being set up when its run ended is cleared away",
         tests=_TESTS_HARNESS_REWARDS,
     ),
     Mutant(

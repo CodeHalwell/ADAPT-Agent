@@ -215,6 +215,51 @@ def test_a_cancelled_run_leaves_no_world_behind() -> None:
     assert [made.open for made in Shop.made] == [False]
 
 
+@pytest.mark.parametrize("opening, working", [(0.0, 0.4), (0.4, 0.0)])
+def test_a_call_that_was_given_up_on_keeps_its_world_until_it_ends(
+    opening: float, working: float
+) -> None:
+    """It is still running, on a thread nobody can stop."""
+    found: list[bool] = []
+    ended = threading.Event()
+
+    @contextmanager
+    def slow_to_open(task: Example) -> Iterator[Shop]:
+        time.sleep(opening)
+        with shop(task) as made:
+            yield made
+
+    def overruns(payload: Any) -> str:
+        time.sleep(working)
+        found.append(current_world().open)
+        ended.set()
+        return "late"
+
+    harness = EvaluationHarness([exact_match], timeout=0.1, world=slow_to_open)
+    (row,) = harness.evaluate(overruns, GoldenDataset.from_list(TASKS[:1])).results
+    assert row.error_type == "RowTimeoutError" and not ended.is_set()
+    assert ended.wait(5) and found == [True]
+    deadline = time.monotonic() + 5
+    while Shop.made[0].open and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert [made.open for made in Shop.made] == [False]
+
+
+def test_an_awaited_call_that_is_cut_off_finishes_in_its_world() -> None:
+    found: list[bool] = []
+
+    async def overruns(payload: Any) -> str:
+        try:
+            await asyncio.sleep(60)
+        finally:
+            found.append(current_world().open)
+        return "never"
+
+    harness = EvaluationHarness([exact_match], timeout=0.05, world=shop)
+    asyncio.run(harness.aevaluate(overruns, GoldenDataset.from_list(TASKS[:1])))
+    assert found == [True] and [made.open for made in Shop.made] == [False]
+
+
 def test_opening_again_closes_the_last_world() -> None:
     held = HeldWorld(shop, Example("go"))
     first, second = held.open(), held.open()

@@ -295,6 +295,12 @@ class Training:
     runs: int = 8
     test: GoldenDataset | Iterable[Any] | str | Path | None = None
 
+    def __post_init__(self) -> None:
+        """Read the tasks once, as an estimate and the training both go through them."""
+        object.__setattr__(self, "tasks", checked_tasks(self.tasks))
+        if self.test is not None:
+            object.__setattr__(self, "test", checked_tasks(self.test))
+
     def to_dict(self) -> dict[str, Any]:
         """What the cookbook writes to its log of the settings: no task is in it."""
         return {

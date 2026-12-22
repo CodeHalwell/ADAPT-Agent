@@ -12,7 +12,8 @@ row) that returns a context manager::
 What it yields is given to the run as its ``deps``. The world stays open until
 the run has been graded, so a grader can look at what the run did and not only
 at what it says it did, and then it is closed. A run that is tried again gets a
-new one.
+new one. A call that evaluation gave up on at its ``timeout`` keeps its world
+until it ends.
 
 :func:`~adapt_agent.optimization.evals.evaluate_agent`, a harness agent's
 ``optimize`` and :func:`~adapt_agent.harness.collecting.collect` take
@@ -27,7 +28,7 @@ import contextvars
 import logging
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import Any
 
 from adapt_agent.exceptions import AdaptError
@@ -47,57 +48,103 @@ class WorldError(AdaptError):
     """
 
 
-class HeldWorld:
-    """One task's world while it is open. Without a world, it holds ``None``.
+class OpenWorld:
+    """A world that is cleared away when the last of its users lets go of it.
 
-    A lock makes :meth:`close` wait for an :meth:`open` that is still going on
-    another thread, so a cancelled run leaves no world behind.
+    Raises:
+        WorldError: It could not be set up.
+    """
+
+    def __init__(self, world: World, task: Example):
+        self._task = task
+        self._users = 1
+        self._lock = threading.Lock()
+        try:
+            self._made = world(task)
+            self.deps = self._made.__enter__()
+        except Exception as exc:
+            raise WorldError(
+                f"the world for {task_name(task)} could not be set up: {type(exc).__name__}: {exc}"
+            ) from exc
+
+    def share(self) -> None:
+        """Count one more user."""
+        with self._lock:
+            self._users += 1
+
+    def let_go(self) -> None:
+        """Count one user fewer. A world that cannot be cleared away is logged:
+        its run has already been graded."""
+        with self._lock:
+            self._users -= 1
+            if self._users:
+                return
+        try:
+            self._made.__exit__(None, None, None)
+        except Exception:
+            logger.warning(
+                "The world for %s could not be cleared away", task_name(self._task), exc_info=True
+            )
+
+
+class HeldWorld:
+    """The world of one task's run, kept until the run has been graded. Without
+    a world, it holds ``None``.
+
+    Each call to the agent has a new one, which the call and this both use. So a
+    call that was given up on, and is still running, does not find it gone.
     """
 
     def __init__(self, world: World | None, task: Example):
         self.deps: Any = None
-        self._world = world
+        self._world = world or no_world
         self._task = task
         self._lock = threading.Lock()
-        self._open: AbstractContextManager[Any] | None = None
+        self._held: OpenWorld | None = None
+        self._over = False
 
-    def open(self) -> Any:
-        """Set up a new world, in place of the one that is open, and return
-        what it yields.
+    @contextmanager
+    def for_call(self) -> Iterator[Any]:
+        """Set up a new world for one call to the agent, once the last one has
+        been let go of, and give what it yields.
 
         Raises:
             WorldError: It could not be set up.
         """
-        self.close()
-        if self._world is None:
-            return None
-        with self._lock:
-            try:
-                made = self._world(self._task)
-                self.deps = made.__enter__()
-            except Exception as exc:
-                raise WorldError(
-                    f"the world for {task_name(self._task)} could not be set up: "
-                    f"{type(exc).__name__}: {exc}"
-                ) from exc
-            self._open = made
-        return self.deps
+        self._keep(None)
+        made = OpenWorld(self._world, self._task)
+        token = _HELD.set(made)
+        try:
+            self._keep(made)
+            yield made.deps
+        finally:
+            _HELD.reset(token)
+            made.let_go()
+
+    def open(self) -> Any:
+        """Set up a new world, in place of the last one, and return what it yields."""
+        with self.for_call() as deps:
+            return deps
 
     def close(self) -> None:
-        """Clear the world away. One that cannot be is logged: its run has
-        already been graded."""
+        """Let go of the world, and of any that is still being set up."""
+        self._keep(None, over=True)
+
+    def _keep(self, made: OpenWorld | None, *, over: bool = False) -> None:
+        """Hold ``made`` in place of the last world, unless the run is over."""
         with self._lock:
-            held, self._open, self.deps = self._open, None, None
-            if held is None:
-                return
-            try:
-                held.__exit__(None, None, None)
-            except Exception:
-                logger.warning(
-                    "The world for %s could not be cleared away",
-                    task_name(self._task),
-                    exc_info=True,
-                )
+            self._over = self._over or over
+            kept = None if self._over else made
+            if kept is not None:
+                kept.share()
+            last, self._held = self._held, kept
+            self.deps = None if kept is None else kept.deps
+        if last is not None:
+            last.let_go()
+
+
+def no_world(task: Example) -> AbstractContextManager[None]:
+    return nullcontext()
 
 
 def task_name(task: Example) -> str:
@@ -107,7 +154,7 @@ def task_name(task: Example) -> str:
     return repr(text if len(text) <= 60 else f"{text[:57]}...")
 
 
-_HELD: contextvars.ContextVar[HeldWorld | None] = contextvars.ContextVar(
+_HELD: contextvars.ContextVar[HeldWorld | OpenWorld | None] = contextvars.ContextVar(
     "adapt_agent_world", default=None
 )
 
