@@ -1224,6 +1224,12 @@ list) is never stored under a persistent key and is always measured. Delete the 
 final line cut short by a crash is skipped and the file carries on from the
 line before.
 
+That check compares scores, not costs, and prices change. So with
+`objective="cost"` a stored evaluation is not enough to win on: a candidate
+that would be the cheapest so far, and any baseline, is measured again first.
+One that has become *cheaper* since is still ruled out by what it cost then, so
+start a new file after a price cut.
+
 A non-deterministic target is deliberately not resumed. Its verdict rests on
 each measurement being a fresh draw — reading back yesterday's lucky pass
 would be exactly the selection effect `repeats` exists to remove — and the

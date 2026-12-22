@@ -1212,7 +1212,9 @@ class Optimizer:
             same dataset rows, same live parameter values) is read back
             instead of re-run. Only a deterministic target resumes this way --
             a repeated measurement must be a fresh draw -- and a configuration
-            holding live objects (tools) is always re-measured. A file written
+            holding live objects (tools) is always re-measured, and so is one
+            that would win a search for ``"cost"``, as prices may have changed
+            since. A file written
             for different metrics, a different dataset or a different search
             space raises :class:`~adapt_agent.exceptions.CheckpointMismatchError`
             rather than being appended to.
@@ -3736,10 +3738,10 @@ class Optimizer:
         incumbent rows are the untuned agent's, as its baseline measured them.
         """
         if not self._fresh_measurements():
-            report = self._eval_config(target, config, dataset)
+            report = self._measure_once(target, state, config, dataset)
             incumbent = self._rows_to_beat(state)
             challenger = row_scores(report)
-            if not self._needs_reprobe(state, incumbent, challenger, report):
+            if not self._may_reprobe() or not self._would_win(state, report):
                 return [report], incumbent, challenger
             again = self._eval_config(target, config, dataset, fresh=True)
             again_rows = row_scores(again)
@@ -3760,6 +3762,31 @@ class Optimizer:
         rows = self._rows_to_beat(state) if self._for_cost else self._rows_of(incumbent_reports)
         return reports, rows, self._rows_of(reports)
 
+    def _measure_once(
+        self,
+        target: OptimizableAgent,
+        state: _SearchState,
+        config: dict[str, Any],
+        dataset: GoldenDataset,
+    ) -> EvaluationReport:
+        """One measurement of ``config``, a recorded one if there is one. A run for
+        cost does not let a candidate win on what it cost in an earlier run: that
+        one is measured now."""
+        report = self._eval_config(target, config, dataset)
+        if self._cost_is_old(report) and self._would_win(state, report):
+            report = self._eval_config(target, config, dataset, fresh=True)
+            self._store_report(target, dataset, report)
+        return report
+
+    def _cost_is_old(self, report: EvaluationReport) -> bool:
+        """Whether, in a run for cost, ``report`` was read back from the checkpoint
+        of an earlier run: prices and token use may have changed since, and unlike
+        the scores nothing checks them."""
+        checkpoint: _Checkpoint | None = getattr(self, "_checkpoint", None)
+        if checkpoint is None or not self._for_cost:
+            return False
+        return any(report is old for old in checkpoint.read_back)
+
     def _rows_to_beat(self, state: _SearchState) -> list[float | None] | None:
         """The scores a candidate is compared with: the best so far's, or in
         a run for cost the untuned agent's."""
@@ -3778,16 +3805,12 @@ class Optimizer:
         pair = cost_pair(state.best_costs, costs)
         return pair is not None and pair[1] < pair[0]  # false if either is NaN: not known
 
-    def _needs_reprobe(
-        self,
-        state: _SearchState,
-        incumbent: Sequence[float | None] | None,
-        challenger: Sequence[float | None] | None,
-        report: EvaluationReport,
-    ) -> bool:
-        if challenger is None or not report.is_complete or not self._may_reprobe():
+    def _would_win(self, state: _SearchState, report: EvaluationReport) -> bool:
+        """Whether this one measurement would make its candidate the best so far."""
+        challenger = row_scores(report)
+        if challenger is None or not report.is_complete:
             return False
-        comparison = self._compare(incumbent, challenger)
+        comparison = self._compare(self._rows_to_beat(state), challenger)
         wins = comparison is not None and self._passes(comparison)
         return wins and self._cheaper(state, self._costs([report]))
 
@@ -3924,6 +3947,7 @@ class Optimizer:
             checkpoint.pending = (persistent, report)
             return None
         cache[key] = report
+        checkpoint.read_back.append(report)
         logger.info("[%s] resumed one evaluation from %s", self.strategy_name, checkpoint.path)
         return report
 
@@ -4008,7 +4032,7 @@ class Optimizer:
         # Only the run's first baseline is the untuned agent; a stage's or a fold's was measured.
         first = getattr(self, "_baseline_stats", None) is None
         cached = self._cached_report(target, dataset)
-        if cached is not None:
+        if cached is not None and not self._cost_is_old(cached):
             if first:
                 self._note_baseline(cached)
             return cached
@@ -5947,6 +5971,8 @@ class _Checkpoint:
         self.verified = False
         #: The stored evaluation being re-measured: ``(key, report)``.
         self.pending: tuple[str | None, EvaluationReport] | None = None
+        #: The stored evaluations this run took as they were.
+        self.read_back: list[EvaluationReport] = []
         fingerprint = dict(fingerprint or {})
         if self.path.exists():
             text = self.path.read_text(encoding="utf-8")

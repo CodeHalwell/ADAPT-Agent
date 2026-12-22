@@ -4889,6 +4889,22 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_COST_OBJECTIVE,
     ),
     Mutant(
+        "opt-cost-resumed-winner-trusted",
+        _OPTIMIZERS,
+        "        if self._cost_is_old(report) and self._would_win(state, report):\n",
+        "        if False:\n",
+        "a resumed search for a lower cost measures a winner again before it is taken",
+        tests=_TESTS_COST_OBJECTIVE,
+    ),
+    Mutant(
+        "opt-cost-resumed-baseline-trusted",
+        _OPTIMIZERS,
+        "        if cached is not None and not self._cost_is_old(cached):\n",
+        "        if cached is not None:\n",
+        "a resumed search for a lower cost measures a fold's baseline again",
+        tests=_TESTS_COST_OBJECTIVE,
+    ),
+    Mutant(
         "opt-cost-unknown-accepted",
         _OPTIMIZERS,
         "        return pair is not None and pair[1] < pair[0]  #",

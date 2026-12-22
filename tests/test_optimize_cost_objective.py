@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -196,6 +197,38 @@ def test_a_winner_that_costs_more_on_the_held_out_rows_is_not_applied() -> None:
     result = search().optimize(agent, rows(8), val_dataset=rows(8, start=20))
     assert state["model"] == "big"
     assert result.rejected_reason == "not cheaper on the held-out set"
+
+
+@pytest.mark.parametrize("options", [{}, {"repeats": 1}, {"detect_nondeterminism": False}])
+def test_a_resumed_search_does_not_trust_what_a_winner_cost_before(
+    tmp_path: Path, options: dict[str, Any]
+) -> None:
+    prices = {"big": 0.002, "small": 0.001}
+    options = {**options, "checkpoint_path": tmp_path / "run.jsonl", "holdout_fraction": 0}
+
+    target, state, _ = agent_on(["big", "small"], cost=lambda model, row: prices[model])
+    assert search(**options).optimize(target, rows(200)).improved and state["model"] == "small"
+
+    prices["small"] = 0.05
+    target, state, asked = agent_on(["big", "small"], cost=lambda model, row: prices[model])
+    result = search(**options).optimize(target, rows(200))
+    assert not result.improved and state["model"] == "big"
+    assert result.history[-1].cost_usd == pytest.approx(0.05)
+    assert asked.count("small") == 200, "measured again, once"
+
+
+def test_a_resumed_search_does_not_trust_what_a_folds_baseline_cost_before(tmp_path: Path) -> None:
+    prices = {"big": 0.010, "mid": 0.006}
+    options: dict[str, Any] = {"checkpoint_path": tmp_path / "run.jsonl", "verify": "cv"}
+
+    target, state, _ = agent_on(["big", "mid"], cost=lambda model, row: prices[model])
+    assert search(**options).optimize(target, rows(300)).improved and state["model"] == "mid"
+
+    prices["big"] = 0.002
+    target, state, _ = agent_on(["big", "mid"], cost=lambda model, row: prices[model])
+    result = search(**options).optimize(target, rows(300))
+    assert state["model"] == "big"
+    assert result.validation_cost == pytest.approx(0.002), "no fold chose the dearer model"
 
 
 def test_cross_validation_judges_the_cost_on_the_folds_left_out() -> None:
