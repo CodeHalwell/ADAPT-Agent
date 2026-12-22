@@ -43,6 +43,7 @@ guardrails and the measurements built in.
 | Gate CI on an eval score | [CLI: Gating CI](cli.md#gating-ci) |
 | See it with my framework | [Framework Guides](frameworks/index.md) |
 | Build an agent on ADAPT-Agent's own loop | [Agent Harness](harness.md) (experimental) |
+| Train an open model inside that agent | [Training a Model](training.md) (experimental) |
 | Add guardrails to an agent | [Governance Quick Start](governance-quickstart.md) |
 | Know what the guardrails do *not* catch | [Security Model](security.md) |
 

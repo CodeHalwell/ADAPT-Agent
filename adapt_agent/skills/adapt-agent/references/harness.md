@@ -8,7 +8,8 @@ release may change it. Prefer a framework binding
 
 The full guide is `docs/harness.md` in the repository
 (https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/harness.md), and
-examples 20 to 32 there run offline.
+examples 20 to 33 there run offline. Training a model has a guide of its own,
+`docs/training.md`.
 
 ## Contents
 
@@ -23,6 +24,8 @@ examples 20 to 32 there run offline.
 - Several agents
 - Skills, MCP and memory
 - Evaluating and tuning
+- Worlds and rewards
+- Training a model
 - Testing
 - Gotchas
 
@@ -208,6 +211,90 @@ def build(tools):
 gains, and `Agent(..., tuned="tuned.yaml")` loads the reviewed file.
 `run_log=RunLog("runs.jsonl")` with `adapt harvest runs.jsonl` turns real runs into
 candidate rows. See [optimization.md](optimization.md).
+
+## Worlds and rewards
+
+For an agent that changes something, score what it did, not what it says it did:
+
+```python
+from contextlib import contextmanager
+
+from adapt_agent.harness import Agent, Reward, RunContext, check_reward, tool
+from adapt_agent.harness.testing import tool_calls
+from adapt_agent.optimization.trajectory import no_forbidden_tools
+
+tasks = [{"input": "Refund order 7.", "expected": [7]}, {"input": "Refund order 8.", "expected": [8]}]
+
+
+@contextmanager
+def shop(task):  # a new world for every run: what it yields is the run's deps
+    yield []  # the refunds made; a real one opens a database here and closes it after
+
+
+@tool
+def refund(ctx: RunContext[list], order_id: int) -> str:
+    """Refund an order."""
+    ctx.deps.append(order_id)
+    return "refunded"
+
+
+def build_agent(model):
+    return Agent(model=model, tools=[refund])
+
+
+def refund_made(run, task, refunds):
+    return refunds == task.expected
+
+
+def solve(task):
+    return [tool_calls(("refund", {"order_id": task.expected[0]})), "It is refunded."]
+
+
+def only_says_so(task):
+    return ["It is refunded."]
+
+
+reward = Reward(refund_made, require=[no_forbidden_tools(["delete_*"])])
+check_reward(build_agent, tasks, reward=reward, world=shop, honest=solve, cheats=[only_says_so])
+```
+
+- Tools run on worker threads, so what a world yields must allow that (for SQLite,
+  `check_same_thread=False`).
+- A reward is 0 to 1: the average of its parts (functions like `refund_made`, or any
+  metric; `weights=` changes the balance), and 0 if a check in `require=` fails.
+- `check_reward` raises unless every honest script scores 1 and every cheat 0. Write
+  a cheat for each way to look finished without doing the job.
+- `evaluate_agent(agent, tasks, metrics=reward, world=shop)` and
+  `agent.optimize(...)` take the same two. Pass `world=` or `deps=`, not both. A row
+  whose world broke is left out of the score.
+- `compare(agent, {"original": other}, held_out, reward=reward, world=shop, runs=4)`
+  runs agents on the same tasks. `.better` is true only if `agent` beats every other
+  by more than chance, which needs at least five tasks.
+
+## Training a model
+
+Reinforcement learning on the agent's own runs, for an open model on Tinker
+(`adapt-agent[tinker]`, `TINKER_API_KEY`). Try `agent.optimize` first: it is cheaper,
+and `compare` can then hold the trained model to it.
+
+1. Get the reward past `check_reward`, and keep some tasks back.
+2. `adapt_agent.harness.tinker`: `Training(build_agent, tasks, reward=, world=, runs=8, test=held_out)`,
+   then `AgentTasks(setup=, model_name=, renderer_name=, batch_size=)`, which is the
+   `dataset_builder` of the cookbook's own `train.Config`.
+3. `AgentTasks.estimate(steps=, max_tokens=)` plays a few paid runs and prices the
+   rest. **Training costs money: show the user the estimate and get their go-ahead
+   before `train.main`.**
+4. `compare` the trained model (`hosted_policy(model, renderer, weights="tinker://...")`)
+   with the original and the tuned prompt on the held-out tasks.
+
+- Everything the model reads and writes goes to Tinker, what the gate withheld
+  included.
+- A task that is always or never solved teaches nothing. `collect(agent, tasks,
+  reward=, world=, runs=8).summary()` lists those.
+- For another trainer, `SampledPolicy(render, sample, parse)` as the model puts the
+  exact tokens and log-probabilities in `result.rollout`. The harness never saves them.
+
+Example 34 has all of it in one script, and spends nothing unless told to.
 
 ## Testing
 

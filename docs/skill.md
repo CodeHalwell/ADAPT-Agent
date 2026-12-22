@@ -33,7 +33,8 @@ adapt-agent/
     ├── guardrails.md             # tool-call governance (ToolPolicy, approvals), the native
     │                             #   binding per framework, adapters, firewall / policy /
     │                             #   detector / trust / taint, observer and OpenTelemetry
-    ├── harness.md                # building an agent on the library's own harness
+    ├── harness.md                # building an agent on the library's own harness, and
+    │                             #   training a model on its runs
     └── optimization.md           # tunable knobs, optimizers, what "improved" means
                                   #   (significance, held-out gain), training config
 ```

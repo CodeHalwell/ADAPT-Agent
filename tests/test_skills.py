@@ -396,6 +396,8 @@ _EXAMPLE_OBJECTS = {
     "model": "adapt_agent.harness:ScriptedProvider",
     "run": "adapt_agent.harness:RunResult",
     "call": "adapt_agent.core.messages:ToolUseBlock",
+    "ctx": "adapt_agent.harness:RunContext",
+    "task": "adapt_agent.optimization:Example",
 }
 
 #: Example names that are not first-party objects (user code, stdlib, placeholders).

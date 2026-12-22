@@ -172,9 +172,11 @@ print([(v.phase, v.tool_name, v.outcome) for v in run.decisions])   # every verd
 
 - **Models** — Anthropic, OpenAI (Chat Completions and Responses), Gemini, Mistral, Cohere, Bedrock, Hugging Face and OpenAI-compatible servers such as Ollama, with retries and fallbacks.
 - **Tools** — typed Python functions, MCP servers, the few a [dotfetch](https://github.com/CodeHalwell/dotfetch) registry has for each run, skills, and other agents as sub-agents.
-- **Control** — approvals that can pause a run and resume it in another process, budgets on tokens and cost, taint tracking of untrusted content, and hooks.
+- **Control** — approvals that can pause a run and resume it in another process, budgets on tokens and cost, taint tracking of untrusted content, dry runs that show what an agent would do, and hooks.
+- **Fast and slow thinking** — a decision model sends the easy requests to a lighter model, and asks for approval when a tool call looks risky.
 - **Conversations** — streaming, sessions kept in files or SQLite, memory, typed output and context management.
 - **Several agents as one** — `sequence`, `parallel`, `loop` and `handoff`, under one trace and one budget.
+- **Training** — score an agent's runs by what they did, train an open model on them with [Tinker](https://thinkingmachines.ai/tinker/), and test whether it helped. See the [training guide](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/training.md).
 
 Its API may change before it is declared stable. Start with the [harness guide](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/harness.md) and [the fifteen harness examples](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/README.md#building-an-agent-on-the-harness), which all run offline.
 
@@ -197,6 +199,7 @@ See [docs/evals.md](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/ev
 - **Optimizers** — `make_default_optimizer` (a pipeline), `CoordinateAscentOptimizer`, `ComponentOptimizer` (tries first the components that failed rows point to), `GridSearchOptimizer`, `RandomSearchOptimizer`, `EvolutionaryOptimizer`, `BootstrapFewShotOptimizer`.
 - **What can be tuned** — prompts, few-shot examples, models, hyperparameters, routing knobs and tool allow-lists; an LLM judge can propose prompt rewrites from the rows that failed.
 - **Significance-tested acceptance** — a paired sign-flip test on per-row deltas, a held-out check when you supply `val_dataset` (or the dataset is large enough to split), re-measurement of non-deterministic agents; the result reports `significant`, `p_value` and a confidence interval.
+- **Tuning for cost** — `objective="cost"` looks for a cheaper agent whose score is shown to hold.
 - **Tuned configs as artefacts** — `result.to_config("tuned.yaml")` / `load_tuned_config`, so the loop is *optimise → diff → review → commit*. `apply()` is strict, so a tuned file that no longer matches the agent fails loudly, and `load_tuned_config(path, agent=agent)` warns when the agent has drifted from what the file was tuned against.
 - **Budgets and resumable runs** — limits on agent calls, time, tokens and cost; a per-call timeout; a checkpoint file that makes a crashed run cheap to repeat.
 
