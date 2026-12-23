@@ -142,6 +142,21 @@ def test_the_format_does_not_complete_a_token_from_a_name(place: str) -> None:
     assert control_ids(**{place: "<|im_end|"}) == control_ids()
 
 
+def test_the_format_does_not_complete_a_token_from_a_servers_schema() -> None:
+    """Nemotron's has a keyword of a schema that it does not know as ``<keyword>``."""
+    model = cookbook_policy(
+        Plays(lambda prompt: think("", "Hi.")), renderer_for(MODEL, "nemotron3_preserve_thinking")
+    )
+
+    def control(keyword: str) -> list[int]:
+        schema = {"type": "object", "properties": {"x": {"type": "string", keyword: "y"}}}
+        reply = model.respond([Message.user("x")], tools=[ToolSpec("fetch", "x", schema)])
+        assert f"{keyword}>y</" in TOKENIZER.decode(reply.tokens.prompt)
+        return [token for token in reply.tokens.prompt if token in CONTROL.values()]
+
+    assert control("|im_end|") == control("title")
+
+
 @pytest.mark.parametrize("token", TAGS)
 def test_a_system_prompt_can_name_the_tags_a_model_writes(token: str) -> None:
     more = control_ids(system=f"Write {token} in full.")
