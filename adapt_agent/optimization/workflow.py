@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 from adapt_agent.adapters._governed import resolve_result
@@ -16,16 +17,24 @@ from adapt_agent.optimization.introspection import detect, introspect_components
 from adapt_agent.optimization.parameters import detach
 from adapt_agent.optimization.runners import framework_runner
 from adapt_agent.optimization.target import OptimizableAgent
+from adapt_agent.optimization.trajectory import (
+    AgentRun,
+    note_runs,
+    record_run,
+    record_workflow,
+    recording_runs,
+)
 
 Step = Callable[[Any], Any]
 
 
-def run_branch(step: Step, value: Any) -> Any:
+def run_branch(step: Step, value: Any) -> AgentRun:
     """Own the default event loop used by synchronous SDKs on this worker."""
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:
-        return step(value)
+        with recording_runs() as inside:
+            return AgentRun(step(value), tuple(inside))
     finally:
         asyncio.set_event_loop(None)
         loop.close()
@@ -57,6 +66,11 @@ class AgentWorkflow:
     SDK steps return final text by default. Python callables retain structured
     results. Supply a step in ``runners`` to adapt its input, preserve native
     output, or create a fresh session from the live component for each call.
+
+    An evaluation counts the tool calls, tokens and cost of every step, whatever
+    the step passes on. A plain function is passed over, unless its result lists
+    tool calls. An agent whose result leaves its tool calls out makes those of
+    the whole workflow unknown.
 
     With ``trace=True``, return the final ``answer``, the last output of each
     named step in ``stages`` and the ``final_component`` (None for a callable
@@ -95,10 +109,14 @@ class AgentWorkflow:
         if name not in self.components:
             raise ValueError(f"Unknown workflow step {name!r}")
         agent = self.components[name]
+        framework = detect(agent)
         run = self.runners.get(name)
         if run is None:
-            run = framework_runner(agent) if detect(agent) else resolve_runner(agent)
-        return lambda value: resolve_result(run(value))
+            run = framework_runner(agent) if framework else resolve_runner(agent)
+        is_agent = bool(framework) or isinstance(agent, OptimizableAgent)
+        return lambda value: record_run(
+            lambda given: resolve_result(run(given)), value, is_agent=is_agent
+        )
 
     def target(self, names: tuple[str, ...], run: Step, name: str) -> OptimizableAgent:
         if not names:
@@ -122,7 +140,9 @@ class AgentWorkflow:
             if isinstance(child, OptimizableAgent)
             for param in child.parameters
         ]
-        target = OptimizableAgent(run, parameters=discovered + nested, name=name)
+        target = OptimizableAgent(
+            partial(record_workflow, run), parameters=discovered + nested, name=name
+        )
         target.components = components
         return target
 
@@ -157,8 +177,11 @@ class AgentWorkflow:
                 }
                 outputs = {}
                 for key, future in pending.items():
-                    outputs[key] = future.result()
-                    trace.record(key, outputs[key])
+                    branch = future.result()
+                    outputs[key] = branch.result
+                    trace.record(key, branch.result)
+                    # Here, not in the branch: calls are in the branches' order, not in finishing order.
+                    note_runs(branch.inside)
             answer = resolve_result(merge(outputs))
             if isinstance(join, str):
                 trace.record(join, answer)

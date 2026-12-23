@@ -30,7 +30,7 @@ from typing import Any, cast
 
 from adapt_agent.exceptions import AdaptError, FatalEvaluationError
 from adapt_agent.optimization.dataset import Example, GoldenDataset
-from adapt_agent.optimization.extractors import extract_output_text, extract_usage, usage_numbers
+from adapt_agent.optimization.extractors import extract_output_text, usage_numbers
 from adapt_agent.optimization.metrics import Metric, MetricFn, coerce_metric
 from adapt_agent.optimization.retry import (
     DEFAULT_RETRY_POLICY,
@@ -40,7 +40,7 @@ from adapt_agent.optimization.retry import (
     consume_retries_exhausted,
     is_transient_error,
 )
-from adapt_agent.optimization.trajectory import scoring_raw_output
+from adapt_agent.optimization.trajectory import AgentRun, recording_runs, scoring_run
 from adapt_agent.optimization.worlds import (
     HeldWorld,
     World,
@@ -364,6 +364,13 @@ def first_turn_errors(turns: list[dict[str, Any]]) -> dict[str, str]:
     return errors
 
 
+def scored_some(result: ExampleResult, metric: str) -> bool:
+    """Whether ``metric`` scored the row: for a conversation, at least one turn of it."""
+    if metric not in result.metric_errors:
+        return True
+    return any(t["scored"] and metric not in t["metric_errors"] for t in result.turns or ())
+
+
 def failure_notes(exc: BaseException, declared: Any) -> tuple[Any, bool]:
     """The fallback a failed metric call scores, and whether its retries were spent.
 
@@ -682,6 +689,8 @@ class EvaluationReport:
             (see :attr:`ExampleResult.not_applicable`), metric name -> count.
             Such rows are outside that metric's denominator; metrics that
             applied everywhere are absent.
+        unmeasured_metrics: Metrics that failed on every answer they were given.
+            Their aggregate is an error default, not a score.
 
     The fields from ``n_transient_errors`` on were added after 0.3.0 and are
     appended, never inserted. This dataclass is public and positional
@@ -709,6 +718,7 @@ class EvaluationReport:
     n_metric_errors: int = 0
     n_agent_calls: int = 0
     n_not_applicable: dict[str, int] = field(default_factory=dict)
+    unmeasured_metrics: list[str] = field(default_factory=list)
 
     @property
     def n_agent_errors(self) -> int:
@@ -1251,7 +1261,7 @@ class EvaluationHarness:
         index: int,
         held: HeldWorld | None = None,
     ) -> tuple[Any, int, Exception | None]:
-        """Run the agent once, retrying excusable failures. ``(output, attempts, error)``.
+        """Run the agent once, retrying excusable failures. ``(run, attempts, error)``.
 
         Each try has a new world, when there is one. Setting it up is not the
         agent's time, so ``timeout`` does not cover it.
@@ -1305,20 +1315,26 @@ class EvaluationHarness:
                 await asyncio.sleep(delay)
                 attempt += 1
 
-    def _call_agent(self, runner: Callable[[Any], Any], payload: Any) -> Any:
+    def _call_agent(self, runner: Callable[[Any], Any], payload: Any) -> AgentRun:
         """One call to the agent, within ``timeout`` when one is set."""
         timeout = getattr(self, "timeout", None)
-        if timeout is None:
-            return require_finished(runner(payload))
-        self._check_hung_calls(timeout)
-        return require_finished(call_with_timeout(runner, payload, timeout, self._abandoned))
+        with recording_runs() as inside:
+            if timeout is None:
+                output = runner(payload)
+            else:
+                self._check_hung_calls(timeout)
+                output = call_with_timeout(runner, payload, timeout, self._abandoned)
+        return AgentRun(require_finished(output), tuple(inside))
 
-    async def _acall_agent(self, runner: Callable[[Any], Awaitable[Any]], payload: Any) -> Any:
+    async def _acall_agent(self, runner: Callable[[Any], Awaitable[Any]], payload: Any) -> AgentRun:
         """One awaited call to the agent, within ``timeout`` when one is set."""
         timeout = getattr(self, "timeout", None)
-        if timeout is None:
-            return require_finished(await runner(payload))
-        return require_finished(await self._await_with_timeout(runner, payload, timeout))
+        with recording_runs() as inside:
+            if timeout is None:
+                output = await runner(payload)
+            else:
+                output = await self._await_with_timeout(runner, payload, timeout)
+        return AgentRun(require_finished(output), tuple(inside))
 
     def _agent_retry_delay(
         self, exc: Exception, attempt: int, started: float, index: int
@@ -1405,12 +1421,12 @@ class EvaluationHarness:
         if example.is_conversation:
             return self._run_conversation(runner, index, example)
         start = time.perf_counter()
-        output, attempts, exc = self._call_with_retry(runner, example.inputs, index, held)
+        run, attempts, exc = self._call_with_retry(runner, example.inputs, index, held)
         if exc is not None:
             return self._error_result(
                 index, example, time.perf_counter() - start, exc, attempts=attempts
             )
-        return self._score_one(index, example, output, time.perf_counter() - start, attempts)
+        return self._score_one(index, example, run, time.perf_counter() - start, attempts)
 
     async def _arun_one(
         self, runner: Callable[[Any], Awaitable[Any]], index: int, example: Example
@@ -1448,12 +1464,12 @@ class EvaluationHarness:
         if example.is_conversation:
             return await self._arun_conversation(runner, index, example)
         start = time.perf_counter()
-        output, attempts, exc = await self._acall_with_retry(runner, example.inputs, index, held)
+        run, attempts, exc = await self._acall_with_retry(runner, example.inputs, index, held)
         latency = time.perf_counter() - start
         if exc is not None:
             return self._error_result(index, example, latency, exc, attempts=attempts)
         return await asyncio.to_thread(
-            in_world, self._score_one, index, example, output, latency, attempts
+            in_world, self._score_one, index, example, run, latency, attempts
         )
 
     def _error_result(
@@ -1487,7 +1503,7 @@ class EvaluationHarness:
         )
 
     def _score_one(
-        self, index: int, example: Example, output: Any, latency: float, attempts: int = 1
+        self, index: int, example: Example, run: AgentRun, latency: float, attempts: int = 1
     ) -> ExampleResult:
         """Apply the output extractor and every metric. Shared by both paths.
 
@@ -1498,7 +1514,7 @@ class EvaluationHarness:
         score that computed perfectly well, and (with the completeness gate)
         could abort a run.
         """
-        scored = self._score_output(index, example, output)
+        scored = self._score_run(index, example, run)
         transient_metrics = scored["transient_metrics"]
         not_applicable = tuple(scored.get("not_applicable") or ())
         transient = self.primary_metric in transient_metrics
@@ -1520,20 +1536,20 @@ class EvaluationHarness:
             row_id=row_id(example),
         )
 
-    def _score_output(self, index: int, example: Example, raw: Any) -> dict[str, Any]:
+    def _score_run(self, index: int, example: Example, run: AgentRun) -> dict[str, Any]:
         """Extract, then score one output with every metric.
 
-        The *raw* result is kept for the duration of scoring so trajectory
+        The run itself is kept for the duration of scoring so trajectory
         metrics can read the tool calls the extractor is about to flatten away,
         and so usage can be read off the framework's own result object.
         """
-        usage = extract_usage(raw)
-        output = self._extract_output(index, raw)
+        usage = run.usage()
+        output = self._extract_output(index, run.result)
         scores: dict[str, float] = {}
         transient_metrics: list[str] = []
         not_applicable: list[str] = []
         metric_errors: dict[str, str] = {}
-        with scoring_raw_output(raw):
+        with scoring_run(run):
             for metric in self.metrics:
                 self._begin_metric_usage(metric)
                 score, transient, error, applies = self._grade(metric, output, example, index)
@@ -1663,7 +1679,7 @@ class EvaluationHarness:
         total_attempts = 0
         for position, turn in enumerate(example.turns or []):
             turn_start = time.perf_counter()
-            output, attempts, exc = self._call_with_retry(
+            run, attempts, exc = self._call_with_retry(
                 runner, self._turn_payload(history, turn["input"]), index
             )
             total_attempts += attempts
@@ -1672,7 +1688,7 @@ class EvaluationHarness:
                     index, example, time.perf_counter() - start, exc, total_attempts, records
                 )
             records.append(
-                self._score_turn(index, example, position, turn, output, turn_start, history)
+                self._score_turn(index, example, position, turn, run, turn_start, history)
             )
         return self._conversation_result(
             index, example, time.perf_counter() - start, total_attempts, records
@@ -1687,7 +1703,7 @@ class EvaluationHarness:
         total_attempts = 0
         for position, turn in enumerate(example.turns or []):
             turn_start = time.perf_counter()
-            output, attempts, exc = await self._acall_with_retry(
+            run, attempts, exc = await self._acall_with_retry(
                 runner, self._turn_payload(history, turn["input"]), index
             )
             total_attempts += attempts
@@ -1697,7 +1713,7 @@ class EvaluationHarness:
                 )
             records.append(
                 await asyncio.to_thread(
-                    self._score_turn, index, example, position, turn, output, turn_start, history
+                    self._score_turn, index, example, position, turn, run, turn_start, history
                 )
             )
         return self._conversation_result(
@@ -1710,14 +1726,14 @@ class EvaluationHarness:
         example: Example,
         position: int,
         turn: dict[str, Any],
-        output: Any,
+        run: AgentRun,
         turn_start: float,
         history: list[dict[str, Any]],
     ) -> dict[str, Any]:
         """Record one turn and add it to ``history``; a ``score: false`` turn is not scored."""
         latency = time.perf_counter() - turn_start
         scored_flag = turn.get("score", True) is not False
-        text = extract_output_text(output)
+        text = extract_output_text(run.result)
         history.append({"role": "user", "content": turn["input"]})
         history.append(
             {"role": "assistant", "content": text if isinstance(text, str) else str(text)}
@@ -1730,7 +1746,7 @@ class EvaluationHarness:
             "scored": scored_flag,
         }
         if scored_flag:
-            scored = self._score_output(index, self._turn_example(example, position, turn), output)
+            scored = self._score_run(index, self._turn_example(example, position, turn), run)
         else:
             scored = {
                 "output": text,
@@ -1738,7 +1754,7 @@ class EvaluationHarness:
                 "transient_metrics": [],
                 "not_applicable": [],
                 "metric_errors": {},
-                "usage": extract_usage(output),
+                "usage": run.usage(),
             }
         record.update(
             output=scored["output"] if self.capture_output else None,
@@ -1988,10 +2004,13 @@ class _Accumulator:
         self._n_metric_errors = 0
         self._n_agent_calls = 0
         self._not_applicable: dict[str, int] = {}
+        self._failed: set[str] = set()
+        self._measured: set[str] = set()
 
     def add(self, result: ExampleResult) -> None:
         """Fold one result into the running totals."""
         self._count_row(result)
+        self._note_measured(result)
         self._bank_scores(result)
         self._keep(result)
 
@@ -2008,6 +2027,16 @@ class _Accumulator:
             self._n_errors += 1
         if result.transient:
             self._n_transient_errors += 1
+
+    def _note_measured(self, result: ExampleResult) -> None:
+        """Note which metrics failed on the row's answer, and which gave it a score."""
+        self._failed.update(result.metric_errors)
+        if result.error is not None and not result.transient:
+            return  # the agent failed: every metric's 0 is for that, and no metric ran
+        no_score = {*result.transient_metrics, *result.not_applicable}
+        self._measured.update(
+            name for name in result.scores if name not in no_score and scored_some(result, name)
+        )
 
     def _bank_scores(self, result: ExampleResult) -> None:
         """Bank each score that is a measurement, and count the ones that are not.
@@ -2070,6 +2099,7 @@ class _Accumulator:
             n_metric_errors=self._n_metric_errors,
             n_agent_calls=self._n_agent_calls,
             n_not_applicable=dict(self._not_applicable),
+            unmeasured_metrics=sorted(self._failed - self._measured),
         )
 
     def _check_applicability(self) -> None:

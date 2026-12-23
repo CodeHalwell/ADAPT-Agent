@@ -701,7 +701,8 @@ report.aggregate   # {"exact_match": 0.9, "tool_sequence": 0.8, "tool_call_args_
 **Where the trajectory comes from.** The harness keeps each row's *raw* result
 (before `output_extractor` flattens it to text) and
 `extract_trajectory(result)` recovers the calls, duck-typed like the text
-extractor:
+extractor. That includes the result behind a runner that returns only text, such
+as `framework_runner`:
 
 | Framework | Read from |
 | --- | --- |
@@ -709,9 +710,10 @@ extractor:
 | Pydantic AI | `AgentRunResult.all_messages()`: `ToolCallPart` / `ToolReturnPart` |
 | OpenAI Agents SDK | `RunResult.new_items`: `ToolCallItem` / `ToolCallOutputItem` (steps from `raw_responses`) |
 | Google ADK | event stream: `content.parts[*].function_call` / `function_response` |
-| Microsoft Agent Framework | `AgentResponse.messages[*].contents` of type `function_call` / `function_result` |
+| Microsoft Agent Framework | `AgentResponse.messages[*].contents` of type `function_call` / `function_result`; for a workflow, those of each agent in it (without a step count) |
 | Claude Agent SDK | message stream: `ToolUseBlock` in `AssistantMessage`, `ToolResultBlock` in replies |
 | ADAPT-Agent [harness](harness.md) | `RunResult.trajectory`, as recorded: refused calls and the step count included |
+| [`AgentWorkflow`](optimization.md#composing-a-workflow) | the result of each step, whatever the step passes on |
 | OpenAI chat completions | assistant `tool_calls` (`function.name` / `function.arguments`), `role: "tool"` replies |
 | Your own agent | return `{"output": ..., "tool_calls": [{"name": ..., "arguments": {...}, "result": ...}], "steps": 3}` |
 
@@ -720,6 +722,23 @@ call id. A step is one model response; when a result does not expose its step
 count, `max_steps` refuses to score rather than guess (budget tool calls with
 `max_tool_calls` instead). For a framework not listed, return the dict form or
 pass a `Trajectory` yourself.
+
+**A result that does not say which tools were called is an error** for its row.
+Taken as "none", plain text would pass `no_forbidden_tools` whatever the agent
+had done. These do not say:
+
+- Plain text, or a dict without `tool_calls`. Return the framework's own result,
+  or the dict form, with an empty list when nothing was called.
+- A LangGraph state without `messages`, or a chain that ends in text.
+- CrewAI's `CrewOutput`, and in most cases the output of a single CrewAI agent.
+  Have your tools note their calls, and return the dict form.
+- The answer of a Microsoft `workflow.as_agent()`. Evaluate the workflow itself.
+
+**Only what the result shows is checked.** A runner that returns just the last
+message says that *that message* called nothing, so return the whole state. An
+agent that runs inside a tool, or in a graph node that passes on only its answer,
+keeps its calls to itself: evaluate it separately, or add its messages to the
+result.
 
 ## Multi-turn evals
 
@@ -761,7 +780,8 @@ Every row records its latency (`result.latency`); the report adds
 `context_wrapper.usage`, Microsoft's `usage_details`, LangChain
 `usage_metadata`, ADK `usage_metadata`, or Claude's `ResultMessage`
 (`total_cost_usd`) -- normalised to `input_tokens`, `output_tokens`,
-`total_tokens`, `cost_usd` on `result.usage`, and summed on `report.usage`.
+`total_tokens`, `cost_usd` on `result.usage`, and summed on `report.usage`. A
+runner that returns only text reports them too, from the result behind it.
 
 Most frameworks report tokens but not money, and no judge provider reports
 money at all. ADAPT ships no price list -- prices change and differ by

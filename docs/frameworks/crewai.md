@@ -593,7 +593,10 @@ report = harness.evaluate(target, data)
 ```
 
 Built-in metrics include `exact_match`, `token_f1`, `contains`, `regex_match`,
-`jaccard`, `numeric_close`, `json_subset`, and `levenshtein_ratio`.
+`jaccard`, `numeric_close`, `json_subset`, and `levenshtein_ratio`. A crew's
+output does not say which tools were called, so a
+[tool-call check](../evals.md#trajectory-tool-call-evals) needs a function that
+runs the crew and returns `{"output": ..., "tool_calls": [...]}`.
 
 **The judge** (`LLMJudge`) is provider-agnostic -- back it with any callable
 `(prompt, system=None) -> str`. For real runs use `ClaudeJudge(model="claude-opus-5-5")`,

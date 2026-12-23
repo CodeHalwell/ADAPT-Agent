@@ -473,8 +473,8 @@ beside `input` / `expected`:
 | `tools_offered(expected_tools=None)` | the fraction of the row's `expected_tools` that a **harness** run offered the model, called or not; names as offered (`"dotfetch__shop__lookup_order"`) |
 
 A row that declares nothing a metric needs is an **error** for that row, never a
-silent pass: apply trajectory metrics per row through `checks` when only some rows
-have expectations. `tools_offered` instead leaves such a row out of its mean, and
+silent pass, and so is a result that does not say which tools were called. Apply
+trajectory metrics per row through `checks` when only some rows have expectations. `tools_offered` instead leaves such a row out of its mean, and
 any result that is not a harness run's.
 
 ```python
@@ -493,8 +493,13 @@ Pydantic AI, OpenAI Agents, Google ADK, Microsoft Agent Framework, the Claude
 Agent SDK, ADAPT-Agent harness results and OpenAI chat-completions shapes. For
 your own agent return
 `{"output": ..., "tool_calls": [{"name": ..., "arguments": {...}, "result": ...}],
-"steps": 3}`. `max_steps` refuses to score when a result does not expose its step
-count; budget `max_tool_calls` instead.
+"steps": 3}`, with an empty `tool_calls` when there were none. `max_steps` refuses to
+score when a result does not expose its step count; budget `max_tool_calls` instead.
+
+Plain text, a dict without `tool_calls`, a LangGraph state without `messages`,
+CrewAI's `CrewOutput` and the answer of a Microsoft `workflow.as_agent()` do not say
+what was called: return the dict form, or evaluate the workflow itself. A runner
+that returns only the last message hides the calls before it; return the whole state.
 
 ## Multi-turn evals
 

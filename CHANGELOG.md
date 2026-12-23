@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes to check before upgrading
 
+- **A tool-call check can fail where it passed.** `adapt evaluate` and tuning lost
+  the tool calls of OpenAI Agents, Google ADK and Claude agents (see *Fixed*), so a
+  gate on `no_forbidden_tools` may now stop a build because a forbidden tool really
+  was called.
+- **A result that does not say which tools were called is now an error for its
+  row.** Plain text, a dict without `tool_calls`, a LangGraph state without
+  `messages`, CrewAI's `CrewOutput` and the answer of a Microsoft
+  `workflow.as_agent()` used to count as "no tools called", which
+  `no_forbidden_tools` passes. The message says what to return instead. When a check
+  fails on every row, `adapt evaluate` exits with 4.
+- **Run budgets and constraints now count what those agents spend.** `max_tokens`
+  and `max_cost` never stopped such a run, because no usage reached them.
+- **A tuning run scored by a tool-call check cannot be resumed from a checkpoint
+  written by 0.10.0 or earlier** (`CheckpointMismatchError`), as its scores may be
+  wrong. Start it again.
 - **`objective="cost"` needs enough rows to show that a score holds.** That is
   149 rows at the default `margin` of 0.02 and 29 at 0.1, and about twice as many
   for the best of twenty candidates on the rows that picked it. A run with fewer
@@ -29,6 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   happened, but no release up to 0.10.0 has one.
 - `OptimizationResult.cost_p_value`: in a search for cost, the p-value of the
   test that a run really costs less.
+- `EvaluationReport.unmeasured_metrics`: the metrics that failed on every answer
+  they were given, whose aggregate is therefore no score.
+- Tool-call checks read a Microsoft workflow's result: the calls of every agent in
+  it, whether or not the workflow shows that agent's answer.
 - `scripts/verdict_error_rates.py` measures how often the optimisers' verdict is
   wrong, on made-up agents whose truth is known.
 - A [Principles and Evidence](docs/principles.md) page: the rules the library
@@ -46,6 +65,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`adapt evaluate` passed an agent that had called a forbidden tool.** For OpenAI
+  Agents, Google ADK and Claude agents it scored the text the agent's runner
+  returns, which says nothing about tools, and read that as "none called". A search
+  under a `no_forbidden_tools` constraint could apply a prompt that calls the tool.
+  `harness.evaluate(framework_runner(agent), data)` lost the calls of any agent, and
+  so did the steps of an `AgentWorkflow`. All of them now score the calls, tokens and
+  cost of the agent's own result. The text they score has not changed.
+- **A constraint on a metric that failed on every row was met.** The baseline's 0.0
+  is an error default, and nothing falls below it. The search now refuses to start.
+- **A tool call could hide behind an earlier one.** Some servers number the calls of
+  every reply from `call_0`, and a call with a known id was taken for a repeat even
+  when it named another tool.
 - **A search for cost accepted candidates that lose the margin.** The test saw
   only the rows it had, so twenty answers that did not change "showed" that a
   score holds to within one answer in fifty. In simulation, a candidate that

@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, TypeGuard
 
@@ -81,6 +82,9 @@ _MESSAGES_KEY = "messages"
 
 #: Role values that mark a mapping or message as the model's own turn.
 _MODEL_SPEAKERS = ("assistant", "ai", "model")
+
+#: ``Action: <tool>`` then ``Action Input: <arguments>``: how a prompt asks for a call in text.
+_CALL_IN_TEXT = re.compile(r"Action[\s\d]*Input[\s\d]*:")
 
 #: Conventional attribute names carrying the final output, tried in order.
 _ATTR_NAMES = (
@@ -1167,30 +1171,43 @@ class Trajectory:
 
 
 class _TrajectoryBuilder:
-    """Accumulates calls (deduplicated by id) and pairs results onto them."""
+    """Accumulates calls (each once, however often it surfaces) and pairs results onto them.
+
+    ``recorded`` turns true at the first thing a tool call would have shown up
+    in: a model's reply, a list of calls (an empty one too), an SDK's run
+    result. Until then "no calls" only means that none were looked for.
+    ``incomplete`` turns true at an answer known to leave calls out.
+    """
 
     def __init__(self) -> None:
         self.calls: list[ToolCall] = []
+        self.made: set[tuple[str, str]] = set()
         self.by_id: dict[str, ToolCall] = {}
         self.pending_results: dict[str, Any] = {}
         self.steps = 0
         self.saw_steps = False
         self.explicit_steps: int | None = None
+        self.recorded = False
+        self.incomplete = False
 
     def call(self, name: Any, arguments: Any, call_id: Any = None) -> None:
         if not isinstance(name, str) or not name:
             return
+        self.recorded = True
         cid = call_key(call_id)
-        if cid is not None and cid in self.by_id:
+        # By name too: some servers number the calls of every reply from ``call_0``.
+        if cid is not None and (cid, name) in self.made:
             return  # the same call surfaced twice (e.g. a streamed event)
         call = ToolCall(name=name, arguments=coerce_arguments(arguments), id=cid)
         if cid is not None:
+            self.made.add((cid, name))
             self.by_id[cid] = call
             if cid in self.pending_results:
                 call.result = self.pending_results.pop(cid)
         self.calls.append(call)
 
     def result(self, call_id: Any, value: Any, name: Any = None) -> None:
+        self.recorded = True
         cid = call_key(call_id)
         if cid is not None:
             target = self.by_id.get(cid)
@@ -1213,12 +1230,14 @@ class _TrajectoryBuilder:
 
     def absorb(self, trajectory: Trajectory) -> None:
         """Take in a trajectory recorded earlier, its calls and step count as they were."""
+        self.recorded = True
         for call in trajectory.tool_calls:
             self.replay(call)
         if trajectory.steps is not None:
             self.add_steps(trajectory.steps)
 
     def model_turn(self) -> None:
+        self.recorded = True
         self.steps += 1
         self.saw_steps = True
 
@@ -1282,7 +1301,8 @@ def extract_trajectory(value: Any) -> Trajectory:
     * Google ADK: events whose ``content.parts`` carry ``function_call`` /
       ``function_response``.
     * Microsoft Agent Framework: ``AgentResponse.messages[*].contents`` of type
-      ``function_call`` / ``function_result``.
+      ``function_call`` / ``function_result``. In a workflow's run result, those
+      of every agent in it; the model turns are not counted there.
     * Claude Agent SDK: a message stream of ``AssistantMessage`` s holding
       ``ToolUseBlock`` s, with ``ToolResultBlock`` s in the replies.
     * OpenAI chat-completions messages (``tool_calls`` with ``function``) and
@@ -1290,13 +1310,25 @@ def extract_trajectory(value: Any) -> Trajectory:
     * A plain mapping for a custom agent: ``{"output": ..., "tool_calls":
       [{"name": ..., "arguments": {...}, "result": ...}], "steps": 3}``.
 
-    Anything unrecognised yields an empty trajectory -- never an error -- so a
-    trajectory metric scores the *absence* of calls, which it reports.
+    Anything unrecognised yields an empty trajectory -- never an error. That is
+    not the same as a run that called nothing: :func:`read_trajectory` tells
+    the two apart, and the trajectory metrics refuse the first.
+    """
+    return read_trajectory(value).build()
+
+
+def read_trajectory(value: Any) -> _TrajectoryBuilder:
+    """The calls ``value`` shows, and whether it says that there were no others.
+
+    A model's reply without a tool call, an empty ``tool_calls`` list and an
+    SDK's run result do say so (``recorded``). Plain text, or a LangGraph state
+    without messages, says nothing either way. Some answers are known to leave
+    calls out (``incomplete``).
     """
     builder = _TrajectoryBuilder()
     # `seen` keeps the objects, not just ids: a freed temporary list's id can be reused.
     walk_trajectory(value, builder, _MAX_DEPTH + 4, {})
-    return builder.build()
+    return builder
 
 
 def walk_trajectory(value: Any, b: _TrajectoryBuilder, depth: int, seen: dict[int, Any]) -> None:
@@ -1329,6 +1361,8 @@ def walk_trajectory(value: Any, b: _TrajectoryBuilder, depth: int, seen: dict[in
 
 def walk_object(value: Any, b: _TrajectoryBuilder, depth: int, seen: dict[int, Any]) -> None:
     """A run result object, one element of a stream, or an object wrapping either."""
+    if leaves_calls_out(value):
+        b.incomplete = True
     if walk_message_history(value, b, depth, seen):
         return
     if walk_run_items(value, b):
@@ -1364,6 +1398,7 @@ def walk_run_items(value: Any, b: _TrajectoryBuilder) -> bool:
     new_items = get(value, "new_items")
     if not is_sequence(new_items):
         return False
+    b.recorded = True
     raw_responses = get(value, "raw_responses")
     if isinstance(raw_responses, Sequence):
         b.add_steps(len(raw_responses))
@@ -1380,15 +1415,26 @@ def walk_mapping(
     if is_sequence(tool_calls):
         walk_tool_calls_mapping(value, tool_calls, b, depth, seen)
         return
+    if tool_calls is None and "tool_calls" in value:
+        b.recorded = True  # how OpenAI spells "no calls", and an agent that passes its field on
     if record_mapping_block(value, b):
         return
     if value.get("role") in _MODEL_SPEAKERS:
         b.model_turn()
+        b.incomplete = b.incomplete or calls_a_tool_in_text(value.get("content"))
     for key in ("messages", "events", "content", "result", "output"):
         inner = value.get(key)
         if inner is not None and not isinstance(inner, (str, bytes)):
             walk_trajectory(inner, b, depth, seen)
             return
+
+
+def calls_a_tool_in_text(content: Any) -> bool:
+    """Whether a reply asks for a tool in its text, as CrewAI has a model without native calls do.
+
+    Which tool that ran is not certain from the text: CrewAI accepts a near miss of its name.
+    """
+    return isinstance(content, str) and _CALL_IN_TEXT.search(content) is not None
 
 
 def walk_tool_calls_mapping(
@@ -1428,6 +1474,7 @@ def record_mapping_block(value: Mapping[Any, Any], b: _TrajectoryBuilder) -> boo
 
 def record_tool_calls(entries: Sequence[Any], by_model: bool, b: _TrajectoryBuilder) -> None:
     """A message's ``tool_calls`` list, counting a model turn when the model wrote it."""
+    b.recorded = True
     if by_model:
         b.model_turn()
     for entry in entries:
@@ -1478,6 +1525,7 @@ def walk_element(value: Any, b: _TrajectoryBuilder, depth: int, seen: dict[int, 
         walk_pydantic_ai_element(value, b, depth, seen)
         or record_genai_part(value, b)
         or record_maf_content(value, b)
+        or record_workflow_event(value, b)
         or record_claude_block(value, b)
         or record_langchain_message(value, b)
         or walk_turn_contents(value, b, depth, seen)
@@ -1550,6 +1598,43 @@ def record_maf_content(value: Any, b: _TrajectoryBuilder) -> bool:
     return False
 
 
+def record_workflow_event(value: Any, b: _TrajectoryBuilder) -> bool:
+    """A Microsoft ``WorkflowEvent``: what was called by the agent whose step just finished.
+
+    Of the events that carry an agent's answer, only this one is there when the
+    workflow does not show that agent's output. The turns are left uncounted: a
+    workflow puts answers together itself, and those look like a model's.
+    """
+    if get(value, "type") != "executor_completed":
+        return False
+    data = get(value, "data")
+    for item in data if is_sequence(data) else (data,):
+        answer = get(item, "agent_response") or item
+        part = read_trajectory(answer)
+        # A call counts wherever it shows. Only an agent's own answer says there were no others.
+        recorded = b.recorded or (part.recorded and is_maf_response(answer))
+        b.absorb(Trajectory(part.calls))
+        b.recorded = recorded
+        b.incomplete = b.incomplete or part.incomplete
+    return True
+
+
+def leaves_calls_out(value: Any) -> bool:
+    """Whether ``value`` is an answer whose framework drops the tool calls behind it.
+
+    So does a CrewAI ``CrewOutput``, and a Microsoft workflow's answer through
+    ``as_agent()``. An agent's own answer keeps the reply it was read from, or
+    the updates of a stream; the workflow's keeps a list of the answers it was
+    put together from.
+    """
+    if hasattr(value, "tasks_output"):
+        return True
+    raw = get(value, "raw_representation") if is_maf_response(value) else None
+    return isinstance(raw, list) and any(
+        item is None or isinstance(item, str) or hasattr(item, "messages") for item in raw
+    )
+
+
 def record_claude_block(value: Any, b: _TrajectoryBuilder) -> bool:
     """A Claude Agent SDK / Anthropic ``ToolResultBlock`` or ``ToolUseBlock``."""
     if hasattr(value, "tool_use_id") and not hasattr(value, "tool_calls"):
@@ -1563,16 +1648,18 @@ def record_claude_block(value: Any, b: _TrajectoryBuilder) -> bool:
 
 
 def record_langchain_message(value: Any, b: _TrajectoryBuilder) -> bool:
-    """A LangChain ``AIMessage`` (with its ``tool_calls``) or ``ToolMessage``."""
+    """A LangChain ``AIMessage`` (with its ``tool_calls``) or ``ToolMessage``, or OpenAI's message."""
     lc_type = get(value, "type")
     tool_calls = get(value, "tool_calls")
+    by_assistant = get(value, "role") == "assistant"
     if is_sequence(tool_calls):
-        record_tool_calls(tool_calls, lc_type == "ai" or get(value, "role") == "assistant", b)
+        record_tool_calls(tool_calls, lc_type == "ai" or by_assistant, b)
         return True
     if hasattr(value, "tool_call_id") and lc_type == "tool":
         b.result(get(value, "tool_call_id"), get(value, "content"), get(value, "name"))
         return True
-    if lc_type == "ai":
+    # OpenAI's message object leaves ``tool_calls`` at None when the model called nothing.
+    if lc_type == "ai" or (by_assistant and tool_calls is None and hasattr(value, "tool_calls")):
         b.model_turn()
         return True
     return False

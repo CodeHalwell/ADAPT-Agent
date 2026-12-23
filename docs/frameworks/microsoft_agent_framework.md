@@ -550,6 +550,10 @@ participant settings. This includes sequential, concurrent and group-chat
 teams built with `agent-framework-orchestrations`. For governance, put a
 bundle on each participant (§3.8) and optionally wrap the team (§4).
 
+To check which tools the team called, pass the workflow itself. The wrapper's
+answer leaves its agents' calls out, so a
+[tool-call check](../evals.md#trajectory-tool-call-evals) on it is an error.
+
 For a fresh workflow with an agent named `editor`, you can search its
 instructions while scoring the whole team's final response.
 

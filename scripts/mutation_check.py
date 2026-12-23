@@ -89,6 +89,9 @@ _HARNESS_COLLECTING = "adapt_agent/harness/collecting.py"
 _HARNESS_COMPARING = "adapt_agent/harness/comparing.py"
 _PROVIDERS = "adapt_agent/optimization/providers.py"
 _OPTIMIZERS = "adapt_agent/optimization/optimizers.py"
+_RUNNERS = "adapt_agent/optimization/runners.py"
+_EXTRACTORS = "adapt_agent/optimization/extractors.py"
+_TRAJECTORY = "adapt_agent/optimization/trajectory.py"
 _GOVERNED = "adapt_agent/adapters/_governed.py"
 
 #: Stands in for a forgotten gate call: accepts anything, finds no threats, raises nothing.
@@ -178,6 +181,7 @@ _TESTS_PATCHES = tests("patches", "policy_hardening", "fix_security_gate")
 _TESTS_OPTIMIZER_GATE = tests(
     "optimize_optimizers", "optimizer_significance", "cli_optimize", "optimization"
 )
+_TESTS_AGENT_RUNS = tests("agent_runs")
 _TESTS_OPTIMIZER = tests(
     "eval_reporting",
     "evaluation",
@@ -3612,10 +3616,75 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-workflow-paused-flattened",
         "adapt_agent/optimization/runners.py",
-        "        output = require_finished(materialize(runner(input_data)))\n",
-        "        output = materialize(runner(input_data))\n",
+        "        return require_finished(materialize(runner(input_data)))\n",
+        "        return materialize(runner(input_data))\n",
         "a workflow step whose run paused fails its row, not flattened to empty text",
         tests=_TESTS_HARNESS_COMPOSITION_TUNING,
+    ),
+    # ------------------------------------------- which tools an agent called
+    Mutant(
+        "runs-sdk-calls-lost",
+        _RUNNERS,
+        "        result = record_run(run, input_data)\n",
+        "        result = run(input_data)\n",
+        "a runner that returns text is still scored on the tools its agent ran",
+        tests=_TESTS_AGENT_RUNS,
+    ),
+    Mutant(
+        "runs-silence-read-as-no-calls",
+        _TRAJECTORY,
+        "        if not self.inside:\n            return None\n        parts = ",
+        "        if not self.inside:\n            return own.build()\n        parts = ",
+        "a result that does not say what was called never passes for one that called nothing",
+        tests=_TESTS_AGENT_RUNS,
+    ),
+    Mutant(
+        "runs-missing-calls-unnoticed",
+        _TRAJECTORY,
+        "        if own.incomplete:\n            return None\n",
+        "",
+        "an answer known to leave calls out does not pass for a complete one",
+        tests=_TESTS_AGENT_RUNS,
+    ),
+    Mutant(
+        "runs-reused-call-id-hides-call",
+        _EXTRACTORS,
+        "        if cid is not None and (cid, name) in self.made:\n",
+        "        if cid is not None and cid in self.by_id:\n",
+        "a call is not taken for an earlier one of another tool that had the same id",
+        tests=_TESTS_AGENT_RUNS,
+    ),
+    Mutant(
+        "runs-last-step-speaks-for-all",
+        _TRAJECTORY,
+        "        if own.recorded and not self.is_last_of_several:\n",
+        "        if own.recorded:\n",
+        "a workflow is scored on every step's calls, not only its last step's",
+        tests=_TESTS_AGENT_RUNS,
+    ),
+    Mutant(
+        "runs-silent-agent-passed-over",
+        _TRAJECTORY,
+        "        return joined(known) if len(known) == len(parts) else None\n",
+        "        return joined(known)\n",
+        "one agent whose calls are unknown makes those of the whole workflow unknown",
+        tests=_TESTS_AGENT_RUNS,
+    ),
+    Mutant(
+        "runs-branch-calls-lost",
+        "adapt_agent/optimization/workflow.py",
+        "                    note_runs(branch.inside)\n",
+        "",
+        "the calls made in a workflow's parallel branches are counted",
+        tests=_TESTS_AGENT_RUNS,
+    ),
+    Mutant(
+        "optimizer-unmeasured-constraint-met",
+        _OPTIMIZERS,
+        "        return None if name in report.unmeasured_metrics else float(report.aggregate[name])\n",
+        "        return float(report.aggregate[name])\n",
+        "a constraint on a metric that failed on every row is refused, not met at 0",
+        tests=_TESTS_AGENT_RUNS,
     ),
     Mutant(
         "harness-runlog-error-taint-dropped",

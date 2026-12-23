@@ -157,9 +157,11 @@ target = team.graph("reader", route, max_steps=3)
   paused for a person fails its row. See
   [Tuning a composition](harness.md#tuning-a-composition).
 
-Latency covers the whole workflow. One optimiser call runs the whole team.
-The default text steps discard intermediate usage metadata, so collect token
-and cost totals in your own runner when those form part of the objective.
+One optimiser call runs the whole team. Latency covers all of it, and the tokens,
+cost and tool calls are those of every step, whatever the step passes on. A plain
+function is passed over unless its result lists tool calls. An agent whose result
+[does not say what it called](evals.md#trajectory-tool-call-evals) makes the calls
+of the whole workflow unknown.
 
 If your SDK already owns the workflow, keep that orchestration. Pass a
 compiled LangGraph graph or a fresh Microsoft workflow to
@@ -785,8 +787,9 @@ baseline is the agent as it arrived, not the previous stage's winner, so
 stages cannot ratchet a limit upward between them.
 
 A constraint on something the baseline run did not report (`tokens` on an
-agent whose results carry no usage, say) raises `ValueError` once the baseline
-is measured, rather than passing everything. Latency is wall-clock and noisy: leave headroom, and
+agent whose results carry no usage, say), or on a metric that failed on every
+row, raises `ValueError` once the baseline is measured, rather than passing
+everything. Latency is wall-clock and noisy: leave headroom, and
 prefer `tokens` or `cost` where they say the same thing.
 
 ### Optimising for cost

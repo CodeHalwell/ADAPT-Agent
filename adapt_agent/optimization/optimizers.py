@@ -2371,11 +2371,7 @@ class Optimizer:
             value = measure(report, name)
             if value is None:
                 raise ValueError(
-                    f"constraint {name!r} cannot be checked: the baseline run reported no such "
-                    "measure. Use 'latency', 'latency_p95', 'cost', 'tokens' (the agent's own), "
-                    "'judge_cost', 'judge_tokens', 'total_cost', 'total_tokens' (agent plus "
-                    "judge), the name of one of the harness's metrics, or a key of "
-                    "EvaluationReport.usage."
+                    f"constraint {name!r} cannot be checked: {why_unmeasured(report, name)}"
                 )
             base[name] = value
         return base
@@ -5739,10 +5735,23 @@ def measure(report: EvaluationReport, name: str) -> float | None:
     if name in _SPEND_MEASURES:
         return spend(usage, name)
     if name in report.aggregate:
-        return float(report.aggregate[name])
+        return None if name in report.unmeasured_metrics else float(report.aggregate[name])
     if name in usage:
         return float(usage[name])
     return None
+
+
+def why_unmeasured(report: EvaluationReport, name: str) -> str:
+    """Why :func:`measure` found nothing under ``name`` in the baseline's report."""
+    if name in report.unmeasured_metrics:
+        errors = [row.metric_errors[name] for row in report.results if name in row.metric_errors]
+        return " ".join(["the metric failed on every row of the baseline run.", *errors[:1]])
+    return (
+        "the baseline run reported no such measure. Use 'latency', 'latency_p95', 'cost', "
+        "'tokens' (the agent's own), 'judge_cost', 'judge_tokens', 'total_cost', "
+        "'total_tokens' (agent plus judge), the name of one of the harness's metrics, or a "
+        "key of EvaluationReport.usage."
+    )
 
 
 def p95_latency(report: EvaluationReport) -> float | None:

@@ -34,6 +34,10 @@ def flat(q):
     return "wrong"
 
 
+def searching(q):
+    return {"output": "wrong", "tool_calls": [{"name": "search"}]}
+
+
 def build():
     from adapt_agent.optimization import OptimizableAgent, Parameter, ParameterKind
 
@@ -361,7 +365,7 @@ def test_a_metric_error_on_some_rows_only_is_not_a_failed_run(env, capsys):
         {"input": "q1", "expected": "a1"},
     ]
     data.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
-    args = ["evaluate", f"{module}:flat", "--data", str(data), "--metric", "tool_called"]
+    args = ["evaluate", f"{module}:searching", "--data", str(data), "--metric", "tool_called"]
     assert main(args) == cli.EXIT_OK
     assert "1 with a metric error" in capsys.readouterr().out
     assert main([*args, "--fail-on-error"]) == cli.EXIT_ERRORS

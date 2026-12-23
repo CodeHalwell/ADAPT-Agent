@@ -367,7 +367,8 @@ Companion utilities (importable from `adapt_agent.evaluation` and
 - `register_extractor(name, predicate, unwrap)` / `available_extractors()` —
   extend extraction for custom result types.
 - `framework_runner(agent, *, input_adapter="auto", output_extractor=...)` —
-  wrap any supported agent as a plain `input -> text` callable.
+  wrap any supported agent as a plain `input -> text` callable. An evaluation
+  still reads the tool calls, tokens and cost from the agent's own result.
 - `langgraph_inputs(value)` — the string → message-state input adapter.
 - `adk_runner(target, *, app_name=..., user_id=..., message_factory=None, output_extractor=...)`
   — drive a Google ADK agent (or prebuilt `Runner`) synchronously with a fresh
@@ -396,6 +397,9 @@ Companion utilities (importable from `adapt_agent.evaluation` and
   reference metrics do so for a row with no `expected`). Those rows are
   outside that metric's mean rather than zeros in it. Raise it from a custom
   metric for the same effect; it subclasses `ValueError`.
+- `EvaluationReport.unmeasured_metrics` — the metrics that failed on every answer
+  they were given. Their aggregate is an error default, not a score, so
+  `adapt evaluate` exits with 4 and an optimiser refuses a constraint on one.
 
 ### Judges: sampling, caching and calibration
 
@@ -438,7 +442,8 @@ order, with their arguments. See [Running Evals](evals.md#trajectory-tool-call-e
   `tool_call_budget(max_calls=None, *, max_steps=None)`. Expectations come from
   the factory arguments or the row (`expected_tools`, `forbidden_tools`,
   `max_tool_calls`, `max_steps`); a row declaring none is an error for that row,
-  never a silent pass.
+  never a silent pass. So is a result that
+  [does not say which tools were called](evals.md#trajectory-tool-call-evals).
 - `tools_offered(expected_tools=None)` scores what the model *could* have
   called: the share of the expected tools a harness run offered it. It does not
   apply (`MetricNotApplicable`) to a row that expects no tools, or to a result
