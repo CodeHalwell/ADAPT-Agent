@@ -140,8 +140,9 @@ COVERAGE: Final[dict[str, tuple[str, dict[str, Cell]]]] = {
         {
             "model_input": (
                 "partial",
-                "the user prompt (`UserPromptSubmit`); tool results at `PostToolUse`; "
-                "not the transcript the CLI keeps",
+                "the user prompt (`UserPromptSubmit`), where a file named with `@` is judged "
+                "as a `Read` call; tool results at `PostToolUse`; not the text of such a "
+                "file, nor the transcript the CLI keeps",
             ),
             "model_output": (
                 "partial",

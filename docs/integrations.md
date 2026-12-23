@@ -311,7 +311,7 @@ leave the capability off the agent, using the framework's own configuration.
 | Pydantic AI (`governance_capability`) | **Yes** — prompt, history, tool returns; not instructions | **Yes** — text, thinking, structured output | **Yes** — policy, arguments, tool-scoped rules | **Yes** — local, MCP and deferred results | **Partly** — offered only if the `ToolPolicy` allows the name; arguments unseen, return screened after the model read it | **Yes** — `buffer_streams=True` (default) holds the response | **Partly** — a delegate agent's run does not inherit the capability; give it one |
 | CrewAI (`governance_hooks`) | **Yes** — kickoff inputs and every model call | **Yes** — every model response and task output | **Yes** — policy, arguments, tool-scoped rules | **Yes** — replaced or raised | **No** — a tool the model provider runs has no CrewAI hook (reasoned from CrewAI's hook surface; unverified by a test); do not configure one | **Partly** — chunks cannot be held; `CrewAIAdapter` drains the stream before returning | **Partly** — every crew, agent and flow inside the `with` block; A2A delegation is not hooked |
 | OpenAI Agents SDK (`govern_tools` + `governance_run_hooks`) | **Yes** — every agent's model call, with the run hooks; `governance_guardrails` alone covers the entry agent | **Partly** — the final answer (output guardrail); each response as input to the next call; `govern_stream` for streams | **Partly** — function and MCP tools fully; `ComputerTool` and `LocalShellTool` by name only | **Partly** — function and MCP results replaced or raised; shell, apply-patch, custom and computer results can only abort | **No** — web search, file search, code interpreter, image generation and hosted MCP run at OpenAI; `govern_tools` warns; leave them off the agent | **Partly** — `govern_stream()` / `run_streamed` hold each response; a bare streamed run is fail-open | **Partly** — handoff targets and agents-as-tools are governed by `govern_tools`; a nested `as_tool` run does not inherit run hooks |
-| Claude Agent SDK (`governance_hooks`) | **Partly** — the user prompt (`UserPromptSubmit`); tool results at `PostToolUse`; not the transcript the CLI keeps | **Partly** — no hook sees assistant text; `ClaudeAgentSDKAdapter` screens the drained result | **Yes** — built-in and MCP tools, at `PreToolUse` | **Partly** — replaced at `PostToolUse`; a built-in tool may reject the replacement | **Partly** — the CLI's web tools reach `PreToolUse` like any other tool (a deny stops them: verified against a live CLI); their results are not verified | **No** — an assistant message already streamed cannot be recalled; use the adapter | **Yes** — hooks cover the main agent and every sub-agent |
+| Claude Agent SDK (`governance_hooks`) | **Partly** — the user prompt (`UserPromptSubmit`), where a file named with `@` is judged as a `Read` call; tool results at `PostToolUse`; not the text of such a file, nor the transcript the CLI keeps | **Partly** — no hook sees assistant text; `ClaudeAgentSDKAdapter` screens the drained result | **Yes** — built-in and MCP tools, at `PreToolUse` | **Partly** — replaced at `PostToolUse`; a built-in tool may reject the replacement | **Partly** — the CLI's web tools reach `PreToolUse` like any other tool (a deny stops them: verified against a live CLI); their results are not verified | **No** — an assistant message already streamed cannot be recalled; use the adapter | **Yes** — hooks cover the main agent and every sub-agent |
 | Google ADK (`governance_plugin`) | **Yes** — the user message and every model request | **Yes** — every model response | **Yes** — policy, arguments, tool-scoped rules | **Yes** — function tools, `AgentTool`, `McpToolset` | **No** — a model-side built-in tool (search, code execution) fires no tool callback (pinned by a test); leave it off the agent | **Partly** — `buffer_stream=True` holds SSE output (off by default); live / bidi output is screened per event but never held, so text before a match completes is delivered | **Partly** — every agent in the `App`; an `AgentTool` with `include_plugins=False` is not |
 | Microsoft Agent Framework (`governance_bundle`) | **Yes** — the caller's input and every model call | **Yes** — every model response's text | **Yes** — policy, arguments, tool-scoped rules | **Yes** — function and MCP tools | **No** — provider-hosted tools bypass function middleware; `mcp_tool_options()` for MCP, otherwise leave them off | **Yes** — `buffer_streams=True` (default) holds the response | **Partly** — one bundle per agent, or per run; a workflow needs it on each agent |
 <!-- coverage-table:end -->
@@ -577,12 +577,14 @@ async for message in query(prompt="...", options=options):
 ```
 
 `UserPromptSubmit` screens the prompt, and plain state rules run there (`state=`
-supplies what they read). `PreToolUse` runs `check_tool_call` and answers with
-the SDK's typed `permissionDecision`: `"deny"` for a block, `"ask"` for an
-ask — never `"allow"`, which would bypass the user's own permission settings
-(an allow returns nothing). `PostToolUse` runs `check_tool_result`, and on a
-block replaces the output through `updatedToolOutput` with each flagged string
-swapped for a placeholder, keeping keys and types. Matchers carry
+supplies what they read). The CLI reads a file that the prompt names with an `@`
+without calling a tool, so this hook judges each as a `Read` call, and refuses
+the prompt if that call would be refused. `PreToolUse` runs `check_tool_call` and
+answers with the SDK's typed `permissionDecision`: `"deny"` for a block, `"ask"`
+for an ask — never `"allow"`, which would bypass the user's own permission
+settings (an allow returns nothing). `PostToolUse` runs `check_tool_result`, and
+on a block replaces the output through `updatedToolOutput` with each flagged
+string swapped for a placeholder, keeping keys and types. Matchers carry
 `on_failure="block"` and a timeout, so a hook that fails or times out refuses.
 Hooks on the options cover every sub-agent too. `governance_can_use_tool()` is
 for the approver role only — the SDK calls it only for calls it would prompt
@@ -606,9 +608,10 @@ rest on the SDK's typed contract and documentation. A
 **built-in tool may reject a replaced result** whose shape does not match its
 output schema, in which case the SDK keeps the original output (and a CLI that
 ignores `updatedToolOutput` keeps it too); deny such a tool in `ToolPolicy` if
-that is not acceptable. `PostToolUseFailure` text cannot be replaced. Nothing in
-the SDK can hold back an assistant message already streamed. Full guide:
-[frameworks/claude_agent.md](frameworks/claude_agent.md).
+that is not acceptable. Where the policy allows `Read`, the text of a file that a
+prompt names with an `@` is not screened. `PostToolUseFailure` text cannot be
+replaced. Nothing in the SDK can hold back an assistant message already streamed.
+Full guide: [frameworks/claude_agent.md](frameworks/claude_agent.md).
 
 ## Google ADK
 

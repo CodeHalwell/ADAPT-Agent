@@ -253,7 +253,10 @@ Hooks cover the main agent and every sub-agent. `PreToolUse` returns a typed
 `permissionDecision` of `deny` or `ask` and **never `allow`** (the user's own
 permission settings stay in force); `PostToolUse` replaces a flagged result via
 `updatedToolOutput`. Plain **state** rules run on `UserPromptSubmit` only; tool
-calls evaluate **tool-scoped** rules. There is no `"raise"` mode
+calls evaluate **tool-scoped** rules. The CLI reads a file that the prompt names
+with an `@` (`@app.env`) without calling a tool, so `UserPromptSubmit` judges it
+as a `Read` call and refuses the prompt if that call would be refused or needs
+approval; the text of a file it lets through is not screened. There is no `"raise"` mode
 (`on_tool_violation="raise"` is refused). `governance_can_use_tool(...)` is the
 approver for an ask; `native_tool_options` never sets `allowed_tools` (that
 auto-approves). **Verified against the real CLI** (the one bundled with the SDK)

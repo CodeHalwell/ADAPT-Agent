@@ -35,7 +35,9 @@ entries), under ``permission_mode="bypassPermissions"``, for calls permitted by
 settings-file ``allow`` rules, or after a ``PreToolUse`` hook that *allows* the
 call (``claude_agent_sdk.types.ClaudeAgentOptions.can_use_tool`` says so). It is
 the right place to put the human approval step (``inner=``), and a cheap second
-check that shares the hooks' gate; it is not a substitute for the hooks.
+check that shares the hooks' gate; it is not a substitute for the hooks. Nor is
+it told of a file that the CLI reads because the prompt names it (see
+``UserPromptSubmit`` below).
 
 The two compose: order is ``PreToolUse`` hook -> permission rules/mode ->
 ``can_use_tool``. This module's hook never returns ``"allow"`` (see below), so
@@ -47,6 +49,12 @@ Events
 Governed by default (:data:`DEFAULT_EVENTS`):
 
 * ``UserPromptSubmit`` -- screens the prompt; state rules are evaluated here.
+  The CLI reads a file or folder that the prompt names with an ``@``
+  (``@app.env``) by itself, without a tool call, so each is judged here as the
+  ``Read`` call it stands for: if the gate would refuse that call, or have to
+  ask about it, the prompt is refused. Two limits: the *text* of a file that the
+  gate lets through is not screened, as no hook is shown it, and a custom slash
+  command that puts its arguments after its own ``@`` (``@$ARGUMENTS``) is not seen.
 * ``PreToolUse`` -- ``gate.check_tool_call``: ``ToolPolicy``, firewall/defense
   over the arguments, tool-scoped policy rules.
 * ``PostToolUse`` -- ``gate.check_tool_result``: indirect injection. A Claude agent
@@ -80,7 +88,9 @@ tool events               ``S`` + ``messages`` (``[]``), ``context`` (``{}``),
 Plain *state* rules (``state['trust_score'] < 0.5``) are evaluated on
 ``UserPromptSubmit`` only. A tool call is judged by the gate's tool API, so
 tool-scoped rules (conditions naming ``tool``) and ``ToolPolicy`` apply there and
-a plain state rule no longer runs against every call.
+a plain state rule no longer runs against every call. A file named in the prompt
+is judged with the state of a ``PreToolUse`` event for ``Read``, whose
+``tool_input`` holds the ``file_path``.
 
 Output shapes (read from ``claude_agent_sdk.types``)
 ----------------------------------------------------
@@ -138,10 +148,15 @@ screens it before returning anything -- at the cost of delivering nothing early.
 from __future__ import annotations
 
 import asyncio
+import errno
 import functools
 import inspect
 import logging
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+import os
+import re
+import shlex
+import unicodedata
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
 from adapt_agent.core.governance import (
@@ -186,6 +201,17 @@ _FACT_KEYS = (
 
 #: Seconds the CLI waits for one callback (it bounds a slow ``state=``); then the action is refused.
 DEFAULT_HOOK_TIMEOUT = 30.0
+
+#: What JavaScript, and so the CLI, counts as white space.
+_JS_SPACE = "\t\n\x0b\x0c\r \xa0\u1680\u2028\u2029\u202f\u205f\u3000\ufeff" + "".join(
+    map(chr, range(0x2000, 0x200B))
+)
+
+#: Where the CLI looks for a file in a prompt: ``@path``, or ``@"a path with spaces"``.
+_FILE_MENTION = re.compile(rf'(?<![^{_JS_SPACE}])@(?="([^"]+)"|([^{_JS_SPACE}"][^{_JS_SPACE}]*))')
+
+#: The space that macOS writes as U+202F when it names a screenshot.
+_SCREENSHOT = re.compile(r"(?<=.)[ \u202f](?=[AP]M\.png\Z)")
 
 #: Depth past which a tool response is replaced whole: the bound the gate's text walker uses.
 _MAX_REDACT_DEPTH = 20
@@ -500,12 +526,109 @@ def screen_prompt(
     except SecurityBlockedError as exc:
         record(observer, label, "claude_agent.UserPromptSubmit.block")
         return prompt_block(resolved, list(exc.threats))
+    refused = refused_mention(resolved, observer, hook_input, session)
+    if refused is not None:
+        record(observer, label, "claude_agent.UserPromptSubmit.block")
+        note = "The prompt names a file with @, which Claude Code would read for it. "
+        return prompt_block(resolved, refused, note)
     record(
         observer,
         label,
         "claude_agent.UserPromptSubmit." + ("report_only" if threats else "allow"),
     )
     return {}
+
+
+def refused_mention(
+    resolved: GovernanceGate, observer: Any, hook_input: dict[str, Any], session: dict[str, Any]
+) -> list[str] | None:
+    """The threats of the first file named in the prompt whose ``Read`` is refused, if any is.
+
+    Nobody can be asked about a file from this hook, so an ask is a refusal.
+    """
+    label = attribution(resolved, hook_input.get("agent_id"))
+    for path in mentioned_files(hook_input.get("prompt"), hook_input.get("cwd")):
+        given = {"file_path": path}
+        facts = {**hook_input, "tool_name": "Read", "tool_input": given}
+        policy = policy_state("PreToolUse", facts, session, [])
+        decision = resolved.check_tool_call("Read", given, state=policy)
+        action = decision.resolve(approvals_supported=False)
+        record(observer, label, f"claude_agent.UserPromptSubmit.Read.{verdict(decision, action)}")
+        if action == "block":
+            return list(decision.threats)
+    return None
+
+
+def mentioned_files(prompt: Any, cwd: Any) -> list[str]:
+    """The files and folders the CLI may read for ``prompt`` by itself, as full paths.
+
+    A name that is not in the working folder is only text (``@alice``,
+    ``@types/node``): the CLI leaves it alone, and so does this. A path that
+    leads out of the folder is always given, whether or not it exists, as a
+    refusal would otherwise tell the user what there is on the machine.
+    """
+    folder = os.path.normpath(cwd) if isinstance(cwd, str) and cwd else ""
+    known = os.path.isdir(folder)
+    may_exist: dict[str, bool] = {}
+    for quoted, bare in mentions_in(prompt if isinstance(prompt, str) else ""):
+        for name in sorted(readings(quoted, bare)):
+            at_home = name == "~" or name.startswith(("~/", f"~{os.sep}"))
+            given = os.path.expanduser(name) if at_home else os.path.join(folder, name)
+            path = re.sub("^/+", "/", os.path.normpath(given))
+            if path not in may_exist:
+                may_exist[path] = at_home or not known or not missing(path, folder)
+    return [path for path, found in may_exist.items() if found]
+
+
+def mentions_in(prompt: str) -> Iterator[tuple[str, str]]:
+    """Each name after an ``@`` that the CLI may look for, as ``(quoted, "")`` or ``("", bare)``."""
+    yield from _FILE_MENTION.findall(prompt)
+    if prompt.lstrip().startswith("/"):
+        for text in [re.sub(r"['\"\\]", "", prompt), *shell_words(prompt)]:
+            yield from _FILE_MENTION.findall(text)
+
+
+def shell_words(command: str) -> list[str]:
+    """The arguments of a slash command, out of their quotes, as the CLI passes them on."""
+    for end in ("", "'"):
+        try:
+            return shlex.split(command.rstrip("\\") + end)
+        except ValueError:  # a quote was left open
+            continue
+    return shlex.split(command.rstrip("\\") + '"')
+
+
+def readings(quoted: str, bare: str) -> set[str]:
+    """Each way the CLI may read a name; more ways than one version of it uses do no harm.
+
+    A bare name ends at ``@[`` and at its last letter or digit (to JavaScript,
+    its last ASCII one). In any name, ``#`` starts a range of lines, and the
+    space in the name of a macOS screenshot may be the narrow one or not.
+    """
+    names = {quoted} if quoted else set()
+    for part in (bare, bare.partition("@[")[0]):
+        for kind in (re.UNICODE, re.ASCII):
+            word = re.match(r".*\w", part, re.DOTALL | kind)
+            names |= {part, word.group()} if word else set()
+    names |= {name.partition("#")[0] for name in names if not name.startswith("#")}
+    names = {name.strip(_JS_SPACE) for name in names}
+    names |= {unicodedata.normalize("NFC", name) for name in names}
+    return names | {_SCREENSHOT.sub(space, name) for name in names for space in " \u202f"}
+
+
+def missing(path: str, folder: str) -> bool:
+    """Whether ``path`` lies in the working ``folder`` and is not there."""
+    try:
+        if os.path.commonpath([folder, path]) != folder:
+            return False
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except ValueError:
+        return "\0" in path  # no file has such a name; otherwise the two are on different drives
+    except OSError as exc:
+        return exc.errno == errno.ENAMETOOLONG
+    return False
 
 
 def screen_tool_call(
@@ -619,12 +742,12 @@ def verdict(decision: ToolDecision, action: str) -> str:
     return action
 
 
-def prompt_block(gate: GovernanceGate, threats: list[str]) -> dict[str, Any]:
+def prompt_block(gate: GovernanceGate, threats: list[str], note: str = "") -> dict[str, Any]:
     return {
         "decision": "block",
         "reason": (
             f"Blocked by ADAPT-Agent [{gate.agent_id}]: {', '.join(sorted(set(threats)))}. "
-            "Do not retry this content; tell the user it was refused."
+            f"{note}Do not retry this content; tell the user it was refused."
         ),
     }
 
@@ -893,6 +1016,10 @@ def native_tool_options(
       user's prompts and ``can_use_tool`` -- the opposite of a restriction.
     * ``require_approval`` has no native equivalent in these options; it is enforced
       by the hooks' ``"ask"`` only.
+    * Refusing ``Read`` here does not stop the CLI from reading a file that a prompt
+      names with an ``@``; the ``UserPromptSubmit`` hook does. The CLI's own rule for
+      that, ``"Read(//**)"`` in ``disallowed_tools``, is not derived, as it also stops
+      ``CLAUDE.md`` from loading.
 
     Args:
         policy: The policy to derive from.

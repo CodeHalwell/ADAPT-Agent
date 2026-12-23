@@ -35,7 +35,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   were tried**, as it already had on a deterministic one (see *Fixed*). A gain of
   twenty points in one of five candidates on 60 rows is now applied in about four
   runs out of five.
-
 - **A training config or a tuned file can no longer give a web address as a
   model** (see *Security*). If yours names your own server, give its address in
   code instead.
@@ -43,6 +42,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   message with other calls is not run**, and the model is told to make it again on
   its own (see *Security*). To have a person asked about each, route with the new
   `send_tool_calls` in place of `tools_condition`. `create_agent` is not affected.
+- **A prompt to a Claude agent is refused if it names a file with `@` that the
+  policy would not let the agent `Read`** (see *Security*). `require_approval=["Read"]`
+  refuses it too, as nobody can be asked there; without the `@`, the agent has to
+  call `Read` and a person is asked.
 
 ### Added
 
@@ -122,6 +125,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   node that asks the model and runs its tools. A person is now asked about a call
   only when its task was given that call alone, by an earlier step. An answer that
   names another call (`tool_call_id`) is refused.
+- **A Claude agent could be shown a file that its policy refuses.** Claude Code
+  reads a file or folder that a prompt names with an `@` (`@app.env`,
+  `@/etc/passwd`) by itself, without calling a tool, so
+  `governance_hooks(tool_policy=ToolPolicy(allow=[]))` did not stop it, and nor did
+  `native_tool_options`. The prompt hook now judges each such name as a `Read` call
+  and refuses the prompt if that call would be refused. What it cannot see is in
+  [the guide](docs/frameworks/claude_agent.md#files-named-in-a-prompt).
 
 ## [0.10.0] - 2026-12-22
 

@@ -218,7 +218,7 @@ def binding_tests(framework: str, *extra: str) -> tuple[str, ...]:
     )
 
 
-_TESTS_CLAUDE = binding_tests("claude_agent", "claude_hooks_stubbed")
+_TESTS_CLAUDE = binding_tests("claude_agent", "claude_hooks_stubbed", "claude_mentions_stubbed")
 _TESTS_HARNESS = tests("harness", "harness_properties")
 _TESTS_HARNESS_MCP = tests("harness_mcp")
 _TESTS_HARNESS_DOTFETCH = tests("harness_dotfetch")
@@ -1677,6 +1677,62 @@ MUTANTS: tuple[Mutant, ...] = (
         "            decision = resolved.check_tool_call(tool_name, input_data, state=policy)",
         "            decision = " + _ALLOW_TOOL + "tool_name, input_data, state=policy)",
         "can_use_tool screens the call before asking the approver",
+        tests=_TESTS_CLAUDE,
+    ),
+    Mutant(
+        "hook-claude-agent-mention",
+        "adapt_agent/integrations/claude_agent.py",
+        "    refused = refused_mention(resolved, observer, hook_input, session)",
+        "    refused = None",
+        "a file named in a Claude prompt is judged as the Read call it stands for",
+        tests=_TESTS_CLAUDE,
+    ),
+    Mutant(
+        "hook-claude-agent-mention-ask",
+        "adapt_agent/integrations/claude_agent.py",
+        "        action = decision.resolve(approvals_supported=False)",
+        "        action = decision.resolve(approvals_supported=True)",
+        "a file named in a Claude prompt is refused when its Read needs approval",
+        tests=_TESTS_CLAUDE,
+    ),
+    Mutant(
+        "hook-claude-agent-mention-outside",
+        "adapt_agent/integrations/claude_agent.py",
+        "        if os.path.commonpath([folder, path]) != folder:",
+        "        if False:",
+        "a refusal does not tell which files exist outside the Claude agent's folder",
+        tests=_TESTS_CLAUDE,
+    ),
+    Mutant(
+        "hook-claude-agent-mention-unknown-folder",
+        "adapt_agent/integrations/claude_agent.py",
+        "at_home or not known or not missing(path, folder)",
+        "at_home or not missing(path, folder)",
+        "a name in a Claude prompt counts as a file when it cannot be looked up",
+        tests=_TESTS_CLAUDE,
+    ),
+    Mutant(
+        "hook-claude-agent-mention-slashes",
+        "adapt_agent/integrations/claude_agent.py",
+        'path = re.sub("^/+", "/", os.path.normpath(given))',
+        "path = os.path.normpath(given)",
+        "a rule about paths sees //etc/passwd in a Claude prompt as /etc/passwd",
+        tests=_TESTS_CLAUDE,
+    ),
+    Mutant(
+        "hook-claude-agent-mention-lines",
+        "adapt_agent/integrations/claude_agent.py",
+        '    names |= {name.partition("#")[0] for name in names if not name.startswith("#")}\n',
+        "",
+        "a file named with a range of lines in a Claude prompt is judged",
+        tests=_TESTS_CLAUDE,
+    ),
+    Mutant(
+        "hook-claude-agent-mention-command",
+        "adapt_agent/integrations/claude_agent.py",
+        '    if prompt.lstrip().startswith("/"):',
+        "    if False:",
+        "a file in the quoted argument of a Claude slash command is judged",
         tests=_TESTS_CLAUDE,
     ),
     Mutant(
