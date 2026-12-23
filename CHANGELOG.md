@@ -36,6 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   twenty points in one of five candidates on 60 rows is now applied in about four
   runs out of five.
 
+- **A training config or a tuned file can no longer give a web address as a
+  model** (see *Security*). If yours names your own server, give its address in
+  code instead.
+
 ### Added
 
 - **Signed provenance on PyPI.** Each file of a release now carries a
@@ -92,6 +96,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A p-value could be too small when scores were averaged over three runs.**
   Equal sums of thirds were not always counted as ties: 0.03 instead of 0.07 in
   one case.
+
+### Security
+
+- **A config or a tuned file could send your token and data to another host.**
+  `huggingface_hub` sends a request to a model that is a web address, so
+  `judge: {provider: huggingface, model: "https://..."}` in a training config, or
+  such a `model` in a tuned file, sent `HF_TOKEN` and the agent's answers or
+  messages there, and `adapt train --check` called the config valid. Agents of
+  frameworks that use `huggingface_hub` or LiteLLM were open to the tuned file
+  too. An address is now refused as `judge.model`, as a candidate of a
+  `kind: model` parameter and in a tuned file, and `HuggingFaceProvider` takes
+  one only from the code that builds it.
 
 ## [0.10.0] - 2026-12-22
 

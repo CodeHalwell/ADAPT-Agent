@@ -1006,6 +1006,13 @@ or tool-description parameter, where `candidates` are only starting points for
 a proposer. Add the value to `candidates`, or pass `strict=False`, to apply
 something outside the list.
 
+A `model` parameter without `candidates` takes any name, but not a web address,
+even with `strict=False`. Some clients (`huggingface_hub`, LiteLLM) send the
+messages, and in some cases the API key, to a model that is one, so a tuned file
+could choose where they go. The address of your own server belongs in the
+agent's code: what the agent already holds, or lists in `candidates`, is
+accepted.
+
 ### Interruptions and failures
 
 Every trial writes its candidate onto your live agent. If anything escapes

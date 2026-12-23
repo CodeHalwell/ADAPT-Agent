@@ -90,6 +90,8 @@ _HARNESS_COMPARING = "adapt_agent/harness/comparing.py"
 _PROVIDERS = "adapt_agent/optimization/providers.py"
 _OPTIMIZERS = "adapt_agent/optimization/optimizers.py"
 _RUNNERS = "adapt_agent/optimization/runners.py"
+_PARAMETERS = "adapt_agent/optimization/parameters.py"
+_TRAINING_CONFIG = "adapt_agent/optimization/config.py"
 _EXTRACTORS = "adapt_agent/optimization/extractors.py"
 _TRAJECTORY = "adapt_agent/optimization/trajectory.py"
 _GOVERNED = "adapt_agent/adapters/_governed.py"
@@ -182,6 +184,7 @@ _TESTS_OPTIMIZER_GATE = tests(
     "optimize_optimizers", "optimizer_significance", "cli_optimize", "optimization"
 )
 _TESTS_AGENT_RUNS = tests("agent_runs")
+_TESTS_MODEL_ADDRESSES = tests("model_addresses")
 _TESTS_OPTIMIZER = tests(
     "eval_reporting",
     "evaluation",
@@ -3685,6 +3688,47 @@ MUTANTS: tuple[Mutant, ...] = (
         "        return float(report.aggregate[name])\n",
         "a constraint on a metric that failed on every row is refused, not met at 0",
         tests=_TESTS_AGENT_RUNS,
+    ),
+    # ------------------------------------------- a model that is a web address
+    Mutant(
+        "model-address-from-tuned-file",
+        _PARAMETERS,
+        "        return self.address_violation(value)\n",
+        "        return None\n",
+        "a tuned file names a model, never the server to ask",
+        tests=_TESTS_MODEL_ADDRESSES,
+    ),
+    Mutant(
+        "model-address-from-lenient-apply",
+        _PARAMETERS,
+        "Parameter.violation if strict else Parameter.address_violation",
+        "Parameter.violation if strict else lambda parameter, value: None",
+        "nor does it when the config is applied with strict=False",
+        tests=_TESTS_MODEL_ADDRESSES,
+    ),
+    Mutant(
+        "model-address-judge-config",
+        _TRAINING_CONFIG,
+        '    reject_address("judge.model", raw.get("model"))\n',
+        "",
+        "a training config cannot send the judge's token and the answers to a server it names",
+        tests=_TESTS_MODEL_ADDRESSES,
+    ),
+    Mutant(
+        "model-address-config-candidate",
+        _TRAINING_CONFIG,
+        "    if kind is ParameterKind.MODEL:\n",
+        "    if kind is ParameterKind.PROMPT:\n",
+        "nor can it have the agent try one",
+        tests=_TESTS_MODEL_ADDRESSES,
+    ),
+    Mutant(
+        "model-address-per-call",
+        _PROVIDERS,
+        "        if holds_address(model) and model != self._built_with:\n",
+        "        if False:\n",
+        "the Hugging Face provider sends its token only to a server its own code names",
+        tests=_TESTS_MODEL_ADDRESSES,
     ),
     Mutant(
         "harness-runlog-error-taint-dropped",

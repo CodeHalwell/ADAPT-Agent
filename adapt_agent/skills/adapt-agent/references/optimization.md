@@ -344,7 +344,7 @@ rather than ignored. The `judge:` section accepts only `provider`, `model`,
 `metric_name`, `rubric`, `max_failures`, `on_error`, `temperature`, `max_tokens`,
 `timeout` (seconds per judge call), `retry_deadline` (total seconds one judge call
 may spend across retries), `samples`, `cache`, `requests_per_minute` and
-`tokens_per_minute` (`system` is accepted but ignored with a warning); `base_url` and `api_key` are refused (set
+`tokens_per_minute` (`system` is accepted but ignored with a warning); `base_url`, `api_key` and a web address as `model` are refused (set
 keys in the provider's environment variable). `judge: anthropic` is shorthand for
 `judge: {provider: anthropic}`. **A config file is trusted code**: `target:` entries are
 imported and may be called. Every `parameters[].component` must also name a component declared under

@@ -84,7 +84,7 @@ a provider with tool calling. Any other raises `ToolCallingUnsupported`:
 | `MistralProvider` | `mistral` | Chat completions through the `mistralai` package. Reasoning (`thinking` chunks) goes back with its signatures. `effort` is sent as `reasoning_effort`. The SDK can't send a field it doesn't know, so a setting `chat.complete` doesn't take raises `ValueError` before any request. Mistral writes tool-call ids of nine letters and digits and has been known to refuse others, so an id another provider wrote is replaced in the request by one of that form, derived from it. |
 | `CohereProvider` | `cohere` | The v2 chat API through the `cohere` package. Reasoning, the `tool_plan` and citations go back to Cohere as they arrived, and none of them is part of the answer. `strict_tools` is sent only when every tool asks for strict arguments, as Cohere applies it to all of them. A setting `chat` doesn't take goes in the request body. |
 | `BedrockProvider` | `bedrock` | The Converse API, through `boto3`. boto3 has no async client, so `arun()` makes each call on a worker thread. Reasoning blocks go back exactly as they arrived. Besides `max_tokens`, `temperature`, `top_p` and `effort` (sent in `outputConfig`), a setting must be a Converse request field, such as `additionalModelRequestFields` for a model's own parameters; anything else raises `ValueError` before a request is sent. Its tunable settings are `effort` up to `high` for Claude models (Bedrock caps it there unless extended thinking is on), and `temperature` for other models that accept it. |
-| `HuggingFaceProvider` | `huggingface` | Chat completion through `huggingface_hub` (`AsyncInferenceClient` for `arun()`), as far as the model and the inference provider serving it support tools. Each request names its model, so a tuned `<name>.model` is the one that answers. Tools are offered with `tool_choice="auto"`. A call that arrives without an id, or with one already used in the same turn, is given a fresh id. Settings the client does not take go in `extra_body`. |
+| `HuggingFaceProvider` | `huggingface` | Chat completion through `huggingface_hub` (`AsyncInferenceClient` for `arun()`), as far as the model and the inference provider serving it support tools. Each request names its model, so a tuned `<name>.model` is the one that answers. To use your own endpoint, build the provider with its address as the model (`HuggingFaceProvider("https://...")`); an address given any later, by a setting or a tuned config, is refused, as the client would send your token there. Tools are offered with `tool_choice="auto"`. A call that arrives without an id, or with one already used in the same turn, is given a fresh id. Settings the client does not take go in `extra_body`. |
 
 A conversation can move from one provider to another (a session saved with
 one and continued with another, say). Text, tool calls and their results are
@@ -3569,9 +3569,9 @@ through `load_tuned_config(path, agent=...)`, and keeps it as
   `UserWarning` naming them, because together they make a combination that
   was never measured. Run with `-W error::UserWarning` to refuse it instead.
 - **Applying is strict.** A key that names none of the agent's parameters (a
-  misspelt one, a parameter renamed since, another agent's), or a value
-  outside a parameter's bounds, raises `ConfigApplyError`, nothing is
-  written, and the agent is not built.
+  misspelt one, a parameter renamed since, another agent's), a value
+  outside a parameter's bounds, or a web address in place of a model name
+  raises `ConfigApplyError`, nothing is written, and the agent is not built.
 - A tuned model under a cost [budget](#budgets) needs a known price, as the
   agent's own model does, and so does a sub-agent's
   (`<name>.agent.<child>.model`).

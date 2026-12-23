@@ -566,8 +566,10 @@ limit) and `system` (accepted but ignored, with a warning);
 `judge: {provider: anthropic}`. Anything
 else -- notably `base_url` and `api_key` -- is refused, so a config cannot send
 graded outputs to another host or carry a credential (use the provider's
-environment variable). `metrics:` entries are names or mappings for metrics
-that need options, e.g. `{name: field_match, field: lane}`.
+environment variable). For the same reason `model`, and each candidate of a
+parameter of `kind: model`, must be a name: a web address is refused, as some
+clients send the request and the key to one. `metrics:` entries are names or
+mappings for metrics that need options, e.g. `{name: field_match, field: lane}`.
 
 The `optimizer:` section takes `type`, `max_evals` (default 60), `seed`
 (default 0), `min_improvement`, `kinds`, `suggest_tools`, `verbose`, and the
