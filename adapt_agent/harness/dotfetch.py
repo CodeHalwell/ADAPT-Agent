@@ -258,6 +258,7 @@ class DotFetchTools(ToolSource):
             description=shown["description"],
             input_schema=dict(shown["input_schema"]),
             untrusted=untrusted,
+            foreign_schema=untrusted,
             needs_approval=bool(self.fetcher.requires_confirmation(definition)),
             fetcher=self.fetcher,
             definition=definition,

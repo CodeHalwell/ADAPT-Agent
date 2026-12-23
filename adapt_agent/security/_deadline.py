@@ -11,7 +11,8 @@ string's whole analysis.
 
 A context variable rather than a parameter: the scanners' public signatures do
 not change, a scan started from a worker thread or a task carries its own
-budget, and code that never opens one pays a single ``ContextVar.get``.
+budget, and code that never opens one pays a single ``ContextVar.get``. The
+harness's check of a call against its tool's schema opens one too.
 
 Nothing here starts a thread or a process. A step that is running is not
 interrupted; it is the next step that does not start.

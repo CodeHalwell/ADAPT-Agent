@@ -83,6 +83,8 @@ _HARNESS_LOOP = "adapt_agent/harness/loop.py"
 _HARNESS_COMPOSITION = "adapt_agent/harness/composition.py"
 _HARNESS_SOURCES = "adapt_agent/harness/sources.py"
 _HARNESS_DOTFETCH = "adapt_agent/harness/dotfetch.py"
+_HARNESS_MCP = "adapt_agent/harness/mcp.py"
+_HARNESS_TOOLS = "adapt_agent/harness/tools.py"
 _HARNESS_ROUTING = "adapt_agent/harness/routing.py"
 _HARNESS_ROLLOUT = "adapt_agent/harness/rollout.py"
 _HARNESS_REWARDS = "adapt_agent/harness/rewards.py"
@@ -226,6 +228,7 @@ _TESTS_CLAUDE = binding_tests("claude_agent", "claude_hooks_stubbed", "claude_me
 _TESTS_HARNESS = tests("harness", "harness_properties")
 _TESTS_HARNESS_PROGRESS = tests("harness_progress_rules")
 _TESTS_HARNESS_MCP = tests("harness_mcp")
+_TESTS_SCHEMA_LIMITS = tests("harness_schema_limits")
 _TESTS_HARNESS_DOTFETCH = tests("harness_dotfetch")
 _TESTS_HARNESS_ROUTING = tests("harness_routing")
 _TESTS_HARNESS_ROUTING_AND_OUTPUT = tests("harness_routing", "harness_output")
@@ -2577,15 +2580,155 @@ MUTANTS: tuple[Mutant, ...] = (
     ),
     Mutant(
         "harness-schema-malformed-raises",
-        "adapt_agent/harness/tools.py",
-        "    try:\n"
-        '        check(schema, value, "", schema, errors, 0)\n'
-        "    except Exception as exc:\n",
-        "    try:\n"
-        '        check(schema, value, "", schema, errors, 0)\n'
-        "    except ZeroDivisionError as exc:\n",
+        _HARNESS_TOOLS,
+        "    except Exception as exc:\n" '        return [f"the schema is malformed',
+        "    except ZeroDivisionError as exc:\n" '        return [f"the schema is malformed',
         "a call to a tool whose schema cannot be read is refused, not the run ended",
         tests=_TESTS_HARNESS_MCP,
+    ),
+    Mutant(
+        "harness-schema-no-time-limit",
+        _HARNESS_TOOLS,
+        "        with scan_deadline(_CHECK_SECONDS):\n",
+        "        with scan_deadline(None):\n",
+        "a schema that asks for endless work cannot hold the event loop for ever",
+        tests=_TESTS_SCHEMA_LIMITS,
+    ),
+    Mutant(
+        "harness-schema-limit-is-a-minute",
+        _HARNESS_TOOLS,
+        "_CHECK_SECONDS = 1.0\n",
+        "_CHECK_SECONDS = 60.0\n",
+        "the check of a call against its tool's schema stops after a second",
+        tests=_TESTS_SCHEMA_LIMITS,
+    ),
+    Mutant(
+        "harness-schema-stopped-check-passes",
+        _HARNESS_TOOLS,
+        '        return ["the check against the schema took too long, so it was stopped"]\n',
+        "        return []\n",
+        "a call whose check was stopped is refused, as nobody knows if it is valid",
+        tests=_TESTS_SCHEMA_LIMITS,
+    ),
+    Mutant(
+        "harness-schema-forms-ignore-limit",
+        _HARNESS_TOOLS,
+        "    check_deadline()\n    if not isinstance(schema, Mapping) or not schema:\n",
+        "    if not isinstance(schema, Mapping) or not schema:\n",
+        "the limit is looked at for each form and each item, however they are nested",
+        tests=_TESTS_SCHEMA_LIMITS,
+    ),
+    Mutant(
+        "harness-schema-odd-properties-ignore-limit",
+        _HARNESS_TOOLS,
+        "        check_deadline()  # ``properties`` may not be a mapping",
+        "        # ``properties`` may not be a mapping",
+        "a server's `properties` that is a list, read whole for each field, is stopped too",
+        tests=_TESTS_SCHEMA_LIMITS,
+    ),
+    Mutant(
+        "harness-schema-unique-objects-ignore-limit",
+        _HARNESS_TOOLS,
+        "        check_deadline()\n        if any(same(item, other) for other in seen):\n",
+        "        if any(same(item, other) for other in seen):\n",
+        "comparing a long list's objects two by two is stopped too",
+        tests=_TESTS_SCHEMA_LIMITS,
+    ),
+    Mutant(
+        "harness-schema-unique-ids-two-by-two",
+        _HARNESS_TOOLS,
+        "    if all(type(item) in (str, int, float) for item in values):\n",
+        "    if not values:\n",
+        "a long list of distinct ids is checked at once, not refused as too slow",
+        tests=_TESTS_SCHEMA_LIMITS,
+    ),
+    Mutant(
+        "harness-schema-unique-true-is-one",
+        _HARNESS_TOOLS,
+        "    if all(type(item) in (str, int, float) for item in values):\n",
+        "    if all(type(item) in (str, int, float, bool) for item in values):\n",
+        "true and 1 are two different items in JSON",
+        tests=_TESTS_SCHEMA_LIMITS,
+    ),
+    Mutant(
+        "harness-schema-every-problem-kept",
+        _HARNESS_TOOLS,
+        "        if len(self) < _MAX_ERRORS:\n",
+        "        if len(self) >= 0:\n",
+        "a server's schema cannot fill the memory, or the reply, with problems",
+        tests=_TESTS_SCHEMA_LIMITS,
+    ),
+    Mutant(
+        "harness-schema-foreign-pattern-run",
+        _HARNESS_TOOLS,
+        "patterns=not self.foreign_schema)",
+        "patterns=True)",
+        "a pattern in a schema someone else wrote is never run",
+        tests=_TESTS_SCHEMA_LIMITS,
+    ),
+    Mutant(
+        "harness-schema-own-pattern-dropped",
+        _HARNESS_TOOLS,
+        "patterns=not self.foreign_schema)",
+        "patterns=False)",
+        "a pattern in a schema of your own still refuses a call that breaks it",
+        tests=_TESTS_SCHEMA_LIMITS,
+    ),
+    Mutant(
+        "harness-mcp-schema-taken-for-yours",
+        _HARNESS_MCP,
+        "        foreign_schema=True,\n",
+        "        foreign_schema=server.untrusted,\n",
+        "a server's patterns are not run even when its results are trusted",
+        tests=_TESTS_SCHEMA_LIMITS,
+    ),
+    Mutant(
+        "harness-dotfetch-server-schema-taken-for-yours",
+        _HARNESS_DOTFETCH,
+        "            foreign_schema=untrusted,\n",
+        "",
+        "the patterns of a server's tool are not run when dotfetch finds it",
+        tests=_TESTS_SCHEMA_LIMITS,
+    ),
+    Mutant(
+        "harness-dotfetch-own-schema-foreign",
+        _HARNESS_DOTFETCH,
+        "            foreign_schema=untrusted,\n",
+        "            foreign_schema=True,\n",
+        "a function of yours in a dotfetch registry keeps its patterns",
+        tests=_TESTS_SCHEMA_LIMITS,
+    ),
+    Mutant(
+        "harness-mcp-new-sdk-checks-results",
+        _HARNESS_MCP,
+        '        options["validate_tool_results"] = False\n',
+        '        options["validate_tool_results"] = True\n',
+        "the SDK runs no pattern of a server's output schema (2.4 and later)",
+        tests=_TESTS_SCHEMA_LIMITS,
+    ),
+    Mutant(
+        "harness-mcp-old-sdk-checks-results",
+        _HARNESS_MCP,
+        "            client.session.validate_tool_result = unchecked\n",
+        "            pass\n",
+        "the SDK runs no pattern of a server's output schema (2.0 to 2.3)",
+        tests=_TESTS_SCHEMA_LIMITS,
+    ),
+    Mutant(
+        "harness-mcp-stdio-checks-results",
+        _HARNESS_MCP,
+        "            return open_client(stdio.stdio_client(params))\n",
+        "            return sdk().Client(stdio.stdio_client(params), cache=None)\n",
+        "a stdio server's results are not checked against its output schema",
+        tests=_TESTS_SCHEMA_LIMITS,
+    ),
+    Mutant(
+        "harness-mcp-http-checks-results",
+        _HARNESS_MCP,
+        "                async with open_client(stream) as client:\n",
+        "                async with sdk().Client(stream, cache=None) as client:\n",
+        "an HTTP server's results are not checked against its output schema",
+        tests=_TESTS_SCHEMA_LIMITS,
     ),
     Mutant(
         "harness-budget-fallback-priced-as-primary",

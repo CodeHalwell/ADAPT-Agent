@@ -52,6 +52,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   where it used to go ahead (see *Security*). The
   [guide](docs/frameworks/openai_agents.md#sandbox-agents) shows how to have the
   model told, or a person asked, instead.
+- **The harness leaves two checks of an MCP tool to its server** (see
+  *Security*). A call is no longer checked against a `pattern` in the server's
+  schema, nor a result against its output schema, so a result that breaks that
+  schema now reaches the model where the call used to fail. The gate screens it
+  first, as before.
 
 ### Added
 
@@ -84,6 +89,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A tool call with a long list of values that have to be distinct (`uniqueItems`,
+  which a `set[int]` argument has) held the process while the harness compared them
+  two by two: three seconds for 5,000 ids. Text and numbers are now checked at once.
 - An `ApplyPatchTool` under `govern_tools` failed on every call if the run's context
   could not be copied (one that holds a lock or a database connection), and a
   flagged word in that context blocked the patch. The context is no longer taken for
@@ -175,6 +183,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or the hook that reads the file names in a prompt to a Claude agent for about
   two. All three now sort such accents first, which gives the same result in a few
   hundredths of a second.
+- **An MCP server could freeze the whole process.** The harness checked a call
+  against the server's own schema, where a slow `pattern` can take Python's `re`
+  hours over a few dozen characters. The MCP SDK did the same with a result and
+  the server's output schema. An `anyOf` that leads back to itself, or a long
+  `enum` for each item of a long list, needed no pattern at all. Nothing could
+  interrupt the check, `max_seconds` and a tool's `timeout` included. No pattern
+  of a server's is run now, results are not checked against output schemas, and
+  the check of a call stops after a second and refuses it. If you give
+  `MCPServer(connect=...)` an `mcp.Client` of your own, make it with
+  `validate_tool_results=False` (SDK 2.4 or later).
 - **The detector missed a role marker behind some nested CSS.** A `display: block`
   after a nested rule, straight inside an `@media` nested in a rule, or in a rule
   that never closes was often not counted, so a `SYSTEM:` that a browser shows at

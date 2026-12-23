@@ -176,6 +176,11 @@ the gate or the tool: the model gets an error naming each bad field, but never
 its value, and can try again. A tool is given its own copy of the arguments, so
 editing them leaves the call as the model made it and the gate passed it.
 
+The check may take a second; a call that needs longer is refused. The one thing
+that limit cannot stop is a `pattern` in a schema of your own, which Python's
+`re` runs on text the model wrote. Keep a repeat out of a repeat:
+`^(\w+\s?)+$` can take hours over forty characters.
+
 **Results** that are not strings are sent as JSON. An exception from a tool is
 reported to the model as `Tool 'name' failed: ExceptionType`, without its
 message, which could carry a secret. `max_tool_result_chars=` cuts long results
@@ -2413,6 +2418,11 @@ agent = Agent(
   its URI, and a result the server marks as an error starts with
   `[the MCP tool reported an error]`. A failed request is reported like any
   tool failure, by its exception's class.
+- **No pattern of a server's is run.** A regular expression can take hours over
+  a few dozen characters and cannot be interrupted, so one in a server's schema
+  could freeze the whole process, whatever its time limits. A `pattern` for the
+  arguments is left to the server, which has to check them anyway, and a result
+  is not checked against the tool's output schema.
 - **A server that cannot be reached** (or will not list its tools) raises
   `MCPServerError` before the first model call.
 - `MCPServer.stdio(command, args, env, cwd=...)` passes the server the
@@ -2420,7 +2430,9 @@ agent = Agent(
   `PATH` and `HOME`), not the rest of yours. `timeout=` bounds each call.
   `MCPServer(name=..., connect=...)` connects any other way: `connect` returns
   an async context manager that yields a connected client, such as an
-  `mcp.Client`.
+  `mcp.Client`. Make that with `validate_tool_results=False` (MCP SDK 2.4 or
+  later), or the SDK checks each result against the tool's output schema,
+  patterns included.
 
 `await server.list_tools(gate=agent.gate)` connects, lists and screens exactly
 as a run does, then disconnects, and returns the tools a run would be offered.

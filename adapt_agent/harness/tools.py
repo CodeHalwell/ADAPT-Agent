@@ -46,11 +46,22 @@ import re
 import types
 import typing
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from typing import Annotated, Any, Literal, TypeVar, Union, get_args, get_origin, overload
+from typing import (
+    Annotated,
+    Any,
+    Literal,
+    NamedTuple,
+    TypeVar,
+    Union,
+    get_args,
+    get_origin,
+    overload,
+)
 
 from adapt_agent.core.messages import ToolSpec
 from adapt_agent.harness.run_context import RunContext, is_run_context
 from adapt_agent.optimization.worlds import in_world
+from adapt_agent.security._deadline import ScanDeadlineExceeded, check_deadline, scan_deadline
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
@@ -59,6 +70,9 @@ _TOOL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 #: Most argument errors reported for one call; the rest are summarised.
 _MAX_ERRORS = 8
+
+#: Seconds one check of a value against a schema may take (see :func:`validate`).
+_CHECK_SECONDS = 1.0
 
 _UNION_TYPES: tuple[Any, ...] = (Union, types.UnionType)
 
@@ -153,6 +167,10 @@ class Tool:
         validation_schema: The schema arguments are checked against, when it
             differs from ``input_schema`` (a strict tool accepts omitted
             optional arguments).
+        foreign_schema: Someone else wrote the schema, such as the MCP server
+            that listed the tool, so its ``pattern``s are left for them to
+            check: one can take Python's ``re`` hours over a few dozen
+            characters, and nothing can stop it.
     """
 
     fn: Callable[..., Any]
@@ -168,6 +186,7 @@ class Tool:
     needs_approval: bool = False
     read_only: bool = False
     validation_schema: dict[str, Any] | None = dataclasses.field(default=None, repr=False)
+    foreign_schema: bool = False
 
     def __post_init__(self) -> None:
         self._check_options()
@@ -200,7 +219,7 @@ class Tool:
             or not self.timeout > 0
         ):
             raise ToolDefinitionError(f"timeout must be a positive number, not {self.timeout!r}")
-        for flag in ("enabled", "deferred", "needs_approval", "read_only"):
+        for flag in ("enabled", "deferred", "needs_approval", "read_only", "foreign_schema"):
             if not isinstance(getattr(self, flag), bool):
                 raise ToolDefinitionError(
                     f"{flag} must be True or False, not {getattr(self, flag)!r}"
@@ -251,7 +270,8 @@ class Tool:
         forged = [key for key in arguments if key in self._context]
         if forged:
             return None, [f"{key}: not an accepted field" for key in forged]
-        errors = validate(self.validation_schema or self.input_schema, dict(arguments))
+        schema = self.validation_schema or self.input_schema
+        errors = validate(schema, dict(arguments), patterns=not self.foreign_schema)
         if errors:
             return None, errors
         kwargs: dict[str, Any] = {}
@@ -818,7 +838,27 @@ def parse_docstring(doc: str) -> tuple[str, dict[str, str]]:
 # -- validation -----------------------------------------------------------------
 
 
-def validate(schema: Mapping[str, Any], value: Any) -> list[str]:
+class _Whole(NamedTuple):
+    """What stays the same throughout one check of a value."""
+
+    schema: Mapping[str, Any]  #: The whole schema, which a ``$ref`` points into.
+    patterns: bool  #: Whether to check a ``pattern``.
+
+
+class _Problems(list[str]):
+    """The first problems found, in words. The rest are only counted, as a
+    server's schema can make any number of them, each as long as it likes."""
+
+    more = 0
+
+    def append(self, problem: str) -> None:
+        if len(self) < _MAX_ERRORS:
+            super().append(problem)
+        else:
+            self.more += 1
+
+
+def validate(schema: Mapping[str, Any], value: Any, *, patterns: bool = True) -> list[str]:
     """Check ``value`` against a JSON Schema; return the problems found.
 
     Covers what tool schemas use: ``type``, ``enum``, ``const``,
@@ -830,20 +870,28 @@ def validate(schema: Mapping[str, Any], value: Any) -> list[str]:
 
     A schema this cannot read (an MCP server can list any schema at all) is
     one problem, so nothing passes: the value is refused, not the run ended.
+    So is a check that takes over a second. A short schema can ask for endless
+    work, such as an ``anyOf`` whose forms lead back to it, and the check holds
+    the event loop, so no other time limit could end it.
+
+    ``patterns=False`` leaves out each ``pattern``, for a schema someone else
+    wrote: a search cannot be stopped, so the limit does not cover it.
     """
-    errors: list[str] = []
+    errors = _Problems()
     try:
-        check(schema, value, "", schema, errors, 0)
+        with scan_deadline(_CHECK_SECONDS):
+            check(schema, value, "", _Whole(schema, patterns), errors, 0)
+    except ScanDeadlineExceeded:
+        return ["the check against the schema took too long, so it was stopped"]
     except Exception as exc:
         return [f"the schema is malformed ({type(exc).__name__}), so nothing could be checked"]
-    if len(errors) > _MAX_ERRORS:
-        errors = [*errors[:_MAX_ERRORS], f"... and {len(errors) - _MAX_ERRORS} more"]
-    return errors
+    if errors.more:
+        return [*errors, f"... and {errors.more} more"]
+    return list(errors)
 
 
-def check(
-    schema: Any, value: Any, path: str, root: Mapping[str, Any], errors: list[str], depth: int
-) -> None:
+def check(schema: Any, value: Any, path: str, whole: _Whole, errors: list[str], depth: int) -> None:
+    check_deadline()
     if not isinstance(schema, Mapping) or not schema:
         return
     if depth > 64:
@@ -851,45 +899,43 @@ def check(
         return
     ref = schema.get("$ref")
     if isinstance(ref, str):
-        check_ref(ref, value, path, root, errors, depth)
+        check_ref(ref, value, path, whole, errors, depth)
         return
-    if not matches_any_of(schema, value, root, depth):
+    if not matches_any_of(schema, value, whole, depth):
         errors.append(f"{label(path)}: matches none of the allowed forms")
         return
     for part in schema.get("allOf", ()) or ():
-        check(part, value, path, root, errors, depth + 1)
+        check(part, value, path, whole, errors, depth + 1)
     problem = form_problem(schema, value)
     if problem:
         errors.append(f"{label(path)}: {problem}")
         return
     if isinstance(value, Mapping):
-        check_object(schema, value, path, root, errors, depth)
+        check_object(schema, value, path, whole, errors, depth)
     elif isinstance(value, (list, tuple)):
-        check_array(schema, value, path, root, errors, depth)
+        check_array(schema, value, path, whole, errors, depth)
     elif isinstance(value, str):
-        check_string(schema, value, path, errors)
+        check_string(schema, value, path, whole, errors)
     elif isinstance(value, (int, float)) and not isinstance(value, bool):
         check_number(schema, value, path, errors)
 
 
 def check_ref(
-    ref: str, value: Any, path: str, root: Mapping[str, Any], errors: list[str], depth: int
+    ref: str, value: Any, path: str, whole: _Whole, errors: list[str], depth: int
 ) -> None:
-    target = resolve(root, ref)
+    target = resolve(whole.schema, ref)
     if target is None:
         errors.append(f"{label(path)}: the schema refers to {ref!r}, which is not defined")
         return
-    check(target, value, path, root, errors, depth + 1)
+    check(target, value, path, whole, errors, depth + 1)
 
 
-def matches_any_of(
-    schema: Mapping[str, Any], value: Any, root: Mapping[str, Any], depth: int
-) -> bool:
+def matches_any_of(schema: Mapping[str, Any], value: Any, whole: _Whole, depth: int) -> bool:
     """Whether ``value`` matches one of the schema's ``anyOf`` (or ``oneOf``) forms, if any."""
     options = schema.get("anyOf") or schema.get("oneOf")
     if not isinstance(options, list) or not options:
         return True
-    return any(not problems(option, value, root, depth) for option in options)
+    return any(not problems(option, value, whole, depth) for option in options)
 
 
 def form_problem(schema: Mapping[str, Any], value: Any) -> str | None:
@@ -911,7 +957,7 @@ def check_object(
     schema: Mapping[str, Any],
     value: Mapping[str, Any],
     path: str,
-    root: Mapping[str, Any],
+    whole: _Whole,
     errors: list[str],
     depth: int,
 ) -> None:
@@ -921,19 +967,20 @@ def check_object(
             errors.append(f"{join(path, key)}: missing (required)")
     extra = schema.get("additionalProperties", True)
     for key, item in value.items():
+        check_deadline()  # ``properties`` may not be a mapping, and then each look reads it all
         if key in properties:
-            check(properties[key], item, join(path, key), root, errors, depth + 1)
+            check(properties[key], item, join(path, key), whole, errors, depth + 1)
         elif extra is False:
             errors.append(f"{join(path, str(key))}: not an accepted field")
         elif isinstance(extra, Mapping):
-            check(extra, item, join(path, str(key)), root, errors, depth + 1)
+            check(extra, item, join(path, str(key)), whole, errors, depth + 1)
 
 
 def check_array(
     schema: Mapping[str, Any],
     value: list[Any] | tuple[Any, ...],
     path: str,
-    root: Mapping[str, Any],
+    whole: _Whole,
     errors: list[str],
     depth: int,
 ) -> None:
@@ -949,27 +996,32 @@ def check_array(
     for index, item in enumerate(value):
         part = prefix[index] if isinstance(prefix, list) and index < len(prefix) else items
         if isinstance(part, Mapping):
-            check(part, item, f"{path}[{index}]", root, errors, depth + 1)
+            check(part, item, f"{path}[{index}]", whole, errors, depth + 1)
 
 
 def has_duplicates(values: list[Any] | tuple[Any, ...]) -> bool:
-    """Whether two of ``values`` are equal as JSON (pairwise, as they need not be hashable)."""
+    """Whether two of ``values`` are equal as JSON."""
+    if all(type(item) in (str, int, float) for item in values):
+        return len(set(values)) < len(values)
     seen: list[Any] = []
-    for item in values:
+    for item in values:  # pairwise, as the rest need not be hashable
+        check_deadline()
         if any(same(item, other) for other in seen):
             return True
         seen.append(item)
     return False
 
 
-def check_string(schema: Mapping[str, Any], value: str, path: str, errors: list[str]) -> None:
+def check_string(
+    schema: Mapping[str, Any], value: str, path: str, whole: _Whole, errors: list[str]
+) -> None:
     low, high = schema.get("minLength"), schema.get("maxLength")
     if isinstance(low, int) and len(value) < low:
         errors.append(f"{label(path)}: must be at least {low} characters")
     if isinstance(high, int) and len(value) > high:
         errors.append(f"{label(path)}: must be at most {high} characters")
     pattern = schema.get("pattern")
-    if isinstance(pattern, str):
+    if isinstance(pattern, str) and whole.patterns:
         try:
             matched = re.search(pattern, value) is not None
         except re.error:
@@ -994,9 +1046,9 @@ def check_number(schema: Mapping[str, Any], value: float, path: str, errors: lis
             errors.append(f"{label(path)}: must be {word} {bound}")
 
 
-def problems(schema: Any, value: Any, root: Mapping[str, Any], depth: int) -> list[str]:
-    found: list[str] = []
-    check(schema, value, "", root, found, depth + 1)
+def problems(schema: Any, value: Any, whole: _Whole, depth: int) -> list[str]:
+    found = _Problems()
+    check(schema, value, "", whole, found, depth + 1)
     return found
 
 
