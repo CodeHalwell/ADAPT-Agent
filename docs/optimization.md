@@ -563,9 +563,9 @@ breaks nothing); the figure is how often it was applied:
 
 That is the easy case. A prompt that gains the same twenty points but also
 breaks one row in twenty is confirmed 69% of the time on 40 rows, and 88% on 60.
-A ten-point gain on the 50 rows of an automatic hold-out is confirmed 57% of the
-time if nothing breaks, and 35% if one row in twenty does. For 80% it takes 66
-held-out rows, or 134.
+With 200 rows, 50 of them held out, a ten-point gain is confirmed 57% of the time
+if nothing breaks, and about 30% if one row in twenty does: the training rows
+have to show it as well. For 80% it takes 66 held-out rows, or 134.
 
 *One candidate is really better, among many that are not* (60 golden rows,
 grid search; the good candidate keeps every baseline success and fixes half
