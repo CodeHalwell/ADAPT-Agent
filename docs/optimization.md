@@ -400,7 +400,7 @@ code that lives in an event loop (see *From async code*).
 A candidate replaces the current best only when it wins a **paired statistical
 test**, never because its mean came out higher. Two means of a noisy agent
 differ all the time: an agent that is right 70% of the time, scored twice on
-ten rows, differs by 0.2 about a third of the time with nothing changed. So
+ten rows, differs by 0.2 or more nearly half the time with nothing changed. So
 every comparison works on **per-row deltas** (candidate minus incumbent, on
 the same row) and asks whether they are bigger than chance would produce:
 
@@ -453,8 +453,10 @@ the same row) and asks whether they are bigger than chance would produce:
   number of candidates. When the adjustment changes the p-value the interval
   (`ci_low`, `ci_high`) is not reported: it describes one candidate chosen in
   advance, and would contradict the verdict. `correct_multiple_comparisons=False` restores the unadjusted
-  test. A non-deterministic target needs no adjustment: its final comparison
-  is measured afresh, after the selection.
+  test. A non-deterministic target is corrected in the same way, although its
+  final comparison is measured afresh, after the selection. New measurements
+  take away the luck of the draw, not the luck of the rows: a prompt picked
+  because it suits these thirty questions suits them again.
 * **Small samples are reported as what they are.** With `n` rows the strongest
   possible evidence — every row improves — has `p = 0.5 ** n`, so at
   `alpha=0.05` fewer than five rows can never be significant. Such comparisons
@@ -472,7 +474,7 @@ header):
 | --- | --- |
 | `significant` | The gain over the untuned agent passed the paired test. `None` only on a hand-built result. |
 | `delta` | Mean per-row gain behind the verdict. |
-| `p_value` | One-sided p-value of the paired test (selection-adjusted on the training basis). |
+| `p_value` | One-sided p-value of the paired test (selection-adjusted on the training basis). In a run for cost, of the test that the score holds within `margin`; `cost_p_value` is that of the saving (see *Optimising for cost*). |
 | `ci_low`, `ci_high` | A two-sided `1 - 2 * alpha` bootstrap interval for `delta` — 90% at the default `alpha`. That is the width that agrees with the one-sided test: its lower end is the one-sided `1 - alpha` bound. For reading; the decision uses the test. |
 | `n_rows`, `repeats`, `alpha` | What the verdict was measured on. |
 | `significance_basis` | `"held_out"`, `"held_out_auto"` (automatic split), `"held_out_cv"` (cross-validation) or `"training"`. |
@@ -525,6 +527,20 @@ basis) the run reported an improvement 22 times with coordinate ascent
 after random search began drawing its candidates up front and both strategies
 gained parallel evaluation: neither change moves a trial or a verdict.
 
+*The same, with an agent that does not answer the same way twice* (one answer in
+twenty comes out the other way round; grid search, 300 runs per row):
+
+| Golden rows | Candidates | Basis | Reported an improvement |
+| --- | --- | --- | --- |
+| 30 | 5 | training | 10 / 300 (3.3%) |
+| 30 | 20 | training | 5 / 300 (1.7%) |
+| 60 | 20 | training | 2 / 300 (0.7%) |
+
+Up to 0.10.0 the winner on such an agent was not corrected for having been
+chosen, and these were about 10%, 20% and 21%. The correction has a price: one
+candidate of five that is twenty points better was applied in 236 of 300 runs on
+60 rows (79%).
+
 *One candidate is really better* (0.60 → 0.80, fixes half the failures and
 breaks nothing); the figure is how often it was applied:
 
@@ -537,27 +553,39 @@ breaks nothing); the figure is how often it was applied:
 | 60, 80, 120 | training | 300 / 300 |
 | 200 | held-out (automatic, 50 rows) | 297 / 300 (99%) |
 
+That is the easy case. A prompt that gains the same twenty points but also
+breaks one row in twenty is confirmed 69% of the time on 40 rows, and 88% on 60.
+A ten-point gain on the 50 rows of an automatic hold-out is confirmed 57% of the
+time if nothing breaks, and 35% if one row in twenty does. For 80% it takes 66
+held-out rows, or 134.
+
 *One candidate is really better, among many that are not* (60 golden rows,
 grid search; the good candidate keeps every baseline success and fixes half
 the failures, the rest are no-effect prompts that flip rows at random; 400
 runs per row). "Search ended on it" is how often the greedy search finished
 holding the good candidate at all, which caps what any verdict can confirm:
 
-| Candidates | Search ended on it | Applied (adjusted verdict) | Applied in 0.7.0 (raw-sum statistic) |
-| --- | --- | --- | --- |
-| 5 | 90% | 372 / 400 (93%) | 42% |
-| 20 | 76% | 296 / 400 (74%) | 13% |
-| 50 | 64% | 214 / 400 (54%) | 4% |
+| Candidates | Search ended on it | Applied (adjusted verdict) |
+| --- | --- | --- |
+| 5 | 90% | 372 / 400 (93%) |
+| 20 | 76% | 296 / 400 (74%) |
+| 50 | 64% | 214 / 400 (54%) |
+
+Measuring each gain in units of its own noise matters here. Of the searches that
+end on the good candidate, a statistic on the raw sums confirms about 74%, 37%
+and 19%, and this one 96% or more.
 
 The remaining gap at fifty candidates is mostly the search, not the test: with
 that many no-effect rivals one of them is often accepted first on a lucky
 pass, and the real improvement then has to beat *it*. Fewer, better
-candidates, more rows, or `verify="cv"` (below) all help more than a looser
-test would.
+candidates or more rows help more than a looser test would.
 
 Twenty rows are not enough to confirm a twenty-point gain reliably, with any
 method; the result's `min_detectable_effect` tells you what your set could
 confirm before you spend the run.
+
+`python scripts/verdict_error_rates.py`, in a checkout, measures the rates for a
+non-deterministic agent, for fifty candidates and for a search for cost again.
 
 #### What the check could have confirmed
 
@@ -601,7 +629,7 @@ have been confirmed whichever rows it fell on; a gain equal to it is confirmed
 some of the time, and one a few rows above it nearly always. When a run ends
 with `significant=False` and a `delta` below `min_detectable_effect_adjusted`,
 the run was never going to confirm that gain — try fewer candidates, more
-rows, a `val_dataset`, or `verify="cv"`.
+rows, or a `val_dataset`.
 
 #### Cross-validation for small sets
 
@@ -649,10 +677,14 @@ Measured the same way as the tables above (300 runs per row, five folds):
 | 100 | 300 / 300 |
 
 So it holds its error rate however many candidates are tried, at the price of
-some power on the smallest sets: at 40 rows the adjusted training verdict
-confirms the same gain more often (92%), because with only two candidates it
-has little to discount. Cross-validation earns its cost when the search tries
-many candidates — an LLM proposer, a wide grid — on a set of 60 to 200 rows.
+some power: at 40 rows the adjusted training verdict confirms the same gain more
+often (92%). That stays so when there are many candidates to discount, because
+each fold searches on fewer rows. With one better prompt among fifty on 60 rows,
+cross-validation confirmed it in 133 of 300 runs (44%), and the training verdict
+in 172 (57%). It also applied another prompt in 22 runs, against 1, as what it
+verifies is the tuning and not the configuration. Use it when you need a verdict
+on rows the search had not seen. For more power, add rows or try fewer
+candidates.
 
 ### The validation gate
 
@@ -765,8 +797,11 @@ A candidate is accepted when both hold:
 
 - **It is cheaper.** Its runs cost less on average than the best so far's, over
   the same rows. That is the agent's own spend, as the `cost` measure
-  [above](#guardrails-constraints-relative-to-the-baseline) counts it.
-- **Its score holds.** The paired one-sided test, at `alpha`, shows that its
+  [above](#guardrails-constraints-relative-to-the-baseline) counts it. The
+  final check also tests it, with a sign-flip test on what each row saved:
+  where the cost of a run varies, one of several candidates that cost the same
+  always looks cheapest.
+- **Its score holds.** A paired one-sided test, at `alpha`, shows that its
   mean score is not worse than the untuned agent's by more than `margin`. That
   no significant difference was found would not be enough: with few rows,
   almost nothing differs significantly.
@@ -778,8 +813,9 @@ the cross-validated check, constraints and budgets. The final check on held-out
 rows asks both questions again, and `min_improvement` is not used.
 
 - `result.significant`, `p_value` and `delta` are those of the test on the
-  score. `result.improved` says that the score holds and that the agent is
-  cheaper, and `result.verified` that held-out rows confirmed the score.
+  score, and `cost_p_value` is that of the saving. `result.improved` says that
+  the score holds and that the agent is cheaper, and `result.verified` that
+  held-out rows confirmed both.
 - `baseline_cost` and `best_cost` are the mean cost of a run on the rows of the
   search, in USD, and `validation_baseline_cost` and `validation_cost` on the
   held-out ones. Each `Trial` has a `cost_usd`.
@@ -788,16 +824,52 @@ rows asks both questions again, and `min_improvement` is not used.
   model (`set_model_prices`). A candidate whose cost is not known is never
   accepted.
 
-**What the rows can show.** The test sees a loss that is spread over the rows.
-A loss that is rare and large, such as one right answer in fifty turned wrong,
-may be on none of them. With a right-or-wrong metric and the default margin,
-about 150 rows without a loss are needed to rule that out at `alpha=0.05`; with
-fewer, `result.recommendations` says so. On fewer than about a hundred rows, a
-single answer that turned wrong is enough to refuse a candidate.
+**How many rows it takes.** A loss can be on the rows you do not have. A model
+that turns one right answer in fifty wrong makes no mistake at all on twenty
+rows two times in three. So the test asks how often a candidate that does lose
+`margin`, but otherwise behaves like this one, would score as well as this. If
+no answer changed on `n` rows, that is `(1 - margin) ** n`, which sets the least
+number of rows that can show anything:
 
-It is what makes a harness agent's [router](harness.md#fast-and-slow-thinking)
-worth tuning. The option is for Python: the command line and `train.yaml`
-search for a score.
+| `margin` | Rows needed (held out, or one candidate) | Best of 5 | Best of 20 | Best of 60 |
+| --- | --- | --- | --- | --- |
+| 0.02 | 149 | 228 | 297 | 351 |
+| 0.05 | 59 | 90 | 117 | 139 |
+| 0.1 | 29 | 44 | 57 | 68 |
+| 0.2 | 14 | 21 | 27 | 32 |
+
+That is for a candidate that changes nothing. One that breaks an answer now and
+then, and mends another, needs more. Measured with a right-or-wrong metric and
+one candidate at a tenth of the price, this is how often it was reported as an
+improvement (300 runs per row):
+
+| `margin` | Rows | It really loses the margin | It is as good: breaks 2%, fixes 2% |
+| --- | --- | --- | --- |
+| 0.02 | 160 | 10 / 300 (3%) | 79 / 300 (26%) |
+| 0.02 | 300 | 5 / 300 (2%) | 133 / 300 (44%) |
+| 0.05 | 100 | 3 / 300 (1%) | 179 / 300 (60%) |
+| 0.05 | 200 | 6 / 300 (2%) | 268 / 300 (89%) |
+| 0.1 | 40 | 2 / 300 (1%) | 202 / 300 (67%) |
+| 0.1 | 100 | 4 / 300 (1%) | 299 / 300 |
+
+The saving is held to the same standard. Where five candidates cost what the
+untuned agent does, give or take 30% from run to run, the cheapest was reported
+as a saving in 16 of 300 runs (5%).
+
+A margin of 0.02 is therefore a question for several hundred rows. With fewer,
+choose the loss you could live with, and set it before you look at the result.
+A run on too few rows logs a warning before it spends anything. By default it
+still applies a cheaper candidate that lost nothing on them, as unproven
+(`improved=False`); `allow_small_sample=False` keeps the agent as it was. An
+automatic hold-out is taken only when it is large enough to show the margin.
+
+Each run's margin is measured from the agent as it is given. Tuning for cost
+again and again, each time from the last result, can lose `margin` each time:
+compare with the first agent now and then.
+
+This objective is what makes a harness agent's
+[router](harness.md#fast-and-slow-thinking) worth tuning. The option is for
+Python: the command line and `train.yaml` search for a score.
 
 ### Few-shot demonstrations are scored on other rows
 

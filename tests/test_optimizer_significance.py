@@ -95,6 +95,18 @@ def test_ties_carry_no_evidence_and_no_change_is_p_one():
     assert sign_flip_p_value([1.0, 1.0, -1.0]) == pytest.approx(0.5)
 
 
+def test_scores_averaged_over_three_runs_tie_when_they_are_equal():
+    """Thirds are not whole millionths: rounding them split ties that count
+    against the gain, and p came out at 0.03 where it is 0.07."""
+    thirds = [-1, -1, 2, 2, 2, 2, 2]
+    as_good = 0
+    for flips in range(2 ** len(thirds)):
+        total = sum(-t if flips >> i & 1 else t for i, t in enumerate(thirds))
+        as_good += total >= sum(thirds)
+    assert as_good / 2 ** len(thirds) == pytest.approx(0.0703, abs=1e-4)
+    assert sign_flip_p_value([t / 3 for t in thirds]) == as_good / 2 ** len(thirds)
+
+
 def test_large_continuous_runs_use_a_reproducible_approximation():
     rng = random.Random(3)
     deltas = [rng.uniform(-0.3, 0.6) for _ in range(60)]

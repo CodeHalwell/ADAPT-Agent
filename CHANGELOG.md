@@ -7,12 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Behaviour changes to check before upgrading
+
+- **`objective="cost"` needs enough rows to show that a score holds.** That is
+  149 rows at the default `margin` of 0.02 and 29 at 0.1, and about twice as many
+  for the best of twenty candidates on the rows that picked it. A run with fewer
+  logs a warning before it starts. It then applies a cheaper candidate that lost
+  nothing as unproven (`improved=False`), or keeps the agent as it was with
+  `allow_small_sample=False`, the default of a harness agent's `optimize`. Up to
+  0.10.0 it reported `improved=True`.
+- **A gain on a non-deterministic agent has to be larger when many candidates
+  were tried**, as it already had on a deterministic one (see *Fixed*). A gain of
+  twenty points in one of five candidates on 60 rows is now applied in about four
+  runs out of five.
+
 ### Added
 
 - **Signed provenance on PyPI.** Each file of a release now carries a
   [PEP 740](https://peps.python.org/pep-0740/) attestation of the repository,
   workflow and commit that built it. The release guide said this already
   happened, but no release up to 0.10.0 has one.
+- `OptimizationResult.cost_p_value`: in a search for cost, the p-value of the
+  test that a run really costs less.
+- `scripts/verdict_error_rates.py` measures how often the optimisers' verdict is
+  wrong, on made-up agents whose truth is known.
+
+### Changed
+
+- The optimisation and production guides say how likely a gain is to be
+  confirmed when the better prompt also breaks some rows, and no longer
+  recommend cross-validation for its power: with fifty candidates it confirms a
+  real gain less often than the default verdict does.
+
+### Fixed
+
+- **A search for cost accepted candidates that lose the margin.** The test saw
+  only the rows it had, so twenty answers that did not change "showed" that a
+  score holds to within one answer in fifty. In simulation, a candidate that
+  really loses the margin was reported as an improvement in 6% to 27% of runs
+  (`alpha` is 5%), and now in at most 3%.
+- **The cheapest of several that cost the same was reported as a saving**, in 83%
+  of runs with five candidates whose cost varies by 30%. The saving is now
+  tested, and that is about 4%.
+- **The winner on a non-deterministic agent was not corrected for having been
+  chosen.** Its final measurements are fresh, but it was picked because it suits
+  these rows. With no candidate better, 10% to 21% of runs reported an
+  improvement; now at most 4% do.
+- **A p-value could be too small when scores were averaged over three runs.**
+  Equal sums of thirds were not always counted as ties: 0.03 instead of 0.07 in
+  one case.
 
 ## [0.10.0] - 2026-12-22
 

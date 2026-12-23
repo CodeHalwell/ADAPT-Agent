@@ -584,7 +584,8 @@ Shared constructor options (keyword-only): `max_evals=50`, `seed=0`,
   the point estimate (reported `significant=False`); `False` accepts nothing
   unproven.
 - `correct_multiple_comparisons=True` — on the training basis, correct the
-  p-value for the number of candidates compared.
+  p-value for the number of candidates compared, whether or not the target is
+  deterministic.
 - `allow_empty_search=False` — `True` returns the baseline when there is
   nothing to tune, instead of raising `NoTunableParametersError`.
 - `on_trial=None` — called with each `Trial` as it is recorded.
@@ -609,11 +610,12 @@ Shared constructor options (keyword-only): `max_evals=50`, `seed=0`,
   against the run limits below, not against a constraint. See
   [guardrails](optimization.md#guardrails-constraints-relative-to-the-baseline).
 - `objective="score"`, `margin=0.02` — `"cost"` searches for a cheaper
-  configuration instead: one whose runs cost less, and whose score the paired
-  test shows is not worse than the untuned agent's by more than `margin`. Needs
+  configuration instead: one whose runs cost less, and whose score a paired
+  test shows is not worse than the untuned agent's by more than `margin`. That
+  takes at least 149 rows at the default margin, and 29 at `margin=0.1`. Needs
   a known cost for every run (`ValueError` otherwise), and fills in
-  `OptimizationResult.baseline_cost`, `best_cost`, `validation_baseline_cost`
-  and `validation_cost`. See
+  `OptimizationResult.baseline_cost`, `best_cost`, `cost_p_value`,
+  `validation_baseline_cost` and `validation_cost`. See
   [optimising for cost](optimization.md#optimising-for-cost).
 - `agent_factory=None`, `candidate_workers=4` — a callable returning a fresh,
   independent copy of the agent. With it, grid search, random search,

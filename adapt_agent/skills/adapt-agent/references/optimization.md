@@ -163,7 +163,8 @@ SciPy).
 * **The final verdict needs a held-out gain.** With a `val_dataset` (or the
   automatic split) the winner is applied only if it does *better* than the untuned
   agent there. Smaller sets are judged on the training rows, with the p-value
-  corrected for the number of candidates compared; the result then has
+  corrected for the number of candidates compared (a non-deterministic agent's
+  too); the result then has
   `significance_basis="training"` and `verified=False`, and says that this
   flatters the winner. `verified=True` means the gain was confirmed on rows the
   search never saw. Pass `val_dataset` whenever you can: an explicit one is
@@ -184,7 +185,7 @@ SciPy).
   `n_comparisons` candidates on the rows that picked it (equal on a held-out
   basis, larger on the training basis, `None` when no gain could have been
   confirmed). A `delta` below it was never going to be confirmed: use fewer
-  candidates, more rows, a `val_dataset` or `verify="cv"`. A non-deterministic target costs `2 * repeats` passes
+  candidates, more rows or a `val_dataset`. A non-deterministic target costs `2 * repeats` passes
   per trial.
 * **`validation_tolerance` is inert** (a `FutureWarning`): the gate requires a gain,
   not a bounded loss.
@@ -239,9 +240,14 @@ constraint measure; it is in the run budgets.
 
 **Cheaper rather than better.** `objective="cost", margin=0.02` on an optimizer,
 `make_default_optimizer` or a harness agent's `optimize` keeps a candidate that
-costs less per run and whose score the paired test shows is not worse than the
+costs less per run and whose score a paired test shows is not worse than the
 untuned agent's by more than the margin. Every run must report a cost
-(`set_model_prices`), or it raises `ValueError`.
+(`set_model_prices`), or it raises `ValueError`. The margin sets how many rows
+are needed: 149 for 0.02, 59 for 0.05 and 29 for 0.1, and about twice that for
+the best of 20 candidates on the rows that picked it. With fewer, a warning is
+logged at the start, and a cheaper candidate that lost nothing is applied as
+unproven (`improved=False`), or not at all with `allow_small_sample=False`, the
+default of a harness agent's `optimize`. `cost_p_value` tests the saving.
 
 **Parallel candidates.** `agent_factory=build_agent, candidate_workers=4` (a
 factory returning a fresh, independent copy each call) lets grid search, random

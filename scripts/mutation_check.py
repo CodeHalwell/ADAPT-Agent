@@ -222,6 +222,8 @@ _TESTS_HARNESS_ROLLOUT = tests("harness_rollout")
 _TESTS_HARNESS_REWARDS = tests("harness_rewards")
 _TESTS_HARNESS_COMPARING = tests("harness_comparing")
 _TESTS_COST_OBJECTIVE = tests("optimize_cost_objective")
+_TESTS_NOISY_WINNER = tests("optimize_noisy_winner")
+_TESTS_SIGNIFICANCE = tests("optimizer_significance")
 _TESTS_COST_REPRICED = tests("optimize_extractors", "harness_routing", "harness_optimize")
 _TESTS_HARNESS_OPTIMIZE = tests("harness_optimize")
 _TESTS_HARNESS_TAINT = tests("harness_taint")
@@ -5147,12 +5149,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "opt-cost-score-unchecked",
         _OPTIMIZERS,
-        "        if self._passes(comparison):\n"
-        "            return None\n"
-        "        inconclusive = comparison.delta > -self.margin\n",
-        "        if comparison is not None:\n"
-        "            return None\n"
-        "        inconclusive = comparison.delta > -self.margin\n",
+        "        if self._passes(comparison):\n            if not comparison.decidable or costs",
+        "        if comparison is not None:\n            if not comparison.decidable or costs",
         "a cheaper configuration that answers worse on held-out rows is not applied",
         tests=_TESTS_COST_OBJECTIVE,
     ),
@@ -5167,10 +5165,50 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "opt-cost-held-out-dearer",
         _OPTIMIZERS,
-        "        if not costs[1] < costs[0]:\n",
+        "        if not costs.after < costs.before:\n",
         "        if False:\n",
         "a winner that costs more on the held-out rows is not applied",
         tests=_TESTS_COST_OBJECTIVE,
+    ),
+    Mutant(
+        "opt-cost-saving-by-luck",
+        _OPTIMIZERS,
+        "            if not comparison.decidable or costs.p_value <= self.alpha:\n",
+        "            if True:\n",
+        "the cheapest of several that cost the same is not reported as a saving",
+        tests=_TESTS_COST_OBJECTIVE,
+    ),
+    Mutant(
+        "opt-cost-few-rows-inside-margin",
+        _OPTIMIZERS,
+        "            enough = comparison.delta > -1e-12\n",
+        "            enough = comparison.delta > -self.margin\n",
+        "on rows too few to show the margin, a candidate that lost anything is not kept",
+        tests=_TESTS_COST_OBJECTIVE,
+    ),
+    Mutant(
+        "opt-cost-margin-by-sign-flip",
+        "adapt_agent/optimization/significance.py",
+        "        p_value = margin_p_value(deltas, margin, seed=seed)\n",
+        "        p_value = sign_flip_p_value([d + margin for d in deltas], seed=seed)\n",
+        "an agent that loses the margin on rows not seen does not pass for one that holds",
+        tests=_TESTS_COST_OBJECTIVE,
+    ),
+    Mutant(
+        "opt-noisy-winner-uncorrected",
+        _OPTIMIZERS,
+        '        tried = n_comparisons if getattr(self, "correct_multiple_comparisons", True) else 1\n',
+        "        tried = 1 if self._fresh_measurements() else n_comparisons\n",
+        "a non-deterministic agent's winner is corrected for having been chosen",
+        tests=_TESTS_NOISY_WINNER,
+    ),
+    Mutant(
+        "opt-thirds-split-ties",
+        "adapt_agent/optimization/significance.py",
+        "_SCALE = 3_603_600\n",
+        "_SCALE = 1_000_000\n",
+        "equal sums of scores averaged over three runs count as ties",
+        tests=_TESTS_SIGNIFICANCE,
     ),
     Mutant(
         "opt-cost-unknown-baseline",

@@ -1415,7 +1415,8 @@
           "baseline_cost",
           "best_cost",
           "validation_baseline_cost",
-          "validation_cost"
+          "validation_cost",
+          "cost_p_value"
         ]
       },
       "Optimizer": {

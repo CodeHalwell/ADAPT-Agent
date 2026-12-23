@@ -183,7 +183,11 @@ def cost_lines(result: OptimizationResult) -> list[str]:
     if result.validation_cost is not None:
         held_out = fmt_change(result.validation_baseline_cost, result.validation_cost)
         line += f"; held out: {held_out}"
-    return [f"{line}, for a score within {result.margin:g}"]
+    if result.improved:
+        return [f"{line}, for a score shown to be within {result.margin:g}"]
+    if result.best_config:
+        line += f"; that its score is within {result.margin:g} was not shown"
+    return [line]
 
 
 def tuning_target(agent: Agent | Composition, *, deps: Any = None) -> OptimizableAgent:

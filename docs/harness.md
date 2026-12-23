@@ -3506,7 +3506,7 @@ search never keeps one that is only cheaper. `objective="cost"` turns that
 round. A change is kept when both hold:
 
 - its runs cost less than the best agent's so far, over the same rows;
-- the paired test shows that its score is not worse than the untuned agent's by
+- a paired test shows that its score is not worse than the untuned agent's by
   more than `margin` (0.02 by default), at the same `alpha`.
 
 ```python
@@ -3537,10 +3537,10 @@ agent = Agent(
         [Route("quick", "A question about opening hours.", model="small")],
     ),
 )
-questions = [f"{ask} {day}?" for ask in ("When do you open on", "Will it be busy on")
-             for day in ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")]
-rows = [{"input": question, "expected": "We open at 9."} for question in questions]
-report = agent.optimize(rows, metrics=["exact_match"], objective="cost", margin=0.02)
+questions = [f"{ask} day {day} of term?" for ask in ("When do you open on", "Will it be busy on")
+             for day in range(1, 36)]
+rows = [{"input": question, "expected": "We open at 9."} for question in questions]  # 70 of them
+report = agent.optimize(rows, metrics=["exact_match"], objective="cost", margin=0.1)
 print(report.best_config)  # {'desk.router.min_confidence': 0.6}
 print(f"{report.result.baseline_cost:.4f} -> {report.result.best_cost:.4f}")  # 0.0045 -> 0.0025
 ```
@@ -3548,9 +3548,14 @@ print(f"{report.result.baseline_cost:.4f} -> {report.result.best_cost:.4f}")  # 
 The loss is always measured against the untuned agent, so small losses cannot
 add up from one kept change to the next. The scores in the report show what the
 change did to the answers. Every model needs a known price, or `optimize`
-raises `ValueError` before any run. With few rows, the test can miss a loss
-that is rare but large; [the optimisation
-guide](optimization.md#optimising-for-cost) says how many rows would show it.
+raises `ValueError` before any run.
+
+**A small margin takes many rows.** A cheaper model that gets one question in
+fifty wrong looks perfect on ten. The search above compares 34 settings, and its
+best needs 62 rows to be shown within 0.1 of the untuned agent, or 323 to be
+shown within 0.02. With too few, `optimize` warns before it runs anything, and
+keeps nothing that merely looks cheaper. [The optimisation
+guide](optimization.md#optimising-for-cost) has the figures.
 
 ### Loading a tuned config
 

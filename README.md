@@ -10,7 +10,7 @@
 ADAPT-Agent is a Python library for making an LLM agent measurably better and keeping it that way:
 
 1. **Evaluate** it against a golden dataset — text, number and JSON checks, tool-call trajectories, multi-turn conversations, and LLM-as-judge.
-2. **Optimise** its prompts, few-shot examples, models, hyperparameters, routing and tools against that dataset. A candidate replaces what you have only if a paired significance test says the gain is real.
+2. **Optimise** its prompts, few-shot examples, models, hyperparameters, routing and tools against that dataset. A candidate replaces what you have only if a paired significance test says the gain is more than chance (on fewer than five rows none can, and the result says so).
 3. **Keep** the result as a reviewable config file, and **gate** CI on the score so it does not quietly regress.
 4. **Guard** the agent in production with a firewall, policy rules and tool-call governance.
 

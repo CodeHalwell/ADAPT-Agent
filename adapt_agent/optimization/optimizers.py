@@ -97,10 +97,13 @@ from adapt_agent.optimization.significance import (
     compare_rows,
     mean_rows,
     min_detectable_effect,
+    min_rows_for_margin,
     row_scores,
     rows_differ,
     selection_adjusted_min_detectable_effect,
     selection_adjusted_p_value,
+    sign_flip_p_value,
+    smallest_margin,
 )
 from adapt_agent.optimization.target import OptimizableAgent, wrap
 
@@ -332,22 +335,26 @@ class OptimizationResult:
             :attr:`n_comparisons` candidates on the rows that picked it (see
             :func:`~adapt_agent.optimization.significance.selection_adjusted_min_detectable_effect`).
             Equal to :attr:`min_detectable_effect` when one configuration was
-            tested once (any held-out basis, a single candidate, a
-            non-deterministic target re-measured after the selection); larger
+            tested once (any held-out basis, a single candidate); larger
             on the training basis, the more candidates were compared. ``None``
             when nothing was compared, or when no gain at all could have been
             confirmed beside that many candidates.
         objective: What the run searched for: ``"score"``, or ``"cost"`` (a
             cheaper configuration whose score holds; see :class:`Optimizer`).
-            With ``"cost"``, :attr:`significant` and :attr:`p_value` are those
-            of the test that the score is not worse by more than
-            :attr:`margin`, and there is no ``min_detectable_effect``.
+            With ``"cost"``, :attr:`p_value` is that of the test that the score
+            is not worse by more than :attr:`margin`, :attr:`significant` also
+            takes a saving larger than chance would give
+            (:attr:`cost_p_value`), and there is no ``min_detectable_effect``.
         margin: The margin of that test; ``None`` for ``"score"``.
         baseline_cost: With ``objective="cost"``, the mean cost in USD of a run
             of the untuned agent on the training rows.
         best_cost: That of :attr:`best_config`, on the same rows.
         validation_baseline_cost: As :attr:`baseline_cost`, on the held-out rows.
         validation_cost: As :attr:`best_cost`, on the held-out rows.
+        cost_p_value: With ``objective="cost"``, the one-sided p-value of the
+            paired test that a run of the winner costs less than one of the
+            untuned agent, on the rows the verdict was reached on (corrected
+            for :attr:`n_comparisons` when those picked the winner).
     """
 
     best_config: dict[str, Any]
@@ -406,6 +413,9 @@ class OptimizationResult:
     best_cost: float | None = None
     validation_baseline_cost: float | None = None
     validation_cost: float | None = None
+
+    # -- fields added after 0.10.0 -------------------------------------------
+    cost_p_value: float | None = None
 
     @property
     def verified(self) -> bool:
@@ -467,8 +477,8 @@ class OptimizationResult:
     def improved(self) -> bool:
         """``True`` only for a significant gain over the untuned agent.
 
-        With ``objective="cost"``, only for a cheaper configuration whose score
-        was shown to be within the margin. A hand-built result with no
+        With ``objective="cost"``, only for a configuration shown to be cheaper
+        and to score within the margin. A hand-built result with no
         significance evidence (``significant is None``) falls back to
         comparing the two scores.
         """
@@ -683,6 +693,7 @@ class OptimizationResult:
             "best_cost": self.best_cost,
             "validation_baseline_cost": self.validation_baseline_cost,
             "validation_cost": self.validation_cost,
+            "cost_p_value": self.cost_p_value,
         }
 
     def _provenance_stamp(self) -> dict[str, Any]:
@@ -784,6 +795,16 @@ class OptimizationResult:
         )
 
 
+@dataclass(frozen=True)
+class _CostChange:
+    """The mean cost of a run, untuned and tuned, over the rows that ran on both sides."""
+
+    before: float
+    after: float
+    #: One-sided p-value of the paired test that a run costs less than it did.
+    p_value: float
+
+
 @dataclass
 class _ValidationGate:
     """The final verdict on the search's winner, and what was done about it."""
@@ -815,8 +836,8 @@ class _ValidationGate:
     #: The same for a winner picked among ``n_comparisons`` (reported when ``mde_is_adjusted``).
     mde_adjusted: float | None = None
     mde_is_adjusted: bool = False
-    #: With ``objective="cost"``: a run's mean cost on the held-out rows, untuned and tuned.
-    costs: tuple[float, float] | None = None
+    #: With ``objective="cost"``: what a run costs on the rows the verdict was reached on.
+    costs: _CostChange | None = None
 
 
 @dataclass
@@ -1125,15 +1146,19 @@ class Optimizer:
             (the agent's own ``cost_usd``, no judge's), and the paired test
             shows its score is not worse than the *untuned* agent's by more
             than ``margin``, at ``alpha``. The final check asks the same of the
-            held-out rows. Every run must report a cost
+            held-out rows, and that the saving is more than chance would give.
+            Every run must report a cost
             (:func:`~adapt_agent.optimization.pricing.set_model_prices`):
             otherwise ``ValueError``, once the baseline has run.
         margin: With ``objective="cost"``, the most the mean score may lose
             (default ``0.02``). ``min_improvement`` is not used then. The test
             is against the untuned agent throughout, so small losses cannot add
-            up from one accepted candidate to the next. It sees a loss spread
-            over the rows; one that is rare and large needs more of them, and
-            the result's ``recommendations`` say how many.
+            up from one accepted candidate to the next in a run; they can from
+            one run to the next. A tight margin takes many rows: with no loss on
+            any, 149 to show 0.02, 59 for 0.05 and 29 for 0.1
+            (:func:`~adapt_agent.optimization.significance.min_rows_for_margin`),
+            and more when they also picked the winner. On fewer only a score
+            that is significantly better will do; see ``allow_small_sample``.
         alpha: Significance level of the paired test every acceptance rests on
             (default ``0.05``). A candidate replaces the incumbent only if its
             per-row deltas are unlikely under "the change does nothing"; see
@@ -1165,7 +1190,9 @@ class Optimizer:
             only confirm a 50-point one. Below the threshold the whole set is
             searched and the winner is judged on the training rows with a
             multiple-comparison correction instead. ``None`` drops the rule
-            (only ``min_holdout_rows`` applies). An explicit ``val_dataset``
+            (only ``min_holdout_rows`` applies). With ``objective="cost"`` the
+            hold-out must instead be large enough to show ``margin``. An
+            explicit ``val_dataset``
             is always used, whatever its size; the result reports what it
             could have confirmed (``min_detectable_effect``).
         correct_multiple_comparisons: On the training basis, adjust the
@@ -1174,9 +1201,10 @@ class Optimizer:
             sign-flip test; default ``True``). ``False`` tests the winner as if
             it had been the only candidate, as earlier releases did, which
             with fifty candidates of no real effect reports an improvement
-            about a third of the time. Not applied to a non-deterministic
-            target, whose final comparison is measured afresh after the
-            selection.
+            about a third of the time. A noisy target is corrected too, though
+            its final comparison is measured afresh: that takes away the luck
+            of the draw, not that of the rows. With ``objective="cost"`` the
+            level is divided by the number of candidates.
         allow_empty_search: Return the untuned baseline, as earlier releases
             did, when the strategy finds no parameter it can vary. The default
             (``False``) raises :class:`~adapt_agent.exceptions.NoTunableParametersError`
@@ -1263,7 +1291,10 @@ class Optimizer:
             verdict. ``True`` (default) decides such comparisons on the point
             estimate -- the agent can still be tuned on a toy set -- but the
             result reports ``significant=False`` and ``improved=False`` and says
-            why. ``False`` accepts nothing that has not been shown significant.
+            why. With ``objective="cost"`` that is any number of rows too small
+            to show ``margin``, and a cheaper candidate must have scored no
+            worse on them. ``False`` accepts nothing that has not been shown
+            significant.
         judge: Optional LLM judge made available to proposers.
         proposer_judge: A *separate* judge for the proposing side -- critiquing
             failures and rewriting prompts -- leaving ``judge`` (or whatever
@@ -1468,6 +1499,8 @@ class Optimizer:
         self._trial_rows: list[tuple[float | None, ...] | None] | None = None
         # Why an automatic hold-out was skipped as underpowered, for the recommendations.
         self._holdout_note = ""
+        # What a run for cost cannot show on its rows, for the same place.
+        self._margin_note = ""
         # This run's measurement mode: is the target non-deterministic, and how many repeats.
         self._nondeterministic = False
         self._repeats_eff = repeats if repeats is not None else 1
@@ -1740,7 +1773,7 @@ class Optimizer:
         if inner or not nested:
             self._demo_rows = {}
         if owner:
-            train, holdout, auto = self._resolve_holdout(dataset, val_dataset)
+            train, holdout, auto = self._divide(dataset, val_dataset)
         else:
             train, holdout, auto = dataset, val_dataset, False
         with self._owned_run(train, target, begin=not nested) as owns_run:
@@ -2051,10 +2084,9 @@ class Optimizer:
         Returns ``(comparison, alpha used, a sentence for the notes)``.
         """
         kept, family, untracked = self._selection_family(incumbent, challenger, exclude)
-        shift = self._allowed_loss
-        best = [challenger[i] - incumbent[i] + shift for i in kept]  # type: ignore[operator]
-        if not family:
-            # No candidate's rows are known (a custom strategy's own trials): divide the level.
+        best = [challenger[i] - incumbent[i] for i in kept]  # type: ignore[operator]
+        if self._for_cost or not family:
+            # A margin is not tested by flipping signs, and that needs every candidate's rows.
             alpha_used = self.alpha / n_comparisons
             sentence = (
                 f" The search compared {n_comparisons} candidate configurations on these rows, "
@@ -2062,6 +2094,10 @@ class Optimizer:
                 f"(reported as a Bonferroni-adjusted p-value; unadjusted "
                 f"p={comparison.p_value:.4g})."
             )
+            if self._for_cost:
+                needed = min_rows_for_margin(alpha_used, self.margin)
+                if comparison.n_rows < needed:
+                    sentence += f" Beside that many it takes at least {needed} rows."
             return (
                 self._selected(comparison, min(1.0, comparison.p_value * n_comparisons)),
                 alpha_used,
@@ -2103,14 +2139,13 @@ class Optimizer:
         ]
         family: list[list[float]] = []
         untracked = 0
-        shift = self._allowed_loss
         for rows in getattr(self, "_trial_rows", None) or []:
             if rows is None or len(rows) != len(incumbent):
                 untracked += 1
                 continue
             family.append(
                 [
-                    (value - base + shift) if value is not None and base is not None else 0.0
+                    (value - base) if value is not None and base is not None else 0.0
                     for value, base in ((rows[i], incumbent[i]) for i in kept)
                 ]
             )
@@ -2157,9 +2192,9 @@ class Optimizer:
     def _run_notes(self) -> list[str]:
         """Run-level remarks for the result: a skipped hold-out, a spent budget."""
         notes: list[str] = []
-        holdout_note = getattr(self, "_holdout_note", "")
-        if holdout_note:
-            notes.append(holdout_note)
+        for note in (getattr(self, "_holdout_note", ""), getattr(self, "_margin_note", "")):
+            if note:
+                notes.append(note)
         budget = getattr(self, "_budget", None)
         if budget is not None and budget.reason:
             note = (
@@ -2400,6 +2435,7 @@ class Optimizer:
         self._rng = random.Random(self.seed)
         self._demo_rows = {}
         self._holdout_note = ""
+        self._check_margin(len(dataset) - max(map(len, folds)), len(dataset), proof=True)
         with self._owned_run(dataset, target):
             return self._cross_validate(target, dataset, folds)
 
@@ -2591,7 +2627,7 @@ class Optimizer:
             if complete and untuned
             else None
         )
-        costs = cost_pair(*self._cv_costs)
+        costs = self._cost_change(*self._cv_costs)
         confirmed = bool(
             comparison is not None
             and comparison.significant
@@ -2635,10 +2671,12 @@ class Optimizer:
                 "verified gain is that of tuning this way, measured on rows each search had "
                 "not seen."
             )
-            notes.extend(self._rare_loss_notes(comparison))
         recommendations = [*final.recommendations, *notes, *self._run_notes()]
         mde = self._mde(comparison) if comparison is not None else None
-        changes["validation_baseline_cost"], changes["validation_cost"] = costs or (None, None)
+        if costs is not None:
+            changes["validation_baseline_cost"] = costs.before
+            changes["validation_cost"] = costs.after
+            changes["cost_p_value"] = costs.p_value
         return dataclasses.replace(
             final,
             baseline_score=baseline_score,
@@ -2671,7 +2709,7 @@ class Optimizer:
         self,
         comparison: PairedComparison | None,
         complete: bool,
-        costs: tuple[float, float] | None,
+        costs: _CostChange | None,
     ) -> tuple[str, bool]:
         """``(why the cross-validated gain was not confirmed, whether that is inconclusive)``."""
         if not complete:
@@ -2829,14 +2867,15 @@ class Optimizer:
         if not self._for_cost:
             return {}
         untuned, best = cost_pair(state.baseline_costs, state.best_costs) or (None, None)
-        held_untuned, held = gate.costs or (None, None)
+        held_out = gate.costs if gate.basis.startswith("held_out") else None
         return {
             "objective": "cost",
             "margin": self.margin,
             "baseline_cost": untuned,
             "best_cost": best,
-            "validation_baseline_cost": held_untuned,
-            "validation_cost": held,
+            "validation_baseline_cost": None if held_out is None else held_out.before,
+            "validation_cost": None if held_out is None else held_out.after,
+            "cost_p_value": None if gate.costs is None else gate.costs.p_value,
         }
 
     # -- measurement mode --------------------------------------------------------
@@ -2887,15 +2926,12 @@ class Optimizer:
         if n_holdout < floor or len(dataset) - n_holdout < floor:
             return dataset, None, False
         if not self._holdout_has_power(n_holdout):
-            mde = min_detectable_effect(n_holdout, self.alpha)
             self._holdout_note = (
                 f"No automatic hold-out: {fraction:.0%} of {len(dataset)} rows is {n_holdout}, "
-                "which could only confirm a gain of "
-                f"{'no size at all' if mde is None else f'{mde:+.2f} or more'} (the threshold is "
-                f"holdout_mde={self.holdout_mde:g}). The winner was judged on the training rows, "
-                "corrected for the number of candidates tried. For a check on unseen rows pass "
-                f"val_dataset, or give the golden set at least {self._rows_for_auto_holdout()} "
-                "rows."
+                f"which {self._holdout_shortfall(n_holdout)}. The winner was judged on the "
+                "training rows, corrected for the number of candidates tried. For a check on "
+                "unseen rows pass val_dataset, or give the golden set at least "
+                f"{self._rows_for_auto_holdout()} rows."
             )
             return dataset, None, False
         train, holdout = dataset.split(1.0 - fraction, seed=self._stat_seed, group_by=input_of)
@@ -2908,6 +2944,15 @@ class Optimizer:
             len(dataset),
         )
         return train, holdout, True
+
+    def _divide(
+        self, dataset: GoldenDataset, val_dataset: GoldenDataset | None
+    ) -> tuple[GoldenDataset, GoldenDataset | None, bool]:
+        """:meth:`_resolve_holdout`, with a warning where a side is too small for the margin."""
+        train, holdout, auto = self._resolve_holdout(dataset, val_dataset)
+        judged = holdout if holdout is not None and self.validation_gate else train
+        self._check_margin(len(train), len(judged))
+        return train, holdout, auto
 
     @staticmethod
     def _overlap_note(train: GoldenDataset, holdout: GoldenDataset) -> str:
@@ -2922,12 +2967,30 @@ class Optimizer:
         )
 
     def _holdout_has_power(self, n_holdout: int) -> bool:
-        """Whether an automatic hold-out of this size could confirm ``holdout_mde``."""
+        """Whether an automatic hold-out of this size could confirm ``holdout_mde``,
+        or in a run for cost show that a score holds."""
         threshold = getattr(self, "holdout_mde", None)
         if threshold is None:
             return True
+        if self._for_cost:
+            return n_holdout >= min_rows_for_margin(self.alpha, self.margin)
         mde = min_detectable_effect(n_holdout, self.alpha)
         return mde is not None and mde <= threshold + 1e-12
+
+    def _holdout_shortfall(self, n_holdout: int) -> str:
+        """What a hold-out of this size could not have done."""
+        if self._for_cost:
+            needed = min_rows_for_margin(self.alpha, self.margin)
+            return (
+                f"could not show a loss to be smaller than {self.margin:g} (at least {needed} "
+                "needed)"
+            )
+        mde = min_detectable_effect(n_holdout, self.alpha)
+        gain = "no size at all" if mde is None else f"{mde:+.2f} or more"
+        return (
+            f"could only confirm a gain of {gain} (the threshold is "
+            f"holdout_mde={self.holdout_mde:g})"
+        )
 
     def _detect_nondeterminism(
         self,
@@ -3022,14 +3085,17 @@ class Optimizer:
 
         Below the row count at which any outcome could be significant the test
         cannot decide; ``allow_small_sample`` then falls back to the point
-        estimate (and the result reports the gain as unproven).
+        estimate (and the result reports the gain as unproven). In a run for
+        cost that is a score no worse at all: so few rows cannot tell a loss
+        within the margin from one beyond it.
         """
-        floor = -self.margin if self._for_cost else getattr(self, "min_improvement", 0.0)
-        if comparison.delta <= floor:
-            return False
         if comparison.decidable:
             return comparison.significant
-        return bool(getattr(self, "allow_small_sample", True))
+        if self._for_cost:
+            enough = comparison.delta > -1e-12
+        else:
+            enough = comparison.delta > getattr(self, "min_improvement", 0.0)
+        return enough and bool(getattr(self, "allow_small_sample", True))
 
     def _compare(
         self,
@@ -3072,16 +3138,61 @@ class Optimizer:
         known = [each for each in rows if each is not None]
         return mean_rows(known) if known and len(known) == len(rows) else None
 
+    def _check_margin(self, searched: int, judged: int, *, proof: bool = False) -> None:
+        """Say what a run for cost cannot show on its rows, before anything is spent.
+
+        ``searched`` is how many rows candidates are compared on and ``judged``
+        how many the verdict is reached on, which with ``proof`` applies
+        nothing on a point estimate.
+        """
+        lenient = bool(getattr(self, "allow_small_sample", True))
+        # Few rows hold up a strict search as well as the verdict.
+        n_rows = judged if lenient else min(judged, searched)
+        self._margin_note = self._margin_shortfall(n_rows, lenient and not proof)
+        if self._margin_note:
+            logger.warning("[%s] %s", self.strategy_name, self._margin_note)
+
+    def _margin_shortfall(self, n_rows: int, lenient: bool) -> str:
+        if not self._for_cost or n_rows >= min_rows_for_margin(self.alpha, self.margin):
+            return ""
+        shown = smallest_margin(n_rows, self.alpha)
+        kept = "only a candidate that scores significantly better on them can be kept"
+        if lenient:
+            kept = "a candidate that scores no worse on them is kept as unproven"
+        return (
+            f"Too few rows for the margin: {n_rows} row(s) cannot show a loss to be smaller than "
+            f"{self.margin:g} (at least {min_rows_for_margin(self.alpha, self.margin)} needed"
+            f"{'' if shown is None else f'; they can show {shown:.3f}'}), so {kept}. Add rows, "
+            "or widen margin."
+        )
+
+    def _cost_change(
+        self,
+        untuned: Sequence[float | None] | None,
+        tuned: Sequence[float | None] | None,
+        *,
+        candidates: int = 1,
+    ) -> _CostChange | None:
+        """What tuning did to the cost of a run, and the paired test that it fell.
+
+        ``candidates`` is how many the winner was the cheapest of, on these rows.
+        """
+        pair = cost_pair(untuned, tuned) if self._for_cost else None
+        if pair is None:
+            return None
+        p_value = saving_p_value(untuned or (), tuned or (), seed=self._stat_seed)
+        return _CostChange(*pair, min(1.0, candidates * p_value))
+
     def _cost_refusal(
         self,
         comparison: PairedComparison,
-        costs: tuple[float, float] | None,
+        costs: _CostChange | None,
         where: str,
         *,
         caveats: str = "",
     ) -> _Refusal | None:
-        """Why a winner found for its cost is not applied; ``None`` when it is
-        cheaper and its score holds."""
+        """Why a winner found for its cost is not applied; ``None`` when it was
+        shown to be cheaper, and its score to hold."""
         found = self._cost_objection(comparison, costs)
         if found is None:
             return None
@@ -3094,15 +3205,22 @@ class Optimizer:
         )
 
     def _cost_objection(
-        self, comparison: PairedComparison, costs: tuple[float, float] | None
+        self, comparison: PairedComparison, costs: _CostChange | None
     ) -> _Refusal | None:
-        if costs is None or any(math.isnan(cost) for cost in costs):
+        if costs is None or math.isnan(costs.before) or math.isnan(costs.after):
             return "The cost of some of its runs is not known.", "cost unknown", False
-        spent = f"A run costs {fmt_change(*costs)}"
-        if not costs[1] < costs[0]:
+        spent = f"A run costs {fmt_change(costs.before, costs.after)}"
+        if not costs.after < costs.before:
             return f"{spent}: it is not cheaper.", "not cheaper", False
         if self._passes(comparison):
-            return None
+            if not comparison.decidable or costs.p_value <= self.alpha:
+                return None
+            return (
+                f"{spent}, but a saving like that could be chance "
+                f"(p={costs.p_value:.4g} at alpha={self.alpha:g}).",
+                "saving not significant",
+                True,
+            )
         inconclusive = comparison.delta > -self.margin
         shown = "could not be shown to be" if inconclusive else "is not"
         return (
@@ -3296,7 +3414,7 @@ class Optimizer:
                 inconclusive=True,
             )
         mde = self._mde(comparison)
-        costs = cost_pair(self._costs(base_reports), self._costs(tuned_reports))
+        costs = self._cost_change(self._costs(base_reports), self._costs(tuned_reports))
         refusal = self._held_out_refusal(comparison, costs, mde)
         if refusal is not None:
             # Leave the baseline applied: the agent is exactly as it was given.
@@ -3344,7 +3462,7 @@ class Optimizer:
     )
 
     def _held_out_refusal(
-        self, comparison: PairedComparison, costs: tuple[float, float] | None, mde: float | None
+        self, comparison: PairedComparison, costs: _CostChange | None, mde: float | None
     ) -> _Refusal | None:
         """Why the held-out check does not let the winner be applied, if it does not."""
         if self._for_cost:
@@ -3375,7 +3493,7 @@ class Optimizer:
         )
 
     def _training_refusal(
-        self, comparison: PairedComparison, costs: tuple[float, float] | None, caveats: str
+        self, comparison: PairedComparison, costs: _CostChange | None, caveats: str
     ) -> _Refusal | None:
         """Why the training rows do not let the winner be applied, if they do not."""
         if self._for_cost:
@@ -3409,28 +3527,20 @@ class Optimizer:
         distribution of the *best* candidate's gain across everything the
         search compared (:func:`selection_adjusted_p_value`), which holds the
         chance of crowning a no-effect winner at ``alpha`` without throwing
-        away the power a plain division of the level would. Only a
-        deterministic target is adjusted: its rows are the very numbers the
-        winner was selected on, while fresh measurements are drawn after the
-        selection and carry no selection bias.
+        away the power a plain division of the level would. A run for cost
+        divides the level: no sign flip answers its question.
+
+        A noisy target is measured afresh for the verdict, and adjusted all the
+        same. New measurements take away the luck of the draw but not of the
+        rows: a candidate that happens to suit these ones was selected for it,
+        and suits them again however often it is run.
         """
         exclude = self._excluded_rows(compose(baseline_snapshot, state.best_config))
         n_comparisons = self._n_comparisons(state.history, baseline_snapshot)
         alpha_used = self.alpha
-        fresh = self._fresh_measurements()
-        if fresh:
-            tuned_reports, base_reports = self._paired_passes(
-                target, baseline_snapshot, state.best_config, train
-            )
-            incumbent = self._rows_of(base_reports)
-            challenger = self._rows_of(tuned_reports)
-            costs = cost_pair(self._costs(base_reports), self._costs(tuned_reports))
-        else:
-            costs = cost_pair(state.baseline_costs, state.best_costs)
-            incumbent = baseline_rows
-            challenger = state.best_rows
-            if challenger is None:
-                challenger = row_scores(state.best_report)
+        incumbent, challenger, spent = self._training_measurements(
+            target, train, baseline_snapshot, baseline_rows, state
+        )
         comparison = self._compare(
             incumbent,
             challenger,
@@ -3451,13 +3561,9 @@ class Optimizer:
         correction = ""
         adjusted = False
         mde_adjusted: float | None = None
-        if (
-            incumbent is not None
-            and challenger is not None
-            and n_comparisons > 1
-            and not fresh
-            and getattr(self, "correct_multiple_comparisons", True)
-        ):
+        tried = n_comparisons if getattr(self, "correct_multiple_comparisons", True) else 1
+        costs = self._cost_change(*spent, candidates=tried)
+        if incumbent is not None and challenger is not None and tried > 1:
             comparison, alpha_used, correction = self._selection_adjusted(
                 comparison, incumbent, challenger, exclude, n_comparisons
             )
@@ -3498,6 +3604,7 @@ class Optimizer:
                 mde=mde,
                 mde_adjusted=mde_adjusted,
                 mde_is_adjusted=adjusted,
+                costs=costs,
             )
         target.restore(baseline_snapshot)
         target.apply(state.best_config)
@@ -3511,26 +3618,34 @@ class Optimizer:
             mde=mde,
             mde_adjusted=mde_adjusted,
             mde_is_adjusted=adjusted,
+            costs=costs,
         )
 
-    def _rare_loss_notes(self, comparison: PairedComparison) -> list[str]:
-        """What a run for cost has to say of losses its rows may have missed.
-
-        The paired test takes a loss as something spread over the rows. One
-        that is rare and whole, a right answer in fifty turned wrong, may be on
-        none of them. Rows with no such loss rule out a rate of ``margin`` only
-        once ``(1 - margin) ** rows`` is below ``alpha``.
-        """
-        if not self._for_cost or self.margin >= 1:
-            return []
-        needed = math.ceil(math.log(self.alpha) / math.log(1 - self.margin))
-        if comparison.n_rows >= needed:
-            return []
-        return [
-            f"Rare losses: {comparison.n_rows} row(s) may have missed a loss that is rare and "
-            f"large, such as one answer in {round(1 / self.margin)} turned wrong. About {needed} "
-            f"rows are needed to see one of that size ({self.margin:g})."
-        ]
+    def _training_measurements(
+        self,
+        target: OptimizableAgent,
+        train: GoldenDataset,
+        baseline_snapshot: dict[str, Any],
+        baseline_rows: list[float | None] | None,
+        state: _SearchState,
+    ) -> tuple[
+        list[float | None] | None,
+        list[float | None] | None,
+        tuple[list[float | None] | None, list[float | None] | None],
+    ]:
+        """The untuned agent's scores and the winner's for the training verdict,
+        and what the runs behind them cost: the search's own, or for a noisy
+        target new ones."""
+        if self._fresh_measurements():
+            tuned, untuned = self._paired_passes(
+                target, baseline_snapshot, state.best_config, train
+            )
+            spent = self._costs(untuned), self._costs(tuned)
+            return self._rows_of(untuned), self._rows_of(tuned), spent
+        best = state.best_rows
+        if best is None:
+            best = row_scores(state.best_report)
+        return baseline_rows, best, (state.baseline_costs, state.best_costs)
 
     def _mde(self, comparison: PairedComparison) -> float | None:
         """The smallest gain ``comparison`` could have confirmed; a run for
@@ -3559,12 +3674,13 @@ class Optimizer:
         """What an applied-but-unproven or selection-biased verdict needs to say."""
         if comparison is None:
             return []
-        notes = self._rare_loss_notes(comparison)
+        notes: list[str] = []
         if not comparison.decidable:
+            claim = "that its score holds" if self._for_cost else "the gain"
             notes.append(
                 f"Small sample: {comparison.describe()}. The configuration was applied on "
-                "its point estimate, but the gain is unproven (significant=False, "
-                "improved=False) until it holds on more rows."
+                f"its point estimate, but {claim} is unproven (significant=False, "
+                "improved=False) until it is shown on more rows."
             )
         elif basis == "training" and comparison.significant:
             split_hint = ""
@@ -3585,6 +3701,9 @@ class Optimizer:
     def _rows_for_auto_holdout(self) -> int:
         """The smallest golden set :meth:`_resolve_holdout` would split."""
         n = self.min_holdout_rows
+        if self._for_cost and self.holdout_mde is not None:  # a tight margin takes thousands
+            held_out = min_rows_for_margin(self.alpha, self.margin)
+            n = max(n, int((held_out - 1) / self.holdout_fraction))
         while True:
             held = int(round(n * self.holdout_fraction))
             if (
@@ -4228,8 +4347,7 @@ class Optimizer:
                 report.n_transient_errors,
             )
         state.history.append(trial)
-        if not self._fresh_measurements():
-            self._note_candidate(rows, complete)
+        self._note_candidate(rows, complete)
         if accepted:
             state.best_config = dict(config)
             state.best_score = score
@@ -4970,7 +5088,7 @@ class PipelineOptimizer(Optimizer):
         if inner:
             train, holdout, auto = dataset, None, False
         else:
-            train, holdout, auto = self._resolve_holdout(dataset, val_dataset)
+            train, holdout, auto = self._divide(dataset, val_dataset)
         # One cache for every stage: a stage's baseline, the previous winner, is then a hit.
         with self._owned_run(train, target):
             return self._run_pipeline(target, train, holdout, auto, inner)
@@ -5718,6 +5836,23 @@ def cost_pair(
     (NaN if one did not say what it cost); ``None`` when there are none."""
     first, second = paired_means(before or (), after or ())
     return None if first is None or second is None else (first, second)
+
+
+def saving_p_value(
+    before: Sequence[float | None], after: Sequence[float | None], *, seed: int | None = 0
+) -> float:
+    """One-sided p-value that a run costs less on the ``after`` side, row by row.
+
+    The sign-flip test on what each row saved. An agent's cost varies from run
+    to run, so the cheapest of a few configurations that all cost the same comes
+    out cheaper than the first more often than not. ``1.0`` when a cost is not
+    known, or no row ran on both sides.
+    """
+    saved = [b - a for b, a in zip(before, after, strict=False) if b is not None and a is not None]
+    largest = max((abs(s) for s in saved), default=0.0)
+    if not largest > 0 or any(math.isnan(s) for s in saved):
+        return 1.0
+    return sign_flip_p_value([s / largest for s in saved], seed=seed)  # sums of cents would round
 
 
 def mean_cost(costs: Sequence[float | None] | None) -> float:
