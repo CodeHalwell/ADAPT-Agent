@@ -1577,16 +1577,19 @@ def test_max_tool_calls_answers_the_rest_without_running_them() -> None:
 
 
 def test_max_seconds() -> None:
+    """The limit is long for a test: a full garbage collection can take a fifth of
+    a second in a run of the whole suite, and the tool has to start before the limit."""
+
     @tool
     def wait(target: str) -> str:
         """Wait."""
-        time.sleep(0.3)
+        time.sleep(1.1)
         return "done"
 
     agent, _ = make_agent(
         lambda request: tool_calls(("wait", {"target": "x"}), text="waiting"),
         tools=[wait],
-        max_seconds=0.2,
+        max_seconds=1,
     )
     result = agent.run("go")
     assert result.stop_reason == "timeout"
