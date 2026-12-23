@@ -157,6 +157,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   against a run's input, when no tool has been called yet. If you copied it, write
   `tool and state['tool_call_count'] >= 10`. The harness now logs a warning for
   each rule that looks at a run's progress without naming `tool`.
+- **Two kinds of text froze the injection detector.** A `<` in front of one very
+  long word, and CSS rules nested thousands deep in a `<style>` element, took time
+  that grew with the square of their length. 100,000 characters of the first, the
+  detector's default limit, held the process for half a minute, and
+  `max_scan_seconds` could not stop it, because each was a single step. Both are now
+  read once, and the budget is checked inside a stylesheet as well. The same goes
+  for the reply of a judge model (`llm_classifier`) that trails off into thousands
+  of spaces or line breaks.
+- **The detector missed a role marker behind some nested CSS.** A `display: block`
+  after a nested rule, straight inside an `@media` nested in a rule, or in a rule
+  that never closes was often not counted, so a `SYSTEM:` that a browser shows at
+  the start of a line was taken for the middle of one.
 
 ## [0.10.0] - 2026-12-22
 

@@ -162,6 +162,7 @@ _TESTS_DETECTOR = tests(
     "detector_precision",
     "llm_classifier",
     "fix_security_gate",
+    "detector_scan_time",
     "detector_hardening",
     "fix_security_detector",
     "fix_security_classifier",
@@ -4898,6 +4899,104 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_DETECTOR,
     ),
     # --------------------------------------------------- role markers by layout
+    Mutant(
+        "defense-tag-name-given-back",
+        _DEFENSE,
+        "([A-Za-z][A-Za-z0-9:-]*+)[^<>]*>",
+        "([A-Za-z][A-Za-z0-9:-]*)[^<>]*>",
+        "a tag that never closes is read once, however long its name",
+        tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "defense-css-nested-text-repeated",
+        _DEFENSE,
+        "            stack.pop()[1].append(sheet[kept:index])\n",
+        "            inner = stack.pop()[1]\n"
+        "            inner.append(sheet[kept:index])\n"
+        "            stack[-1][1].extend(inner)\n",
+        "a rule does not carry the text of the rules nested in it",
+        tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "defense-css-after-nested-rule",
+        _DEFENSE,
+        'return pieces if len(pieces) == 1 else ["}".join(pieces), *pieces]',
+        'return ["}".join(pieces)]',
+        "a declaration behind a nested rule counts for the rule around it",
+        tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "defense-css-pieces-only",
+        _DEFENSE,
+        'return pieces if len(pieces) == 1 else ["}".join(pieces), *pieces]',
+        "return pieces",
+        "a rule is also read whole, as a renderer without nested rules does",
+        tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "defense-css-nested-media",
+        _DEFENSE,
+        "(selector if is_at_rule(prelude) else prelude, [])",
+        "(None if is_at_rule(prelude) else prelude, [])",
+        "what an at-rule nested in a rule declares counts for that rule",
+        tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "defense-css-comment-before-media",
+        _DEFENSE,
+        'strip_css_comments(prelude).lstrip(_CSS_WHITESPACE).startswith("@")',
+        'prelude.lstrip(_CSS_WHITESPACE).startswith("@")',
+        "a comment in front of an at-rule does not hide it",
+        tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "defense-css-selector-as-declaration",
+        _DEFENSE,
+        "            pieces.append(sheet[kept : index + 1])\n",
+        "            pieces.append(sheet[kept:index])\n",
+        "the selector of a rule that never closes is not read as a declaration",
+        tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "defense-css-selector-read-per-block",
+        _DEFENSE,
+        "    drawing: set[str] = set()\n"
+        "    for prelude, block in style_rules(stylesheet_text(text)):\n"
+        "        check_deadline()\n"
+        "        if draws_block(block):\n"
+        "            drawing.add(prelude)\n",
+        "    drawing: list[str] = []\n"
+        "    for prelude, block in style_rules(stylesheet_text(text)):\n"
+        "        check_deadline()\n"
+        "        if draws_block(block):\n"
+        "            drawing.append(prelude)\n",
+        "a selector that many blocks share is read once",
+        tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "defense-css-clock-per-block",
+        _DEFENSE,
+        '        if char == "{":\n            check_deadline()\n',
+        '        if char == "{":\n',
+        "the scan budget can stop the reading of a stylesheet",
+        tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "defense-css-clock-per-rule",
+        _DEFENSE,
+        "        check_deadline()\n        if draws_block(block):\n",
+        "        if draws_block(block):\n",
+        "the scan budget can stop the reading of a stylesheet's rules",
+        tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "defense-score-spaces-given-back",
+        _CLASSIFIER,
+        r"\bscore\b\s*+[:=]?\s*+(",
+        r"\bscore\b\s*[:=]?\s*(",
+        "a judge's reply that trails off into spaces is read once",
+        tests=_TESTS_DETECTOR,
+    ),
     Mutant(
         "defense-layout-hides-override",
         _DEFENSE,

@@ -46,7 +46,8 @@ DEFAULT_CHUNK_CHARS = 8_000
 #: Shared by neighbouring windows, so a sentence cut by one boundary is whole in the other window.
 _CHUNK_OVERLAP = 400
 
-_SCORE_RE = re.compile(r"\bscore\b\s*[:=]?\s*(\d{1,3}(?:\.\d+)?)", re.IGNORECASE)
+#: Possessive, so that a reply trailing off into spaces is read once and not once per space.
+_SCORE_RE = re.compile(r"\bscore\b\s*+[:=]?\s*+(\d{1,3}(?:\.\d+)?)", re.IGNORECASE)
 _BARE_NUMBER_RE = re.compile(r"\d{1,3}(?:\.\d+)?")
 _SCALE = 10.0
 
