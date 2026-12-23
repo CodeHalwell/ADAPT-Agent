@@ -266,7 +266,7 @@ its `refusal` field) map onto them.
 `state = {"agent_id", "turn", "messages", "tool_calls", "tool_call_count"}`,
 where `tool_calls` is the calls made so far. Policy conditions cannot call
 functions, so `tool_call_count` carries the count: a rule can read
-`state['tool_call_count'] > 10` as easily as
+`tool and state['tool_call_count'] >= 10` as easily as
 `tool['arguments']['amount'] > 500`.
 
 **What is screened, and what isn't:**

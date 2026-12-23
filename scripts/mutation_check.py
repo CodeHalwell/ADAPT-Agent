@@ -220,6 +220,7 @@ def binding_tests(framework: str, *extra: str) -> tuple[str, ...]:
 
 _TESTS_CLAUDE = binding_tests("claude_agent", "claude_hooks_stubbed", "claude_mentions_stubbed")
 _TESTS_HARNESS = tests("harness", "harness_properties")
+_TESTS_HARNESS_PROGRESS = tests("harness_progress_rules")
 _TESTS_HARNESS_MCP = tests("harness_mcp")
 _TESTS_HARNESS_DOTFETCH = tests("harness_dotfetch")
 _TESTS_HARNESS_ROUTING = tests("harness_routing")
@@ -1750,6 +1751,22 @@ MUTANTS: tuple[Mutant, ...] = (
         "        return exc.errno == errno.ENAMETOOLONG",
         "`@alice?` in a Claude prompt is not taken for a file on Windows",
         tests=_TESTS_CLAUDE,
+    ),
+    Mutant(
+        "harness-progress-rule-unreported",
+        _HARNESS_LOOP,
+        "        if not read or is_tool_rule(rule) or (name, condition) in warned:",
+        "        if True:",
+        "a rule that would limit a harness run's calls but never sees one is reported",
+        tests=_TESTS_HARNESS_PROGRESS,
+    ),
+    Mutant(
+        "harness-progress-rule-taint",
+        _HARNESS_LOOP,
+        '    {"turn", "tool_calls", "tool_call_count", "tainted", "taint_level", "taint_sources"}',
+        '    {"turn", "tool_calls", "tool_call_count"}',
+        "a rule on a harness run's taint that never sees a tool call is reported",
+        tests=_TESTS_HARNESS_PROGRESS,
     ),
     Mutant(
         "harness-input-review",

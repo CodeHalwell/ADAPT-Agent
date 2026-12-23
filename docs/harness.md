@@ -227,11 +227,18 @@ policy = PolicyEnforcer()
 policy.add_rule(
     "tool_budget",
     "No more than ten tool calls in one run",
-    "state['tool_call_count'] >= 10",
+    "tool and state['tool_call_count'] >= 10",
     action="block",
 )
 gate = GovernanceGate(policy_enforcer=policy)
 ```
+
+**A rule about tool calls has to name `tool`**, as this one does to cover them
+all. Only a [tool-scoped rule](policy.md#tool-scoped-rules-and-check_tool) is
+checked against tool calls. One that reads `state` alone is checked against the
+text that comes into a run, nearly always before the first turn, when no tool has
+been called and nothing untrusted has been read. The harness logs a warning for a
+rule that looks at `turn`, the calls or the taint without naming `tool`.
 
 ### Approvals
 

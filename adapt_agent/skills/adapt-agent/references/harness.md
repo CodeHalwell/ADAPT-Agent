@@ -93,8 +93,12 @@ and carries on.
   with no description is refused.
 - `@tool(timeout=, strict=True, parallel_safe=True, read_only=True, untrusted=True, needs_approval=True, deferred=True)`.
   Mark a tool `parallel_safe` or `read_only` only if it just reads, and
-  `untrusted` if it returns what somebody else wrote (web pages, email). Policy
-  rules can then read `state['tainted']`.
+  `untrusted` if it returns what somebody else wrote (web pages, email). A policy
+  rule can then read `state['tainted']`, as in
+  `tool['name'] == 'send_email' and state['tainted']`.
+- A policy rule is checked against tool calls only if its condition names `tool`.
+  For every tool, write `tool and state['tool_call_count'] >= 10`; without
+  `tool and` it sees only the run's input, when the count is 0.
 - `agent.run(..., dry_run=True)` runs the model and the gate but only the
   `read_only` tools. `result.planned` lists the calls that would have run, asked
   for approval or waited (`call.kind`). It shows what the agent would try first,

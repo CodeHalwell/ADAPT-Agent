@@ -539,7 +539,7 @@ taint.is_tainted("summary-1")      # True; get_taint_flow("summary-1") says how
 Both are **bookkeeping**: nothing is enforced unless your code or a policy rule
 acts on the score or level, and neither is wired into the gate. (A harness agent
 taints its run when it reads the result of a tool marked `untrusted=True`; a policy
-rule can then read `state['tainted']`.) Eviction cannot
+rule that names `tool` can then read `state['tainted']`.) Eviction cannot
 launder taint (evicted data keeps a floor; a saturated tracker reads unknown ids
 as tainted) and a source level cannot be downgraded. `TaintLevel`: `UNTAINTED`,
 `LOW`, `MEDIUM`, `HIGH`, `CRITICAL`.

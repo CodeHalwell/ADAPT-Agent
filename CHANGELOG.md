@@ -152,6 +152,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tool, so a later call that the firewall or a rule blocks went ahead. So did the
   rest of a patch after its first operation that needed approval. Such calls are
   now judged where they run.
+- **The harness guide's limit on tool calls never blocked one.** Its example,
+  `state['tool_call_count'] >= 10`, does not name `tool`, so it was only checked
+  against a run's input, when no tool has been called yet. If you copied it, write
+  `tool and state['tool_call_count'] >= 10`. The harness now logs a warning for
+  each rule that looks at a run's progress without naming `tool`.
 
 ## [0.10.0] - 2026-12-22
 
