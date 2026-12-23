@@ -753,7 +753,11 @@ not scanned at all. How it reads:
   the firewall between patterns and filters. One step is a single linear pass
   over the string, and that is the overrun: about 17 ms of prose or 70 ms of
   HTML at the default 100,000-character cap, up to about two seconds on a
-  four-million-character string when the cap has been removed. Measured with
+  four-million-character string when the cap has been removed. That includes
+  thousands of accents on one letter, which a Python without the fix for
+  [CVE-2026-3276](https://www.cve.org/CVERecord?id=CVE-2026-3276) (before
+  3.11.16, 3.12.14, 3.13.14 or 3.14.6) takes quadratic time to normalize: the
+  scanner sorts them itself first. Measured with
   `max_scan_seconds=1` on one core, before and after the clock was read
   inside a string:
 

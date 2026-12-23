@@ -155,7 +155,6 @@ import logging
 import os
 import re
 import shlex
-import unicodedata
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -167,6 +166,7 @@ from adapt_agent.core.governance import (
 )
 from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.integrations._common import as_state, build_gate, optional_import, traced
+from adapt_agent.security._text import normalized
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from adapt_agent.adversarial import AdversarialDefense
@@ -625,7 +625,7 @@ def readings(quoted: str, bare: str) -> set[str]:
             names |= {part, word.group()} if word else set()
     names |= {name.partition("#")[0] for name in names if not name.startswith("#")}
     names = {name.strip(_JS_SPACE) for name in names}
-    names |= {unicodedata.normalize("NFC", name) for name in names}
+    names |= {normalized("NFC", name) for name in names}
     return names | {_SCREENSHOT.sub(space, name) for name in names for space in " \u202f"}
 
 

@@ -169,6 +169,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read once, and the budget is checked inside a stylesheet as well. The same goes
   for the reply of a judge model (`llm_classifier`) that trails off into thousands
   of spaces or line breaks.
+- **On an older Python, so did thousands of accents on one letter.** Without the
+  fix for CVE-2026-3276 (before 3.11.16, 3.12.14, 3.13.14 or 3.14.6), 40,000 of
+  them held the detector for up to seven seconds, and a `Firewall(normalize=True)`
+  or the hook that reads the file names in a prompt to a Claude agent for about
+  two. All three now sort such accents first, which gives the same result in a few
+  hundredths of a second.
 - **The detector missed a role marker behind some nested CSS.** A `display: block`
   after a nested rule, straight inside an `@media` nested in a rule, or in a rule
   that never closes was often not counted, so a `SYSTEM:` that a browser shows at

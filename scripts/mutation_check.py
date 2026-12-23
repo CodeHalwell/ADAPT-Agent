@@ -187,6 +187,7 @@ _TESTS_OPTIMIZER_GATE = tests(
 )
 _TESTS_AGENT_RUNS = tests("agent_runs")
 _TESTS_JUDGE = tests("judge_reply_time", "optimize_judge")
+_TESTS_LONG_MARKS = tests("long_mark_runs")
 _TESTS_MODEL_ADDRESSES = tests("model_addresses")
 _TESTS_OPTIMIZER = tests(
     "eval_reporting",
@@ -4891,6 +4892,86 @@ MUTANTS: tuple[Mutant, ...] = (
         "        return True",
         "a firewall block is reported when a scan budget is in force",
         tests=_TESTS_GATE,
+    ),
+    Mutant(
+        "text-long-mark-run-not-sorted",
+        _TEXT,
+        "    return unicodedata.normalize(form, long_mark_run().sub(sort, text))",
+        "    return unicodedata.normalize(form, text)",
+        "an older Python is not left to sort thousands of marks in quadratic time",
+        tests=_TESTS_LONG_MARKS,
+    ),
+    Mutant(
+        "text-long-mark-run-misses-spelled-marks",
+        _TEXT,
+        '    mark = f"[{marks}{_SPELLED_AS_MARKS}\\U00010000-\\U0001ffff]"',
+        '    mark = f"[{marks}\\U00010000-\\U0001ffff]"',
+        "a character that is only spelled out as marks counts towards a run of them",
+        tests=_TESTS_LONG_MARKS,
+    ),
+    Mutant(
+        "text-long-mark-run-misses-high-marks",
+        _TEXT,
+        '    mark = f"[{marks}{_SPELLED_AS_MARKS}\\U00010000-\\U0001ffff]"',
+        '    mark = f"[{marks}{_SPELLED_AS_MARKS}]"',
+        "a mark beyond U+FFFF counts towards a run too",
+        tests=_TESTS_LONG_MARKS,
+    ),
+    Mutant(
+        "text-mark-order-crosses-letters",
+        _TEXT,
+        "    runs = itertools.groupby(chars, key=lambda char: unicodedata.combining(char) > 0)",
+        "    runs = [(True, chars)]",
+        "marks are sorted between two letters, never past one",
+        tests=_TESTS_LONG_MARKS,
+    ),
+    Mutant(
+        "text-mark-order-before-spelling-out",
+        _TEXT,
+        'in_mark_order("".join(unicodedata.normalize(spelling, char) for char in run[0]))',
+        "in_mark_order(run[0])",
+        "marks are sorted as they are spelled out, which is how Python sees them",
+        tests=_TESTS_LONG_MARKS,
+    ),
+    Mutant(
+        "text-nfc-spelled-out-as-nfkd",
+        _TEXT,
+        '= "NFKD" if "K" in form else "NFD"',
+        '= "NFKD"',
+        "sorting marks for NFC leaves a styled letter beside them as it is",
+        tests=_TESTS_LONG_MARKS,
+    ),
+    Mutant(
+        "text-fold-leaves-second-sort-to-python",
+        _TEXT,
+        '    composed = normalized("NFKC", visible)',
+        '    composed = unicodedata.normalize("NFKC", visible)',
+        "marks that meet when an invisible character goes are sorted here as well",
+        tests=_TESTS_LONG_MARKS,
+    ),
+    Mutant(
+        "text-length-probe-leaves-sort-to-python",
+        _TEXT,
+        '        total += len(normalized("NFKC", text[start : start + _NFKC_PROBE]))',
+        '        total += len(unicodedata.normalize("NFKC", text[start : start + _NFKC_PROBE]))',
+        "measuring a text's length does not leave long runs of marks to Python",
+        tests=_TESTS_LONG_MARKS,
+    ),
+    Mutant(
+        "text-length-check-leaves-sort-to-python",
+        _TEXT,
+        '    return len(normalized("NFKC", text)) > limit',
+        '    return len(unicodedata.normalize("NFKC", text)) > limit',
+        "nor does the exact measurement of a text close to the limit",
+        tests=_TESTS_LONG_MARKS,
+    ),
+    Mutant(
+        "claude-mention-leaves-sort-to-python",
+        "adapt_agent/integrations/claude_agent.py",
+        '    names |= {normalized("NFC", name) for name in names}',
+        '    names |= {__import__("unicodedata").normalize("NFC", name) for name in names}',
+        "nor does reading the file names in a prompt",
+        tests=_TESTS_LONG_MARKS,
     ),
     Mutant(
         "text-expansion-guard-needs-cap",
