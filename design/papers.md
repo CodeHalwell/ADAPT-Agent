@@ -15,15 +15,17 @@ is reached.
 | --- | --- | --- | --- |
 | 1 | [Protected rows](#1-protected-rows) | `optimization/optimizers.py` | small |
 | 2 | [A margin of error for the judge](#2-a-margin-of-error-for-the-judge) | `optimization/calibration.py` | small |
-| 3 | [Approval by default for MCP tools](#3-approval-by-default-for-mcp-tools) | `harness/mcp.py` | small, then medium |
-| 4 | [Summaries that keep the user's words](#4-summaries-that-keep-the-users-words) | `harness/context.py` | small |
-| 5 | [One strict reading of a call](#5-one-strict-reading-of-a-call) | `core/messages.py`, `harness/tools.py` | small |
-| 6 | [Copied answers in rewritten prompts](#6-copied-answers-in-rewritten-prompts) | `optimization/proposers.py` | medium |
-| 7 | [Break the reward on purpose](#7-break-the-reward-on-purpose) | `harness/rewards.py` | medium |
-| 8 | [How big the gain is](#8-how-big-the-gain-is) | `optimization/significance.py` | medium |
-| 9 | [A run log that can refuse](#9-a-run-log-that-can-refuse) | `harness/runlog.py` | medium |
-| 10 | [Cheaper candidates in order](#10-cheaper-candidates-in-order) | `optimization/optimizers.py` | large |
-| 11 | [Stopping early](#11-stopping-early) | `optimization/optimizers.py` | large |
+| 3 | [Check the rows before the agent](#3-check-the-rows-before-the-agent) | `optimization/evaluation.py` | small |
+| 4 | [Approval by default for MCP tools](#4-approval-by-default-for-mcp-tools) | `harness/mcp.py` | small, then medium |
+| 5 | [Summaries that keep the user's words](#5-summaries-that-keep-the-users-words) | `harness/context.py` | small |
+| 6 | [One strict reading of a call](#6-one-strict-reading-of-a-call) | `core/messages.py`, `harness/tools.py` | small |
+| 7 | [Copied answers in rewritten prompts](#7-copied-answers-in-rewritten-prompts) | `optimization/proposers.py` | medium |
+| 8 | [Break the reward on purpose](#8-break-the-reward-on-purpose) | `harness/rewards.py` | medium |
+| 9 | [Charge for length only where it teaches](#9-charge-for-length-only-where-it-teaches) | `harness/tinker.py` | small |
+| 10 | [How big the gain is](#10-how-big-the-gain-is) | `optimization/significance.py` | medium |
+| 11 | [A run log that can refuse](#11-a-run-log-that-can-refuse) | `harness/runlog.py` | medium |
+| 12 | [Cheaper candidates in order](#12-cheaper-candidates-in-order) | `optimization/optimizers.py` | large |
+| 13 | [Stopping early](#13-stopping-early) | `optimization/optimizers.py` | large |
 
 ## 1. Protected rows
 
@@ -63,7 +65,27 @@ would take a report and a calibration and give the corrected rate.
 **Not shown:** the correction holds only while the labelled rows look like the ones
 being graded. A new prompt changes what the judge sees.
 
-## 3. Approval by default for MCP tools
+## 3. Check the rows before the agent
+
+**Found:** to train INTELLECT-4, a synthetic science task had to give its reference
+solution 1 and an empty answer 0. A coding task's tests had to pass the reference
+solution, and turn down the unchanged code, plausible wrong patches and known
+cheats. Rows and graders can matter more than models: the authors' repaired copy
+of one public benchmark gave the same six models 15 to 24 points more than the
+original, where 14.5 points lay between the best and the worst
+([INTELLECT-4](https://arxiv.org/abs/2612.35428)).
+
+**Here:** before the agent runs, `adapt evaluate --check-rows` would score three
+answers to each row: the expected one, an empty one, and the one expected of
+another row. The first should get full marks and the others none, and any row or
+metric where they do not would be listed. With plain metrics this costs nothing.
+`check_reward` does the same for training, with scripts you write.
+
+**Not shown:** what the checks were worth is not measured, and the two sets of
+scores may differ in more than the repairs. Rows that share an answer, or have
+more than one, need an exception.
+
+## 4. Approval by default for MCP tools
 
 **Found:** 60.7% of the pairs of destructive tool and application studied could run
 with nobody asked. If applications asked about every tool not marked read-only or
@@ -82,7 +104,7 @@ changes, and go on checking arguments against the approved schema.
 A saved definition says nothing of code that changed behind it
 ([Kan et al.](https://arxiv.org/abs/2611.01976)).
 
-## 4. Summaries that keep the user's words
+## 5. Summaries that keep the user's words
 
 **Found:** an instruction not to delete without approval was gone after
 summarising in 28 of the 30 sessions that went wrong. Repeating it straight
@@ -96,7 +118,7 @@ messages word for word beside the summary, up to a size, and mark which is which
 
 **Not shown:** 13% is not none. Limits that matter belong in a policy rule.
 
-## 5. One strict reading of a call
+## 6. One strict reading of a call
 
 **Found:** the guard, the framework and the tool may each read the same JSON
 differently, for example where a field appears twice, so a guard can approve one
@@ -111,7 +133,7 @@ that an MCP tool's schema does not declare, which are passed on today.
 
 **Not shown:** some tools rely on undeclared fields, so this needs a switch.
 
-## 6. Copied answers in rewritten prompts
+## 7. Copied answers in rewritten prompts
 
 **Found:** nearly half of one winning prompt was a memorised answer key, which
 earned nothing even on the questions it came from. What carried over to new topics
@@ -125,7 +147,7 @@ metric's own score to the proposer as well as the headline one.
 
 **Not shown:** it is one agent on one task, with three seeds.
 
-## 7. Break the reward on purpose
+## 8. Break the reward on purpose
 
 **Found:** altering stored correct runs and asking whether the grader still passed
 them turned up 527 places to look at in one benchmark
@@ -141,7 +163,25 @@ still score 1. A dry run of the untrained policy could show which are likely.
 
 **Not shown:** an altered run may still be right, so each one needs reading.
 
-## 8. How big the gain is
+## 9. Charge for length only where it teaches
+
+**Found:** in training INTELLECT-4, a run lost a little of its reward for each token
+it wrote or newly read, but only in groups where some runs passed and some failed.
+Where all fail, such a charge pays for giving up early. A run that hit a limit got
+a fixed -1, below any honest failure. At the highest effort, the pass rate rose by
+10 points over the first 600 steps while tokens fell by 17%; after that both rose
+([INTELLECT-4](https://arxiv.org/abs/2612.35428)).
+
+**Here:** a `Reward` looks at what a run did, not at what it took.
+`Training(token_cost=...)` could take the charge off in `trajectory_group`, which
+sees all the runs of a task together. `Collected.summary` could show the tokens of
+solved and unsolved runs, to set it by. A run that reaches a limit is graded on what
+it left behind today, and would need a floor of its own.
+
+**Not shown:** no run without these exceptions is reported. The price of a token was
+fitted to one model's own trade between passes and tokens.
+
+## 10. How big the gain is
 
 **Found:** the score a search ends on overstates the gain, by 13 to 20 points with
 16 rows and 1 to 5 with 256 ([Hu and Tang](https://arxiv.org/abs/2610.09239)). A
@@ -157,7 +197,7 @@ loss.
 **Not shown:** tilting breaks down when no row changed, so it needs the same worst
 case that the margin test adds.
 
-## 9. A run log that can refuse
+## 11. A run log that can refuse
 
 **Found:** confirming a decision before its record was safely stored lost records
 in each of five crashes, and the log still passed its integrity check. Storing it
@@ -169,7 +209,7 @@ and block the call if it cannot. The default would stay as it is.
 
 **Not shown:** the cost was measured on one database design.
 
-## 10. Cheaper candidates in order
+## 12. Cheaper candidates in order
 
 **Found:** use some rows to pick the best trade-offs and put them in order, then
 test them on the others, one after another at the full level, until one fails.
@@ -184,7 +224,7 @@ of 20 needs 297 rows where one alone needs 149.
 lose more than it saves, so measure it with `scripts/verdict_error_rates.py`
 first.
 
-## 11. Stopping early
+## 13. Stopping early
 
 **Found:** tests exist that may be looked at after every row without raising the
 error rate, for comparing two agents
@@ -218,3 +258,7 @@ verdict, and the correction for many candidates would have to be worked out agai
 - **Exact intervals for matched pairs**
   ([2602.20498](https://arxiv.org/abs/2602.20498)). Not suitable: it assumes one
   outcome per pair member, and here every row is scored under both settings.
+- **Letting the model call tools from code** ([INTELLECT-4](https://arxiv.org/abs/2612.35428)).
+  The same weights passed 72% of a set of terminal tasks this way, and 63% and 67%
+  in two ordinary harnesses, but it is the way they were trained. It needs a
+  sandbox, which this library leaves to others.

@@ -218,4 +218,9 @@ fell for it ([Lyu et al., 2026](https://arxiv.org/abs/2611.29651)). So
 [`check_reward`](training.md#test-the-reward-first) plays honest and cheating
 scripts before any training.
 
+The makers of INTELLECT-4 held each coding task they trained on to the same rule:
+its tests had to pass the reference solution, and turn down the unchanged code,
+plausible wrong patches and known cheats
+([Prime Intellect, 2026](https://arxiv.org/abs/2612.35428)).
+
 **Open:** it tries only the cheats you think of.
