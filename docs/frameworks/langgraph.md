@@ -99,6 +99,7 @@ to the model too -- not just the user's first message.
 |--------------|----------------------------------------|-------------------------------|
 | call **blocked** (denied tool, screened argument, `block` policy rule) | run aborts with `SecurityBlockedError`; the tool never runs | the tool never runs; the model receives an error `ToolMessage` with `decision.reason` (tool + threat labels, no content) and carries on |
 | call **asks** (approval list, `require_approval` rule) | `interrupt()` -- see *Approvals*; without a checkpointer, treated as blocked | same |
+| call asks, but its graph task runs other calls too (hand-built graphs, see [section 4](#4-hand-built-graphs)) | the tool does not run; the model receives an error `ToolMessage` telling it to make the call again on its own | same |
 | result **blocked** (injection in what the tool returned) | run aborts before the next model call | the result is replaced by `Result of tool '<name>' withheld by ADAPT-Agent ...` |
 | report-only gate (`block_on_violation=False`) | everything runs; each finding is logged to `observer` with `report_only=True` | same |
 
@@ -132,7 +133,16 @@ Resume with `agent.invoke(Command(resume=<answer>), config)`:
 | `{"type": "reject", "message": "..."}`, `False`, `"reject"` | refusal `ToolMessage` to the model |
 | `{"type": "edit", "edited_action": {"name": <same tool>, "args": {...}}}` | the edited arguments are **re-screened**, then run; switching tools is refused |
 | `{"type": "respond", "message": "..."}` | the message is returned in the tool's place (screened as a tool result) |
-| anything else | treated as a rejection |
+| anything else, or an answer whose `tool_call_id` names another call | treated as a rejection |
+
+When a message has several calls to approve, the run pauses once for each, and
+each pause has its own id. Answer them by id, together or one after another:
+
+```python
+out = agent.invoke(inputs, config)
+answers = {pause.id: {"type": "approve"} for pause in out["__interrupt__"]}
+agent.invoke(Command(resume=answers), config)
+```
 
 `args` are included because an approver cannot judge a call without them, and an
 ask is only raised for arguments the firewall and defense already passed (a
@@ -220,11 +230,17 @@ by its parent's -- use the run-level callback handler (section 5) for that.
 ## 4. Hand-built graphs
 
 ```python
+from langgraph.graph import END
 from langgraph.prebuilt import ToolNode
-from adapt_agent.integrations.langgraph import governance_tool_wrapper, governance_node
+from adapt_agent.integrations.langgraph import (
+    governance_node,
+    governance_tool_wrapper,
+    send_tool_calls,
+)
 
 tools_node = ToolNode(tools, **governance_tool_wrapper(tool_policy=policy, firewall=fw))
 builder.add_node("tools", tools_node)
+builder.add_conditional_edges("model", send_tool_calls, ["tools", END])
 builder.add_node("guard", governance_node(gate))          # screens the state's messages
 ```
 
@@ -233,6 +249,25 @@ builder.add_node("guard", governance_node(gate))          # screens the state's 
 approvals included. `governance_node(gate, direction="input"|"output")` is a node
 that screens the state's messages and returns no update; on input it evaluates
 policy against the same state shape as above (a Pydantic state included).
+
+### Approvals need a task for each call
+
+LangGraph runs a whole graph task again after each answer, and hands the answers
+to the task's `interrupt()` calls in the order they are made. A person's answer is
+therefore sure to reach the call they were shown only if that call has its task to
+itself. `create_agent` sees to that. In your own graph, route with
+`send_tool_calls` (or your own `Send("tools", [call])`), which sends each call of a
+message to a task of its own.
+
+Behind an ordinary edge, such as `tools_condition`, all the calls of a message
+share one task. A message with a single call is asked about as usual. In a message
+with several, a call that needs approval is not run, and the model is told to make
+it again on its own, which it can then be asked about. The other calls run once.
+
+The call must also come from an earlier step. A node that asks the model *and* runs
+the tool node would ask the model again after the answer, and could get another
+call from it, so an ask there is a block. The same goes for a tool node given bare
+calls in a task of LangGraph's functional API: give it the message instead.
 
 ---
 

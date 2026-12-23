@@ -22,7 +22,9 @@ Four seams, from most to least specific:
       )
 
 * :func:`governance_tool_wrapper` -- the same tool governance for a hand-built
-  ``StateGraph``: ``ToolNode(tools, **governance_tool_wrapper(...))``.
+  ``StateGraph``: ``ToolNode(tools, **governance_tool_wrapper(...))``. Route to
+  that node with :func:`send_tool_calls`, so that a person can be asked about
+  each call of a message.
 * :func:`governance_callback_handler` -- a run-level net. Passed in
   ``config={"callbacks": [...]}`` it reaches **every** model and tool call of the
   run, sub-agents and nested graphs included, whether or not they carry the
@@ -112,6 +114,15 @@ _TAG_NOSTREAM = "nostream"
 #: LangGraph's ``CONFIG_KEY_CHECKPOINTER``: where Pregel keeps the run's checkpointer.
 _CONFIG_KEY_CHECKPOINTER = "__pregel_checkpointer"
 
+#: LangGraph's ``CONFIG_KEY_READ``: a function that reads the graph's state as the step found it.
+_CONFIG_KEY_READ = "__pregel_read"
+
+#: LangGraph's ``TASKS``: the channel that holds what each ``Send`` of the last step sent.
+_SENDS_CHANNEL = "__pregel_tasks"
+
+#: LangGraph's ``PUSH``: how the path of a task begins that a ``Send`` (or a call) started.
+_PUSH = "__pregel_push"
+
 #: Decisions an approver may return, in ``HumanInTheLoopMiddleware``'s terms.
 _APPROVAL_DECISIONS = ("approve", "edit", "reject", "respond")
 
@@ -181,21 +192,93 @@ def check_mode(on_tool_violation: str) -> None:
         )
 
 
+def task_config() -> Mapping[str, Any]:
+    """The config of the graph task being run; empty outside a graph (``get_config`` raises)."""
+    try:
+        from langgraph.config import get_config
+
+        config: Mapping[str, Any] = get_config()
+    except Exception:
+        return {}
+    return config
+
+
 def has_checkpointer() -> bool:
     """Whether the running graph can be paused and resumed.
 
     ``interrupt()`` needs a checkpointer to resume from. Without one the run
     stops with an interrupt nobody can answer, so an ``"ask"`` fails closed to a
-    refusal instead. Outside a graph (``get_config`` raises) there is nothing to
-    pause either.
+    refusal instead. Outside a graph there is nothing to pause either.
+    """
+    configurable = task_config().get("configurable") or {}
+    return configurable.get(_CONFIG_KEY_CHECKPOINTER) is not None
+
+
+def calls_of_task(request: Any, config: Mapping[str, Any]) -> list[Any] | None:
+    """The tool calls the running graph task was given, ``request``'s among them.
+
+    LangGraph runs a whole task again after each answer, and hands the answers
+    to the task's ``interrupt()`` calls in the order they are made. So an answer
+    is sure to reach the call it was given for only if the task was given that
+    call, and no other. A ``ToolNode`` behind an ordinary edge is given a whole
+    message and runs its calls in parallel: an approval could go to whichever
+    asked first, and calls that had finished would run twice.
+
+    Returns:
+        The calls, or ``None`` when the task was not given this one or nobody
+        can tell: a node that asks the model itself may get another call from it
+        when it runs again.
     """
     try:
-        from langgraph.config import get_config
+        given = given_to_task(request, config)
+    except Exception:  # not a task this can read: nobody can tell
+        return None
+    if isinstance(given, Mapping) and given.get("__type") == "tool_call_with_context":
+        found = [[given["tool_call"]]]
+    elif isinstance(given, (list, tuple)):
+        found = [calls_in(given)]
+    else:
+        found = [calls_in(value) for value in fields_of(given).values()]
+    call_id = request.tool_call.get("id")
+    return next((calls for calls in found if any(c.get("id") == call_id for c in calls)), None)
 
-        configurable = get_config().get("configurable") or {}
+
+def given_to_task(request: Any, config: Mapping[str, Any]) -> Any:
+    """What LangGraph gave the running task: what a ``Send`` sent it, else the graph's state."""
+    path = config["metadata"]["langgraph_path"]
+    read = config["configurable"][_CONFIG_KEY_READ]
+    if path[0] != _PUSH:
+        names = fields_of(request.state) or ("messages", "__root__")
+        return {name: channel_value(read, name) for name in names}
+    if path[-1] is False:
+        return read(_SENDS_CHANNEL)[path[1]].arg
+    return request.state  # a task of the functional API, whose argument cannot be read
+
+
+def channel_value(read: Callable[..., Any], name: str) -> Any:
+    """The value of one key of the graph's state; ``None`` if the graph has no such key."""
+    try:
+        return read(name)
     except Exception:
-        return False
-    return configurable.get(_CONFIG_KEY_CHECKPOINTER) is not None
+        return None
+
+
+def fields_of(state: Any) -> dict[str, Any]:
+    """The fields of a mapping, dataclass or Pydantic state, with their values as they are."""
+    if isinstance(state, Mapping):
+        return dict(state)
+    if dataclasses.is_dataclass(state):
+        return {f.name: getattr(state, f.name, None) for f in dataclasses.fields(state)}
+    return dict(getattr(state, "__dict__", {}))
+
+
+def calls_in(items: Any) -> list[Any]:
+    """The calls of a list of tool calls, or of the last message that made any."""
+    if not isinstance(items, (list, tuple)) or not items:
+        return []
+    if isinstance(items[-1], Mapping) and items[-1].get("type") == "tool_call":
+        return list(items)
+    return next((list(m.tool_calls) for m in reversed(items) if getattr(m, "tool_calls", None)), [])
 
 
 def record(observer: Any, decision: ToolDecision, stage: str) -> None:
@@ -287,8 +370,11 @@ class _ToolGovernor:
         record(self.observer, decision, "call")
         if decision.needs_approval:
             if self.approvals and has_checkpointer():
-                return self._ask(request, decision, state)
-            # No way to pause: an ask must not run the tool unseen.
+                calls = calls_of_task(request, task_config())
+                if calls is not None:
+                    alone = len(calls) == 1
+                    return (self._ask if alone else self._put_off)(request, decision, state)
+            # No way to pause, or to be sure whose answer it is: never run the tool unseen.
             decision = dataclasses.replace(
                 decision, action=decision.resolve(approvals_supported=False)
             )
@@ -318,6 +404,21 @@ class _ToolGovernor:
             raise SecurityBlockedError(decision.reason, list(decision.threats))
         return tool_message(request, decision.reason, status="error")
 
+    def _put_off(self, request: Any, decision: ToolDecision, state: dict[str, Any]) -> Any:
+        """Have the model make the call again on its own, when it can be asked about.
+
+        Its task runs other calls too, so an approval could reach one of those
+        (see :func:`calls_of_task`). Not a violation, so it never ends the run.
+        """
+        record(self.observer, blocked(decision, "tool:approval:shared_task"), "call")
+        name = request.tool_call["name"]
+        return tool_message(
+            request,
+            f"Tool call {name!r} was not run. It needs a person's approval, which can only be "
+            "asked for one call at a time. Make this call again on its own.",
+            status="error",
+        )
+
     def _ask(self, request: Any, decision: ToolDecision, state: dict[str, Any]) -> Any:
         """Pause for a human, then act on the answer. Fails closed on anything odd."""
         from langgraph.types import interrupt
@@ -327,6 +428,8 @@ class _ToolGovernor:
             self._approval_request(call, decision), response_schema=_DECISION_JSON_SCHEMA
         )
         kind, body = parse_decision(answer)
+        if body.get("tool_call_id", call.get("id")) != call.get("id"):
+            kind, body = "invalid", {}  # an answer that says it is for another call
         if kind == "approve":
             return request
         if kind == "edit":
@@ -765,6 +868,12 @@ def governance_tool_wrapper(
     Also the way to govern the tools of a (deprecated) ``create_react_agent``:
     pass it ``tools=ToolNode(tools, **governance_tool_wrapper(...))``.
 
+    A person is asked about a call only when it has its graph task to itself,
+    so that the answer cannot reach another call: route to the node with
+    :func:`send_tool_calls`. Behind an ordinary edge (``tools_condition``) that
+    holds for a message with one call; a call that shares its message is not
+    run, and the model is told to make it again on its own.
+
     ``on_tool_violation="raise"`` needs the ``ToolNode``'s default
     ``handle_tool_errors``: ``handle_tool_errors=True`` turns the raised
     :class:`~adapt_agent.exceptions.SecurityBlockedError` into an error
@@ -805,6 +914,32 @@ def governance_tool_wrapper(
         return await governor.awrap(request, handler)
 
     return {"wrap_tool_call": wrap_tool_call, "awrap_tool_call": awrap_tool_call}
+
+
+def send_tool_calls(state: Any, messages_key: str = "messages", node: str = "tools") -> Any:
+    """Route each tool call of the last message to ``node`` as a graph task of its own.
+
+    For a hand-built graph whose tools may need approval, in place of
+    ``tools_condition``::
+
+        builder.add_conditional_edges("model", send_tool_calls, ["tools", END])
+
+    A message with several calls then pauses once for each that needs approval,
+    and each pause has its own id to answer:
+    ``Command(resume={interrupt.id: {"type": "approve"}, ...})``.
+
+    Args:
+        state: The graph's state, or a list of messages.
+        messages_key: The state's key for the messages.
+        node: The name of the ``ToolNode`` in the graph.
+
+    Returns:
+        One ``Send`` for each call, or ``END`` when the last message made none.
+    """
+    types = optional_import("langgraph.types", "langgraph", "LangGraph tool-call routing")
+    messages = state if isinstance(state, (list, tuple)) else fields_of(state)[messages_key]
+    calls = getattr(messages[-1], "tool_calls", None) or ()
+    return [types.Send(node, [call]) for call in calls] or "__end__"
 
 
 def governance_callback_handler(
@@ -1020,4 +1155,5 @@ __all__ = [
     "governance_node",
     "governance_tool_wrapper",
     "policy_state",
+    "send_tool_calls",
 ]

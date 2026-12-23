@@ -39,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A training config or a tuned file can no longer give a web address as a
   model** (see *Security*). If yours names your own server, give its address in
   code instead.
+- **In a hand-built LangGraph graph, a call that needs approval and shares its
+  message with other calls is not run**, and the model is told to make it again on
+  its own (see *Security*). To have a person asked about each, route with the new
+  `send_tool_calls` in place of `tools_condition`. `create_agent` is not affected.
 
 ### Added
 
@@ -48,6 +52,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   happened, but no release up to 0.10.0 has one.
 - `OptimizationResult.cost_p_value`: in a search for cost, the p-value of the
   test that a run really costs less.
+- `adapt_agent.integrations.langgraph.send_tool_calls`: a conditional edge for
+  hand-built graphs that gives each tool call a graph task of its own.
 - `EvaluationReport.unmeasured_metrics`: the metrics that failed on every answer
   they were given, whose aggregate is therefore no score.
 - Tool-call checks read a Microsoft workflow's result: the calls of every agent in
@@ -108,6 +114,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   too. An address is now refused as `judge.model`, as a candidate of a
   `kind: model` parameter and in a tuned file, and `HuggingFaceProvider` takes
   one only from the code that builds it.
+- **In a hand-built LangGraph graph, an approval could release another call.**
+  A `ToolNode` with `governance_tool_wrapper` runs all the calls of a message in
+  one graph task, where LangGraph matches answers to calls by the order they ask
+  in. A person could approve a transfer of 1 and a transfer of 1,000,000 ran, and
+  calls that had finished ran again after each answer. The same could happen in a
+  node that asks the model and runs its tools. A person is now asked about a call
+  only when its task was given that call alone, by an earlier step. An answer that
+  names another call (`tool_call_id`) is refused.
 
 ## [0.10.0] - 2026-12-22
 

@@ -137,7 +137,10 @@ config)`. `screen_stream=True` holds each model message until screened (needs a
 Related: `governance_tool_wrapper(...)` for a hand-built `ToolNode`
 (`ToolNode(tools, **governance_tool_wrapper(...))`), and
 `governance_callback_handler(...)` (`config={"callbacks": [handler]}`), an
-abort-only run-wide net that reaches sub-agents. Put `governance_middleware`
+abort-only run-wide net that reaches sub-agents. Route to a hand-built `ToolNode`
+with `add_conditional_edges("model", send_tool_calls, ["tools", END])`: a call is
+only put to a person when it has a graph task to itself, and is otherwise not run
+(the model is told to make it again on its own). Put `governance_middleware`
 **first** in the list. **`create_react_agent` is deprecated upstream**:
 `governance_hooks()` still returns its `pre_model_hook` / `post_model_hook`, but
 `create_agent` takes no hook parameters (`**governance_hooks()` raises

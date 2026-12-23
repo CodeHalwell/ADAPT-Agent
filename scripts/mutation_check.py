@@ -253,6 +253,7 @@ _TESTS_HARNESS_NESTED_PAUSE = ("tests/test_harness_nested_pause.py",)
 _TESTS_HARNESS_COMPOSITION_PAUSE = ("tests/test_harness_composition_pause.py",)
 _TESTS_PROVIDER_CONTRACTS = tests("provider_sdk_contracts", "optimize_providers")
 _TESTS_LANGGRAPH = binding_tests("langgraph")
+_TESTS_LANGGRAPH_APPROVALS = tests("langgraph_approvals_stubbed")
 _TESTS_CREWAI = binding_tests("crewai")
 _TESTS_OPENAI = binding_tests("openai_agents", "openai_hooks_stubbed")
 _TESTS_ADK = binding_tests("google_adk")
@@ -4345,6 +4346,46 @@ MUTANTS: tuple[Mutant, ...] = (
         'decision = self.gate.check_tool_result(name, "", state=state)',
         "the LangGraph tool middleware screens every tool result",
         tests=_TESTS_LANGGRAPH,
+    ),
+    Mutant(
+        "langgraph-approval-shared-task",
+        "adapt_agent/integrations/langgraph.py",
+        "                    alone = len(calls) == 1\n",
+        "                    alone = True\n",
+        "nobody is asked about a call whose approval could reach another call",
+        tests=_TESTS_LANGGRAPH_APPROVALS,
+    ),
+    Mutant(
+        "langgraph-approval-unplaced-call",
+        "adapt_agent/integrations/langgraph.py",
+        "                calls = calls_of_task(request, task_config())\n",
+        "                calls = calls_of_task(request, task_config()) or [request.tool_call]\n",
+        "a call that may differ when its task runs again is blocked, not asked about",
+        tests=_TESTS_LANGGRAPH_APPROVALS,
+    ),
+    Mutant(
+        "langgraph-approval-any-send",
+        "adapt_agent/integrations/langgraph.py",
+        "        return read(_SENDS_CHANNEL)[path[1]].arg\n",
+        "        return [request.tool_call]\n",
+        "a Send of several calls is not taken for one of a single call",
+        tests=_TESTS_LANGGRAPH_APPROVALS,
+    ),
+    Mutant(
+        "langgraph-approval-call-made-in-task",
+        "adapt_agent/integrations/langgraph.py",
+        "        return {name: channel_value(read, name) for name in names}\n",
+        "        return request.state\n",
+        "a call the node got from the model itself is not taken for one of an earlier step",
+        tests=_TESTS_LANGGRAPH_APPROVALS,
+    ),
+    Mutant(
+        "langgraph-approval-answer-for-another",
+        "adapt_agent/integrations/langgraph.py",
+        '        if body.get("tool_call_id", call.get("id")) != call.get("id"):\n',
+        "        if False:\n",
+        "an answer that names another call does not release this one",
+        tests=_TESTS_LANGGRAPH_APPROVALS,
     ),
     Mutant(
         "adapter-crewai-akickoff",

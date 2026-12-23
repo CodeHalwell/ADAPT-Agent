@@ -356,7 +356,11 @@ run's `Runtime.context`, and (tool rules) `tool['name']` / `tool['arguments']`.
 
 - **Hand-built graphs:** `ToolNode(tools, **governance_tool_wrapper(...))` gives
   the same tool behaviour; `governance_node(gate)` is a node that screens the
-  state's messages.
+  state's messages. Route to the `ToolNode` with
+  `add_conditional_edges("model", send_tool_calls, ["tools", END])`, so that each
+  call has a graph task to itself. Behind an ordinary edge the calls of a message
+  share one, where an answer could reach the wrong call, so a call that needs
+  approval is not run there and the model is told to make it again on its own.
 - **Run level:** `agent.invoke(inputs, {"callbacks": [governance_callback_handler(...)]})`
   screens every model and tool call of every agent the run starts, middleware or
   not. A callback cannot substitute a result, so it aborts on any block and an
