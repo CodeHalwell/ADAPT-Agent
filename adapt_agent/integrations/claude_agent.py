@@ -213,6 +213,12 @@ _FILE_MENTION = re.compile(rf'(?<![^{_JS_SPACE}])@(?="([^"]+)"|([^{_JS_SPACE}"][
 #: The space that macOS writes as U+202F when it names a screenshot.
 _SCREENSHOT = re.compile(r"(?<=.)[ \u202f](?=[AP]M\.png\Z)")
 
+#: On Windows the CLI takes ``/c/Users`` as Git Bash writes it: ``C:/Users``.
+_GIT_BASH_DRIVE = re.compile(r"\A/([A-Za-z])/")
+
+#: What Windows says of a name that no file can have, such as ``alice?``.
+_ERROR_INVALID_NAME = 123
+
 #: Depth past which a tool response is replaced whole: the bound the gate's text walker uses.
 _MAX_REDACT_DEPTH = 20
 
@@ -572,12 +578,19 @@ def mentioned_files(prompt: Any, cwd: Any) -> list[str]:
     may_exist: dict[str, bool] = {}
     for quoted, bare in mentions_in(prompt if isinstance(prompt, str) else ""):
         for name in sorted(readings(quoted, bare)):
-            at_home = name == "~" or name.startswith(("~/", f"~{os.sep}"))
-            given = os.path.expanduser(name) if at_home else os.path.join(folder, name)
-            path = re.sub("^/+", "/", os.path.normpath(given))
+            path, at_home = full_path(name, folder)
             if path not in may_exist:
                 may_exist[path] = at_home or not known or not missing(path, folder)
     return [path for path, found in may_exist.items() if found]
+
+
+def full_path(name: str, folder: str) -> tuple[str, bool]:
+    """The path that the CLI makes of ``name``, and whether it starts from the user's home."""
+    if os.path.sep == "\\":
+        name = _GIT_BASH_DRIVE.sub(lambda drive: f"{drive[1].upper()}:/", name)
+    at_home = name == "~" or name.startswith(("~/", f"~{os.path.sep}"))
+    given = os.path.expanduser(name) if at_home else os.path.join(folder, name)
+    return re.sub("^/+", "/", os.path.normpath(given)), at_home
 
 
 def mentions_in(prompt: str) -> Iterator[tuple[str, str]]:
@@ -627,7 +640,8 @@ def missing(path: str, folder: str) -> bool:
     except ValueError:
         return "\0" in path  # no file has such a name; otherwise the two are on different drives
     except OSError as exc:
-        return exc.errno == errno.ENAMETOOLONG
+        impossible = getattr(exc, "winerror", None) == _ERROR_INVALID_NAME
+        return impossible or exc.errno == errno.ENAMETOOLONG
     return False
 
 

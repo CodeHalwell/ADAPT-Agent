@@ -1714,8 +1714,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "hook-claude-agent-mention-slashes",
         "adapt_agent/integrations/claude_agent.py",
-        'path = re.sub("^/+", "/", os.path.normpath(given))',
-        "path = os.path.normpath(given)",
+        'return re.sub("^/+", "/", os.path.normpath(given)), at_home',
+        "return os.path.normpath(given), at_home",
         "a rule about paths sees //etc/passwd in a Claude prompt as /etc/passwd",
         tests=_TESTS_CLAUDE,
     ),
@@ -1733,6 +1733,22 @@ MUTANTS: tuple[Mutant, ...] = (
         '    if prompt.lstrip().startswith("/"):',
         "    if False:",
         "a file in the quoted argument of a Claude slash command is judged",
+        tests=_TESTS_CLAUDE,
+    ),
+    Mutant(
+        "hook-claude-agent-mention-windows-drive",
+        "adapt_agent/integrations/claude_agent.py",
+        '        name = _GIT_BASH_DRIVE.sub(lambda drive: f"{drive[1].upper()}:/", name)\n',
+        "        pass\n",
+        "on Windows, a file named `/c/x.txt` in a Claude prompt is judged as `C:\\x.txt`",
+        tests=_TESTS_CLAUDE,
+    ),
+    Mutant(
+        "hook-claude-agent-mention-windows-name",
+        "adapt_agent/integrations/claude_agent.py",
+        "        return impossible or exc.errno == errno.ENAMETOOLONG",
+        "        return exc.errno == errno.ENAMETOOLONG",
+        "`@alice?` in a Claude prompt is not taken for a file on Windows",
         tests=_TESTS_CLAUDE,
     ),
     Mutant(

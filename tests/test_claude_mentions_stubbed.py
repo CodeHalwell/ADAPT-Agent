@@ -8,10 +8,13 @@ used to let it through. ``tests/test_real_claude_mentions.py`` runs the real CLI
 from __future__ import annotations
 
 import asyncio
+import errno
+import ntpath
 import os
 import sys
 import time
 import types
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -82,17 +85,25 @@ def test_a_rule_about_paths_covers_every_way_to_write_one(ca: Any, folder: Path)
         " and state['tool_name'] == 'Read' and state['event'] == 'PreToolUse'",
         action="block",
     )
-    for name in ("app.env", "./x/../app.env", '"a folder/../app.env"', secret, f"/{secret}#L1"):
+    ways = ["app.env", "./x/../app.env", '"a folder/../app.env"', secret]
+    if os.name == "posix":
+        ways.append(f"/{secret}#L1")  # two slashes at the front are one
+    for name in ways:
         blocked = submit(ca, f"See @{name}", folder, policy_enforcer=rules)
         assert "no_env" in blocked["reason"], name
     assert submit(ca, "See @notes.txt", folder, policy_enforcer=rules) == {}
 
 
 def names(ca: Any, prompt: Any, cwd: Any) -> list[str]:
-    """The files found, relative to the working folder where they lie in it."""
+    """The files found, relative to the working folder where they lie in it.
+
+    Windows also finds ``app.env`` as ``app.env.``, and macOS a name with an
+    accent under both ways to write it; each counts once.
+    """
     found = ca.mentioned_files(prompt, None if cwd is None else str(cwd))
     inside = f"{cwd}{os.sep}"
-    return [path.removeprefix(inside).replace(os.sep, "/") for path in found]
+    given = [path.removeprefix(inside).replace(os.sep, "/") for path in found]
+    return sorted({unicodedata.normalize("NFC", name).rstrip(".") for name in given})
 
 
 @pytest.mark.parametrize(
@@ -205,6 +216,39 @@ def test_a_folder_that_may_not_be_read_counts_as_holding_the_file(
 
     monkeypatch.setattr(ca.os, "lstat", refuse)
     assert names(ca, "hi @alice", folder) == ["alice"]
+
+
+@pytest.mark.parametrize(
+    ("prompt", "paths"),
+    [
+        ("see @app.env", ["C:\\work\\app.env"]),
+        ("see @sub\\notes.txt", ["C:\\work\\sub\\notes.txt"]),
+        ("see @C:\\Users\\me\\.env", ["C:\\Users\\me\\.env"]),
+        ("see @/c/Users/me/.env", ["C:\\Users\\me\\.env"]),
+        ("see @D:/x.txt", ["D:\\x.txt"]),
+        ("see @..\\x.txt", ["C:\\x.txt"]),
+        ("see @\\\\server\\share\\x.txt", ["\\\\server\\share\\x.txt"]),
+        ("thanks @alice? See @bob: he is *here* (@carol)", []),
+    ],
+)
+def test_names_on_windows(
+    ca: Any, monkeypatch: pytest.MonkeyPatch, prompt: str, paths: list[str]
+) -> None:
+    def lstat(path: str) -> None:
+        if path in ("C:\\work\\app.env", "C:\\work\\sub\\notes.txt"):
+            return
+        if set(ntpath.splitdrive(path)[1]).isdisjoint('<>:"|?*'):
+            raise FileNotFoundError(errno.ENOENT, "Not found", path)
+        invalid = OSError(errno.EINVAL, "The filename syntax is incorrect", path)
+        invalid.winerror = 123  # type: ignore[attr-defined]
+        raise invalid
+
+    with monkeypatch.context() as windows:
+        windows.setattr(ntpath, "isdir", lambda path: path == "C:\\work")
+        windows.setattr(ca.os, "path", ntpath)
+        windows.setattr(ca.os, "lstat", lstat)
+        found = ca.mentioned_files(prompt, "C:\\work")
+    assert found == paths
 
 
 def test_a_report_only_hook_records_the_file_and_lets_it_through(ca: Any, folder: Path) -> None:
