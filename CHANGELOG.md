@@ -115,6 +115,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A p-value could be too small when scores were averaged over three runs.**
   Equal sums of thirds were not always counted as ties: 0.03 instead of 0.07 in
   one case.
+- **An LLM judge could hang on a long run of spaces**, in its model's reply or
+  behind a `<` in the answer being graded: 16,000 took up to four seconds, and
+  twice as many four times that. It now reads them once. A reply nested too deep to
+  read (`{"score": [[[[...`) is `unparseable`, where it raised a `RecursionError`.
 
 ### Security
 

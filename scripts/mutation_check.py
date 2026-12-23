@@ -75,6 +75,7 @@ _DEFENSE = "adapt_agent/adversarial/__init__.py"
 _TEXT = "adapt_agent/security/_text.py"
 _DEADLINE = "adapt_agent/security/_deadline.py"
 _CLASSIFIER = "adapt_agent/adversarial/classifier.py"
+_JUDGE = "adapt_agent/optimization/judge.py"
 _OBSERVER = "adapt_agent/observability/__init__.py"
 _OTEL = "adapt_agent/observability/otel.py"
 _PATCHES = "adapt_agent/patches/__init__.py"
@@ -185,6 +186,7 @@ _TESTS_OPTIMIZER_GATE = tests(
     "optimize_optimizers", "optimizer_significance", "cli_optimize", "optimization"
 )
 _TESTS_AGENT_RUNS = tests("agent_runs")
+_TESTS_JUDGE = tests("judge_reply_time", "optimize_judge")
 _TESTS_MODEL_ADDRESSES = tests("model_addresses")
 _TESTS_OPTIMIZER = tests(
     "eval_reporting",
@@ -1109,6 +1111,22 @@ MUTANTS: tuple[Mutant, ...] = (
         "return self.judge",
         "a separate proposer judge does the rewriting",
         tests=_TESTS_OPTIMIZER_GATE,
+    ),
+    Mutant(
+        "opt-judge-fence-spaces-given-back",
+        _JUDGE,
+        r"<\s*+/?\s*+(?:",
+        r"<\s*/?\s*(?:",
+        "spaces after a < in the text being judged are read once",
+        tests=_TESTS_JUDGE,
+    ),
+    Mutant(
+        "opt-judge-deep-reply-raises",
+        _JUDGE,
+        "        except (ValueError, RecursionError):\n            continue\n        verdict",
+        "        except ValueError:\n            continue\n        verdict",
+        "a reply nested too deep to read is a grading error like any other",
+        tests=_TESTS_JUDGE,
     ),
     Mutant(
         "opt-shared-judge-unflagged",
@@ -4674,7 +4692,7 @@ MUTANTS: tuple[Mutant, ...] = (
     ),
     Mutant(
         "opt-judge-nonfinite",
-        "adapt_agent/optimization/judge.py",
+        _JUDGE,
         '    if not math.isfinite(value):\n        return None, "non_finite"',
         '    if False:\n        return None, "non_finite"',
         "a NaN or inf judge score is rejected",

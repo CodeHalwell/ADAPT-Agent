@@ -1251,9 +1251,9 @@ _FENCE_LABELS = (
     "component",
     "current_tools",
 )
-#: Any spelling of a tag a model would read as one of the fences; see :func:`fence`.
+#: Any spelling of a tag a model would read as one of the fences, spaces read once; see :func:`fence`.
 _FENCE_TAG_RE = re.compile(
-    rf"<\s*/?\s*(?:{'|'.join(sorted(_FENCE_LABELS, key=len, reverse=True))})\b[^<>]*>",
+    rf"<\s*+/?\s*+(?:{'|'.join(sorted(_FENCE_LABELS, key=len, reverse=True))})\b[^<>]*>",
     re.IGNORECASE,
 )
 
@@ -1358,7 +1358,7 @@ def with_score_key(obj: Any) -> dict[str, Any] | None:
 
 
 #: What may follow a verdict object on its line: closing punctuation, a closing fence or tag.
-_VERDICT_TAIL_RE = re.compile(r"[ \t`.;,!)\]}\"']*(?:</[\w:-]+>)?[ \t`.;,!)\]}\"']*(?:\r?\n|\Z)")
+_VERDICT_TAIL_RE = re.compile(r"[ \t`.;,!)\]}\"']*+(?:</[\w:-]+>)?[ \t`.;,!)\]}\"']*+(?:\r?\n|\Z)")
 
 
 def verdict_objects(text: str) -> list[tuple[dict[str, Any], int]]:
@@ -1383,7 +1383,7 @@ def json_verdicts(text: str) -> list[tuple[dict[str, Any], int]]:
             continue
         try:
             obj, end = _JSON_DECODER.raw_decode(text, start)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         verdict = with_score_key(obj)
         if verdict is not None:
@@ -1473,12 +1473,12 @@ def first_number(text: str) -> float | None:
 _NUMBER = r"-?\d+(?:\.\d+)?"
 #: An explicit rating: ``score: 8``, ``Rating: 9/10``, ``final grade = 7 out of 10``.
 _LABELED_SCORE_RE = re.compile(
-    rf'"?\b(?:score|rating|grade)\b"?\s*(?:[:=]|\bis\b|\bof\b)?\s*({_NUMBER})'
-    rf"(?:\s*(?:/|\bout of\b)\s*(\d+(?:\.\d+)?))?",
+    rf'"?\b(?:score|rating|grade)\b"?\s*+(?:[:=]|\bis\b|\bof\b)?\s*+({_NUMBER})'
+    rf"(?:\s*+(?:/|\bout of\b)\s*+(\d+(?:\.\d+)?))?",
     re.IGNORECASE,
 )
 #: A bare number, optionally as a fraction: ``7``, ``7/10``, ``7 out of 10``.
-_BARE_SCORE_RE = re.compile(rf"({_NUMBER})(?:\s*(?:/|\bout of\b)\s*(\d+(?:\.\d+)?))?")
+_BARE_SCORE_RE = re.compile(rf"({_NUMBER})(?:\s*+(?:/|\bout of\b)\s*+(\d+(?:\.\d+)?))?")
 
 
 class _StatedScale(float):
@@ -1520,22 +1520,22 @@ def labeled_or_bare_score(text: str, scale: int) -> float | None:
     return value if 0.0 <= value <= scale else None
 
 
-_RATING = r"(?:(?:final\s+|overall\s+)?(?:score|rating|grade)\s*(?:[:=]|\bis\b)?\s*)"
-_FRACTION = r"(?:\s*(?:/|\bout of\b)\s*(\d+(?:\.\d+)?))"
+_RATING = r"(?:(?:final\s+|overall\s+)?(?:score|rating|grade)\s*+(?:[:=]|\bis\b)?\s*+)"
+_FRACTION = r"(?:\s*+(?:/|\bout of\b)\s*+(\d+(?:\.\d+)?))"
 
 #: A reply that is nothing but a rating: ``8``, ``8/10``, ``Score: 8 out of 10.``
 _STANDALONE_SCORE_RE = re.compile(
-    rf"\s*{_RATING}?({_NUMBER}){_FRACTION}?\s*\.?\s*\Z",
+    rf"\s*+{_RATING}?({_NUMBER}){_FRACTION}?\s*+\.?\s*+\Z",
     re.IGNORECASE,
 )
 #: A *line* that is a rating: inside a longer reply it needs a label or a denominator.
 _RATING_LINE_RE = re.compile(
-    rf"\s*(?:{_RATING}({_NUMBER}){_FRACTION}?|({_NUMBER}){_FRACTION})\s*\.?\s*\Z",
+    rf"\s*+(?:{_RATING}({_NUMBER}){_FRACTION}?|({_NUMBER}){_FRACTION})\s*+\.?\s*+\Z",
     re.IGNORECASE,
 )
 #: The same at the start of the first line, before a remark: ``8/10 - good answer``.
 _RATING_LEAD_RE = re.compile(
-    rf"\s*(?:{_RATING}({_NUMBER}){_FRACTION}?|({_NUMBER}){_FRACTION})\s*(?:[-:;,(]|\.\s|\u2013|\u2014)",
+    rf"\s*+(?:{_RATING}({_NUMBER}){_FRACTION}?|({_NUMBER}){_FRACTION})\s*+(?:[-:;,(]|\.\s|\u2013|\u2014)",
     re.IGNORECASE,
 )
 #: Markdown decoration around a rating: ``**Score: 8/10**``, ``## Score``, `` `8` ``.
