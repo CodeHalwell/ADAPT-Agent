@@ -87,6 +87,7 @@ _HARNESS_MCP = "adapt_agent/harness/mcp.py"
 _HARNESS_TOOLS = "adapt_agent/harness/tools.py"
 _HARNESS_ROUTING = "adapt_agent/harness/routing.py"
 _HARNESS_ROLLOUT = "adapt_agent/harness/rollout.py"
+_HARNESS_POLICY = "adapt_agent/harness/policy.py"
 _HARNESS_REWARDS = "adapt_agent/harness/rewards.py"
 _HARNESS_COLLECTING = "adapt_agent/harness/collecting.py"
 _HARNESS_COMPARING = "adapt_agent/harness/comparing.py"
@@ -234,6 +235,7 @@ _TESTS_HARNESS_ROUTING = tests("harness_routing")
 _TESTS_HARNESS_ROUTING_AND_OUTPUT = tests("harness_routing", "harness_output")
 _TESTS_HARNESS_DECISIONS = tests("harness_decisions")
 _TESTS_HARNESS_ROLLOUT = tests("harness_rollout")
+_TESTS_CONTROL_TOKENS = tests("harness_control_tokens")
 _TESTS_HARNESS_REWARDS = tests("harness_rewards")
 _TESTS_HARNESS_COMPARING = tests("harness_comparing")
 _TESTS_COST_OBJECTIVE = tests("optimize_cost_objective")
@@ -3046,6 +3048,126 @@ MUTANTS: tuple[Mutant, ...] = (
         '{"name": name, "description": entry.description}, build, False)',
         "a dotfetch skill's name and description pass the input check before the prompt has them",
         tests=_TESTS_HARNESS_DOTFETCH,
+    ),
+    Mutant(
+        "harness-policy-control-token-stays",
+        _HARNESS_POLICY,
+        '        return starts.sub(r"\\g<0> ", value)\n',
+        "        return value\n",
+        "a control token that a message spells out does not reach the model as one",
+        tests=_TESTS_CONTROL_TOKENS,
+    ),
+    Mutant(
+        "harness-policy-space-before-the-token",
+        _HARNESS_POLICY,
+        'starts.sub(r"\\g<0> ", value)',
+        'starts.sub(r" \\g<0>", value)',
+        "the space goes inside the control token, or it would still be one",
+        tests=_TESTS_CONTROL_TOKENS,
+    ),
+    Mutant(
+        "harness-policy-names-in-a-schema-stay",
+        _HARNESS_POLICY,
+        "        return {as_name(key, starts): as_text(item, starts) for key, item in value.items()}\n",
+        "        return {key: as_text(item, starts) for key, item in value.items()}\n",
+        "a server can write a control token in the name of a parameter as well",
+        tests=_TESTS_CONTROL_TOKENS,
+    ),
+    Mutant(
+        "harness-policy-values-in-a-list-stay",
+        _HARNESS_POLICY,
+        "    if isinstance(value, (list, tuple)):\n        return [as_text(",
+        "    if isinstance(value, tuple):\n        return [as_text(",
+        "a server can write a control token in the values a parameter may have",
+        tests=_TESTS_CONTROL_TOKENS,
+    ),
+    Mutant(
+        "harness-policy-a-field-of-a-block-stays",
+        _HARNESS_POLICY,
+        "for f in dataclasses.fields(record)}",
+        "for f in dataclasses.fields(record)[1:]}",
+        "every field of a block or a tool is read, a call's id and name too",
+        tests=_TESTS_CONTROL_TOKENS,
+    ),
+    Mutant(
+        "harness-policy-name-without-its-brackets",
+        _HARNESS_POLICY,
+        'as_text(f"<{name}>", starts)[1:-1]',
+        "as_text(name, starts)",
+        "a format that writes <key> cannot make a control token of a server's |im_end|",
+        tests=_TESTS_CONTROL_TOKENS,
+    ),
+    Mutant(
+        "harness-policy-made-up-name-stays",
+        _HARNESS_POLICY,
+        '    if "name" in fields:\n',
+        "    if False:\n",
+        "nor of the name of a tool that the model made up",
+        tests=_TESTS_CONTROL_TOKENS,
+    ),
+    Mutant(
+        "harness-policy-ordinary-name-changed",
+        _HARNESS_POLICY,
+        ' or re.fullmatch(r"[\\w-]+", name):\n',
+        ":\n",
+        "a tool or a parameter called think keeps its name",
+        tests=_TESTS_CONTROL_TOKENS,
+    ),
+    Mutant(
+        "harness-policy-user-keeps-the-models-tags",
+        _HARNESS_POLICY,
+        'marks.every if message.role == "user" else marks.outside',
+        "marks.outside",
+        "a page cannot write the model's reasoning or its tool calls",
+        tests=_TESTS_CONTROL_TOKENS,
+    ),
+    Mutant(
+        "harness-policy-model-loses-its-tags",
+        _HARNESS_POLICY,
+        'marks.every if message.role == "user" else marks.outside',
+        "marks.every",
+        "what the model sampled goes back as it was, or a run is no longer one sequence",
+        tests=_TESTS_CONTROL_TOKENS,
+    ),
+    Mutant(
+        "harness-policy-token-in-two-texts",
+        _HARNESS_POLICY,
+        "        if starts.search(whole):\n",
+        "        if False:\n",
+        "the texts of a reply are joined in the prompt, so they are read as one",
+        tests=_TESTS_CONTROL_TOKENS,
+    ),
+    Mutant(
+        "harness-policy-question-joined",
+        _HARNESS_POLICY,
+        '    if message.role == "assistant":\n',
+        "    if True:\n",
+        "a tool's result stays in front of the question that came with it",
+        tests=_TESTS_CONTROL_TOKENS,
+    ),
+    Mutant(
+        "harness-policy-token-of-one-character",
+        _HARNESS_POLICY,
+        "for word in words if len(word) > 1",
+        "for word in words if word",
+        "a token of one character is left alone: a space would change the text and not the token",
+        tests=_TESTS_CONTROL_TOKENS,
+    ),
+    Mutant(
+        "harness-policy-token-of-white-space",
+        _HARNESS_POLICY,
+        "    words = {token.strip() for token in tokens}\n",
+        "    words = set(tokens)\n",
+        "a token of empty lines does not put a space in every page that has one",
+        tests=_TESTS_CONTROL_TOKENS,
+    ),
+    Mutant(
+        "harness-policy-no-tokens-is-any-text",
+        _HARNESS_POLICY,
+        "{'|'.join(options) or '(?!)'}",
+        "{'|'.join(options)}",
+        "a model with no control tokens reads every text as it was written",
+        tests=_TESTS_CONTROL_TOKENS,
     ),
     Mutant(
         "harness-checkpoint-description-verdict-refused",

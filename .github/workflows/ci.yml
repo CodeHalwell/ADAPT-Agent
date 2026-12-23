@@ -178,7 +178,7 @@ jobs:
       - name: Train on a stand-in for Tinker
         run: |
           python -c "import adapt_agent.harness.tinker"
-          pytest --no-cov -rs tests/test_harness_tinker.py
+          pytest --no-cov -rs tests/test_harness_tinker.py tests/test_harness_tinker_turns.py
 
   # Known vulnerabilities in what `pip install adapt-agent` pulls in. Only the
   # runtime dependencies are audited: an advisory against a lint tool is not a

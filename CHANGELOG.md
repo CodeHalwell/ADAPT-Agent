@@ -57,6 +57,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   schema, nor a result against its output schema, so a result that breaks that
   schema now reaches the model where the call used to fail. The gate screens it
   first, as before.
+- **A model on Tinker no longer gets a control token from a question or a tool's
+  result** (see *Security*). If your tasks use one on purpose, such as GLM's
+  `/nothink`, choose a renderer that does the same.
 
 ### Added
 
@@ -193,6 +196,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the check of a call stops after a second and refuses it. If you give
   `MCPServer(connect=...)` an `mcp.Client` of your own, make it with
   `validate_tool_results=False` (SDK 2.4 or later).
+- **A web page could write a turn in the prompt of a model on Tinker.** Most of the
+  cookbook's renderers encode a message's text together with the tokens that mark
+  its turn. A tool's result that spelled out `<|im_end|>` and `<|im_start|>user`
+  therefore ended its own turn and went on as the user, in training as well. A
+  question, a tool's description or schema, and text the model itself had copied
+  could do the same. A control token that a message spells out now gets a space,
+  and the model reads `< |im_end|>`. A prompt without one has the same tokens as
+  before. Qwen4 and Inkling were not affected.
 - **The detector missed a role marker behind some nested CSS.** A `display: block`
   after a nested rule, straight inside an `@media` nested in a rule, or in a rule
   that never closes was often not counted, so a `SYSTEM:` that a browser shows at

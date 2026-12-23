@@ -22,6 +22,9 @@ It is not imported by ``adapt_agent.harness``, as it brings in PyTorch.
   Qwen3.5, ``qwen3_5_preserve_thinking``). One that drops it writes the history
   differently on every call, so every call is trained on by itself, at about
   twice the price.
+- **A control token in a text gets a space.** Where a message spells out
+  ``<|im_end|>``, the model reads ``< |im_end|>``, so that a web page cannot end
+  its own turn and write the next.
 - **A run with no reward is left out** and reported as a rollout error. When
   every run of a task goes that way, training stops, unless the cookbook's
   ``catch_group_errors=True`` says to carry on: a broken world would
@@ -88,7 +91,16 @@ from adapt_agent.harness.collecting import (
     checked_tasks,
     require_trainable,
 )
-from adapt_agent.harness.policy import Sample, SampledPolicy, wants_text
+from adapt_agent.harness.policy import (
+    ControlTokens,
+    Sample,
+    SampledPolicy,
+    as_text,
+    plain,
+    plain_message,
+    starts_of,
+    wants_text,
+)
 from adapt_agent.harness.rewards import Reward
 from adapt_agent.harness.rollout import SampledCall
 from adapt_agent.harness.testing import ScriptedProvider
@@ -103,13 +115,15 @@ def cookbook_policy(
 ) -> SampledPolicy:
     """The model behind a cookbook ``completer``, as an agent's ``model``."""
     stop = renderer.get_stop_sequences()
+    marks = control_tokens(renderer)
 
     def render(
         system: str | None, messages: Sequence[Message], tools: Sequence[ToolSpec]
     ) -> list[int]:
-        history = [part for message in messages for part in to_cookbook(message)]
-        prompt = renderer.build_generation_prompt([*opening(renderer, system, tools), *history])
-        ids: list[int] = prompt.to_ints()
+        offered = [plain(tool, marks.every) for tool in tools]
+        start = opening(renderer, as_text(system, marks.outside), offered)
+        history = [part for each in messages for part in to_cookbook(plain_message(each, marks))]
+        ids: list[int] = renderer.build_generation_prompt([*start, *history]).to_ints()
         return ids
 
     async def sample(prompt: Sequence[int], max_tokens: int | None) -> Sample:
@@ -164,6 +178,43 @@ def hosted_policy(
 def renderer_for(model_name: str, renderer_name: str) -> renderers.Renderer:
     tokenizer = tokenizer_utils.get_tokenizer(model_name)
     return renderers.get_renderer(renderer_name, tokenizer, model_name=model_name)
+
+
+# -- text that spells out a control token ------------------------------------------------
+
+#: The tags a model puts its reasoning in.
+_REASONING = ("<think>", "</think>")
+
+
+def control_tokens(renderer: renderers.Renderer) -> ControlTokens:
+    """The control tokens of ``renderer``'s model.
+
+    Most renderers join a message's text to the tokens that start and end its
+    turn, and encode the two as one string. A web page that spells out
+    ``<|im_end|>`` and ``<|im_start|>`` would then end the turn it is in and
+    write the next, as the user or as the model.
+    """
+    # The cookbook's own tokenizers have no such list, and read all text as plain text.
+    added = getattr(renderer.tokenizer, "added_tokens_decoder", {})
+    every = {id: token.content for id, token in added.items()}
+    call = renderers.ToolCall.FunctionBody(name="x", arguments='{"x": "x"}')
+    try:
+        in_a_call = used(renderer, tool_calls=[renderers.ToolCall(id="x", function=call)])
+    except Exception:  # noqa: BLE001 - a renderer that cannot write a tool call
+        in_a_call = set()
+    in_a_call -= {*used(renderer), *renderer.get_stop_sequences()}
+    own = {*_REASONING, *(every[id] for id in in_a_call if id in every)}
+    return ControlTokens(starts_of(every.values()), starts_of(set(every.values()) - own))
+
+
+def used(renderer: renderers.Renderer, **said: Any) -> set[Any]:
+    """The tokens of a short chat in which the model said ``said``."""
+    asked = {"role": "user", "content": "x"}
+    chat: list[Any] = [asked, {"role": "assistant", "content": "x", **said}, asked]
+    return set(renderer.build_generation_prompt(chat).to_ints())
+
+
+# -- messages, as the cookbook has them --------------------------------------------------
 
 
 def opening(
