@@ -108,14 +108,14 @@ def test_a_cheaper_model_that_answers_as_well_is_applied() -> None:
     assert result.p_value == pytest.approx(0.98**ENOUGH)
     assert result.cost_p_value is not None and result.cost_p_value < 1e-9
     assert state["model"] == "small" and result.best_config == {"model": "small"}
-    assert (result.baseline_cost, result.best_cost) == (0.010, 0.001)
+    assert (result.baseline_cost, result.best_cost) == pytest.approx((0.010, 0.001))
     assert (result.objective, result.margin, result.min_detectable_effect) == ("cost", 0.02, None)
     assert "cost=$0.01 -> $0.001 (-90%)" in str(result)
     record = result.to_dict()
-    assert (record["objective"], record["best_cost"]) == ("cost", 0.001)
+    assert (record["objective"], record["best_cost"]) == ("cost", result.best_cost)
     assert record["cost_p_value"] == result.cost_p_value
     tried = {trial.config.get("model"): trial.cost_usd for trial in result.history}
-    assert tried["small"] == 0.001 and tried["big"] == 0.010
+    assert (tried["big"], tried["small"]) == (result.baseline_cost, result.best_cost)
 
 
 def test_a_score_search_would_not_take_it_and_says_nothing_of_cost() -> None:
