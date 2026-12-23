@@ -255,7 +255,7 @@ _TESTS_PROVIDER_CONTRACTS = tests("provider_sdk_contracts", "optimize_providers"
 _TESTS_LANGGRAPH = binding_tests("langgraph")
 _TESTS_LANGGRAPH_APPROVALS = tests("langgraph_approvals_stubbed")
 _TESTS_CREWAI = binding_tests("crewai")
-_TESTS_OPENAI = binding_tests("openai_agents", "openai_hooks_stubbed")
+_TESTS_OPENAI = binding_tests("openai_agents", "openai_hooks_stubbed", "openai_every_call_stubbed")
 _TESTS_ADK = binding_tests("google_adk")
 _TESTS_MAF = binding_tests("agent_framework")
 _BINDING_TESTS = {
@@ -4481,6 +4481,66 @@ MUTANTS: tuple[Mutant, ...] = (
         "threats = filter_gate.scan_input(items)",
         "threats = []",
         "the OpenAI model-input filter screens every model call",
+        tests=_TESTS_OPENAI,
+    ),
+    Mutant(
+        "hook-openai-call-any-type",
+        "adapt_agent/integrations/openai_agents.py",
+        "        if is_governed_tool(tool, result=False, controls=self.controls):\n"
+        "            return\n",
+        "        if not isinstance(tool, self.agents.FunctionTool) or is_governed_tool(\n"
+        "            tool, result=False, controls=self.controls\n"
+        "        ):\n"
+        "            return\n",
+        "a tool that an OpenAI sandbox agent makes for the run is judged, whatever its type",
+        tests=_TESTS_OPENAI,
+    ),
+    Mutant(
+        "hook-openai-call-always-approved",
+        "adapt_agent/integrations/openai_agents.py",
+        "        if decision.resolve(approvals_supported=self.approvals and answered) == BLOCK:",
+        "        if False:",
+        "an OpenAI shell, patch or custom tool stays under the gate after 'always approve'",
+        tests=_TESTS_OPENAI,
+    ),
+    Mutant(
+        "hook-openai-call-changed-state",
+        "adapt_agent/integrations/openai_agents.py",
+        "if state is None or not same_state(state, tool_state(call.context)):",
+        "if state is None:",
+        "an earlier verdict on an OpenAI call is not reused once the state has changed",
+        tests=_TESTS_OPENAI,
+    ),
+    Mutant(
+        "hook-openai-call-raise-mode",
+        "adapt_agent/integrations/openai_agents.py",
+        "        if refused:\n            raise_if_refused(refused.pop())\n",
+        "",
+        "in 'raise' mode, a call refused where the OpenAI tool runs ends the run",
+        tests=_TESTS_OPENAI,
+    ),
+    Mutant(
+        "hook-openai-call-patch-operations",
+        "adapt_agent/integrations/openai_agents.py",
+        "            return list(read(arguments)) or [arguments]\n",
+        "            return [arguments]\n",
+        "a rule sees the path of each file an OpenAI sandbox patch touches",
+        tests=_TESTS_OPENAI,
+    ),
+    Mutant(
+        "hook-openai-call-run-context",
+        "adapt_agent/integrations/openai_agents.py",
+        " if f.name not in _NOT_ARGUMENTS]",
+        "]",
+        "an OpenAI patch is judged without the application's run context",
+        tests=_TESTS_OPENAI,
+    ),
+    Mutant(
+        "hook-openai-call-unanswered",
+        "adapt_agent/integrations/openai_agents.py",
+        "answered = not call.id or is_approved(context, tool_name, call.id)",
+        "answered = True",
+        "an OpenAI call that needs approval only by the time it runs is refused",
         tests=_TESTS_OPENAI,
     ),
     Mutant(

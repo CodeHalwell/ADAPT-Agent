@@ -24,6 +24,8 @@ Each tool call / result     ``ToolInputGuardrail`` / ``ToolOutputGuardrail`` on
                             (:func:`govern_tools`, :func:`governance_tool_guardrails`)
 "Ask" decisions             the SDK's ``needs_approval`` -> ``RunResult.interruptions``
                             -> ``RunState.approve``/``reject`` -> resume
+A tool made for one run     ``AgentHooks.on_tool_start``, installed by
+(``SandboxAgent``)          :func:`govern_tools`
 Every model call, every     ``RunHooks.on_llm_start`` / ``on_agent_end`` passed to
 agent (handoffs included)   ``Runner.run(hooks=...)`` (:func:`governance_run_hooks`)
 Model input, centrally,     ``RunConfig.call_model_input_filter``
@@ -64,7 +66,8 @@ after the call. ``ComputerTool`` and ``LocalShellTool`` have no per-call
 approval or guardrail seam either. Their *results* still reach the next model
 call through ``on_llm_start``, so the hooks screen them there, and the hooks'
 ``on_tool_start`` applies a :class:`~adapt_agent.core.ToolPolicy` to the local
-ones by name; :func:`govern_tools` warns about each such tool it meets.
+ones by name; :func:`govern_tools` warns about each such tool it meets. The
+agents that a sandbox's ``Memory`` capability runs by itself are out of reach.
 """
 
 from __future__ import annotations
@@ -72,6 +75,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+import functools
 import inspect
 import json
 import threading
@@ -128,6 +132,9 @@ _TOOL_VIOLATION_MODES = (REFUSE, RAISE)
 #: ``governance_model_input_filter(on_violation=...)`` values.
 REDACT = "redact"
 _FILTER_VIOLATION_MODES = (RAISE, REDACT)
+
+#: Fields of an ``apply_patch`` operation that the model did not write.
+_NOT_ARGUMENTS = ("ctx_wrapper", "call_id")
 
 #: Observer operation labels.
 _OP_TOOL_CALL = "openai_agents.tool_call"
@@ -333,8 +340,25 @@ def parse_arguments(raw: Any) -> Any:
         except ValueError:
             return raw
     if dataclasses.is_dataclass(raw) and not isinstance(raw, type):
-        return dataclasses.asdict(raw)
+        # A patch operation also holds the run's context, which is the application's, and an id.
+        names = [f.name for f in dataclasses.fields(raw) if f.name not in _NOT_ARGUMENTS]
+        return {name: getattr(raw, name) for name in names}
     return raw
+
+
+def call_payloads(tool: Any, arguments: Any) -> list[Any]:
+    """What a call asks ``tool`` to do, each part to be judged on its own.
+
+    A sandbox's patch arrives as one text. Read as the tool will read it, a rule
+    can look at the ``tool['arguments']['path']`` of each file it touches.
+    """
+    read = getattr(tool, "parse_custom_input", None)
+    if callable(read) and isinstance(arguments, str):
+        try:
+            return list(read(arguments)) or [arguments]
+        except Exception:  # not a patch, as the tool itself will tell the model
+            return [arguments]
+    return [arguments]
 
 
 def tool_state(context: Any) -> dict[str, Any]:
@@ -490,6 +514,18 @@ def gate_can_ask(gate: GovernanceGate, tool_name: str) -> bool:
 # -- tool governance ------------------------------------------------------------
 
 
+@dataclasses.dataclass
+class _Call:
+    """One call to a shell, apply_patch or custom tool, as the tool itself is given it.
+
+    ``id`` is empty where an older SDK does not tell an editor which call it is.
+    """
+
+    context: Any
+    id: str
+    payloads: list[Any]
+
+
 class _ToolGovernor:
     """One gate's tool-call governance, expressed in the SDK's tool callbacks.
 
@@ -506,6 +542,11 @@ class _ToolGovernor:
     match: an entry left behind by an abandoned run cannot answer for a later
     one whose session state has changed. ``_asked`` holds the calls
     ``needs_approval`` sent for approval and not yet seen approved.
+
+    ``_passed`` does the same for shell, apply_patch and custom tools: the calls
+    their ``needs_approval`` did not block, which need not be judged again where
+    the tool runs. ``refused`` holds, per run, what was refused there in
+    ``"raise"`` mode, for the agent's hooks to abort on.
     """
 
     def __init__(
@@ -526,6 +567,8 @@ class _ToolGovernor:
         self.screen_results = screen_results
         self._decisions: _Bounded = _Bounded()
         self._asked: _Bounded = _Bounded()
+        self._passed: _Bounded = _Bounded()
+        self.refused: RunScoped[list[ToolDecision]] = RunScoped(list)
 
     # -- the gate, traced ------------------------------------------------------
 
@@ -672,7 +715,8 @@ class _ToolGovernor:
         ``on_approval`` with the gate's reason: the call never runs and no human
         is asked. An "ask" is left for a human (or the app's own
         ``on_approval``). ``on_tool_violation="raise"`` raises from
-        ``on_approval``, which aborts the run.
+        ``on_approval``, which aborts the run. The SDK does not always call the
+        pair, so :meth:`checked` judges what it has not seen.
 
         The pair shares a store of this tool's decisions keyed by call id
         alone: the approval item handed to ``on_approval`` does not carry the
@@ -690,6 +734,8 @@ class _ToolGovernor:
             own = await setting_value(original_needs, run_context, payload, call_id)
             decision = self.call_decision(tool_name, payload, run_context)
             decisions[call_id] = decision
+            if not decision.blocked:
+                self._passed[call_key(tool_name, call_id, payload)] = tool_state(run_context)
             return own or not decision.allowed
 
         async def on_approval(run_context: Any, approval_item: Any) -> Any:
@@ -709,6 +755,39 @@ class _ToolGovernor:
         needs_approval.__adapt_agent_original__ = original_needs  # type: ignore[attr-defined]
         on_approval.__adapt_agent_original__ = original_on_approval  # type: ignore[attr-defined]
         return mark(needs_approval, self.controls), mark(on_approval, self.controls)
+
+    def checked(self, tool_name: str, run: Any, read: Callable[..., _Call]) -> Any:
+        """``run``, which does a shell, apply_patch or custom call, for calls the gate allows.
+
+        The approval callbacks cannot decide alone. The SDK calls neither once a
+        person has chosen "always approve" for the tool, nor for the rest of a
+        patch once one of its operations needs approval. ``read`` finds the call
+        in ``run``'s arguments. A refusal is raised, and the SDK hands it to the
+        model as the tool's error.
+        """
+        original = getattr(run, "__adapt_agent_original__", run)
+
+        async def checked(*args: Any) -> Any:
+            call = read(*args)
+            for payload in call.payloads:
+                state = self._passed.pop(call_key(tool_name, call.id, payload), None)
+                if state is None or not same_state(state, tool_state(call.context)):
+                    await self._judge_where_it_runs(tool_name, payload, call)
+            return await maybe_await(original(*args))
+
+        checked.__adapt_agent_original__ = original  # type: ignore[attr-defined]
+        return mark(checked, self.controls)
+
+    async def _judge_where_it_runs(self, tool_name: str, payload: Any, call: _Call) -> None:
+        """Raise unless the call may run: nobody can be asked about it any more."""
+        context = call.context
+        decision = await asyncio.to_thread(self.call_decision, tool_name, payload, context)
+        # Without an id there is no answer to look up; but the SDK runs no call that waits for one.
+        answered = not call.id or is_approved(context, tool_name, call.id)
+        if decision.resolve(approvals_supported=self.approvals and answered) == BLOCK:
+            if self.on_tool_violation == RAISE:
+                self.refused.for_run(context).append(decision)
+            raise SecurityBlockedError(decision.reason, list(decision.threats))
 
     def _rejection(self, decision: ToolDecision) -> dict[str, Any] | None:
         """An approval callback's refusal of ``decision``, or ``None`` to let it go on.
@@ -842,6 +921,37 @@ def tool_gate(
         max_scan_seconds=max_scan_seconds,
         observer=observer,
     )
+
+
+def shell_call(request: Any) -> _Call:
+    """The call in the argument of ``ShellTool.executor``."""
+    return _Call(request.ctx_wrapper, request.data.call_id, [request.data.action])
+
+
+def patch_call(operation: Any) -> _Call:
+    """The call in the argument of an ``ApplyPatchEditor`` method."""
+    return _Call(operation.ctx_wrapper, getattr(operation, "call_id", None) or "", [operation])
+
+
+def custom_call(tool: Any, context: Any, text: str) -> _Call:
+    """The call in the arguments of ``tool.on_invoke_tool``, a ``CustomTool``'s."""
+    return _Call(context, tool_call_id(context) or "", call_payloads(tool, text))
+
+
+class _CheckedEditor:
+    """An ``ApplyPatchEditor`` whose operations the gate judges as they are carried out."""
+
+    def __init__(self, governor: _ToolGovernor, tool_name: str, editor: Any) -> None:
+        editor = getattr(editor, "__adapt_agent_original__", editor)
+        self.__adapt_agent_original__ = editor
+        for name in ("create_file", "update_file", "delete_file"):
+            setattr(self, name, governor.checked(tool_name, getattr(editor, name), patch_call))
+
+    def __getattr__(self, name: str) -> Any:
+        """Whatever else the application's own editor has."""
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(self.__adapt_agent_original__, name)
 
 
 class _Owners:
@@ -1088,7 +1198,9 @@ def govern_tools(
     gate then fails closed). Give each agent its own tool object if they need
     independent policies. A shell, apply_patch, custom or hosted MCP tool
     carries one gate only; governing a shared one again under other controls
-    replaces the first and says so in a ``RuntimeWarning``. An agent's
+    replaces the first and says so in a ``RuntimeWarning`` (the first agent's
+    hooks still judge what they can of a shell, apply_patch or custom call as it
+    starts, and a block there raises). An agent's
     **handoffs** are not edited in place: the agent gets a new ``handoffs``
     list holding governed copies, because ``Agent.clone()`` shares that list
     and one ``Handoff`` is often given to several agents.
@@ -1107,10 +1219,13 @@ def govern_tools(
       gate judges it in ``on_llm_end`` and a block raises
       :class:`~adapt_agent.exceptions.SecurityBlockedError`. From the next
       turn it is a governed copy like any other.
-    * a function tool that reaches execution without this call's guardrail (an
-      MCP server added mid-run, whose tools were listed before it was
-      governed) is judged in ``on_tool_start`` / ``on_tool_end``; a block, or
-      an ask nobody approved, raises.
+    * a tool that reaches execution without this call's callbacks is judged in
+      ``on_tool_start``, and a function tool's result in ``on_tool_end``; a
+      block, or an ask nobody approved, raises. That is so for an MCP server
+      added mid-run, whose tools were listed before it was governed, and for the
+      tools that the capabilities of a ``SandboxAgent`` make for each run. To
+      have the model told instead, call :func:`govern_tools` on those tools in
+      the capability's ``configure_tools``.
 
     Replacing ``agent.hooks`` afterwards removes this; so does building a new
     agent with ``dataclasses.replace(agent, hooks=None)``.
@@ -1130,12 +1245,16 @@ def govern_tools(
     * ``ShellTool``, ``ApplyPatchTool``, ``CustomTool``: no guardrail seam, so
       ``needs_approval`` + ``on_approval`` -- a block is auto-rejected with the
       gate's reason (or raises, in ``"raise"`` mode); an ask waits for a human.
+      A call the SDK did not ask about, because a person had chosen "always
+      approve", is judged where it runs: ``executor``, ``editor`` or
+      ``on_invoke_tool`` is wrapped too.
     * ``HostedMCPTool``: its ``on_approval_request`` is wrapped so the gate
       decides first. Without one, OpenAI runs the call server-side with no
       client seam.
     * Anything else (hosted search / code / image tools, ``ComputerTool``,
       ``LocalShellTool``) has no per-call seam; a ``RuntimeWarning`` names each
-      one, and :func:`governance_run_hooks` covers what it can of them.
+      one, and :func:`governance_run_hooks` covers what it can of them. The tool
+      policy applies to the last two by name, as they start.
 
     Args:
         target: What to govern (see above).
@@ -1299,9 +1418,17 @@ class _GovernPass:
             self._note_seamless(tool)
             return
         self._note_regoverned(tool, tool.on_approval)
-        tool.needs_approval, tool.on_approval = self.governor.approval_pair(
-            tool_name(tool), tool.needs_approval, tool.on_approval
+        governor, name = self.governor, tool_name(tool)
+        tool.needs_approval, tool.on_approval = governor.approval_pair(
+            name, tool.needs_approval, tool.on_approval
         )
+        if getattr(tool, "on_invoke_tool", None) is not None:
+            read = functools.partial(custom_call, tool)
+            tool.on_invoke_tool = governor.checked(name, tool.on_invoke_tool, read)
+        elif getattr(tool, "executor", None) is not None:
+            tool.executor = governor.checked(name, tool.executor, shell_call)
+        elif getattr(tool, "editor", None) is not None:
+            tool.editor = _CheckedEditor(governor, name, tool.editor)
 
     def _attach_guardrails(self, obj: Any, owner: Any) -> None:
         for attr in self._GUARDRAIL_ATTRS:
@@ -1387,9 +1514,10 @@ class _LateAdditions:
     own ``AgentHooks``, so that is where the lists are read again.
 
     What it cannot wrap in time it judges itself: a handoff taken on the turn
-    it was added (:meth:`judge_late_handoffs`), and a function tool that
-    reaches execution without the guardrail -- an MCP server's, listed before
-    the server was governed (:meth:`tool_start`, :meth:`tool_end`).
+    it was added (:meth:`judge_late_handoffs`), and a tool that reaches
+    execution without this module's callbacks -- an MCP server's, listed before
+    the server was governed, or one that a ``SandboxAgent`` made for the run
+    (:meth:`tool_start`, :meth:`tool_end`).
     """
 
     def __init__(self, agents: Any, governor: _ToolGovernor) -> None:
@@ -1463,22 +1591,24 @@ class _LateAdditions:
             decision = traced_decision(self.governor.observer, gate.agent_id, _OP_HANDOFF, judge)
             raise_if_refused(decision)
 
-    def _unguarded(self, tool: Any, *, result: bool) -> bool:
-        return isinstance(tool, self.agents.FunctionTool) and not is_governed_tool(
-            tool, result=result, controls=self.controls
-        )
-
     async def tool_start(self, context: Any, tool: Any) -> None:
-        if not self._unguarded(tool, result=False):
+        """Judge a call to any tool, of whatever type, that has no callback of ours."""
+        if is_governed_tool(tool, result=False, controls=self.controls):
             return
-        arguments = getattr(context, "tool_arguments", None)
-        decision = await asyncio.to_thread(
-            self.governor.call_decision, tool_name(tool), arguments, context
-        )
-        raise_unless_approved(decision, context, tool_name(tool))
+        name = tool_name(tool)
+        for payload in call_payloads(tool, getattr(context, "tool_arguments", None)):
+            decision = await asyncio.to_thread(self.governor.call_decision, name, payload, context)
+            raise_unless_approved(decision, context, name)
 
     async def tool_end(self, context: Any, tool: Any, result: Any) -> None:
-        if not (self.governor.screen_results and self._unguarded(tool, result=True)):
+        refused = self.governor.refused.for_run(context)
+        if refused:
+            raise_if_refused(refused.pop())
+        if (
+            not self.governor.screen_results
+            or not isinstance(tool, self.agents.FunctionTool)
+            or is_governed_tool(tool, result=True, controls=self.controls)
+        ):
             return
         decision = await asyncio.to_thread(
             self.governor.result_decision, tool_name(tool), result, context
@@ -1634,17 +1764,13 @@ class _HookGovernance:
             tool, result=False, controls=self.controls
         ):
             return
-        name = tool_name(tool)
-        arguments = getattr(context, "tool_arguments", None)
-        decision = traced_decision(
-            self.observer,
-            self.gate.agent_id,
-            _OP_TOOL_CALL,
-            lambda: self.gate.check_tool_call(
-                name, parse_arguments(arguments), state=tool_state(context)
-            ),
-        )
-        raise_unless_approved(decision, context, name)
+        name, state = tool_name(tool), tool_state(context)
+        for payload in call_payloads(tool, getattr(context, "tool_arguments", None)):
+            judge = functools.partial(
+                self.gate.check_tool_call, name, parse_arguments(payload), state=state
+            )
+            decision = traced_decision(self.observer, self.gate.agent_id, _OP_TOOL_CALL, judge)
+            raise_unless_approved(decision, context, name)
 
     def tool_end(self, context: Any, tool: Any, result: Any) -> None:
         """Abort before a poisoned result from an ungoverned tool reaches the model."""

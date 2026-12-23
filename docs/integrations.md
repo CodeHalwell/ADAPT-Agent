@@ -310,7 +310,7 @@ leave the capability off the agent, using the framework's own configuration.
 | LangGraph (`governance_middleware`) | **Yes** — every model call; not the system prompt | **Yes** — every model response | **Yes** — policy, arguments, tool-scoped rules | **Partly** — content yes; `ToolMessage.artifact` no | **No** — a provider's server-side tool never reaches the `ToolNode` (pinned by a test); do not bind one | **Partly** — `screen_stream=True` holds each message; off by default, and tokens then precede a block | **Partly** — middleware is per agent; add `governance_callback_handler()` for the whole run (abort-only) |
 | Pydantic AI (`governance_capability`) | **Yes** — prompt, history, tool returns; not instructions | **Yes** — text, thinking, structured output | **Yes** — policy, arguments, tool-scoped rules | **Yes** — local, MCP and deferred results | **Partly** — offered only if the `ToolPolicy` allows the name; arguments unseen, return screened after the model read it | **Yes** — `buffer_streams=True` (default) holds the response | **Partly** — a delegate agent's run does not inherit the capability; give it one |
 | CrewAI (`governance_hooks`) | **Yes** — kickoff inputs and every model call | **Yes** — every model response and task output | **Yes** — policy, arguments, tool-scoped rules | **Yes** — replaced or raised | **No** — a tool the model provider runs has no CrewAI hook (reasoned from CrewAI's hook surface; unverified by a test); do not configure one | **Partly** — chunks cannot be held; `CrewAIAdapter` drains the stream before returning | **Partly** — every crew, agent and flow inside the `with` block; A2A delegation is not hooked |
-| OpenAI Agents SDK (`govern_tools` + `governance_run_hooks`) | **Yes** — every agent's model call, with the run hooks; `governance_guardrails` alone covers the entry agent | **Partly** — the final answer (output guardrail); each response as input to the next call; `govern_stream` for streams | **Partly** — function and MCP tools fully; `ComputerTool` and `LocalShellTool` by name only | **Partly** — function and MCP results replaced or raised; shell, apply-patch, custom and computer results can only abort | **No** — web search, file search, code interpreter, image generation and hosted MCP run at OpenAI; `govern_tools` warns; leave them off the agent | **Partly** — `govern_stream()` / `run_streamed` hold each response; a bare streamed run is fail-open | **Partly** — handoff targets and agents-as-tools are governed by `govern_tools`; a nested `as_tool` run does not inherit run hooks |
+| OpenAI Agents SDK (`govern_tools` + `governance_run_hooks`) | **Yes** — every agent's model call, with the run hooks; `governance_guardrails` alone covers the entry agent | **Partly** — the final answer (output guardrail); each response as input to the next call; `govern_stream` for streams | **Partly** — function, MCP, shell, patch and custom tools fully; a `SandboxAgent`'s own tools as they start, so a block ends the run; `ComputerTool` and `LocalShellTool` by name only | **Partly** — function and MCP results replaced or raised; shell, apply-patch, custom and computer results can only abort | **No** — web search, file search, code interpreter, image generation and hosted MCP run at OpenAI; `govern_tools` warns; leave them off the agent | **Partly** — `govern_stream()` / `run_streamed` hold each response; a bare streamed run is fail-open | **Partly** — handoff targets and agents-as-tools are governed by `govern_tools`; a nested `as_tool` run does not inherit run hooks |
 | Claude Agent SDK (`governance_hooks`) | **Partly** — the user prompt (`UserPromptSubmit`), where a file named with `@` is judged as a `Read` call; tool results at `PostToolUse`; not the text of such a file, nor the transcript the CLI keeps | **Partly** — no hook sees assistant text; `ClaudeAgentSDKAdapter` screens the drained result | **Yes** — built-in and MCP tools, at `PreToolUse` | **Partly** — replaced at `PostToolUse`; a built-in tool may reject the replacement | **Partly** — the CLI's web tools reach `PreToolUse` like any other tool (a deny stops them: verified against a live CLI); their results are not verified | **No** — an assistant message already streamed cannot be recalled; use the adapter | **Yes** — hooks cover the main agent and every sub-agent |
 | Google ADK (`governance_plugin`) | **Yes** — the user message and every model request | **Yes** — every model response | **Yes** — policy, arguments, tool-scoped rules | **Yes** — function tools, `AgentTool`, `McpToolset` | **No** — a model-side built-in tool (search, code execution) fires no tool callback (pinned by a test); leave it off the agent | **Partly** — `buffer_stream=True` holds SSE output (off by default); live / bidi output is screened per event but never held, so text before a match completes is delivered | **Partly** — every agent in the `App`; an `AgentTool` with `include_plugins=False` is not |
 | Microsoft Agent Framework (`governance_bundle`) | **Yes** — the caller's input and every model call | **Yes** — every model response's text | **Yes** — policy, arguments, tool-scoped rules | **Yes** — function and MCP tools | **No** — provider-hosted tools bypass function middleware; `mcp_tool_options()` for MCP, otherwise leave them off | **Yes** — `buffer_streams=True` (default) holds the response | **Partly** — one bundle per agent, or per run; a workflow needs it on each agent |
@@ -515,14 +515,18 @@ offered to the model at all (`is_enabled`), and one taken anyway raises
 `govern_tools` is governed when the agent runs**: `govern_tools` sets
 `agent.hooks` (yours are kept and still called), and before the agent's first
 model call of a run, and before each later one, those hooks govern whatever is
-new exactly as `govern_tools` would have. The two things that cannot be wrapped
-in time are refused instead: a handoff added mid-run and taken on the very turn
-it appeared, and a tool of an MCP server added mid-run, are judged by the gate
-in the agent's hooks and a block aborts the run. `governance_run_hooks()`
+new exactly as `govern_tools` would have. What cannot be wrapped in time is
+judged by the gate in the agent's hooks, and a block there aborts the run: a
+handoff added mid-run and taken on the very turn it appeared, a tool of an MCP
+server added mid-run, and the tools that a `SandboxAgent` makes for each run (the
+[guide](frameworks/openai_agents.md#sandbox-agents) says how to have the model
+told instead). `governance_run_hooks()`
 applies its own policy in `on_handoff` to any handoff not governed under the
 same controls — an agent `govern_tools` never reached, one whose `hooks` were
 replaced afterwards, one governed by another gate — aborting the run. A tool shared by agents governed under different
-controls is judged by each of them. Handoffs have no approval flow, so `require_approval` on a
+controls is judged by each of them. Shell, patch and custom tools are judged again
+where they run, because the SDK does not ask the gate about them once a person has
+chosen "always approve". Handoffs have no approval flow, so `require_approval` on a
 handoff is a block. `"refuse"` (default) is the SDK's
 `reject_content`; `"raise"` aborts with `ToolInputGuardrailTripwireTriggered` /
 `ToolOutputGuardrailTripwireTriggered`. An ask installs a gate-driven
@@ -547,9 +551,10 @@ search, code interpreter, image generation, a hosted shell, a `HostedMCPTool`
 without `on_approval_request`) have **no client-side seam** before or after the
 call; `govern_tools` warns about them, and their output is screened only on the
 way to the next model call. **`ComputerTool` and `LocalShellTool`** have no
-per-call seam: the run hooks apply the `ToolPolicy` by name in `on_tool_start`,
-but their arguments are not visible, and the results of shell, apply-patch,
-custom and computer tools can only abort the run, not be replaced. **With any
+per-call seam: the `ToolPolicy` applies by name in `on_tool_start`, but their
+arguments are not visible, and the results of shell, apply-patch, custom and
+computer tools can only abort the run, not be replaced. The agents that a
+sandbox's `Memory` capability runs by itself are out of reach. **With any
 Pydantic plugin installed** (logfire's is common), the SDK never evaluates a
 callable `needs_approval` for a decorated tool, so **every call of a tool the
 gate can ask about pauses for approval** — erring towards asking, never towards

@@ -111,7 +111,9 @@ COVERAGE: Final[dict[str, tuple[str, dict[str, Cell]]]] = {
             ),
             "tool_call": (
                 "partial",
-                "function and MCP tools fully; `ComputerTool` and `LocalShellTool` by " "name only",
+                "function, MCP, shell, patch and custom tools fully; a `SandboxAgent`'s own "
+                "tools as they start, so a block ends the run; `ComputerTool` and "
+                "`LocalShellTool` by name only",
             ),
             "tool_result": (
                 "partial",

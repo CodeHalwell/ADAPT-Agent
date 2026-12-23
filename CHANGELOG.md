@@ -46,6 +46,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   policy would not let the agent `Read`** (see *Security*). `require_approval=["Read"]`
   refuses it too, as nobody can be asked there; without the `@`, the agent has to
   call `Read` and a person is asked.
+- **`govern_tools` applies the tool policy to every tool an OpenAI agent runs
+  locally.** A `SandboxAgent`'s `apply_patch`, a `ComputerTool` or a
+  `LocalShellTool` that the policy refuses, or wants approved, now ends the run
+  where it used to go ahead (see *Security*). The
+  [guide](docs/frameworks/openai_agents.md#sandbox-agents) shows how to have the
+  model told, or a person asked, instead.
 
 ### Added
 
@@ -78,6 +84,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An `ApplyPatchTool` under `govern_tools` failed on every call if the run's context
+  could not be copied (one that holds a lock or a database connection), and a
+  flagged word in that context blocked the patch. The context is no longer taken for
+  part of the tool's arguments.
 - **`adapt evaluate` passed an agent that had called a forbidden tool.** For OpenAI
   Agents, Google ADK and Claude agents it scored the text the agent's runner
   returns, which says nothing about tools, and read that as "none called". A search
@@ -132,6 +142,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `native_tool_options`. The prompt hook now judges each such name as a `Read` call
   and refuses the prompt if that call would be refused. What it cannot see is in
   [the guide](docs/frameworks/claude_agent.md#files-named-in-a-prompt).
+- **An OpenAI sandbox agent's `apply_patch` was not under the tool policy.** A
+  `SandboxAgent` makes its tools for each run, and `govern_tools` judged only the
+  function tools among them, so the agent could write files under
+  `ToolPolicy(deny=["*"])`, without a warning. Every tool is now judged as it
+  starts.
+- **"Always approve" switched the gate off for OpenAI shell, patch and custom
+  tools.** Once a person had chosen it, the SDK no longer asked the gate about that
+  tool, so a later call that the firewall or a rule blocks went ahead. So did the
+  rest of a patch after its first operation that needed approval. Such calls are
+  now judged where they run.
 
 ## [0.10.0] - 2026-12-22
 

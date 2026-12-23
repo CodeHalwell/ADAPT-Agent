@@ -219,10 +219,13 @@ surfaces wrapped in `agents.UserError`; `find_security_block(exc)` returns ours.
 **A tool, MCP server or handoff added to an agent after `govern_tools` is
 governed when the agent runs**: `govern_tools` sets `agent.hooks` on every agent
 it reaches (an `AgentHooks` you had set is kept and still called), and those
-hooks govern whatever is new before the agent's next model call. Two late
-additions cannot be wrapped in time and are judged by the gate instead, a block
-aborting the run: a handoff added mid-run and taken on the turn it appeared, and
-a tool of an MCP server added mid-run. Assigning `agent.hooks` afterwards, or
+hooks govern whatever is new before the agent's next model call. Some additions
+cannot be wrapped in time and are judged by the gate instead, a block aborting
+the run: a handoff added mid-run and taken on the turn it appeared, a tool of an
+MCP server added mid-run, and the tools a `SandboxAgent` makes for each run. To
+have the model told instead, call `govern_tools` on those in the capability's
+`configure_tools=`. A person's "always approve" does not switch the gate off: a
+call it blocks is refused where the tool runs. Assigning `agent.hooks` afterwards, or
 `clone(hooks=...)`, removes this; set your hooks before `govern_tools` (or call
 it again), and keep `governance_run_hooks()` as the backstop.
 Also: `governance_model_input_filter(...)` (screen or redact model input via
