@@ -409,6 +409,14 @@ the same row) and asks whether they are bigger than chance would produce:
   is accepted when its one-sided p-value is at most `alpha` (default `0.05`)
   *and* its mean per-row gain exceeds `min_improvement` (default `1e-3`, the
   minimum effect size).
+* **With graded scores, watch for rare large losses.** The test takes gains and
+  losses to be alike in size when nothing has changed. On pass/fail rows they
+  are. A candidate that gains 0.1 on nine rows in ten and loses 0.9 on the tenth
+  is no better on average, yet it passes in 12% of runs on 20 rows, 18% on 30
+  and 5% on 60, as those rows may not show the loss. A rarer one takes more: with
+  0.05 gained on nineteen rows in twenty and 0.95 lost on the other, 36% on 20
+  rows and still 12% on 100. Read the rows that got worse, and score what must
+  not go wrong as a pass or a fail.
 * **Non-deterministic targets are measured, not sampled.** At the start of a
   run the baseline is evaluated twice. If any row scores differently between
   the two runs, a warning is logged, `result.nondeterministic` is `True`, and

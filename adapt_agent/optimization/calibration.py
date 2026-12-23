@@ -41,7 +41,8 @@ class JudgeCalibration:
     for chance -- the number to watch when most rows pass, where a judge that
     passes everything still scores a high accuracy (kappa near 0). As a rough
     guide, below 0.4 the judge is not measuring what the labels measure; above
-    0.6 is usable; above 0.8 is strong. ``correlation`` is Pearson's r between
+    0.6 is usable; above 0.8 is strong. From 50 labels it is good to about 0.2
+    either way, from 200 to about 0.1. ``correlation`` is Pearson's r between
     the judge's score and the human *score*, for rows that carry one.
 
     The confusion counts take the human label as truth: a ``false_positive``

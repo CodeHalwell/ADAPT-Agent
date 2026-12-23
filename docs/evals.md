@@ -326,6 +326,13 @@ everything is "90% accurate" with a kappa of 0. Below about 0.4 the judge is
 not measuring what your labels measure; above 0.6 is usable. It costs one
 judge call per labelled row.
 
+Kappa from a few dozen labels is itself a rough figure. With 50 labels, half of
+them passes, a judge whose true kappa is 0.6 can come out anywhere from 0.36 to
+0.80 (95 times in a hundred), and one whose true kappa is 0.45 gets past
+`--min-kappa 0.6` in 15% of tries. With 200 labels that is 0.49 to 0.71, and 1%.
+A few dozen will show you a bad judge; label a couple of hundred before you gate
+on the number.
+
 **Average several grades.** `LLMJudge(..., samples=3)` grades each output
 three times and reports the mean; `verdict.metadata` carries `sample_scores`,
 `score_spread` and `score_stdev`, and `verdict.usage` is the sum of the calls.

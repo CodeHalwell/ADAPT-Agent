@@ -8,13 +8,18 @@ completion. Nothing here calls a model.
 from __future__ import annotations
 
 import asyncio
+import bisect
+import itertools
 import json
+import math
 import threading
 from types import SimpleNamespace
 
 import pytest
 
 from adapt_agent.optimization.calibration import (
+    JudgeCalibration,
+    add_agreement_rates,
     calibrate_judge,
     calibrate_judge_from_file,
     load_labelled_rows,
@@ -235,6 +240,41 @@ def test_a_judge_that_passes_everything_has_high_accuracy_and_no_kappa():
     report = calibrate_judge(_RuleJudge({f"o{i}": 1.0 for i in range(10)}), rows)
     assert report.accuracy == pytest.approx(0.9)
     assert report.cohen_kappa == pytest.approx(0.0)  # no better than chance
+
+
+def kappas_from(n_labels, true_kappa):
+    """``(kappa, chance)`` for every result a judge of that kappa can have on so many labels,
+    half of them passes, when it is wrong as often on either half."""
+    half, right = n_labels // 2, (1 + true_kappa) / 2
+    chances = [math.comb(half, k) * right**k * (1 - right) ** (half - k) for k in range(half + 1)]
+    found = []
+    for passes, passes_chance in enumerate(chances):
+        for fails, fails_chance in enumerate(chances):
+            report = JudgeCalibration(
+                n=n_labels,
+                true_positive=passes,
+                false_negative=half - passes,
+                true_negative=fails,
+                false_positive=half - fails,
+            )
+            add_agreement_rates(report)
+            kappa = 0.0 if report.cohen_kappa is None else report.cohen_kappa
+            found.append((kappa, passes_chance * fails_chance))
+    return sorted(found)
+
+
+def middle_95(found):
+    """The kappas between which 95 results in a hundred lie."""
+    so_far = list(itertools.accumulate(chance for _, chance in found))
+    return [found[bisect.bisect_left(so_far, edge)][0] for edge in (0.025, 0.975)]
+
+
+def test_kappa_from_a_few_dozen_labels_is_a_rough_figure():
+    # The figures "Making a judge trustworthy" gives in docs/evals.md.
+    assert middle_95(kappas_from(50, 0.6)) == pytest.approx([0.36, 0.80])
+    assert middle_95(kappas_from(200, 0.6)) == pytest.approx([0.49, 0.71])
+    gated = {n: sum(c for k, c in kappas_from(n, 0.45) if k >= 0.6 - 1e-9) for n in (50, 200)}
+    assert gated == {50: pytest.approx(0.15, abs=0.005), 200: pytest.approx(0.01, abs=0.005)}
 
 
 def test_ungradeable_rows_are_counted_apart():

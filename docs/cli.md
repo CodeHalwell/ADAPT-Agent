@@ -457,8 +457,11 @@ number to watch when most rows pass, where a judge that passes everything still
 scores a high accuracy), precision, recall, the confusion counts and, for rows
 with a `human_score`, the correlation and mean absolute error. As a rough guide
 a kappa below 0.4 means the judge is not measuring what the labels measure;
-above 0.6 is usable; above 0.8 is strong. The disagreements are printed so you
-can read them: each is either a rubric to fix or a label to correct.
+above 0.6 is usable; above 0.8 is strong. From a few dozen labels it is good to
+about 0.2 either way, so label a couple of hundred before you rely on
+`--min-kappa` ([how rough it is](evals.md#making-a-judge-trustworthy-and-cheaper)).
+The disagreements are printed so you can read them: each is either a rubric to
+fix or a label to correct.
 
 | Option | Description |
 |--------|-------------|

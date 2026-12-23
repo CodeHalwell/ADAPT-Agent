@@ -15,6 +15,7 @@ Everything is offline and deterministic: "noisy" agents draw from a seeded RNG.
 from __future__ import annotations
 
 import logging
+import math
 import random
 
 import pytest
@@ -105,6 +106,29 @@ def test_scores_averaged_over_three_runs_tie_when_they_are_equal():
         as_good += total >= sum(thirds)
     assert as_good / 2 ** len(thirds) == pytest.approx(0.0703, abs=1e-4)
     assert sign_flip_p_value([t / 3 for t in thirds]) == as_good / 2 ** len(thirds)
+
+
+def called_better(n_rows, gain, share):
+    """How often the test calls a candidate better that is not: one that gains ``gain`` on
+    ``share`` of the rows, and on the others loses so much that the mean is unchanged."""
+    loss = gain * share / (1 - share)
+    chance = 0.0
+    for lost in range(n_rows + 1):
+        deltas = [gain] * (n_rows - lost) + [-loss] * lost
+        if sign_flip_p_value(deltas) <= 0.05:
+            chance += math.comb(n_rows, lost) * (1 - share) ** lost * share ** (n_rows - lost)
+    return chance
+
+
+def test_graded_scores_can_hide_a_rare_large_loss():
+    # The figures "What improved means" gives in docs/optimization.md.
+    assert called_better(20, 0.1, 0.9) == pytest.approx(0.12, abs=0.005)
+    assert called_better(30, 0.1, 0.9) == pytest.approx(0.18, abs=0.005)
+    assert called_better(60, 0.1, 0.9) == pytest.approx(0.05, abs=0.005)
+    assert called_better(20, 0.05, 0.95) == pytest.approx(0.36, abs=0.005)
+    assert called_better(100, 0.05, 0.95) == pytest.approx(0.12, abs=0.005)
+    # A row that passes or fails loses as much as it gains, and the level holds.
+    assert max(called_better(n, 1.0, 0.5) for n in (5, 20, 30, 60, 100)) <= 0.05
 
 
 def test_large_continuous_runs_use_a_reproducible_approximation():

@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   test that a run really costs less.
 - `scripts/verdict_error_rates.py` measures how often the optimisers' verdict is
   wrong, on made-up agents whose truth is known.
+- A [Principles and Evidence](docs/principles.md) page: the rules the library
+  rests on, the research behind each, and where it still falls short.
+  `design/papers.md` ranks further ideas from the literature.
 
 ### Changed
 
@@ -38,6 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   confirmed when the better prompt also breaks some rows, and no longer
   recommend cross-validation for its power: with fifty candidates it confirms a
   real gain less often than the default verdict does.
+- They also say how a rare, large loss can slip past the test when scores are
+  graded, and how rough an agreement figure (kappa) from fifty labels is.
 
 ### Fixed
 

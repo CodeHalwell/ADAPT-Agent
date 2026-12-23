@@ -163,12 +163,13 @@ An LLM judge is a model with opinions. Its score is a measurement only after
 you have checked it against people.
 
 - [ ] A sample of rows (fifty is a reasonable start, with both passes and
-      fails) has been graded by a person and by the judge, and you know how
-      often they agree: `adapt calibrate labels.jsonl --judge claude
-      --min-kappa 0.6` reports accuracy and Cohen's kappa and prints the
-      disagreements ([`adapt calibrate`](cli.md#adapt-agent-calibrate)). Tune
-      the rubric and `pass_threshold` until the disagreements are ones you
-      accept, and re-run it when the judge's model changes.
+      fails, and a couple of hundred if you will gate on the number) has been
+      graded by a person and by the judge, and you know how often they agree:
+      `adapt calibrate labels.jsonl --judge claude --min-kappa 0.6` reports
+      accuracy and Cohen's kappa and prints the disagreements
+      ([`adapt calibrate`](cli.md#adapt-agent-calibrate)). Tune the rubric and
+      `pass_threshold` until the disagreements are ones you accept, and re-run
+      it when the judge's model changes.
 - [ ] The judge that *scores* is not the model that *rewrites* prompts. Pass a
       second model as `proposer_judge=`; otherwise the result carries an
       `Independence:` note, because a judge tends to prefer its own writing

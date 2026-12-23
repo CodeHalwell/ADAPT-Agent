@@ -49,6 +49,7 @@ nav:
       - Optimization & Evaluation: optimization.md
       - CLI: cli.md
   - Production Checklist: production.md
+  - Principles & Evidence: principles.md
   - Framework Guides:
       - Overview: frameworks/index.md
       - LangGraph: frameworks/langgraph.md
