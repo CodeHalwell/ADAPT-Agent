@@ -59,8 +59,8 @@ SLOW_SHAPES = [
 @pytest.mark.timing
 @pytest.mark.parametrize(("label", "read", "build"), SLOW_SHAPES)
 def test_what_follows_is_read_once(label: str, read, build) -> None:
-    """Twice the text takes twice as long, not four times."""
-    linear, elapsed = within_ratio([partial(read, build(size)) for size in (4000, 8000)], 3)
+    """Sixteen times the text takes about sixteen times as long, not 256."""
+    linear, elapsed = within_ratio([partial(read, build(size)) for size in (500, 8000)], 64)
     assert linear, (label, elapsed)
 
 

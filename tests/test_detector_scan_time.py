@@ -90,8 +90,8 @@ SCAN_COST_SHAPES = [
 @pytest.mark.timing
 @pytest.mark.parametrize(("label", "read", "build"), SCAN_COST_SHAPES)
 def test_the_detector_reads_each_character_once(label: str, read, build) -> None:
-    """Twice the text takes twice as long, not four times."""
-    linear, elapsed = within_ratio([partial(read, build(size)) for size in (1000, 2000)], 3)
+    """Sixteen times the text takes about sixteen times as long, not 256."""
+    linear, elapsed = within_ratio([partial(read, build(size)) for size in (125, 2000)], 64)
     assert linear, (label, elapsed)
 
 
@@ -103,7 +103,7 @@ def test_a_judge_s_reply_that_trails_off_is_read_once() -> None:
         with pytest.raises(ValueError, match="holds no score"):
             parse_score("SCORE" + "\n" * size)
 
-    linear, elapsed = within_ratio([partial(refused, size) for size in (4000, 8000)], 3)
+    linear, elapsed = within_ratio([partial(refused, size) for size in (500, 8000)], 64)
     assert linear, elapsed
 
 

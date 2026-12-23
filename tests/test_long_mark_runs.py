@@ -122,10 +122,11 @@ def test_python_is_given_no_long_run_to_sort(
 
 @pytest.mark.timing
 @pytest.mark.parametrize("pair", PAIRS.values(), ids=PAIRS)
-def test_twice_the_marks_take_about_twice_the_time(pair: str) -> None:
+def test_sixteen_times_the_marks_take_about_sixteen_times_as_long(pair: str) -> None:
+    """And not 256."""
     defense = AdversarialDefense()
-    texts = ["a" + pair * (size // len(pair)) for size in (20_000, 40_000)]
+    texts = ["a" + pair * (size // len(pair)) for size in (2_500, 40_000)]
     ok, seconds = within_ratio(
-        [lambda text=text: defense.analyze_input(text) for text in texts], limit=3
+        [lambda text=text: defense.analyze_input(text) for text in texts], limit=64
     )
     assert ok, seconds
