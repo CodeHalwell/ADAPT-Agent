@@ -3237,6 +3237,14 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_HARNESS_INTERPRETER,
     ),
     Mutant(
+        "harness-code-digits-uncounted",
+        _HARNESS_INTERPRETER,
+        "            self._count(value.bit_length() // 3)",
+        "            self._count(0)",
+        "a value of many long integers is refused before the host writes it out",
+        tests=_TESTS_HARNESS_INTERPRETER,
+    ),
+    Mutant(
         "harness-code-past-results-trusted",
         _HARNESS_INTERPRETER,
         "        self.untrusted = any(each.untrusted for each in self.functions.values())\n",

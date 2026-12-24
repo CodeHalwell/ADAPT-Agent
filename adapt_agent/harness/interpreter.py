@@ -547,7 +547,7 @@ def plain(value: Any) -> Any:
 
     Raises:
         ValueError: It holds more than :data:`MAX_DATA` characters (an item
-            counts as ten), nests deeper than :data:`MAX_DEPTH`, or has too
+            counts as ten, and an integer as its digits too), nests deeper than :data:`MAX_DEPTH`, or has too
             long an integer.
     """
     return Reader().read(value)
@@ -583,6 +583,7 @@ class Reader:
         if isinstance(value, int):
             if value.bit_length() > _MAX_BITS:
                 raise ValueError("the value has an integer too long to read")
+            self._count(value.bit_length() // 3)  # no fewer than its digits, bar the first
             return value
         text = scalar_text(value)
         self._count(len(text))

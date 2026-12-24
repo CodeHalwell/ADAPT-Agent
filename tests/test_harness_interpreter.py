@@ -723,10 +723,12 @@ def nested(value: Any, times: int, copies: int) -> Any:
         (nested(1, 30, 10), "too big"),
         (["x" * 1000] * 2000, "too big"),
         ({"x" * 2_000_000: 1}, "too big"),
+        ([10**4000] * 1000, "too big"),
+        ({10**4000 + n: 1 for n in range(1000)}, "too big"),
         (nested(1, 500, 1), "nests too deeply"),
         (10**5000, "integer too long"),
     ],
-    ids=["items", "text", "key", "depth", "integer"],
+    ids=["items", "text", "key", "digits", "digits in keys", "depth", "integer"],
 )
 def test_a_value_too_big_to_write_out_is_refused_without_writing_it(value: Any, why: str) -> None:
     with pytest.raises(ValueError, match=why):
