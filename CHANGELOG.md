@@ -23,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [Code interpreter](docs/harness.md#code-interpreter) and
   `examples/35_harness_code_interpreter.py`.
 
+### Fixed
+
+- **The `tinker` extra installs a cookbook that works.** It is now held to
+  `tinker-cookbook>=0.8.5,<0.9`. Release 0.9.0, of 24 December 2026, added a method
+  that every dataset builder must have, so making an `AgentTasks` raised `TypeError`.
+
 ## [0.11.0] - 2026-12-24
 
 **Upgrading from 0.10.0:** this release fixes what a review of 0.10.0 found, most of
