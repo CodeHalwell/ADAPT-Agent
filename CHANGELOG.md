@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A code interpreter for the harness (experimental).** `CodeInterpreter(tools=[...])`
+  in an agent's `tools=` offers the model `run_code`, which runs the Python it
+  writes in [Monty](https://github.com/pydantic/monty) (the new `monty` extra): a
+  sandbox with no files, network or third-party packages, and limits on time,
+  memory and output. The code can call the interpreter's `tools` as functions. Each
+  such call goes through the hooks, the gate, the approver and the run's limits as
+  the model's own calls do, and is in the trajectory, the verdicts, the stream and
+  the trace. What the code prints, returns or raises is screened before the model
+  sees it. See [Code interpreter](docs/harness.md#code-interpreter) and
+  `examples/35_harness_code_interpreter.py`.
+
 ## [0.11.0] - 2026-12-24
 
 **Upgrading from 0.10.0:** this release fixes what a review of 0.10.0 found, most of

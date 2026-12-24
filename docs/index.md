@@ -75,6 +75,10 @@ pip install "adapt-agent[mcp]"
 
 # A few tools per run from a large dotfetch registry, for the agent harness
 pip install "adapt-agent[dotfetch]"
+
+# A sandbox for the Python a model writes, for the agent harness
+pip install "adapt-agent[monty]"
+
 # The System One decision model, for routing in the agent harness
 pip install "adapt-agent[system-one]"
 

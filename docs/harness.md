@@ -13,8 +13,9 @@ so:
 
 It is a small loop, not another framework: one agent (or a few, run as a
 [composition](#composition)), your tools (your own functions, an MCP
-server's, or the few a [dotfetch registry](#tools-from-dotfetch) has for the
-task), and a model provider, with fallbacks if you want them. It is
+server's, the few a [dotfetch registry](#tools-from-dotfetch) has for the
+task, or a [sandbox for the model's own code](#code-interpreter)), and a model
+provider, with fallbacks if you want them. It is
 **experimental** in 0.11.0, and its API may change before it is declared
 stable. The design, including what is planned next, is in
 [`design/harness.md`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/design/harness.md).
@@ -115,6 +116,7 @@ says more about each.
 | [`21_harness_tuning_loop.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/21_harness_tuning_loop.py) | [Run logs](#run-logs) turned into a [tuned config](#tuning-in-one-call) |
 | [`31_harness_fast_and_slow.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/31_harness_fast_and_slow.py) | [Fast and slow thinking](#fast-and-slow-thinking): easy requests on a small model, tuned for cost |
 | [`32_harness_dotfetch.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/32_harness_dotfetch.py) | [A few tools per run](#tools-from-dotfetch) from a large registry, and tuning how many |
+| [`35_harness_code_interpreter.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/35_harness_code_interpreter.py) | [Code the model writes](#code-interpreter), run in a sandbox, with the gate on every call it makes |
 | [`33_harness_rewards.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/33_harness_rewards.py) | [Tasks, worlds and rewards](training.md#tasks-worlds-and-rewards) to train a model on |
 | [`34_harness_train_on_tinker.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/34_harness_train_on_tinker.py) | [Training on Tinker](training.md#train-on-tinker). It runs offline up to the part that costs money |
 | [`30_harness_lab_assistant.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/30_harness_lab_assistant.py) | A complete agent with a [dry run](#dry-runs), which `--model` runs on a real model |
@@ -2618,6 +2620,103 @@ agent's own, each named `<namespace>.<name>`, in the system prompt and in
   of its own belongs in `skills=` as a directory.
 - Reading one does not taint the run. As with any skill, the model is asked to
   follow it, so only put skills you control in the registry.
+
+---
+
+## Code interpreter
+
+Some work suits a program better than a string of tool calls: adding up fifty
+orders, say, or finding the two records that matter in a long list. Put a
+`CodeInterpreter` in `tools=`, and the model is offered one tool, `run_code`,
+which runs the Python it writes. The code runs in
+[Monty](https://github.com/pydantic/monty), a Python interpreter made for this,
+and can call the interpreter's own `tools` as ordinary functions. Monty is an
+optional extra: `pip install "adapt-agent[monty]"`.
+
+```python
+from adapt_agent.core import GovernanceGate, ToolPolicy
+from adapt_agent.harness import Agent, CodeInterpreter, ScriptedProvider, tool
+from adapt_agent.harness.testing import call_tool, reply, tool_calls
+
+
+@tool(read_only=True)
+def order_total(order_id: str) -> float:
+    """What an order came to, in pounds."""
+    return 10.0 * int(order_id)
+
+
+code = """
+totals = {n: order_total(str(n)) for n in range(1, 4)}
+sum(totals.values())
+"""
+agent = Agent(
+    model=ScriptedProvider(
+        [tool_calls(call_tool("run_code", {"code": code}, id="c1")), reply("They came to £60.")]
+    ),
+    tools=[CodeInterpreter(tools=[order_total])],
+    gate=GovernanceGate(tool_policy=ToolPolicy(allow=["run_code", "order_total"])),
+)
+result = agent.run("What did orders 1 to 3 come to?")
+
+print(result.messages[-2].tool_results[0].content)  # 60.0
+print([(call.id, call.name) for call in result.trajectory.tool_calls])
+# [('c1', 'run_code'), ('c1/1', 'order_total'), ('c1/2', 'order_total'), ('c1/3', 'order_total')]
+```
+
+The model sees the functions in the description of `run_code`, each with its
+signature and docstring, and not as tools of their own. To offer one both ways,
+put it in the agent's `tools=` as well. What the model gets back is what the
+code printed, then the value of its last expression, or the error it raised.
+
+**Every call the code makes is checked.** It goes through the
+[hooks](#hooks), the argument checks, the gate's check of the call and of its
+result, and the approver, under the tool's own name:
+
+- An allowlist has to name `run_code` and each function the code may call.
+- A call that is refused, or that fails, raises `RuntimeError` in the code, with
+  the words the model would have been shown. The code can catch it and carry
+  on; the call still did not run. With `on_block="raise"` the run ends there.
+- Each call counts towards `max_tool_calls` and is checked against the budget.
+  Set `max_tool_calls`, as a loop makes calls faster than a model does. With no
+  limit of yours, Monty stops one sandbox at 1000.
+- An untrusted result [taints](#taint-tracking) the run before the code's next
+  call is checked.
+- An approver is asked while the code waits. Code cannot be put away until a
+  person answers, though, so under `approve=DEFER` a call that needs approval is
+  refused. Offer such a tool to the agent directly, so that the run can
+  [pause](#waiting-for-approval) for it.
+
+What the code gives back is screened as any tool's result is, and so is the text
+of an error, since the code chose what it says.
+
+**What the sandbox allows.** Monty is not CPython. It runs a subset of the
+language, with part of the standard library (`json`, `re`, `math`, `datetime`,
+`statistics`, `collections` and others) and no third-party packages: no NumPy.
+Files, environment variables, the network and other processes are out of reach,
+and `time.sleep` returns at once. The interpreter's `tools` are the only way out,
+and they run in your process as any tool does, so give it only what you would
+give the model. Each run has a worker process of its own, which takes a few
+milliseconds to start and stops when the run ends.
+
+| Option | Default | Effect |
+|---|---|---|
+| `tools=` | none | What the code can call. A tool's name has to work as a Python function's, and not be a built-in's. Sub-agents, [deferred tools](#deferred-tools) and MCP servers are refused. |
+| `name=` | `"run_code"` | What the model calls the interpreter. |
+| `description=` | | What the model is told, before the list of functions. |
+| `max_seconds=` | 10 | How long the code of one call may run, less the time spent in `tools`. |
+| `max_memory_mb=` | 128 | The memory it may use. |
+| `max_output_chars=` | 20,000 | The most the model is shown of what the code printed, of its last value, and of an error, each. |
+
+**Variables last from one `run_code` call to the next, and end with the run.** The
+next run of a [session](#sessions) starts with none, and so does a run that
+[resumes](#pausing-and-resuming) after a pause. Code that runs out of time or
+memory loses them too. The model is told when that happens part-way through a run.
+
+**Dry runs.** A [dry run](#dry-runs) runs the code if every one of `tools` is
+`read_only`, and otherwise lists the `run_code` call as planned.
+
+**Tuning.** `<name>.run_code.description` and
+`<name>.run_code.tool.<tool>.description` are parameters.
 
 ---
 

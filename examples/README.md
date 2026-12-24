@@ -1,7 +1,8 @@
 # ADAPT-Agent Examples
 
 All numbered examples run offline by default with the core package, except that
-example 29 needs the `mcp` extra and example 32 the `dotfetch` extra. Example 16
+example 29 needs the `mcp` extra, example 32 the `dotfetch` extra and example 35
+the `monty` extra. Example 16
 also has an optional mode that calls a local model through Ollama, example 30 one
 that calls a provider you name, and example 31 one that asks TypeSafe's System
 One.
@@ -42,6 +43,7 @@ python examples/14_end_to_end_support_desk.py     # everything together
 | Use tools from an MCP server without trusting it (experimental) | [`29`](29_harness_mcp_tools.py) and [MCP tools](../docs/harness.md#mcp-tools) |
 | Send the easy requests to a small model, and tune how many (experimental) | [`31`](31_harness_fast_and_slow.py) and [fast and slow thinking](../docs/harness.md#fast-and-slow-thinking) |
 | Offer a model a few tools per run out of a large registry, and tune how many (experimental) | [`32`](32_harness_dotfetch.py) and [tools from dotfetch](../docs/harness.md#tools-from-dotfetch) |
+| Let a model write code that calls your tools, in a sandbox, without losing the gate (experimental) | [`35`](35_harness_code_interpreter.py) and [code interpreter](../docs/harness.md#code-interpreter) |
 | Score an agent's runs by what they did, test that score, and collect runs to train a model on (experimental) | [`33`](33_harness_rewards.py) and [training a model](../docs/training.md) |
 | Train a small model inside the agent it will be used in, and find out whether it helped (experimental) | [`34`](34_harness_train_on_tinker.py) and [Train on Tinker](../docs/training.md#train-on-tinker) |
 | Compare six workflows on seven SDKs with a local model | [Run the benchmark](live_benchmark/README.md) or [read the Qwen results](live_benchmark/RESULTS.md) |
@@ -86,6 +88,7 @@ python examples/14_end_to_end_support_desk.py     # everything together
 | Sub-agents, skills and concurrent tools (experimental) | `as_tool`, `skills=`, `parallel_safe=True` | 28 |
 | MCP tools (experimental) | `MCPServer` | 29 |
 | Tools chosen for each run by dotfetch (experimental) | `DotFetchTools`, `tools_offered` | 32 |
+| Code the model writes, run in a sandbox (experimental) | `CodeInterpreter` | 35 |
 | A complete harness agent, offline or live (experimental) | all of the above | 30 |
 | Command line | `adapt-agent ...` | 15 |
 
@@ -455,6 +458,15 @@ tests the reward. `--estimate` plays a few real runs and gives a price, `--train
 trains the model, and `--compare` says whether it now does better on the tasks
 that were kept back. Those three cost money, and need
 `pip install "adapt-agent[tinker]"` and `TINKER_API_KEY`.
+
+### `35_harness_code_interpreter.py`
+
+A model asked about fifty bottles writes a loop, so one call to it makes fifty to
+the lookup tool and brings back one line. The gate checks each call the code
+makes: the policy refuses to dispose of a bottle, and a person is asked before
+each order. The last part shows what the sandbox stops: reading a file, and code
+that never ends. Needs `pip install "adapt-agent[monty]"`; without it the example
+says so and stops.
 
 ## Per-framework example ladders
 

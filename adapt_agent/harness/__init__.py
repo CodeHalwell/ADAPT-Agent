@@ -78,6 +78,7 @@ from adapt_agent.harness.events import (
     ToolStarted,
 )
 from adapt_agent.harness.hooks import HookContext, Hooks, ModelRequest
+from adapt_agent.harness.interpreter import CodeInterpreter, CodeInterpreterError
 from adapt_agent.harness.loop import WITHHELD
 from adapt_agent.harness.mcp import MCPServer, MCPServerError
 from adapt_agent.harness.memory import Memory
@@ -118,6 +119,8 @@ __all__ = [
     "Choice",
     "ChoiceAnswer",
     "ClearToolResults",
+    "CodeInterpreter",
+    "CodeInterpreterError",
     "Collected",
     "Comparison",
     "Composition",

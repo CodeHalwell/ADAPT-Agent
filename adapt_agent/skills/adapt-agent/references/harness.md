@@ -207,6 +207,13 @@ def build(tools):
   `adapt-agent[dotfetch]`. dotfetch's `requires_confirmation` needs approval here, and
   tools that are not the user's own functions are untrusted. Score the choice with
   the `tools_offered` metric and tune `<name>.dotfetch.limit`.
+- `CodeInterpreter(tools=[lookup_order])` in `tools=` offers `run_code`, which runs the
+  model's Python in Monty's sandbox: no files, network or third-party packages. The code
+  calls the interpreter's `tools` as plain functions, and each call passes the hooks, the
+  gate and the approver under its own name, so an allowlist needs `run_code` *and* those
+  names. A refused call raises `RuntimeError` in the code; under `approve=DEFER` a call
+  that needs approval is refused, so give such a tool to the agent directly. Set
+  `max_tool_calls`, which counts these calls too. Needs `adapt-agent[monty]`.
 - `context_providers=[Memory(store=store, scope=lambda ctx: ctx.deps.user_id)]`
   keeps notes between runs, one scope for each user.
 

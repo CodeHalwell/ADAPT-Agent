@@ -129,6 +129,7 @@ import asyncio
 import contextlib
 import copy
 import dataclasses
+import functools
 import inspect
 import logging
 import time
@@ -189,6 +190,7 @@ from adapt_agent.harness.hooks import (
     run_before_tool,
     settle,
 )
+from adapt_agent.harness.interpreter import CodeTool
 from adapt_agent.harness.mcp import PREFIX as MCP_PREFIX
 from adapt_agent.harness.mcp import connections as mcp_connections
 from adapt_agent.harness.output import (
@@ -304,8 +306,9 @@ class _SubAgentPaused(Exception):
 
 
 class _WrapperFailed(Exception):
-    """An ``around_tool`` hook raised an error of its own, not the tool's: it
-    ends the run, rather than reaching the model as the tool's failure."""
+    """An ``around_tool`` hook raised an error of its own, not the tool's, or a
+    call an interpreter's code made ended in one that ends the run: it ends the
+    run, rather than reaching the model as the tool's failure."""
 
     def __init__(self, error: Exception):
         super().__init__(str(error))
@@ -362,6 +365,10 @@ _NO_ID = (
 _NOT_DEFERRED = (
     "Tool call {tool!r} was not run: it is a deferred tool, and a sub-agent's run "
     "cannot wait for its result."
+)
+#: The answer to a call an interpreter's code made that would wait for a person's decision.
+_NOT_FROM_CODE = (
+    "Tool call {tool!r} was not run: it needs a person's approval, which code cannot wait for."
 )
 #: The answer to an agent tool's call, with no id of its own, whose sub-agent's run paused.
 _NO_ID_BELOW = (
@@ -813,6 +820,8 @@ class _Run:
         self.deadline: float | None = None
         # Calls in the running group whose checks are done, which policy rules count (_state).
         self._pending: list[ToolCall] = []
+        # The calls made so far by the code an interpreter is running, and whether each ran.
+        self._from_code: list[tuple[ToolCall, bool]] = []
         self._batch_failed = False
         # Each verdict's place in a concurrent group (ids can repeat, or be empty), to sort them.
         self._places: dict[int, int] = {}
@@ -2183,11 +2192,18 @@ class _Run:
 
     def _put_call(self, entry: ToolCall, slot: int | None) -> int:
         """Put ``entry`` in the trajectory, at ``slot`` held for it or at the
-        end, and return its place."""
+        end, and return its place. For an interpreter's call, the calls its
+        code made go after it, at the end: the order the gate checked them in."""
         if slot is None:
+            slot = len(self.calls)
             self.calls.append(entry)
-            return len(self.calls) - 1
-        self.calls[slot] = entry
+        else:
+            self.calls[slot] = entry
+        made, self._from_code = self._from_code, []
+        for call, did_run in made:
+            if not did_run:
+                self._unran.add(len(self.calls))
+            self.calls.append(call)
         return slot
 
     def _end_waiting(
@@ -2310,11 +2326,15 @@ class _Run:
             if not self._expired():
                 raise
             return None
-        if self.emit is not None and not isinstance(outcome, Waiting):
+        if not isinstance(outcome, Waiting):
+            self._emit_finished(outcome)
+        return outcome
+
+    def _emit_finished(self, outcome: _Outcome) -> None:
+        if self.emit is not None:
             block, _, ran, did_run = outcome
             shown = copy.deepcopy(ran) if did_run else name_only(ran)  # not the live call
             self.emit(ToolFinished(self.turns, shown, block))
-        return outcome
 
     async def _handle(
         self,
@@ -2500,7 +2520,7 @@ class _Run:
                 tool=call.name, threats=", ".join(verdict.threats) or "blocked"
             )
             return ToolResultBlock(call.id, withheld, is_error=True), withheld, call, True
-        if tool.untrusted:
+        if tool.untrusted and not isinstance(tool, CodeTool):  # its code's own calls have
             # Only once the check has passed it, and before any later call is checked.
             self.taint.read(call.name)
         if read_below is not None:
@@ -2546,11 +2566,75 @@ class _Run:
         self, call: ToolUseBlock, tool: Tool, kwargs: dict[str, Any], span: Any
     ) -> Coroutine[Any, Any, Any]:
         """The tool's run: an agent tool's agent runs as a sub-agent of this
-        run (see :meth:`_sub_run`); any other tool is called with the run's
-        context."""
+        run (see :meth:`_sub_run`), and an interpreter's code with its calls
+        handled by this run (see :meth:`_call_from_code`); any other tool is
+        called with the run's context."""
         if isinstance(tool, AgentTool):
             return self._sub_run(call, tool, kwargs, span)
+        if isinstance(tool, CodeTool):
+            code: Coroutine[Any, Any, str] = tool.sandbox.run(
+                kwargs["code"], functools.partial(self._call_from_code, call)
+            )
+            return code
         return tool.ainvoke(kwargs, self._run_context(approved=id(call) in self._approvals))
+
+    async def _call_from_code(
+        self, outer: ToolUseBlock, tool: Tool, arguments: dict[str, Any]
+    ) -> Any:
+        """One call to ``tool`` by the code of ``outer``, an interpreter's
+        call: its value, once it has been through every check a call of the
+        model's goes through (see :meth:`_check_from_code`).
+
+        It counts against the run's limits, and is kept to go after ``outer``
+        in the trajectory (see :meth:`_put_call`), under ``outer``'s id and its
+        own number. Taint its result raises holds from the code's next call on.
+
+        Raises:
+            ToolFailed: It was refused, was not run, or failed, in the words
+                the model would have been shown.
+            _WrapperFailed: With the error that ends the run: a hook's own, or
+                the gate's block when the run raises on one.
+        """
+        limit = self._limit_reached()
+        if limit is not None:
+            raise ToolFailed(_NOT_RUN.format(tool=tool.name, why=_LIMIT_REASONS[limit]))
+        self.processed += 1
+        planned = len(self.planned)
+        call = ToolUseBlock(f"{outer.id}/{len(self._from_code) + 1}", tool.name, arguments)
+        try:
+            outcome = await self._check_from_code(call, tool)
+        except Exception as error:
+            raise _WrapperFailed(error) from error
+        except asyncio.CancelledError:
+            cut_off = _NOT_RUN.format(tool=call.name, why=_CUT_OFF)
+            entry = ToolCall(call.name, dict(call.arguments), cut_off, call.id)
+            self._from_code.append((entry, False))
+            raise
+        block, value, ran, did_run = outcome
+        entry = ToolCall(ran.name, dict(ran.arguments), value, ran.id)
+        self._from_code.append((entry, did_run))
+        self._emit_finished(outcome)
+        if block.is_error or len(self.planned) > planned:  # a planned call has no value
+            raise ToolFailed(block.content)
+        return value
+
+    async def _check_from_code(self, call: ToolUseBlock, tool: Tool) -> _Outcome:
+        """:meth:`_handle` for a call an interpreter's code made: ``tool`` is
+        the interpreter's own, which the model is not offered by name. The code
+        cannot wait, so a call that would is answered as not approved."""
+        with self._tool_span(call) as span:
+            decided = await self._decide(call, span, tool=tool)
+            if isinstance(decided, Waiting):
+                self._waiting_ids.discard(decided.call.id)
+                asked = self._record_unapproved(decided)
+                why = _NOT_FROM_CODE.format(tool=call.name)
+                return self._refuse(decided.call, why, asked.threats)
+            if isinstance(decided[0], ToolResultBlock):
+                return decided
+            checked_call, _, kwargs = decided
+            outcome = await self._run(checked_call, tool, kwargs, span, None)
+        assert not isinstance(outcome, Waiting)  # only a sub-agent's call could, by now
+        return outcome
 
     async def _sub_run(
         self, call: ToolUseBlock, tool: AgentTool, kwargs: dict[str, Any], span: Any
@@ -2719,14 +2803,17 @@ class _Run:
         if place is not None:
             self._places[id(verdict)] = place
 
-    async def _decide(self, call: ToolUseBlock, span: Any, place: int | None = None) -> _Decided:
+    async def _decide(
+        self, call: ToolUseBlock, span: Any, place: int | None = None, tool: Tool | None = None
+    ) -> _Decided:
         """Everything before a tool runs: the hooks, validation, the gate and
         approval. Returns ``(call, tool, kwargs)`` to run, the outcome of a
         call that will not run, or a :class:`Waiting` call: one the gate says
         needs approval under ``approve=DEFER`` (no verdict is recorded yet: the
         person's decision makes it), or a call to a deferred tool once it has
-        passed."""
-        tool = self.tools.get(call.name)
+        passed. ``tool`` is given for a call an interpreter's code made."""
+        if tool is None:
+            tool = self.tools.get(call.name)
         if tool is None:
             return self._unknown(call)
         if self.hooks["before_tool"]:
@@ -3471,7 +3558,8 @@ class _Run:
 
         ``tool_calls`` are the calls handled so far in this run, other than
         ``current`` (the pending entry of the call being checked, matched by
-        identity: ids can repeat, or be missing), and ``tool_call_count``
+        identity: ids can repeat, or be missing), those made so far by code
+        that is still running included, and ``tool_call_count``
         their number (policy conditions cannot call ``len()``), so a rule can
         read ``tool and state['tool_call_count'] >= 10`` as easily as
         ``tool['arguments']['amount'] > 500``. It has to name ``tool`` to be
@@ -3489,6 +3577,7 @@ class _Run:
         dependency, say) reaches a check: a ``TypeError`` ends the run.
         """
         handled = [*self.calls, *(c for c in self._pending if c is not current)]
+        handled += [made for made, _ in self._from_code]
         if current is not None and self._paused is not None:
             # A waited-on call is checked without the entry held for it, as it was the first time.
             handled = [c for c in handled if c is not current]
@@ -3607,9 +3696,10 @@ def taints(tool: Tool) -> bool:
 
 
 def raise_any_block(errors: Sequence[Exception]) -> None:
-    """Raise the first :class:`SecurityBlockedError` in ``errors``, if any."""
+    """Raise the first of ``errors`` that ends the run, if any does: a
+    :class:`SecurityBlockedError`, or what ended a call an interpreter's code made."""
     for error in errors:
-        if isinstance(error, SecurityBlockedError):
+        if isinstance(error, (SecurityBlockedError, _WrapperFailed)):
             raise error
 
 

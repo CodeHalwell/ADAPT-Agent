@@ -1,4 +1,4 @@
-"""Examples 24 to 32 show what they say they show.
+"""Examples 24 to 35 show what they say they show.
 
 ``test_examples_run.py`` runs every numbered example and checks that it exits
 cleanly. These tests check the outcome each harness example exists to
@@ -13,6 +13,7 @@ import pytest
 
 from tests.dotfetch_support import dotfetch_available
 from tests.mcp_support import mcp_available
+from tests.monty_support import monty_available
 from tests.test_examples_run import REPO_ROOT, example_output
 
 
@@ -140,6 +141,25 @@ def test_dotfetch_offers_a_few_tools_the_gate_denies_one_and_the_limit_is_tuned(
     ]
     assert "kept: {'backoffice.dotfetch.limit': 2}" in out
     assert "tools_offered: 0.41 -> 0.87" in out
+
+
+def test_the_code_interpreter_makes_many_calls_and_the_gate_checks_each():
+    out = example_output("35_harness_code_interpreter.py")
+    assert out.isascii()
+    if not monty_available():
+        assert out.startswith("skipped: ")
+        return
+    assert "| 2 expired: R-000, R-025" in section(out, 1)
+    assert "turns: 2, calls: 50 to bottle" in section(out, 1)
+    checked = section(out, 2)
+    assert "| ordered 40 g for R-000" in checked and "ordered 215 g" not in checked
+    assert [line.split() for line in checked.splitlines()[-4:]] == [
+        ["reorder", "allow"],
+        ["dispose", "block"],
+        ["reorder", "block"],
+        ["dispose", "block"],
+    ]
+    assert "PermissionError" in section(out, 3) and "restarted" in section(out, 3)
 
 
 @pytest.fixture
