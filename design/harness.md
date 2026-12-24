@@ -61,7 +61,8 @@ Together these allow a loop that no framework closes for you:
   them is the user's job. Code the *model* writes is different: the optional
   `CodeInterpreter` (`harness/interpreter.py`) runs it in Monty, a sandbox
   someone else maintains, and the loop's part is to put every call that code
-  makes through the gate.
+  makes through the gate. What comes next for it is in
+  [`interpreter.md`](interpreter.md).
 - **Replacing the framework integrations.** They stay, and stay supported.
 - **Every provider on day one.** Two to start with.
 
