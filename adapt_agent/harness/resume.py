@@ -1039,12 +1039,13 @@ def offered_from_dict(data: Any) -> Offered:
 
 
 def call_to_dict(call: ToolCall) -> dict[str, Any]:
-    return {
+    data = {
         "name": call.name,
         "arguments": to_jsonable(call.arguments),
         "result": to_jsonable(call.result),
         "id": call.id,
     }
+    return data if call.type is None else {**data, "type": call.type}
 
 
 def call_from_dict(data: Any) -> ToolCall:
@@ -1055,7 +1056,10 @@ def call_from_dict(data: Any) -> ToolCall:
     call_id = data["id"]
     if call_id is not None and not isinstance(call_id, str):
         raise ValueError("a tool call's id must be text")
-    return ToolCall(text(data["name"], "tool name"), dict(arguments), data["result"], call_id)
+    kind = data.get("type")
+    if kind is not None and not isinstance(kind, str):
+        raise ValueError("a tool call's type must be text")
+    return ToolCall(text(data["name"], "tool name"), dict(arguments), data["result"], call_id, kind)
 
 
 def summary_from_dict(data: Any) -> Summary:

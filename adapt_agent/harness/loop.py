@@ -260,7 +260,7 @@ from adapt_agent.harness.subagents import answer as sub_answer
 from adapt_agent.harness.taint import Carried, Taint, from_history
 from adapt_agent.harness.tools import Tool, ToolFailed, render_result
 from adapt_agent.integrations._common import end_trace_error, error_summary, gate_view
-from adapt_agent.optimization.extractors import ToolCall, Trajectory
+from adapt_agent.optimization.extractors import CODE_CALL, ToolCall, Trajectory
 from adapt_agent.optimization.pricing import usage_cost
 from adapt_agent.optimization.providers import ModelProvider, TokenUsage, TruncatedResponseError
 from adapt_agent.optimization.retry import RetryPolicy
@@ -2167,8 +2167,7 @@ class _Run:
                 results.append(self._unrun(message, call, _CUT_OFF))
             elif isinstance(outcome, Waiting):
                 outcome.place, outcome.slot = len(results), len(self.calls)
-                held = outcome.call
-                self.calls.append(ToolCall(held.name, dict(held.arguments), None, held.id))
+                self.calls.append(self._entry(outcome.call, None))
                 self._waiting.append(outcome)
                 results.append(None)
             else:
@@ -2183,12 +2182,19 @@ class _Run:
         return its result block. Where the gate never passed the call as the
         model wrote it, what the model wrote is hidden from view."""
         block, value, ran, did_run = outcome
-        place = self._put_call(ToolCall(ran.name, dict(ran.arguments), value, ran.id), slot)
+        place = self._put_call(self._entry(ran, value), slot)
         if not did_run:
             self._unran.add(place)
         if not did_run or ran.arguments != made.arguments:
             hide_call(message, made)
         return block
+
+    def _entry(self, call: ToolUseBlock, value: Any) -> ToolCall:
+        """The trajectory's entry for ``call``, one the model made; an
+        interpreter's is marked as one, so that a check can tell it apart from
+        the calls its code made."""
+        kind = CODE_CALL if isinstance(self.tools.get(call.name), CodeTool) else None
+        return ToolCall(call.name, dict(call.arguments), value, call.id, kind)
 
     def _put_call(self, entry: ToolCall, slot: int | None) -> int:
         """Put ``entry`` in the trajectory, at ``slot`` held for it or at the
@@ -2400,7 +2406,7 @@ class _Run:
         finally:
             mine.set()
         ran = checked(decided)
-        pending = ToolCall(ran.name, dict(ran.arguments), None, ran.id)
+        pending = self._entry(ran, None)
         self._pending.append(pending)
         return decided, pending
 
@@ -2990,8 +2996,7 @@ class _Run:
         entry in the trajectory, or for a call that waited, the entry at
         ``slot`` held for it."""
         text = _NOT_RUN.format(tool=call.name, why=why)
-        entry = ToolCall(call.name, dict(call.arguments), text, call.id)
-        self._unran.add(self._put_call(entry, slot))
+        self._unran.add(self._put_call(self._entry(call, text), slot))
         hide_call(message, call)
         block = ToolResultBlock(call.id, text, is_error=True)
         if self.emit is not None:
@@ -3500,7 +3505,7 @@ class _Run:
         ):
             return result
         calls = [
-            ToolCall(c.name, {}, c.result, c.id) if place in self._unran else c
+            dataclasses.replace(c, arguments={}) if place in self._unran else c
             for place, c in enumerate(result.trajectory.tool_calls)
         ]
         return dataclasses.replace(

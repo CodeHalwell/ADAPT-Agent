@@ -2715,6 +2715,12 @@ memory loses them too. The model is told when that happens part-way through a ru
 **Dry runs.** A [dry run](#dry-runs) runs the code if every one of `tools` is
 `read_only`, and otherwise lists the `run_code` call as planned.
 
+**Evals.** The calls the code makes are in the trajectory, so the tool-call
+checks read them as they would the model's own. A [harvested](#harvesting-golden-rows)
+row lists those calls and not the code, and `tool_sequence` skips `run_code` unless
+the row names it. The same row can then score an agent with the interpreter and one
+without it.
+
 **Tuning.** `<name>.run_code.description` and
 `<name>.run_code.tool.<tool>.description` are parameters.
 
@@ -3408,7 +3414,9 @@ adapt harvest runs.jsonl --out candidates.jsonl --blocked --sample 50 --seed 1
   not ground truth, so it is never copied in.
 - `expected_tools` lists each call the gate let through, in order, with the
   arguments it ran with. Calls that never reached the gate (an unknown tool,
-  invalid arguments, a limit) and refused calls are left out.
+  invalid arguments, a limit) and refused calls are left out. So is a
+  [code interpreter's](#code-interpreter) own call, since the same work can be
+  done with other code: the calls its code made are listed instead.
 - `forbidden_tools` lists the tools whose calls the gate refused, unless the
   same tool also ran in that run. It is left out when nothing was refused, so
   `no_forbidden_tools` reports such a row rather than passing it unexamined.

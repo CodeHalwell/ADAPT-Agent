@@ -1224,6 +1224,10 @@ def settled_text(item: Any, role: str | None, depth: int) -> str | None:
 # -- trajectories: what the agent *did* ----------------------------------------
 
 
+#: The ``type`` of a harness interpreter's call, which holds code; the calls that code made follow it.
+CODE_CALL = "adapt_code_interpreter"
+
+
 @dataclasses.dataclass
 class ToolCall:
     """One tool invocation recovered from an agent run.
@@ -1236,7 +1240,8 @@ class ToolCall:
         id: The framework's call id, used to pair calls with their results.
         type: The framework's own word for the call, such as
             ``"web_search_call"``, when the model's provider or the framework
-            ran the tool. A check can name the call by it too.
+            ran the tool, or :data:`CODE_CALL` for a harness interpreter's. A
+            check can name the call by it too.
     """
 
     name: str

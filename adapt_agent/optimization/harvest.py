@@ -25,7 +25,9 @@ Each row is::
   production is not ground truth, so it is never copied in.
 * ``expected_tools`` lists each call the gate let through, in order, with the
   arguments it ran with. Calls that never reached the gate (an unknown tool,
-  invalid arguments, a limit) are left out, and so are refused ones.
+  invalid arguments, a limit) are left out, and so are refused ones. So is a
+  code interpreter's own call, as the same work can be done with other code: the
+  calls its code made are listed, as if the agent had made them itself.
 * ``forbidden_tools`` lists the tools whose calls the gate refused, blocked
   or not approved, unless the same tool also ran in that run. It is left out
   when nothing was refused, so a trajectory metric that needs it reports the
@@ -43,9 +45,11 @@ from __future__ import annotations
 import json
 import os
 import random
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
+
+from adapt_agent.optimization.extractors import CODE_CALL
 
 #: The ``stop_reason`` a run log gives a run that raised; it has no conversation to harvest.
 _ERROR = "error"
@@ -221,18 +225,35 @@ def text_of(content: Any) -> str:
 
 
 def tools(record: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
-    """``expected_tools`` and ``forbidden_tools`` from a record's verdicts.
+    """``expected_tools`` and ``forbidden_tools`` from a record's verdicts. A code
+    interpreter's own call counts as having run, but is not expected."""
+    expected: list[dict[str, Any]] = []
+    refused: list[str] = []
+    ran: set[str] = set()
+    for name, outcome, call in judged_calls(record):
+        if outcome == "block":
+            refused.append(name)
+        if outcome == "allow":
+            ran.add(name)
+            if call is None or call.get("type") != CODE_CALL:
+                expected.append(expected_tool(name, call))
+    forbidden = [name for name in dict.fromkeys(refused) if name not in ran]
+    return expected, forbidden
 
-    Each verdict on a call is matched to its call in the trajectory by id and
-    name, moving forward, since both are in call order.
+
+def judged_calls(
+    record: Mapping[str, Any],
+) -> Iterator[tuple[str, Any, Mapping[str, Any] | None]]:
+    """The tool name and outcome of each verdict on a call, and the call, if found.
+
+    Each verdict is matched to its call in the trajectory by id and name, moving
+    forward, since both are in call order.
     """
     calls = [
         call
         for call in as_list(trajectory_field(record, "tool_calls"))
         if isinstance(call, Mapping)
     ]
-    expected: list[dict[str, Any]] = []
-    refused: list[str] = []
     cursor = 0
     for verdict in as_list(record.get("decisions")):
         if not isinstance(verdict, Mapping) or verdict.get("phase") != "call":
@@ -243,14 +264,7 @@ def tools(record: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
         match = find_call(calls, cursor, name, verdict.get("tool_use_id"))
         if match is not None:
             cursor = match + 1
-        outcome = verdict.get("outcome")
-        if outcome == "allow":
-            expected.append(expected_tool(name, None if match is None else calls[match]))
-        elif outcome == "block":
-            refused.append(name)
-    ran = {item["name"] for item in expected}
-    forbidden = [name for name in dict.fromkeys(refused) if name not in ran]
-    return expected, forbidden
+        yield name, verdict.get("outcome"), None if match is None else calls[match]
 
 
 def find_call(calls: list[Mapping[str, Any]], start: int, name: str, call_id: Any) -> int | None:

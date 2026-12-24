@@ -27,6 +27,7 @@ from adapt_agent.exceptions import ParameterWriteError, SecurityBlockedError
 from adapt_agent.harness import (
     DEFER,
     Agent,
+    Checkpoint,
     CodeInterpreter,
     CodeInterpreterError,
     Hooks,
@@ -44,7 +45,10 @@ from adapt_agent.harness import (
 from adapt_agent.harness.interpreter import ERROR_NOTE, RESTARTED_NOTE, plain
 from adapt_agent.harness.testing import call_tool, reply, tool_calls
 from adapt_agent.observability import AgentObserver
+from adapt_agent.optimization.dataset import GoldenDataset
+from adapt_agent.optimization.extractors import CODE_CALL
 from adapt_agent.optimization.harvest import harvest
+from adapt_agent.optimization.trajectory import tool_call_args_match, tool_called, tool_sequence
 from adapt_agent.security.taint_tracker import TaintLevel
 from tests.monty_support import monty_available, stand_in
 
@@ -518,12 +522,55 @@ def test_a_stream_shows_the_codes_calls_and_hides_the_arguments_of_a_refused_one
     ]
 
 
-def test_a_logged_run_gives_golden_rows_with_the_codes_calls_in_order(tmp_path: Path) -> None:
+def test_a_harvested_row_holds_the_codes_calls_and_not_the_code(tmp_path: Path) -> None:
     log = tmp_path / "runs.jsonl"
     agent([code("find_order('1')", "find_order('2')")], find_order, run_log=RunLog(log)).run("go")
     (row,) = harvest(log)
-    assert [each["name"] for each in row["expected_tools"]] == ["run_code", *["find_order"] * 2]
-    assert row["expected_tools"][2]["args"] == {"order_id": "2"}
+    assert row["expected_tools"] == [
+        {"name": "find_order", "args": {"order_id": "1"}},
+        {"name": "find_order", "args": {"order_id": "2"}},
+    ]
+    direct = tool_calls(
+        call_tool("find_order", {"order_id": "1"}, id="a"),
+        call_tool("find_order", {"order_id": "2"}, id="b"),
+    )
+    without = Agent(model=ScriptedProvider([direct, reply("done")]), tools=[find_order])
+    rewritten = agent([code("[find_order(str(n)) for n in (1, 2)]")], find_order)
+    golden = GoldenDataset.from_list([row])[0]
+    for result in (rewritten.run("go"), without.run("go")):
+        for metric in (
+            tool_called(),
+            tool_call_args_match(),
+            tool_sequence(mode="exact", check_args=True),
+            tool_sequence(mode="no_extra"),
+        ):
+            assert metric(result, None, golden) == 1.0, metric.name
+
+
+def test_a_check_that_names_the_interpreter_still_finds_its_call() -> None:
+    result = agent([code("find_order('1')")], find_order).run("go")
+    for name in ("run_code", CODE_CALL):
+        assert tool_called(name)(result, None) == 1.0
+        assert tool_sequence([name, "find_order"], mode="exact")(result, None) == 1.0
+        assert tool_sequence(["find_order", name], mode="in_order")(result, None) == 0.0
+
+
+def test_a_harvested_row_does_not_forbid_an_interpreter_that_also_ran(tmp_path: Path) -> None:
+    log = tmp_path / "runs.jsonl"
+    enforcer = PolicyEnforcer()
+    enforcer.add_rule(
+        "no_secrets",
+        "No code that names a secret",
+        "tool['name'] == 'run_code' and 'secret' in tool['arguments']['code']",
+        action="block",
+    )
+    gate = GovernanceGate(policy_enforcer=enforcer)
+    turns = [code("'secret'"), code("find_order('1')", id="c2")]
+    result = agent(turns, find_order, gate=gate, run_log=RunLog(log)).run("go")
+    assert [v.outcome for v in result.decisions if v.phase == "call"] == ["block", "allow", "allow"]
+    (row,) = harvest(log)
+    assert "forbidden_tools" not in row
+    assert [each["name"] for each in row["expected_tools"]] == ["find_order"]
 
 
 def test_the_trace_has_every_call_the_code_makes() -> None:
@@ -544,9 +591,32 @@ def test_code_that_waited_for_approval_runs_on_resume_in_a_new_sandbox() -> None
     paused = agent([code("find_order('2')['total']")], find_order, policy=policy, approve=DEFER)
     first = paused.run("go")
     assert first.stop_reason == "awaiting_approval"
+    assert [call.type for call in first.trajectory.tool_calls] == [CODE_CALL]
     result = paused.resume(first.checkpoint, decisions={"c1": True})
     assert shown(result) == [f"4.0\n{RESTARTED_NOTE}"]
     assert calls(result) == [("c1", "run_code"), ("c1/1", "find_order")]
+    assert [call.type for call in result.trajectory.tool_calls] == [CODE_CALL, None]
+
+
+def test_a_run_that_pauses_later_still_knows_which_call_ran_code() -> None:
+    @tool(deferred=True)
+    def ask_a_person(question: str) -> str:
+        """Ask."""
+        raise AssertionError("answered elsewhere")
+
+    turns = [
+        code("find_order('1')"),
+        tool_calls(call_tool("ask_a_person", {"question": "Send it?"}, id="c2")),
+    ]
+    paused = Agent(
+        model=ScriptedProvider([*turns, reply("done")]),
+        tools=[CodeInterpreter(tools=[find_order]), ask_a_person],
+    )
+    first = paused.run("go")
+    assert first.checkpoint is not None
+    saved = Checkpoint(json.loads(json.dumps(first.checkpoint.to_record())))
+    result = paused.resume(saved, results={"c2": "yes"})
+    assert [call.type for call in result.trajectory.tool_calls] == [CODE_CALL, None, None]
 
 
 # -- settings -------------------------------------------------------------------------

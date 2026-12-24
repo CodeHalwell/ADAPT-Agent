@@ -1,7 +1,7 @@
 # Code interpreter: what comes next
 
-**Status:** the interpreter is built (`adapt_agent/harness/interpreter.py`);
-everything below is a proposal · **Date:** 24 December 2026
+**Status:** the interpreter (`adapt_agent/harness/interpreter.py`) and step 1 are
+built; the rest is planned · **Date:** 24 December 2026
 
 `CodeInterpreter` runs the model's Python in Monty and puts every call that code
 makes through the gate. This plan covers what it needs to fit the rest of the
@@ -34,19 +34,22 @@ Against Monty 1.7.0, on 24 December 2026:
 | 5 | MCP and dotfetch tools in code | Medium | 2 |
 | 6 | Pausing part-way through code | Large | 2 |
 
-Steps 3 to 6 wait for the benchmark. Steps 5 and 6 do not depend on 3 or 4.
+Steps 3 to 6 wait for the benchmark, and step 6 also for an agent that needs it.
+Steps 5 and 6 do not depend on 3 or 4.
 
 ### 1. Golden rows leave `run_code` out
 
-`harvest` writes the exact code into `expected_tools`, so a run that makes the same
-calls with different code scores 0.67 on `tool_call_args_match`. Leave the
-`run_code` call out and keep the calls the code made. Rows like that scored 1.0 on
-`tool_called`, `tool_call_args_match` and `tool_sequence`, for an agent that used
-the interpreter and for one that called the tools directly. The benchmark needs
-that.
+*Status: built.*
 
-The loop marks the interpreter's call with `ToolCall.type`, a field the record
-already carries, so that `harvest` need not guess from the name.
+`harvest` wrote the exact code into `expected_tools`, so a run that made the same
+calls with different code scored 0.67 on `tool_call_args_match`. It now leaves the
+`run_code` call out and keeps the calls the code made. The loop marks the
+interpreter's call with `ToolCall.type`, a field the record already carried, so that
+nothing has to guess from the name.
+
+One thing was not in the plan. `tool_sequence` in its `exact` and `no_extra` modes
+counted `run_code` as an extra call and failed the run, so it now skips that call
+unless the row names it.
 
 **Done when:** a row harvested from an interpreter run scores 1.0 for a run that
 makes the same calls directly.
@@ -115,9 +118,8 @@ There is no `shell(command)`: the gate would see one string, so a policy could s
 little about it.
 
 **This meets a non-goal.** `design/harness.md` rules out "built-in file or shell
-tools". Proposal: step 3 belongs in the harness, since only the loop can answer file
-operations, and the tools here go in a package of their own. The harness stays small,
-and the set can grow at its own pace.
+tools". Step 3 belongs in the harness, since only the loop can answer file operations.
+The tools here go in a package of their own.
 
 ### 5. MCP and dotfetch tools in code
 
@@ -141,7 +143,7 @@ already handles. Deferred tools and sub-agents could then be called from code to
 
 - **Trust.** A checkpoint is already trusted input, but this one also holds the state
   of an interpreter, and Monty does not check it. Sign it, or say plainly that the
-  store must be private. Decide before building.
+  store must be private. That is still to be decided.
 - **Upgrades.** Monty does not promise to read an older version's sandbox. Record the
   version, and answer the call as not run if it will not load.
 - **Size.** A saved sandbox grows with its variables. Above a limit, refuse as today.
@@ -156,10 +158,10 @@ had, and a changed or outdated checkpoint fails cleanly.
 - The seven framework integrations. The checks on a call live in the harness's loop,
   so this means moving them somewhere both can use. Only worth it if step 2 goes well.
 
-## To decide
+## Decisions
 
-1. **Where step 4 lives:** a package of its own (proposed), or the harness, dropping
-   the non-goal.
-2. **What the benchmark runs on:** which hosted model, and how much it may spend.
-3. **Whether step 6 is wanted:** it is the largest, and only helps agents that use
-   `approve=DEFER`. Otherwise, offering those tools to the agent directly is enough.
+| Question | Decision | Why |
+| --- | --- | --- |
+| **Where step 4 lives** | A package of its own | It keeps the non-goal, and the set can grow without the harness growing with it. |
+| **What the benchmark runs on** | The local `qwen3.5:2b` first; a hosted model only with a key and a limit on spending | The local run is free, and the other benchmarks already use that model. It cannot settle the question alone if the model is too small to write the code. |
+| **Whether to build step 6** | Not until an agent needs it | It is the largest step and the only one that adds to what a checkpoint is trusted with. A tool that needs approval can be offered to the agent directly, which pauses today. |

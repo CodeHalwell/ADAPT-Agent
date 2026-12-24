@@ -55,6 +55,7 @@ from functools import cached_property
 from typing import Any
 
 from .extractors import (
+    CODE_CALL,
     ToolCall,
     Trajectory,
     extract_trajectory,
@@ -610,6 +611,10 @@ def tool_sequence(
     With ``check_args=True`` a call only counts as an expected one when its
     arguments satisfy the expectation's ``args`` (as in
     :func:`tool_call_args_match`); otherwise only names are compared.
+
+    A harness code interpreter's own call is compared only if the expected list
+    names it. What its code did is in the calls that follow, so a run that makes
+    them from code and one that makes them directly match the same list.
     """
     if mode not in _SEQUENCE_MODES:
         raise ValueError(f"mode must be one of {_SEQUENCE_MODES}, got {mode!r}")
@@ -617,7 +622,7 @@ def tool_sequence(
 
     def fn(output: Any, expected: Any, example: Any = None) -> float:
         wanted = read_expected_tools(example, expected_tools, "tool_sequence")
-        calls = list(known_trajectory(output).tool_calls)
+        calls = without_code(known_trajectory(output).tool_calls, {each["name"] for each in wanted})
 
         def ok(spec: dict[str, Any], call: ToolCall) -> bool:
             if spec["name"] not in names_of(call):
@@ -627,6 +632,13 @@ def tool_sequence(
         return 1.0 if sequence_matches(mode, wanted, calls, ok) else 0.0
 
     return Metric("tool_sequence", fn, needs_example=True)
+
+
+def without_code(calls: Sequence[ToolCall], named: set[str]) -> list[ToolCall]:
+    """``calls`` less those that only ran code, unless ``named`` names them."""
+    return [
+        call for call in calls if call.type != CODE_CALL or not named.isdisjoint(names_of(call))
+    ]
 
 
 def sequence_matches(
