@@ -257,7 +257,9 @@ to the task's `interrupt()` calls in the order they are made. A person's answer 
 therefore sure to reach the call they were shown only if that call has its task to
 itself. `create_agent` sees to that. In your own graph, route with
 `send_tool_calls` (or your own `Send("tools", [call])`), which sends each call of a
-message to a task of its own.
+message to a task of its own. The policy and the tools still get the graph's state.
+On LangGraph 1.2 a tool gets it as a dict even if it is a Pydantic model or a
+dataclass; since 1.3 it is what your graph defines.
 
 Behind an ordinary edge, such as `tools_condition`, all the calls of a message
 share one task. A message with a single call is asked about as usual. In a message

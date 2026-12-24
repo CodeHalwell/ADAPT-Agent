@@ -23,18 +23,19 @@ pytest.importorskip("langchain.agents")
 
 from langchain.agents import create_agent  # noqa: E402
 from langchain_core.language_models.chat_models import BaseChatModel  # noqa: E402
-from langchain_core.messages import AIMessage, ToolMessage  # noqa: E402
+from langchain_core.messages import AIMessage, AnyMessage, ToolMessage  # noqa: E402
 from langchain_core.outputs import ChatGeneration, ChatResult  # noqa: E402
 from langchain_core.tools import tool  # noqa: E402
 from langgraph.checkpoint.memory import InMemorySaver  # noqa: E402
 from langgraph.func import entrypoint, task  # noqa: E402
 from langgraph.graph import END, START, MessagesState, StateGraph  # noqa: E402
 from langgraph.graph.message import add_messages  # noqa: E402
-from langgraph.prebuilt import ToolNode, tools_condition  # noqa: E402
+from langgraph.prebuilt import InjectedState, ToolNode, tools_condition  # noqa: E402
 from langgraph.types import Command, Send  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
 from adapt_agent.core.governance import ToolPolicy  # noqa: E402
+from adapt_agent.core.policy import PolicyEnforcer  # noqa: E402
 from adapt_agent.exceptions import SecurityBlockedError  # noqa: E402
 from adapt_agent.integrations.langgraph import (  # noqa: E402
     governance_middleware,
@@ -103,11 +104,16 @@ def governed(**options: Any) -> ToolNode:
     return ToolNode([transfer, note], **governance_tool_wrapper(tool_policy=ASK, **options))
 
 
-def hand_built(*script: AIMessage, route: Any = tools_condition, tools: Any = None) -> Any:
+def hand_built(
+    *script: AIMessage,
+    route: Any = tools_condition,
+    tools: Any = None,
+    schema: Any = MessagesState,
+) -> Any:
     """The usual loop: the model, then the tools it called, then the model again."""
     model = Script(script=list(script))
-    graph = StateGraph(MessagesState)
-    graph.add_node("model", lambda state: {"messages": [model.invoke(state["messages"])]})
+    graph = StateGraph(schema)
+    graph.add_node("model", lambda state: {"messages": [model.invoke("go on")]})
     graph.add_node("tools", tools or governed())
     graph.add_edge(START, "model")
     graph.add_conditional_edges("model", route, ["tools", END])
@@ -203,6 +209,45 @@ OWN_TASKS = {
         lambda call, state: {"messages": [AIMessage("", tool_calls=[call])]}
     ),
 }
+
+
+class Customer(MessagesState):
+    plan: str
+
+
+class CustomerModel(BaseModel):
+    messages: Annotated[list[AnyMessage], add_messages]
+    plan: str
+
+
+@dataclasses.dataclass
+class CustomerRecord:
+    messages: Annotated[list[AnyMessage], add_messages]
+    plan: str
+
+
+@tool
+def plan_of(state: Annotated[Any, InjectedState]) -> str:
+    """Look up the customer's plan, in the graph's state."""
+    return state["plan"] if isinstance(state, dict) else state.plan
+
+
+@pytest.mark.parametrize("schema", [Customer, CustomerModel, CustomerRecord])
+@pytest.mark.parametrize(("plan", "ran"), [("free", []), ("paid", [1])])
+def test_a_call_in_a_task_of_its_own_still_has_the_graphs_state(
+    schema: Any, plan: str, ran: list[int]
+) -> None:
+    """The task is sent only the call, and LangGraph reads the state from the graph."""
+    rules = PolicyEnforcer()
+    free = "tool['name'] == 'transfer' and state['plan'] == 'free'"
+    rules.add_rule("free_plan", "No transfers on the free plan", free, action="block")
+    gate = governance_tool_wrapper(policy_enforcer=rules, on_tool_violation="refuse")
+    look_up = {"name": "plan_of", "args": {}, "id": "look up"}
+    both = AIMessage("", tool_calls=[*calls(1).tool_calls, look_up])
+    tools = ToolNode([transfer, plan_of], **gate)
+    app = hand_built(both, route=send_tool_calls, tools=tools, schema=schema)
+    out = app.invoke({"messages": [("user", "pay for lunch")], "plan": plan}, THREAD)
+    assert RAN == ran and plan in tool_texts(out)
 
 
 @pytest.mark.parametrize("route", OWN_TASKS.values(), ids=OWN_TASKS.keys())
