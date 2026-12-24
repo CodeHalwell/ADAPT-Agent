@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-24
+
+**Upgrading from 0.10.0:** this release fixes what a review of 0.10.0 found, most of
+it in how calls are approved or refused and in how an agent is scored. If you use
+approvals, a tool policy or the injection detector, read *Security* first. Nothing
+public was removed or renamed, and what 0.10.0 saved still loads: configs, datasets,
+reports, tuned files, sessions, paused runs and checkpoints. There are three
+exceptions, all listed below: a config or tuned file with a web address as a model, an
+optimiser's checkpoint that a tool-call check scored, and the stored verdicts of a
+judge given as a plain function. Scores can move both ways without any change to your
+agent, so make a new `--baseline` with this version before you compare with it.
+
 ### Behaviour changes to check before upgrading
 
 - **A tool-call check can fail where it passed.** `adapt evaluate` and tuning lost
@@ -299,6 +311,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after a nested rule, straight inside an `@media` nested in a rule, or in a rule
   that never closes was often not counted, so a `SYSTEM:` that a browser shows at
   the start of a line was taken for the middle of one.
+- **The jobs that build and publish a release no longer restore a build cache**, which
+  any other job of the same run can write to.
+
+### Known limits
+
+- As before, no model has been trained on Tinker with this release. The adapter is
+  tested with the real cookbook and a stand-in for the service.
 
 ## [0.10.0] - 2026-12-22
 
@@ -3971,7 +3990,8 @@ package that actually installs and is usable end to end.
   optimization, adversarial defense, evaluation, observability, patches, and the
   `adapt-agent` CLI (`info` command).
 
-[Unreleased]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.7.0...v0.8.0
