@@ -541,6 +541,12 @@ happen to have a `role` or `type` field (`{"name": "Ann", "role":
 the extractor cannot read falls back to the last readable text rather than
 `""`. A Pydantic AI structured run is read from its `final_result` tool call.
 
+**An agent that gave no answer is graded on `""`**, never on what its tools were
+asked or returned: `{"output": "", "tool_calls": [...]}`, a message that only
+calls a tool, a run that waits for an approval. A dataclass or model with
+`output` and `tool_calls` is read like that dict. A record of your own with an
+empty field (`{"text": "", "label": "spam"}`) is still returned whole.
+
 ```python
 from adapt_agent.evaluation import extract_output_text, register_extractor
 

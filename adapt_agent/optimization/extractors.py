@@ -71,6 +71,11 @@ _MAPPING_KEYS = (
     "message",
 )
 
+#: Those that name an agent's output and nothing else.
+_OUTPUT_KEYS = ("output", "final_output", "output_text")
+#: What an agent's own result may have beside its output.
+_RUN_KEYS = frozenset({"tool_calls", "steps", "usage"})
+
 #: Marks a governed adapter's own ``{"result": ...}`` wrapper (``GovernedEnvelope``).
 _GOVERNED_ENVELOPE_MARKER = "__adapt_governed_envelope__"
 #: The key such a wrapper keeps its payload under.
@@ -140,9 +145,8 @@ def is_pydantic_ai_result(value: Any) -> bool:
 
 
 def unwrap_pydantic_ai_result(value: Any) -> Any:
-    if hasattr(value, "output"):
-        return getattr(value, "output", None)
-    return getattr(value, "data", None)
+    output = value.output if hasattr(value, "output") else value.data
+    return "" if output is None else output
 
 
 def is_openai_agents_result(value: Any) -> bool:
@@ -151,7 +155,8 @@ def is_openai_agents_result(value: Any) -> bool:
 
 
 def unwrap_openai_agents_result(value: Any) -> Any:
-    return getattr(value, "final_output", None)
+    """The final output, which a run that stopped for an approval does not have yet."""
+    return "" if value.final_output is None else value.final_output
 
 
 def is_crewai_output(value: Any) -> bool:
@@ -364,7 +369,7 @@ def mapping_role(item: Mapping[Any, Any]) -> str | None:
         return "other"
     if item.get("type") in _TOOL_CALL_ITEM_TYPES and "call_id" in item:
         return "assistant"
-    if not ("content" in item or "parts" in item):
+    if not any(key in item for key in ("content", "parts", "tool_calls")):
         return None
     return first_role(item.get(key) for key in ("role", "type"))
 
@@ -449,7 +454,7 @@ def mapping_turn_is_empty(item: Mapping[Any, Any]) -> bool:
     if item.get("type") in _TOOL_CALL_ITEM_TYPES:
         return True
     if "content" not in item and "parts" not in item:
-        return False
+        return "tool_calls" in item  # a dumped OpenAI message without its empty fields
     return content_is_empty(item.get("content", item.get("parts")))
 
 
@@ -464,6 +469,24 @@ def content_is_empty(content: Any) -> bool:
     if isinstance(content, Sequence) and not isinstance(content, bytes):
         return not parts_text(content)
     return False
+
+
+def is_silent_turn(value: Any) -> bool:
+    """An assistant's message that says nothing, such as one that only calls a tool.
+
+    Handed back as unreadable, it would be graded on the arguments of its calls.
+    Gemini's response has the parts of its message, but no role.
+    """
+    role = message_role(value)
+    if role is None and not isinstance(value, Mapping) and is_content_parts(value):
+        calls = any(get(part, "function_call") is not None for part in value.parts)
+        return calls and parts_text(value.parts) is None
+    return role == "assistant" and turn_is_empty(value) and not says_it_elsewhere(value)
+
+
+def says_it_elsewhere(message: Any) -> bool:
+    """Whether OpenAI put a refusal, or what a voice model said, beside an empty ``content``."""
+    return bool(get(message, "refusal") or get(message, "audio"))
 
 
 def is_maf_response(value: Any) -> bool:
@@ -485,7 +508,8 @@ def unwrap_maf_response(value: Any) -> Any:
 
     ``text`` concatenates every message. A response normally holds only the
     agent's own, but when it holds another speaker's too the message list is
-    read instead, so the role rules apply and the prompt is not scored.
+    read instead, so the role rules apply and the prompt is not scored. A
+    response of tool calls alone has no text in any message, and no answer.
     """
     messages = getattr(value, "messages", None)
     if is_sequence(messages):
@@ -494,6 +518,8 @@ def unwrap_maf_response(value: Any) -> Any:
     text = getattr(value, "text", None)
     if isinstance(text, str) and text.strip():
         return text
+    if is_sequence(messages) and all(getattr(message, "text", None) == "" for message in messages):
+        return ""
     return messages
 
 
@@ -551,7 +577,40 @@ def unwrap_mapping(value: Any) -> Any:
         if candidate is None or (isinstance(candidate, str) and not candidate):
             continue
         return candidate
-    return None
+    return "" if is_empty_result(value) and not says_it_elsewhere(value) else None
+
+
+def is_empty_result(value: Mapping[Any, Any]) -> bool:
+    """Whether a mapping with nothing under any usual key is an agent's result without an answer.
+
+    Graded as it stands, the result is what its tools returned, which often holds
+    the expected words. A record may have an empty field of such a name too
+    (``{"text": "", "label": "spam"}``) and is handed back whole. What tells them
+    apart is ``output`` or ``tool_calls`` beside it, a governed adapter's mark, or
+    that there is nothing else in it.
+    """
+    keys = [key for key in _MAPPING_KEYS if key in value]
+    if not keys:
+        return "tool_calls" in value and _RUN_KEYS.issuperset(value)
+    return (
+        len(value) == 1
+        or "tool_calls" in value
+        or any(key in _OUTPUT_KEYS for key in keys)
+        or getattr(value, _GOVERNED_ENVELOPE_MARKER, False) is True
+    )
+
+
+def is_own_result(value: Any) -> bool:
+    """An object with the fields of the plain mapping that a custom agent returns.
+
+    A dataclass or a model of that form is no structured answer. Handed back
+    whole, what a tool returned would be graded with what the agent said.
+    """
+    return hasattr(value, "output") and hasattr(value, "tool_calls")
+
+
+def unwrap_own_result(value: Any) -> Any:
+    return "" if value.output is None else value.output
 
 
 def is_object(value: Any) -> bool:
@@ -669,6 +728,12 @@ _BUILTIN_EXTRACTORS: list[tuple[str, ExtractorPredicate, ExtractorFn]] = [
     ("object_attrs", is_object, unwrap_object_attrs),
 ]
 
+#: Tried before those where the answer is wanted as text; a structured check still gets the whole.
+_TEXT_EXTRACTORS: list[tuple[str, ExtractorPredicate, ExtractorFn]] = [
+    ("silent_turn", is_silent_turn, lambda value: ""),
+    ("own_result", is_own_result, unwrap_own_result),
+]
+
 #: User-registered entries; always tried before the built-ins.
 _CUSTOM_EXTRACTORS: list[tuple[str, ExtractorPredicate, ExtractorFn]] = []
 
@@ -693,22 +758,28 @@ def available_extractors() -> list[str]:
     return [name for name, _, _ in (*_CUSTOM_EXTRACTORS, *_BUILTIN_EXTRACTORS)]
 
 
-def specific_extractors() -> list[tuple[str, ExtractorPredicate, ExtractorFn]]:
+def specific_extractors(
+    for_text: bool = False,
+) -> list[tuple[str, ExtractorPredicate, ExtractorFn]]:
     """Every registered extractor but the attribute catch-all, which matches anything."""
     return [
         entry
-        for entry in (*_CUSTOM_EXTRACTORS, *_BUILTIN_EXTRACTORS)
+        for entry in (
+            *_CUSTOM_EXTRACTORS,
+            *(_TEXT_EXTRACTORS if for_text else ()),
+            *_BUILTIN_EXTRACTORS,
+        )
         if entry[2] is not unwrap_object_attrs
     ]
 
 
-def unwrap_specific(value: Any) -> Any:
+def unwrap_specific(value: Any, for_text: bool = False) -> Any:
     """``value`` less one layer, peeled by the first specific extractor that can, else ``None``.
 
     An extractor that raises, or declines by returning ``None`` or ``value``
     itself, is passed over.
     """
-    for _, predicate, unwrap in specific_extractors():
+    for _, predicate, unwrap in specific_extractors(for_text):
         try:
             if not predicate(value):
                 continue
@@ -1061,7 +1132,7 @@ def extract(value: Any, depth: int) -> Any:
         return value
     if isinstance(value, Sequence):
         return extract_sequence(value, depth)
-    inner = unwrap_specific(value)
+    inner = unwrap_specific(value, for_text=True)
     if inner is not None:
         return extract(inner, depth - 1)
     if is_declared_model(value):
@@ -1069,7 +1140,7 @@ def extract(value: Any, depth: int) -> Any:
     inner = unwrap_object_attrs(value)
     if inner is not None and inner is not value:
         return extract(inner, depth - 1)
-    return value
+    return "" if get(value, "output") == "" else value
 
 
 def extract_sequence(value: Sequence[Any], depth: int) -> Any:

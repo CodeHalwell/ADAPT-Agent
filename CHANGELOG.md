@@ -73,6 +73,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   move both ways. A sign before a currency counts, `3/4` is 0.75 (a typed `8/10`
   still matches 8 as well), and `$4 million` as a reference no longer matches a
   plain 4.
+- **An agent that gives no answer is graded on an empty text** (see *Fixed*). A
+  text check such as `contains` can fail where it passed on the agent's tool calls.
+  A dataclass or model with `output` and `tool_calls` is graded on its `output`.
 
 ### Added
 
@@ -131,6 +134,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   number that the answer gives, at its
   [full value](docs/evals.md#which-number-numeric_close-reads). Of 4,204 correct
   answers by three models to maths questions, 70 failed before and 2 do now.
+- **An agent could score without answering.** `{"output": "", "tool_calls": [...]}`
+  was graded as a whole, so `contains` found the expected words in what a search had
+  returned. The same went for a single OpenAI, Anthropic or Gemini message that only
+  calls a tool, for an OpenAI Agents run that waits for an approval, and for a wrong
+  answer in a dataclass or model with `output` and `tool_calls`. Checks on structured
+  output still get the whole result.
 - **A constraint on a metric that failed on every row was met.** The baseline's 0.0
   is an error default, and nothing falls below it. The search now refuses to start.
 - **A tool call could hide behind an earlier one.** Some servers number the calls of
