@@ -211,6 +211,14 @@ def test_any_text_can_be_compared(seed: int) -> None:
     assert words_of('{"Score":\\n 10.0/10}') == " score 10.0 / 10 "
 
 
+@pytest.mark.parametrize(
+    "digits", ["65", "0" * 5000 + "65", "9" * 5000], ids=["a", "zeros", "nines"]
+)
+def test_an_answer_may_hold_any_character_reference(digits: str) -> None:
+    judge = LLMJudge(lambda prompt: "Fair.\nScore: 3/10")
+    assert judge.score("Which letter?", f"&#{digits};").score == 0.3
+
+
 LARGE = [
     ("fields", lambda n: {"score": 10, **{f"k{i}": f"v{i}" for i in range(n)}}),
     ("words", lambda n: {"score": 10, "reasoning": "very " * n}),

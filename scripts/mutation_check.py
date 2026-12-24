@@ -1293,6 +1293,14 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_JUDGE_QUOTATIONS,
     ),
     Mutant(
+        "opt-judge-any-reference",
+        _JUDGE,
+        "&(?:#[0-9]{1,15}(?![0-9])",
+        "&(?:#[0-9]+(?![0-9])",
+        "an answer is graded whatever character references it holds",
+        tests=_TESTS_JUDGE_QUOTATIONS,
+    ),
+    Mutant(
         "opt-judge-quoted-winner-in-prose",
         _JUDGE,
         "return None if all(words_of(m[0]) in source for m in found) else found[0][1].upper()",

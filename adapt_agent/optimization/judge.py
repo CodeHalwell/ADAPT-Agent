@@ -1532,7 +1532,7 @@ _WORD_RE = re.compile(r"\d+(?:\.\d+)?|[^\W\d_]+|/")
 #: JSON's escapes for white space and for a character by its number, and HTML's references to one.
 _ESCAPE_RE = re.compile(
     r"\\(?:[bfnrt]|u(?P<code>[0-9a-fA-F]{4}))"
-    r"|&(?:#0*+[0-9]{1,7}(?![0-9])|#[xX]0*+[0-9a-fA-F]{1,6}(?![0-9a-fA-F])|[A-Za-z][A-Za-z0-9]{1,31});?"
+    r"|&(?:#[0-9]{1,15}(?![0-9])|#[xX][0-9a-fA-F]{1,15}(?![0-9a-fA-F])|[A-Za-z][A-Za-z0-9]{1,31});?"
 )
 _TAG_RE = re.compile(r"</?[\w:-]+>")
 
