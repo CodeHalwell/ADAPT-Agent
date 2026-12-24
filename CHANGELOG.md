@@ -76,6 +76,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **An agent that gives no answer is graded on an empty text** (see *Fixed*). A
   text check such as `contains` can fail where it passed on the agent's tool calls.
   A dataclass or model with `output` and `tool_calls` is graded on its `output`.
+- **An `LLMJudge` given as a function needs a name to keep its verdicts in a file**
+  (see *Fixed*), and raises `ValueError` without one. Wrap it:
+  `CallableProvider(my_judge, model="my-judge-1")`. What such a judge has stored so
+  far is not read again.
 
 ### Added
 
@@ -140,6 +144,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   calls a tool, for an OpenAI Agents run that waits for an approval, and for a wrong
   answer in a dataclass or model with `output` and `tool_calls`. Checks on structured
   output still get the whole result.
+- **A judge could be handed another judge's grades.** A verdict cache knew every
+  judge given as a function by the same name, so a stricter one, or one that asks a
+  better model, got the grades of the one before it without being called. In memory
+  each function now has its own grades, and a cache on disk asks for a name.
 - **A constraint on a metric that failed on every row was met.** The baseline's 0.0
   is an error default, and nothing falls below it. The search now refuses to start.
 - **A tool call could hide behind an earlier one.** Some servers number the calls of

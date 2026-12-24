@@ -409,7 +409,8 @@ Companion utilities (importable from `adapt_agent.evaluation` and
   `samples` calls per row.
 - `cache` — reuse verdicts instead of paying for them again: `True` for an
   in-memory cache, a path for one kept on disk, or a `VerdictCache`. Error
-  verdicts are never cached.
+  verdicts are never cached. A judge given as a function needs a name for a cache
+  on disk (`CallableProvider(function, model="my-judge-1")`), else `ValueError`.
 - `VerdictCache(path=None)` — the cache itself, to share between judges.
   `path` is a JSON Lines file, appended to and safe to delete; `None` keeps
   it in memory. Thread-safe; `hits` and `misses` count lookups.

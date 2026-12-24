@@ -53,8 +53,10 @@ import re
 import statistics
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from types import MethodType
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from adapt_agent.optimization.retry import (
@@ -279,6 +281,9 @@ class VerdictCache:
 
     def __init__(self, path: str | os.PathLike[str] | None = None):
         self.path = None if path is None else os.fspath(path)
+        self._id = uuid.uuid4().hex
+        #: Judges without a name. Kept, so that none of them has the ``id()`` of a later one.
+        self._unnamed: list[Any] = []
         self._lock = threading.Lock()
         self._entries: dict[str, dict[str, Any]] = {}
         self.hits = 0
@@ -297,6 +302,18 @@ class VerdictCache:
         """A stable digest of everything that decides a verdict."""
         blob = json.dumps(parts, sort_keys=True, default=str, ensure_ascii=False)
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+    def _name_for(self, judge: Any) -> str:
+        """A name for a judge that has none, which no other gets, in this cache or a later one.
+
+        ``client.grade`` is a new object each time it is written, but equal to the last.
+        """
+        with self._lock:
+            for place, known in enumerate(self._unnamed):
+                if known is judge or (isinstance(judge, MethodType) and known == judge):
+                    return f"{self._id}-{place}"
+            self._unnamed.append(judge)
+            return f"{self._id}-{len(self._unnamed) - 1}"
 
     def get(self, key: str) -> JudgeVerdict | None:
         with self._lock:
@@ -334,6 +351,20 @@ class VerdictCache:
     def __len__(self) -> int:
         with self._lock:
             return len(self._entries)
+
+
+def says_its_model(complete: Any) -> bool:
+    """Whether a judge's completion function says which model grades.
+
+    A plain function does not. Its own name says nothing about the model it asks, and
+    that can change while the function stays the same.
+    """
+    from adapt_agent.optimization.providers import CallableProvider
+
+    if isinstance(complete, CallableProvider):
+        return complete.model != complete.name  # the default, which all of them have
+    names = (getattr(complete, "name", None), getattr(complete, "model", None))
+    return any(isinstance(name, str) and name for name in names)
 
 
 def sum_usage(usages: list[Any]) -> Any:
@@ -395,7 +426,10 @@ class LLMJudge:
             :class:`VerdictCache`. A verdict is keyed on the judge's model,
             scale, ``samples``, the full grading prompt (rubric, criteria,
             stance) and the input, output and reference -- change any of them
-            and it is graded afresh. Error verdicts are never cached.
+            and it is graded afresh. Error verdicts are never cached. A judge
+            given as a function has no model to key on: its verdicts are reused
+            for that function alone, and to keep them on disk it needs a name,
+            ``CallableProvider(function, model="my-judge-1")``.
     """
 
     def __init__(
@@ -431,6 +465,13 @@ class LLMJudge:
             self.complete: CompletionFn = as_provider(complete)
         else:
             self.complete = complete
+        if cache is not None and cache.path is not None and not says_its_model(self.complete):
+            raise ValueError(
+                "a judge whose verdicts are kept on disk needs the name of its model, and this one "
+                "is a function without any: a later run would take another judge's grades for its "
+                "own. Name it, CallableProvider(function, model='my-judge-1'), and give it a new "
+                "name when you change what it does."
+            )
         self.rubric = rubric
         self.retry = DEFAULT_RETRY_POLICY if retry is None else retry
         self.pass_threshold = pass_threshold
@@ -522,13 +563,13 @@ class LLMJudge:
 
     def _fingerprint(self) -> list[Any]:
         """What, besides the prompts, decides a verdict: the model and the scale."""
-        return [
-            getattr(self.complete, "name", type(self.complete).__name__),
-            getattr(self.complete, "model", None),
-            self.scale,
-            self.score_is_normalized,
-            self.samples,
-        ]
+        name = getattr(self.complete, "name", type(self.complete).__name__)
+        if self.cache is not None and not says_its_model(self.complete):
+            name = self.cache._name_for(self.complete)
+        model = getattr(self.complete, "model", None)
+        if name == "echo":  # which says nothing but its template
+            model = [model, getattr(self.complete, "template", None)]
+        return [name, model, self.scale, self.score_is_normalized, self.samples]
 
     def _score_samples(
         self, system: str, user: str, row: str, propagate_transient: bool

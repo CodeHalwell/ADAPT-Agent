@@ -193,6 +193,7 @@ _TESTS_AGENT_RUNS = tests("agent_runs")
 _TESTS_DATASET_KEPT = tests("dataset_kept_as_it_was")
 _TESTS_EMPTY_ANSWERS = tests("empty_answers")
 _TESTS_JUDGE = tests("judge_reply_time", "optimize_judge")
+_TESTS_JUDGE_NAMES = tests("judges_without_a_name")
 _TESTS_JUDGE_QUOTATIONS = tests("judge_quotations")
 _TESTS_LONG_MARKS = tests("long_mark_runs")
 _TESTS_MODEL_ADDRESSES = tests("model_addresses")
@@ -5464,6 +5465,54 @@ MUTANTS: tuple[Mutant, ...] = (
         "            *(_TEXT_EXTRACTORS if for_text else ()),\n            *_CUSTOM_EXTRACTORS,\n",
         "an extractor of one's own is asked first",
         tests=_TESTS_EMPTY_ANSWERS,
+    ),
+    Mutant(
+        "opt-judge-cache-shared",
+        _JUDGE,
+        "        if self.cache is not None and not says_its_model(self.complete):\n",
+        "        if False:\n",
+        "a function is not handed the grades of another",
+        tests=_TESTS_JUDGE_NAMES,
+    ),
+    Mutant(
+        "opt-judge-cache-file-unnamed",
+        _JUDGE,
+        "if cache is not None and cache.path is not None and not says_its_model(self.complete):",
+        "if False:",
+        "grades kept in a file need the name of their judge",
+        tests=_TESTS_JUDGE_NAMES,
+    ),
+    Mutant(
+        "opt-judge-cache-default-name",
+        _JUDGE,
+        "return complete.model != complete.name  # the default, which all of them have",
+        "return True",
+        "the name every wrapped function has is none",
+        tests=_TESTS_JUDGE_NAMES,
+    ),
+    Mutant(
+        "opt-judge-cache-method",
+        _JUDGE,
+        "if known is judge or (isinstance(judge, MethodType) and known == judge):",
+        "if known is judge:",
+        "a client's method is the same judge each time it is given",
+        tests=_TESTS_JUDGE_NAMES,
+    ),
+    Mutant(
+        "opt-judge-cache-across-runs",
+        _JUDGE,
+        "        self._id = uuid.uuid4().hex\n",
+        '        self._id = ""\n',
+        "a judge without a name does not reach the next run",
+        tests=_TESTS_JUDGE_NAMES,
+    ),
+    Mutant(
+        "opt-judge-cache-echo",
+        _JUDGE,
+        '        if name == "echo":  # which says nothing but its template\n',
+        "        if False:\n",
+        "two echo judges with other templates give other grades",
+        tests=_TESTS_JUDGE_NAMES,
     ),
     Mutant(
         "opt-agent-failure-transient",

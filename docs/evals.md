@@ -387,6 +387,12 @@ its `hits` and `misses` say how much it saved. A training config is checked
 before anything is spent by `validate_training_config(config)` (from
 `adapt_agent.optimization.config`), which is what `adapt train --check` runs.
 
+A judge given as a function does not say which model it asks. Its verdicts are
+reused for that same function only, and to keep them in a file you have to name it:
+`LLMJudge(CallableProvider(my_judge, model="my-judge-1"), cache="verdicts.jsonl")`.
+Give it a new name when you change what it does. The temperature and the server's
+address are not part of the key either, so use another file when you change those.
+
 **Stay under the rate limit.** Every provider takes `requests_per_minute=`
 and `tokens_per_minute=` (or a shared `rate_limiter=RateLimiter(...)`) and
 waits *before* a call rather than being rejected after it -- under a
