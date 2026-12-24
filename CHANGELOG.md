@@ -76,6 +76,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **An agent that gives no answer is graded on an empty text** (see *Fixed*). A
   text check such as `contains` can fail where it passed on the agent's tool calls.
   A dataclass or model with `output` and `tool_calls` is graded on its `output`.
+- **A conversation has a `cost_usd` only if each of its turns has one** (see
+  *Fixed*). If one has none, the part that is known is `partial_cost_usd`. It still
+  counts towards `max_cost`, but `objective="cost"` and a constraint on cost refuse
+  it.
 - **An `LLMJudge` given as a function needs a name to keep its verdicts in a file**
   (see *Fixed*), and raises `ValueError` without one. Wrap it:
   `CallableProvider(my_judge, model="my-judge-1")`. What such a judge has stored so
@@ -95,6 +99,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hand-built graphs that gives each tool call a graph task of its own.
 - `EvaluationReport.unmeasured_metrics`: the metrics that failed on every answer
   they were given, whose aggregate is therefore no score.
+- The turns of a conversation (`ExampleResult.turns`) name the metrics that did not
+  apply to them, under `not_applicable`. The 0.0 beside one is no score.
 - Tool-call checks read a Microsoft workflow's result: the calls of every agent in
   it, whether or not the workflow shows that agent's answer.
 - `scripts/verdict_error_rates.py` measures how often the optimisers' verdict is
@@ -150,6 +156,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   judge given as a function by the same name, so a stricter one, or one that asks a
   better model, got the grades of the one before it without being called. In memory
   each function now has its own grades, and a cache on disk asks for a name.
+- **A cost of which only a part was known passed for the whole.** When some turns of
+  a conversation reported a cost and others did not, the sum of the known ones was
+  the row's cost, so an agent looked cheaper for calling a model without a price.
 - **A constraint on a metric that failed on every row was met.** The baseline's 0.0
   is an error default, and nothing falls below it. The search now refuses to start.
 - **A tool call could hide behind an earlier one.** Some servers number the calls of

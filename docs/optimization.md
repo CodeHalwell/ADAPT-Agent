@@ -158,10 +158,16 @@ target = team.graph("reader", route, max_steps=3)
   [Tuning a composition](harness.md#tuning-a-composition).
 
 One optimiser call runs the whole team. Latency covers all of it, and the tokens,
-cost and tool calls are those of every step, whatever the step passes on. A plain
-function is passed over unless its result lists tool calls. An agent whose result
-[does not say what it called](evals.md#trajectory-tool-call-evals) makes the calls
-of the whole workflow unknown.
+cost and tool calls are those of every step and of the join, whatever the step
+passes on. Each counts once: a step that returns a result it was given, or adds to
+its messages, counts only for what it added.
+
+A plain function is passed over unless its result lists tool calls, reports usage
+or holds a model's reply. A prompt that it writes is no reply, but a tool call in
+one counts as made, so keep such examples in the agent's own prompt. An agent whose
+result [does not say what it called](evals.md#trajectory-tool-call-evals) makes the
+calls of the whole workflow unknown, and one that does not say what it cost makes
+[the cost](evals.md#latency-tokens-and-cost) unknown.
 
 If your SDK already owns the workflow, keep that orchestration. Pass a
 compiled LangGraph graph or a fresh Microsoft workflow to
@@ -1070,7 +1076,7 @@ pipeline:
 | `max_agent_calls` | the run has made this many calls to the agent, retries included |
 | `max_seconds` | this much wall-clock time has passed |
 | `max_tokens` | this many tokens were reported (agent, judge and proposers) |
-| `max_cost` | this much `cost_usd` was reported |
+| `max_cost` | this much cost was reported (`cost_usd`, or the [known part](evals.md#latency-tokens-and-cost) of one) |
 
 They are checked before every row, and before every call a proposer makes to
 its judge. A pass that would cross a limit is abandoned and thrown away — a
@@ -1097,7 +1103,7 @@ row or candidate concurrency the calls already in flight still land.
 
 | Spender | Keys in `usage` |
 | --- | --- |
-| The agent | `input_tokens`, `output_tokens` (or `total_tokens`), `cost_usd` |
+| The agent | `input_tokens`, `output_tokens` (or `total_tokens`), `cost_usd` (or `partial_cost_usd`) |
 | The scoring judge | `judge_input_tokens`, `judge_output_tokens`, `judge_cost_usd` |
 | Proposers' judge calls (critiques, prompt rewrites, tool suggestions) | `proposer_input_tokens`, `proposer_output_tokens`, `proposer_cost_usd`, and `proposer_calls` |
 

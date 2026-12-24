@@ -41,7 +41,12 @@ from adapt_agent.optimization.retry import (
     consume_retries_exhausted,
     is_transient_error,
 )
-from adapt_agent.optimization.trajectory import AgentRun, recording_runs, scoring_run
+from adapt_agent.optimization.trajectory import (
+    AgentRun,
+    recording_runs,
+    scoring_run,
+    summed_usage,
+)
 from adapt_agent.optimization.worlds import (
     HeldWorld,
     World,
@@ -407,7 +412,10 @@ def scored_some(result: ExampleResult, metric: str) -> bool:
     """Whether ``metric`` scored the row: for a conversation, at least one turn of it."""
     if metric not in result.metric_errors:
         return True
-    return any(t["scored"] and metric not in t["metric_errors"] for t in result.turns or ())
+    return any(
+        turn["scored"] and metric not in (*turn["metric_errors"], *turn.get("not_applicable", ()))
+        for turn in result.turns or ()
+    )
 
 
 def failure_notes(exc: BaseException, declared: Any) -> tuple[Any, bool]:
@@ -428,9 +436,12 @@ def failure_notes(exc: BaseException, declared: Any) -> tuple[Any, bool]:
 
 
 def reported_turns(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Turn records as a result reports them, without the per-metric bookkeeping."""
+    """Turn records as a result reports them, without the per-metric bookkeeping.
+
+    ``not_applicable`` stays where there is one: the turn's ``0.0`` for that metric is no score.
+    """
     return [
-        {k: v for k, v in r.items() if k not in ("transient_metrics", "not_applicable")}
+        {k: v for k, v in r.items() if k != "transient_metrics" and (v or k != "not_applicable")}
         for r in records
     ]
 
@@ -642,11 +653,13 @@ class ExampleResult:
         usage: Token usage / cost the run reported (see
             :func:`~adapt_agent.optimization.extractors.extract_usage`), plus the
             judge's when it exposes ``last_usage``; ``None`` when nothing
-            reported it.
+            reported it. A workflow or conversation of which only some steps or
+            turns say what they cost has ``partial_cost_usd``, not ``cost_usd``.
         turns: Per-turn records of a multi-turn row (``None`` for a single-turn
             row): ``{"index", "input", "output", "expected", "scores",
-            "latency", "scored", "error"}``. The row's :attr:`scores` are the
-            mean over its scored turns.
+            "latency", "scored", "error"}``, and ``"not_applicable"`` with the
+            metrics that did not apply to the turn, if any. The row's
+            :attr:`scores` are the mean over its scored turns.
         row_id: The dataset row's ``id`` (from its metadata), when it has one.
             Used to match rows across runs in a baseline comparison.
         not_applicable: Metrics that declared themselves *not applicable* to
@@ -1830,9 +1843,6 @@ class EvaluationHarness:
         ]
         lost = sorted({m for r in scored_turns for m in r["transient_metrics"]})
         transient_metrics = [m for m in lost if m not in not_applicable]
-        usage: dict[str, float] = {}
-        for r in records:
-            add_amounts(usage, r.get("usage"))
         transient = self.primary_metric in transient_metrics
         return ExampleResult(
             index=index,
@@ -1847,7 +1857,7 @@ class EvaluationHarness:
             not_applicable=tuple(not_applicable),
             attempts=attempts,
             metric_errors=first_turn_errors(scored_turns),
-            usage=usage or None,
+            usage=summed_usage([r.get("usage") for r in records]),
             turns=reported_turns(records),
             row_id=row_id(example),
         )

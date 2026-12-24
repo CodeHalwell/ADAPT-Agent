@@ -28,6 +28,13 @@ from adapt_agent.optimization.trajectory import (
 Step = Callable[[Any], Any]
 
 
+def recorded(run: Step, *, is_agent: bool) -> Step:
+    """``run``, with its result awaited and kept for the harness that scores the workflow."""
+    return lambda value: record_run(
+        lambda given: resolve_result(run(given)), value, is_agent=is_agent
+    )
+
+
 def run_branch(step: Step, value: Any) -> AgentRun:
     """Own the default event loop used by synchronous SDKs on this worker."""
     loop = asyncio.new_event_loop()
@@ -113,10 +120,7 @@ class AgentWorkflow:
         run = self.runners.get(name)
         if run is None:
             run = framework_runner(agent) if framework else resolve_runner(agent)
-        is_agent = bool(framework) or isinstance(agent, OptimizableAgent)
-        return lambda value: record_run(
-            lambda given: resolve_result(run(given)), value, is_agent=is_agent
-        )
+        return recorded(run, is_agent=bool(framework) or isinstance(agent, OptimizableAgent))
 
     def target(self, names: tuple[str, ...], run: Step, name: str) -> OptimizableAgent:
         if not names:
@@ -164,9 +168,13 @@ class AgentWorkflow:
         if not names or len(set(names)) != len(names):
             raise ValueError("Fan-out requires distinct branch names")
         branches = {key: self.step(key) for key in names}
-        merge = self.step(join) if isinstance(join, str) else join
-        if not callable(merge):
+        if not isinstance(join, str) and not callable(join):
             raise TypeError("join must be a step name or callable")
+        merge = (
+            self.step(join)
+            if isinstance(join, str)
+            else recorded(join, is_agent=isinstance(join, OptimizableAgent))
+        )
 
         def run(value: Any) -> Any:
             trace = _Trace(self.trace)
@@ -182,7 +190,7 @@ class AgentWorkflow:
                     trace.record(key, branch.result)
                     # Here, not in the branch: calls are in the branches' order, not in finishing order.
                     note_runs(branch.inside)
-            answer = resolve_result(merge(outputs))
+            answer = merge(outputs)
             if isinstance(join, str):
                 trace.record(join, answer)
                 return trace.result(answer, join)

@@ -761,7 +761,7 @@ as `framework_runner`:
 | Microsoft Agent Framework | `AgentResponse.messages[*].contents` of type `function_call` / `function_result`; for a workflow, those of each agent in it (without a step count) |
 | Claude Agent SDK | message stream: `ToolUseBlock` in `AssistantMessage`, `ToolResultBlock` in replies |
 | ADAPT-Agent [harness](harness.md) | `RunResult.trajectory`, as recorded: refused calls and the step count included |
-| [`AgentWorkflow`](optimization.md#composing-a-workflow) | the result of each step, whatever the step passes on |
+| [`AgentWorkflow`](optimization.md#composing-a-workflow) | the result of each step and of the join, whatever the step passes on |
 | OpenAI chat completions | assistant `tool_calls` (`function.name` / `function.arguments`), `role: "tool"` replies |
 | Your own agent | return `{"output": ..., "tool_calls": [{"name": ..., "arguments": {...}, "result": ...}], "steps": 3}` |
 
@@ -812,7 +812,8 @@ scores every turn.
   passes only the new turn, for an agent that keeps its own memory (use a fresh
   agent per row); or a callable `(history, turn_input) -> payload`.
 * The row's score for each metric is the **mean over its scored turns**;
-  `result.turns` holds per-turn inputs, outputs, scores and latency.
+  `result.turns` holds per-turn inputs, outputs, scores and latency, and the
+  metrics that did not apply to a turn (`not_applicable`).
 * If the agent raises on turn *k*, the row is an error (`"turn k: ..."`) and
   later turns are not run.
 
@@ -851,6 +852,12 @@ usage_cost("my-agent-model", {"input_tokens": 1200, "output_tokens": 300})   # 0
 A model with no price (and no `"*"` entry) has no `cost_usd` rather than a
 cost of zero, so an unpriced run cannot slip under a budget unnoticed. An
 agent result is priced by the `model` it names, when it names one.
+
+A workflow or a conversation has a `cost_usd` only if each of its steps or turns
+says what it cost. Otherwise the part that is known is `partial_cost_usd`. It
+counts towards `max_cost`, but neither a constraint on cost nor a search for a
+cheaper agent takes it for the whole.
+
 A judge's tokens are added as `judge_input_tokens` etc. The built-in providers
 keep them per thread, so this holds at any concurrency; a provider of your own
 that only exposes `last_usage` is read on the serial path alone, since with

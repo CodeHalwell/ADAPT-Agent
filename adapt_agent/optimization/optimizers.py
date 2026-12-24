@@ -937,6 +937,7 @@ class _Budget:
         return total
 
     def cost(self, *, evaluation_only: bool = False) -> float:
+        """What is known to have been spent, ``partial_cost_usd`` included (see :meth:`tokens`)."""
         return sum(
             v
             for k, v in self.usage.items()
@@ -5732,6 +5733,8 @@ def measure(report: EvaluationReport, name: str) -> float | None:
     if name == "latency_p95":
         return p95_latency(report)
     usage = report.usage or {}
+    if name in _AGENT_COST and "partial_cost_usd" in usage:
+        return None  # what is known of it would pass for less than was spent
     if name in _SPEND_MEASURES:
         return spend(usage, name)
     if name in report.aggregate:
@@ -5746,6 +5749,11 @@ def why_unmeasured(report: EvaluationReport, name: str) -> str:
     if name in report.unmeasured_metrics:
         errors = [row.metric_errors[name] for row in report.results if name in row.metric_errors]
         return " ".join(["the metric failed on every row of the baseline run.", *errors[:1]])
+    if name in _AGENT_COST and "partial_cost_usd" in report.usage:
+        return (
+            "only a part of what the baseline run cost is known; register a price for each model "
+            "the agent calls with adapt_agent.optimization.pricing.set_model_prices."
+        )
     return (
         "the baseline run reported no such measure. Use 'latency', 'latency_p95', 'cost', "
         "'tokens' (the agent's own), 'judge_cost', 'judge_tokens', 'total_cost', "
@@ -5764,6 +5772,8 @@ def p95_latency(report: EvaluationReport) -> float | None:
 _SPEND_MEASURES = frozenset(
     {"cost", "tokens", "judge_cost", "judge_tokens", "total_cost", "total_tokens"}
 )
+#: The measures that the agent's own cost is part of.
+_AGENT_COST = frozenset({"cost", "cost_usd", "total_cost"})
 
 
 def spend(usage: dict[str, Any], name: str) -> float | None:

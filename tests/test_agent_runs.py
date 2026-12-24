@@ -39,6 +39,7 @@ from adapt_agent.optimization import (
     tool_sequence,
 )
 from adapt_agent.optimization.extractors import Trajectory
+from adapt_agent.optimization.metrics import Metric, MetricNotApplicable
 from adapt_agent.optimization.runners import (
     adk_runner,
     claude_agent_runner,
@@ -396,6 +397,21 @@ def test_a_conversation_is_measured_when_one_of_its_turns_is():
         assert report.unmeasured_metrics == unmeasured
 
 
+def test_a_turn_that_a_metric_does_not_apply_to_is_not_a_measurement():
+    """Its 0.0 has no error beside it, and used to pass for a score."""
+
+    def broken(output, expected):
+        raise MetricNotApplicable("no") if output == "1" else ValueError("broken")
+
+    data = GoldenDataset.from_list([{"turns": [{"input": "hi"}, {"input": "again"}]}])
+    replies = iter("12")
+    report = score(lambda question: next(replies), Metric("broken", broken), data=data)
+    assert report.unmeasured_metrics == ["broken"]
+    first, second = report.results[0].turns
+    assert first["not_applicable"] == ["broken"]
+    assert "not_applicable" not in second
+
+
 def test_a_reward_in_a_harness_sees_the_calls_too():
     allowed = Reward(lambda run, task, world: 1.0, require=[no_deletes()])
     assert score(openai_agent("search"), allowed).score == 1.0
@@ -454,6 +470,36 @@ def test_one_silent_agent_makes_the_calls_of_a_workflow_unknown():
     steps = workflow(find=openai_agent("search"), write=lambda text: "Paris")
     report = score(steps.sequence("find", "write"))
     assert report.unmeasured_metrics == ["no_forbidden_tools"]
+
+
+PRICED = {"input_tokens": 10.0, "cost_usd": 2.0}
+UNPRICED = {"input_tokens": 5.0}
+
+
+@pytest.mark.parametrize(
+    ("used", "total"),
+    [
+        ([PRICED, PRICED], {"input_tokens": 20.0, "cost_usd": 4.0}),
+        ([PRICED, UNPRICED], {"input_tokens": 15.0, "partial_cost_usd": 2.0}),
+        ([UNPRICED, PRICED], {"input_tokens": 15.0, "partial_cost_usd": 2.0}),
+        ([PRICED, None], {"input_tokens": 10.0, "partial_cost_usd": 2.0}),
+        ([UNPRICED, UNPRICED], {"input_tokens": 10.0}),
+    ],
+    ids=["both known", "first known", "second known", "one says nothing", "none known"],
+)
+def test_a_sum_of_runs_has_a_cost_only_if_each_run_has(used, total):
+    """An agent without a price would otherwise make a workflow cheaper."""
+
+    def agent(usage):
+        return lambda question: {"output": "Paris", "tool_calls": [], "usage": dict(usage or {})}
+
+    first, second = map(agent, used)
+    in_a_row = score(workflow(first=first, second=second).sequence("first", "second"))
+    turns = GoldenDataset.from_list([{"turns": [{"input": "hi"}, {"input": "again"}]}])
+    replies = iter([first, second])
+    in_a_chat = score(lambda question: next(replies)(question), data=turns)
+    for report in (in_a_row, in_a_chat):
+        assert report.usage == total
 
 
 def test_a_function_step_is_passed_over_unless_its_result_lists_calls():
