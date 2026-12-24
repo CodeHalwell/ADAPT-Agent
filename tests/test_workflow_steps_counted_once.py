@@ -9,9 +9,12 @@ from __future__ import annotations
 import dataclasses
 from itertools import count
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
+from adapt_agent.harness import Agent, ScriptedProvider, tool
+from adapt_agent.harness.testing import tool_calls
 from adapt_agent.optimization import (
     AgentWorkflow,
     EvaluationHarness,
@@ -26,6 +29,7 @@ from adapt_agent.optimization import (
     tool_call_budget,
     tool_sequence,
 )
+from adapt_agent.optimization.trajectory import held
 
 ONCE = {"input_tokens": 10.0, "cost_usd": 2.0}
 TWICE = {key: 2 * value for key, value in ONCE.items()}
@@ -78,6 +82,13 @@ def state(question):
     return {"messages": [SimpleNamespace(type="human", content="q"), reply("search")]}
 
 
+def blocks(question):
+    """Messages as Anthropic has them, with the calls among their content."""
+    use = {"type": "tool_use", "id": next(IDS), "name": "search", "input": {}}
+    said = {"role": "assistant", "content": [use], "usage_metadata": dict(ONCE)}
+    return [{"role": "user", "content": "q"}, said]
+
+
 class History(SimpleNamespace):
     """A result that keeps its messages behind a method, as Pydantic AI's does."""
 
@@ -114,9 +125,9 @@ def history(question, before=(), tool="search"):
         pytest.param(state, lambda run: run["messages"], id="its messages"),
         pytest.param(state, lambda run: run["messages"][1:], id="some of its messages"),
         pytest.param(state, lambda run: run["messages"][-1], id="its last message"),
+        pytest.param(blocks, lambda run: run[-1], id="the last message of a list"),
         pytest.param(history, lambda run: run, id="a history"),
         pytest.param(history, lambda run: run.all_messages(), id="the messages of a history"),
-        pytest.param(history, lambda run: run.usage, id="the usage beside a history"),
     ],
 )
 def test_a_result_that_is_passed_on_is_counted_once(agent, pass_on, step):
@@ -129,6 +140,33 @@ def test_a_result_that_is_passed_on_is_counted_once(agent, pass_on, step):
 def test_a_workflow_inside_another_does_not_count_what_it_is_given(step):
     log = AgentWorkflow({"log": step(lambda run: run)}).sequence("log")
     check(AgentWorkflow({"a": lists_calls, "log": log}).sequence("a", "log"), ["search"], ONCE)
+
+
+def test_a_run_of_the_librarys_own_harness_is_counted_once():
+    @tool
+    def search() -> str:
+        """Search."""
+        return "found"
+
+    def model(request):
+        return "x" if request.messages[-1].tool_results else tool_calls(("search", {}))
+
+    agent = Agent(name="a", model=ScriptedProvider(model), tools=[search])
+    alone = evaluate_agent(agent.run, ROW, metrics=[exact_match()]).usage
+    team = AgentWorkflow({"a": agent, "log": lambda run: run}, runners={"a": agent.run})
+    check(team.sequence("a", "log"), ["search"], alone, steps=2)
+
+
+def test_functions_in_a_workflow_of_their_own_are_still_functions():
+    """That workflow is no agent whose calls nobody knows."""
+    clean = AgentWorkflow({"strip": str.strip, "lower": str.lower}).sequence("strip", "lower")
+    team = AgentWorkflow({"clean": clean, "agent": lists_calls})
+    check(team.sequence("clean", "agent"), ["search"], ONCE)
+    check(team.fan_out("agent", join=clean_text), ["search"], ONCE)
+
+
+def clean_text(answers):
+    return AgentWorkflow({"strip": str.strip}).sequence("strip").run(answers["agent"]["output"])
 
 
 def copies(run):
@@ -150,6 +188,27 @@ def test_a_step_that_adds_to_a_state_counts_for_what_it_adds(steps, step):
     team = AgentWorkflow({"state": state, "copies": step(copies), "appends": step(appends)})
     three = {key: 3 * value for key, value in ONCE.items()}
     check(team.sequence("state", *steps), ["search", "write", "write"], three, steps=3)
+
+
+@pytest.mark.parametrize("adds", [copies, appends])
+def test_parallel_branches_do_not_count_the_state_they_are_given(adds):
+    """Each branch gets a copy of it."""
+    both = AgentWorkflow({"a": adds, "b": adds}).fan_out(
+        "a", "b", join=lambda answers: answers["b"]
+    )
+    team = AgentWorkflow({"state": state, "both": both, "adds": adds})
+    four = {key: 4 * value for key, value in ONCE.items()}
+    tools = ["search", "write", "write", "write"]
+    check(team.sequence("state", "both", "adds"), tools, four, steps=4)
+
+
+def test_a_reply_added_to_what_a_workflow_returned_is_counted():
+    def asks(run):
+        return {"messages": [*run["messages"], SimpleNamespace(type="human", content="And?")]}
+
+    inner = AgentWorkflow({"state": state, "ask": asks}).sequence("state", "ask")
+    team = AgentWorkflow({"inner": inner, "appends": appends})
+    check(team.sequence("inner", "appends"), ["search", "write"], TWICE, steps=2)
 
 
 def test_an_agent_that_continues_a_history_counts_for_its_own_part():
@@ -200,6 +259,23 @@ def test_a_function_that_ran_a_model_without_saying_what_it_called(says, usage):
         report = evaluate_agent(team.sequence(*steps), ROW, metrics=[no_forbidden_tools(["x"])])
         assert report.unmeasured_metrics == ["no_forbidden_tools"]
         assert report.usage == usage
+
+
+@pytest.mark.parametrize("given", ["text", {"topic": "x"}], ids=["text", "a dict"])
+def test_an_agent_that_returns_what_it_was_given_says_nothing_of_its_calls(given):
+    """Unless that is the result of an earlier step."""
+    steps = {"start": lambda question: given, "agent": OptimizableAgent(lambda value: value)}
+    target = AgentWorkflow({**steps, "a": lists_calls}).sequence("start", "agent", "a")
+    report = evaluate_agent(target, ROW, metrics=[no_forbidden_tools(["x"])])
+    assert report.unmeasured_metrics == ["no_forbidden_tools"]
+
+
+def test_looking_through_an_input_does_not_ask_a_mock_for_ever_more():
+    """It has a child for every name it is asked for."""
+    assert len(held({"client": MagicMock()})) < 20
+    loop = {"messages": []}
+    loop["messages"].append(loop)
+    assert len(held(loop)) == 2
 
 
 class Unreadable:

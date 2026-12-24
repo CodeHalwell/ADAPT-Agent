@@ -90,23 +90,24 @@ class AgentRun:
     returned: that says nothing about the other steps.
 
     A step may pass on a result it was given, or add to it, as with a LangGraph
-    state. What the result of an ``earlier`` run holds is counted there alone.
+    state. What it was given counts for the run that made it, so ``new`` is the
+    result without that (``None``: nothing was taken out).
     """
 
     result: Any
     inside: Sequence[AgentRun] = ()
     is_workflow: bool = False
-    earlier: Sequence[AgentRun] = ()
+    new: Any = None
 
     @property
-    def new(self) -> Any:
-        """``result`` without what the earlier runs' results hold as well."""
-        return without(self.result, self.earlier)
+    def own(self) -> Any:
+        """What the result shows of this run itself."""
+        return self.result if self.new is None else self.new
 
     @cached_property
     def trajectory(self) -> Trajectory | None:
         """The tool calls made, in order, or ``None`` when a result does not say."""
-        own = read_trajectory(self.new)
+        own = read_trajectory(self.own)
         if own.incomplete:
             return None
         if own.recorded and not self.is_last_of_several:
@@ -119,7 +120,7 @@ class AgentRun:
 
     def usage(self) -> dict[str, float] | None:
         """Tokens and cost as the result reports them, else the sum over the runs inside."""
-        own = None if self.is_last_of_several else extract_usage(self.new)
+        own = None if self.is_last_of_several else extract_usage(self.own)
         if own is not None or not self.inside:
             return own
         return summed_usage([run.usage() for run in self.inside])
@@ -157,60 +158,81 @@ def joined(parts: Sequence[Trajectory]) -> Trajectory:
     )
 
 
-# -- what a step's result adds to the ones before it ----------------------------
+# -- what a step's result adds to what it was given -----------------------------
 
 #: Where a result keeps what its run did and used.
 _RUN_PARTS = ("tool_calls", "messages", "events", "usage")
+#: What a result adds when a step only passed on what it was given.
+_NOTHING: dict[str, Any] = {}
+#: How deep a step's input is searched for the messages, calls and usage in it.
+_GIVEN_DEPTH = 8
 #: Whose message comes last in a prompt.
 _ASKERS = frozenset({"user", "human", "system", "developer"})
 
 
 def run_parts(result: Any) -> dict[str, Any]:
-    """The calls, messages and usage in a result, by the name each is read under."""
+    """The lists of calls and messages in a result, and its usage, by the name each has there."""
     parts = {name: get(result, name) for name in _RUN_PARTS}
     history = get(result, "all_messages")
     if callable(history):  # Pydantic AI
         with suppress(Exception):
             parts["messages"] = history()
-    return {name: part for name, part in parts.items() if part is not None}
+    lists = {name: part for name, part in parts.items() if is_sequence(part)}
+    return lists if parts["usage"] is None else {**lists, "usage": parts["usage"]}
 
 
-def pieces(run: AgentRun) -> Iterator[Any]:
-    """The objects a run's result is made of, and those of the runs inside it."""
-    for part in (run.result, *run_parts(run.result).values()):
-        yield part
-        if is_sequence(part):
-            yield from part
-    for each in run.inside:
-        yield from pieces(each)
+def held(value: Any) -> dict[int, Any]:
+    """The objects in a step's input that an earlier run may have made, by their ids.
 
-
-def without(result: Any, earlier: Sequence[AgentRun]) -> Any:
-    """``result`` without the objects that the results of ``earlier`` runs hold as well.
-
-    ``result`` itself when there are none, so also for every run that starts afresh.
+    They are kept with the ids: the id of an object that is gone can be another's.
     """
-    # Kept in a list: the id of an object that is gone can be another's.
-    held = [piece for run in earlier for piece in pieces(run) if not is_scalar(piece)]
-    known = {id(piece) for piece in held}
-    if id(result) in known:
-        return {}
-    if not known or is_harness_result(result):  # which records what it did itself
-        return result
+    found: dict[int, Any] = {}
+    layer = [value]
+    for _ in range(_GIVEN_DEPTH):
+        fresh = {id(each): each for each in layer if not is_scalar(each) and id(each) not in found}
+        found.update(fresh)
+        layer = [inner for each in fresh.values() for inner in contents(each)]
+    return found
 
-    def new(name: str, part: Any) -> Any:
-        if is_sequence(part):
-            left = [each for each in part if id(each) not in known]
-            return part if len(left) == len(part) else left
-        return {"cost_usd": 0.0} if name == "usage" and id(part) in known else part
 
+def contents(value: Any) -> list[Any]:
+    """What a list or a mapping holds, or the parts of a result."""
+    if is_sequence(value):
+        return list(value)
+    return list((value if isinstance(value, Mapping) else run_parts(value)).values())
+
+
+def added(result: Any, given: Mapping[int, Any]) -> Any:
+    """``result`` without the messages, calls and usage that its step was ``given``.
+
+    :data:`_NOTHING` if there are no others. The lists are copies, as a later
+    step may add to those of the result.
+    """
+    parts = {"messages": result} if is_sequence(result) else run_parts(result)
+    if not parts or is_harness_result(result):  # which records what it did itself
+        return _NOTHING if id(result) in given else result
+    left = {name: without(part, given) for name, part in parts.items()}
+    if all(part is None for part in left.values()):
+        return _NOTHING
     if is_sequence(result):
-        return new("messages", result)
-    parts = run_parts(result)
-    left = {name: new(name, part) for name, part in parts.items()}
-    if all(left[name] is part for name, part in parts.items()):
+        return left["messages"]
+    if not isinstance(result, Mapping) and all(map(same_size, left.values(), parts.values())):
         return result
-    return {**(result if isinstance(result, Mapping) else {}), **left}
+    none = {name: {"cost_usd": 0.0} if name == "usage" else [] for name in parts}
+    new = {name: none[name] if part is None else part for name, part in left.items()}
+    return {**(result if isinstance(result, Mapping) else {}), **new}
+
+
+def without(part: Any, given: Mapping[int, Any]) -> Any:
+    """One part of a result without what was ``given``, or ``None`` if it adds nothing to that."""
+    if not is_sequence(part):
+        return None if id(part) in given else part
+    left = [each for each in part if id(each) not in given]
+    return left if left or (not part and id(part) not in given) else None
+
+
+def same_size(left: Any, part: Any) -> bool:
+    return left is part or (is_sequence(left) and len(left) == len(part))
 
 
 def is_prompt(result: Any) -> bool:
@@ -240,10 +262,6 @@ def shows_a_run(result: Any) -> bool:
 _RUNS: contextvars.ContextVar[list[AgentRun] | None] = contextvars.ContextVar(
     "adapt_eval_runs", default=None
 )
-#: The runs made before that call, in the calls it is part of.
-_BEFORE: contextvars.ContextVar[tuple[AgentRun, ...]] = contextvars.ContextVar(
-    "adapt_eval_runs_before", default=()
-)
 
 
 @contextmanager
@@ -253,13 +271,11 @@ def recording_runs() -> Iterator[list[AgentRun]]:
     The list is shared with threads and tasks that copy this context.
     """
     runs: list[AgentRun] = []
-    before = _BEFORE.set((*_BEFORE.get(), *(_RUNS.get() or ())))
     token = _RUNS.set(runs)
     try:
         yield runs
     finally:
         _RUNS.reset(token)
-        _BEFORE.reset(before)
 
 
 def note_runs(runs: Sequence[AgentRun]) -> None:
@@ -276,21 +292,19 @@ def record_run(run: Callable[[Any], Any], input_data: Any, *, is_agent: bool = T
     still reads the tool calls, tokens and cost from the result itself. A plain
     function (``is_agent=False``) is passed over, unless its result shows that a
     model ran or an agent ran inside it. So is a step that only passes on what
-    an earlier one returned.
+    it was given.
     """
-    runs = _RUNS.get()
-    if runs is None:
+    if _RUNS.get() is None:
         return run(input_data)
+    given = held(input_data)  # before the call, which may add to it
     with recording_runs() as inside:
         result = run(input_data)
-    # A step that was given text was given no result to pass on.
-    earlier = () if is_scalar(input_data) else (*_BEFORE.get(), *runs)
-    made = AgentRun(result, tuple(inside), earlier=earlier)
-    new = made.new
+    new = added(result, given)
     if not is_agent and is_prompt(new):
-        made, new = AgentRun(None, made.inside), None  # its replies are earlier ones, or examples
-    if inside or shows_a_run(new) or (is_agent and new is result):
-        note_runs([made])
+        new = _NOTHING  # its replies are earlier ones, or examples
+    passed_on = new is _NOTHING and shows_a_run(result)
+    if inside or shows_a_run(new) or (is_agent and not passed_on):
+        note_runs([AgentRun(result, tuple(inside), new=new)])
     return result
 
 

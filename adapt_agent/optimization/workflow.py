@@ -28,8 +28,15 @@ from adapt_agent.optimization.trajectory import (
 Step = Callable[[Any], Any]
 
 
-def recorded(run: Step, *, is_agent: bool) -> Step:
+class WorkflowTarget(OptimizableAgent):
+    """What an :class:`AgentWorkflow` builds. As a step of another one it is not recorded itself:
+    each of its own steps is."""
+
+
+def recorded(run: Step, component: Any, *, is_agent: bool) -> Step:
     """``run``, with its result awaited and kept for the harness that scores the workflow."""
+    if isinstance(component, WorkflowTarget):
+        return lambda value: resolve_result(run(value))
     return lambda value: record_run(
         lambda given: resolve_result(run(given)), value, is_agent=is_agent
     )
@@ -120,7 +127,8 @@ class AgentWorkflow:
         run = self.runners.get(name)
         if run is None:
             run = framework_runner(agent) if framework else resolve_runner(agent)
-        return recorded(run, is_agent=bool(framework) or isinstance(agent, OptimizableAgent))
+        is_agent = bool(framework) or isinstance(agent, OptimizableAgent)
+        return recorded(run, agent, is_agent=is_agent)
 
     def target(self, names: tuple[str, ...], run: Step, name: str) -> OptimizableAgent:
         if not names:
@@ -144,7 +152,7 @@ class AgentWorkflow:
             if isinstance(child, OptimizableAgent)
             for param in child.parameters
         ]
-        target = OptimizableAgent(
+        target = WorkflowTarget(
             partial(record_workflow, run), parameters=discovered + nested, name=name
         )
         target.components = components
@@ -173,7 +181,7 @@ class AgentWorkflow:
         merge = (
             self.step(join)
             if isinstance(join, str)
-            else recorded(join, is_agent=isinstance(join, OptimizableAgent))
+            else recorded(join, join, is_agent=isinstance(join, OptimizableAgent))
         )
 
         def run(value: Any) -> Any:
