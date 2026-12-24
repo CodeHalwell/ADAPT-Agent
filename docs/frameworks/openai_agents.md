@@ -784,7 +784,7 @@ target.add_tool_parameter(
 
 ```python
 from adapt_agent.optimization import (
-    GoldenDataset, EvaluationHarness, LLMJudge, exact_match, token_f1,
+    GoldenDataset, EvaluationHarness, LLMJudge, exact_match, extract_output_text, token_f1,
 )
 
 data = GoldenDataset.from_list([
@@ -796,10 +796,16 @@ data = GoldenDataset.from_list([
 harness = EvaluationHarness(
     metrics=[exact_match(), token_f1()],
     primary_metric="exact_match",   # which metric the optimizer maximizes
+    output_extractor=extract_output_text,   # grade the answer's text, not the RunResult
     failure_threshold=1.0,          # rows scoring below this count as failures
 )
 print(harness.evaluate(target, data))
 ```
+
+A runner that returns only text will do for these metrics. A
+[tool-call check](../evals.md#trajectory-tool-call-evals) needs the SDK's own
+`RunResult`: leave `runner` out, or have it return that. Text alone does not say
+which tools were called, so such a check on it is an error.
 
 ### The judge (including adversarial mode)
 

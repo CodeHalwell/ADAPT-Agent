@@ -700,7 +700,7 @@ A `GoldenDataset` holds `{"input": ..., "expected": ...}` rows; an
 
 ```python
 from adapt_agent.optimization import (
-    EvaluationHarness, GoldenDataset, exact_match, token_f1,
+    EvaluationHarness, GoldenDataset, exact_match, extract_output_text, token_f1,
 )
 
 data = GoldenDataset.from_list([
@@ -712,9 +712,16 @@ data = GoldenDataset.from_list([
 harness = EvaluationHarness(
     metrics=[exact_match(), token_f1()],
     primary_metric="exact_match",
+    output_extractor=extract_output_text,  # grade the answer's text, not the messages
 )
 report = harness.evaluate(agent, data)     # EvaluationReport(...)
 ```
+
+A runner that returns only text will do for these metrics. A
+[tool-call check](../evals.md#trajectory-tool-call-evals) needs the messages that
+`query()` yields: have the runner return them as a list, or leave it out with
+`OptimizableAgent.from_agent(options)`. Text alone does not say which tools were
+called, so such a check on it is an error.
 
 ### The judge (including adversarial mode)
 

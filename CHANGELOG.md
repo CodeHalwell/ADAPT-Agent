@@ -29,15 +29,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wrong. Start it again.
 - **`objective="cost"` needs enough rows to show that a score holds.** That is
   149 rows at the default `margin` of 0.02 and 29 at 0.1, and about twice as many
-  for the best of twenty candidates on the rows that picked it. A run with fewer
-  logs a warning before it starts. It then applies a cheaper candidate that lost
-  nothing as unproven (`improved=False`), or keeps the agent as it was with
-  `allow_small_sample=False`, the default of a harness agent's `optimize`. Up to
-  0.10.0 it reported `improved=True`.
+  for the best of twenty candidates on the rows that picked it. A run with too few
+  for even one candidate logs a warning before it starts. It then applies a cheaper
+  candidate that lost nothing as unproven (`improved=False`), or keeps the agent as
+  it was with `allow_small_sample=False`, the default of a harness agent's
+  `optimize`. With enough for one candidate but not for the best of several, it
+  keeps the agent and says why. Up to 0.10.0 all of these reported `improved=True`.
 - **A gain on a non-deterministic agent has to be larger when many candidates
-  were tried**, as it already had on a deterministic one (see *Fixed*). A gain of
-  twenty points in one of five candidates on 60 rows is now applied in about four
-  runs out of five.
+  were tried**, as it already had on a deterministic one (see *Fixed*). With five
+  candidates, 60 rows and an agent that slips on one answer in twenty, a real gain
+  of twenty points is now applied in about four runs out of five.
 - **A training config or a tuned file can no longer give a web address as a
   model** (see *Security*). If yours names your own server, give its address in
   code instead.

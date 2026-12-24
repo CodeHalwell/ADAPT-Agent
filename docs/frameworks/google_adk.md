@@ -568,8 +568,8 @@ target.add_tool_parameter(
 ```python
 from adapt_agent.optimization import OptimizableAgent
 
-# Single agent (driven through a Runner, so pass an explicit runner):
-target = OptimizableAgent.from_agent(agent, runner=run, name="capital-agent")
+# Single agent (without a `runner`, each call gets a Runner and a session of its own):
+target = OptimizableAgent.from_agent(agent, name="capital-agent")
 
 # Whole system (register every live agent so its knobs are tunable):
 target = OptimizableAgent.from_components(
@@ -588,7 +588,9 @@ whose knobs are tuned, so applying a candidate config mutates the next run.
 ### Evaluation
 
 ```python
-from adapt_agent.optimization import EvaluationHarness, GoldenDataset, exact_match
+from adapt_agent.optimization import (
+    EvaluationHarness, GoldenDataset, exact_match, extract_output_text,
+)
 
 data = GoldenDataset.from_list([
     {"input": "What is the capital of France?", "expected": "Paris"},
@@ -597,13 +599,17 @@ data = GoldenDataset.from_list([
 harness = EvaluationHarness(
     metrics=[exact_match(), judge.as_metric("quality")],
     primary_metric="exact_match",     # the headline score
+    output_extractor=extract_output_text,   # grade the answer's text, not the events
     failure_threshold=1.0,            # examples below this on the primary metric
 )                                     #   are "failures" the proposers learn from
 report = harness.evaluate(target, data)
 print(report.aggregate)               # {"exact_match": 0.5, "quality": 0.55}
 ```
 
-Built-in metrics include `exact_match()` and `token_f1()`.
+Built-in metrics include `exact_match()` and `token_f1()`. A
+[tool-call check](../evals.md#trajectory-tool-call-evals) needs the run's events:
+leave `runner` out, or have it return them. A runner that returns only text does not
+say which tools were called, so such a check on it is an error.
 
 ### The judge (including adversarial mode)
 

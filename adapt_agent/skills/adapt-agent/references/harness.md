@@ -198,7 +198,9 @@ def build(tools):
 - `skills=[".claude/skills"]` offers skills through a `load_skill` tool.
 - `MCPServer.stdio(command, args, name="files", tools=[...])` or
   `MCPServer.http(url, name=...)` in `tools=`. Needs `adapt-agent[mcp]`. Its tools are
-  named `mcp__<server>__<tool>`, so `ToolPolicy` globs apply.
+  named `mcp__<server>__<tool>`, so `ToolPolicy` globs apply. A client of your own
+  (`MCPServer(name=..., connect=...)`) needs `validate_tool_results=False`, or a
+  pattern in the server's schema can freeze the process.
 - `DotFetchTools(fetcher, limit=5)` in `tools=` offers each run the few tools of a
   `dotfetch.DotFetch` registry that fit its input, as `dotfetch__<namespace>__<tool>`.
   `DotFetchSkills(fetcher, limit=3)` in `skills=` does the same for skills. Needs
@@ -293,6 +295,9 @@ and `compare` can then hold the trained model to it.
 
 - Everything the model reads and writes goes to Tinker, what the gate withheld
   included.
+- A text that spells out a control token (`<|im_end|>`) reaches the model with a space
+  in it, so that no tool result can end its turn and write another. If you write
+  `render` for another trainer, encode what a message says as plain text.
 - A task that is always or never solved teaches nothing. `collect(agent, tasks,
   reward=, world=, runs=8).summary()` lists those.
 - For another trainer, `SampledPolicy(render, sample, parse)` as the model puts the

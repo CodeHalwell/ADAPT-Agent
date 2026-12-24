@@ -875,10 +875,12 @@ as a saving in 16 of 300 runs (5%).
 
 A margin of 0.02 is therefore a question for several hundred rows. With fewer,
 choose the loss you could live with, and set it before you look at the result.
-A run on too few rows logs a warning before it spends anything. By default it
-still applies a cheaper candidate that lost nothing on them, as unproven
-(`improved=False`); `allow_small_sample=False` keeps the agent as it was. An
-automatic hold-out is taken only when it is large enough to show the margin.
+A run on too few rows for even one candidate logs a warning before it spends
+anything. By default it still applies a cheaper candidate that lost nothing on
+them, as unproven (`improved=False`); `allow_small_sample=False` keeps the agent as
+it was. With enough rows for one candidate but not for the best of several, as in
+the table above, the agent is kept as it was and the log says why. An automatic
+hold-out is taken only when it is large enough to show the margin.
 
 Each run's margin is measured from the agent as it is given. Tuning for cost
 again and again, each time from the last result, can lose `margin` each time:

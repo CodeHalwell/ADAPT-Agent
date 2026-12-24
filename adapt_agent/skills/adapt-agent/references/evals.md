@@ -36,7 +36,9 @@ Framework `Agent`, Pydantic AI `Agent`, CrewAI `Crew`, …), a governed adapter,
 `OptimizableAgent`, or any callable — including the one built by `adk_runner`.
 
 `data` may be a `GoldenDataset`, an iterable of dicts / `Example` objects, or a
-`.json` / `.jsonl` / `.csv` path.
+`.json` / `.jsonl` / `.csv` path. Every call gets its own copy of the row's input. A
+metric that needs what the agent did to it will not find that in `example.inputs`:
+have the agent return it, or use `world=`.
 
 ### The report
 
@@ -51,7 +53,9 @@ report.is_complete        # False when any row was dropped as transient
 report.completeness()     # {"rows_total", "rows_scored", "rows_errored",
                           #  "rows_dropped_transient", "rows_metric_errors"}
 report.avg_latency, report.latency_p50, report.latency_p95
-report.usage              # summed tokens / cost_usd when the framework exposes them
+report.unmeasured_metrics # metrics that failed on every answer: their mean is an error default
+report.usage              # summed tokens / cost_usd when the framework exposes them; a row whose
+                          #   turns or steps do not all give a cost has partial_cost_usd instead
 report.results            # list[ExampleResult]: .index .inputs .output .expected .scores
                           #   .latency .error .metric_errors .not_applicable .usage .turns
 report.failures()         # rows below failure_threshold (or errored)
@@ -107,7 +111,7 @@ Each maps `(output, expected)` to `[0, 1]`.
 | `exact_match` | equality after NFKC + case-folding + whitespace, with punctuation stripped **at token edges only** (`"Paris."` = `"paris"`, but `-5` ≠ `5`) | `normalize=True`, `punctuation="edge"` |
 | `contains` | expected appears **on word boundaries** (`"no"` is not in `"know"`) | `normalize=True`, `word_boundary=None` |
 | `regex_match` | output matches a regex (the row's expected value, or a fixed one). An empty pattern is a **row error**; patterns over 512 chars or with nested quantifiers are refused | `pattern=None`, `flags=re.IGNORECASE` |
-| `numeric_close` | the *answer* number in the output within tolerance: the one that the last `answer`, else the last `result` / `total` / `=`, gives (`The total for the 3 items is $42` → 42), else the last number, so have a free-text agent end with `Answer: <number>` | `tolerance=1e-6`, `relative=False`, `which="auto"` |
+| `numeric_close` | the *answer* number in the output, at its full value (`-$1.5 million`, `3/4`, `10^6`), within tolerance: the one that the last `answer`, else the last `result` / `total` / `=`, gives (`The total for the 3 items is $42` → 42), else the last number, so have a free-text agent end with `Answer: <number>` | `tolerance=1e-6`, `relative=False`, `which="auto"` |
 | `token_f1` | SQuAD-style token-overlap F1 (CJK / Thai per character) | — |
 | `jaccard` | token-set Jaccard similarity | — |
 | `json_subset` | **recursive** fraction of expected keys matched; `True` ≠ `1`; fenced / embedded JSON is parsed | `strict_types=True` |
@@ -357,15 +361,17 @@ rubrics travel in the system prompt (prompt-injection hardening); a broken judge
 never inflates a score.
 
 **What counts as no verdict.** A score outside the scale, NaN or infinity is an
-error, not a clamped 1.0. A truncated, refused or empty completion raises a typed
+error, not a clamped 1.0. So is a reply with two different ratings, and a verdict that
+also stands in the text being graded, which the judge may only be quoting. A
+truncated, refused or empty completion raises a typed
 error (`TruncatedResponseError`, `RefusedResponseError`, `EmptyResponseError`,
 all `ProviderResponseError` in `adapt_agent.optimization.providers`) that the
 judge records as an error rather than a grade. Through `as_metric` (what
 `evaluate_agent(judge=...)` uses) any of these raises `JudgeError` (`.kind`:
-`unparseable`, `out_of_range`, `ambiguous_scale`, `non_finite`, `truncated`, `refused`, `empty`,
-`provider_error`), so the harness records a **metric error** on that row
-(`report.n_metric_errors`) rather than a plausible-looking `on_error` score. A
-direct `judge.score(...)` returns the error verdict instead of raising.
+`unparseable`, `quoted`, `out_of_range`, `ambiguous_scale`, `non_finite`, `truncated`,
+`refused`, `empty`, `provider_error`), so the harness records a **metric error** on
+that row (`report.n_metric_errors`) rather than a plausible-looking `on_error` score.
+A direct `judge.score(...)` returns the error verdict instead of raising.
 **Auth and configuration errors** (a bad key, a parameter the installed SDK does
 not take, no Azure API version) **raise** instead of being scored `0.0`; a
 transient 429/5xx from the judge's provider is retried and, if it persists, the
@@ -375,13 +381,20 @@ unless the model gave an explicit verdict.
 In tests, pass a deterministic stub: a callable taking `(prompt, system=None)`
 returning `'{"score": 9, "pass": true, "reasoning": "..."}'`.
 
+`LLMJudge(..., samples=3)` grades three times and reports the mean, and
+`cache="verdicts.jsonl"` keeps verdicts between runs. A judge given as a function
+needs a name for that, or it is a `ValueError`:
+`LLMJudge(CallableProvider(my_judge, model="my-judge-1"), cache="verdicts.jsonl")`.
+Change the name when you change what the function does.
+
 ## Output extraction
 
 `extract_output_text(value)` unwraps framework-native results to final response
 text. It is structural (no framework imports), recursive with bounded depth,
 and conservative: strings pass through, `None` becomes `""`, and anything
 unrecognised is returned **unchanged** so structured outputs still reach
-`json_subset` or a custom metric.
+`json_subset` or a custom metric. An agent that gave no answer is graded on `""`,
+never on what its tools were asked or returned.
 
 Recognised: Pydantic AI `AgentRunResult` (`.output`/`.data`), OpenAI Agents
 `RunResult` (`.final_output`), CrewAI `CrewOutput` (`.raw`), Claude Agent SDK
@@ -498,13 +511,16 @@ score when a result does not expose its step count; budget `max_tool_calls` inst
 
 A tool that the model's provider runs counts as a call, by the tool's own name:
 `web_search` (Google's is `google_search`), `code_interpreter` or `code_execution`,
-`file_search`, or the name of a hosted MCP server's tool. Print
+`file_search`, or the name of a hosted MCP server's tool. The framework's own word for
+the call, such as `web_search_call`, works too. Print
 `extract_trajectory(result).tool_names` to see the names before you forbid or expect one.
 
 Plain text, a dict without `tool_calls`, a LangGraph state without `messages`,
 CrewAI's `CrewOutput` and the answer of a Microsoft `workflow.as_agent()` do not say
 what was called: return the dict form, or evaluate the workflow itself. A runner
 that returns only the last message hides the calls before it; return the whole state.
+So leave `runner=` out, or have it return the framework's own result rather than
+`.output` or `.text`, and let `output_extractor=extract_output_text` find the text.
 
 ## Multi-turn evals
 
@@ -595,7 +611,8 @@ unwrapping; `--judge PROVIDER` adds a `judge` metric that grades every row, unle
 keep the judge under a rate limit; `--primary` picks the headline. Check a judge
 against human labels first: `adapt calibrate labels.jsonl --judge claude
 --min-kappa 0.6` (rows: `input`, `output`, `label` pass/fail or `human_score`;
-exit 3 below the bar). Every run prints completeness
+exit 3 below the bar), with a couple of hundred labels: from a few dozen, kappa is
+only good to about 0.2 either way. Every run prints completeness
 (`rows: 3 total, 3 scored (of which 2 errored and count as 0), 0 dropped as transient, ...`).
 The same flags work on `adapt-agent optimize`. **A target is imported and a
 trailing `()` is called, so a target or training config is code**: run only ones

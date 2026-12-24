@@ -507,13 +507,16 @@ target.add_tool_parameter(
 ### Evaluate
 
 ```python
-from adapt_agent.optimization import GoldenDataset, EvaluationHarness, exact_match, LLMJudge
+from adapt_agent.optimization import (
+    EvaluationHarness, GoldenDataset, LLMJudge, exact_match, extract_output_text,
+)
 
 data = GoldenDataset.from_list([{"input": "...", "expected": "..."}, ...])
 judge = LLMJudge(my_completion_fn)             # offline stub, or ClaudeJudge(...) etc.
 harness = EvaluationHarness(
     metrics=[exact_match(), judge.as_metric("quality")],
     primary_metric="quality",
+    output_extractor=extract_output_text,       # grade the answer's text, not the state
     failure_threshold=1.0,                      # what counts as a "failure" to learn from
 )
 report = harness.evaluate(target, data)
@@ -521,7 +524,10 @@ report.score, report.aggregate, report.failures()
 ```
 
 Built-in metrics include `exact_match`, `contains`, `regex_match`, `token_f1`,
-`jaccard`, `numeric_close`, `json_subset`, `levenshtein_ratio`.
+`jaccard`, `numeric_close`, `json_subset`, `levenshtein_ratio`. A
+[tool-call check](../evals.md#trajectory-tool-call-evals) needs the state's
+`messages`: have `run` return the whole state. The answer alone does not say which
+tools were called, so such a check on it is an error.
 
 ### The judge (including adversarial mode)
 

@@ -244,10 +244,12 @@ costs less per run and whose score a paired test shows is not worse than the
 untuned agent's by more than the margin. Every run must report a cost
 (`set_model_prices`), or it raises `ValueError`. The margin sets how many rows
 are needed: 149 for 0.02, 59 for 0.05 and 29 for 0.1, and about twice that for
-the best of 20 candidates on the rows that picked it. With fewer, a warning is
-logged at the start, and a cheaper candidate that lost nothing is applied as
-unproven (`improved=False`), or not at all with `allow_small_sample=False`, the
-default of a harness agent's `optimize`. `cost_p_value` tests the saving.
+the best of 20 candidates on the rows that picked it. With too few for even one
+candidate, a warning is logged at the start, and a cheaper candidate that lost
+nothing is applied as unproven (`improved=False`), or not at all with
+`allow_small_sample=False`, the default of a harness agent's `optimize`. With enough
+for one but not for the best of several, the agent is kept as it was and the log
+says why. `cost_p_value` tests the saving.
 
 **Parallel candidates.** `agent_factory=build_agent, candidate_workers=4` (a
 factory returning a fresh, independent copy each call) lets grid search, random

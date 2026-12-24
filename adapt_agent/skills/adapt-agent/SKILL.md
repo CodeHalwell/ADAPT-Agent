@@ -308,9 +308,10 @@ report = evaluate_agent(agent, data, judge=ClaudeJudge(model="claude-opus-5-5"))
 ```
 
 Judges are prompt-injection hardened (agent output is fenced as data) and **fail
-loudly**: a score outside the scale, NaN, or a truncated / refused / empty response
-is an error on that row (counted in `report.n_metric_errors`), a misconfigured
-provider raises, and only a throttled call is retried and then dropped. With
+loudly**: a score outside the scale, NaN, a verdict that may be copied from the
+answer, or a truncated / refused / empty response is an error on that row (counted in
+`report.n_metric_errors`), a misconfigured provider raises, and only a throttled call
+is retried and then dropped. With
 `metrics="checks"`, only rows declaring `{"check": "judge"}` spend judge calls;
 with `judge=` and no `metrics=`, the judge grades **every** row and `check` fields
 are ignored.

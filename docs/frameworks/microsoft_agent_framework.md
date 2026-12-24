@@ -489,21 +489,23 @@ for p in introspect(agent):
 ```python
 from adapt_agent.optimization import (
     CoordinateAscentOptimizer, EvaluationHarness, GoldenDataset, LLMJudge,
-    OptimizableAgent, exact_match,
+    OptimizableAgent, exact_match, extract_output_text,
 )
 
-async def ask(q):
-    return (await agent.run(q)).text
-
-target = OptimizableAgent.from_agent(agent, runner=lambda q: asyncio.run(ask(q)),
-                                     component_name="capital_expert")
+target = OptimizableAgent.from_agent(agent, component_name="capital_expert")
 data = GoldenDataset.from_list([{"input": "What is the capital of France?", "expected": "Paris"}])
 judge = LLMJudge(my_completion_fn)               # any (prompt, system=None) -> str, or a provider
 harness = EvaluationHarness(metrics=[exact_match(), judge.as_metric("quality")],
-                            primary_metric="exact_match")
+                            primary_metric="exact_match",
+                            output_extractor=extract_output_text)
 result = CoordinateAscentOptimizer(harness, judge=judge, seed=0).optimize(target, data)
 result.best_config                                # applied in place unless the final check rejects it
 ```
+
+The harness grades the text of each `AgentResponse` and reads the tokens and tool
+calls from the rest of it. A `runner` of yours that returns only `.text` leaves
+those out, so a [tool-call check](../evals.md#trajectory-tool-call-evals) on it
+is an error.
 
 `make_default_optimizer(...)` runs the full pipeline (few-shot, prompts,
 models/hyperparameters/routing, tools/skills); `GridSearchOptimizer`,
