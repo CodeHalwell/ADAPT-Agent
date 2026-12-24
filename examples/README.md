@@ -29,6 +29,7 @@ python examples/14_end_to_end_support_desk.py     # everything together
 | Tune prompts, models and parameters | [`06`](06_optimize_with_golden_dataset.py), [`13`](13_optimizer_strategies.py), [`07`](07_train_from_yaml.py) |
 | Tune a sequence, fan-out with fan-in, group chat or routed graph | [`17`](17_workflow_optimisation.py) and the [SDK checks](performance/README.md#workflow-coverage) |
 | Identify the failing component and tune it first | [`18`](18_component_optimisation.py) and the [local model experiment](live_benchmark/README.md#tune-individual-components) |
+| Measure whether the code interpreter saves tokens, and at what cost in accuracy (experimental) | [the interpreter benchmark](interpreter_benchmark/README.md) |
 | Test a change that needs two agents to agree | [`19`](19_joint_optimisation.py) and the [joint search guide](live_benchmark/README.md#try-two-changes-together) |
 | Build an agent from scratch on the harness, and chat with it on a real model (experimental) | [`30`](30_harness_lab_assistant.py) and [the harness examples in order](#building-an-agent-on-the-harness) |
 | Build the agent on ADAPT-Agent's own loop, governed at every step (experimental) | [`20`](20_harness_offline.py) and the [harness guide](../docs/harness.md) |
