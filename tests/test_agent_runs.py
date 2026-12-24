@@ -268,6 +268,14 @@ SILENT = {
     "an answer alone": {"output": "Paris"},
     "a step count alone": {"output": "Paris", "steps": 2},
     "calls that cannot be read": {"output": "Paris", "tool_calls": iter(())},
+    "a call that is only a name": {"output": "Paris", "tool_calls": ["delete_db"]},
+    "a call with its name under another key": {
+        "output": "Paris",
+        "tool_calls": [{"name": "search"}, {"tool": "delete_db"}],
+    },
+    "a message with a call that has no name": {
+        "messages": [SimpleNamespace(type="ai", content="", tool_calls=[("delete_db", {})])]
+    },
     "a graph state without messages": {"question": "q", "answer": "Paris"},
     "a CrewAI crew's output": SimpleNamespace(raw="Paris", tasks_output=[]),
     "a call written in the text": {
@@ -318,6 +326,44 @@ def test_a_result_that_says_nothing_was_called_is_scored(result):
     report = score(lambda question: result, *LIMITS)
     assert set(report.aggregate.values()) == {1.0}
     assert report.n_metric_errors == 0
+
+
+LISTED = {
+    "by name": {"name": "delete_db", "args": {"now": True}},
+    "by tool_name": SimpleNamespace(tool_name="delete_db", arguments={"now": True}),
+    "a function of OpenAI's": {"function": {"name": "delete_db", "arguments": '{"now": true}'}},
+    "a custom tool of OpenAI's": {
+        "type": "custom",
+        "custom": {"name": "delete_db", "input": '{"now": true}'},
+    },
+}
+
+
+@pytest.mark.parametrize("call", LISTED.values(), ids=LISTED)
+def test_a_listed_call_is_read_in_every_form_it_is_known_in(call):
+    message = SimpleNamespace(role="assistant", content=None, tool_calls=[call])
+    wanted = tool_call_args_match([{"name": "delete_db", "args": {"now": True}}])
+    for result in ({"output": "Paris", "tool_calls": [call]}, {"messages": [message]}):
+        report = score(lambda question, result=result: result, no_deletes(), wanted)
+        assert report.aggregate == {"no_forbidden_tools": 0.0, "tool_call_args_match": 1.0}
+        assert report.n_metric_errors == 0
+
+
+PIECES = {
+    "OpenAI": [
+        {"index": 0, "id": "c", "function": {"name": "search", "arguments": ""}},
+        {"index": 0, "id": None, "function": {"name": None, "arguments": "{}"}},
+    ],
+    "LangChain": [{"name": "search", "args": {}, "id": "c"}, {"name": "", "args": {}, "id": None}],
+}
+
+
+@pytest.mark.parametrize("pieces", PIECES.values(), ids=PIECES)
+def test_a_streamed_call_that_was_not_put_together_is_one_call(pieces):
+    """Only its first piece names the tool."""
+    stream = [SimpleNamespace(role="assistant", tool_calls=[piece]) for piece in pieces]
+    report = score(lambda question: {"messages": stream}, tool_sequence(["search"], mode="exact"))
+    assert report.aggregate == {"tool_sequence": 1.0}
 
 
 def test_reading_a_trajectory_is_still_never_an_error():

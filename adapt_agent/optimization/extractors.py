@@ -1357,6 +1357,11 @@ def get(value: Any, name: str) -> Any:
         return None
 
 
+def first(value: Any, *names: str) -> Any:
+    """The first of these that ``value`` has."""
+    return next((each for name in names if (each := get(value, name)) is not None), None)
+
+
 def extract_trajectory(value: Any) -> Trajectory:
     """Recover the tool calls an agent made from a framework-native run result.
 
@@ -1553,26 +1558,26 @@ def record_tool_calls(entries: Sequence[Any], by_model: bool, b: _TrajectoryBuil
 
 
 def record_call_entry(entry: Any, b: _TrajectoryBuilder) -> None:
-    """One entry of a ``tool_calls`` list, in whichever dialect it is written."""
+    """One entry of a ``tool_calls`` list, in whichever dialect it is written.
+
+    One that does not name its tool may be a call to any, so the calls are
+    ``incomplete``. A later piece of a streamed call does not name it either, but
+    has an ``index`` (OpenAI) or an empty name (LangChain).
+    """
     if isinstance(entry, ToolCall):
         b.replay(entry)
         return
-    function = get(entry, "function")
-    if function is not None:  # OpenAI chat-completions
-        b.call(get(function, "name"), get(function, "arguments"), get(entry, "id"))
-        return
-    args = None
-    for key in ("arguments", "args", "input", "parameters"):
-        args = get(entry, key)
-        if args is not None:
-            break
+    # OpenAI chat completions keep the name and the arguments one level down.
+    nested = get(entry, "custom" if get(entry, "type") == "custom" else "function")
+    call = entry if nested is None else nested
+    name = first(call, "name", "tool_name")
+    if not isinstance(name, str) and not isinstance(get(entry, "index"), int):
+        b.incomplete = True
     call_id = get(entry, "id") or get(entry, "call_id") or get(entry, "tool_call_id")
-    b.call(get(entry, "name") or get(entry, "tool_name"), args, call_id)
-    for key in ("result", "output", "response"):
-        result = get(entry, key)
-        if result is not None:
-            b.result(call_id, result, get(entry, "name"))
-            break
+    b.call(name, first(call, "arguments", "args", "input", "parameters"), call_id)
+    result = first(entry, "result", "output", "response")
+    if result is not None:
+        b.result(call_id, result, name)
 
 
 def walk_openai_agents_item(item: Any, b: _TrajectoryBuilder) -> None:

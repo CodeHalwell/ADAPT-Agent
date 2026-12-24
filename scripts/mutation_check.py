@@ -4265,6 +4265,31 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_AGENT_RUNS,
     ),
     Mutant(
+        "runs-call-without-a-name-unnoticed",
+        _EXTRACTORS,
+        '    if not isinstance(name, str) and not isinstance(get(entry, "index"), int):\n'
+        "        b.incomplete = True\n",
+        "",
+        "a listed call that does not name its tool leaves the calls unknown",
+        tests=_TESTS_AGENT_RUNS,
+    ),
+    Mutant(
+        "runs-piece-of-a-call-makes-calls-unknown",
+        _EXTRACTORS,
+        ' and not isinstance(get(entry, "index"), int):\n',
+        ":\n",
+        "a later piece of a streamed call is not a call that cannot be read",
+        tests=_TESTS_AGENT_RUNS,
+    ),
+    Mutant(
+        "runs-custom-tool-call-unread",
+        _EXTRACTORS,
+        '    nested = get(entry, "custom" if get(entry, "type") == "custom" else "function")\n',
+        '    nested = get(entry, "function")\n',
+        "a call to a custom tool in OpenAI chat completions is read",
+        tests=_TESTS_AGENT_RUNS,
+    ),
+    Mutant(
         "runs-last-step-speaks-for-all",
         _TRAJECTORY,
         "        if own.recorded and not self.is_last_of_several:\n",

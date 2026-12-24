@@ -762,7 +762,7 @@ as `framework_runner`:
 | Claude Agent SDK | message stream: `ToolUseBlock` in `AssistantMessage`, `ToolResultBlock` in replies |
 | ADAPT-Agent [harness](harness.md) | `RunResult.trajectory`, as recorded: refused calls and the step count included |
 | [`AgentWorkflow`](optimization.md#composing-a-workflow) | the result of each step and of the join, whatever the step passes on |
-| OpenAI chat completions | assistant `tool_calls` (`function.name` / `function.arguments`), `role: "tool"` replies |
+| OpenAI chat completions | assistant `tool_calls` (`function.name` / `function.arguments`, or `custom.name` / `custom.input`), `role: "tool"` replies |
 | Your own agent | return `{"output": ..., "tool_calls": [{"name": ..., "arguments": {...}, "result": ...}], "steps": 3}` |
 
 Arguments given as a JSON string are parsed; results are paired to calls by
@@ -777,6 +777,8 @@ had done. These do not say:
 
 - Plain text, or a dict without `tool_calls`. Return the framework's own result,
   or the dict form, with an empty list when nothing was called.
+- A `tool_calls` list with an entry that does not name its tool, such as
+  `["search"]` or `[{"tool": "search"}]`. Write `[{"name": "search"}]`.
 - A LangGraph state without `messages`, or a chain that ends in text.
 - CrewAI's `CrewOutput`, and in most cases the output of a single CrewAI agent.
   Have your tools note their calls, and return the dict form.

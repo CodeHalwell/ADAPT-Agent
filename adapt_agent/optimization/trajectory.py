@@ -363,7 +363,7 @@ def known_trajectory(output: Any) -> Trajectory:
         raise ValueError(
             f"the agent's result ({type(run.result).__name__}) does not say which tools were "
             "called. Score one that does: most frameworks' own run result, or {'output': ..., "
-            "'tool_calls': [...]}, with an empty list when there were none"
+            "'tool_calls': [{'name': ...}]}, with an empty list when there were none"
         )
     return run.trajectory
 

@@ -17,8 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   row.** Plain text, a dict without `tool_calls`, a LangGraph state without
   `messages`, CrewAI's `CrewOutput` and the answer of a Microsoft
   `workflow.as_agent()` used to count as "no tools called", which
-  `no_forbidden_tools` passes. The message says what to return instead. When a check
-  fails on every row, `adapt evaluate` exits with 4.
+  `no_forbidden_tools` passes. So did a `tool_calls` entry without a `name`, such as
+  `["search"]`. The message says what to return instead. When a check fails on every
+  row, `adapt evaluate` exits with 4.
 - **Run budgets and constraints now count what those agents spend.** `max_tokens`
   and `max_cost` never stopped such a run, because no usage reached them.
 - **A tuning run scored by a tool-call check cannot be resumed from a checkpoint
@@ -133,7 +134,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under a `no_forbidden_tools` constraint could apply a prompt that calls the tool.
   `harness.evaluate(framework_runner(agent), data)` lost the calls of any agent, and
   so did the steps of an `AgentWorkflow`. All of them now score the calls, tokens and
-  cost of the agent's own result. The text they score has not changed.
+  cost of the agent's own result. The text they score has not changed. A call to a
+  custom tool in OpenAI's chat completions, which was never read, now counts too.
 - **An agent's answers could end up in the golden dataset.** An agent that adds its
   reply to the messages it was given, as many chat loops do, wrote it into the row.
   The next agent scored on that dataset, or the next candidate of a tuning run,
