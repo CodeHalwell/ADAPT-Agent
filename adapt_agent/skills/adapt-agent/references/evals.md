@@ -496,6 +496,11 @@ your own agent return
 "steps": 3}`, with an empty `tool_calls` when there were none. `max_steps` refuses to
 score when a result does not expose its step count; budget `max_tool_calls` instead.
 
+A tool that the model's provider runs counts as a call, by the tool's own name:
+`web_search` (Google's is `google_search`), `code_interpreter` or `code_execution`,
+`file_search`, or the name of a hosted MCP server's tool. Print
+`extract_trajectory(result).tool_names` to see the names before you forbid or expect one.
+
 Plain text, a dict without `tool_calls`, a LangGraph state without `messages`,
 CrewAI's `CrewOutput` and the answer of a Microsoft `workflow.as_agent()` do not say
 what was called: return the dict form, or evaluate the workflow itself. A runner

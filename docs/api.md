@@ -451,7 +451,9 @@ order, with their arguments. See [Running Evals](evals.md#trajectory-tool-call-e
   that is not a harness run's.
 - `extract_trajectory(value) -> Trajectory` — recover the calls from a
   framework-native result; `Trajectory(tool_calls, steps)`,
-  `ToolCall(name, arguments, result, id)`.
+  `ToolCall(name, arguments, result, id, type)`. `type` is the framework's word for
+  a call that [the model's provider ran](evals.md#trajectory-tool-call-evals), such
+  as `web_search_call`.
 
 ### Reporting: exporting and comparing runs
 

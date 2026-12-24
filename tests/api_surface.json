@@ -682,7 +682,8 @@
           "name",
           "arguments",
           "result",
-          "id"
+          "id",
+          "type"
         ]
       },
       "Trajectory": {
@@ -1643,7 +1644,8 @@
           "name",
           "arguments",
           "result",
-          "id"
+          "id",
+          "type"
         ]
       },
       "TrainingConfig": {

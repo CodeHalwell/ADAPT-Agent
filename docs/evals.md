@@ -754,22 +754,38 @@ as `framework_runner`:
 
 | Framework | Read from |
 | --- | --- |
-| LangGraph / LangChain | state `messages`: `AIMessage.tool_calls`, results from `ToolMessage` |
+| LangGraph / LangChain | state `messages`: `AIMessage.tool_calls`, and the blocks and metadata of the reply for what the provider ran; results from `ToolMessage` |
 | Pydantic AI | `AgentRunResult.all_messages()`: `ToolCallPart` / `ToolReturnPart` |
 | OpenAI Agents SDK | `RunResult.new_items`: `ToolCallItem` / `ToolCallOutputItem` (steps from `raw_responses`) |
-| Google ADK | event stream: `content.parts[*].function_call` / `function_response` |
-| Microsoft Agent Framework | `AgentResponse.messages[*].contents` of type `function_call` / `function_result`; for a workflow, those of each agent in it (without a step count) |
+| Google ADK | event stream: `content.parts[*]` with a `function_call` / `function_response` or `executable_code`, and `grounding_metadata` |
+| Microsoft Agent Framework | `AgentResponse.messages[*].contents` of type `function_call` / `function_result`, or of one that ends in `_tool_call`; for a workflow, those of each agent in it (without a step count) |
 | Claude Agent SDK | message stream: `ToolUseBlock` in `AssistantMessage`, `ToolResultBlock` in replies |
 | ADAPT-Agent [harness](harness.md) | `RunResult.trajectory`, as recorded: refused calls and the step count included |
 | [`AgentWorkflow`](optimization.md#composing-a-workflow) | the result of each step and of the join, whatever the step passes on |
 | OpenAI chat completions | assistant `tool_calls` (`function.name` / `function.arguments`, or `custom.name` / `custom.input`), `role: "tool"` replies |
 | Your own agent | return `{"output": ..., "tool_calls": [{"name": ..., "arguments": {...}, "result": ...}], "steps": 3}` |
 
-Arguments given as a JSON string are parsed; results are paired to calls by
-call id. A step is one model response; when a result does not expose its step
-count, `max_steps` refuses to score rather than guess (budget tool calls with
-`max_tool_calls` instead). For a framework not listed, return the dict form or
-pass a `Trajectory` yourself.
+The results of Google ADK, Microsoft and Pydantic AI are read as plain data too
+(`model_dump()`, `to_dict()` or the JSON of an ADK server). Arguments given as a
+JSON string are parsed; results are paired to calls by call id. A step is one
+model response; when a result does not expose its step count, `max_steps` refuses
+to score rather than guess (budget tool calls with `max_tool_calls` instead). For
+a framework not listed, return the dict form or pass a `Trajectory` yourself.
+
+**A tool that the model's provider runs is a call too**, if the result shows it.
+It goes by the name of the tool, whichever framework reports it:
+
+| What the provider ran | Name of the call |
+| --- | --- |
+| A web search | `web_search`; Google's is `google_search` |
+| Code | `code_interpreter` or `code_execution`, as the provider or the framework calls it |
+| A search in your files | `file_search`; Google's is `retrieval` |
+| A tool of a hosted MCP server | the tool's own name, such as `delete_repo` |
+
+Others are named in the same way, such as `image_generation` or `web_fetch`. To see
+the names in a result of yours, print `extract_trajectory(result).tool_names`. A check
+can use the framework's word for the call as well, such as `web_search_call` for
+OpenAI's; `ToolCall.type` has it.
 
 **A result that does not say which tools were called is an error** for its row.
 Taken as "none", plain text would pass `no_forbidden_tools` whatever the agent
@@ -788,7 +804,8 @@ had done. These do not say:
 message says that *that message* called nothing, so return the whole state. An
 agent that runs inside a tool, or in a graph node that passes on only its answer,
 keeps its calls to itself: evaluate it separately, or add its messages to the
-result.
+result. That Gemini read a web page for an answer (`url_context`) shows only if the
+request sets `include_server_side_tool_invocations`.
 
 ## Multi-turn evals
 

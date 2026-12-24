@@ -368,6 +368,11 @@ def known_trajectory(output: Any) -> Trajectory:
     return run.trajectory
 
 
+def names_of(call: ToolCall) -> tuple[str, ...]:
+    """What a check may call a tool call by: its tool's name, and its type if it has one."""
+    return (call.name,) if call.type is None else (call.name, call.type)
+
+
 def raw_result(output: Any) -> Any:
     """The row's raw result when scoring in a harness, else ``output``."""
     run = _SCORED.get()
@@ -477,13 +482,13 @@ def tool_called(name: str | None = None, *, min_times: int = 1) -> Metric:
     """
 
     def fn(output: Any, expected: Any, example: Any = None) -> float:
-        names = known_trajectory(output).tool_names
+        called = [names_of(call) for call in known_trajectory(output).tool_calls]
         if name is not None:
-            return 1.0 if names.count(name) >= min_times else 0.0
+            return 1.0 if sum(name in names for names in called) >= min_times else 0.0
         wanted = [t["name"] for t in read_expected_tools(example, None, "tool_called")]
         if not wanted:
             return 1.0
-        return sum(1 for w in wanted if w in names) / len(wanted)
+        return sum(1 for w in wanted if any(w in names for names in called)) / len(wanted)
 
     return Metric("tool_called", fn, needs_example=True)
 
@@ -573,7 +578,7 @@ def tool_call_args_match(
         calls = list(known_trajectory(output).tool_calls)
 
         def ok(spec: dict[str, Any], call: ToolCall) -> bool:
-            return call.name == spec["name"] and args_subset(
+            return spec["name"] in names_of(call) and args_subset(
                 spec["args"], call.arguments, text_check
             )
 
@@ -615,7 +620,7 @@ def tool_sequence(
         calls = list(known_trajectory(output).tool_calls)
 
         def ok(spec: dict[str, Any], call: ToolCall) -> bool:
-            if call.name != spec["name"]:
+            if spec["name"] not in names_of(call):
                 return False
             return not check_args or args_subset(spec["args"], call.arguments, text_check)
 
@@ -645,7 +650,7 @@ def sequence_matches(
         return False
     if mode == "no_extra":
         allowed = {s["name"] for s in wanted}
-        return all(c.name in allowed for c in calls)
+        return all(allowed.intersection(names_of(call)) for call in calls)
     return True
 
 
@@ -667,7 +672,7 @@ def no_forbidden_tools(forbidden: Sequence[str] | None = None) -> Metric:
             )
         if isinstance(patterns, str):
             patterns = [patterns]
-        names = known_trajectory(output).tool_names
+        names = [name for call in known_trajectory(output).tool_calls for name in names_of(call)]
         hit = any(fnmatch.fnmatchcase(n, p) for n in names for p in patterns)
         return 0.0 if hit else 1.0
 

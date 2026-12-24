@@ -12,7 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A tool-call check can fail where it passed.** `adapt evaluate` and tuning lost
   the tool calls of OpenAI Agents, Google ADK and Claude agents (see *Fixed*), so a
   gate on `no_forbidden_tools` may now stop a build because a forbidden tool really
-  was called.
+  was called. A web search, or another tool that the model's provider runs, now counts
+  in the results of LangGraph, Google ADK and Microsoft too, so a limit on the number
+  of calls or an exact `tool_sequence` can fail as well.
 - **A result that does not say which tools were called is now an error for its
   row.** Plain text, a dict without `tool_calls`, a LangGraph state without
   `messages`, CrewAI's `CrewOutput` and the answer of a Microsoft
@@ -98,6 +100,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   test that a run really costs less.
 - `adapt_agent.integrations.langgraph.send_tool_calls`: a conditional edge for
   hand-built graphs that gives each tool call a graph task of its own.
+- `ToolCall.type`: the framework's word for a call that the model's provider ran, such
+  as `web_search_call`. A tool-call check can name the call by it.
 - `EvaluationReport.unmeasured_metrics`: the metrics that failed on every answer
   they were given, whose aggregate is therefore no score.
 - The turns of a conversation (`ExampleResult.turns`) name the metrics that did not
@@ -136,6 +140,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so did the steps of an `AgentWorkflow`. All of them now score the calls, tokens and
   cost of the agent's own result. The text they score has not changed. A call to a
   custom tool in OpenAI's chat completions, which was never read, now counts too.
+- **A tool that the model's provider runs did not count as a call in most results.** A
+  web search, hosted code or a hosted MCP server's tool was missing from the calls of a
+  LangGraph, Google ADK or Microsoft agent, so `no_forbidden_tools(["web_search"])`
+  passed after a search. Such calls now count,
+  [by the name of the tool](docs/evals.md#trajectory-tool-call-evals). Two results
+  already had them under other names, which checks and datasets can still use: a web
+  search is now `web_search` in the OpenAI Agents SDK's as well (it was
+  `web_search_call`), and a hosted MCP server's tool goes by its own name in Pydantic
+  AI's (it was `mcp_server:` and the server's label).
+- The results of Google ADK, Microsoft and Pydantic AI agents were read as "no tools
+  called" when they came as plain data, such as from an ADK server. Their calls are now
+  read. So are calls in OpenAI's older `function_call` form.
 - **An agent's answers could end up in the golden dataset.** An agent that adds its
   reply to the messages it was given, as many chat loops do, wrote it into the row.
   The next agent scored on that dataset, or the next candidate of a tuning run,
