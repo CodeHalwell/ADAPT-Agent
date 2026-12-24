@@ -84,6 +84,7 @@ from adapt_agent.core.messages import (
     ToolUseBlock,
     parse_arguments,
 )
+from adapt_agent.optimization.parameters import holds_address
 from adapt_agent.optimization.pricing import usage_cost
 
 logger = logging.getLogger(__name__)
@@ -3371,6 +3372,10 @@ class HuggingFaceProvider(ModelProvider):
     without a model, and each request names its own, so a model chosen per
     call (a tuned ``<name>.model``, say) is the one that answers.
 
+    ``huggingface_hub`` sends the messages and the token to a model that is a
+    web address. ``model`` may therefore be the address of your own endpoint,
+    but a model chosen per call may not be one (``ValueError``).
+
     Args:
         async_client: A pre-built ``AsyncInferenceClient`` for
             :meth:`arespond`. When only ``client`` is injected there is nothing
@@ -3391,6 +3396,8 @@ class HuggingFaceProvider(ModelProvider):
     ):
         hint = "pass a Hub model id your inference provider serves as model="
         super().__init__(require_model(self.name, model, hint), **kw)
+        #: The model this provider was built with: the only one that may be an address.
+        self._built_with = self.model
         self._api_key = (
             api_key or os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACEHUB_API_TOKEN")
         )
@@ -3404,6 +3411,16 @@ class HuggingFaceProvider(ModelProvider):
         if self.timeout is not None:
             kwargs["timeout"] = self.timeout
         return kwargs
+
+    def _model_to_ask(self, model: str) -> str:
+        """``model``, unless it is an address the code that built this provider did not give."""
+        if holds_address(model) and model != self._built_with:
+            raise ValueError(
+                "HuggingFaceProvider: the model of a call must be a name, not a web address, as "
+                "huggingface_hub would send your token there. To use your own endpoint, pass its "
+                "address as model= when you build the provider."
+            )
+        return model
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -3429,7 +3446,11 @@ class HuggingFaceProvider(ModelProvider):
         client = self._get_client()
         sampling = self._sampling(overrides, client.chat_completion)
         messages = prompt_messages(prompt, cfg["system"])
-        kwargs: dict[str, Any] = {"model": self.model, "max_tokens": cfg["max_tokens"], **sampling}
+        kwargs: dict[str, Any] = {
+            "model": self._model_to_ask(self.model),
+            "max_tokens": cfg["max_tokens"],
+            **sampling,
+        }
         response = self._call_remembering(
             lambda **kw: client.chat_completion(messages, **kw), kwargs
         )
@@ -3501,7 +3522,7 @@ class HuggingFaceProvider(ModelProvider):
         system = self.system if system is None else system
         kwargs: dict[str, Any] = {
             "messages": openai_messages(messages, system, wire="huggingface"),
-            "model": model,
+            "model": self._model_to_ask(model),
             "max_tokens": max_tokens,
             **self._sampling(sampling, create, model=model),
         }

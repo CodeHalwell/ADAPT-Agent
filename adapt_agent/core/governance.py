@@ -46,6 +46,7 @@ import dataclasses
 import fnmatch
 import inspect
 import json
+import logging
 import numbers
 import re
 from collections import Counter
@@ -60,6 +61,8 @@ if TYPE_CHECKING:  # pragma: no cover - import cycle avoidance, typing only
     from adapt_agent.core.policy import PolicyEnforcer
     from adapt_agent.core.types import AgentState
     from adapt_agent.security.firewall import Firewall
+
+logger = logging.getLogger(__name__)
 
 #: Attributes that hold text on framework results and messages (see the module docstring).
 _TEXT_ATTRS = (
@@ -115,6 +118,9 @@ PAYLOAD_TOO_LARGE = "payload_too_large"
 
 #: Threat label for a scan that ran past ``max_scan_seconds``: the texts not reached are unread.
 SCAN_TIMEOUT = "scan_timeout"
+
+#: Threat label for a text the adversarial defense raised on: it is as good as unread.
+SCAN_ERROR = "scan_error"
 
 #: Default wall-clock budget for scanning one payload, in seconds (see :class:`GovernanceGate`).
 DEFAULT_MAX_SCAN_SECONDS = 30.0
@@ -1075,7 +1081,8 @@ class GovernanceGate:
 
     Args:
         firewall: Screens input and output text.
-        defense: Adversarial/prompt-injection analysis of input text.
+        defense: Adversarial/prompt-injection analysis of input text. A text it
+            raises on yields the threat ``"scan_error"``.
         policy_enforcer: Evaluated against agent *state*, not content. Note the
             division of labour: content rules belong on the firewall, because a
             policy condition can only see the state you give it.
@@ -1278,8 +1285,17 @@ class GovernanceGate:
         return True
 
     def _analyze(self, text: str, threats: list[str]) -> None:
+        """Run the defense over ``text``. It fails closed, as a custom filter does.
+
+        The error's message is not logged, because it can quote the text.
+        """
         assert self.defense is not None
-        analysis = self.defense.analyze_input(text)
+        try:
+            analysis = self.defense.analyze_input(text)
+        except Exception as error:
+            logger.error("Error in the adversarial defense: %s; blocking", type(error).__name__)
+            threats.append(SCAN_ERROR)
+            return
         if not analysis["is_safe"]:
             threats.extend(analysis["threats_detected"])
 
@@ -1620,6 +1636,7 @@ __all__ = [
     "INVALID_TOOL_NAME",
     "PAYLOAD_TOO_LARGE",
     "POLICY_ERROR",
+    "SCAN_ERROR",
     "SCAN_TIMEOUT",
     "UNSCANNABLE",
     "GovernanceGate",

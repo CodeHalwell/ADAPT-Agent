@@ -478,7 +478,10 @@ of analysis is linear in the input, so the cap bounds cost rather than defining
 a normal input. That is tested as a *ratio* between two sizes, not a wall-clock
 limit, over every literal that wakes a rule up, repeated with three separators
 (`tests/test_fix_security_detector.py`) — which is how the two quadratic rules
-fixed in 0.7.0, and a third nobody had reported, were pinned. The cap applies to
+fixed in 0.7.0, and a third nobody had reported, were pinned. Two more, a tag
+whose name never ends and stylesheet rules nested thousands deep, are not a
+literal repeated, and have tests of their own
+(`tests/test_detector_scan_time.py`). The cap applies to
 `analyze_input`, the entry point governance uses; the `detect_*` predicates are
 uncapped.
 
@@ -745,12 +748,16 @@ not scanned at all. How it reads:
 - **A time budget.** `max_scan_seconds=30.0` by default (`None` disables it).
   Text left unread when it runs out is reported as `scan_timeout`, which
   blocks like any other threat. The clock is read between strings and
-  **inside one string**: by the detector between each decoded view, each rule
-  and every 64k characters of normalization, and by the firewall between
-  patterns and filters. One step is a single linear pass over the string,
-  and that is the overrun: about 17 ms at the default 100,000-character cap,
-  up to about a second on a four-million-character string when the cap has
-  been removed. Measured with
+  **inside one string**: by the detector between each decoded view, each rule,
+  each block of a stylesheet and every 64k characters of normalization, and by
+  the firewall between patterns and filters. One step is a single linear pass
+  over the string, and that is the overrun: about 17 ms of prose or 70 ms of
+  HTML at the default 100,000-character cap, up to about two seconds on a
+  four-million-character string when the cap has been removed. That includes
+  thousands of accents on one letter, which a Python without the fix for
+  [CVE-2026-3276](https://www.cve.org/CVERecord?id=CVE-2026-3276) (before
+  3.11.16, 3.12.14, 3.13.14 or 3.14.6) takes quadratic time to normalize: the
+  scanner sorts them itself first. Measured with
   `max_scan_seconds=1` on one core, before and after the clock was read
   inside a string:
 
@@ -841,6 +848,7 @@ defense.get_detected_attacks(attack_type="prompt_injection", limit=10)
 | The gate's time budget is read inside one string, between views, rules, patterns and chunks | `security._deadline`; `tests/test_security_deadline.py` |
 | With no length cap, text that grows more than four times when normalized is refused | `security._text.expansion_limit`, `nfkc_length_exceeds` |
 | A classifier that never returns cannot hold up the verdict, process exit or loop shutdown | `AdversarialDefense._call_within` (daemon threads, bounded count) |
+| A text the detector fails on is blocked, and the run goes on | `scan_error`; `GovernanceGate._analyze` |
 | `check_tool_call` never raises; a name that is not a string, a name with invisible characters (with a `ToolPolicy`) or a handler that raises `SecurityBlockedError` blocks | `tool:invalid_name`, `policy:error` |
 | A trusted role exempts its own words only, by position | `GovernanceGate._texts_to_scan` |
 | The length cap holds for the text as normalized, not only as written | `AdversarialDefense._too_long`, `Firewall._decide` |

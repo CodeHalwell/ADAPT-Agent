@@ -367,7 +367,8 @@ Companion utilities (importable from `adapt_agent.evaluation` and
 - `register_extractor(name, predicate, unwrap)` / `available_extractors()` —
   extend extraction for custom result types.
 - `framework_runner(agent, *, input_adapter="auto", output_extractor=...)` —
-  wrap any supported agent as a plain `input -> text` callable.
+  wrap any supported agent as a plain `input -> text` callable. An evaluation
+  still reads the tool calls, tokens and cost from the agent's own result.
 - `langgraph_inputs(value)` — the string → message-state input adapter.
 - `adk_runner(target, *, app_name=..., user_id=..., message_factory=None, output_extractor=...)`
   — drive a Google ADK agent (or prebuilt `Runner`) synchronously with a fresh
@@ -396,6 +397,9 @@ Companion utilities (importable from `adapt_agent.evaluation` and
   reference metrics do so for a row with no `expected`). Those rows are
   outside that metric's mean rather than zeros in it. Raise it from a custom
   metric for the same effect; it subclasses `ValueError`.
+- `EvaluationReport.unmeasured_metrics` — the metrics that failed on every answer
+  they were given. Their aggregate is an error default, not a score, so
+  `adapt evaluate` exits with 4 and an optimiser refuses a constraint on one.
 
 ### Judges: sampling, caching and calibration
 
@@ -405,7 +409,8 @@ Companion utilities (importable from `adapt_agent.evaluation` and
   `samples` calls per row.
 - `cache` — reuse verdicts instead of paying for them again: `True` for an
   in-memory cache, a path for one kept on disk, or a `VerdictCache`. Error
-  verdicts are never cached.
+  verdicts are never cached. A judge given as a function needs a name for a cache
+  on disk (`CallableProvider(function, model="my-judge-1")`), else `ValueError`.
 - `VerdictCache(path=None)` — the cache itself, to share between judges.
   `path` is a JSON Lines file, appended to and safe to delete; `None` keeps
   it in memory. Thread-safe; `hits` and `misses` count lookups.
@@ -438,14 +443,17 @@ order, with their arguments. See [Running Evals](evals.md#trajectory-tool-call-e
   `tool_call_budget(max_calls=None, *, max_steps=None)`. Expectations come from
   the factory arguments or the row (`expected_tools`, `forbidden_tools`,
   `max_tool_calls`, `max_steps`); a row declaring none is an error for that row,
-  never a silent pass.
+  never a silent pass. So is a result that
+  [does not say which tools were called](evals.md#trajectory-tool-call-evals).
 - `tools_offered(expected_tools=None)` scores what the model *could* have
   called: the share of the expected tools a harness run offered it. It does not
   apply (`MetricNotApplicable`) to a row that expects no tools, or to a result
   that is not a harness run's.
 - `extract_trajectory(value) -> Trajectory` — recover the calls from a
   framework-native result; `Trajectory(tool_calls, steps)`,
-  `ToolCall(name, arguments, result, id)`.
+  `ToolCall(name, arguments, result, id, type)`. `type` is the framework's word for
+  a call that [the model's provider ran](evals.md#trajectory-tool-call-evals), such
+  as `web_search_call`.
 
 ### Reporting: exporting and comparing runs
 
@@ -584,7 +592,8 @@ Shared constructor options (keyword-only): `max_evals=50`, `seed=0`,
   the point estimate (reported `significant=False`); `False` accepts nothing
   unproven.
 - `correct_multiple_comparisons=True` — on the training basis, correct the
-  p-value for the number of candidates compared.
+  p-value for the number of candidates compared, whether or not the target is
+  deterministic.
 - `allow_empty_search=False` — `True` returns the baseline when there is
   nothing to tune, instead of raising `NoTunableParametersError`.
 - `on_trial=None` — called with each `Trial` as it is recorded.
@@ -609,11 +618,12 @@ Shared constructor options (keyword-only): `max_evals=50`, `seed=0`,
   against the run limits below, not against a constraint. See
   [guardrails](optimization.md#guardrails-constraints-relative-to-the-baseline).
 - `objective="score"`, `margin=0.02` — `"cost"` searches for a cheaper
-  configuration instead: one whose runs cost less, and whose score the paired
-  test shows is not worse than the untuned agent's by more than `margin`. Needs
+  configuration instead: one whose runs cost less, and whose score a paired
+  test shows is not worse than the untuned agent's by more than `margin`. That
+  takes at least 149 rows at the default margin, and 29 at `margin=0.1`. Needs
   a known cost for every run (`ValueError` otherwise), and fills in
-  `OptimizationResult.baseline_cost`, `best_cost`, `validation_baseline_cost`
-  and `validation_cost`. See
+  `OptimizationResult.baseline_cost`, `best_cost`, `cost_p_value`,
+  `validation_baseline_cost` and `validation_cost`. See
   [optimising for cost](optimization.md#optimising-for-cost).
 - `agent_factory=None`, `candidate_workers=4` — a callable returning a fresh,
   independent copy of the agent. With it, grid search, random search,

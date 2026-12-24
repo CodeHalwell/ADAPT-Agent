@@ -77,9 +77,10 @@ gate.review_tool_call("delete_db", {})   # same as check_*, but raises SecurityB
   `report_only=True` and `threats` still filled in, so you can measure false
   positives before enforcing.
 * A payload the gate cannot read in full yields the threat `unscannable`, one
-  over `max_payload_chars` (default 4,000,000) yields `payload_too_large`, and a
-  scan past `max_scan_seconds` (default 30) yields `scan_timeout`. All three
-  block: an unread string is not a clean one.
+  over `max_payload_chars` (default 4,000,000) yields `payload_too_large`, a
+  scan past `max_scan_seconds` (default 30) yields `scan_timeout`, and a text the
+  defense raised on yields `scan_error`. All four block: an unread string is not a
+  clean one.
 
 ## Native bindings: one per framework
 
@@ -137,7 +138,10 @@ config)`. `screen_stream=True` holds each model message until screened (needs a
 Related: `governance_tool_wrapper(...)` for a hand-built `ToolNode`
 (`ToolNode(tools, **governance_tool_wrapper(...))`), and
 `governance_callback_handler(...)` (`config={"callbacks": [handler]}`), an
-abort-only run-wide net that reaches sub-agents. Put `governance_middleware`
+abort-only run-wide net that reaches sub-agents. Route to a hand-built `ToolNode`
+with `add_conditional_edges("model", send_tool_calls, ["tools", END])`: a call is
+only put to a person when it has a graph task to itself, and is otherwise not run
+(the model is told to make it again on its own). Put `governance_middleware`
 **first** in the list. **`create_react_agent` is deprecated upstream**:
 `governance_hooks()` still returns its `pre_model_hook` / `post_model_hook`, but
 `create_agent` takes no hook parameters (`**governance_hooks()` raises
@@ -216,10 +220,13 @@ surfaces wrapped in `agents.UserError`; `find_security_block(exc)` returns ours.
 **A tool, MCP server or handoff added to an agent after `govern_tools` is
 governed when the agent runs**: `govern_tools` sets `agent.hooks` on every agent
 it reaches (an `AgentHooks` you had set is kept and still called), and those
-hooks govern whatever is new before the agent's next model call. Two late
-additions cannot be wrapped in time and are judged by the gate instead, a block
-aborting the run: a handoff added mid-run and taken on the turn it appeared, and
-a tool of an MCP server added mid-run. Assigning `agent.hooks` afterwards, or
+hooks govern whatever is new before the agent's next model call. Some additions
+cannot be wrapped in time and are judged by the gate instead, a block aborting
+the run: a handoff added mid-run and taken on the turn it appeared, a tool of an
+MCP server added mid-run, and the tools a `SandboxAgent` makes for each run. To
+have the model told instead, call `govern_tools` on those in the capability's
+`configure_tools=`. A person's "always approve" does not switch the gate off: a
+call it blocks is refused where the tool runs. Assigning `agent.hooks` afterwards, or
 `clone(hooks=...)`, removes this; set your hooks before `govern_tools` (or call
 it again), and keep `governance_run_hooks()` as the backstop.
 Also: `governance_model_input_filter(...)` (screen or redact model input via
@@ -250,7 +257,10 @@ Hooks cover the main agent and every sub-agent. `PreToolUse` returns a typed
 `permissionDecision` of `deny` or `ask` and **never `allow`** (the user's own
 permission settings stay in force); `PostToolUse` replaces a flagged result via
 `updatedToolOutput`. Plain **state** rules run on `UserPromptSubmit` only; tool
-calls evaluate **tool-scoped** rules. There is no `"raise"` mode
+calls evaluate **tool-scoped** rules. The CLI reads a file that the prompt names
+with an `@` (`@app.env`) without calling a tool, so `UserPromptSubmit` judges it
+as a `Read` call and refuses the prompt if that call would be refused or needs
+approval; the text of a file it lets through is not screened. There is no `"raise"` mode
 (`on_tool_violation="raise"` is refused). `governance_can_use_tool(...)` is the
 approver for an ask; `native_tool_options` never sets `allowed_tools` (that
 auto-approves). **Verified against the real CLI** (the one bundled with the SDK)
@@ -530,7 +540,7 @@ taint.is_tainted("summary-1")      # True; get_taint_flow("summary-1") says how
 Both are **bookkeeping**: nothing is enforced unless your code or a policy rule
 acts on the score or level, and neither is wired into the gate. (A harness agent
 taints its run when it reads the result of a tool marked `untrusted=True`; a policy
-rule can then read `state['tainted']`.) Eviction cannot
+rule that names `tool` can then read `state['tainted']`.) Eviction cannot
 launder taint (evicted data keeps a floor; a saturated tracker reads unknown ids
 as tainted) and a source level cannot be downgraded. `TaintLevel`: `UNTAINTED`,
 `LOW`, `MEDIUM`, `HIGH`, `CRITICAL`.

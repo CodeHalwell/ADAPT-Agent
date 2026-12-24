@@ -167,9 +167,11 @@ later `govern_tools` call never weakens an earlier one. Tools that carry a
 single wrapper rather than a guardrail list (shell, apply-patch, custom and
 hosted-MCP tools) can only hold one set of controls: governing one again under
 different controls replaces the first and raises a `RuntimeWarning`; give each
-agent its own instance of such a tool. An agent-as-tool or `Handoff` whose target cannot be reached
-(the links are SDK-private attributes) raises `RuntimeError` instead of being
-skipped silently.
+agent its own instance of such a tool. (Until then the first agent's own hooks
+still judge a shell, patch or custom call as it starts, a shell or patch call by
+name only, and a block there ends the run.) An agent-as-tool or `Handoff` whose
+target cannot be reached (the links are SDK-private attributes) raises
+`RuntimeError` instead of being skipped silently.
 
 **Handoffs under a tool policy.** To the model a handoff is a tool named
 `transfer_to_<agent>` (or your `tool_name_override`), so the `ToolPolicy` judges
@@ -266,10 +268,39 @@ What each tool kind gets:
 |---|---|---|
 | `@function_tool`, `FunctionTool`, `Agent.as_tool` | tool guardrails (+ `needs_approval` where the gate can ask) | full coverage: block, refuse/raise, ask, result screening |
 | MCP tools (`MCPServerStdio`, `MCPServerSse`, `MCPServerStreamableHttp`, any `MCPServer`) | the server's `tool_input_guardrails` / `tool_output_guardrails`, which the SDK copies onto every MCP tool | an MCP "ask" is approved through the server's own `require_approval=`; without it an ask fails closed to a block |
-| `ShellTool` (local), `ApplyPatchTool`, `CustomTool` | `needs_approval` + `on_approval` | a block is auto-rejected with the gate's reason (in `"raise"` mode it aborts); an ask waits for a human. Results are screened by the run hooks |
+| `ShellTool` (local), `ApplyPatchTool`, `CustomTool` | `needs_approval` + `on_approval`, and again where the tool runs (`executor`, `editor`, `on_invoke_tool`) | a block is auto-rejected with the gate's reason (in `"raise"` mode it aborts); an ask waits for a human. The SDK stops calling the approval callbacks once a person has chosen "always approve", so a call they did not see is judged as it runs: a block still holds. Results are screened by the run hooks |
+| the tools of a `SandboxAgent`'s capabilities (`exec_command`, `apply_patch`, `view_image`, ...) | the agent's own `on_tool_start`, which `govern_tools` installs | a block, or an ask nobody approved, ends the run; [below](#sandbox-agents) is how to have the model told instead |
 | `HostedMCPTool` with `on_approval_request` | that callback, wrapped so the gate decides first | |
 | `HostedMCPTool` without a callback, `WebSearchTool`, `FileSearchTool`, `CodeInterpreterTool`, `ImageGenerationTool`, a hosted `ShellTool` | **nothing per call** — OpenAI runs them server-side | `govern_tools` emits a `RuntimeWarning` naming them; their output is screened by the run hooks on the next model call |
-| `ComputerTool`, `LocalShellTool` | **no per-call seam** | the run hooks apply the `ToolPolicy` by name in `on_tool_start` and screen their output on the next model call |
+| `ComputerTool`, `LocalShellTool` | **no per-call seam** | the `ToolPolicy` applies by name in `on_tool_start`, where a block ends the run; the run hooks screen their output on the next model call |
+
+### Sandbox agents
+
+The capabilities of a `SandboxAgent` make their tools anew for each run, so there
+is nothing for `govern_tools(agent)` to attach to. It judges each call as it
+starts, and a block, or an ask that nobody approved, ends the run. To have the
+model told, or a person asked, govern the tools where the capability lets you
+change them, with the same gate:
+
+```python
+from adapt_agent.core import GovernanceGate
+from agents.sandbox import SandboxAgent
+from agents.sandbox.capabilities import Filesystem, Shell
+
+gate = GovernanceGate(firewall=firewall, tool_policy=policy, agent_id="coder")
+agent = SandboxAgent(
+    name="coder",
+    capabilities=[
+        Filesystem(configure_tools=lambda tools: govern_tools(tools.apply_patch, gate=gate)),
+        Shell(configure_tools=lambda tools: govern_tools(tools.exec_command, gate=gate)),
+    ],
+)
+govern_tools(agent, gate=gate)     # the rest, `view_image` and `write_stdin` included
+```
+
+A patch is judged one operation at a time, so a rule can read the
+`tool['arguments']['path']` of each file it touches. The `Memory` capability runs
+agents of its own to write its files, and nothing you attach to yours reaches them.
 
 ### Approvals ("ask")
 
@@ -415,8 +446,9 @@ not provided yet.
 - Tools OpenAI runs server-side (hosted search, file search, code interpreter,
   image generation, a hosted MCP server without `on_approval_request`, a hosted
   shell) have no client-side seam before or after the call.
-- `ComputerTool` and `LocalShellTool` calls are governed by name only (run hooks,
+- `ComputerTool` and `LocalShellTool` calls are governed by name only (in
   `on_tool_start`); their arguments are not visible there.
+- The agents that a sandbox's `Memory` capability runs by itself.
 - The results of shell, apply-patch, custom and computer tools have no refusal
   seam: the run hooks screen them (`on_tool_end`, and `on_llm_start` on the way
   to the next model call) and abort the run on a block rather than replacing the
@@ -752,7 +784,7 @@ target.add_tool_parameter(
 
 ```python
 from adapt_agent.optimization import (
-    GoldenDataset, EvaluationHarness, LLMJudge, exact_match, token_f1,
+    GoldenDataset, EvaluationHarness, LLMJudge, exact_match, extract_output_text, token_f1,
 )
 
 data = GoldenDataset.from_list([
@@ -764,10 +796,16 @@ data = GoldenDataset.from_list([
 harness = EvaluationHarness(
     metrics=[exact_match(), token_f1()],
     primary_metric="exact_match",   # which metric the optimizer maximizes
+    output_extractor=extract_output_text,   # grade the answer's text, not the RunResult
     failure_threshold=1.0,          # rows scoring below this count as failures
 )
 print(harness.evaluate(target, data))
 ```
+
+A runner that returns only text will do for these metrics. A
+[tool-call check](../evals.md#trajectory-tool-call-evals) needs the SDK's own
+`RunResult`: leave `runner` out, or have it return that. Text alone does not say
+which tools were called, so such a check on it is an error.
 
 ### The judge (including adversarial mode)
 

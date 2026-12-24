@@ -49,6 +49,10 @@ sampled reply, and sampled ids back to text and tool calls. For Tinker they are
   so far, the calls make one sequence, which is trained on once. A summary, a
   sub-agent or a chat template that rewrites earlier turns starts another, and
   `rollout.breaks` counts how often and why. More segments cost more to train on.
+- **A message must not write a control token.** Many tokenizers read `<|im_end|>`
+  in a text as the token that ends a turn, so a web page could end its own turn and
+  write the next one as the user. If you write `render` yourself, encode what a
+  message says as plain text. The one for Tinker sees to it.
 - **The trainer decides the sampling.** A `SampledPolicy` takes `max_tokens` and
   refuses any other setting, such as a temperature.
 - **A reply that is cut off ends the run** with `stop_reason="max_tokens"`, so it
@@ -238,6 +242,11 @@ asyncio.run(train.main(config))  # this is what costs money
 - **Choose a renderer that keeps the model's reasoning** in the history. One that
   drops it writes the history differently for every call, so each call is trained
   on by itself, at about twice the price.
+- **A control token in a text gets a space.** Where a user, a tool or a tool's
+  description spells out `<|im_end|>`, the model reads `< |im_end|>`, so that no text
+  can end its turn and write another. An agent that edits such text, a chat template
+  say, will copy the space. The `role_colon` renderers mark a turn with a plain word
+  (`User:`), which nothing can keep out of a text.
 - **`remove_constant_reward_groups=True`** drops a task whose runs all scored the
   same. It costs money and teaches nothing, but the cookbook keeps it by default.
 - **Everything the model reads and writes goes to Tinker,** what the gate withheld

@@ -34,6 +34,9 @@ This module closes all three:
 * :func:`claude_agent_runner` -- drive a Claude Agent SDK options object
   through ``query``, draining the async message stream synchronously.
 
+A runner returns the final text, and an evaluation harness still scores the tool
+calls, tokens and cost: :func:`extracting` leaves it the result behind the text.
+
 Importing this module never imports an agent framework; ``google.adk`` /
 ``google.genai`` / ``agents`` / ``claude_agent_sdk`` are imported lazily inside
 the runner builders, only when the corresponding framework object actually needs
@@ -52,6 +55,7 @@ from typing import Any
 
 from adapt_agent.optimization.evaluation import require_finished, resolve_runner
 from adapt_agent.optimization.extractors import extract_output_text
+from adapt_agent.optimization.trajectory import record_run
 
 #: Sentinel: pick the input adapter automatically from the detected framework.
 AUTO = "auto"
@@ -143,12 +147,25 @@ def framework_runner(
         if adapter is not None:
             input_data = adapter(input_data)
         # Refuse a paused harness run before an extractor could flatten it to its empty answer.
-        output = require_finished(materialize(runner(input_data)))
-        if output_extractor is not None:
-            output = output_extractor(output)
-        return output
+        return require_finished(materialize(runner(input_data)))
 
-    return run
+    return extracting(run, output_extractor)
+
+
+def extracting(
+    run: Callable[[Any], Any], output_extractor: Callable[[Any], Any] | None
+) -> Callable[[Any], Any]:
+    """``run`` with ``output_extractor`` applied to each result.
+
+    An evaluation harness still reads the tool calls, tokens and cost from the
+    result itself, although the caller is given only what was extracted.
+    """
+
+    def runner(input_data: Any) -> Any:
+        result = record_run(run, input_data)
+        return result if output_extractor is None else output_extractor(result)
+
+    return runner
 
 
 def invoke_fresh_thread(graph: Any, state: Any) -> Any:
@@ -226,12 +243,9 @@ def adk_runner(
             session_id=session_id,
             new_message=make_message(input_data),
         )
-        output = materialize(events)
-        if output_extractor is not None:
-            output = output_extractor(output)
-        return output
+        return materialize(events)
 
-    return run
+    return extracting(run, output_extractor)
 
 
 def openai_agents_runner(
@@ -289,12 +303,9 @@ def openai_agents_runner(
     kwargs = dict(run_kwargs or {})
 
     def run(input_data: Any) -> Any:
-        output = materialize(run_method(agent, input_data, **kwargs))
-        if output_extractor is not None:
-            output = output_extractor(output)
-        return output
+        return materialize(run_method(agent, input_data, **kwargs))
 
-    return run
+    return extracting(run, output_extractor)
 
 
 def claude_agent_runner(
@@ -336,12 +347,9 @@ def claude_agent_runner(
     fn = query_fn if query_fn is not None else load_claude_agent_query()
 
     def run(input_data: Any) -> Any:
-        output = materialize(fn(prompt=input_data, options=options))
-        if output_extractor is not None:
-            output = output_extractor(output)
-        return output
+        return materialize(fn(prompt=input_data, options=options))
 
-    return run
+    return extracting(run, output_extractor)
 
 
 # -- internals -----------------------------------------------------------------

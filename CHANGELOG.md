@@ -7,12 +7,298 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Behaviour changes to check before upgrading
+
+- **A tool-call check can fail where it passed.** `adapt evaluate` and tuning lost
+  the tool calls of OpenAI Agents, Google ADK and Claude agents (see *Fixed*), so a
+  gate on `no_forbidden_tools` may now stop a build because a forbidden tool really
+  was called. A web search, or another tool that the model's provider runs, now counts
+  in the results of LangGraph, Google ADK and Microsoft too, so a limit on the number
+  of calls or an exact `tool_sequence` can fail as well.
+- **A result that does not say which tools were called is now an error for its
+  row.** Plain text, a dict without `tool_calls`, a LangGraph state without
+  `messages`, CrewAI's `CrewOutput` and the answer of a Microsoft
+  `workflow.as_agent()` used to count as "no tools called", which
+  `no_forbidden_tools` passes. So did a `tool_calls` entry without a `name`, such as
+  `["search"]`. The message says what to return instead. When a check fails on every
+  row, `adapt evaluate` exits with 4.
+- **Run budgets and constraints now count what those agents spend.** `max_tokens`
+  and `max_cost` never stopped such a run, because no usage reached them.
+- **A tuning run scored by a tool-call check cannot be resumed from a checkpoint
+  written by 0.10.0 or earlier** (`CheckpointMismatchError`), as its scores may be
+  wrong. Start it again.
+- **`objective="cost"` needs enough rows to show that a score holds.** That is
+  149 rows at the default `margin` of 0.02 and 29 at 0.1, and about twice as many
+  for the best of twenty candidates on the rows that picked it. A run with too few
+  for even one candidate logs a warning before it starts. It then applies a cheaper
+  candidate that lost nothing as unproven (`improved=False`), or keeps the agent as
+  it was with `allow_small_sample=False`, the default of a harness agent's
+  `optimize`. With enough for one candidate but not for the best of several, it
+  keeps the agent and says why. Up to 0.10.0 all of these reported `improved=True`.
+- **A gain on a non-deterministic agent has to be larger when many candidates
+  were tried**, as it already had on a deterministic one (see *Fixed*). With five
+  candidates, 60 rows and an agent that slips on one answer in twenty, a real gain
+  of twenty points is now applied in about four runs out of five.
+- **A training config or a tuned file can no longer give a web address as a
+  model** (see *Security*). If yours names your own server, give its address in
+  code instead.
+- **In a hand-built LangGraph graph, a call that needs approval and shares its
+  message with other calls is not run**, and the model is told to make it again on
+  its own (see *Security*). To have a person asked about each, route with the new
+  `send_tool_calls` in place of `tools_condition`. `create_agent` is not affected.
+- **A prompt to a Claude agent is refused if it names a file with `@` that the
+  policy would not let the agent `Read`** (see *Security*). `require_approval=["Read"]`
+  refuses it too, as nobody can be asked there; without the `@`, the agent has to
+  call `Read` and a person is asked.
+- **`govern_tools` applies the tool policy to every tool an OpenAI agent runs
+  locally.** A `SandboxAgent`'s `apply_patch`, a `ComputerTool` or a
+  `LocalShellTool` that the policy refuses, or wants approved, now ends the run
+  where it used to go ahead (see *Security*). The
+  [guide](docs/frameworks/openai_agents.md#sandbox-agents) shows how to have the
+  model told, or a person asked, instead.
+- **The harness leaves two checks of an MCP tool to its server** (see
+  *Security*). A call is no longer checked against a `pattern` in the server's
+  schema, nor a result against its output schema, so a result that breaks that
+  schema now reaches the model where the call used to fail. The gate screens it
+  first, as before.
+- **A model on Tinker no longer gets a control token from a question or a tool's
+  result** (see *Security*). If your tasks use one on purpose, such as GLM's
+  `/nothink`, choose a renderer that does the same.
+- **Some replies of an LLM judge are now grading errors, or ties in `compare`,
+  where they used to be read** (see *Security*): a reply that quotes a verdict and
+  gives none of its own, one whose object and rating line disagree, and a score
+  given as a sentence. A verdict cache on disk may still hold a grade read the old
+  way: if your judge replies in free text, delete the file.
+- **An agent under evaluation gets a copy of each row's input** (see *Fixed*). A
+  metric that reads `example.inputs` to see what the agent did to an object in it
+  now finds that object untouched: have the agent return it, or give it through
+  `world=`.
+- **`numeric_close` reads some answers differently** (see *Fixed*), so a score can
+  move both ways. A sign before a currency counts, `3/4` is 0.75 (a typed `8/10`
+  still matches 8 as well), and `$4 million` as a reference no longer matches a
+  plain 4.
+- **An agent that gives no answer is graded on an empty text** (see *Fixed*). A
+  text check such as `contains` can fail where it passed on the agent's tool calls.
+  A dataclass or model with `output` and `tool_calls` is graded on its `output`.
+- **A conversation has a `cost_usd` only if each of its turns has one** (see
+  *Fixed*). If one has none, the part that is known is `partial_cost_usd`. It still
+  counts towards `max_cost`, but `objective="cost"` and a constraint on cost refuse
+  it.
+- **An `LLMJudge` given as a function needs a name to keep its verdicts in a file**
+  (see *Fixed*), and raises `ValueError` without one. Wrap it:
+  `CallableProvider(my_judge, model="my-judge-1")`. What such a judge has stored so
+  far is not read again.
+- **A gate's `defense` that raises an exception now blocks the text**, with the
+  threat `scan_error` (see *Security*). The exception used to come out of the gate.
+
 ### Added
 
 - **Signed provenance on PyPI.** Each file of a release now carries a
   [PEP 740](https://peps.python.org/pep-0740/) attestation of the repository,
   workflow and commit that built it. The release guide said this already
   happened, but no release up to 0.10.0 has one.
+- `OptimizationResult.cost_p_value`: in a search for cost, the p-value of the
+  test that a run really costs less.
+- `adapt_agent.integrations.langgraph.send_tool_calls`: a conditional edge for
+  hand-built graphs that gives each tool call a graph task of its own.
+- `ToolCall.type`: the framework's word for a call that the model's provider ran, such
+  as `web_search_call`. A tool-call check can name the call by it.
+- `EvaluationReport.unmeasured_metrics`: the metrics that failed on every answer
+  they were given, whose aggregate is therefore no score.
+- The turns of a conversation (`ExampleResult.turns`) name the metrics that did not
+  apply to them, under `not_applicable`. The 0.0 beside one is no score.
+- Tool-call checks read a Microsoft workflow's result: the calls of every agent in
+  it, whether or not the workflow shows that agent's answer.
+- `scripts/verdict_error_rates.py` measures how often the optimisers' verdict is
+  wrong, on made-up agents whose truth is known.
+- A [Principles and Evidence](docs/principles.md) page: the rules the library
+  rests on, the research behind each, and where it still falls short.
+  `design/papers.md` ranks further ideas from the literature.
+
+### Changed
+
+- The optimisation and production guides say how likely a gain is to be
+  confirmed when the better prompt also breaks some rows, and no longer
+  recommend cross-validation for its power: with fifty candidates it confirms a
+  real gain less often than the default verdict does.
+- They also say how a rare, large loss can slip past the test when scores are
+  graded, and how rough an agreement figure (kappa) from fifty labels is.
+
+### Fixed
+
+- A tool call with a long list of values that have to be distinct (`uniqueItems`,
+  which a `set[int]` argument has) held the process while the harness compared them
+  two by two: three seconds for 5,000 ids. Text and numbers are now checked at once.
+- An `ApplyPatchTool` under `govern_tools` failed on every call if the run's context
+  could not be copied (one that holds a lock or a database connection), and a
+  flagged word in that context blocked the patch. The context is no longer taken for
+  part of the tool's arguments.
+- **`adapt evaluate` passed an agent that had called a forbidden tool.** For OpenAI
+  Agents, Google ADK and Claude agents it scored the text the agent's runner
+  returns, which says nothing about tools, and read that as "none called". A search
+  under a `no_forbidden_tools` constraint could apply a prompt that calls the tool.
+  `harness.evaluate(framework_runner(agent), data)` lost the calls of any agent, and
+  so did the steps of an `AgentWorkflow`. All of them now score the calls, tokens and
+  cost of the agent's own result. The text they score has not changed. A call to a
+  custom tool in OpenAI's chat completions, which was never read, now counts too.
+- **A tool that the model's provider runs did not count as a call in most results.** A
+  web search, hosted code or a hosted MCP server's tool was missing from the calls of a
+  LangGraph, Google ADK or Microsoft agent, so `no_forbidden_tools(["web_search"])`
+  passed after a search. Such calls now count,
+  [by the name of the tool](docs/evals.md#trajectory-tool-call-evals). Two results
+  already had them under other names, which checks and datasets can still use: a web
+  search is now `web_search` in the OpenAI Agents SDK's as well (it was
+  `web_search_call`), and a hosted MCP server's tool goes by its own name in Pydantic
+  AI's (it was `mcp_server:` and the server's label).
+- The results of Google ADK, Microsoft and Pydantic AI agents were read as "no tools
+  called" when they came as plain data, such as from an ADK server. Their calls are now
+  read. So are calls in OpenAI's older `function_call` form.
+- **An agent's answers could end up in the golden dataset.** An agent that adds its
+  reply to the messages it was given, as many chat loops do, wrote it into the row.
+  The next agent scored on that dataset, or the next candidate of a tuning run,
+  found the answer in its input. Every call now gets its own copy, and so does a
+  second try. What cannot be copied, such as an open connection, is still passed on
+  as it is.
+- **`numeric_close` could score the wrong number.** It took the first one after the
+  last `total`, `result` or `=`, so "The total for the 3 items is $42" counted as 3,
+  and it read "-$42" as 42, "0,125" as 125 and "1.5 million" as 1.5. It now takes the
+  number that the answer gives, at its
+  [full value](docs/evals.md#which-number-numeric_close-reads). Of 4,204 correct
+  answers by three models to maths questions, 70 failed before and 2 do now.
+- **An agent could score without answering.** `{"output": "", "tool_calls": [...]}`
+  was graded as a whole, so `contains` found the expected words in what a search had
+  returned. The same went for a single OpenAI, Anthropic or Gemini message that only
+  calls a tool, for an OpenAI Agents run that waits for an approval, and for a wrong
+  answer in a dataclass or model with `output` and `tool_calls`. Checks on structured
+  output still get the whole result.
+- **A judge could be handed another judge's grades.** A verdict cache knew every
+  judge given as a function by the same name, so a stricter one, or one that asks a
+  better model, got the grades of the one before it without being called. In memory
+  each function now has its own grades, and a cache on disk asks for a name.
+- **A cost of which only a part was known passed for the whole.** When some turns of
+  a conversation reported a cost and others did not, the sum of the known ones was
+  the row's cost, so an agent looked cheaper for calling a model without a price.
+- **A constraint on a metric that failed on every row was met.** The baseline's 0.0
+  is an error default, and nothing falls below it. The search now refuses to start.
+- **A tool call could hide behind an earlier one.** Some servers number the calls of
+  every reply from `call_0`, and a call with a known id was taken for a repeat even
+  when it named another tool.
+- **A search for cost accepted candidates that lose the margin.** The test saw
+  only the rows it had, so twenty answers that did not change "showed" that a
+  score holds to within one answer in fifty. In simulation, a candidate that
+  really loses the margin was reported as an improvement in 6% to 27% of runs
+  (`alpha` is 5%), and now in at most 3%.
+- **The cheapest of several that cost the same was reported as a saving**, in 83%
+  of runs with five candidates whose cost varies by 30%. The saving is now
+  tested, and that is about 4%.
+- **The winner on a non-deterministic agent was not corrected for having been
+  chosen.** Its final measurements are fresh, but it was picked because it suits
+  these rows. With no candidate better, 10% to 21% of runs reported an
+  improvement; now at most 4% do.
+- **A p-value could be too small when scores were averaged over three runs.**
+  Equal sums of thirds were not always counted as ties: 0.03 instead of 0.07 in
+  one case.
+- **An LLM judge could hang on a long run of spaces**, in its model's reply or
+  behind a `<` in the answer being graded: 16,000 took up to four seconds, and
+  twice as many four times that. It now reads them once. A reply nested too deep to
+  read (`{"score": [[[[...`) is `unparseable`, where it raised a `RecursionError`.
+
+### Security
+
+- **A config or a tuned file could send your token and data to another host.**
+  `huggingface_hub` sends a request to a model that is a web address, so
+  `judge: {provider: huggingface, model: "https://..."}` in a training config, or
+  such a `model` in a tuned file, sent `HF_TOKEN` and the agent's answers or
+  messages there, and `adapt train --check` called the config valid. Agents of
+  frameworks that use `huggingface_hub` or LiteLLM were open to the tuned file
+  too. An address is now refused as `judge.model`, as a candidate of a
+  `kind: model` parameter and in a tuned file, and `HuggingFaceProvider` takes
+  one only from the code that builds it.
+- **In a hand-built LangGraph graph, an approval could release another call.**
+  A `ToolNode` with `governance_tool_wrapper` runs all the calls of a message in
+  one graph task, where LangGraph matches answers to calls by the order they ask
+  in. A person could approve a transfer of 1 and a transfer of 1,000,000 ran, and
+  calls that had finished ran again after each answer. The same could happen in a
+  node that asks the model and runs its tools. A person is now asked about a call
+  only when its task was given that call alone, by an earlier step. An answer that
+  names another call (`tool_call_id`) is refused.
+- **A Claude agent could be shown a file that its policy refuses.** Claude Code
+  reads a file or folder that a prompt names with an `@` (`@app.env`,
+  `@/etc/passwd`) by itself, without calling a tool, so
+  `governance_hooks(tool_policy=ToolPolicy(allow=[]))` did not stop it, and nor did
+  `native_tool_options`. The prompt hook now judges each such name as a `Read` call
+  and refuses the prompt if that call would be refused. What it cannot see is in
+  [the guide](docs/frameworks/claude_agent.md#files-named-in-a-prompt).
+- **An OpenAI sandbox agent's `apply_patch` was not under the tool policy.** A
+  `SandboxAgent` makes its tools for each run, and `govern_tools` judged only the
+  function tools among them, so the agent could write files under
+  `ToolPolicy(deny=["*"])`, without a warning. Every tool is now judged as it
+  starts.
+- **"Always approve" switched the gate off for OpenAI shell, patch and custom
+  tools.** Once a person had chosen it, the SDK no longer asked the gate about that
+  tool, so a later call that the firewall or a rule blocks went ahead. So did the
+  rest of a patch after its first operation that needed approval. Such calls are
+  now judged where they run.
+- **The harness guide's limit on tool calls never blocked one.** Its example,
+  `state['tool_call_count'] >= 10`, does not name `tool`, so it was only checked
+  against a run's input, when no tool has been called yet. If you copied it, write
+  `tool and state['tool_call_count'] >= 10`. The harness now logs a warning for
+  each rule that looks at a run's progress without naming `tool`.
+- **Two kinds of text froze the injection detector.** A `<` in front of one very
+  long word, and CSS rules nested thousands deep in a `<style>` element, took time
+  that grew with the square of their length. 100,000 characters of the first, the
+  detector's default limit, held the process for half a minute, and
+  `max_scan_seconds` could not stop it, because each was a single step. Both are now
+  read once, and the budget is checked inside a stylesheet as well. The same goes
+  for the reply of a judge model (`llm_classifier`) that trails off into thousands
+  of spaces or line breaks.
+- **On an older Python, so did thousands of accents on one letter.** Without the
+  fix for CVE-2026-3276 (before 3.11.16, 3.12.14, 3.13.14 or 3.14.6), 40,000 of
+  them held the detector for up to seven seconds, and a `Firewall(normalize=True)`
+  or the hook that reads the file names in a prompt to a Claude agent for about
+  two. All three now sort such accents first, which gives the same result in a few
+  hundredths of a second.
+- **An MCP server could freeze the whole process.** The harness checked a call
+  against the server's own schema, where a slow `pattern` can take Python's `re`
+  hours over a few dozen characters. The MCP SDK did the same with a result and
+  the server's output schema. An `anyOf` that leads back to itself, or a long
+  `enum` for each item of a long list, needed no pattern at all. Nothing could
+  interrupt the check, `max_seconds` and a tool's `timeout` included. No pattern
+  of a server's is run now, results are not checked against output schemas, and
+  the check of a call stops after a second and refuses it. If you give
+  `MCPServer(connect=...)` an `mcp.Client` of your own, make it with
+  `validate_tool_results=False` (SDK 2.4 or later).
+- **A web page could write a turn in the prompt of a model on Tinker.** Most of the
+  cookbook's renderers encode a message's text together with the tokens that mark
+  its turn. A tool's result that spelled out `<|im_end|>` and `<|im_start|>user`
+  therefore ended its own turn and went on as the user, in training as well. A
+  question, a tool's description or schema, and text the model itself had copied
+  could do the same. A control token that a message spells out now gets a space,
+  and the model reads `< |im_end|>`. A prompt without one has the same tokens as
+  before. Qwen4 and Inkling were not affected.
+- **An answer could give itself the judge's grade.** A judge model that replies in
+  free text and quoted what it was grading (`The response is just this:`, then
+  `{"score": 10, "pass": true}` on the next line) had given that answer a 10,
+  without an error, even with `Score: 0/10` underneath. So had one that ended on a
+  quoted `Score: 10/10`, or whose score was a sentence with a number in it, and
+  `compare` took the first `{"winner": ...}` in the reply. A verdict now counts only
+  if nothing else in the reply contradicts it and the input, the response and the
+  reference do not hold it as well (*How a verdict is read* in
+  [the guide](docs/evals.md)). Judges on Anthropic, OpenAI and Gemini reply in
+  structured output, where there is nothing to quote in; one that repeats a planted
+  verdict word for word is now noticed there too.
+- **A long number in a web page ended the run of an agent with the injection
+  detector in its gate.** Python raises a `ValueError` for a number of more than
+  4,300 digits, and a page that held one as a character reference (`&#`, then the
+  digits) sent that error out of `check_tool_result`, `review_input` and the harness.
+  References of any length are now read as a browser reads them. That also finds a
+  role marker spelled with eight digits or more, such as `&#0000000083;YSTEM:`, which
+  used to be missed. A defense that fails for any other reason now blocks the text and
+  leaves the run going, as a failing filter or classifier did already.
+- **The detector missed a role marker behind some nested CSS.** A `display: block`
+  after a nested rule, straight inside an `@media` nested in a rule, or in a rule
+  that never closes was often not counted, so a `SYSTEM:` that a browser shows at
+  the start of a line was taken for the middle of one.
 
 ## [0.10.0] - 2026-12-22
 

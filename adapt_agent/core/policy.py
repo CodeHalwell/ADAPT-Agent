@@ -72,6 +72,24 @@ def condition_names(condition: str) -> frozenset[str]:
     return frozenset(node.id for node in ast.walk(tree) if isinstance(node, ast.Name))
 
 
+@lru_cache(maxsize=1024)
+def state_keys(condition: str) -> frozenset[str]:
+    """The keys of ``state`` a condition spells out (``turn`` in ``state['turn'] > 5``)."""
+    try:
+        tree = parse_condition(condition)
+    except Exception:
+        return frozenset()
+    return frozenset(
+        node.slice.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "state"
+        and isinstance(node.slice, ast.Constant)
+        and isinstance(node.slice.value, str)
+    )
+
+
 #: The rule actions the enforcer knows; ``add_rule`` refuses any other spelling.
 VALID_ACTIONS = frozenset({"warn", "block", "modify", REQUIRE_APPROVAL})
 

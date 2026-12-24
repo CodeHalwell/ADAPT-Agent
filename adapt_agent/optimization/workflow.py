@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 from adapt_agent.adapters._governed import resolve_result
@@ -16,16 +17,38 @@ from adapt_agent.optimization.introspection import detect, introspect_components
 from adapt_agent.optimization.parameters import detach
 from adapt_agent.optimization.runners import framework_runner
 from adapt_agent.optimization.target import OptimizableAgent
+from adapt_agent.optimization.trajectory import (
+    AgentRun,
+    note_runs,
+    record_run,
+    record_workflow,
+    recording_runs,
+)
 
 Step = Callable[[Any], Any]
 
 
-def run_branch(step: Step, value: Any) -> Any:
+class WorkflowTarget(OptimizableAgent):
+    """What an :class:`AgentWorkflow` builds. As a step of another one it is not recorded itself:
+    each of its own steps is."""
+
+
+def recorded(run: Step, component: Any, *, is_agent: bool) -> Step:
+    """``run``, with its result awaited and kept for the harness that scores the workflow."""
+    if isinstance(component, WorkflowTarget):
+        return lambda value: resolve_result(run(value))
+    return lambda value: record_run(
+        lambda given: resolve_result(run(given)), value, is_agent=is_agent
+    )
+
+
+def run_branch(step: Step, value: Any) -> AgentRun:
     """Own the default event loop used by synchronous SDKs on this worker."""
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:
-        return step(value)
+        with recording_runs() as inside:
+            return AgentRun(step(value), tuple(inside))
     finally:
         asyncio.set_event_loop(None)
         loop.close()
@@ -57,6 +80,11 @@ class AgentWorkflow:
     SDK steps return final text by default. Python callables retain structured
     results. Supply a step in ``runners`` to adapt its input, preserve native
     output, or create a fresh session from the live component for each call.
+
+    An evaluation counts the tool calls, tokens and cost of every step, whatever
+    the step passes on. A plain function is passed over, unless its result lists
+    tool calls. An agent whose result leaves its tool calls out makes those of
+    the whole workflow unknown.
 
     With ``trace=True``, return the final ``answer``, the last output of each
     named step in ``stages`` and the ``final_component`` (None for a callable
@@ -95,10 +123,12 @@ class AgentWorkflow:
         if name not in self.components:
             raise ValueError(f"Unknown workflow step {name!r}")
         agent = self.components[name]
+        framework = detect(agent)
         run = self.runners.get(name)
         if run is None:
-            run = framework_runner(agent) if detect(agent) else resolve_runner(agent)
-        return lambda value: resolve_result(run(value))
+            run = framework_runner(agent) if framework else resolve_runner(agent)
+        is_agent = bool(framework) or isinstance(agent, OptimizableAgent)
+        return recorded(run, agent, is_agent=is_agent)
 
     def target(self, names: tuple[str, ...], run: Step, name: str) -> OptimizableAgent:
         if not names:
@@ -122,7 +152,9 @@ class AgentWorkflow:
             if isinstance(child, OptimizableAgent)
             for param in child.parameters
         ]
-        target = OptimizableAgent(run, parameters=discovered + nested, name=name)
+        target = WorkflowTarget(
+            partial(record_workflow, run), parameters=discovered + nested, name=name
+        )
         target.components = components
         return target
 
@@ -144,9 +176,13 @@ class AgentWorkflow:
         if not names or len(set(names)) != len(names):
             raise ValueError("Fan-out requires distinct branch names")
         branches = {key: self.step(key) for key in names}
-        merge = self.step(join) if isinstance(join, str) else join
-        if not callable(merge):
+        if not isinstance(join, str) and not callable(join):
             raise TypeError("join must be a step name or callable")
+        merge = (
+            self.step(join)
+            if isinstance(join, str)
+            else recorded(join, join, is_agent=isinstance(join, OptimizableAgent))
+        )
 
         def run(value: Any) -> Any:
             trace = _Trace(self.trace)
@@ -157,9 +193,12 @@ class AgentWorkflow:
                 }
                 outputs = {}
                 for key, future in pending.items():
-                    outputs[key] = future.result()
-                    trace.record(key, outputs[key])
-            answer = resolve_result(merge(outputs))
+                    branch = future.result()
+                    outputs[key] = branch.result
+                    trace.record(key, branch.result)
+                    # Here, not in the branch: calls are in the branches' order, not in finishing order.
+                    note_runs(branch.inside)
+            answer = merge(outputs)
             if isinstance(join, str):
                 trace.record(join, answer)
                 return trace.result(answer, join)

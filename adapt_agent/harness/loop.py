@@ -133,6 +133,7 @@ import inspect
 import logging
 import time
 import uuid
+import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -146,6 +147,7 @@ from adapt_agent.core.messages import (
     ToolResultBlock,
     ToolUseBlock,
 )
+from adapt_agent.core.policy import PolicyEnforcer, is_tool_rule, state_keys
 from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.harness._redaction import hide_call, hide_text, public_messages
 from adapt_agent.harness.budget import Budget, Spend, require_price
@@ -275,6 +277,16 @@ WITHHELD = "[withheld by ADAPT-Agent: the result of {tool!r} was flagged: {threa
 OPERATION = "harness.run"
 
 _TIMEOUTS = (asyncio.TimeoutError, TimeoutError)
+
+#: What ``_Run._state`` tells policy rules of a run's progress: nothing yet when its input is checked.
+_PROGRESS = frozenset(
+    {"turn", "tool_calls", "tool_call_count", "tainted", "taint_level", "taint_sources"}
+)
+
+#: By enforcer, the rules :func:`warn_of_progress_rules` has warned of: name and condition.
+_WARNED_RULES: weakref.WeakKeyDictionary[PolicyEnforcer, set[tuple[str, str]]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 class _DeadlineReached(Exception):
@@ -1028,6 +1040,7 @@ class _Run:
         started = self._started = time.monotonic()
         self._set_deadline(started)
         self._start_trace()
+        warn_of_progress_rules(self.gate.policy_enforcer)
         checkpoint: Checkpoint | None = None
         try:
             async with mcp_connections(self.agent.name) as connections:
@@ -3460,9 +3473,10 @@ class _Run:
         ``current`` (the pending entry of the call being checked, matched by
         identity: ids can repeat, or be missing), and ``tool_call_count``
         their number (policy conditions cannot call ``len()``), so a rule can
-        read ``state['tool_call_count'] > 10`` as easily as
-        ``tool['arguments']['amount'] > 500``. Calls running alongside each
-        other count as soon as their own checks are done.
+        read ``tool and state['tool_call_count'] >= 10`` as easily as
+        ``tool['arguments']['amount'] > 500``. It has to name ``tool`` to be
+        checked against a call (see :func:`warn_of_progress_rules`). Calls
+        running alongside each other count as soon as their own checks are done.
 
         ``tainted``, ``taint_level`` and ``taint_sources`` say what untrusted
         content the run has read so far (see :mod:`~adapt_agent.harness.taint`).
@@ -3495,6 +3509,32 @@ class _Run:
 
     def _expired(self) -> bool:
         return self.deadline is not None and time.monotonic() >= self.deadline
+
+
+def warn_of_progress_rules(enforcer: PolicyEnforcer | None) -> None:
+    """Warn, once each, of policy rules that look at a run's progress but never see a tool call.
+
+    Only a rule that names ``tool`` is checked against a tool call. The others
+    are checked against text that comes into the run, nearly always before its
+    first turn: a limit on the number of calls written that way stops nothing.
+    """
+    if not isinstance(enforcer, PolicyEnforcer):
+        return
+    warned = _WARNED_RULES.setdefault(enforcer, set())
+    for rule in enforcer.list_rules():
+        name, condition = rule["name"], rule["condition"]
+        read = sorted(_PROGRESS & state_keys(condition))
+        if not read or is_tool_rule(rule) or (name, condition) in warned:
+            continue
+        warned.add((name, condition))
+        logger.warning(
+            "Policy rule %r reads %s but does not name `tool`, so it is checked against text "
+            "that comes into a run and never against a tool call. To check tool calls with it, "
+            "write its condition as: tool and (%s)",
+            name,
+            ", ".join(f"state[{key!r}]" for key in read),
+            condition,
+        )
 
 
 async def prompt_text(answer: Any, rule: str) -> str | None:

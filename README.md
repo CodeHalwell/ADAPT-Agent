@@ -10,7 +10,7 @@
 ADAPT-Agent is a Python library for making an LLM agent measurably better and keeping it that way:
 
 1. **Evaluate** it against a golden dataset — text, number and JSON checks, tool-call trajectories, multi-turn conversations, and LLM-as-judge.
-2. **Optimise** its prompts, few-shot examples, models, hyperparameters, routing and tools against that dataset. A candidate replaces what you have only if a paired significance test says the gain is real.
+2. **Optimise** its prompts, few-shot examples, models, hyperparameters, routing and tools against that dataset. A candidate replaces what you have only if a paired significance test says the gain is more than chance (on fewer than five rows none can, and the result says so).
 3. **Keep** the result as a reviewable config file, and **gate** CI on the score so it does not quietly regress.
 4. **Guard** the agent in production with a firewall, policy rules and tool-call governance.
 
@@ -267,6 +267,7 @@ See [docs/skill.md](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/sk
 - [Running evals](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/evals.md) · [Optimisation](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/optimization.md) · [CLI](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/cli.md) · [API reference](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/api.md)
 - [Agent harness](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/harness.md) — build an agent on ADAPT-Agent's own loop.
 - [Governance quick start](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/governance-quickstart.md) · [Security model](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/security.md) · [Policy](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/policy.md) · [Observability](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/observability.md)
+- [Principles and evidence](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/principles.md) — the research behind the library's rules, and where it falls short.
 - [examples/](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/README.md) — runnable, offline examples indexed by capability. Start with [`06_optimize_with_golden_dataset.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/06_optimize_with_golden_dataset.py) and [`08_agent_evals.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/08_agent_evals.py), or [`20_harness_offline.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/20_harness_offline.py) for the harness.
 - [CHANGELOG](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/CHANGELOG.md) · [CONTRIBUTING](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/CONTRIBUTING.md) · [SECURITY](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/SECURITY.md) · [Code of conduct](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/CODE_OF_CONDUCT.md) · [Releasing](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/releasing.md)
 

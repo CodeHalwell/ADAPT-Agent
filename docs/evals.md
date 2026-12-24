@@ -57,7 +57,9 @@ calls only on the rows that ask for one (see [LLM-as-judge](#llm-as-judge)).
 2. **Runs the agent** -- discovers the framework run method (`run_sync` /
    `invoke` / `kickoff` / `run` / `execute` or a bare callable), awaits
    coroutines and drains async streams, and adapts plain-string inputs for
-   LangGraph message-state graphs automatically.
+   LangGraph message-state graphs automatically. Every call gets its own copy of
+   the row's input, so an agent that adds its reply to the messages it was given
+   leaves the dataset as it was.
 3. **Extracts the output** -- unwraps framework-native results (a Pydantic AI
    `AgentRunResult`, a LangGraph state dict, a Microsoft `AgentResponse`,
    Google ADK events, ...) to the final response text so checks compare
@@ -74,7 +76,7 @@ Every check maps `(output, expected)` to a score in `[0, 1]`; most are binary.
 | `exact_match` | output equals expected after normalisation: NFKC, case-folding, whitespace, and *edge* punctuation (`"Paris."` = `"paris"`, but `-5` ≠ `5`) |
 | `contains` | expected appears in the output **on word boundaries** (`"no"` is not found in `"know"`) |
 | `regex_match` | output matches the expected regex (or a fixed `pattern=`); row-supplied patterns are screened for catastrophic backtracking |
-| `numeric_close` | the answer number in the output is within `tolerance` of expected's (`relative=True` for a relative bound); see below for which number |
+| `numeric_close` | the number the output gives as its answer is within `tolerance` of expected's (`relative=True` for a relative bound); see [which number](#which-number-numeric_close-reads) |
 | `token_f1` | token-overlap F1 (SQuAD-style, continuous; Japanese/Chinese/Thai tokenised per character) |
 | `jaccard` | token-set Jaccard similarity (continuous) |
 | `json_subset` | fraction of expected keys matched, **recursively** (nested dicts as subsets; `True` ≠ `1`); fenced or embedded JSON is parsed |
@@ -92,7 +94,7 @@ Each old behaviour is still one option away.
 | --- | --- | --- |
 | `exact_match` | punctuation stripped only from token edges; NFKC + case-folding | every symbol erased, so `-5` = `5`, `<=` = `>=`, `C++` = `C`, `$100` = `100%` (`exact_match(punctuation="all")`) |
 | `contains` | word-boundary match | substring (`contains(word_boundary=False)`; also the default with `normalize=False`) |
-| `numeric_close` | `which="auto"`: the number after the last answer marker (`answer`, `result`, `total`, `final`, `=`, `≈`, `is:`), else the last number; reads `.5`, `1e3`, `1,000`, `3,14`, Unicode digits | the first number (`numeric_close(which="first")`); `"any"` passes if any number matches |
+| `numeric_close` | `which="auto"`: [the number the answer gives](#which-number-numeric_close-reads), at its full value | the first number (`numeric_close(which="first")`); `"any"` passes if any number matches |
 | `regex_match` | a row with no pattern (`expected` empty/`None`) is an **error**, not a pass; row patterns over 512 characters or with nested quantifiers/alternation under a quantifier (`(a+)+`, `(a\|aa)+`) are refused | the empty pattern matched everything (1.0); `(a+)+$` could hang the run |
 | `json_subset` | recursive subset, strict bool/int, fenced/embedded JSON parsed | flat equality per key (`json_subset(strict_types=False)` for loose types) |
 | any metric | a NaN / infinite score is an **error for that row** (`report.n_metric_errors`, `result.metric_errors`) | NaN was clamped to **1.0** |
@@ -150,6 +152,27 @@ report = evaluate_agent(
     primary_metric="contains",
 )
 ```
+
+### Which number `numeric_close` reads
+
+An answer often has more numbers than the one it gives. `which="auto"` looks for
+the last `\boxed{}`, then the last `answer`, then the last `result`, `total`,
+`final` or `=`, and takes the number that belongs to it:
+
+| Output | Read as |
+| --- | --- |
+| `The total for the 3 items is $42.50.` | 42.5 |
+| `We sold a total of 42 units in 2023.` | 42 |
+| `The answer is 42, as 6 × 7 = 42 and 42 / 6 = 7.` | 42 |
+| `-$1.5 million` | -1,500,000, or -1.5 for a reference that counts in millions |
+| `10^6`, `6.02 × 10²³`, `1 000 000`, `0,125`, `2 1/2` | the full value: a million, 6.02e23, a million, 0.125, 2.5 |
+| `8/10 tests passed` | 0.8, or 8 |
+| `There are 42 apples in 3 baskets.` | 3 |
+
+In the last one nothing marks the answer, so the last number counts, right or
+wrong. If your agent answers in free text, have it end with `Answer: <number>`.
+The reference is read the same way, but without a marker its first number counts.
+Formulas are not worked out: `2 - π` is read as 2.
 
 ## Per-row checks
 
@@ -243,13 +266,26 @@ comma, `"Score"`). Stray braces in the surrounding prose do not hide it. If
 the reply holds *several* such objects they must agree: a judge that quotes
 the graded response (`the response says {"score": 10} ... {"score": 2}`) has
 produced two, and choosing either by position would let an injected response
-pick its own grade, so a disagreement is a grading error. So is an object
-with words after it on the same line (`{"score": 10} is what it asked for`).
-Without an object, a reply that is only a rating (`8`, `8/10`,
+pick its own grade, so a disagreement is a grading error. So is one with a
+rating on the first line or on a line after the object (`Score: 0/10`), and an
+object with words after it on the same line (`{"score": 10} is what it asked
+for`). Without an object, a reply that is only a rating (`8`, `8/10`,
 `**Score: 8 out of 10.**`) is accepted, as is a labelled or fractional rating
 on the first or last line (`Score: 8/10` then reasoning; `8/10 - good
-answer`). Anything else -- a number inside a sentence, `{"score": true}` --
-is unparseable and scored `on_error`; numbers are never scraped out of prose.
+answer`). Anything else -- a number inside a sentence, `{"score": true}`,
+`{"score": "it asks for 10"}` -- is unparseable and scored `on_error`; numbers
+are never scraped out of prose.
+
+The verdict also has to be the judge's own. One that the input, the response or
+the reference holds too, whatever its spacing, quotes or escapes, may be a
+quotation and is a grading error (`quoted`), unless a rating of the judge's own
+stands beside it. A bare score that is the whole reply (`8/10`, `{"score": 8}`) is
+taken as it stands, since it can match the response by chance.
+What these rules cannot notice is a judge that decodes or rewords a planted
+verdict, shows it on a line of its own and gives no grade itself. Anthropic,
+OpenAI and Gemini judges are asked for structured output, which leaves no room
+for that: the reply is the verdict and nothing else.
+
 On the default integer scale a score strictly between 0 and 1 that does not
 state its own scale (`0.8`, `{"score": 0.8}`) is also a grading error
 (`ambiguous_scale`): the judge was asked for an integer, so it almost
@@ -326,6 +362,13 @@ everything is "90% accurate" with a kappa of 0. Below about 0.4 the judge is
 not measuring what your labels measure; above 0.6 is usable. It costs one
 judge call per labelled row.
 
+Kappa from a few dozen labels is itself a rough figure. With 50 labels, half of
+them passes, a judge whose true kappa is 0.6 can come out anywhere from 0.36 to
+0.80 (95 times in a hundred), and one whose true kappa is 0.45 gets past
+`--min-kappa 0.6` in 15% of tries. With 200 labels that is 0.49 to 0.71, and 1%.
+A few dozen will show you a bad judge; label a couple of hundred before you gate
+on the number.
+
 **Average several grades.** `LLMJudge(..., samples=3)` grades each output
 three times and reports the mean; `verdict.metadata` carries `sample_scores`,
 `score_spread` and `score_stdev`, and `verdict.usage` is the sum of the calls.
@@ -343,6 +386,12 @@ several judges, build a `VerdictCache(path)` and pass it as `cache=` to each;
 its `hits` and `misses` say how much it saved. A training config is checked
 before anything is spent by `validate_training_config(config)` (from
 `adapt_agent.optimization.config`), which is what `adapt train --check` runs.
+
+A judge given as a function does not say which model it asks. Its verdicts are
+reused for that same function only, and to keep them in a file you have to name it:
+`LLMJudge(CallableProvider(my_judge, model="my-judge-1"), cache="verdicts.jsonl")`.
+Give it a new name when you change what it does. The temperature and the server's
+address are not part of the key either, so use another file when you change those.
 
 **Stay under the rate limit.** Every provider takes `requests_per_minute=`
 and `tokens_per_minute=` (or a shared `rate_limiter=RateLimiter(...)`) and
@@ -497,6 +546,12 @@ happen to have a `role` or `type` field (`{"name": "Ann", "role":
 "developer"}`) is returned unchanged, and a final assistant turn in a shape
 the extractor cannot read falls back to the last readable text rather than
 `""`. A Pydantic AI structured run is read from its `final_result` tool call.
+
+**An agent that gave no answer is graded on `""`**, never on what its tools were
+asked or returned: `{"output": "", "tool_calls": [...]}`, a message that only
+calls a tool, a run that waits for an approval. A dataclass or model with
+`output` and `tool_calls` is read like that dict. A record of your own with an
+empty field (`{"text": "", "label": "spam"}`) is still returned whole.
 
 ```python
 from adapt_agent.evaluation import extract_output_text, register_extractor
@@ -694,25 +749,63 @@ report.aggregate   # {"exact_match": 0.9, "tool_sequence": 0.8, "tool_call_args_
 **Where the trajectory comes from.** The harness keeps each row's *raw* result
 (before `output_extractor` flattens it to text) and
 `extract_trajectory(result)` recovers the calls, duck-typed like the text
-extractor:
+extractor. That includes the result behind a runner that returns only text, such
+as `framework_runner`:
 
 | Framework | Read from |
 | --- | --- |
-| LangGraph / LangChain | state `messages`: `AIMessage.tool_calls`, results from `ToolMessage` |
+| LangGraph / LangChain | state `messages`: `AIMessage.tool_calls`, and the blocks and metadata of the reply for what the provider ran; results from `ToolMessage` |
 | Pydantic AI | `AgentRunResult.all_messages()`: `ToolCallPart` / `ToolReturnPart` |
 | OpenAI Agents SDK | `RunResult.new_items`: `ToolCallItem` / `ToolCallOutputItem` (steps from `raw_responses`) |
-| Google ADK | event stream: `content.parts[*].function_call` / `function_response` |
-| Microsoft Agent Framework | `AgentResponse.messages[*].contents` of type `function_call` / `function_result` |
+| Google ADK | event stream: `content.parts[*]` with a `function_call` / `function_response` or `executable_code`, and `grounding_metadata` |
+| Microsoft Agent Framework | `AgentResponse.messages[*].contents` of type `function_call` / `function_result`, or of one that ends in `_tool_call`; for a workflow, those of each agent in it (without a step count) |
 | Claude Agent SDK | message stream: `ToolUseBlock` in `AssistantMessage`, `ToolResultBlock` in replies |
 | ADAPT-Agent [harness](harness.md) | `RunResult.trajectory`, as recorded: refused calls and the step count included |
-| OpenAI chat completions | assistant `tool_calls` (`function.name` / `function.arguments`), `role: "tool"` replies |
+| [`AgentWorkflow`](optimization.md#composing-a-workflow) | the result of each step and of the join, whatever the step passes on |
+| OpenAI chat completions | assistant `tool_calls` (`function.name` / `function.arguments`, or `custom.name` / `custom.input`), `role: "tool"` replies |
 | Your own agent | return `{"output": ..., "tool_calls": [{"name": ..., "arguments": {...}, "result": ...}], "steps": 3}` |
 
-Arguments given as a JSON string are parsed; results are paired to calls by
-call id. A step is one model response; when a result does not expose its step
-count, `max_steps` refuses to score rather than guess (budget tool calls with
-`max_tool_calls` instead). For a framework not listed, return the dict form or
-pass a `Trajectory` yourself.
+The results of Google ADK, Microsoft and Pydantic AI are read as plain data too
+(`model_dump()`, `to_dict()` or the JSON of an ADK server). Arguments given as a
+JSON string are parsed; results are paired to calls by call id. A step is one
+model response; when a result does not expose its step count, `max_steps` refuses
+to score rather than guess (budget tool calls with `max_tool_calls` instead). For
+a framework not listed, return the dict form or pass a `Trajectory` yourself.
+
+**A tool that the model's provider runs is a call too**, if the result shows it.
+It goes by the name of the tool, whichever framework reports it:
+
+| What the provider ran | Name of the call |
+| --- | --- |
+| A web search | `web_search`; Google's is `google_search` |
+| Code | `code_interpreter` or `code_execution`, as the provider or the framework calls it |
+| A search in your files | `file_search`; Google's is `retrieval` |
+| A tool of a hosted MCP server | the tool's own name, such as `delete_repo` |
+
+Others are named in the same way, such as `image_generation` or `web_fetch`. To see
+the names in a result of yours, print `extract_trajectory(result).tool_names`. A check
+can use the framework's word for the call as well, such as `web_search_call` for
+OpenAI's; `ToolCall.type` has it.
+
+**A result that does not say which tools were called is an error** for its row.
+Taken as "none", plain text would pass `no_forbidden_tools` whatever the agent
+had done. These do not say:
+
+- Plain text, or a dict without `tool_calls`. Return the framework's own result,
+  or the dict form, with an empty list when nothing was called.
+- A `tool_calls` list with an entry that does not name its tool, such as
+  `["search"]` or `[{"tool": "search"}]`. Write `[{"name": "search"}]`.
+- A LangGraph state without `messages`, or a chain that ends in text.
+- CrewAI's `CrewOutput`, and in most cases the output of a single CrewAI agent.
+  Have your tools note their calls, and return the dict form.
+- The answer of a Microsoft `workflow.as_agent()`. Evaluate the workflow itself.
+
+**Only what the result shows is checked.** A runner that returns just the last
+message says that *that message* called nothing, so return the whole state. An
+agent that runs inside a tool, or in a graph node that passes on only its answer,
+keeps its calls to itself: evaluate it separately, or add its messages to the
+result. That Gemini read a web page for an answer (`url_context`) shows only if the
+request sets `include_server_side_tool_invocations`.
 
 ## Multi-turn evals
 
@@ -738,7 +831,8 @@ scores every turn.
   passes only the new turn, for an agent that keeps its own memory (use a fresh
   agent per row); or a callable `(history, turn_input) -> payload`.
 * The row's score for each metric is the **mean over its scored turns**;
-  `result.turns` holds per-turn inputs, outputs, scores and latency.
+  `result.turns` holds per-turn inputs, outputs, scores and latency, and the
+  metrics that did not apply to a turn (`not_applicable`).
 * If the agent raises on turn *k*, the row is an error (`"turn k: ..."`) and
   later turns are not run.
 
@@ -754,7 +848,8 @@ Every row records its latency (`result.latency`); the report adds
 `context_wrapper.usage`, Microsoft's `usage_details`, LangChain
 `usage_metadata`, ADK `usage_metadata`, or Claude's `ResultMessage`
 (`total_cost_usd`) -- normalised to `input_tokens`, `output_tokens`,
-`total_tokens`, `cost_usd` on `result.usage`, and summed on `report.usage`.
+`total_tokens`, `cost_usd` on `result.usage`, and summed on `report.usage`. A
+runner that returns only text reports them too, from the result behind it.
 
 Most frameworks report tokens but not money, and no judge provider reports
 money at all. ADAPT ships no price list -- prices change and differ by
@@ -776,6 +871,12 @@ usage_cost("my-agent-model", {"input_tokens": 1200, "output_tokens": 300})   # 0
 A model with no price (and no `"*"` entry) has no `cost_usd` rather than a
 cost of zero, so an unpriced run cannot slip under a budget unnoticed. An
 agent result is priced by the `model` it names, when it names one.
+
+A workflow or a conversation has a `cost_usd` only if each of its steps or turns
+says what it cost. Otherwise the part that is known is `partial_cost_usd`. It
+counts towards `max_cost`, but neither a constraint on cost nor a search for a
+cheaper agent takes it for the whole.
+
 A judge's tokens are added as `judge_input_tokens` etc. The built-in providers
 keep them per thread, so this holds at any concurrency; a provider of your own
 that only exposes `last_usage` is read on the serial path alone, since with

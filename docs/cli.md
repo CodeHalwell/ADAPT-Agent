@@ -245,7 +245,7 @@ Exit codes:
 | `1` | Could not run: the target, dataset or judge failed to load, bad option values, an empty dataset -- or a judge that cannot grade at all (its SDK is not installed, its key is missing or rejected). Printed as `ERROR: ...` (or `{"status": "error", ...}` with `--json`). |
 | `2` | Command-line usage error (argparse). |
 | `3` | `--fail-under` missed. |
-| `4` | Rows errored with `--fail-on-error` -- **always** when every row errored, or when a metric failed on every row (its `0.0` is then an error default, not a score: typically a check the rows do not declare data for). |
+| `4` | Rows errored with `--fail-on-error` -- **always** when every row errored, or when a metric failed on every row (its `0.0` is then an error default, not a score: typically a check the rows do not declare data for, or a tool-call check on an agent whose result does not say which tools it called). |
 | `5` | Rows dropped as transient with `--fail-on-incomplete` -- **always** when every row was. |
 | `6` | Regressed against `--baseline` with `--fail-on-regression`, or baseline rows or metrics are missing with `--fail-on-missing`. |
 
@@ -457,8 +457,11 @@ number to watch when most rows pass, where a judge that passes everything still
 scores a high accuracy), precision, recall, the confusion counts and, for rows
 with a `human_score`, the correlation and mean absolute error. As a rough guide
 a kappa below 0.4 means the judge is not measuring what the labels measure;
-above 0.6 is usable; above 0.8 is strong. The disagreements are printed so you
-can read them: each is either a rubric to fix or a label to correct.
+above 0.6 is usable; above 0.8 is strong. From a few dozen labels it is good to
+about 0.2 either way, so label a couple of hundred before you rely on
+`--min-kappa` ([how rough it is](evals.md#making-a-judge-trustworthy-and-cheaper)).
+The disagreements are printed so you can read them: each is either a rubric to
+fix or a label to correct.
 
 | Option | Description |
 |--------|-------------|
@@ -563,8 +566,10 @@ limit) and `system` (accepted but ignored, with a warning);
 `judge: {provider: anthropic}`. Anything
 else -- notably `base_url` and `api_key` -- is refused, so a config cannot send
 graded outputs to another host or carry a credential (use the provider's
-environment variable). `metrics:` entries are names or mappings for metrics
-that need options, e.g. `{name: field_match, field: lane}`.
+environment variable). For the same reason `model`, and each candidate of a
+parameter of `kind: model`, must be a name: a web address is refused, as some
+clients send the request and the key to one. `metrics:` entries are names or
+mappings for metrics that need options, e.g. `{name: field_match, field: lane}`.
 
 The `optimizer:` section takes `type`, `max_evals` (default 60), `seed`
 (default 0), `min_improvement`, `kinds`, `suggest_tools`, `verbose`, and the

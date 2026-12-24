@@ -3429,9 +3429,8 @@ def test_an_unterminated_tail_is_split_by_level_not_copied_per_level() -> None:
     declaration belongs to the innermost block that encloses it.
 
     Giving each entry its own copy of the tail says the same thing and is
-    quadratic. Splitting the tail by level in one pass says it exactly and is
-    linear — depth only ever increases inside the tail, because a `}` would
-    have closed a block and then it would not still be on the stack.
+    quadratic. Giving each block its own text, in one pass, says it exactly and
+    is linear.
 
     Both directions, since they are what tell the two apart: taking only the
     outermost loses a `display` declared in a nested rule, and taking only the
@@ -3444,8 +3443,9 @@ def test_an_unterminated_tail_is_split_by_level_not_copied_per_level() -> None:
     inner = stylesheet_blocks("<style>.x{color:red; .y{display:block</style>")
     assert inner.classes == frozenset({"y"})
     # ...and a nested rule's prelude is its selector alone, not the outer declarations too.
+    # In the outer rule its brace stays, so that the selector is not read as a declaration.
     assert style_rules_of("<style>.x{color:red;.y{display:block</style>") == [
-        (".x", "color:red;.y"),
+        (".x", "color:red;.y{"),
         (".y", "display:block"),
     ]
 

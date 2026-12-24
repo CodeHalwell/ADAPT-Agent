@@ -22,6 +22,13 @@ achievable one-sided p-value is ``0.5 ** n`` -- even when every row improves --
 so at ``alpha=0.05`` four rows can *never* be significant.
 :attr:`PairedComparison.decidable` says when the test could not have reached a
 verdict, rather than letting a perfect-looking sweep on four rows read as proof.
+
+"Is it no worse than this much?" is a different question, and flipping signs
+does not answer it: shifted by the margin, every unchanged pass/fail row would
+count as a small piece of evidence, and a handful of rows on which nothing
+happened would prove that nothing ever will. :func:`margin_p_value` asks
+instead how likely the observed scores are from an agent that loses exactly
+the margin, which takes far more rows (:func:`min_rows_for_margin`).
 """
 
 from __future__ import annotations
@@ -29,7 +36,8 @@ from __future__ import annotations
 import bisect
 import math
 import random
-from collections.abc import Iterable, Iterator, Sequence
+from collections import Counter
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from statistics import NormalDist
 from typing import TYPE_CHECKING, Any
@@ -55,8 +63,16 @@ _BOOTSTRAP_RESAMPLES = 2_000
 _BOOTSTRAP_MAX_ROWS = 400
 #: Deltas closer to zero than this are treated as ties (floating-point noise).
 _TIE = 1e-12
-#: Integer scaling used by the exact enumeration, so sums compare exactly.
-_SCALE = 1_000_000
+#: Scaling to whole numbers, so sums compare exactly: divisible by 1 to 15 (repeats) and by 100.
+_SCALE = 3_603_600
+#: Steps (sums x outcomes, over all rows) up to which the margin test is computed exactly.
+_MARGIN_EXACT_WORK = 1_500_000
+#: Sums less likely than this are dropped on the way.
+_NEGLIGIBLE = 1e-12
+#: Bounds on its simulated agents above that (agents x rows stays near the last figure).
+_MARGIN_MIN_DRAWS = 2_000
+_MARGIN_MAX_DRAWS = 20_000
+_MARGIN_WORK = 2_000_000
 
 
 def min_rows_for_significance(alpha: float) -> int:
@@ -69,6 +85,34 @@ def min_rows_for_significance(alpha: float) -> int:
     if not 0.0 < alpha < 1.0:
         raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
     return max(1, math.ceil(math.log(alpha) / math.log(0.5) - 1e-9))
+
+
+def min_rows_for_margin(alpha: float, margin: float) -> int:
+    """The fewest paired rows that can show a loss to be smaller than ``margin``.
+
+    An agent that turns one right answer in fifty wrong loses 0.02, and shows no
+    loss at all on ``n`` rows with probability ``0.98 ** n``. Until that falls to
+    ``alpha``, rows on which nothing got worse do not rule such an agent out:
+    149 rows for a margin of 0.02 at ``alpha=0.05``, 59 for 0.05, 29 for 0.1.
+    Never fewer than :func:`min_rows_for_significance`.
+    """
+    if margin <= 0.0:
+        raise ValueError(f"margin must be above 0, got {margin!r}")
+    fewest = min_rows_for_significance(alpha)
+    if margin >= 1.0:  # a score cannot fall by more than 1
+        return fewest
+    return max(fewest, math.ceil(math.log(alpha) / math.log1p(-margin) - 1e-9))
+
+
+def smallest_margin(n_rows: int, alpha: float) -> float | None:
+    """The smallest margin that ``n_rows`` rows with no loss could show to hold.
+
+    :func:`min_rows_for_margin` the other way round: about ``3 / n_rows`` at
+    ``alpha=0.05``. ``None`` when so few rows can show nothing.
+    """
+    if n_rows < min_rows_for_significance(alpha):
+        return None
+    return -math.expm1(math.log(alpha) / n_rows)
 
 
 def min_detectable_effect(n_rows: int, alpha: float) -> float | None:
@@ -101,15 +145,17 @@ class PairedComparison:
             :attr:`n_rows`. Equal to the difference of the two means when both
             were scored on the same rows.
         p_value: One-sided p-value for "the challenger is better" under the
-            sign-flip null hypothesis (``1.0`` when no row changed).
+            sign-flip null hypothesis (``1.0`` when no row changed). With a
+            margin and rows enough to show it, for "the challenger is worse by
+            less than the margin" (:func:`margin_p_value`).
         n_rows: Rows compared: scored in both measurements and not excluded
             (e.g. a few-shot block's own demonstration rows).
         n_better: Rows where the challenger scored higher.
         n_worse: Rows where the challenger scored lower.
         alpha: Significance level the verdict uses.
         min_effect: Minimum mean delta required on top of significance.
-            Negative for a non-inferiority test (``compare_rows(margin=)``),
-            whose p-value is for "the challenger is worse by less than this".
+            Negative for a non-inferiority test (``compare_rows(margin=)``):
+            minus the margin.
         repeats: Measurements per configuration that were averaged per row.
         ci_low: Lower end of a two-sided ``1 - 2 * alpha`` interval for
             :attr:`delta`, when one was computed (bootstrap, or a normal
@@ -135,7 +181,12 @@ class PairedComparison:
 
     @property
     def min_rows(self) -> int:
-        """Rows needed before any outcome could be significant at :attr:`alpha`."""
+        """Rows needed before any outcome could be significant at :attr:`alpha`.
+
+        With a margin, before an unchanged score could be (:func:`min_rows_for_margin`).
+        """
+        if self.min_effect < 0:
+            return min_rows_for_margin(self.alpha, -self.min_effect)
         return min_rows_for_significance(self.alpha)
 
     @property
@@ -168,8 +219,11 @@ class PairedComparison:
         extend that leniency to "three of thirty rows moved", which is a real
         absence of evidence rather than a dataset too small to hold any. See
         :attr:`n_changed` for the rows that actually carry the test.
+
+        Too few rows to show a margin can still show a gain, which settles it.
         """
-        return self.n_rows >= self.min_rows
+        settled = self.min_effect < 0 and self.p_value <= self.alpha
+        return settled or self.n_rows >= self.min_rows
 
     @property
     def significant(self) -> bool:
@@ -186,11 +240,16 @@ class PairedComparison:
             f"({self.n_better} better, {self.n_worse} worse{interval}), "
             f"p={self.p_value:.4f} at alpha={self.alpha:g}"
         )
-        if self.min_effect < 0:
+        if self.min_effect < 0 and self.n_rows >= self.min_rows:
             text += f", against a loss of {-self.min_effect:g} or more"
         if self.repeats > 1:
             text += f", {self.repeats} repeats per configuration"
-        if not self.decidable:
+        if not self.decidable and self.min_effect < 0:
+            text += (
+                f"; {self.n_rows} row(s) cannot show a loss to be smaller than "
+                f"{-self.min_effect:g} (at least {self.min_rows} needed)"
+            )
+        elif not self.decidable:
             text += (
                 f"; {self.n_rows} row(s) cannot reach significance "
                 f"(even if every row improved, p={0.5 ** self.n_rows:.4f}; "
@@ -306,10 +365,13 @@ def compare_rows(
             the test, so the search leaves it off and the final verdict asks.
         seed: Seed for any resampling, so a result is reproducible.
         margin: Test for non-inferiority instead: that the challenger is worse
-            by less than ``margin`` on average, rather than better. The test is
-            the same one, on each row's delta plus ``margin``; ``min_effect`` is
-            then ``-margin``, and :attr:`PairedComparison.delta` is still the
-            plain mean delta.
+            by less than ``margin`` on average, rather than better
+            (:func:`margin_p_value`). Scores must lie between 0 and 1, as every
+            :class:`~adapt_agent.optimization.metrics.Metric`'s do. On fewer
+            rows than :func:`min_rows_for_margin` nothing can show that, and
+            the test is the plain one: a challenger that is better is not
+            worse. ``min_effect`` is then ``-margin``, and
+            :attr:`PairedComparison.delta` is still the plain mean delta.
     """
     excluded = set(exclude)
     deltas = [
@@ -322,9 +384,13 @@ def compare_rows(
     ci_low = ci_high = None
     if interval and n:
         ci_low, ci_high = bootstrap_interval(deltas, alpha, seed)
+    if margin and n >= min_rows_for_margin(alpha, margin):
+        p_value = margin_p_value(deltas, margin, seed=seed)
+    else:
+        p_value = sign_flip_p_value(deltas, seed=seed)
     return PairedComparison(
         delta=delta,
-        p_value=sign_flip_p_value([d + margin for d in deltas], seed=seed),
+        p_value=p_value,
         n_rows=n,
         n_better=sum(1 for d in deltas if d > _TIE),
         n_worse=sum(1 for d in deltas if d < -_TIE),
@@ -365,6 +431,92 @@ def sign_flip_p_value(deltas: Sequence[float], *, seed: int | None = 0) -> float
         if total >= observed:
             hits += 1
     return (hits + 1) / (_MONTE_CARLO_DRAWS + 1)
+
+
+def margin_p_value(deltas: Sequence[float], margin: float, *, seed: int | None = 0) -> float:
+    """One-sided p-value that the mean of ``deltas`` is above ``-margin``.
+
+    The chance that an agent whose mean loss is exactly ``margin`` would do at
+    least as well on this many rows as this one did. Of all such agents it
+    takes the one most like the data: each delta that was seen keeps its place
+    and is reweighted, no more than it must be, until the mean is ``-margin``;
+    where that is not enough, the rest is a row lost whole (a delta of -1),
+    which these rows may simply not have shown.
+
+    For pass/fail rows this is the exact probability at the restricted
+    maximum-likelihood estimate, the estimated p-value of Lloyd and Moldovan
+    (2008) for Tango's (1998) problem; for graded ones, its empirical-likelihood
+    counterpart. Over a grid of margins, row counts and rates of gain it wrongly
+    passed a pass/fail agent that loses the margin at most 4.9% of the time at
+    ``alpha=0.05``. When nothing was lost or gained on ``n`` rows it is
+    ``(1 - margin) ** n``.
+
+    Rows are taken to be independent, and scores to lie between 0 and 1: the
+    worst a row can do is what the test turns on, so a delta outside [-1, 1]
+    raises ``ValueError``. Exact for pass/fail and coarsely graded scores, a
+    seeded simulation beyond.
+    """
+    n = len(deltas)
+    units = [round(d * _SCALE) for d in deltas]
+    if units and max(max(units), -min(units)) > _SCALE:
+        raise ValueError("a margin can only be tested on scores between 0 and 1")
+    observed = sum(units)
+    if not n or observed <= -margin * _SCALE * n + 1:
+        return 1.0
+    if margin >= 1.0:
+        return 0.0  # no agent loses more than 1, and this one lost less
+    null = nearest_losing(units, margin)
+    exact = repeated_tail(null, n, observed)
+    if exact is not None:
+        return exact
+    draws = max(_MARGIN_MIN_DRAWS, min(_MARGIN_MAX_DRAWS, _MARGIN_WORK // n))
+    rng = random.Random(seed)
+    outcomes, weights = list(null), list(null.values())
+    hits = sum(sum(rng.choices(outcomes, weights, k=n)) >= observed for _ in range(draws))
+    return (hits + 1) / (draws + 1)
+
+
+def nearest_losing(units: Sequence[int], margin: float) -> dict[int, float]:
+    """The distribution nearest to these deltas whose mean is ``-margin``.
+
+    ``units`` are deltas times :data:`_SCALE`, with a mean above that. Each is
+    weighted by ``1 / (1 + pull * (delta + margin))``, the empirical-likelihood
+    tilt; what the largest pull allowed still leaves over is a delta of -1.
+    """
+    n = len(units)
+    counts = Counter(units)
+    above = {unit: unit / _SCALE + margin for unit in counts}
+
+    def slope(pull: float) -> float:
+        return sum(count * above[u] / (1.0 + pull * above[u]) for u, count in counts.items())
+
+    low, high = 0.0, 1.0 / (1.0 - margin)
+    whole_loss_seen = min(counts) <= -_SCALE
+    if whole_loss_seen or slope(high) < 0:
+        for _ in range(60):
+            middle = (low + high) / 2
+            low, high = (middle, high) if slope(middle) >= 0 else (low, middle)
+    else:
+        low = high
+    fit = {u: count / (n * (1.0 + low * above[u])) for u, count in counts.items()}
+    fit[-_SCALE] = fit.get(-_SCALE, 0.0) + max(0.0, 1.0 - sum(fit.values()))
+    return fit
+
+
+def repeated_tail(outcomes: Mapping[int, float], n: int, observed: int) -> float | None:
+    """``P(sum of n independent draws >= observed)``, or ``None`` past the work limit."""
+    distribution: dict[int, float] = {0: 1.0}
+    work = 0
+    for _ in range(n):
+        work += len(distribution) * len(outcomes)
+        if work > _MARGIN_EXACT_WORK:
+            return None
+        grown: dict[int, float] = {}
+        for total, mass in distribution.items():
+            for outcome, weight in outcomes.items():
+                grown[total + outcome] = grown.get(total + outcome, 0.0) + mass * weight
+        distribution = {total: mass for total, mass in grown.items() if mass > _NEGLIGIBLE}
+    return min(1.0, sum(mass for total, mass in distribution.items() if total >= observed))
 
 
 def selection_adjusted_p_value(
@@ -636,12 +788,15 @@ def bootstrap_interval(
 __all__ = [
     "PairedComparison",
     "compare_rows",
+    "margin_p_value",
     "mean_rows",
     "min_detectable_effect",
+    "min_rows_for_margin",
     "min_rows_for_significance",
     "row_scores",
     "rows_differ",
     "selection_adjusted_min_detectable_effect",
     "selection_adjusted_p_value",
     "sign_flip_p_value",
+    "smallest_margin",
 ]

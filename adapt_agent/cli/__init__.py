@@ -1868,13 +1868,13 @@ def error_gates(args: Any, report: Any) -> list[tuple[int, str]]:
     total = report.n_evaluated
     if total and report.n_agent_errors == total:
         return [(EXIT_ERRORS, f"every row errored ({total}/{total}); nothing was measured")]
-    dead = metrics_failed_on_every_row(report) if total else []
+    dead = report.unmeasured_metrics
     if dead:
         return [
             (
                 EXIT_ERRORS,
-                f"metric(s) {dead} failed on every row ({total}/{total}); nothing was "
-                "measured -- see the '! row' lines for the cause",
+                f"metric(s) {dead} failed on every row they were given an answer for; nothing "
+                "was measured -- see the '! row' lines for the cause",
             )
         ]
     if args.fail_on_error and (report.n_agent_errors or report.n_metric_errors):
@@ -1956,18 +1956,6 @@ def missing_from_run(comparison: Any) -> list[str]:
 def missing_metrics(comparison: Any) -> list[str]:
     """The metrics the baseline scored and this run did not (older comparisons lack them)."""
     return list(getattr(comparison, "missing_metrics", None) or [])
-
-
-def metrics_failed_on_every_row(report: Any) -> list[str]:
-    """Metrics that raised on every evaluated row (so their aggregate is not a score)."""
-    rows = [r for r in report.results if not getattr(r, "transient", False)]
-    if not rows:
-        return []
-    counts: dict[str, int] = {}
-    for row in rows:
-        for name in getattr(row, "metric_errors", None) or {}:
-            counts[name] = counts.get(name, 0) + 1
-    return sorted(name for name, count in counts.items() if count == len(rows))
 
 
 def cmd_evaluate(args: Any) -> int:

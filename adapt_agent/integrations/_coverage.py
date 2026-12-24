@@ -111,7 +111,9 @@ COVERAGE: Final[dict[str, tuple[str, dict[str, Cell]]]] = {
             ),
             "tool_call": (
                 "partial",
-                "function and MCP tools fully; `ComputerTool` and `LocalShellTool` by " "name only",
+                "function, MCP, shell, patch and custom tools fully; a `SandboxAgent`'s own "
+                "tools as they start, so a block ends the run; `ComputerTool` and "
+                "`LocalShellTool` by name only",
             ),
             "tool_result": (
                 "partial",
@@ -140,8 +142,9 @@ COVERAGE: Final[dict[str, tuple[str, dict[str, Cell]]]] = {
         {
             "model_input": (
                 "partial",
-                "the user prompt (`UserPromptSubmit`); tool results at `PostToolUse`; "
-                "not the transcript the CLI keeps",
+                "the user prompt (`UserPromptSubmit`), where a file named with `@` is judged "
+                "as a `Read` call; tool results at `PostToolUse`; not the text of such a "
+                "file, nor the transcript the CLI keeps",
             ),
             "model_output": (
                 "partial",

@@ -126,6 +126,7 @@ Every binding and adapter reports the same threat labels (on
 | `unscannable` | content the gate could not fully walk (too deep, too many nodes, an unreadable object) -- blocked rather than passed unseen |
 | `payload_too_large` | a payload over the gate's `max_payload_chars` budget |
 | `scan_timeout` | a payload the gate could not finish scanning within `max_scan_seconds` (30 by default) |
+| `scan_error` | a text the gate's `defense` raised an exception on; the log has its class |
 | `policy:<rule>` | a `block` (or, on a tool call, `require_approval`) policy rule |
 | `policy:error` | a policy handler raised while the gate judged a tool call |
 | `tool:denied:<name>`, `tool:not_allowed:<name>`, `tool:approval:<name>` | the `ToolPolicy` deny list, allow-list and approval list |

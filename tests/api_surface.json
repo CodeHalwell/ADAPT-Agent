@@ -584,7 +584,8 @@
           "usage",
           "n_metric_errors",
           "n_agent_calls",
-          "n_not_applicable"
+          "n_not_applicable",
+          "unmeasured_metrics"
         ]
       },
       "Example": {
@@ -681,7 +682,8 @@
           "name",
           "arguments",
           "result",
-          "id"
+          "id",
+          "type"
         ]
       },
       "Trajectory": {
@@ -1171,7 +1173,8 @@
           "usage",
           "n_metric_errors",
           "n_agent_calls",
-          "n_not_applicable"
+          "n_not_applicable",
+          "unmeasured_metrics"
         ]
       },
       "EvolutionaryOptimizer": {
@@ -1415,7 +1418,8 @@
           "baseline_cost",
           "best_cost",
           "validation_baseline_cost",
-          "validation_cost"
+          "validation_cost",
+          "cost_p_value"
         ]
       },
       "Optimizer": {
@@ -1640,7 +1644,8 @@
           "name",
           "arguments",
           "result",
-          "id"
+          "id",
+          "type"
         ]
       },
       "TrainingConfig": {

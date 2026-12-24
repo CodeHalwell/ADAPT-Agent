@@ -14,9 +14,11 @@ hot path of every request.
 from __future__ import annotations
 
 import functools
+import itertools
 import re
 import sys
 import unicodedata
+from typing import Literal
 
 from adapt_agent.security._deadline import check_deadline
 
@@ -297,11 +299,54 @@ def fold_pieces(text: str) -> list[str]:
     return pieces
 
 
+#: Combining marks in a row that :func:`normalized` sorts itself (UAX #15: real text has 30 at most).
+_LONG_MARK_RUN = 64
+#: Below U+10000, the characters that are no marks themselves but are spelled out as marks.
+_SPELLED_AS_MARKS = "\u0f73\u0f75\u0f81\uff9e\uff9f"
+
+
+@functools.lru_cache(maxsize=1)
+def long_mark_run() -> re.Pattern[str]:
+    """What finds a long run of combining marks, and skips ordinary text quickly.
+
+    From U+10000 on it takes any character for a mark. The marks up there are
+    scattered, and naming each one makes the search thirty times slower.
+    """
+    marks = "".join(filter(unicodedata.combining, map(chr, range(0x300, 0x10000))))
+    mark = f"[{marks}{_SPELLED_AS_MARKS}\U00010000-\U0001ffff]"
+    # The first one stands apart so that the search can skip straight to it.
+    return re.compile(f"{mark}{mark}{{{_LONG_MARK_RUN - 1},}}")
+
+
+def in_mark_order(chars: str) -> str:
+    """``chars``, already spelled out, with each run of marks sorted by combining class."""
+    runs = itertools.groupby(chars, key=lambda char: unicodedata.combining(char) > 0)
+    return "".join(char for _, run in runs for char in sorted(run, key=unicodedata.combining))
+
+
+def normalized(form: Literal["NFC", "NFKC", "NFKD"], text: str) -> str:
+    """:func:`unicodedata.normalize`, in linear time on every Python.
+
+    Normalizing puts the marks behind a letter in the order of their combining
+    class. A Python without the fix for CVE-2026-3276 moves each one there a
+    place at a time: 40,000 accents took seconds, in one call that no scan
+    deadline can interrupt. A long run is therefore spelled out and sorted here
+    first. Normalizing does the same with it, so the result does not change, and
+    finds nothing left to move.
+    """
+    spelling: Literal["NFD", "NFKD"] = "NFKD" if "K" in form else "NFD"
+
+    def sort(run: re.Match[str]) -> str:
+        return in_mark_order("".join(unicodedata.normalize(spelling, char) for char in run[0]))
+
+    return unicodedata.normalize(form, long_mark_run().sub(sort, text))
+
+
 def fold(text: str) -> str:
     """:func:`fold_for_matching` for one piece that is not ASCII."""
-    decomposed = unicodedata.normalize("NFKD", text)
+    decomposed = normalized("NFKD", text)
     visible = decomposed.translate(invisible_table())
-    composed = unicodedata.normalize("NFKC", visible)
+    composed = normalized("NFKC", visible)
     if _HOMOGLYPH_RE.search(composed) is None:
         return composed
     return _WORD_RE.sub(fold_word, composed)
@@ -384,13 +429,13 @@ def nfkc_length_exceeds(text: str, limit: int) -> bool:
     slack = 0
     for start in range(0, len(text), _NFKC_PROBE):
         check_deadline()
-        total += len(unicodedata.normalize("NFKC", text[start : start + _NFKC_PROBE]))
+        total += len(normalized("NFKC", text[start : start + _NFKC_PROBE]))
         if total - slack > limit:
             return True
         slack += _NFKC_JOIN_SLACK
     if total + slack <= limit:
         return False
-    return len(unicodedata.normalize("NFKC", text)) > limit
+    return len(normalized("NFKC", text)) > limit
 
 
 def expansion_limit(text: str, max_content_length: int | None) -> int:

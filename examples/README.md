@@ -427,7 +427,7 @@ A help desk whose decision model sends the easy requests to a small model. A
 light run that struggles moves up to the agent's own model, a question about
 each tool call can hold it for a person, and an outage of the decision model
 changes nothing but the price. The optimiser then finds the confidence that
-costs least while the answers stay as good. Scripts play every model by default;
+costs least while the answers are shown to stay as good. Scripts play every model by default;
 `--system-one` has the real System One make the decisions, which needs
 `pip install "adapt-agent[system-one]"` and `TYPESAFE_API_KEY`.
 

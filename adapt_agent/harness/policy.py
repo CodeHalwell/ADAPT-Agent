@@ -11,7 +11,9 @@ the model was given and gave back (see :mod:`~adapt_agent.harness.rollout`)::
 
 It is three functions, and a trainer's library has all three:
 
-- ``render(system, messages, tools)`` returns the prompt's token ids;
+- ``render(system, messages, tools)`` returns the prompt's token ids. A message
+  that spells out a control token, such as ``<|im_end|>``, must not come out as
+  that token: a web page could then end its turn and write the next;
 - ``sample(prompt, max_tokens)`` returns a :class:`Sample`, or an awaitable of
   one. ``max_tokens`` is the agent's own setting, or ``None`` for the trainer's;
 - ``parse(sampled, tools)`` returns the reply's content blocks.
@@ -26,14 +28,16 @@ import dataclasses
 import inspect
 import itertools
 import json
+import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 from adapt_agent.core.messages import (
     Block,
     CallTokens,
     Message,
     ModelResponse,
+    TextBlock,
     ToolSpec,
     ToolUseBlock,
 )
@@ -194,6 +198,81 @@ def wants_text(schema: Mapping[str, Any], value: Any) -> bool:
     if value is None and "null" in kinds:
         return False
     return "string" in kinds and kinds <= {"string", "null"}
+
+
+# -- text that spells out a control token ------------------------------------------------
+
+
+def starts_of(tokens: Iterable[str]) -> re.Pattern[str]:
+    """What matches the first character of each of ``tokens`` in a text. A
+    single character or white space is left out, as a space cannot break it up."""
+    words = {token.strip() for token in tokens}
+    return re.compile(f"(?={any_of(sorted(word for word in words if len(word) > 1))}).")
+
+
+def any_of(words: Iterable[str]) -> str:
+    """A pattern for the shortest of ``words`` that fits. It reads what they
+    have in common once: a tokenizer can have over a thousand."""
+    rest: dict[str, list[str]] = {}
+    for word in words:
+        rest.setdefault(word[:1], []).append(word[1:])
+    if "" in rest:
+        return ""
+    options = [re.escape(first) + any_of(after) for first, after in rest.items()]
+    return f"(?:{'|'.join(options) or '(?!)'})"
+
+
+def as_text(value: Any, starts: re.Pattern[str]) -> Any:
+    """``value`` with a space after each of ``starts`` in its text, so that the
+    model reads ``< |im_end|>`` where a message spells out ``<|im_end|>``."""
+    if isinstance(value, str):
+        return starts.sub(r"\g<0> ", value)
+    if isinstance(value, Mapping):
+        return {as_name(key, starts): as_text(item, starts) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [as_text(item, starts) for item in value]
+    return value
+
+
+def as_name(name: Any, starts: re.Pattern[str]) -> Any:
+    """``name`` :func:`as_text`, with the ``<`` and ``>`` that some formats write
+    around one: they would make a token of ``|im_end|``. An ordinary name stays."""
+    if not isinstance(name, str) or re.fullmatch(r"[\w-]+", name):
+        return name
+    return as_text(f"<{name}>", starts)[1:-1]
+
+
+def plain(record: Any, starts: re.Pattern[str]) -> Any:
+    """``record``, a content block or a tool, with every field :func:`as_text`."""
+    fields = {f.name: as_text(getattr(record, f.name), starts) for f in dataclasses.fields(record)}
+    if "name" in fields:
+        fields["name"] = as_name(record.name, starts)
+    return dataclasses.replace(record, **fields)
+
+
+class ControlTokens(NamedTuple):
+    """What finds a model's control tokens in a text (see :func:`starts_of`)."""
+
+    every: re.Pattern[str]  #: All of them.
+    outside: re.Pattern[str]  #: All but those a model writes inside its own turn.
+
+
+def plain_message(message: Message, marks: ControlTokens) -> Message:
+    """``message`` with no control token in what a user or a tool wrote.
+
+    The model's own turn keeps its reasoning tags and the marks of its tool
+    calls: a call that could not be read is still in its text, and goes back to
+    the model as it was written.
+    """
+    starts = marks.every if message.role == "user" else marks.outside
+    content = [plain(block, starts) for block in message.content]
+    if message.role == "assistant":
+        # The texts of a reply are joined in the prompt, so a token can be in two of them.
+        whole = "".join(block.text for block in content if isinstance(block, TextBlock))
+        if starts.search(whole):
+            rest = [block for block in content if not isinstance(block, TextBlock)]
+            content = [TextBlock(as_text(whole, starts)), *rest]
+    return dataclasses.replace(message, content=tuple(content))
 
 
 __all__ = ["Sample", "SampledPolicy"]

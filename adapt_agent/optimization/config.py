@@ -113,7 +113,7 @@ from adapt_agent.optimization.optimizers import (
     RandomSearchOptimizer,
     make_default_optimizer,
 )
-from adapt_agent.optimization.parameters import Parameter, ParameterKind
+from adapt_agent.optimization.parameters import Parameter, ParameterKind, holds_address
 from adapt_agent.optimization.target import OptimizableAgent, wrap
 
 logger = logging.getLogger(__name__)
@@ -589,6 +589,7 @@ def parse_judge(raw: Any) -> JudgeSpec | None:
         raise TrainingConfigError("judge requires a 'provider' name")
     reject_unsupported_judge_keys(raw)
     extra = judge_options(raw)
+    reject_address("judge.model", raw.get("model"))
     scale = number("judge", raw, "scale", int, 10)
     require(scale >= 1, "judge.scale", "a whole number >= 1", scale)
     pass_threshold = number("judge", raw, "pass_threshold", float, 0.6)
@@ -604,6 +605,15 @@ def parse_judge(raw: Any) -> JudgeSpec | None:
         metric_name=optional_str("judge", raw, "metric_name") or "quality",
         extra=extra,
     )
+
+
+def reject_address(label: str, model: Any) -> None:
+    """Refuse a web address as a model: some clients send the request and the API key to it."""
+    if holds_address(model):
+        raise TrainingConfigError(
+            f"{label} must be a model name, not a web address: the requests, and the API key "
+            "with them, could go there. To use your own server, give its address in code."
+        )
 
 
 def reject_unsupported_judge_keys(raw: dict[str, Any]) -> None:
@@ -938,12 +948,11 @@ def parse_parameter_spec(raw: Any) -> ParameterSpec:
     if not isinstance(raw, dict) or "name" not in raw or "kind" not in raw:
         raise TrainingConfigError("each parameter needs at least 'name' and 'kind'")
     reject_unknown_keys(f"parameter {raw['name']!r}", raw, _PARAMETER_KEYS)
-    coerce_kind(raw["kind"])  # validates
+    kind = coerce_kind(raw["kind"])
     for key in ("step", "max_temperature"):
         if raw.get(key) is not None:
             number(f"parameter {raw['name']!r}", raw, key, float, None)
-    if raw.get("candidates") is not None and not isinstance(raw["candidates"], list):
-        raise TrainingConfigError(f"parameter {raw['name']!r} candidates must be a list")
+    candidates = parse_candidates(raw["name"], raw.get("candidates"), kind)
     bounds = raw.get("bounds")
     if bounds is not None:
         if not (isinstance(bounds, (list, tuple)) and len(bounds) == 2):
@@ -960,10 +969,22 @@ def parse_parameter_spec(raw: Any) -> ParameterSpec:
         attr=raw.get("attr"),
         attr_path=raw.get("attr_path"),
         bounds=bounds,
-        candidates=raw.get("candidates"),
+        candidates=candidates,
         step=raw.get("step"),
         max_temperature=raw.get("max_temperature"),
     )
+
+
+def parse_candidates(name: Any, raw: Any, kind: ParameterKind) -> list[Any] | None:
+    """A parameter's ``candidates``, or ``None``; those of a model must be names, not addresses."""
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise TrainingConfigError(f"parameter {name!r} candidates must be a list")
+    if kind is ParameterKind.MODEL:
+        for model in raw:
+            reject_address(f"parameter {name!r}: a candidate", model)
+    return raw
 
 
 def coerce_kind(kind: str) -> ParameterKind:

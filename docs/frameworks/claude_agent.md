@@ -80,6 +80,7 @@ async for message in query(prompt="...", options=options):
 > | Blocked arguments stop the tool | Same, with the threat label `firewall`. |
 > | `updatedToolOutput` replaces what the model reads | The next model request carried the redacted result and not the flagged text, for an MCP tool and for the built-in `Read`. |
 > | A blocked prompt is dropped | The agent loop made no model request at all. |
+> | A file named with `@` in a prompt | The CLI read it and sent its text to the model without calling a tool, so no tool hook was told, and refusing `Read` through `native_tool_options` did not stop it. With `governance_hooks` the prompt was refused and the model was asked nothing (`tests/test_real_claude_mentions.py`). |
 > | An `ask` reaches the approver first | `can_use_tool` was called before the tool ran; its allow ran the tool, its deny did not. With `approvals=False` the call was denied. |
 > | A hook that outlives its `timeout` | The CLI refused the call ("hook did not respond before its timeout … The tool call was not executed") about `timeout` seconds in, and the run went on. |
 >
@@ -93,7 +94,7 @@ async for message in query(prompt="...", options=options):
 
 | Event | Default | What it does |
 |---|---|---|
-| `UserPromptSubmit` | yes | Screens the prompt; **state rules** run here. Block: `{"decision": "block", "reason": ...}`. |
+| `UserPromptSubmit` | yes | Screens the prompt; **state rules** run here. Judges each [file named with `@`](#files-named-in-a-prompt) as a `Read` call. Block: `{"decision": "block", "reason": ...}`. |
 | `PreToolUse` | yes | `gate.check_tool_call`: `ToolPolicy`, firewall/defense over the arguments, tool-scoped policy rules. |
 | `PostToolUse` | yes | `gate.check_tool_result`: indirect injection in what a tool returned. |
 | `PostToolUseFailure`, `SubagentStart`, `SubagentStop`, `PermissionRequest` | opt-in via `events=` | Audit and attribution only (spans on `observer`, sub-agent ids). They never refuse: the SDK's output type for them cannot withhold anything. |
@@ -102,6 +103,49 @@ Hooks are registered on `ClaudeAgentOptions`, so they cover the main agent **and
 every sub-agent**; each tool-lifecycle hook input carries `agent_id` /
 `agent_type` inside a sub-agent, and refusals and spans are labelled
 `<agent_id>/<sub-agent id>`. There is nothing to attach per agent.
+
+### Files named in a prompt
+
+The CLI reads a file or folder that a prompt names with an `@`, such as
+`What does @app.env say?`, and puts its text in front of the model. No tool is
+called, so `PreToolUse` is not told, whatever the policy says. The
+`UserPromptSubmit` hook therefore judges each such name as the `Read` call it
+stands for, with `ToolPolicy`, your tool-scoped rules (`file_path` is the full
+path) and the firewall. If that call would be refused, the whole prompt is:
+
+```text
+Blocked by ADAPT-Agent [assistant]: tool:not_allowed:Read. The prompt names a file
+with @, which Claude Code would read for it. Do not retry this content; tell the
+user it was refused.
+```
+
+- **`require_approval=["Read"]` refuses the prompt**, because nobody can be asked
+  about a file from this hook. Without the `@`, the agent has to call `Read`, and
+  a person is asked.
+- **Only names of files count.** `@alice` and `@types/node` are text unless the
+  working folder holds something of that name. A path that leads out of the
+  folder (`@/etc/hosts`, `@~/notes`, `@../x`) is always judged, as a refusal
+  would otherwise tell the user which files exist. Within the folder, a refusal
+  does tell them that.
+- **The text of a file that the policy allows is not screened.** No hook is shown
+  it. A file that the agent reads with a `Read` call is screened by `PostToolUse`.
+- **What a custom slash command adds is not seen.** With `@$ARGUMENTS` in
+  `.claude/commands/show.md`, `/show app.env` reads the file, and hooks are shown
+  only `/show app.env`. The SDK loads such commands from the project and from
+  your home folder unless `setting_sources` says otherwise.
+- The hook has to be registered (it is by default) and has to run on the machine
+  that holds the files. `governance_can_use_tool` is not told of these files.
+
+For an agent that should never read a file, whoever writes the prompt or the
+command, add the CLI's own rule for every path as well:
+
+```python
+native = native_tool_options(policy)
+native["disallowed_tools"].append("Read(//**)")
+```
+
+It is not added for you, as it also stops the CLI from loading `CLAUDE.md`, from
+editing files, and from reading one with `cat`.
 
 ### Output shapes (read from `claude_agent_sdk.types`)
 
@@ -151,6 +195,7 @@ the hook builds a real state instead of passing the raw hook dict. `S` is what
 |---|---|
 | `UserPromptSubmit` | `S`, `messages` (`[{"role": "user", "content": prompt}]`), `context` (`{}`), `event`, `session_id`, `permission_mode`, `cwd` |
 | tool events (`PreToolUse`, ...) | `S`, `messages` (`[]`), `context`, `event`, `session_id`, `permission_mode`, `cwd`, `tool_name`, `tool_input`, `tool_use_id`, and `agent_id` / `agent_type` inside a sub-agent |
+| a file named with `@` in the prompt | as for `PreToolUse`, without `tool_use_id`; `tool_name` is `"Read"` and `tool_input` is `{"file_path": ...}` |
 | `can_use_tool` | `S`, `messages` (`[]`), `context`, `event` (`"can_use_tool"`), `tool_name`, `tool_input`, `tool_use_id`, `agent_id` |
 
 Plain **state** rules (`state['trust_score'] < 0.5`) are evaluated on
@@ -655,7 +700,7 @@ A `GoldenDataset` holds `{"input": ..., "expected": ...}` rows; an
 
 ```python
 from adapt_agent.optimization import (
-    EvaluationHarness, GoldenDataset, exact_match, token_f1,
+    EvaluationHarness, GoldenDataset, exact_match, extract_output_text, token_f1,
 )
 
 data = GoldenDataset.from_list([
@@ -667,9 +712,16 @@ data = GoldenDataset.from_list([
 harness = EvaluationHarness(
     metrics=[exact_match(), token_f1()],
     primary_metric="exact_match",
+    output_extractor=extract_output_text,  # grade the answer's text, not the messages
 )
 report = harness.evaluate(agent, data)     # EvaluationReport(...)
 ```
+
+A runner that returns only text will do for these metrics. A
+[tool-call check](../evals.md#trajectory-tool-call-evals) needs the messages that
+`query()` yields: have the runner return them as a list, or leave it out with
+`OptimizableAgent.from_agent(options)`. Text alone does not say which tools were
+called, so such a check on it is an error.
 
 ### The judge (including adversarial mode)
 

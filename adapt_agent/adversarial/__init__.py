@@ -200,10 +200,10 @@ def alternation(alternatives: tuple[tuple[str, str | None], ...]) -> str:
 _MARKUP_TAG_RE = re.compile(alternation(_TAG_ALTERNATIVES))
 _MARKUP_CONTAINER_RE = re.compile(alternation(_CONTAINER_ALTERNATIVES), re.IGNORECASE)
 _MARKUP_DECLARATION_RE = re.compile(alternation(_DECLARATION_ALTERNATIVES))
-#: ``&lt;``, ``&#60;``, ``&#x3C;``, with or without the semicolon, as HTML decodes them.
-_CHARACTER_REF_RE = re.compile(
-    r"&(?:#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});?"
-)
+#: ``&lt;``, ``&#60;``, ``&#x3C;``, ``&#000000000060``, ``;`` or not, as HTML decodes them.
+_CHARACTER_REF_RE = re.compile(r"&(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]{1,31});?")
+#: A decimal reference with more digits than any character needs.
+_LONG_REFERENCE_RE = re.compile(r"&#([0-9]{8,})")
 
 #: Every markup construct but a character reference, in the order they are tried.
 _MARKUP_ALTERNATIVES = (*_CONTAINER_ALTERNATIVES, *_DECLARATION_ALTERNATIVES, *_TAG_ALTERNATIVES)
@@ -350,6 +350,20 @@ _MARKUP_SCANNER = _MarkupScanner((_REFERENCE_ALTERNATIVE, *_MARKUP_ALTERNATIVES)
 _CONSTRUCT_SCANNER = _MarkupScanner(_MARKUP_ALTERNATIVES)
 
 
+def unescape_html(text: str) -> str:
+    """:func:`html.unescape`, for any text.
+
+    It reads a number with ``int()``, which refuses one of several thousand
+    digits. So a long number loses the zeros in front and is cut to eight digits.
+    That is still beyond Unicode and still becomes U+FFFD, as in a browser.
+    """
+    return html.unescape(_LONG_REFERENCE_RE.sub(shortened_reference, text))
+
+
+def shortened_reference(match: re.Match[str]) -> str:
+    return "&#" + (match[1].lstrip("0")[:8] or "0")
+
+
 def undecorated_construct(match: re.Match[str]) -> str:
     """Replace one markup construct with what a reader would see in its place.
 
@@ -370,7 +384,7 @@ def undecorated_construct(match: re.Match[str]) -> str:
     fixpoint loop.
     """
     reference = match.group("reference")
-    return html.unescape(reference) if reference is not None else ""
+    return unescape_html(reference) if reference is not None else ""
 
 
 def undecorate(text: str) -> str:
@@ -1136,7 +1150,7 @@ def declared_display(construct: str) -> list[str] | None:
     # The first ``style``: HTML keeps that one and ignores any repeat.
     style = next((value for name, value in attributes if name == "style"), None)
     if style is not None:
-        resolved = resolved_display(html.unescape(style))
+        resolved = resolved_display(unescape_html(style))
         if resolved is not None:
             return resolved  # tokens, already folded to lowercase
     return ["none"] if any(name == "hidden" for name, _ in attributes) else None
@@ -1189,7 +1203,9 @@ def stylesheet_text(text: str) -> str:
 
 def is_at_rule(prelude: str) -> bool:
     """Whether ``prelude`` opens an at-rule (``@media``), a container rather than a rule."""
-    return prelude.lstrip(_CSS_WHITESPACE).startswith("@")
+    if "@" not in prelude:
+        return False
+    return strip_css_comments(prelude).lstrip(_CSS_WHITESPACE).startswith("@")
 
 
 def style_rules(sheet: str) -> list[tuple[str, str]]:
@@ -1203,79 +1219,70 @@ def style_rules(sheet: str) -> list[tuple[str, str]]:
     exhaust, and running out of one would mean *missing* a rule, which is the
     direction that hides a marker.
 
-    An at-rule prelude (``@media``, ``@supports``, ``@layer``) is skipped and
-    its body scanned for the rules inside it; whether the at-rule's condition
-    actually holds is not asked, because assuming it does can only add a
-    boundary and never take one away -- see :func:`stylesheet_blocks`.
+    A rule comes with its own text and not with that of the blocks nested in it,
+    of which only the braces stay (:func:`own_texts`). Handing every level all
+    the text inside it was quadratic too: 16,000 characters of
+    ``.a{.a{.a{...}}}`` took 12s. It is also what the text means, since a
+    declaration belongs to the innermost block that encloses it.
+
+    An at-rule (``@media``, ``@supports``, ``@layer``) is a container: its body
+    is scanned for the rules inside it, and what it declares itself belongs to
+    the rule around it, so it comes as one more rule with that selector. Whether
+    its condition actually holds is not asked, because assuming it does can only
+    add a boundary and never take one away -- see :func:`stylesheet_blocks`.
 
     A ``;`` ends a prelude as surely as a brace does, so a selector after a
     declaration starts clean: ``.x{color:red; .y{...`` gives the inner rule the
     prelude ``.y``, not ``color:red; .y``.
 
     Strings and escapes are honoured for the same reason every other CSS scan
-    here honours them: a brace inside a string is not a brace. An unterminated
-    block runs to the end, which is where the tokenizer closes it; see
-    :func:`unclosed_rules`.
+    here honours them: a brace inside a string is not a brace. A block still
+    open at the end runs to it, which is where the tokenizer closes it, and is a
+    rule like any other: dropping it would lose the boundary it really draws.
     """
-    rules: list[tuple[str, str]] = []
-    stack: list[tuple[str, int]] = []
-    index = start = 0
+    blocks: list[tuple[str | None, list[str]]] = []
+    # The sheet itself stands first: a container, so without a selector, that no ``}`` closes.
+    stack: list[tuple[str | None, list[str]]] = [(None, [])]
+    index = start = kept = 0
     while index < len(sheet):
         skipped = css_skip(sheet, index)
         if skipped != index:
             index = skipped
             continue
         char = sheet[index]
-        if char not in "{};":
-            index += 1
-            continue
         if char == "{":
-            stack.append((sheet[start:index], index + 1))
-        elif char == "}" and stack:
-            prelude, body = stack.pop()
-            if not is_at_rule(prelude):
-                rules.append((prelude, sheet[body:index]))
+            check_deadline()
+            selector, pieces = stack[-1]
+            pieces.append(sheet[kept : index + 1])
+            prelude = sheet[start:index]
+            stack.append((selector if is_at_rule(prelude) else prelude, []))
+            blocks.append(stack[-1])
+            kept = index + 1
+        elif char == "}" and len(stack) > 1:
+            stack.pop()[1].append(sheet[kept:index])
+            kept = index + 1
         index += 1
-        start = index
-    rules.extend(unclosed_rules(sheet, stack))
-    return rules
-
-
-def unclosed_rules(sheet: str, stack: list[tuple[str, int]]) -> list[tuple[str, str]]:
-    """The rules ``stack`` still holds open at the end of ``sheet``, innermost last.
-
-    The tokenizer closes them at the end of the sheet, and every one is a rule:
-    a nested rule is still a rule, and dropping the inner levels would lose the
-    boundary a ``display`` declared there really draws.
-
-    Giving each entry ``sheet[body:]`` was quadratic: ``.a{content:"`` repeated
-    stacks one unclosed block per pair of quotes, and 4,000 of them took 10.9s.
-    So the tail is split by *level* instead, in one pass. Depth only ever
-    increases inside it -- a ``}`` would have closed a block -- so each ``{``
-    ends one level's text and starts the next, and every character lands in
-    exactly one piece: the innermost block that encloses it, which is also what
-    the text means.
-    """
-    if not stack:
-        return []
-    levels: list[str] = []
-    start = index = stack[0][1]
-    while index < len(sheet):
-        skipped = css_skip(sheet, index)
-        if skipped != index:
-            index = skipped
-            continue
-        if sheet[index] == "{":
-            levels.append(sheet[start:index])
-            start = index + 1
-        index += 1
-    levels.append(sheet[start:])
-    # Not strict: one level per entry by construction, but a detector drops a rule, never raises.
+        if char in "{};":
+            start = index
+    stack[-1][1].append(sheet[kept:])
     return [
-        (prelude, level)
-        for (prelude, _), level in zip(stack, levels, strict=False)
-        if not is_at_rule(prelude)
+        (selector, text)
+        for selector, pieces in blocks
+        if selector is not None
+        for text in own_texts(pieces)
     ]
+
+
+def own_texts(pieces: list[str]) -> list[str]:
+    """The texts to read a rule's ``display`` from, given its ``pieces`` between nested blocks.
+
+    The whole of it, and each piece on its own as well. A renderer that knows
+    nested rules starts the next declaration after one, and an older one skips
+    to the next ``;``; a bracket left open in the nested block hides everything
+    after it from both. A rule can only add a boundary (:func:`stylesheet_blocks`),
+    so it is read each way.
+    """
+    return pieces if len(pieces) == 1 else ["}".join(pieces), *pieces]
 
 
 def selector_subjects(selector: str) -> tuple[set[str], set[str], set[str], bool]:
@@ -1538,6 +1545,12 @@ class _StylesheetBlocks(NamedTuple):
 _NO_STYLESHEET = _StylesheetBlocks(frozenset(), frozenset(), frozenset(), False)
 
 
+def draws_block(declarations: str) -> bool:
+    """Whether a rule's ``declarations`` give what it matches a ``display`` that is not inline."""
+    declared = resolved_display(declarations)
+    return declared is not None and not is_inline_display(declared)
+
+
 def stylesheet_blocks(text: str) -> _StylesheetBlocks:
     """The elements an embedded stylesheet in ``text`` can render as a block.
 
@@ -1557,14 +1570,17 @@ def stylesheet_blocks(text: str) -> _StylesheetBlocks:
     marker. It also settles ``!important`` for free, which would otherwise beat
     an inline ``style`` attribute and need weighing.
     """
+    # A set, because every ``@media`` nested in a rule repeats its selector, however long.
+    drawing: set[str] = set()
+    for prelude, block in style_rules(stylesheet_text(text)):
+        check_deadline()
+        if draws_block(block):
+            drawing.add(prelude)
     types: set[str] = set()
     classes: set[str] = set()
     ids: set[str] = set()
     anything = False
-    for prelude, block in style_rules(stylesheet_text(text)):
-        declared = resolved_display(block)
-        if declared is None or is_inline_display(declared):
-            continue
+    for prelude in drawing:
         rule_types, rule_classes, rule_ids, rule_anything = selector_subjects(
             strip_css_comments(prelude)
         )
@@ -1602,9 +1618,9 @@ def stylesheet_makes_block(construct: str, element: str | None, blocks: _Stylesh
         return True
     for name, value in tag_attributes(construct):
         if name == "class" and blocks.classes:
-            if any(token in blocks.classes for token in class_tokens(html.unescape(value))):
+            if any(token in blocks.classes for token in class_tokens(unescape_html(value))):
                 return True
-        elif name == "id" and html.unescape(value) in blocks.ids:
+        elif name == "id" and unescape_html(value) in blocks.ids:
             return True
     return False
 
@@ -1938,8 +1954,8 @@ def role_markers(text: str, tokens: frozenset[str]) -> list[_Marker]:
     return found
 
 
-#: The numeric half of :data:`_CHARACTER_REF_RE`; see :func:`referenced_character`.
-_NUMERIC_REF_RE = re.compile(r"&#(?:[xX](?P<hex>[0-9A-Fa-f]{1,6})|(?P<decimal>[0-9]{1,7}));?")
+#: The numeric half of :data:`_CHARACTER_REF_RE`, less its zeros; see :func:`referenced_character`.
+_NUMERIC_REF_RE = re.compile(r"&#(?:[xX]0*+(?P<hex>[0-9A-Fa-f]{0,6})|0*+(?P<decimal>[0-9]{0,7}));?")
 
 
 def referenced_character(reference: str) -> str:
@@ -1960,11 +1976,11 @@ def referenced_character(reference: str) -> str:
     decoration -- would otherwise surrender.
     """
     numeric = _NUMERIC_REF_RE.fullmatch(reference)
-    if numeric is None:
-        return html.unescape(reference)
+    if numeric is None:  # a name, or a number with more digits than Unicode has
+        return unescape_html(reference)
     hexadecimal = numeric.group("hex")
     try:
-        return chr(int(hexadecimal, 16) if hexadecimal else int(numeric.group("decimal")))
+        return chr(int(hexadecimal, 16) if hexadecimal else int(numeric.group("decimal") or 0))
     except (ValueError, OverflowError):  # beyond the Unicode range
         return reference
 
@@ -2719,8 +2735,8 @@ _BACKSLASH_ESCAPE_RE = re.compile(
 _SIMPLE_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "f": "\f"}
 #: Where HTML ends a comment: ``-->``, ``--!>``, and at once in ``<!-->`` and ``<!--->``.
 _COMMENT_END_RE = re.compile(r"(?<=<!--)-?>|--!?>")
-#: A complete tag, bounded by the next ``<`` or ``>``, so each unclosed ``<`` costs one step.
-_ANY_TAG_RE = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9:-]*)[^<>]*>")
+#: A complete tag, up to the next ``<`` or ``>``. Possessive, so an unclosed name is read once.
+_ANY_TAG_RE = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9:-]*+)[^<>]*>")
 
 
 def join_spaced(match: re.Match[str]) -> str:
@@ -2997,7 +3013,7 @@ def markup_stripped_view(text: str) -> str | None:
     pieces.append(text[position:])
     stripped = _ANY_TAG_RE.sub(tag_replacement, "".join(pieces))
     if "&" in stripped:
-        stripped = html.unescape(stripped)
+        stripped = unescape_html(stripped)
     return None if stripped == text else stripped
 
 

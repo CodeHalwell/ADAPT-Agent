@@ -30,8 +30,8 @@ and it rises with their number
 | --- | --- | --- |
 | Fewer than 5 rows | Nothing | No outcome can be significant. The best guess is applied so a toy set can be tuned, but `improved` and `significant` are `False`. |
 | About 20 rows | Training rows, corrected for the candidates tried | A real twenty-point gain is confirmed roughly a third of the time. Treat a null result as "unknown", not "no gain". |
-| About 40 to 200 rows | Training rows (default), or cross-validation | A twenty-point gain is confirmed about nine times in ten on the training basis, but `verified` is `False`: nothing unseen confirmed it. `verify="cv"` gives a held-out verdict from the same rows at about six times the cost. |
-| 200 rows or more | An automatic 25% hold-out | A ten-point gain can be confirmed on rows the search never saw; `verified` is `True`. |
+| About 40 to 200 rows | Training rows (default), or cross-validation | On 40 rows a twenty-point gain is confirmed about nine times in ten if the change breaks nothing, and two in three if it also breaks one row in twenty. `verified` is `False`: nothing unseen confirmed it. `verify="cv"` gives a held-out verdict from the same rows, at about six times the cost and with no more power. |
+| 200 rows or more | An automatic 25% hold-out | A ten-point gain can be confirmed on rows the search never saw, and `verified` is then `True`. With 50 held-out rows that happens 57% of the time at best; 80% takes 66, or 134 for a change that also breaks one row in twenty. |
 | Any size, plus a separate held-out file | Your `val_dataset` | The strongest check. It is always used, whatever its size, and the result says what it could have confirmed. |
 
 The figures come from the measurements in
@@ -163,12 +163,13 @@ An LLM judge is a model with opinions. Its score is a measurement only after
 you have checked it against people.
 
 - [ ] A sample of rows (fifty is a reasonable start, with both passes and
-      fails) has been graded by a person and by the judge, and you know how
-      often they agree: `adapt calibrate labels.jsonl --judge claude
-      --min-kappa 0.6` reports accuracy and Cohen's kappa and prints the
-      disagreements ([`adapt calibrate`](cli.md#adapt-agent-calibrate)). Tune
-      the rubric and `pass_threshold` until the disagreements are ones you
-      accept, and re-run it when the judge's model changes.
+      fails, and a couple of hundred if you will gate on the number) has been
+      graded by a person and by the judge, and you know how often they agree:
+      `adapt calibrate labels.jsonl --judge claude --min-kappa 0.6` reports
+      accuracy and Cohen's kappa and prints the disagreements
+      ([`adapt calibrate`](cli.md#adapt-agent-calibrate)). Tune the rubric and
+      `pass_threshold` until the disagreements are ones you accept, and re-run
+      it when the judge's model changes.
 - [ ] The judge that *scores* is not the model that *rewrites* prompts. Pass a
       second model as `proposer_judge=`; otherwise the result carries an
       `Independence:` note, because a judge tends to prefer its own writing

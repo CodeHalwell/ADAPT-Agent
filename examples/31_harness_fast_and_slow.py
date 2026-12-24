@@ -42,17 +42,23 @@ from adapt_agent.harness import (
 from adapt_agent.harness.testing import call_tool, reply, tool_calls
 from adapt_agent.optimization.pricing import set_model_prices
 
-ANSWERS = {
+SHELVES = range(1, 33)
+EASY = {
     "When do you open?": "We open at 9.",
     "Is there wifi?": "Yes, in every room.",
     "Can I renew online?": "Yes, up to twice.",
     "Where do I return books?": "At the desk by the door.",
+} | {f"Where is shelf {n}?": f"On floor {n // 10}." for n in SHELVES}
+HARD = {
     "Compare the two tax guides for a sole trader.": "The second covers sole traders in depth.",
     "Which edition should I cite for a 1998 case?": "The 1997 edition: the next came out in 1999.",
     "Plan a term's reading on the Hanse.": "Start with trade, then law, then decline.",
     "Is this will valid in Scotland?": "Not as it stands: it needs a witness.",
+} | {
+    f"What on shelf {n} suits a beginner?": f"Book {n * 7 % 40}, for its glossary." for n in SHELVES
 }
-EASY = list(ANSWERS)[:4]
+ANSWERS = EASY | HARD
+# Seventy-two questions can show that a cheaper setting loses less than one answer in ten.
 GOLDEN = [{"inputs": question, "expected": answer} for question, answer in ANSWERS.items()]
 
 
@@ -122,9 +128,10 @@ def show(result: RunResult) -> None:
 def tune() -> None:
     """Start too careful, and let the optimiser find what the routes can bear."""
     agent = desk(ScriptedDecisions(decide, usage=(60, 1)), min_confidence=0.9)
-    report = agent.optimize(GOLDEN, metrics=["exact_match"], objective="cost", margin=0.02)
+    report = agent.optimize(GOLDEN, metrics=["exact_match"], objective="cost", margin=0.1)
     result = report.result
     print(f"  score: {result.baseline_score:.2f} -> {result.best_score:.2f}")
+    print(f"  shown to hold within {result.margin} (p={result.p_value:.3f}, {result.n_rows} rows)")
     print(f"  cost per run: ${result.baseline_cost:.6f} -> ${result.best_cost:.6f}")
     print(f"  kept: {result.best_config}")
 

@@ -265,7 +265,7 @@ one fall back to `exact_match`.
 | `exact_match` | output equals expected after NFKC / case / whitespace normalisation; punctuation stripped at token **edges** only (`-5` ≠ `5`) |
 | `contains` | expected appears on **word boundaries** |
 | `regex_match` | output matches the expected value as a regex (empty pattern = row error) |
-| `numeric_close` | the *answer* number (after the last `answer`/`result`/`=` marker, else the last number) is within tolerance |
+| `numeric_close` | the *answer* number (the one the last `answer`/`result`/`total`/`=` gives, else the last number) is within tolerance |
 | `token_f1`, `jaccard`, `levenshtein_ratio` | continuous similarity scores |
 | `json_subset` | every key/value of the expected dict appears in the output, recursively and type-strict |
 | `tool_called`, `tool_call_args_match`, `tool_sequence`, `no_forbidden_tools`, `tool_call_budget` | **trajectory**: what tools the agent called, in what order, with what arguments |
@@ -308,9 +308,10 @@ report = evaluate_agent(agent, data, judge=ClaudeJudge(model="claude-opus-5-5"))
 ```
 
 Judges are prompt-injection hardened (agent output is fenced as data) and **fail
-loudly**: a score outside the scale, NaN, or a truncated / refused / empty response
-is an error on that row (counted in `report.n_metric_errors`), a misconfigured
-provider raises, and only a throttled call is retried and then dropped. With
+loudly**: a score outside the scale, NaN, a verdict that may be copied from the
+answer, or a truncated / refused / empty response is an error on that row (counted in
+`report.n_metric_errors`), a misconfigured provider raises, and only a throttled call
+is retried and then dropped. With
 `metrics="checks"`, only rows declaring `{"check": "judge"}` spend judge calls;
 with `judge=` and no `metrics=`, the judge grades **every** row and `check` fields
 are ignored.

@@ -33,6 +33,13 @@ call: the arguments are validated against the server's schema and checked by
 the gate before they are sent, and the result is screened before the model
 sees it. MCP tools are marked ``untrusted=True`` by default.
 
+**No pattern of a server's is run.** A regular expression can take hours over a
+few dozen characters, and Python's ``re`` cannot be interrupted, so one in a
+server's schema could freeze the whole process, whatever its time limits. A
+``pattern`` for a call's arguments is left to the server, which has to check
+them anyway. Nor is a result checked against the server's output schema: the
+harness shows it to the model as text.
+
 An agent's parameters never connect to a server, so they know its tools only by
 its allowlist. For a server given one, ``<name>.tools`` can switch off the tools
 it names (a tool switched off is not offered, and a call to it is refused as a
@@ -57,6 +64,7 @@ import dataclasses
 import functools
 import importlib
 import importlib.metadata
+import inspect
 import json
 import logging
 import os
@@ -129,6 +137,29 @@ def sdk() -> Any:
     return mcp
 
 
+@contextlib.asynccontextmanager
+async def open_client(transport: Any) -> AsyncIterator[Any]:
+    """An SDK client connected over ``transport``, for one run.
+
+    It does not check results against the server's output schemas. The server
+    writes both, so a slow pattern, and a few dozen characters for it to read,
+    would freeze the process. SDK 2.4 has a switch for this; in 2.0 to 2.3 the
+    session's method that makes the check is replaced.
+    """
+    mcp = sdk()
+    options: dict[str, Any] = {"cache": None}
+    if "validate_tool_results" in inspect.signature(mcp.Client).parameters:
+        options["validate_tool_results"] = False
+    async with mcp.Client(transport, **options) as client:
+        if "validate_tool_results" not in options:
+            client.session.validate_tool_result = unchecked
+        yield client
+
+
+async def unchecked(name: str, result: Any) -> None:
+    """Stands in for ``ClientSession.validate_tool_result`` (see :func:`open_client`)."""
+
+
 @dataclasses.dataclass(frozen=True, eq=False)
 class MCPServer(ToolSource):
     """An MCP server whose tools an :class:`~adapt_agent.harness.Agent` may use.
@@ -137,7 +168,9 @@ class MCPServer(ToolSource):
     connect another way: ``connect`` is called at the start of each run and
     returns an async context manager that yields a connected client (an
     ``mcp.Client``, or anything with its ``list_tools(cursor=...)`` and
-    ``call_tool(name, arguments)``).
+    ``call_tool(name, arguments)``). Make an ``mcp.Client`` with
+    ``validate_tool_results=False``, as :meth:`stdio` and :meth:`http` do: it
+    would otherwise run the patterns in the server's output schemas.
 
     Args:
         name: The server's name, the middle of each tool's name
@@ -230,10 +263,11 @@ class MCPServer(ToolSource):
         environment = None if env is None else {str(k): str(v) for k, v in env.items()}
 
         def connect() -> AbstractAsyncContextManager[Any]:
-            mcp = sdk()
             stdio = import_sdk("mcp.client.stdio")
-            params = mcp.StdioServerParameters(command=command, args=argv, env=environment, cwd=cwd)
-            return mcp.Client(stdio.stdio_client(params), cache=None)  # type: ignore[no-any-return]
+            params = sdk().StdioServerParameters(
+                command=command, args=argv, env=environment, cwd=cwd
+            )
+            return open_client(stdio.stdio_client(params))
 
         return cls(
             name=name,
@@ -278,13 +312,12 @@ class MCPServer(ToolSource):
 
         @contextlib.asynccontextmanager
         async def connect() -> AsyncIterator[Any]:
-            mcp = sdk()
             httpx2 = import_sdk("httpx2")
             transport = import_sdk("mcp.client.streamable_http")
             timeouts = httpx2.Timeout(_HTTP_TIMEOUT, read=_HTTP_READ_TIMEOUT)
             async with httpx2.AsyncClient(headers=sent, timeout=timeouts) as http:
                 stream = transport.streamable_http_client(url, http_client=http)
-                async with mcp.Client(stream, cache=None) as client:
+                async with open_client(stream) as client:
                     yield client
 
         return cls(
@@ -459,6 +492,7 @@ def tool(server: MCPServer, link: _Link, mcp_name: str, shown: Mapping[str, Any]
         input_schema=copy.deepcopy(dict(shown["input_schema"])),
         timeout=server.timeout,
         untrusted=server.untrusted,
+        foreign_schema=True,
     )
 
 

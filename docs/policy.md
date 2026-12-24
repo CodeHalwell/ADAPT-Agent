@@ -359,7 +359,9 @@ under the default fail-closed setting.
 In a [harness](harness.md) run the gate passes the run itself as `state`, so a
 tool rule can read `state['tool_call_count']`, or `state['tainted']` to be
 stricter once the run has read untrusted content: see
-[taint tracking](harness.md#taint-tracking).
+[taint tracking](harness.md#taint-tracking). For a rule about every tool, name
+`tool` and nothing more: `tool and state['tool_call_count'] >= 10`. Without it the
+rule would only be checked against the run's input, when the count is still 0.
 
 ---
 

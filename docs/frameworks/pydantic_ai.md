@@ -638,6 +638,7 @@ with one or more metrics:
 ```python
 from adapt_agent.optimization import (
     EvaluationHarness, GoldenDataset, LLMJudge, OptimizableAgent, exact_match,
+    extract_output_text,
 )
 
 data = GoldenDataset.from_list([
@@ -649,6 +650,7 @@ judge = LLMJudge(my_completion_fn)             # any (prompt, system=None) -> st
 harness = EvaluationHarness(
     metrics=[exact_match(), judge.as_metric("quality")],
     primary_metric="quality",                  # which metric optimizers chase
+    output_extractor=extract_output_text,      # grade the answer, not the AgentRunResult
     failure_threshold=1.0,                     # rows below this count as "failures"
 )
 ```
@@ -688,7 +690,7 @@ reward-hack-resistant signal.
 ```python
 from adapt_agent.optimization import CoordinateAscentOptimizer, make_default_optimizer
 
-target = OptimizableAgent.from_agent(agent, runner=lambda q: agent.run_sync(q).output)
+target = OptimizableAgent.from_agent(agent)
 result = CoordinateAscentOptimizer(harness, judge=judge, seed=0).optimize(target, data)
 
 print(result.improvement, result.best_config)  # winning config, applied in place
@@ -696,9 +698,10 @@ for tip in result.recommendations:             # advisory new tools/skills (judg
     print(tip)
 ```
 
-`OptimizableAgent.from_agent` wants a `runner` that maps an input string to a
-clean output string -- for Pydantic AI, `lambda q: agent.run_sync(q).output` (so
-the harness compares text, not an `AgentRunResult`).
+`from_agent` calls `run_sync` itself. The harness grades the output of each
+`AgentRunResult` and reads the tokens and tool calls from the rest of it. A
+`runner` of yours that returns only `.output` leaves those out, so a
+[tool-call check](../evals.md#trajectory-tool-call-evals) on it is an error.
 
 ### YAML config path
 

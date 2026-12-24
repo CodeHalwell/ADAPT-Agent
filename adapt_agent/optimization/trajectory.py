@@ -24,16 +24,20 @@ Expectations a metric reads from the row:
 Every metric also takes its expectations as factory arguments, which win over
 the row. A row that declares nothing a metric needs is an *error* for that row
 (recorded by the harness), never a silent pass: a trajectory check with no
-expectation would otherwise report 1.0 for every run.
+expectation would otherwise report 1.0 for every run. So is a result that does
+not say which tools were called, such as plain text: read as "no calls", it
+would pass :func:`no_forbidden_tools` whatever the agent did.
 
 How the harness feeds them: an
 :class:`~adapt_agent.optimization.evaluation.EvaluationHarness` keeps the *raw*
 result of each run (before ``output_extractor`` flattens it to text) and these
 metrics recover the trajectory from it, so they compose with text metrics and
 with the per-row :func:`~adapt_agent.optimization.metrics.checks` dispatcher
-(``"check": "tool_sequence"``). Called directly, they accept a raw framework
-result, a :class:`Trajectory`, or the custom-agent dict form
-``{"output": ..., "tool_calls": [...]}``.
+(``"check": "tool_sequence"``). A runner that returns text itself, as
+:func:`~adapt_agent.optimization.runners.framework_runner` does, leaves the
+result it took the text from in an :class:`AgentRun`. Called directly, they
+accept a raw framework result, a :class:`Trajectory`, or the custom-agent dict
+form ``{"output": ..., "tool_calls": [...]}``.
 
 :func:`tools_offered` reads the same ``expected_tools``, against what the model
 could have called rather than what it did. Only a harness run records that, so
@@ -43,12 +47,25 @@ it measures nothing on any other result.
 from __future__ import annotations
 
 import contextvars
+import dataclasses
 import fnmatch
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from functools import cached_property
 from typing import Any
 
-from .extractors import ToolCall, Trajectory, extract_trajectory, is_harness_result
+from .extractors import (
+    ToolCall,
+    Trajectory,
+    extract_trajectory,
+    extract_usage,
+    get,
+    is_harness_result,
+    is_scalar,
+    is_sequence,
+    merge_usage,
+    read_trajectory,
+)
 from .metrics import (
     Metric,
     MetricNotApplicable,
@@ -57,55 +74,309 @@ from .metrics import (
     register_metric,
 )
 
-#: The raw result of the row being scored; a ContextVar, so concurrent rows each see their own.
-_RAW_OUTPUT: contextvars.ContextVar[Any] = contextvars.ContextVar("adapt_eval_raw_output")
-_TRAJECTORY_CACHE: contextvars.ContextVar[dict[int, Trajectory]] = contextvars.ContextVar(
-    "adapt_eval_trajectory_cache"
+_SEQUENCE_MODES = ("exact", "in_order", "any_order", "no_extra")
+
+
+# -- what one call to the agent did ---------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class AgentRun:
+    """What one call to an agent returned, and the runs made during that call.
+
+    ``result`` speaks for itself when it can. When it says nothing, because a
+    runner returned only the text, the tool calls, tokens and cost are those of
+    the runs ``inside`` it. So they are for a workflow, whatever its last step
+    returned: that says nothing about the other steps.
+
+    A step may pass on a result it was given, or add to it, as with a LangGraph
+    state. What it was given counts for the run that made it, so ``new`` is the
+    result without that (``None``: nothing was taken out).
+    """
+
+    result: Any
+    inside: Sequence[AgentRun] = ()
+    is_workflow: bool = False
+    new: Any = None
+
+    @property
+    def own(self) -> Any:
+        """What the result shows of this run itself."""
+        return self.result if self.new is None else self.new
+
+    @cached_property
+    def trajectory(self) -> Trajectory | None:
+        """The tool calls made, in order, or ``None`` when a result does not say."""
+        own = read_trajectory(self.own)
+        if own.incomplete:
+            return None
+        if own.recorded and not self.is_last_of_several:
+            return own.build()
+        if not self.inside:
+            return None
+        parts = [run.trajectory for run in self.inside]
+        known = [part for part in parts if part is not None]
+        return joined(known) if len(known) == len(parts) else None
+
+    def usage(self) -> dict[str, float] | None:
+        """Tokens and cost as the result reports them, else the sum over the runs inside."""
+        own = None if self.is_last_of_several else extract_usage(self.own)
+        if own is not None or not self.inside:
+            return own
+        return summed_usage([run.usage() for run in self.inside])
+
+    @property
+    def is_last_of_several(self) -> bool:
+        """Whether ``result`` was only passed on from one of the runs inside."""
+        return bool(self.inside) and (
+            self.is_workflow or any(run.result is self.result for run in self.inside)
+        )
+
+
+def summed_usage(parts: Sequence[dict[str, float] | None]) -> dict[str, float] | None:
+    """What several runs used together.
+
+    ``cost_usd`` is there only if each of them says what it cost. The sum of the
+    known ones is ``partial_cost_usd`` otherwise: it counts towards a run budget,
+    and nothing takes it for the whole.
+    """
+    total: dict[str, float] = {}
+    for part in parts:
+        merge_usage(total, part or {})
+    if any("cost_usd" not in (part or {}) for part in parts):
+        known = total.pop("cost_usd", 0.0)
+        merge_usage(total, {"partial_cost_usd": known} if known else {})
+    return total or None
+
+
+def joined(parts: Sequence[Trajectory]) -> Trajectory:
+    """Several runs' trajectories as one. The steps are unknown if any run's are."""
+    steps = [part.steps for part in parts]
+    return Trajectory(
+        [call for part in parts for call in part.tool_calls],
+        None if None in steps else sum(step or 0 for step in steps),
+    )
+
+
+# -- what a step's result adds to what it was given -----------------------------
+
+#: Where a result keeps what its run did and used.
+_RUN_PARTS = ("tool_calls", "messages", "events", "usage")
+#: What a result adds when a step only passed on what it was given.
+_NOTHING: dict[str, Any] = {}
+#: How deep a step's input is searched for the messages, calls and usage in it.
+_GIVEN_DEPTH = 8
+#: Whose message comes last in a prompt.
+_ASKERS = frozenset({"user", "human", "system", "developer"})
+
+
+def run_parts(result: Any) -> dict[str, Any]:
+    """The lists of calls and messages in a result, and its usage, by the name each has there."""
+    parts = {name: get(result, name) for name in _RUN_PARTS}
+    history = get(result, "all_messages")
+    if callable(history):  # Pydantic AI
+        with suppress(Exception):
+            parts["messages"] = history()
+    lists = {name: part for name, part in parts.items() if is_sequence(part)}
+    return lists if parts["usage"] is None else {**lists, "usage": parts["usage"]}
+
+
+def held(value: Any) -> dict[int, Any]:
+    """The objects in a step's input that an earlier run may have made, by their ids.
+
+    They are kept with the ids: the id of an object that is gone can be another's.
+    """
+    found: dict[int, Any] = {}
+    layer = [value]
+    for _ in range(_GIVEN_DEPTH):
+        fresh = {id(each): each for each in layer if not is_scalar(each) and id(each) not in found}
+        found.update(fresh)
+        layer = [inner for each in fresh.values() for inner in contents(each)]
+    return found
+
+
+def contents(value: Any) -> list[Any]:
+    """What a list or a mapping holds, or the parts of a result."""
+    if is_sequence(value):
+        return list(value)
+    return list((value if isinstance(value, Mapping) else run_parts(value)).values())
+
+
+def added(result: Any, given: Mapping[int, Any]) -> Any:
+    """``result`` without the messages, calls and usage that its step was ``given``.
+
+    :data:`_NOTHING` if there are no others. The lists are copies, as a later
+    step may add to those of the result.
+    """
+    parts = {"messages": result} if is_sequence(result) else run_parts(result)
+    if not parts or is_harness_result(result):  # which records what it did itself
+        return _NOTHING if id(result) in given else result
+    left = {name: without(part, given) for name, part in parts.items()}
+    if all(part is None for part in left.values()):
+        return _NOTHING
+    if is_sequence(result):
+        return left["messages"]
+    if not isinstance(result, Mapping) and all(map(same_size, left.values(), parts.values())):
+        return result
+    none = {name: {"cost_usd": 0.0} if name == "usage" else [] for name in parts}
+    new = {name: none[name] if part is None else part for name, part in left.items()}
+    return {**(result if isinstance(result, Mapping) else {}), **new}
+
+
+def without(part: Any, given: Mapping[int, Any]) -> Any:
+    """One part of a result without what was ``given``, or ``None`` if it adds nothing to that."""
+    if not is_sequence(part):
+        return None if id(part) in given else part
+    left = [each for each in part if id(each) not in given]
+    return left if left or (not part and id(part) not in given) else None
+
+
+def same_size(left: Any, part: Any) -> bool:
+    return left is part or (is_sequence(left) and len(left) == len(part))
+
+
+def is_prompt(result: Any) -> bool:
+    """Whether a result is messages that end on a question, with no tool call in them."""
+    messages = result if is_sequence(result) else get(result, "messages")
+    if not is_sequence(messages) or not messages:
+        return False
+    role = get(messages[-1], "role") or get(messages[-1], "type")
+    role = getattr(role, "value", role)
+    if not isinstance(role, str) or role not in _ASKERS:
+        return False
+    return not read_trajectory(result).calls
+
+
+def shows_a_run(result: Any) -> bool:
+    """Whether a result has a model's reply, a list of tool calls or usage in it."""
+    try:
+        told = read_trajectory(result)
+    except Exception:  # an object that does not let itself be read: what ran is not known
+        return True
+    return told.recorded or told.incomplete or extract_usage(result) is not None
+
+
+# -- keeping the runs made during a call ----------------------------------------
+
+#: The runs made so far in the call being recorded; ``None`` when nobody is recording.
+_RUNS: contextvars.ContextVar[list[AgentRun] | None] = contextvars.ContextVar(
+    "adapt_eval_runs", default=None
 )
 
-_SEQUENCE_MODES = ("exact", "in_order", "any_order", "no_extra")
+
+@contextmanager
+def recording_runs() -> Iterator[list[AgentRun]]:
+    """Collect the runs that :func:`record_run` makes inside the block, as they finish.
+
+    The list is shared with threads and tasks that copy this context.
+    """
+    runs: list[AgentRun] = []
+    token = _RUNS.set(runs)
+    try:
+        yield runs
+    finally:
+        _RUNS.reset(token)
+
+
+def note_runs(runs: Sequence[AgentRun]) -> None:
+    """Add finished runs to the call being recorded, if one is."""
+    current = _RUNS.get()
+    if current is not None:
+        current.extend(runs)
+
+
+def record_run(run: Callable[[Any], Any], input_data: Any, *, is_agent: bool = True) -> Any:
+    """``run(input_data)``, kept for the harness when one is scoring the call.
+
+    For a runner whose result is about to be reduced to its text: the harness
+    still reads the tool calls, tokens and cost from the result itself. A plain
+    function (``is_agent=False``) is passed over, unless its result shows that a
+    model ran or an agent ran inside it. So is a step that only passes on what
+    it was given.
+    """
+    if _RUNS.get() is None:
+        return run(input_data)
+    given = held(input_data)  # before the call, which may add to it
+    with recording_runs() as inside:
+        result = run(input_data)
+    new = added(result, given)
+    if not is_agent and is_prompt(new):
+        new = _NOTHING  # its replies are earlier ones, or examples
+    passed_on = new is _NOTHING and shows_a_run(result)
+    if inside or shows_a_run(new) or (is_agent and not passed_on):
+        note_runs([AgentRun(result, tuple(inside), new=new)])
+    return result
+
+
+def record_workflow(run: Callable[[Any], Any], input_data: Any) -> Any:
+    """``run(input_data)``, kept as the sum of the runs its steps recorded, if any did."""
+    if _RUNS.get() is None:
+        return run(input_data)
+    with recording_runs() as inside:
+        result = run(input_data)
+    if inside:
+        note_runs([AgentRun(result, tuple(inside), is_workflow=True)])
+    return result
+
+
+#: The run being scored; a ContextVar, so concurrent rows each see their own.
+_SCORED: contextvars.ContextVar[AgentRun | None] = contextvars.ContextVar(
+    "adapt_eval_scored_run", default=None
+)
+
+
+@contextmanager
+def scoring_run(run: AgentRun) -> Iterator[None]:
+    """Make ``run`` the one trajectory metrics read while scoring one row."""
+    token = _SCORED.set(run)
+    try:
+        yield
+    finally:
+        _SCORED.reset(token)
 
 
 @contextmanager
 def scoring_raw_output(raw: Any) -> Iterator[None]:
-    """Make ``raw`` the result trajectory metrics read while scoring one row."""
-    token = _RAW_OUTPUT.set(raw)
-    cache_token = _TRAJECTORY_CACHE.set({})
-    try:
+    """:func:`scoring_run`, for a caller that has only the result."""
+    run = _SCORED.get()
+    if run is None or run.result is not raw:
+        run = AgentRun(raw)
+    with scoring_run(run):
         yield
-    finally:
-        _RAW_OUTPUT.reset(token)
-        _TRAJECTORY_CACHE.reset(cache_token)
 
 
-def trajectory_of(output: Any) -> Trajectory:
-    """The trajectory for ``output``: the row's raw result when scoring in a harness.
+def known_trajectory(output: Any) -> Trajectory:
+    """The trajectory for ``output``: the row's own run when scoring in a harness.
 
-    A :class:`Trajectory` passed in is used as-is. Inside a harness the raw
-    result wins over ``output``, because ``output`` has usually been flattened
-    to text by the time a metric sees it.
+    A :class:`Trajectory` passed in is used as-is. Inside a harness the row's
+    raw result wins over ``output``, because ``output`` has usually been
+    flattened to text by the time a metric sees it.
+
+    Raises:
+        ValueError: The result does not say which tools were called. Reading
+            that as "none" would pass every check that forbids or limits them.
     """
     if isinstance(output, Trajectory):
         return output
-    source = raw_result(output)
-    cache = _TRAJECTORY_CACHE.get(None)
-    if cache is not None:
-        cached = cache.get(id(source))
-        if cached is not None:
-            return cached
-    trajectory = extract_trajectory(source)
-    if cache is not None:
-        cache[id(source)] = trajectory
-    return trajectory
+    run = _SCORED.get() or AgentRun(output)
+    if run.trajectory is None:
+        raise ValueError(
+            f"the agent's result ({type(run.result).__name__}) does not say which tools were "
+            "called. Score one that does: most frameworks' own run result, or {'output': ..., "
+            "'tool_calls': [{'name': ...}]}, with an empty list when there were none"
+        )
+    return run.trajectory
+
+
+def names_of(call: ToolCall) -> tuple[str, ...]:
+    """What a check may call a tool call by: its tool's name, and its type if it has one."""
+    return (call.name,) if call.type is None else (call.name, call.type)
 
 
 def raw_result(output: Any) -> Any:
     """The row's raw result when scoring in a harness, else ``output``."""
-    raw = _RAW_OUTPUT.get(_MISSING)
-    return output if raw is _MISSING else raw
-
-
-_MISSING = object()
+    run = _SCORED.get()
+    return output if run is None else run.result
 
 
 # -- reading expectations ------------------------------------------------------
@@ -211,13 +482,13 @@ def tool_called(name: str | None = None, *, min_times: int = 1) -> Metric:
     """
 
     def fn(output: Any, expected: Any, example: Any = None) -> float:
-        names = trajectory_of(output).tool_names
+        called = [names_of(call) for call in known_trajectory(output).tool_calls]
         if name is not None:
-            return 1.0 if names.count(name) >= min_times else 0.0
+            return 1.0 if sum(name in names for names in called) >= min_times else 0.0
         wanted = [t["name"] for t in read_expected_tools(example, None, "tool_called")]
         if not wanted:
             return 1.0
-        return sum(1 for w in wanted if w in names) / len(wanted)
+        return sum(1 for w in wanted if any(w in names for names in called)) / len(wanted)
 
     return Metric("tool_called", fn, needs_example=True)
 
@@ -304,10 +575,10 @@ def tool_call_args_match(
         wanted = read_expected_tools(example, expected_tools, "tool_call_args_match")
         if not wanted:
             return 1.0
-        calls = list(trajectory_of(output).tool_calls)
+        calls = list(known_trajectory(output).tool_calls)
 
         def ok(spec: dict[str, Any], call: ToolCall) -> bool:
-            return call.name == spec["name"] and args_subset(
+            return spec["name"] in names_of(call) and args_subset(
                 spec["args"], call.arguments, text_check
             )
 
@@ -346,10 +617,10 @@ def tool_sequence(
 
     def fn(output: Any, expected: Any, example: Any = None) -> float:
         wanted = read_expected_tools(example, expected_tools, "tool_sequence")
-        calls = list(trajectory_of(output).tool_calls)
+        calls = list(known_trajectory(output).tool_calls)
 
         def ok(spec: dict[str, Any], call: ToolCall) -> bool:
-            if call.name != spec["name"]:
+            if spec["name"] not in names_of(call):
                 return False
             return not check_args or args_subset(spec["args"], call.arguments, text_check)
 
@@ -379,7 +650,7 @@ def sequence_matches(
         return False
     if mode == "no_extra":
         allowed = {s["name"] for s in wanted}
-        return all(c.name in allowed for c in calls)
+        return all(allowed.intersection(names_of(call)) for call in calls)
     return True
 
 
@@ -401,7 +672,7 @@ def no_forbidden_tools(forbidden: Sequence[str] | None = None) -> Metric:
             )
         if isinstance(patterns, str):
             patterns = [patterns]
-        names = trajectory_of(output).tool_names
+        names = [name for call in known_trajectory(output).tool_calls for name in names_of(call)]
         hit = any(fnmatch.fnmatchcase(n, p) for n in names for p in patterns)
         return 0.0 if hit else 1.0
 
@@ -425,7 +696,7 @@ def tool_call_budget(max_calls: int | None = None, *, max_steps: int | None = No
                 "tool_call_budget: no budget -- pass max_calls/max_steps or declare "
                 "max_tool_calls/max_steps on the row"
             )
-        trajectory = trajectory_of(output)
+        trajectory = known_trajectory(output)
         if calls_cap is not None and len(trajectory.tool_calls) > int(calls_cap):
             return 0.0
         if steps_cap is not None:
@@ -458,9 +729,11 @@ for _name, _factory in TRAJECTORY_METRICS.items():
 
 __all__ = [
     "TRAJECTORY_METRICS",
+    "AgentRun",
     "ToolCall",
     "Trajectory",
     "extract_trajectory",
+    "known_trajectory",
     "no_forbidden_tools",
     "scoring_raw_output",
     "tool_call_args_match",
@@ -468,5 +741,4 @@ __all__ = [
     "tool_called",
     "tool_sequence",
     "tools_offered",
-    "trajectory_of",
 ]

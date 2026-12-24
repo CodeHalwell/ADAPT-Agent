@@ -343,6 +343,9 @@ filterwarnings = [
     # some releases; that is the framework's notice, not a fault in this code.
     "default:\\[EXPERIMENTAL\\]:UserWarning",
 ]
+# A test that hangs says where: after five minutes the stack of every thread is
+# printed. Without it a job that runs into its time limit leaves no clue.
+faulthandler_timeout = 300
 markers = [
     # Tests that assert on wall-clock time. They guard real properties (a
     # detector that is linear, a scan that does not block the event loop) but

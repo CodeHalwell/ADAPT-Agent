@@ -93,8 +93,12 @@ and carries on.
   with no description is refused.
 - `@tool(timeout=, strict=True, parallel_safe=True, read_only=True, untrusted=True, needs_approval=True, deferred=True)`.
   Mark a tool `parallel_safe` or `read_only` only if it just reads, and
-  `untrusted` if it returns what somebody else wrote (web pages, email). Policy
-  rules can then read `state['tainted']`.
+  `untrusted` if it returns what somebody else wrote (web pages, email). A policy
+  rule can then read `state['tainted']`, as in
+  `tool['name'] == 'send_email' and state['tainted']`.
+- A policy rule is checked against tool calls only if its condition names `tool`.
+  For every tool, write `tool and state['tool_call_count'] >= 10`; without
+  `tool and` it sees only the run's input, when the count is 0.
 - `agent.run(..., dry_run=True)` runs the model and the gate but only the
   `read_only` tools. `result.planned` lists the calls that would have run, asked
   for approval or waited (`call.kind`). It shows what the agent would try first,
@@ -194,7 +198,9 @@ def build(tools):
 - `skills=[".claude/skills"]` offers skills through a `load_skill` tool.
 - `MCPServer.stdio(command, args, name="files", tools=[...])` or
   `MCPServer.http(url, name=...)` in `tools=`. Needs `adapt-agent[mcp]`. Its tools are
-  named `mcp__<server>__<tool>`, so `ToolPolicy` globs apply.
+  named `mcp__<server>__<tool>`, so `ToolPolicy` globs apply. A client of your own
+  (`MCPServer(name=..., connect=...)`) needs `validate_tool_results=False`, or a
+  pattern in the server's schema can freeze the process.
 - `DotFetchTools(fetcher, limit=5)` in `tools=` offers each run the few tools of a
   `dotfetch.DotFetch` registry that fit its input, as `dotfetch__<namespace>__<tool>`.
   `DotFetchSkills(fetcher, limit=3)` in `skills=` does the same for skills. Needs
@@ -289,6 +295,9 @@ and `compare` can then hold the trained model to it.
 
 - Everything the model reads and writes goes to Tinker, what the gate withheld
   included.
+- A text that spells out a control token (`<|im_end|>`) reaches the model with a space
+  in it, so that no tool result can end its turn and write another. If you write
+  `render` for another trainer, encode what a message says as plain text.
 - A task that is always or never solved teaches nothing. `collect(agent, tasks,
   reward=, world=, runs=8).summary()` lists those.
 - For another trainer, `SampledPolicy(render, sample, parse)` as the model puts the

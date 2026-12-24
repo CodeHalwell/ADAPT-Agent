@@ -84,7 +84,7 @@ a provider with tool calling. Any other raises `ToolCallingUnsupported`:
 | `MistralProvider` | `mistral` | Chat completions through the `mistralai` package. Reasoning (`thinking` chunks) goes back with its signatures. `effort` is sent as `reasoning_effort`. The SDK can't send a field it doesn't know, so a setting `chat.complete` doesn't take raises `ValueError` before any request. Mistral writes tool-call ids of nine letters and digits and has been known to refuse others, so an id another provider wrote is replaced in the request by one of that form, derived from it. |
 | `CohereProvider` | `cohere` | The v2 chat API through the `cohere` package. Reasoning, the `tool_plan` and citations go back to Cohere as they arrived, and none of them is part of the answer. `strict_tools` is sent only when every tool asks for strict arguments, as Cohere applies it to all of them. A setting `chat` doesn't take goes in the request body. |
 | `BedrockProvider` | `bedrock` | The Converse API, through `boto3`. boto3 has no async client, so `arun()` makes each call on a worker thread. Reasoning blocks go back exactly as they arrived. Besides `max_tokens`, `temperature`, `top_p` and `effort` (sent in `outputConfig`), a setting must be a Converse request field, such as `additionalModelRequestFields` for a model's own parameters; anything else raises `ValueError` before a request is sent. Its tunable settings are `effort` up to `high` for Claude models (Bedrock caps it there unless extended thinking is on), and `temperature` for other models that accept it. |
-| `HuggingFaceProvider` | `huggingface` | Chat completion through `huggingface_hub` (`AsyncInferenceClient` for `arun()`), as far as the model and the inference provider serving it support tools. Each request names its model, so a tuned `<name>.model` is the one that answers. Tools are offered with `tool_choice="auto"`. A call that arrives without an id, or with one already used in the same turn, is given a fresh id. Settings the client does not take go in `extra_body`. |
+| `HuggingFaceProvider` | `huggingface` | Chat completion through `huggingface_hub` (`AsyncInferenceClient` for `arun()`), as far as the model and the inference provider serving it support tools. Each request names its model, so a tuned `<name>.model` is the one that answers. To use your own endpoint, build the provider with its address as the model (`HuggingFaceProvider("https://...")`); an address given any later, by a setting or a tuned config, is refused, as the client would send your token there. Tools are offered with `tool_choice="auto"`. A call that arrives without an id, or with one already used in the same turn, is given a fresh id. Settings the client does not take go in `extra_body`. |
 
 A conversation can move from one provider to another (a session saved with
 one and continued with another, say). Text, tool calls and their results are
@@ -176,6 +176,11 @@ the gate or the tool: the model gets an error naming each bad field, but never
 its value, and can try again. A tool is given its own copy of the arguments, so
 editing them leaves the call as the model made it and the gate passed it.
 
+The check may take a second; a call that needs longer is refused. The one thing
+that limit cannot stop is a `pattern` in a schema of your own, which Python's
+`re` runs on text the model wrote. Keep a repeat out of a repeat:
+`^(\w+\s?)+$` can take hours over forty characters.
+
 **Results** that are not strings are sent as JSON. An exception from a tool is
 reported to the model as `Tool 'name' failed: ExceptionType`, without its
 message, which could carry a secret. `max_tool_result_chars=` cuts long results
@@ -227,11 +232,18 @@ policy = PolicyEnforcer()
 policy.add_rule(
     "tool_budget",
     "No more than ten tool calls in one run",
-    "state['tool_call_count'] >= 10",
+    "tool and state['tool_call_count'] >= 10",
     action="block",
 )
 gate = GovernanceGate(policy_enforcer=policy)
 ```
+
+**A rule about tool calls has to name `tool`**, as this one does to cover them
+all. Only a [tool-scoped rule](policy.md#tool-scoped-rules-and-check_tool) is
+checked against tool calls. One that reads `state` alone is checked against the
+text that comes into a run, nearly always before the first turn, when no tool has
+been called and nothing untrusted has been read. The harness logs a warning for a
+rule that looks at `turn`, the calls or the taint without naming `tool`.
 
 ### Approvals
 
@@ -2406,6 +2418,11 @@ agent = Agent(
   its URI, and a result the server marks as an error starts with
   `[the MCP tool reported an error]`. A failed request is reported like any
   tool failure, by its exception's class.
+- **No pattern of a server's is run.** A regular expression can take hours over
+  a few dozen characters and cannot be interrupted, so one in a server's schema
+  could freeze the whole process, whatever its time limits. A `pattern` for the
+  arguments is left to the server, which has to check them anyway, and a result
+  is not checked against the tool's output schema.
 - **A server that cannot be reached** (or will not list its tools) raises
   `MCPServerError` before the first model call.
 - `MCPServer.stdio(command, args, env, cwd=...)` passes the server the
@@ -2413,7 +2430,9 @@ agent = Agent(
   `PATH` and `HOME`), not the rest of yours. `timeout=` bounds each call.
   `MCPServer(name=..., connect=...)` connects any other way: `connect` returns
   an async context manager that yields a connected client, such as an
-  `mcp.Client`.
+  `mcp.Client`. Make that with `validate_tool_results=False` (MCP SDK 2.4 or
+  later), or the SDK checks each result against the tool's output schema,
+  patterns included.
 
 `await server.list_tools(gate=agent.gate)` connects, lists and screens exactly
 as a run does, then disconnects, and returns the tools a run would be offered.
@@ -3506,7 +3525,7 @@ search never keeps one that is only cheaper. `objective="cost"` turns that
 round. A change is kept when both hold:
 
 - its runs cost less than the best agent's so far, over the same rows;
-- the paired test shows that its score is not worse than the untuned agent's by
+- a paired test shows that its score is not worse than the untuned agent's by
   more than `margin` (0.02 by default), at the same `alpha`.
 
 ```python
@@ -3537,10 +3556,10 @@ agent = Agent(
         [Route("quick", "A question about opening hours.", model="small")],
     ),
 )
-questions = [f"{ask} {day}?" for ask in ("When do you open on", "Will it be busy on")
-             for day in ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")]
-rows = [{"input": question, "expected": "We open at 9."} for question in questions]
-report = agent.optimize(rows, metrics=["exact_match"], objective="cost", margin=0.02)
+questions = [f"{ask} day {day} of term?" for ask in ("When do you open on", "Will it be busy on")
+             for day in range(1, 36)]
+rows = [{"input": question, "expected": "We open at 9."} for question in questions]  # 70 of them
+report = agent.optimize(rows, metrics=["exact_match"], objective="cost", margin=0.1)
 print(report.best_config)  # {'desk.router.min_confidence': 0.6}
 print(f"{report.result.baseline_cost:.4f} -> {report.result.best_cost:.4f}")  # 0.0045 -> 0.0025
 ```
@@ -3548,9 +3567,14 @@ print(f"{report.result.baseline_cost:.4f} -> {report.result.best_cost:.4f}")  # 
 The loss is always measured against the untuned agent, so small losses cannot
 add up from one kept change to the next. The scores in the report show what the
 change did to the answers. Every model needs a known price, or `optimize`
-raises `ValueError` before any run. With few rows, the test can miss a loss
-that is rare but large; [the optimisation
-guide](optimization.md#optimising-for-cost) says how many rows would show it.
+raises `ValueError` before any run.
+
+**A small margin takes many rows.** A cheaper model that gets one question in
+fifty wrong looks perfect on ten. The search above compares 34 settings, and its
+best needs 62 rows to be shown within 0.1 of the untuned agent, or 323 to be
+shown within 0.02. With too few, `optimize` warns before it runs anything, and
+keeps nothing that merely looks cheaper. [The optimisation
+guide](optimization.md#optimising-for-cost) has the figures.
 
 ### Loading a tuned config
 
@@ -3564,9 +3588,9 @@ through `load_tuned_config(path, agent=...)`, and keeps it as
   `UserWarning` naming them, because together they make a combination that
   was never measured. Run with `-W error::UserWarning` to refuse it instead.
 - **Applying is strict.** A key that names none of the agent's parameters (a
-  misspelt one, a parameter renamed since, another agent's), or a value
-  outside a parameter's bounds, raises `ConfigApplyError`, nothing is
-  written, and the agent is not built.
+  misspelt one, a parameter renamed since, another agent's), a value
+  outside a parameter's bounds, or a web address in place of a model name
+  raises `ConfigApplyError`, nothing is written, and the agent is not built.
 - A tuned model under a cost [budget](#budgets) needs a known price, as the
   agent's own model does, and so does a sub-agent's
   (`<name>.agent.<child>.model`).

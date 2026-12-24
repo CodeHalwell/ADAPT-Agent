@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import random
+import re
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from enum import Enum
@@ -40,6 +41,18 @@ class ParameterKind(str, Enum):  # noqa: UP042 - preserve the public string repr
     ROUTING = "routing"  # orchestrator routing / handoff / topology knobs
     TOOL = "tool"  # framework tools / functions allow-lists and selection
     SKILL = "skill"  # named skills / plugins (e.g. Semantic-Kernel skills)
+
+
+_WEB_ADDRESS = re.compile(r"https?://", re.IGNORECASE)
+
+
+def holds_address(value: Any) -> bool:
+    """Whether ``value`` is text with a web address in it.
+
+    Such a value is no model name: ``huggingface_hub`` and LiteLLM read it as
+    the server to ask, and send it the messages and, in some cases, the API key.
+    """
+    return isinstance(value, str) and _WEB_ADDRESS.search(value) is not None
 
 
 def detach(value: Any) -> Any:
@@ -208,12 +221,39 @@ class Parameter:
         skills the candidates are a *search space*: proposers legitimately
         write values outside them (an LLM-rewritten prompt, a tool subset).
         The value the parameter currently holds is always allowed.
+
+        A model that declares no candidates takes any name, but no web address
+        (see :meth:`address_violation`).
         """
         if self.bounds is not None:
             return self._bounds_violation(value, self.bounds)
         if self.candidates and self.kind in _CLOSED_CHOICE_KINDS:
             return self._choice_violation(value, self.candidates)
-        return None
+        return self.address_violation(value)
+
+    def address_violation(self, value: Any) -> str | None:
+        """Why ``value`` may not be this parameter's model if it is a web address, or ``None``.
+
+        Some clients send the request, and in some cases the API key, to a
+        model that is an address. So a config may name a model, but only the
+        code may name a server: as one of the ``candidates``, or as the value
+        the parameter already holds.
+        """
+        if self.kind is not ParameterKind.MODEL or not holds_address(value):
+            return None
+        if any(same(value, option) for option in self.candidates or ()) or self._holds(value):
+            return None
+        return (
+            f"{short(value)} is a web address, not a model name; requests, and the API key with "
+            "them, could go there. Name the server in the agent's code instead"
+        )
+
+    def _holds(self, value: Any) -> bool:
+        """Whether ``value`` is what the parameter reads as now."""
+        try:
+            return same(value, self.read())
+        except Exception:
+            return False
 
     def _bounds_violation(self, value: Any, bounds: tuple[float, float]) -> str | None:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -224,13 +264,8 @@ class Parameter:
         return None
 
     def _choice_violation(self, value: Any, candidates: list[Any]) -> str | None:
-        if any(same(value, option) for option in candidates):
+        if any(same(value, option) for option in candidates) or self._holds(value):
             return None
-        try:
-            if same(value, self.read()):
-                return None
-        except Exception:
-            pass
         return f"{short(value)} is not one of the declared candidates {candidates!r}"
 
     def enumerate_candidates(self, *, numeric_points: int = 5) -> list[Any]:
@@ -376,27 +411,26 @@ class SearchSpace:
         """
         return {name: detach(param.read()) for name, param in self._params.items()}
 
-    def check(self, config: dict[str, Any]) -> ConfigApplyError | None:
+    def check(self, config: dict[str, Any], *, strict: bool = True) -> ConfigApplyError | None:
         """Validate ``config`` against this space without writing anything.
 
-        Returns the :class:`~adapt_agent.exceptions.ConfigApplyError` a strict
-        :meth:`apply` would raise, or ``None`` when the config applies cleanly.
+        Returns the :class:`~adapt_agent.exceptions.ConfigApplyError` that
+        :meth:`apply` would raise with the same ``strict``, or ``None`` when
+        the config applies cleanly.
         """
-        unknown = [name for name in config if name not in self._params]
-        read_only = [
-            name for name in config if name in self._params and not self._params[name].optimizable
-        ]
-        out_of_bounds: dict[str, Any] = {}
-        details: list[str] = []
-        for name, value in config.items():
-            param = self._params.get(name)
-            if param is None or not param.optimizable:
-                continue
-            problem = param.violation(value)
-            if problem is not None:
-                out_of_bounds[name] = value
-                details.append(f"{name}: {problem}")
-        if not (unknown or read_only or out_of_bounds):
+        unknown: list[str] = []
+        read_only: list[str] = []
+        if strict:
+            unknown = [name for name in config if name not in self._params]
+            read_only = [
+                name
+                for name in config
+                if name in self._params and not self._params[name].optimizable
+            ]
+        refused = self._refused(
+            config, Parameter.violation if strict else Parameter.address_violation
+        )
+        if not (unknown or read_only or refused):
             return None
         parts: list[str] = []
         if unknown:
@@ -404,13 +438,26 @@ class SearchSpace:
             parts.append(f"unknown parameter(s) {sorted(unknown)!r} (this agent has: {known})")
         if read_only:
             parts.append(f"read-only parameter(s) {sorted(read_only)!r}")
-        parts.extend(details)
+        parts.extend(f"{name}: {problem}" for name, problem in refused.items())
         return ConfigApplyError(
             "Cannot apply configuration: " + "; ".join(parts) + ". Nothing was written.",
             unknown=unknown,
             read_only=read_only,
-            out_of_bounds=out_of_bounds,
+            out_of_bounds={name: config[name] for name in refused},
         )
+
+    def _refused(
+        self, config: dict[str, Any], check: Callable[[Parameter, Any], str | None]
+    ) -> dict[str, str]:
+        """Why ``check`` refuses a value of ``config``, by parameter name."""
+        refused: dict[str, str] = {}
+        for name, value in config.items():
+            param = self._params.get(name)
+            if param is not None and param.optimizable:
+                problem = check(param, value)
+                if problem is not None:
+                    refused[name] = problem
+        return refused
 
     def apply(self, config: dict[str, Any], *, strict: bool = True) -> None:
         """Write a (partial) configuration onto the live components.
@@ -425,7 +472,9 @@ class SearchSpace:
                 upgrade then fails at load time instead of silently running the
                 untuned agent. ``False`` restores the lenient behaviour: such
                 keys are skipped and bounds are not checked (for applying one
-                config to a deliberately smaller agent).
+                config to a deliberately smaller agent). A web address given
+                as a model is refused either way (see
+                :meth:`Parameter.address_violation`).
 
         Raises:
             ConfigApplyError: See ``strict``.
@@ -433,10 +482,9 @@ class SearchSpace:
                 parameters already written by this call are rolled back first,
                 so a failed apply leaves the agent as it found it.
         """
-        if strict:
-            problem = self.check(config)
-            if problem is not None:
-                raise problem
+        problem = self.check(config, strict=strict)
+        if problem is not None:
+            raise problem
         previous: dict[str, Any] = {}
         for name, value in config.items():
             param = self._params.get(name)

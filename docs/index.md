@@ -46,6 +46,7 @@ guardrails and the measurements built in.
 | Train an open model inside that agent | [Training a Model](training.md) (experimental) |
 | Add guardrails to an agent | [Governance Quick Start](governance-quickstart.md) |
 | Know what the guardrails do *not* catch | [Security Model](security.md) |
+| See the research behind the rules, and where they fall short | [Principles and Evidence](principles.md) |
 
 ---
 
