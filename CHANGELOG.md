@@ -69,6 +69,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   metric that reads `example.inputs` to see what the agent did to an object in it
   now finds that object untouched: have the agent return it, or give it through
   `world=`.
+- **`numeric_close` reads some answers differently** (see *Fixed*), so a score can
+  move both ways. A sign before a currency counts, `3/4` is 0.75 (a typed `8/10`
+  still matches 8 as well), and `$4 million` as a reference no longer matches a
+  plain 4.
 
 ### Added
 
@@ -121,6 +125,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   found the answer in its input. Every call now gets its own copy, and so does a
   second try. What cannot be copied, such as an open connection, is still passed on
   as it is.
+- **`numeric_close` could score the wrong number.** It took the first one after the
+  last `total`, `result` or `=`, so "The total for the 3 items is $42" counted as 3,
+  and it read "-$42" as 42, "0,125" as 125 and "1.5 million" as 1.5. It now takes the
+  number that the answer gives, at its
+  [full value](docs/evals.md#which-number-numeric_close-reads). Of 4,204 correct
+  answers by three models to maths questions, 70 failed before and 2 do now.
 - **A constraint on a metric that failed on every row was met.** The baseline's 0.0
   is an error default, and nothing falls below it. The search now refuses to start.
 - **A tool call could hide behind an earlier one.** Some servers number the calls of

@@ -27,6 +27,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from .extractors import dataclass_to_dict, extract_output_text, model_to_dict, parse_json
+from .number_reading import answer_in, numbers_in, plain
 from .retry import note_declared_fallback
 
 #: A bare metric: ``(output, expected)``, or ``(output, expected, example)`` in a :class:`Metric`.
@@ -886,17 +887,20 @@ def numeric_close(
 ) -> Metric:
     """1.0 iff a number in the output is within tolerance of expected's.
 
-    Numbers are read in the forms models write them: ``42``, ``-3.5``, ``.5``,
-    ``1e3``, ``1,000`` (thousands separator) and ``3,14`` (decimal comma),
-    including full-width and other Unicode digits.
+    Numbers are read in the forms models write them, at their full value: ``42``,
+    ``-$3.50``, ``.5``, ``1e3``, ``6.02 × 10²³``, ``1/2``, ``1.5 million``, ``1,000`` and
+    ``1 000 000`` (thousands separators) and ``3,14`` (decimal comma), including
+    full-width and other Unicode digits. A digit in a name or a unit (``CO2``,
+    ``m²``) is no number of its own.
 
     Args:
         tolerance: Absolute bound (or relative, with ``relative=True``).
         relative: Scale ``tolerance`` by ``|expected|``.
         which: Which number in the *output* is the answer. ``"auto"`` (the
-            default) takes the number after the last answer marker (``answer``,
-            ``result``, ``total``, ``=``) when there is one, else the last
-            number -- so ``"Step 1: the answer is 42"`` reads 42, not 1.
+            default) takes the one that goes with the last answer marker:
+            ``answer`` if the text has it, else ``result``, ``total``, ``final``
+            or ``=``. In ``"The total for the 3 items is $42"`` that is the number
+            after the ``is``. Without a marker it takes the last number.
             ``"first"`` and ``"last"`` do what they say (``"first"`` was the
             only behaviour before 0.6); ``"any"`` passes if any number matches
             (lenient -- an output listing many numbers can pass by accident).
@@ -1287,107 +1291,34 @@ def get_metric(name: str) -> Metric:
 
 # -- low-level helpers --------------------------------------------------------
 
-#: A number in prose; a sign glued to a word or digit (``2024-01-05``) is not a sign.
-_NUMBER_RE = re.compile(
-    r"(?<![\w.])[-+−]?(?:\d+(?:[.,]\d+)*|[.,]\d+)(?:[eE][-+]?\d+)?|\d+(?:[.,]\d+)*"
-)
-
-#: Words after which the next number is the answer (``which="auto"``).
-_ANSWER_MARKER = re.compile(r"(?:answer|result|total|final|=|≈|is\s*:)", re.IGNORECASE)
-
-
-def parse_number(token: str) -> float | None:
-    """Resolve one regex match into a float, deciding what each separator means.
-
-    A comma followed by exactly three digits is a thousands separator
-    (``1,000``); otherwise, with no dot present, it is a decimal comma
-    (``3,14``). With both present, whichever comes last is the decimal mark
-    (``1,000.5`` and ``1.000,5``).
-    """
-    t = token.replace("−", "-")
-    match = re.match(r"^(.*?)([eE][-+]?\d+)?$", t)
-    if match is None:  # pragma: no cover - the pattern always matches
-        return None
-    mantissa, exponent = match.group(1), match.group(2) or ""
-    sign = ""
-    if mantissa[:1] in "+-":
-        sign, mantissa = mantissa[0], mantissa[1:]
-    digits = resolve_separators(mantissa)
-    if digits is None:
-        return None
-    try:
-        return float(sign + digits + exponent)
-    except ValueError:
-        return None
-
-
-def resolve_separators(mantissa: str) -> str | None:
-    """``mantissa`` with thousands separators dropped and a ``.`` decimal mark, else ``None``."""
-    has_dot, has_comma = "." in mantissa, "," in mantissa
-    if has_dot and has_comma:
-        if mantissa.rfind(",") > mantissa.rfind("."):
-            return mantissa.replace(".", "").replace(",", ".")
-        return mantissa.replace(",", "")
-    if has_comma:
-        groups = mantissa.split(",")
-        if is_thousands(groups):
-            return "".join(groups)
-        if len(groups) == 2:
-            return groups[0] + "." + groups[1]
-        return None
-    if mantissa.count(".") > 1:
-        groups = mantissa.split(".")
-        return "".join(groups) if is_thousands(groups) else None  # 1.000.000
-    return mantissa
-
-
-def is_thousands(groups: list[str]) -> bool:
-    """Whether separated groups read as thousands: a leading group, then threes."""
-    return len(groups) > 1 and all(len(g) == 3 for g in groups[1:]) and bool(groups[0])
-
-
-def numbers_in(text: str) -> list[tuple[int, float]]:
-    found: list[tuple[int, float]] = []
-    for match in _NUMBER_RE.finditer(text):
-        value = parse_number(match.group(0))
-        if value is not None and math.isfinite(value):
-            found.append((match.start(), value))
-    return found
-
 
 def extract_number(value: Any) -> float | None:
-    """The reference number: the value itself, or the first number in its text."""
+    """The reference number: the value itself, or the one its text gives, else its first."""
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
         return float(value)
-    numbers = numbers_in(unicodedata.normalize("NFKC", to_text(value)))
-    return numbers[0][1] if numbers else None
+    number = answer_in(to_text(value), otherwise=0)
+    return None if number is None else number.value
 
 
 def output_numbers(value: Any, which: str) -> list[float]:
-    """The candidate answer number(s) in an output, per ``which``."""
+    """What the answer number(s) in an output are worth, per ``which``.
+
+    ``1.5 million`` is 1,500,000, and also 1.5 for a reference that counts in millions.
+    """
     if isinstance(value, bool):
         return []
     if isinstance(value, (int, float)):
         return [float(value)] if math.isfinite(float(value)) else []
-    text = unicodedata.normalize("NFKC", to_text(value))
-    numbers = numbers_in(text)
-    if not numbers:
-        return []
-    if which == "any":
-        return [n for _, n in numbers]
-    if which == "first":
-        return [numbers[0][1]]
-    if which == "last":
-        return [numbers[-1][1]]
-    markers = list(_ANSWER_MARKER.finditer(text))
-    if markers:
-        cut = markers[-1].end()
-        after = [n for pos, n in numbers if pos >= cut]
-        if after:
-            return [after[0]]
-    return [numbers[-1][1]]
+    if which == "auto":
+        answer = answer_in(to_text(value))
+        numbers = [] if answer is None else [answer]
+    else:
+        numbers = numbers_in(plain(to_text(value)))
+        if which != "any":
+            numbers = numbers[:1] if which == "first" else numbers[-1:]
+    return [worth for number in numbers for worth in (number.value, number.bare)]
 
 
 def as_mapping(value: Any) -> dict[str, Any] | None:

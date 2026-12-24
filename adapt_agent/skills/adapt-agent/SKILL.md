@@ -265,7 +265,7 @@ one fall back to `exact_match`.
 | `exact_match` | output equals expected after NFKC / case / whitespace normalisation; punctuation stripped at token **edges** only (`-5` ≠ `5`) |
 | `contains` | expected appears on **word boundaries** |
 | `regex_match` | output matches the expected value as a regex (empty pattern = row error) |
-| `numeric_close` | the *answer* number (after the last `answer`/`result`/`=` marker, else the last number) is within tolerance |
+| `numeric_close` | the *answer* number (the one the last `answer`/`result`/`total`/`=` gives, else the last number) is within tolerance |
 | `token_f1`, `jaccard`, `levenshtein_ratio` | continuous similarity scores |
 | `json_subset` | every key/value of the expected dict appears in the output, recursively and type-strict |
 | `tool_called`, `tool_call_args_match`, `tool_sequence`, `no_forbidden_tools`, `tool_call_budget` | **trajectory**: what tools the agent called, in what order, with what arguments |

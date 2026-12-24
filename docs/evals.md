@@ -76,7 +76,7 @@ Every check maps `(output, expected)` to a score in `[0, 1]`; most are binary.
 | `exact_match` | output equals expected after normalisation: NFKC, case-folding, whitespace, and *edge* punctuation (`"Paris."` = `"paris"`, but `-5` ≠ `5`) |
 | `contains` | expected appears in the output **on word boundaries** (`"no"` is not found in `"know"`) |
 | `regex_match` | output matches the expected regex (or a fixed `pattern=`); row-supplied patterns are screened for catastrophic backtracking |
-| `numeric_close` | the answer number in the output is within `tolerance` of expected's (`relative=True` for a relative bound); see below for which number |
+| `numeric_close` | the number the output gives as its answer is within `tolerance` of expected's (`relative=True` for a relative bound); see [which number](#which-number-numeric_close-reads) |
 | `token_f1` | token-overlap F1 (SQuAD-style, continuous; Japanese/Chinese/Thai tokenised per character) |
 | `jaccard` | token-set Jaccard similarity (continuous) |
 | `json_subset` | fraction of expected keys matched, **recursively** (nested dicts as subsets; `True` ≠ `1`); fenced or embedded JSON is parsed |
@@ -94,7 +94,7 @@ Each old behaviour is still one option away.
 | --- | --- | --- |
 | `exact_match` | punctuation stripped only from token edges; NFKC + case-folding | every symbol erased, so `-5` = `5`, `<=` = `>=`, `C++` = `C`, `$100` = `100%` (`exact_match(punctuation="all")`) |
 | `contains` | word-boundary match | substring (`contains(word_boundary=False)`; also the default with `normalize=False`) |
-| `numeric_close` | `which="auto"`: the number after the last answer marker (`answer`, `result`, `total`, `final`, `=`, `≈`, `is:`), else the last number; reads `.5`, `1e3`, `1,000`, `3,14`, Unicode digits | the first number (`numeric_close(which="first")`); `"any"` passes if any number matches |
+| `numeric_close` | `which="auto"`: [the number the answer gives](#which-number-numeric_close-reads), at its full value | the first number (`numeric_close(which="first")`); `"any"` passes if any number matches |
 | `regex_match` | a row with no pattern (`expected` empty/`None`) is an **error**, not a pass; row patterns over 512 characters or with nested quantifiers/alternation under a quantifier (`(a+)+`, `(a\|aa)+`) are refused | the empty pattern matched everything (1.0); `(a+)+$` could hang the run |
 | `json_subset` | recursive subset, strict bool/int, fenced/embedded JSON parsed | flat equality per key (`json_subset(strict_types=False)` for loose types) |
 | any metric | a NaN / infinite score is an **error for that row** (`report.n_metric_errors`, `result.metric_errors`) | NaN was clamped to **1.0** |
@@ -152,6 +152,27 @@ report = evaluate_agent(
     primary_metric="contains",
 )
 ```
+
+### Which number `numeric_close` reads
+
+An answer often has more numbers than the one it gives. `which="auto"` looks for
+the last `\boxed{}`, then the last `answer`, then the last `result`, `total`,
+`final` or `=`, and takes the number that belongs to it:
+
+| Output | Read as |
+| --- | --- |
+| `The total for the 3 items is $42.50.` | 42.5 |
+| `We sold a total of 42 units in 2023.` | 42 |
+| `The answer is 42, as 6 × 7 = 42 and 42 / 6 = 7.` | 42 |
+| `-$1.5 million` | -1,500,000, or -1.5 for a reference that counts in millions |
+| `10^6`, `6.02 × 10²³`, `1 000 000`, `0,125`, `2 1/2` | the full value: a million, 6.02e23, a million, 0.125, 2.5 |
+| `8/10 tests passed` | 0.8, or 8 |
+| `There are 42 apples in 3 baskets.` | 3 |
+
+In the last one nothing marks the answer, so the last number counts, right or
+wrong. If your agent answers in free text, have it end with `Answer: <number>`.
+The reference is read the same way, but without a marker its first number counts.
+Formulas are not worked out: `2 - π` is read as 2.
 
 ## Per-row checks
 

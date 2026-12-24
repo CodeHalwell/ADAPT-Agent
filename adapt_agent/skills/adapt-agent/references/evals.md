@@ -107,7 +107,7 @@ Each maps `(output, expected)` to `[0, 1]`.
 | `exact_match` | equality after NFKC + case-folding + whitespace, with punctuation stripped **at token edges only** (`"Paris."` = `"paris"`, but `-5` ≠ `5`) | `normalize=True`, `punctuation="edge"` |
 | `contains` | expected appears **on word boundaries** (`"no"` is not in `"know"`) | `normalize=True`, `word_boundary=None` |
 | `regex_match` | output matches a regex (the row's expected value, or a fixed one). An empty pattern is a **row error**; patterns over 512 chars or with nested quantifiers are refused | `pattern=None`, `flags=re.IGNORECASE` |
-| `numeric_close` | the *answer* number in the output (after the last `answer` / `result` / `total` / `=` marker, else the last number) within tolerance | `tolerance=1e-6`, `relative=False`, `which="auto"` |
+| `numeric_close` | the *answer* number in the output within tolerance: the one that the last `answer`, else the last `result` / `total` / `=`, gives (`The total for the 3 items is $42` → 42), else the last number, so have a free-text agent end with `Answer: <number>` | `tolerance=1e-6`, `relative=False`, `which="auto"` |
 | `token_f1` | SQuAD-style token-overlap F1 (CJK / Thai per character) | — |
 | `jaccard` | token-set Jaccard similarity | — |
 | `json_subset` | **recursive** fraction of expected keys matched; `True` ≠ `1`; fenced / embedded JSON is parsed | `strict_types=True` |
