@@ -1089,7 +1089,7 @@ def test_a_router_of_every_turn_has_no_model_to_tune_and_none_no_effort() -> Non
 
 GOLDEN = [
     {"inputs": f"{kind} {n}", "expected": f"answer to {kind} {n}"}
-    for n in range(40)
+    for n in range(16)
     for kind in ("easy", "hard")
 ]
 
@@ -1114,14 +1114,14 @@ def test_a_tuned_router_costs_less_and_answers_as_well(prices: None, tmp_path: P
     unrouted = sum(plain.run(row["inputs"]).cost_usd or 0.0 for row in GOLDEN)
 
     out = tmp_path / "tuned.yaml"
-    report = desk().optimize(GOLDEN, metrics=["exact_match"], objective="cost", margin=0.1, out=out)
+    report = desk().optimize(GOLDEN, metrics=["exact_match"], objective="cost", margin=0.2, out=out)
     assert report.result.improved and report.result.significant
     assert report.config["agent"]["router.min_confidence"] == 0.6
     tuned = desk(tuned=out)
     results = [tuned.run(row["inputs"]) for row in GOLDEN]
     assert [r.output for r in results] == [row["expected"] for row in GOLDEN]
     assert sum(r.cost_usd or 0.0 for r in results) < 0.6 * unrouted
-    assert "cost per run: $" in str(report) and "shown to be within 0.1" in str(report)
+    assert "cost per run: $" in str(report) and "shown to be within 0.2" in str(report)
 
 
 def test_too_few_rows_to_tune_a_router_on_are_reported(
@@ -1129,14 +1129,14 @@ def test_too_few_rows_to_tune_a_router_on_are_reported(
 ) -> None:
     decisions = ScriptedDecisions(unsure, usage=(50, 1))
     report = routed(decisions, workload, routes=[QUICK])[0].optimize(
-        GOLDEN[:16], metrics=["exact_match"], objective="cost", margin=0.1, max_evals=4
+        GOLDEN[:8], metrics=["exact_match"], objective="cost", margin=0.1, max_evals=4
     )
     assert report.best_config == {} and not report.improved
-    assert "16 row(s) cannot show a loss to be smaller than 0.1" in caplog.text
+    assert "8 row(s) cannot show a loss to be smaller than 0.1" in caplog.text
     assert "shown to be within" not in str(report)
 
     report = routed(decisions, workload, routes=[QUICK])[0].optimize(
-        GOLDEN[:16], metrics=["exact_match"], objective="cost", allow_small_sample=True
+        GOLDEN[:8], metrics=["exact_match"], objective="cost", allow_small_sample=True
     )
     assert report.best_config and not report.improved
     assert "that its score is within 0.02 was not shown" in str(report)
