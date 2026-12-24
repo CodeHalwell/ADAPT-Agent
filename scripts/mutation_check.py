@@ -189,6 +189,7 @@ _TESTS_OPTIMIZER_GATE = tests(
     "optimize_optimizers", "optimizer_significance", "cli_optimize", "optimization"
 )
 _TESTS_AGENT_RUNS = tests("agent_runs")
+_TESTS_DATASET_KEPT = tests("dataset_kept_as_it_was")
 _TESTS_JUDGE = tests("judge_reply_time", "optimize_judge")
 _TESTS_JUDGE_QUOTATIONS = tests("judge_quotations")
 _TESTS_LONG_MARKS = tests("long_mark_runs")
@@ -5109,6 +5110,46 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_MAF,
     ),
     # --------------------------------------------------- optimizer and evals
+    Mutant(
+        "opt-agent-given-the-row",
+        "adapt_agent/optimization/evaluation.py",
+        '"""One call to the agent, within ``timeout`` when one is set."""\n        payload = own_copy(payload)\n',
+        '"""One call to the agent, within ``timeout`` when one is set."""\n',
+        "an agent cannot write its answer into the dataset",
+        tests=_TESTS_DATASET_KEPT,
+    ),
+    Mutant(
+        "opt-async-agent-given-the-row",
+        "adapt_agent/optimization/evaluation.py",
+        '"""One awaited call to the agent, within ``timeout`` when one is set."""\n        payload = own_copy(payload)\n',
+        '"""One awaited call to the agent, within ``timeout`` when one is set."""\n',
+        "nor can an async agent",
+        tests=_TESTS_DATASET_KEPT,
+    ),
+    Mutant(
+        "opt-copy-half-made",
+        "adapt_agent/optimization/evaluation.py",
+        "        while len(copies) > before:  # what a copy that failed has left behind\n            copies.popitem()\n",
+        "",
+        "an object that cannot be copied is passed on itself, each time it is met",
+        tests=_TESTS_DATASET_KEPT,
+    ),
+    Mutant(
+        "opt-copy-in-circles",
+        "adapt_agent/optimization/evaluation.py",
+        "    if id(value) in copies:\n        return copies[id(value)]\n",
+        "",
+        "a payload that holds itself is copied once",
+        tests=_TESTS_DATASET_KEPT,
+    ),
+    Mutant(
+        "opt-copy-too-deep",
+        "adapt_agent/optimization/evaluation.py",
+        "except RecursionError:  # nested too deep to walk",
+        "except ZeroDivisionError:",
+        "a payload nested too deep to copy still reaches the agent",
+        tests=_TESTS_DATASET_KEPT,
+    ),
     Mutant(
         "opt-agent-failure-transient",
         "adapt_agent/optimization/evaluation.py",

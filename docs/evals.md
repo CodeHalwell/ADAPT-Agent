@@ -57,7 +57,9 @@ calls only on the rows that ask for one (see [LLM-as-judge](#llm-as-judge)).
 2. **Runs the agent** -- discovers the framework run method (`run_sync` /
    `invoke` / `kickoff` / `run` / `execute` or a bare callable), awaits
    coroutines and drains async streams, and adapts plain-string inputs for
-   LangGraph message-state graphs automatically.
+   LangGraph message-state graphs automatically. Every call gets its own copy of
+   the row's input, so an agent that adds its reply to the messages it was given
+   leaves the dataset as it was.
 3. **Extracts the output** -- unwraps framework-native results (a Pydantic AI
    `AgentRunResult`, a LangGraph state dict, a Microsoft `AgentResponse`,
    Google ADK events, ...) to the final response text so checks compare

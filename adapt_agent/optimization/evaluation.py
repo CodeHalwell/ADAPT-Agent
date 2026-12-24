@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import copy
 import logging
 import math
 import re
@@ -317,6 +318,44 @@ def call_with_timeout(
     if "error" in box:
         raise box["error"]
     return box.get("value")
+
+
+def own_copy(payload: Any) -> Any:
+    """``payload`` for one call to the agent, which may change what it is given.
+
+    An agent that adds its answer to the messages it got would otherwise write
+    it into the dataset, where the next agent finds it. What cannot be copied (an
+    open file, a lock) is passed on as it is, and what stands beside it in a dict
+    or a list is copied all the same.
+    """
+    try:
+        return copied(payload, {})
+    except RecursionError:  # nested too deep to walk
+        return payload
+
+
+def copied(value: Any, copies: dict[int, Any]) -> Any:
+    """``value``, copied as far as that goes. ``copies`` holds what is done, by id, as in ``deepcopy``."""
+    if value is None or isinstance(value, (str, int, float)):
+        return value
+    if id(value) in copies:
+        return copies[id(value)]
+    if type(value) is dict:
+        mapping = copies[id(value)] = {}
+        mapping.update((key, copied(item, copies)) for key, item in value.items())
+        return mapping
+    if type(value) is list:
+        items = copies[id(value)] = []
+        items.extend(copied(item, copies) for item in value)
+        return items
+    before = len(copies)
+    try:
+        return copy.deepcopy(value, copies)
+    except Exception:
+        while len(copies) > before:  # what a copy that failed has left behind
+            copies.popitem()
+        copies[id(value)] = value
+        return value
 
 
 def row_id(example: Example) -> str | None:
@@ -1317,6 +1356,7 @@ class EvaluationHarness:
 
     def _call_agent(self, runner: Callable[[Any], Any], payload: Any) -> AgentRun:
         """One call to the agent, within ``timeout`` when one is set."""
+        payload = own_copy(payload)
         timeout = getattr(self, "timeout", None)
         with recording_runs() as inside:
             if timeout is None:
@@ -1328,6 +1368,7 @@ class EvaluationHarness:
 
     async def _acall_agent(self, runner: Callable[[Any], Awaitable[Any]], payload: Any) -> AgentRun:
         """One awaited call to the agent, within ``timeout`` when one is set."""
+        payload = own_copy(payload)
         timeout = getattr(self, "timeout", None)
         with recording_runs() as inside:
             if timeout is None:

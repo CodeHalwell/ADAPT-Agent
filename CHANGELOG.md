@@ -65,6 +65,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gives none of its own, one whose object and rating line disagree, and a score
   given as a sentence. A verdict cache on disk may still hold a grade read the old
   way: if your judge replies in free text, delete the file.
+- **An agent under evaluation gets a copy of each row's input** (see *Fixed*). A
+  metric that reads `example.inputs` to see what the agent did to an object in it
+  now finds that object untouched: have the agent return it, or give it through
+  `world=`.
 
 ### Added
 
@@ -111,6 +115,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `harness.evaluate(framework_runner(agent), data)` lost the calls of any agent, and
   so did the steps of an `AgentWorkflow`. All of them now score the calls, tokens and
   cost of the agent's own result. The text they score has not changed.
+- **An agent's answers could end up in the golden dataset.** An agent that adds its
+  reply to the messages it was given, as many chat loops do, wrote it into the row.
+  The next agent scored on that dataset, or the next candidate of a tuning run,
+  found the answer in its input. Every call now gets its own copy, and so does a
+  second try. What cannot be copied, such as an open connection, is still passed on
+  as it is.
 - **A constraint on a metric that failed on every row was met.** The baseline's 0.0
   is an error default, and nothing falls below it. The search now refuses to start.
 - **A tool call could hide behind an earlier one.** Some servers number the calls of
