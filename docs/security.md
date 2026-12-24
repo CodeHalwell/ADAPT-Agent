@@ -848,6 +848,7 @@ defense.get_detected_attacks(attack_type="prompt_injection", limit=10)
 | The gate's time budget is read inside one string, between views, rules, patterns and chunks | `security._deadline`; `tests/test_security_deadline.py` |
 | With no length cap, text that grows more than four times when normalized is refused | `security._text.expansion_limit`, `nfkc_length_exceeds` |
 | A classifier that never returns cannot hold up the verdict, process exit or loop shutdown | `AdversarialDefense._call_within` (daemon threads, bounded count) |
+| A text the detector fails on is blocked, and the run goes on | `scan_error`; `GovernanceGate._analyze` |
 | `check_tool_call` never raises; a name that is not a string, a name with invisible characters (with a `ToolPolicy`) or a handler that raises `SecurityBlockedError` blocks | `tool:invalid_name`, `policy:error` |
 | A trusted role exempts its own words only, by position | `GovernanceGate._texts_to_scan` |
 | The length cap holds for the text as normalized, not only as written | `AdversarialDefense._too_long`, `Firewall._decide` |

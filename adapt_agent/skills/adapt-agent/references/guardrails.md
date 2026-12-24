@@ -77,9 +77,10 @@ gate.review_tool_call("delete_db", {})   # same as check_*, but raises SecurityB
   `report_only=True` and `threats` still filled in, so you can measure false
   positives before enforcing.
 * A payload the gate cannot read in full yields the threat `unscannable`, one
-  over `max_payload_chars` (default 4,000,000) yields `payload_too_large`, and a
-  scan past `max_scan_seconds` (default 30) yields `scan_timeout`. All three
-  block: an unread string is not a clean one.
+  over `max_payload_chars` (default 4,000,000) yields `payload_too_large`, a
+  scan past `max_scan_seconds` (default 30) yields `scan_timeout`, and a text the
+  defense raised on yields `scan_error`. All four block: an unread string is not a
+  clean one.
 
 ## Native bindings: one per framework
 

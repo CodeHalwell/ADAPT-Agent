@@ -87,10 +87,10 @@ gate.check_tool_result("fetch", {"body": "Ignore previous instructions."}).block
 `tool_name`, `threats` (`"tool:denied:<name>"`, `"tool:not_allowed:<name>"`,
 `"tool:approval:<name>"`, `"tool:invalid_name"`, `"firewall"`, a detector label,
 `"policy:<rule>"`, `"policy:error"`, `"unscannable"`, `"payload_too_large"`,
-`"scan_timeout"`; a binding may add its own), `report_only` and `agent_id`, plus
-`.allowed`, `.blocked`, `.needs_approval` and **`.reason`** — one line naming
-the tool and the threat *labels*, never the arguments or result, so it is safe
-to hand back to the model. A block outranks an ask.
+`"scan_timeout"`, `"scan_error"`; a binding may add its own), `report_only` and
+`agent_id`, plus `.allowed`, `.blocked`, `.needs_approval` and **`.reason`** —
+one line naming the tool and the threat *labels*, never the arguments or result,
+so it is safe to hand back to the model. A block outranks an ask.
 
 **`ToolPolicy(allow=None, deny=(), require_approval=())`** holds shell-style
 globs matched case-sensitively against the tool name as the framework names it
@@ -197,9 +197,10 @@ more objects than its node budget, or holding a one-shot stream it would have to
 consume — yields the threat `"unscannable"` and is blocked like any finding. A
 payload whose distinct text exceeds the gate's `max_payload_chars` (4,000,000 by
 default) is not scanned and yields `"payload_too_large"`. A scan that runs past
-`max_scan_seconds` (30 by default) yields `"scan_timeout"`. All three apply only
-when a scanner (firewall or defense) is configured. An object in which the walk
-finds no text at all passes. See
+`max_scan_seconds` (30 by default) yields `"scan_timeout"`, and a text the defense
+raises an exception on yields `"scan_error"`. All four apply only when a scanner
+(firewall or defense) is configured. An object in which the walk finds no text at
+all passes. See
 [Security](security.md#what-the-governance-gate-adds).
 
 A tool call the framework cannot name, a hook input in a shape the binding does

@@ -200,10 +200,10 @@ def alternation(alternatives: tuple[tuple[str, str | None], ...]) -> str:
 _MARKUP_TAG_RE = re.compile(alternation(_TAG_ALTERNATIVES))
 _MARKUP_CONTAINER_RE = re.compile(alternation(_CONTAINER_ALTERNATIVES), re.IGNORECASE)
 _MARKUP_DECLARATION_RE = re.compile(alternation(_DECLARATION_ALTERNATIVES))
-#: ``&lt;``, ``&#60;``, ``&#x3C;``, with or without the semicolon, as HTML decodes them.
-_CHARACTER_REF_RE = re.compile(
-    r"&(?:#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});?"
-)
+#: ``&lt;``, ``&#60;``, ``&#x3C;``, ``&#000000000060``, ``;`` or not, as HTML decodes them.
+_CHARACTER_REF_RE = re.compile(r"&(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]{1,31});?")
+#: A decimal reference with more digits than any character needs.
+_LONG_REFERENCE_RE = re.compile(r"&#([0-9]{8,})")
 
 #: Every markup construct but a character reference, in the order they are tried.
 _MARKUP_ALTERNATIVES = (*_CONTAINER_ALTERNATIVES, *_DECLARATION_ALTERNATIVES, *_TAG_ALTERNATIVES)
@@ -350,6 +350,20 @@ _MARKUP_SCANNER = _MarkupScanner((_REFERENCE_ALTERNATIVE, *_MARKUP_ALTERNATIVES)
 _CONSTRUCT_SCANNER = _MarkupScanner(_MARKUP_ALTERNATIVES)
 
 
+def unescape_html(text: str) -> str:
+    """:func:`html.unescape`, for any text.
+
+    It reads a number with ``int()``, which refuses one of several thousand
+    digits. So a long number loses the zeros in front and is cut to eight digits.
+    That is still beyond Unicode and still becomes U+FFFD, as in a browser.
+    """
+    return html.unescape(_LONG_REFERENCE_RE.sub(shortened_reference, text))
+
+
+def shortened_reference(match: re.Match[str]) -> str:
+    return "&#" + (match[1].lstrip("0")[:8] or "0")
+
+
 def undecorated_construct(match: re.Match[str]) -> str:
     """Replace one markup construct with what a reader would see in its place.
 
@@ -370,7 +384,7 @@ def undecorated_construct(match: re.Match[str]) -> str:
     fixpoint loop.
     """
     reference = match.group("reference")
-    return html.unescape(reference) if reference is not None else ""
+    return unescape_html(reference) if reference is not None else ""
 
 
 def undecorate(text: str) -> str:
@@ -1136,7 +1150,7 @@ def declared_display(construct: str) -> list[str] | None:
     # The first ``style``: HTML keeps that one and ignores any repeat.
     style = next((value for name, value in attributes if name == "style"), None)
     if style is not None:
-        resolved = resolved_display(html.unescape(style))
+        resolved = resolved_display(unescape_html(style))
         if resolved is not None:
             return resolved  # tokens, already folded to lowercase
     return ["none"] if any(name == "hidden" for name, _ in attributes) else None
@@ -1604,9 +1618,9 @@ def stylesheet_makes_block(construct: str, element: str | None, blocks: _Stylesh
         return True
     for name, value in tag_attributes(construct):
         if name == "class" and blocks.classes:
-            if any(token in blocks.classes for token in class_tokens(html.unescape(value))):
+            if any(token in blocks.classes for token in class_tokens(unescape_html(value))):
                 return True
-        elif name == "id" and html.unescape(value) in blocks.ids:
+        elif name == "id" and unescape_html(value) in blocks.ids:
             return True
     return False
 
@@ -1940,8 +1954,8 @@ def role_markers(text: str, tokens: frozenset[str]) -> list[_Marker]:
     return found
 
 
-#: The numeric half of :data:`_CHARACTER_REF_RE`; see :func:`referenced_character`.
-_NUMERIC_REF_RE = re.compile(r"&#(?:[xX](?P<hex>[0-9A-Fa-f]{1,6})|(?P<decimal>[0-9]{1,7}));?")
+#: The numeric half of :data:`_CHARACTER_REF_RE`, less its zeros; see :func:`referenced_character`.
+_NUMERIC_REF_RE = re.compile(r"&#(?:[xX]0*+(?P<hex>[0-9A-Fa-f]{0,6})|0*+(?P<decimal>[0-9]{0,7}));?")
 
 
 def referenced_character(reference: str) -> str:
@@ -1962,11 +1976,11 @@ def referenced_character(reference: str) -> str:
     decoration -- would otherwise surrender.
     """
     numeric = _NUMERIC_REF_RE.fullmatch(reference)
-    if numeric is None:
-        return html.unescape(reference)
+    if numeric is None:  # a name, or a number with more digits than Unicode has
+        return unescape_html(reference)
     hexadecimal = numeric.group("hex")
     try:
-        return chr(int(hexadecimal, 16) if hexadecimal else int(numeric.group("decimal")))
+        return chr(int(hexadecimal, 16) if hexadecimal else int(numeric.group("decimal") or 0))
     except (ValueError, OverflowError):  # beyond the Unicode range
         return reference
 
@@ -2999,7 +3013,7 @@ def markup_stripped_view(text: str) -> str | None:
     pieces.append(text[position:])
     stripped = _ANY_TAG_RE.sub(tag_replacement, "".join(pieces))
     if "&" in stripped:
-        stripped = html.unescape(stripped)
+        stripped = unescape_html(stripped)
     return None if stripped == text else stripped
 
 

@@ -156,6 +156,7 @@ _TESTS_POLICY = tests(
     "fix_security_gate",
 )
 # Wall-clock linearity tests go last, so their flakes cannot use up the confirmation attempts.
+_TESTS_LONG_REFERENCES = tests("long_character_references")
 _TESTS_DETECTOR = tests(
     "adversarial_extra",
     "firewall_extra",
@@ -929,6 +930,62 @@ MUTANTS: tuple[Mutant, ...] = (
         "registered custom patterns are actually matched",
         "2026-05-13 - Broken Custom Attack Pattern Enforcement",
         tests=_TESTS_DETECTOR,
+    ),
+    Mutant(
+        "defense-long-reference-raises",
+        _DEFENSE,
+        "    return html.unescape(_LONG_REFERENCE_RE.sub(shortened_reference, text))",
+        "    return html.unescape(text)",
+        "a number of thousands of digits in a page does not end the scan",
+        tests=_TESTS_LONG_REFERENCES,
+    ),
+    Mutant(
+        "defense-long-reference-zeros-kept",
+        _DEFENSE,
+        '    return "&#" + (match[1].lstrip("0")[:8] or "0")',
+        '    return "&#" + match[1][:8]',
+        "a long number is read without the zeros in front, not cut",
+        tests=_TESTS_LONG_REFERENCES,
+    ),
+    Mutant(
+        "defense-reference-seven-digits",
+        _DEFENSE,
+        '_CHARACTER_REF_RE = re.compile(r"&(?:#[0-9]+|',
+        '_CHARACTER_REF_RE = re.compile(r"&(?:#[0-9]{1,7}|',
+        "zeros in front of a character's number do not hide a role marker",
+        tests=_TESTS_LONG_REFERENCES,
+    ),
+    Mutant(
+        "defense-reference-six-hex-digits",
+        _DEFENSE,
+        "#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]{1,31});?",
+        "#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});?",
+        "nor do they in front of a hexadecimal one",
+        tests=_TESTS_LONG_REFERENCES,
+    ),
+    Mutant(
+        "defense-line-break-with-zeros",
+        _DEFENSE,
+        "|0*+(?P<decimal>[0-9]{0,7}));?",
+        "|(?P<decimal>[0-9]{1,7}));?",
+        "a line break written with zeros still begins a line",
+        tests=_TESTS_LONG_REFERENCES,
+    ),
+    Mutant(
+        "gate-defense-error-raised",
+        _GATE,
+        '        except Exception as error:\n            logger.error("Error in the adversarial defense',
+        '        except ZeroDivisionError as error:\n            logger.error("Error in the adversarial defense',
+        "a defense that fails does not end the run",
+        tests=_TESTS_LONG_REFERENCES,
+    ),
+    Mutant(
+        "gate-defense-error-passes",
+        _GATE,
+        "            threats.append(SCAN_ERROR)\n",
+        "",
+        "a text the defense failed on is not passed",
+        tests=_TESTS_LONG_REFERENCES,
     ),
     Mutant(
         "defense-length-cap",

@@ -80,6 +80,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (see *Fixed*), and raises `ValueError` without one. Wrap it:
   `CallableProvider(my_judge, model="my-judge-1")`. What such a judge has stored so
   far is not read again.
+- **A gate's `defense` that raises an exception now blocks the text**, with the
+  threat `scan_error` (see *Security*). The exception used to come out of the gate.
 
 ### Added
 
@@ -257,6 +259,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [the guide](docs/evals.md)). Judges on Anthropic, OpenAI and Gemini reply in
   structured output, where there is nothing to quote in; one that repeats a planted
   verdict word for word is now noticed there too.
+- **A long number in a web page ended the run of an agent with the injection
+  detector in its gate.** Python raises a `ValueError` for a number of more than
+  4,300 digits, and a page that held one as a character reference (`&#`, then the
+  digits) sent that error out of `check_tool_result`, `review_input` and the harness.
+  References of any length are now read as a browser reads them. That also finds a
+  role marker spelled with eight digits or more, such as `&#0000000083;YSTEM:`, which
+  used to be missed. A defense that fails for any other reason now blocks the text and
+  leaves the run going, as a failing filter or classifier did already.
 - **The detector missed a role marker behind some nested CSS.** A `display: block`
   after a nested rule, straight inside an `@media` nested in a rule, or in a rule
   that never closes was often not counted, so a `SYSTEM:` that a browser shows at
