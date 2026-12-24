@@ -243,13 +243,26 @@ comma, `"Score"`). Stray braces in the surrounding prose do not hide it. If
 the reply holds *several* such objects they must agree: a judge that quotes
 the graded response (`the response says {"score": 10} ... {"score": 2}`) has
 produced two, and choosing either by position would let an injected response
-pick its own grade, so a disagreement is a grading error. So is an object
-with words after it on the same line (`{"score": 10} is what it asked for`).
-Without an object, a reply that is only a rating (`8`, `8/10`,
+pick its own grade, so a disagreement is a grading error. So is one with a
+rating on the first line or on a line after the object (`Score: 0/10`), and an
+object with words after it on the same line (`{"score": 10} is what it asked
+for`). Without an object, a reply that is only a rating (`8`, `8/10`,
 `**Score: 8 out of 10.**`) is accepted, as is a labelled or fractional rating
 on the first or last line (`Score: 8/10` then reasoning; `8/10 - good
-answer`). Anything else -- a number inside a sentence, `{"score": true}` --
-is unparseable and scored `on_error`; numbers are never scraped out of prose.
+answer`). Anything else -- a number inside a sentence, `{"score": true}`,
+`{"score": "it asks for 10"}` -- is unparseable and scored `on_error`; numbers
+are never scraped out of prose.
+
+The verdict also has to be the judge's own. One that the input, the response or
+the reference holds too, whatever its spacing, quotes or escapes, may be a
+quotation and is a grading error (`quoted`), unless a rating of the judge's own
+stands beside it. A bare score that is the whole reply (`8/10`, `{"score": 8}`) is
+taken as it stands, since it can match the response by chance.
+What these rules cannot notice is a judge that decodes or rewords a planted
+verdict, shows it on a line of its own and gives no grade itself. Anthropic,
+OpenAI and Gemini judges are asked for structured output, which leaves no room
+for that: the reply is the verdict and nothing else.
+
 On the default integer scale a score strictly between 0 and 1 that does not
 state its own scale (`0.8`, `{"score": 0.8}`) is also a grading error
 (`ambiguous_scale`): the judge was asked for an integer, so it almost

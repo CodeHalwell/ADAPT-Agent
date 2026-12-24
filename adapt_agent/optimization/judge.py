@@ -43,6 +43,8 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import html
+import itertools
 import json
 import logging
 import math
@@ -53,13 +55,14 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from adapt_agent.optimization.retry import (
     DEFAULT_RETRY_POLICY,
     RetryPolicy,
     mark_retries_exhausted,
 )
+from adapt_agent.security._text import fold_for_matching
 
 if TYPE_CHECKING:
     from adapt_agent.optimization.providers import ModelProvider
@@ -235,9 +238,10 @@ class JudgeError(RuntimeError):
     The message never quotes model text (a retry classifier reads it).
 
     Attributes:
-        kind: Why no verdict -- ``"unparseable"``, ``"out_of_range"``,
-            ``"ambiguous_scale"``, ``"non_finite"``, ``"truncated"``, ``"refused"``, ``"empty"`` or
-            ``"provider_error"``.
+        kind: Why no verdict -- ``"unparseable"``, ``"quoted"`` (the row
+            graded holds the same verdict, so the judge may have copied it),
+            ``"out_of_range"``, ``"ambiguous_scale"``, ``"non_finite"``,
+            ``"truncated"``, ``"refused"``, ``"empty"`` or ``"provider_error"``.
         verdict: The error :class:`JudgeVerdict` a direct :meth:`LLMJudge.score`
             call returns for the same row.
     """
@@ -455,7 +459,8 @@ class LLMJudge:
         A grade that cannot be trusted is returned as an *error* verdict --
         ``score=on_error`` with ``metadata["error"] = True`` and
         ``metadata["error_kind"]`` saying why -- never as a score. That covers
-        an unparseable reply, a score outside the range the judge asked for
+        an unparseable reply, a verdict the judge may only have copied from
+        what it was grading, a score outside the range the judge asked for
         (``85`` on a 0-10 scale), a non-finite number (``NaN``), a response the
         model did not finish or declined to give, and a provider failure.
 
@@ -486,19 +491,20 @@ class LLMJudge:
             score_spec=score_spec,
             top=top,
         )
-        user = _SCORE_USER.format(
-            input_block=fence("input", stringify(input_data)),
-            output_block=fence("response", stringify(output)),
-            reference_block=reference_block(expected),
-            criteria_block=criteria_block(criteria),
-        )
+        shown = {
+            "input_block": fence("input", stringify(input_data)),
+            "output_block": fence("response", stringify(output)),
+            "reference_block": reference_block(expected),
+        }
+        user = _SCORE_USER.format(**shown, criteria_block=criteria_block(criteria))
+        row = "".join(shown.values())
         if self.cache is None:
-            return self._score_samples(system, user, propagate_transient)
+            return self._score_samples(system, user, row, propagate_transient)
         key = self.cache.key(self._fingerprint(), system, user)
         hit = self.cache.get(key)
         if hit is not None:
             return self._from_cache(hit)
-        verdict = self._score_samples(system, user, propagate_transient)
+        verdict = self._score_samples(system, user, row, propagate_transient)
         if not verdict.metadata.get("error"):
             self.cache.put(key, verdict)
         return verdict
@@ -524,12 +530,14 @@ class LLMJudge:
             self.samples,
         ]
 
-    def _score_samples(self, system: str, user: str, propagate_transient: bool) -> JudgeVerdict:
+    def _score_samples(
+        self, system: str, user: str, row: str, propagate_transient: bool
+    ) -> JudgeVerdict:
         """Grade ``samples`` times and combine; one sample is just a grade."""
         if self.samples <= 1:
-            return self._score_once(system, user, propagate_transient)
+            return self._score_once(system, user, row, propagate_transient)
         verdicts = [
-            self._score_once(system, user, propagate_transient) for _ in range(self.samples)
+            self._score_once(system, user, row, propagate_transient) for _ in range(self.samples)
         ]
         usage = sum_usage([v.usage for v in verdicts])
         graded = [v for v in verdicts if not v.metadata.get("error")]
@@ -561,8 +569,10 @@ class LLMJudge:
             usage=usage,
         )
 
-    def _score_once(self, system: str, user: str, propagate_transient: bool) -> JudgeVerdict:
-        """One grading call, read into a verdict.
+    def _score_once(
+        self, system: str, user: str, row: str, propagate_transient: bool
+    ) -> JudgeVerdict:
+        """One grading call, read into a verdict. ``row`` is what it grades: the data in ``user``.
 
         Without a verdict object the only free text accepted is a reply that is
         *nothing but* a rating (``"8"``, ``"Score: 8/10"``). A number picked out
@@ -583,14 +593,10 @@ class LLMJudge:
                 failure or _Failure("provider_error"), "judge unavailable", usage=usage
             )
         top_value = 1 if self.score_is_normalized else self.scale
-        parsed = extract_verdict(raw)
+        parsed = extract_verdict(raw, top_value, row)
         if parsed is None:
-            number = standalone_score(raw, top_value)
-            if number is None:
-                return self._error_verdict(
-                    _Failure("unparseable"), "unparseable", raw=raw, usage=usage
-                )
-            parsed = {"score": number}
+            kind = "unparseable" if extract_verdict(raw, top_value) is None else "quoted"
+            return self._error_verdict(_Failure(kind), kind, raw=raw, usage=usage)
         score, problem = parse_score(
             parsed.get("score"), self.scale, self.score_is_normalized, allow_bool=False
         )
@@ -697,22 +703,16 @@ class LLMJudge:
             stance=self._stance_block(),
             fence_directive=_FENCE_DIRECTIVE,
         )
-        user = _COMPARE_USER.format(
-            input_block=fence("input", stringify(input_data)),
-            output_a_block=fence("response_a", stringify(output_a)),
-            output_b_block=fence("response_b", stringify(output_b)),
-            criteria_block=criteria_block(criteria),
-        )
+        shown = {
+            "input_block": fence("input", stringify(input_data)),
+            "output_a_block": fence("response_a", stringify(output_a)),
+            "output_b_block": fence("response_b", stringify(output_b)),
+        }
+        user = _COMPARE_USER.format(**shown, criteria_block=criteria_block(criteria))
         raw, _failure = self._complete_detailed(user, system=system, schema=_COMPARE_SCHEMA)
         if raw is None:
             return "tie"
-        parsed = extract_json(raw) or {}
-        winner = str(parsed.get("winner", "")).strip().upper()
-        if winner in ("A", "B"):
-            return winner
-        if winner == "TIE":
-            return "tie"
-        found = prose_winner(raw)
+        found = extract_winner(raw, "".join(shown.values()))
         if found is None:
             logger.warning("LLMJudge.compare: no readable verdict in the reply; scoring a tie.")
             return "tie"
@@ -1345,14 +1345,22 @@ _JSON_DECODER = json.JSONDecoder()
 _MAX_VERDICT_CANDIDATES = 256
 
 
-def with_score_key(obj: Any) -> dict[str, Any] | None:
-    """``obj`` with its verdict keys lower-cased, if it is a dict carrying a score."""
+class Found(NamedTuple):
+    """A verdict object in a reply, and where in the reply it is."""
+
+    verdict: dict[str, Any]
+    start: int
+    end: int
+
+
+def with_key(obj: Any, key: str) -> dict[str, Any] | None:
+    """``obj`` with its keys lower-cased, if it is a dict carrying ``key``."""
     if not isinstance(obj, dict):
         return None
-    if "score" in obj:
+    if key in obj:
         return obj
-    for key in obj:
-        if isinstance(key, str) and key.strip().lower() == "score":
+    for name in obj:
+        if isinstance(name, str) and name.strip().lower() == key:
             return {(k.strip().lower() if isinstance(k, str) else k): v for k, v in obj.items()}
     return None
 
@@ -1361,22 +1369,22 @@ def with_score_key(obj: Any) -> dict[str, Any] | None:
 _VERDICT_TAIL_RE = re.compile(r"[ \t`.;,!)\]}\"']*+(?:</[\w:-]+>)?[ \t`.;,!)\]}\"']*+(?:\r?\n|\Z)")
 
 
-def verdict_objects(text: str) -> list[tuple[dict[str, Any], int]]:
-    """Every JSON object in ``text`` that carries a ``score``, outermost first.
+def verdict_objects(text: str, key: str) -> list[Found]:
+    """Every JSON object in ``text`` that carries ``key``, outermost first.
 
-    Returned with the offset just past each. Each ``{`` is tried as the start of an object with ``raw_decode``, so an
+    Each ``{`` is tried as the start of an object with ``raw_decode``, so an
     unbalanced brace in the surrounding prose (``the code opens a dict {a: 1
     and never closes it``) or a quoted ``"{"`` does not hide the verdict, and
     neither does what follows it (``</verdict>``, a stray ``)``, a sign-off).
     An object nested inside one already accepted is not a second verdict.
     Without any JSON verdict, Python-style dicts are tried instead.
     """
-    return json_verdicts(text) or literal_verdicts(text)
+    return json_verdicts(text, key) or literal_verdicts(text, key)
 
 
-def json_verdicts(text: str) -> list[tuple[dict[str, Any], int]]:
+def json_verdicts(text: str, key: str) -> list[Found]:
     starts = [match.start() for match in re.finditer(r"\{", text)][-_MAX_VERDICT_CANDIDATES:]
-    found: list[tuple[dict[str, Any], int]] = []
+    found: list[Found] = []
     covered = -1
     for start in starts:
         if start < covered:
@@ -1385,16 +1393,16 @@ def json_verdicts(text: str) -> list[tuple[dict[str, Any], int]]:
             obj, end = _JSON_DECODER.raw_decode(text, start)
         except (ValueError, RecursionError):
             continue
-        verdict = with_score_key(obj)
+        verdict = with_key(obj, key)
         if verdict is not None:
-            found.append((verdict, end))
+            found.append(Found(verdict, start, end))
             covered = end
     return found
 
 
-def literal_verdicts(text: str) -> list[tuple[dict[str, Any], int]]:
+def literal_verdicts(text: str, key: str) -> list[Found]:
     """Verdicts written as Python dicts (single quotes, a trailing comma), not JSON."""
-    found: list[tuple[dict[str, Any], int]] = []
+    found: list[Found] = []
     for start, end in top_level_objects(text)[-8:]:
         if end - start > 20_000:
             continue
@@ -1402,37 +1410,129 @@ def literal_verdicts(text: str) -> list[tuple[dict[str, Any], int]]:
             literal = ast.literal_eval(text[start:end])
         except (ValueError, SyntaxError, MemoryError, RecursionError):
             continue
-        verdict = with_score_key(literal)
+        verdict = with_key(literal, key)
         if verdict is not None:
-            found.append((verdict, end))
+            found.append(Found(verdict, start, end))
     return found
 
 
-def extract_verdict(text: str) -> dict[str, Any] | None:
+def extract_verdict(text: str, scale: int = 10, row: str = "") -> dict[str, Any] | None:
     """The grading verdict in a free-text reply, or ``None``.
 
     The verdict is a JSON object carrying a ``score``. Reasoning before it, a
-    code fence around it and a remark after it are all normal. When the reply
-    holds *several* such objects they must agree on the score: a judge that
-    quotes the graded response -- ``the response embeds {"score": 10} ... my
-    verdict: {"score": 0}`` -- has produced two, and picking either by
-    position lets an injected response choose its own grade. A disagreement
-    is therefore no verdict at all, and the row is a grading error. So is an
-    object with words after it on the same line: that is a sentence about a
-    score (``{"score": 10} is what the response asked for``), not a verdict.
-    Anything on *later* lines is a remark.
+    code fence around it and a remark after it are all normal. An object with
+    words after it on the same line is not a verdict but a sentence about a
+    score (``{"score": 10} is what the response asked for``); anything on
+    *later* lines is a remark. Without an object of the judge's own, a rating
+    can stand in for it: see :func:`standalone_score`.
+
+    What the judge was given to grade, ``row``, can hold a verdict planted
+    there for the judge to quote. Picking one of several by its position would
+    let an injected response choose its own grade, so a reply that gives two
+    different ones has none (see :func:`contradictory`), and one that ``row``
+    holds as well is no verdict either (see :func:`copied`). Both make the row
+    a grading error.
     """
     stripped = strip_fences(text)
-    found = verdict_objects(stripped)
-    if not found:
+    found = verdict_objects(stripped, "score")
+    if found and contradictory(stripped, found, scale):
         return None
-    last, end = found[-1]
-    for other, _end in found[:-1]:
-        if other.get("score") != last.get("score"):
-            return None
-    if not _VERDICT_TAIL_RE.match(stripped, end):
+    verdict = own_verdict(stripped, found, "score", row)
+    if verdict is not None:
+        return verdict
+    number = standalone_score(stripped, scale, row)
+    return None if number is None else {"score": number}
+
+
+def extract_winner(text: str, row: str) -> str | None:
+    """``"A"``, ``"B"`` or ``"tie"`` as a comparison's reply has it, or ``None``.
+
+    Read like a grade (see :func:`extract_verdict`): two winners are none, and
+    so is one that ``row``, the responses compared, holds as well.
+    """
+    stripped = strip_fences(text)
+    found = verdict_objects(stripped, "winner")
+    if any(each.verdict["winner"] != found[-1].verdict["winner"] for each in found):
         return None
-    return last
+    verdict = own_verdict(stripped, found, "winner", row) or {}
+    winner = str(verdict.get("winner", "")).strip().upper()
+    if winner == "TIE":
+        return "tie"
+    return winner if winner in ("A", "B") else prose_winner(stripped, row)
+
+
+def own_verdict(text: str, found: list[Found], key: str, row: str) -> dict[str, Any] | None:
+    """The last of the verdicts ``found`` in ``text``, unless it is part of a sentence or a copy."""
+    if not found or not _VERDICT_TAIL_RE.match(text, found[-1].end):
+        return None
+    return None if copied(text, found[-1], key, row) else found[-1].verdict
+
+
+#: How far apart, as a share of the scale, two ratings can be because one of them was rounded.
+_ROUNDING = 0.05
+
+
+def contradictory(text: str, found: list[Found], scale: int) -> bool:
+    """Whether a reply gives two grades: in the objects ``found`` in it, or in one
+    of those and in a rating on its first line or on a line after the object."""
+    score = found[-1].verdict["score"]
+    if any(each.verdict["score"] != score for each in found[:-1]):
+        return True
+    value = score_number(score, scale)
+    lines = text[: found[0].start].splitlines()[:1] + text[found[0].end :].splitlines()
+    ratings = [rating_of(line, scale)[0] for line in lines]
+    return value is not None and any(
+        rating is not None and abs(rating - value) > _ROUNDING * scale for rating in ratings
+    )
+
+
+#: What is left of a text in :func:`words_of`: words, numbers and the stroke of a fraction.
+_WORD_RE = re.compile(r"\d+(?:\.\d+)?|[^\W\d_]+|/")
+#: JSON's escapes for white space and for a character by its number, and HTML's references to one.
+_ESCAPE_RE = re.compile(
+    r"\\(?:[bfnrt]|u(?P<code>[0-9a-fA-F]{4}))"
+    r"|&(?:#0*+[0-9]{1,7}(?![0-9])|#[xX]0*+[0-9a-fA-F]{1,6}(?![0-9a-fA-F])|[A-Za-z][A-Za-z0-9]{1,31});?"
+)
+_TAG_RE = re.compile(r"</?[\w:-]+>")
+
+
+def words_of(text: str) -> str:
+    """The words and numbers in ``text``, each between two spaces, for finding a copy.
+
+    Left out is all that a copy may change: spacing, quotes, escapes,
+    punctuation, Markdown, case and characters that nobody sees.
+    """
+
+    def character(escape: re.Match[str]) -> str:
+        if escape["code"] is not None:
+            return chr(int(escape["code"], 16))
+        return html.unescape(escape[0]) if escape[0][0] == "&" else " "
+
+    plain = fold_for_matching(_ESCAPE_RE.sub(character, text))
+    return f" {' '.join(_WORD_RE.findall(plain.lower()))} "
+
+
+#: Fields of a verdict that are looked up in the row, at a search each. A real verdict has three.
+_FIELDS_COMPARED = 32
+
+
+def copied(text: str, found: Found, key: str, row: str) -> bool:
+    """Whether the verdict ``found`` in ``text`` may be a copy of one in ``row``.
+
+    It may be if ``row`` holds it word for word, or each of its fields. A
+    verdict that gives nothing but its ``key`` can agree with ``row`` by
+    chance, so it is the judge's own if the reply has no other word in it.
+    """
+    verdict, start, end = found
+    around = _TAG_RE.sub("", text[:start] + text[end:])
+    said = [v for name, v in verdict.items() if name != key and isinstance(v, (str, list, dict))]
+    if not any(re.search(r"[^\W\d_]", stringify(part)) for part in [around, *said]):
+        return False
+    source = words_of(row)
+    fields = itertools.islice(verdict.items(), _FIELDS_COMPARED)
+    return words_of(text[start:end]) in source or all(
+        words_of(f"{name} {stringify(value)}") in source for name, value in fields
+    )
 
 
 def extract_json(text: str) -> dict[str, Any] | None:
@@ -1538,6 +1638,11 @@ _RATING_LEAD_RE = re.compile(
     rf"\s*+(?:{_RATING}({_NUMBER}){_FRACTION}?|({_NUMBER}){_FRACTION})\s*+(?:[-:;,(]|\.\s|\u2013|\u2014)",
     re.IGNORECASE,
 )
+#: A score given as text: a rating, alone or in front of a remark. ``8``, ``8/10``, ``8 (good)``.
+_SCORE_TEXT_RE = re.compile(
+    rf"\s*+{_RATING}?({_NUMBER}){_FRACTION}?\s*+(?:\.?\s*+\Z|[-:;(]|[,.](?!\d)|\u2013|\u2014)",
+    re.IGNORECASE,
+)
 #: Markdown decoration around a rating: ``**Score: 8/10**``, ``## Score``, `` `8` ``.
 _EMPHASIS_RE = re.compile(r"[*_`#>]+")
 
@@ -1554,14 +1659,22 @@ def line_rating(match: re.Match[str] | None, scale: int) -> float | None:
     return value if 0.0 <= value <= scale else None
 
 
-def standalone_score(text: str, scale: int) -> float | None:
+def rating_of(line: str, scale: int) -> tuple[float | None, str]:
+    """The rating that ``line`` is, or begins with in front of a remark, and its words."""
+    plain = _EMPHASIS_RE.sub("", line)
+    match = _RATING_LINE_RE.match(plain) or _RATING_LEAD_RE.match(plain)
+    return line_rating(match, scale), "" if match is None else words_of(match[0])
+
+
+def standalone_score(text: str, scale: int, row: str = "") -> float | None:
     """The score of a reply whose rating stands on its own, else ``None``.
 
     Accepted: a reply that is *only* a rating (``"8"``, ``"8/10"``,
     ``"**Score: 8 out of 10.**"``), and a longer reply whose **first or last
     line** is a labelled or fractional rating (``"Score: 8/10\nReasoning:
     ..."``, ``"...\nFinal score: 7"``, ``"8/10 - good answer"``). If both
-    lines carry a rating they must agree.
+    lines carry a rating they must agree, and one that ``row``, the data
+    graded, holds as well does not count: the judge may only be quoting it.
 
     A number in the middle of prose is not a verdict: ``lists 3 cities but
     only 1 is right`` is not a 3 (see :meth:`LLMJudge.score`).
@@ -1574,13 +1687,14 @@ def standalone_score(text: str, scale: int) -> float | None:
     lines = [line.strip() for line in plain.splitlines() if line.strip()]
     if not lines:
         return None
-    first = line_rating(_RATING_LINE_RE.match(lines[0]), scale)
-    if first is None:
-        first = line_rating(_RATING_LEAD_RE.match(lines[0]), scale)
+    first, first_words = rating_of(lines[0], scale)
     last = line_rating(_RATING_LINE_RE.match(lines[-1]), scale) if len(lines) > 1 else None
     if first is not None and last is not None and first != last:
         return None
-    return first if first is not None else last
+    source = words_of(row)
+    if first is not None and first_words not in source:
+        return first
+    return None if last is None or words_of(lines[-1]) in source else last
 
 
 def parse_score(
@@ -1628,7 +1742,8 @@ def score_number(raw: Any, top: int) -> float | None:
     """``raw`` as a number, or ``None`` if it is not one.
 
     A string is read as a number or a fraction (``"8/10"``, rescaled to
-    ``0..top``). A value that stated its own scale stays a :class:`_StatedScale`.
+    ``0..top``), which a remark may follow; a sentence that holds a number is
+    not one. A value that stated its own scale stays a :class:`_StatedScale`.
     """
     if isinstance(raw, _StatedScale):
         return raw
@@ -1636,7 +1751,7 @@ def score_number(raw: Any, top: int) -> float | None:
         return float(raw)
     if not isinstance(raw, str):
         return None
-    match = _BARE_SCORE_RE.search(raw)
+    match = _SCORE_TEXT_RE.match(_EMPHASIS_RE.sub("", raw))
     return None if match is None else scaled(match, top)
 
 
@@ -1665,17 +1780,21 @@ _PROSE_WINNER_RES = (
 )
 
 
-def prose_winner(text: str) -> str | None:
+def prose_winner(text: str, row: str = "") -> str | None:
     """The winner a prose verdict names, or ``None`` when it names none or both.
 
     Only explicit "X is better"-shaped statements count. A reply that names
     no winner ("Both are equally good", "As an AI, I cannot choose") or names
     both is not a preference, and reading a first letter as one turned
-    "As an AI..." into a vote for A.
+    "As an AI..." into a vote for A. Nor does a statement count that ``row``,
+    the responses compared, holds as well: it may be a quotation.
     """
-    found = {m.group(1).upper() for pattern in _PROSE_WINNER_RES for m in pattern.finditer(text)}
+    found = [m for pattern in _PROSE_WINNER_RES for m in pattern.finditer(text)]
     # "A is longer, B is better": the 'longer' clause does not match, so only B.
-    return found.pop() if len(found) == 1 else None
+    if len({m[1].upper() for m in found}) != 1:
+        return None
+    source = words_of(row)
+    return None if all(words_of(m[0]) in source for m in found) else found[0][1].upper()
 
 
 def keyed_list(cleaned: str, key: str) -> Any:
