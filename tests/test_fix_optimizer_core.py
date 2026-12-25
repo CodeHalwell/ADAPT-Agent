@@ -620,10 +620,10 @@ def test_a_constraint_on_a_measure_nobody_reports_is_refused_before_the_search()
 # -- candidates in parallel, on copies of the agent ----------------------------
 
 
-def factory_agent(log, delay=0.0):
-    """Returns ``(state, agent, factory)``; every copy has its own state."""
+def factory_agent(log, arrive=lambda owner: None):
+    """Returns ``(state, agent, factory)``; every copy has its own state. Each
+    call starts with ``arrive(id(state))``."""
     import threading
-    import time
 
     lock = threading.Lock()
 
@@ -631,8 +631,7 @@ def factory_agent(log, delay=0.0):
         state = {"a.prompt": "BAD"}
 
         def run(question):
-            if delay:
-                time.sleep(delay)
+            arrive(id(state))
             with lock:
                 log.append((id(state), state["a.prompt"]))
             return state["a.prompt"]
@@ -665,22 +664,25 @@ def test_agent_factory_gives_the_same_result_as_the_sequential_search():
     assert parallel.agent_calls == sequential.agent_calls == len(sequential_log)
 
 
-@pytest.mark.timing
 def test_agent_factory_runs_candidates_concurrently():
-    import time
+    """Each copy's first call waits until all four copies are in one. Candidates
+    measured one after another would never meet, however fast the machine."""
+    import threading
 
-    log: list = []
-    _, agent, factory = factory_agent(log, delay=0.01)
-    started = time.perf_counter()
+    meeting = threading.Barrier(4)
+    arrived: set = set()
+
+    def arrive(owner):
+        if owner != id(state) and owner not in arrived:
+            arrived.add(owner)
+            meeting.wait(timeout=30)
+
+    state, agent, factory = factory_agent([], arrive)
     GridSearchOptimizer(harness(), agent_factory=factory, detect_nondeterminism=False).optimize(
         agent, rows(8)
     )
-    parallel = time.perf_counter() - started
-
-    _, agent, _ = factory_agent([], delay=0.01)
-    started = time.perf_counter()
-    GridSearchOptimizer(harness(), detect_nondeterminism=False).optimize(agent, rows(8))
-    assert parallel < 0.8 * (time.perf_counter() - started)
+    assert len(arrived) == 4 and not meeting.broken
+    assert state["a.prompt"] == "GOOD"
 
 
 def test_an_agent_factory_that_shares_state_is_refused():

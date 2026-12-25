@@ -1,7 +1,8 @@
 # Code interpreter: what comes next
 
-**Status:** the interpreter (`adapt_agent/harness/interpreter.py`) and step 1 are
-built; the rest is planned · **Date:** 24 December 2026
+**Status:** the interpreter (`adapt_agent/harness/interpreter.py`), step 1 and the
+benchmark of step 2 are built, but the benchmark has not been run on a real model; the
+rest is planned · **Date:** 24 December 2026
 
 `CodeInterpreter` runs the model's Python in Monty and puts every call that code
 makes through the gate. This plan covers what it needs to fit the rest of the
@@ -55,6 +56,15 @@ unless the row names it.
 makes the same calls directly.
 
 ### 2. The benchmark
+
+*Status: built, in [`examples/interpreter_benchmark`](../examples/interpreter_benchmark/README.md).
+Not yet run on a real model. Building it settled three things, before any run:*
+
+- *"No less accurate" means shown to be less than 10 points worse, by the paired test
+  with a margin. Finding no difference would have been too easy to pass.*
+- *There are 96 tasks. With 32, two equally good agents would pass that test less than
+  half the time.*
+- *There is no verdict if neither agent gets half the tasks right.*
 
 Same tasks, tools, gate and model, and two agents: one that calls the tools
 directly, one that has them behind `run_code`.

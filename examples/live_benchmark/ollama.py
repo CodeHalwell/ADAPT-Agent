@@ -11,10 +11,10 @@ URL = "http://127.0.0.1:11434/api/"
 OPTIONS = {"temperature": 0, "seed": 7, "num_predict": 32}
 
 
-def request(path, body=None):
+def request(path, body=None, timeout=30):
     data = json.dumps(body).encode() if body is not None else None
     req = Request(URL + path, data=data, headers={"Content-Type": "application/json"})
-    with urlopen(req, timeout=30) as response:
+    with urlopen(req, timeout=timeout) as response:
         return json.load(response)
 
 
