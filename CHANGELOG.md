@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-25
+
+**Upgrading from 0.11.0:** there is nothing to change. Nothing public was removed or
+renamed, and the code interpreter does nothing until you give an agent one. If you use
+the `tinker` extra, upgrade: a new install of it with 0.11.0 no longer works.
+
 ### Added
 
 - **A code interpreter for the harness (experimental).** `CodeInterpreter(tools=[...])`
@@ -21,13 +27,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tool_sequence` skips `run_code` unless a row names it, so the same golden rows can
   score an agent with the interpreter and one without. See
   [Code interpreter](docs/harness.md#code-interpreter) and
-  `examples/35_harness_code_interpreter.py`.
+  `examples/35_harness_code_interpreter.py`. Whether it saves tokens with a real model
+  has not been measured yet: `examples/interpreter_benchmark` is there to find out.
 
 ### Fixed
 
 - **The `tinker` extra installs a cookbook that works.** It is now held to
-  `tinker-cookbook>=0.8.5,<0.9`. Release 0.9.0, of 24 December 2026, added a method
-  that every dataset builder must have, so making an `AgentTasks` raised `TypeError`.
+  `tinker-cookbook>=0.8.5,<0.9`. Cookbook 0.9.0, released on 24 December 2026, added a
+  method that every dataset builder must have, so making an `AgentTasks` raised
+  `TypeError`.
 
 ## [0.11.0] - 2026-12-24
 
@@ -4012,7 +4020,8 @@ package that actually installs and is usable end to end.
   optimization, adversarial defense, evaluation, observability, patches, and the
   `adapt-agent` CLI (`info` command).
 
-[Unreleased]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.8.0...v0.9.0
