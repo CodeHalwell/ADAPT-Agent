@@ -6,7 +6,7 @@ the harness's [code interpreter](../../docs/harness.md#code-interpreter), and ha
 write Python to use them. This measures which gets more right, and what each spends.
 
 **It has not been run on a real model yet.** The result decides what happens to the
-rest of [the interpreter's plan](../../design/interpreter.md).
+rest of [the interpreter's plan](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/design/interpreter.md).
 
 ## Run it on a local model
 
